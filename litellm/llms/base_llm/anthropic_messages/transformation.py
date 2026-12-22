@@ -213,8 +213,8 @@ class BaseAnthropicMessagesConfig(ABC):
         When True, async_anthropic_messages_handler will transform the request body
         and issue one more attempt (bounded by max_retry_on_anthropic_messages_http_error).
         A binding-mismatch 400 is never retried, so the caller sees it and drops its own stale thinking.
-        A final turn that must open with thinking is retried only when LiteLLM stripped
-        unsigned thinking from that turn of ``caller_messages``, since otherwise the caller
+        A final turn that must open with thinking is retried only when LiteLLM removed the
+        thinking that opened that turn of ``caller_messages``, since otherwise the caller
         sent it that way.
         """
         from litellm.llms.anthropic.common_utils import (
@@ -222,8 +222,8 @@ class BaseAnthropicMessagesConfig(ABC):
             is_anthropic_thinking_strip_error,
             is_anthropic_tool_use_id_pattern_error,
             is_claude_strict_tools_rejection,
+            lost_the_thinking_that_opened_the_final_turn,
             messages_with_renamed_tool_use_ids,
-            stripped_the_unsigned_thinking_that_opened_the_final_turn,
             strips_invalid_thinking_block_from_anthropic_messages_request,
             tools_without_strict,
             validated_object_mapping,
@@ -251,7 +251,7 @@ class BaseAnthropicMessagesConfig(ABC):
             is_anthropic_missing_leading_thinking_error(error_text)
             and body is not None
             and "thinking" in body
-            and stripped_the_unsigned_thinking_that_opened_the_final_turn(caller_messages, body.get("messages"))
+            and lost_the_thinking_that_opened_the_final_turn(caller_messages, body.get("messages"))
         )
         strips_an_invalid_thinking_block: Final = (
             is_anthropic_thinking_strip_error(error_text)

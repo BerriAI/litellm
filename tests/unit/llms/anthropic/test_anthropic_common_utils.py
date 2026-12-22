@@ -1745,20 +1745,22 @@ class TestAnthropicThinkingSignatureSelfHeal:
         ("error_text", "expected_messages"),
         [
             pytest.param(
-                "messages.1.content.0: Invalid `signature` in `thinking` block",
+                "messages.3.content.0: Invalid `signature` in `thinking` block",
                 [
                     {"role": "user", "content": "hi"},
                     {"role": "assistant", "content": [{"type": "text", "text": "one"}]},
                     {"role": "user", "content": "again"},
+                    {"role": "assistant", "content": [{"type": "text", "text": "two"}]},
+                    {"role": "user", "content": "more"},
                     {
                         "role": "assistant",
                         "content": [
-                            {"type": "thinking", "thinking": "good", "signature": "y"},
-                            {"type": "text", "text": "two"},
+                            {"type": "thinking", "thinking": "later", "signature": "z"},
+                            {"type": "text", "text": "three"},
                         ],
                     },
                 ],
-                id="only-the-named-block-is-removed",
+                id="the-named-block-and-every-earlier-one-are-removed",
             ),
             pytest.param(
                 "Invalid `signature` in `thinking` block",
@@ -1767,12 +1769,14 @@ class TestAnthropicThinkingSignatureSelfHeal:
                     {"role": "assistant", "content": [{"type": "text", "text": "one"}]},
                     {"role": "user", "content": "again"},
                     {"role": "assistant", "content": [{"type": "text", "text": "two"}]},
+                    {"role": "user", "content": "more"},
+                    {"role": "assistant", "content": [{"type": "text", "text": "three"}]},
                 ],
                 id="an-unnamed-rejection-removes-every-thinking-block",
             ),
         ],
     )
-    def test_an_invalid_thinking_rejection_removes_only_the_named_block(
+    def test_an_invalid_thinking_rejection_removes_the_named_block_and_every_earlier_one(
         self, error_text: str, expected_messages: list[dict[str, object]]
     ) -> None:
         from litellm.llms.anthropic.common_utils import (
@@ -1785,7 +1789,7 @@ class TestAnthropicThinkingSignatureSelfHeal:
             {
                 "role": "assistant",
                 "content": [
-                    {"type": "thinking", "thinking": "bad", "signature": "x"},
+                    {"type": "thinking", "thinking": "earlier", "signature": "x"},
                     {"type": "text", "text": "one"},
                 ],
             },
@@ -1793,8 +1797,16 @@ class TestAnthropicThinkingSignatureSelfHeal:
             {
                 "role": "assistant",
                 "content": [
-                    {"type": "thinking", "thinking": "good", "signature": "y"},
+                    {"type": "thinking", "thinking": "bad", "signature": "y"},
                     {"type": "text", "text": "two"},
+                ],
+            },
+            {"role": "user", "content": "more"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "later", "signature": "z"},
+                    {"type": "text", "text": "three"},
                 ],
             },
         ]

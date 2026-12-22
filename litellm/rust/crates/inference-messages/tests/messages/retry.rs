@@ -96,7 +96,7 @@ fn observed_retries(host: &RecordingCall<Messages>) -> Vec<RetriedRequest> {
 )]
 #[case::empty_thinking("messages.1.content.0.thinking: each thinking block must contain thinking")]
 #[tokio::test]
-async fn a_rejected_thinking_block_is_sent_once_more_without_only_that_block(
+async fn a_rejected_thinking_block_is_sent_once_more_keeping_the_blocks_after_it(
     call: MessagesCall,
     #[case] message: &str,
     #[values(false, true)] stream: bool,
@@ -342,6 +342,48 @@ async fn a_tool_turn_left_without_thinking_by_the_unsigned_strip_is_sent_once_mo
 }
 
 #[rstest]
+#[tokio::test]
+async fn a_rejected_signed_block_that_opened_the_tool_turn_falls_back_to_thinking_off_when_thinking_must_lead(
+    call: MessagesCall,
+    #[values(on_anthropic, on_bedrock_invoke)] route: fn(MessagesCall) -> MessagesCall,
+) {
+    let signed = json!({"type": "thinking", "thinking": "Look up Paris.", "signature": "bad"});
+    let upstream = upstream([
+        rejection(
+            400,
+            "messages.1.content.0: Invalid `signature` in `thinking` block",
+        ),
+        rejection(400, MUST_START_WITH_THINKING),
+        message_response(),
+    ])
+    .await;
+    let host = RecordingCall::<Messages>::new(route(thinking_on(
+        call,
+        upstream.uri(),
+        weather_round(Some(signed.clone())),
+    )));
+
+    execute(&host).await.expect("the fallback succeeds");
+
+    let sent: Vec<(Value, Option<Value>)> = received(&upstream)
+        .await
+        .iter()
+        .map(|request| {
+            let body = request.json();
+            (body["messages"].clone(), body.get("thinking").cloned())
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        vec![
+            (weather_round(Some(signed)), Some(enabled())),
+            (weather_round(None), Some(enabled())),
+            (weather_round(None), None),
+        ]
+    );
+}
+
+#[rstest]
 #[case::tool_turn_that_never_had_thinking(weather_round(None), weather_round(None))]
 #[case::prefill(
     json!([{"role": "user", "content": "What color is the sky?"}, {"role": "assistant", "content": "The color is"}]),
@@ -579,25 +621,28 @@ fn signed_history(signed: [bool; 4]) -> Value {
 }
 
 #[rstest]
+#[case::a_middle_block(&[3], &[[true; 4], [false, false, true, true]])]
+#[case::more_rejected_blocks_than_retries(
+    &[1, 3, 5],
+    &[[true; 4], [false, true, true, true], [false, false, true, true], [false; 4]]
+)]
 #[tokio::test]
-async fn more_rejected_thinking_blocks_than_retries_clears_every_block_on_the_last_retry(
+async fn each_retry_removes_the_rejected_block_and_every_earlier_one_and_keeps_thinking(
     call: MessagesCall,
+    #[case] rejected_messages: &[usize],
+    #[case] sent_histories: &[[bool; 4]],
 ) {
-    let upstream = upstream([
-        rejection(
-            400,
-            "messages.1.content.0: Invalid `signature` in `thinking` block",
-        ),
-        rejection(
-            400,
-            "messages.3.content.0: Invalid `signature` in `thinking` block",
-        ),
-        rejection(
-            400,
-            "messages.5.content.0: Invalid `signature` in `thinking` block",
-        ),
-        message_response(),
-    ])
+    let upstream = upstream(
+        rejected_messages
+            .iter()
+            .map(|index| {
+                rejection(
+                    400,
+                    &format!("messages.{index}.content.0: Invalid `signature` in `thinking` block"),
+                )
+            })
+            .chain([message_response()]),
+    )
     .await;
     let host = RecordingCall::<Messages>::new(MessagesCall {
         api_key: Some("sk-ant".into()),
@@ -618,15 +663,11 @@ async fn more_rejected_thinking_blocks_than_retries_clears_every_block_on_the_la
             (body["messages"].clone(), body["thinking"].clone())
         })
         .collect();
-    assert_eq!(
-        sent,
-        vec![
-            (signed_history([true, true, true, true]), enabled()),
-            (signed_history([false, true, true, true]), enabled()),
-            (signed_history([false, false, true, true]), enabled()),
-            (signed_history([false, false, false, false]), enabled()),
-        ]
-    );
+    let expected: Vec<(Value, Value)> = sent_histories
+        .iter()
+        .map(|&signed| (signed_history(signed), enabled()))
+        .collect();
+    assert_eq!(sent, expected);
 }
 
 #[rstest]

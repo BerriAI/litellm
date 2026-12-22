@@ -1523,8 +1523,41 @@ fn named_thinking_block_locations(error_text: &str) -> HashSet<(usize, usize)> {
         .collect()
 }
 
-/// Removes only the thinking block the error names and keeps `thinking`. An error naming no block, or
-/// `every_block`, removes every thinking block, and one naming a block the request does not hold
+fn holds_thinking_block(messages: &[Value], (message_index, block_index): (usize, usize)) -> bool {
+    messages
+        .get(message_index)
+        .and_then(|message| message.get("content"))
+        .and_then(Value::as_array)
+        .and_then(|content| content.get(block_index))
+        .is_some_and(is_thinking_value_block)
+}
+
+fn without_thinking_value_blocks_through(
+    message_index: usize,
+    message: Value,
+    cutoff: (usize, usize),
+) -> Option<Value> {
+    let Value::Object(mut message) = message else {
+        return Some(message);
+    };
+    if let Some(Value::Array(content)) = message.get_mut("content") {
+        let before = content.len();
+        let mut block_index = 0;
+        content.retain(|block| {
+            let removed = (message_index, block_index) <= cutoff && is_thinking_value_block(block);
+            block_index += 1;
+            !removed
+        });
+        if content.is_empty() && before > 0 {
+            return None;
+        }
+    }
+    Some(Value::Object(message))
+}
+
+/// Removes the thinking block the error names and every thinking block before it, since Anthropic only
+/// accepts an unbroken run of a conversation's thinking blocks, and keeps `thinking`. An error naming no
+/// block, or `every_block`, removes every thinking block, and one naming a block the request does not hold
 /// changes nothing.
 pub fn strip_invalid_thinking_blocks_from_anthropic_messages_request(
     request_body: Value,
@@ -1545,27 +1578,16 @@ pub fn strip_invalid_thinking_blocks_from_anthropic_messages_request(
                 .into_iter()
                 .filter_map(without_thinking_value_blocks)
                 .collect();
-        } else {
+        } else if let Some(cutoff) = locations
+            .into_iter()
+            .filter(|&location| holds_thinking_block(messages, location))
+            .max()
+        {
             *messages = std::mem::take(messages)
                 .into_iter()
                 .enumerate()
                 .filter_map(|(message_index, message)| {
-                    let Value::Object(mut message) = message else {
-                        return Some(message);
-                    };
-                    if let Some(Value::Array(content)) = message.get_mut("content") {
-                        let before = content.len();
-                        let mut block_index = 0;
-                        content.retain(|block| {
-                            let named = locations.contains(&(message_index, block_index));
-                            block_index += 1;
-                            !(named && is_thinking_value_block(block))
-                        });
-                        if content.is_empty() && before > 0 {
-                            return None;
-                        }
-                    }
-                    Some(Value::Object(message))
+                    without_thinking_value_blocks_through(message_index, message, cutoff)
                 })
                 .collect();
         }

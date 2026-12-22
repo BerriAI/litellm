@@ -767,6 +767,37 @@ async def test_the_leading_thinking_retry_drops_a_clear_thinking_edit_so_thinkin
 
 
 @pytest.mark.asyncio
+async def test_a_rejected_block_that_opened_the_tool_turn_falls_back_to_thinking_off_when_thinking_must_lead(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    signed: Final = {"type": "thinking", "thinking": "Look up Paris.", "signature": "bad"}
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.post("http://gateway.test/v1/messages").mock(
+            side_effect=[
+                _anthropic_rejection("messages.1.content.0: Invalid `signature` in `thinking` block"),
+                _anthropic_rejection(_MUST_START_WITH_THINKING_REJECTION),
+                httpx.Response(200, json=_ANTHROPIC_MESSAGE),
+            ]
+        )
+        await python_messages.anthropic_messages(
+            max_tokens=4096,
+            messages=_weather_round(signed),
+            model="anthropic/claude-opus-4-1",
+            api_base="http://gateway.test",
+            api_key="<API_KEY>",
+            thinking=_THINKING_ON,
+        )
+
+    sent: Final = [json.loads(call.request.content) for call in route.calls]
+    assert [(body["messages"], body.get("thinking")) for body in sent] == [
+        (_weather_round(signed), _THINKING_ON),
+        (_weather_round(), _THINKING_ON),
+        (_weather_round(), None),
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "messages",
     [
@@ -900,8 +931,12 @@ def _anthropic_rejecting_the_first_bad_signature(request: httpx.Request) -> http
     "sent_histories",
     [
         pytest.param(
-            [("bad", "good", "bad", "good"), (None, "good", "bad", "good"), (None, "good", None, "good")],
-            id="valid-blocks-between-rejected-ones-survive",
+            [("good", "bad", "good", "good"), (None, None, "good", "good")],
+            id="the-blocks-after-a-rejected-one-survive",
+        ),
+        pytest.param(
+            [("bad", "good", "bad", "good"), (None, "good", "bad", "good"), (None, None, None, "good")],
+            id="each-rejection-also-removes-the-blocks-before-it",
         ),
         pytest.param(
             [
@@ -914,7 +949,7 @@ def _anthropic_rejecting_the_first_bad_signature(request: httpx.Request) -> http
         ),
     ],
 )
-async def test_each_rejected_thinking_block_costs_only_itself_and_thinking_stays_on(
+async def test_a_rejected_thinking_block_goes_with_every_earlier_one_and_thinking_stays_on(
     monkeypatch: pytest.MonkeyPatch, sent_histories: list[tuple[str | None, ...]]
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
@@ -927,7 +962,7 @@ async def test_each_rejected_thinking_block_costs_only_itself_and_thinking_stays
             messages=_signed_history(*sent_histories[0]),
             model="anthropic/sonnet-prod",
             api_base="http://gateway.test",
-            api_key="sk-test",
+            api_key="<API_KEY>",
             thinking=_THINKING_ON,
         )
 

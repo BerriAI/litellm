@@ -205,8 +205,7 @@ pub struct MessagesTransformContext {
     pub global_drop_params: bool,
     pub claude_base_model: bool,
     pub keeps_unsigned_thinking: bool,
-    pub caller_final_turn_opens_with_unsigned_thinking: bool,
-    /// The retry being built is the last one the HTTP-error loop allows.
+    pub caller_final_turn_opens_with_thinking: bool,
     pub final_http_error_retry: bool,
 }
 impl MessagesTransformContext {
@@ -233,7 +232,7 @@ impl MessagesTransformContext {
             global_drop_params: false,
             claude_base_model: false,
             keeps_unsigned_thinking: false,
-            caller_final_turn_opens_with_unsigned_thinking: false,
+            caller_final_turn_opens_with_thinking: false,
             final_http_error_retry: false,
         }
     }
