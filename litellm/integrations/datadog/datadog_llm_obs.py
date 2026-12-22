@@ -45,6 +45,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
+from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.anthropic.common_utils import anthropic_server_tool_call_params
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
@@ -603,6 +604,14 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             return
         if self._async_queued_sync_call_ids.pop(str(kwargs.get("litellm_call_id")), "absent") is None:
             return
+        _ = executor.submit(self._send_sync_span, kwargs, start_time, end_time)
+
+    def _send_sync_span(
+        self,
+        kwargs: dict[str, object],  # mutable-ok: create_llm_obs_payload takes the callback kwargs dict
+        start_time: datetime,
+        end_time: datetime,
+    ) -> None:
         try:
             span: Final = self.create_llm_obs_payload(  # pyright: ignore[reportUnknownMemberType]  # bare dict param
                 self.redact_standard_logging_payload_from_model_call_details(kwargs), start_time, end_time

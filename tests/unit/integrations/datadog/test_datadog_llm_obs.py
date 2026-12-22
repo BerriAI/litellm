@@ -12,6 +12,9 @@ spelling of prompt-cache counts (`prompt_tokens_details.cached_tokens`).
 import asyncio
 import json
 import os
+import threading
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from typing import Any, Final
 from unittest.mock import AsyncMock, patch
@@ -1265,12 +1268,25 @@ def logger_built_without_event_loop(monkeypatch: pytest.MonkeyPatch) -> DataDogL
     return DataDogLLMObsLogger(flush_interval=0.01)
 
 
+@pytest.fixture
+def sync_sends(monkeypatch: pytest.MonkeyPatch) -> Iterator[ThreadPoolExecutor]:
+    from litellm.integrations.datadog import datadog_llm_obs
+
+    with ThreadPoolExecutor(max_workers=1) as threads:
+        monkeypatch.setattr(datadog_llm_obs, "executor", threads)
+        yield threads
+
+
 @pytest.mark.parametrize(
     ("status", "span_status"),
     [("success", "ok"), ("failure", "error")],
 )
 def test_sync_sdk_call_sends_its_span_without_an_event_loop(
-    logger_built_without_event_loop: DataDogLLMObsLogger, respx_mock: respx.MockRouter, status: str, span_status: str
+    logger_built_without_event_loop: DataDogLLMObsLogger,
+    respx_mock: respx.MockRouter,
+    status: str,
+    span_status: str,
+    sync_sends: ThreadPoolExecutor,
 ) -> None:
     intake: Final = respx_mock.post(INTAKE_URL).respond(202)
     kwargs: Final = build_payload()
@@ -1289,6 +1305,7 @@ def test_sync_sdk_call_sends_its_span_without_an_event_loop(
     )
 
     log_event(kwargs, None, start, start + timedelta(seconds=2))
+    sync_sends.shutdown(wait=True)
 
     assert intake.call_count == 1
     spans: Final = json.loads(intake.calls[0].request.content)["data"]["attributes"]["spans"]
@@ -1297,7 +1314,10 @@ def test_sync_sdk_call_sends_its_span_without_an_event_loop(
 
 @pytest.mark.parametrize("hook", ["log_success_event", "log_failure_event"])
 def test_async_sdk_call_is_not_sent_a_second_time_by_the_sync_hook(
-    logger_built_without_event_loop: DataDogLLMObsLogger, respx_mock: respx.MockRouter, hook: str
+    logger_built_without_event_loop: DataDogLLMObsLogger,
+    respx_mock: respx.MockRouter,
+    hook: str,
+    sync_sends: ThreadPoolExecutor,
 ) -> None:
     intake: Final = respx_mock.post(INTAKE_URL).respond(202)
     kwargs: Final = build_payload()
@@ -1305,6 +1325,7 @@ def test_async_sdk_call_is_not_sent_a_second_time_by_the_sync_hook(
     start: Final = datetime(2026, 9, 1, 12, 0, 0)
 
     getattr(logger_built_without_event_loop, hook)(kwargs, None, start, start + timedelta(seconds=2))
+    sync_sends.shutdown(wait=True)
 
     assert intake.call_count == 0
 
@@ -1343,20 +1364,45 @@ async def test_logger_built_without_event_loop_still_flushes_async_spans_on_the_
 
 
 def test_sync_sdk_call_gives_up_on_a_stalled_intake_within_seconds(
-    logger_built_without_event_loop: DataDogLLMObsLogger, respx_mock: respx.MockRouter
+    logger_built_without_event_loop: DataDogLLMObsLogger, respx_mock: respx.MockRouter, sync_sends: ThreadPoolExecutor
 ) -> None:
     intake: Final = respx_mock.post(INTAKE_URL).respond(202)
     start: Final = datetime(2026, 9, 1, 12, 0, 0)
 
     logger_built_without_event_loop.log_success_event(build_payload(), None, start, start + timedelta(seconds=2))
+    sync_sends.shutdown(wait=True)
 
     timeouts: Final = intake.calls[0].request.extensions["timeout"]
     assert all(0 < seconds <= 10 for seconds in timeouts.values())
 
 
+@pytest.mark.parametrize("hook", ["log_success_event", "log_failure_event"])
+def test_sync_sdk_call_returns_to_the_caller_before_a_slow_intake_replies(
+    logger_built_without_event_loop: DataDogLLMObsLogger,
+    respx_mock: respx.MockRouter,
+    sync_sends: ThreadPoolExecutor,
+    hook: str,
+) -> None:
+    caller_resumed: Final = threading.Event()
+    caller_resumed_before_reply: Final[list[bool]] = []
+
+    def reply_slowly(_: httpx.Request) -> httpx.Response:
+        caller_resumed_before_reply.append(caller_resumed.wait(timeout=5))
+        return httpx.Response(202)
+
+    _ = respx_mock.post(INTAKE_URL).mock(side_effect=reply_slowly)
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+
+    getattr(logger_built_without_event_loop, hook)(build_payload(), None, start, start + timedelta(seconds=2))
+    caller_resumed.set()
+    sync_sends.shutdown(wait=True)
+
+    assert caller_resumed_before_reply == [True]
+
+
 @pytest.mark.respx(assert_all_called=False)
 def test_mock_mode_keeps_sync_sdk_spans_off_the_network(
-    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, sync_sends: ThreadPoolExecutor
 ) -> None:
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 
@@ -1371,6 +1417,7 @@ def test_mock_mode_keeps_sync_sdk_spans_off_the_network(
     start: Final = datetime(2026, 9, 1, 12, 0, 0)
 
     DataDogLLMObsLogger().log_success_event(build_payload(), None, start, start + timedelta(seconds=2))
+    sync_sends.shutdown(wait=True)
 
     assert intake.call_count == 0
 
@@ -1381,6 +1428,7 @@ def test_sync_sdk_span_leaves_out_fields_the_operator_excluded(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
     hook: str,
+    sync_sends: ThreadPoolExecutor,
 ) -> None:
     monkeypatch.setattr(litellm, "standard_logging_payload_excluded_fields", ["messages"])
     intake: Final = respx_mock.post(INTAKE_URL).respond(202)
@@ -1389,6 +1437,7 @@ def test_sync_sdk_span_leaves_out_fields_the_operator_excluded(
     start: Final = datetime(2026, 9, 1, 12, 0, 0)
 
     getattr(logger_built_without_event_loop, hook)(kwargs, None, start, start + timedelta(seconds=2))
+    sync_sends.shutdown(wait=True)
 
     assert intake.call_count == 1
     assert "the excluded prompt" not in intake.calls[0].request.content.decode()
@@ -1397,7 +1446,10 @@ def test_sync_sdk_span_leaves_out_fields_the_operator_excluded(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["success", "failure"])
 async def test_sync_stream_read_with_async_for_is_sent_once_when_both_hooks_run(
-    logger_built_without_event_loop: DataDogLLMObsLogger, respx_mock: respx.MockRouter, outcome: str
+    logger_built_without_event_loop: DataDogLLMObsLogger,
+    respx_mock: respx.MockRouter,
+    outcome: str,
+    sync_sends: ThreadPoolExecutor,
 ) -> None:
     intake: Final = respx_mock.post(INTAKE_URL).respond(202)
     logger_built_without_event_loop.async_client = httpx.AsyncClient()
@@ -1408,6 +1460,7 @@ async def test_sync_stream_read_with_async_for_is_sent_once_when_both_hooks_run(
 
     await getattr(logger_built_without_event_loop, f"async_log_{outcome}_event")(kwargs, None, start, end)
     getattr(logger_built_without_event_loop, f"log_{outcome}_event")(kwargs, None, start, end)
+    sync_sends.shutdown(wait=True)
     await logger_built_without_event_loop.async_send_batch()
 
     assert intake.call_count == 1
