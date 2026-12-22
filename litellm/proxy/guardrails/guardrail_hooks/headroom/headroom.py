@@ -5,7 +5,7 @@ import json
 import math
 import re
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, Final, Literal, Protocol, TypeGuard
 
@@ -101,6 +101,7 @@ _GATEWAY_TURN_RETRY_SECONDS: Final = 300.0
 # untranslated messages can be read with concrete types (values pass through by
 # reference, so this is a shallow top-level reconstruction).
 _REQUEST_DATA_ADAPTER: Final = TypeAdapter(dict[str, object])
+_OBJECT_TUPLE_ADAPTER: Final = TypeAdapter(tuple[object, ...])
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
@@ -438,6 +439,28 @@ def _json_or_none(response: HttpxResponse) -> object:
         return None
 
 
+def _request_contexts(request_data: object) -> tuple[HeadroomRequestContext, ...]:
+    stored: Final = request_data.get(HEADROOM_REQUEST_CONTEXT_KEY) if _is_str_object_dict(request_data) else None
+    if not isinstance(stored, tuple):
+        return ()
+    return tuple(c for c in _OBJECT_TUPLE_ADAPTER.validate_python(stored) if isinstance(c, HeadroomRequestContext))
+
+
+def _store_request_contexts(
+    request_data: MutableMapping[str, object], contexts: tuple[HeadroomRequestContext, ...]
+) -> None:
+    if contexts:
+        request_data[HEADROOM_REQUEST_CONTEXT_KEY] = contexts
+        return
+    request_data.pop(HEADROOM_REQUEST_CONTEXT_KEY, None)
+
+
+def _retrieve_hash(tool_call: Mapping[str, object]) -> str:
+    arguments: Final = tool_call.get("arguments", {})
+    raw_hash: Final = arguments.get("hash", "") if _is_str_object_dict(arguments) else ""
+    return str(raw_hash).lower()
+
+
 def has_headroom_retrieve_tool(tools: object) -> bool:
     return has_tool_with_name(tools, HEADROOM_RETRIEVE_TOOL_NAME)
 
@@ -579,6 +602,7 @@ class HeadroomGuardrail(CustomGuardrail):
         compression_mode: HeadroomCompressionMode = "lossless",
         async_handler: AsyncHTTPHandler | None = None,
         clock: Callable[[], float] = time.monotonic,
+        guardrail_id: str | None = None,
     ):
         self.headroom_api_base = (api_base or get_secret_str("HEADROOM_API_BASE") or "").rstrip("/")
         if not self.headroom_api_base:
@@ -605,7 +629,7 @@ class HeadroomGuardrail(CustomGuardrail):
             default_on=default_on,
             supported_event_hooks=list(self.get_supported_event_hooks()),
         )
-        self._request_context_owner: Final = f"{self.guardrail_name}:{self.headroom_api_base}"
+        self.request_context_owner: Final = guardrail_id or f"{self.guardrail_name}:{self.headroom_api_base}"
         self.timeout = self._resolve_timeout(timeout)
 
     def _should_bypass(self, request_data: Mapping[str, object]) -> bool:
@@ -931,14 +955,10 @@ class HeadroomGuardrail(CustomGuardrail):
         add_guardrail_to_applied_guardrails_header(request_data=request_data, guardrail_name=self.guardrail_name)
 
     async def _call_retrieve(self, hash_value: str, affinity: str | None, query: str | None = None) -> str:
-        params: Final[dict[str, str]] = {}
-        if query:
-            params["query"] = query
-
         try:
             raw_response: HttpxResponse = await self.async_handler.get(  # pyright: ignore[reportUnknownMemberType]  # AsyncHTTPHandler.get is untyped
                 url=f"{self.headroom_api_base}/v1/retrieve/{hash_value}",
-                params=params,
+                params={"query": query} if query else {},
                 headers=self._request_headers(affinity),
                 timeout=self.timeout,
             )
@@ -980,7 +1000,10 @@ class HeadroomGuardrail(CustomGuardrail):
         if input_type != "request":
             return inputs
 
-        request_data.pop(HEADROOM_REQUEST_CONTEXT_KEY, None)
+        other_contexts: Final = tuple(
+            c for c in _request_contexts(request_data) if c.owner != self.request_context_owner
+        )
+        _store_request_contexts(request_data, other_contexts)
         if self._should_bypass(request_data):
             verbose_proxy_logger.debug("Headroom: %s header set; skipping compression", BYPASS_HEADER)
             return inputs
@@ -1061,8 +1084,12 @@ class HeadroomGuardrail(CustomGuardrail):
             return {**inputs, "structured_messages": compressed}  # pyright: ignore[reportReturnType]
 
         expires_at: Final = time.monotonic() + _HASH_CACHE_TTL_SECONDS
-        request_data[HEADROOM_REQUEST_CONTEXT_KEY] = HeadroomRequestContext(
-            frozenset(hashes), affinity, expires_at, owner=self._request_context_owner
+        _store_request_contexts(
+            request_data,
+            (
+                *other_contexts,
+                HeadroomRequestContext(frozenset(hashes), affinity, expires_at, owner=self.request_context_owner),
+            ),
         )
 
         existing_tools: Final = inputs.get("tools")
@@ -1091,11 +1118,16 @@ class HeadroomGuardrail(CustomGuardrail):
             return base_result
         return as_converted_stream(effective, HEADROOM_INTERCEPTION_PREFIX)
 
-    def _owns_retrieve_context(self, kwargs: object) -> bool:
-        context: Final = kwargs.get(HEADROOM_REQUEST_CONTEXT_KEY) if _is_str_object_dict(kwargs) else None
-        if not isinstance(context, HeadroomRequestContext) or context.owner is None:
+    def _own_context(self, contexts: tuple[HeadroomRequestContext, ...]) -> HeadroomRequestContext | None:
+        return next((c for c in contexts if c.owner == self.request_context_owner), None)
+
+    def _claims_retrieve(self, contexts: tuple[HeadroomRequestContext, ...], called_hashes: frozenset[str]) -> bool:
+        if not contexts:
             return True
-        return context.owner == self._request_context_owner
+        own: Final = self._own_context(contexts)
+        if own is not None and own.issued_hashes & called_hashes:
+            return True
+        return own is not None and not any(c.issued_hashes & called_hashes for c in contexts)
 
     async def async_should_run_agentic_loop(
         self,
@@ -1114,7 +1146,8 @@ class HeadroomGuardrail(CustomGuardrail):
         if not tool_calls:
             return False, {}
 
-        if not self._owns_retrieve_context(kwargs):
+        called_hashes: Final = frozenset(_retrieve_hash(tc) for tc in tool_calls)
+        if not self._claims_retrieve(_request_contexts(kwargs), called_hashes):
             return False, {}
 
         return True, {"tool_calls": tool_calls}
@@ -1133,17 +1166,17 @@ class HeadroomGuardrail(CustomGuardrail):
     ) -> AgenticLoopPlan:
         tool_calls: Final[list[dict[str, object]]] = tools.get("tool_calls", [])
 
-        context: Final = _REQUEST_DATA_ADAPTER.validate_python(kwargs).get(HEADROOM_REQUEST_CONTEXT_KEY)
-        valid_context: Final = (
-            context if isinstance(context, HeadroomRequestContext) and context.expires_at > time.monotonic() else None
+        now: Final = time.monotonic()
+        live_contexts: Final = tuple(
+            c for c in _request_contexts(_REQUEST_DATA_ADAPTER.validate_python(kwargs)) if c.expires_at > now
         )
+        valid_context: Final = self._own_context(live_contexts)
         valid_hashes: Final[frozenset[str]] = valid_context.issued_hashes if valid_context is not None else frozenset()
 
         retrieved: Final[list[tuple[dict[str, object], str]]] = []
         for tc in tool_calls:
             arguments = tc.get("arguments", {})
-            raw_hash = arguments.get("hash", "") if _is_str_object_dict(arguments) else ""
-            hash_value = str(raw_hash).lower()
+            hash_value = _retrieve_hash(tc)
             query = arguments.get("query") if _is_str_object_dict(arguments) else None
             if hash_value not in valid_hashes:
                 verbose_proxy_logger.warning(
@@ -1203,7 +1236,7 @@ class HeadroomGuardrail(CustomGuardrail):
                         for k, v in _REQUEST_DATA_ADAPTER.validate_python(kwargs).items()
                         if not k.startswith("_headroom") and k != "litellm_logging_obj"
                     },
-                    **({HEADROOM_REQUEST_CONTEXT_KEY: valid_context} if valid_context is not None else {}),
+                    **({HEADROOM_REQUEST_CONTEXT_KEY: live_contexts} if live_contexts else {}),
                 },
             ),
             metadata={"tool_type": "headroom_ccr"},

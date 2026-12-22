@@ -46,7 +46,11 @@ from litellm.proxy.guardrails.guardrail_hooks.headroom.headroom import (
 from litellm.proxy.spend_tracking.compression_savings import (
     extract_compression_saved_tokens,
 )
-from litellm.types.integrations.custom_logger import HEADROOM_CONVERTED_STREAM_KEY, HEADROOM_STREAM_OPTIONS_KEY
+from litellm.types.integrations.custom_logger import (
+    HEADROOM_CONVERTED_STREAM_KEY,
+    HEADROOM_STREAM_OPTIONS_KEY,
+    AgenticLoopPlan,
+)
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.guardrails.guardrail_hooks.headroom import (
@@ -158,8 +162,14 @@ def guardrail() -> HeadroomGuardrail:
     return _make_guardrail()
 
 
-def _issued_context(*hashes: str, affinity: str | None = None) -> HeadroomRequestContext:
-    return HeadroomRequestContext(frozenset(hashes), affinity, float("inf"))
+def _issued_context(
+    *hashes: str,
+    affinity: str | None = None,
+    expires_at: float = float("inf"),
+    owner: str | None = None,
+) -> tuple[HeadroomRequestContext, ...]:
+    issuer: Final = owner if owner is not None else _make_guardrail().request_context_owner
+    return (HeadroomRequestContext(frozenset(hashes), affinity, expires_at, issuer),)
 
 
 def _recorded_guardrail_entries(request_data: dict) -> list:
@@ -470,28 +480,21 @@ async def test_async_should_run_agentic_loop_returns_true_for_retrieve_call(
 async def test_async_should_run_agentic_loop_declines_retrieve_issued_by_another_guardrail(
     name_a: str, base_a: str, name_b: str, base_b: str
 ):
-    guardrail_a: Final = _make_guardrail(api_base=base_a, guardrail_name=name_a)
-    guardrail_b: Final = _make_guardrail(api_base=base_b, guardrail_name=name_b)
+    original_content: Final = "the full uncompressed document"
     issued_hash: Final = "b573993006976af767214fac"
-    inputs: Final = GenericGuardrailAPIInputs(
-        texts=["A" * 5000],
-        structured_messages=ORIGINAL_MESSAGES,
-        tools=[],
+    handler_b: Final = MagicMock(
+        post=AsyncMock(return_value=_make_compress_response(COMPRESSED_MESSAGES_WITH_HASH, ccr_hashes=[issued_hash])),
+        get=AsyncMock(return_value=_make_retrieve_response(original_content)),
     )
-    request_data: Final[dict] = {"model": "gpt-4o"}
-    mock_response: Final = _make_compress_response(COMPRESSED_MESSAGES_WITH_HASH, ccr_hashes=[issued_hash])
+    guardrail_a: Final = _make_guardrail(api_base=base_a, guardrail_name=name_a, async_handler=MagicMock())
+    guardrail_b: Final = _make_guardrail(api_base=base_b, guardrail_name=name_b, async_handler=handler_b)
+    request_data: Final[dict[str, object]] = {"model": "gpt-4o"}
 
-    with patch.object(
-        guardrail_b.async_handler,
-        "post",
-        new_callable=AsyncMock,
-        return_value=mock_response,
-    ):
-        result_b: Final = await guardrail_b.apply_guardrail(
-            inputs=inputs,
-            request_data=request_data,
-            input_type="request",
-        )
+    result_b: Final = await guardrail_b.apply_guardrail(
+        inputs=GenericGuardrailAPIInputs(texts=["A" * 5000], structured_messages=ORIGINAL_MESSAGES, tools=[]),
+        request_data=request_data,
+        input_type="request",
+    )
 
     tools: Final = result_b.get("tools")
     assert has_headroom_retrieve_tool(tools)
@@ -501,67 +504,145 @@ async def test_async_should_run_agentic_loop_declines_retrieve_issued_by_another
     )
     kwargs: Final = dict(request_data)
 
-    should_run_a: Final = (
-        await guardrail_a.async_should_run_agentic_loop(
-            response=response,
-            model="gpt-4o",
-            messages=[],
-            tools=tools,
-            stream=False,
-            custom_llm_provider="openai",
-            kwargs=kwargs,
-        )
-    )[0]
-    should_run_b: Final = (
-        await guardrail_b.async_should_run_agentic_loop(
-            response=response,
-            model="gpt-4o",
-            messages=[],
-            tools=tools,
-            stream=False,
-            custom_llm_provider="openai",
-            kwargs=kwargs,
-        )
-    )[0]
+    assert not await _claims(guardrail_a, response, tools, kwargs), "must not claim a hash another guardrail issued"
+    assert await _claims(guardrail_b, response, tools, kwargs), "the issuing guardrail must claim the retrieve call"
+    plan: Final = await _retrieve_plan(guardrail_b, issued_hash, response, kwargs)
+    assert _tool_results(plan) == [original_content]
+    handler_b.get.assert_awaited_once()
 
-    assert should_run_a is False, "the first registered guardrail must not claim a hash another guardrail issued"
-    assert should_run_b is True, "the guardrail that issued the hash must claim the retrieve call"
 
-    original_content: Final = "the full uncompressed document"
-    with patch.object(
-        guardrail_b.async_handler,
-        "get",
-        new_callable=AsyncMock,
-        return_value=_make_retrieve_response(original_content),
-    ):
-        plan: Final = await guardrail_b.async_build_agentic_loop_plan(
-            tools={
-                "tool_calls": [
-                    {
-                        "id": "call_abc123",
-                        "type": "function",
-                        "name": HEADROOM_RETRIEVE_TOOL_NAME,
-                        "arguments": {"hash": issued_hash, "query": "what was dropped?"},
-                    }
-                ]
-            },
-            model="gpt-4o",
-            messages=[{"role": "user", "content": "What does it say?"}],
-            response=response,
-            anthropic_messages_provider_config=None,
-            anthropic_messages_optional_request_params={},
-            logging_obj=None,
-            stream=False,
-            kwargs=kwargs,
+async def _claims(guardrail: HeadroomGuardrail, response: object, tools: object, kwargs: dict[str, object]) -> bool:
+    should_run, _ = await guardrail.async_should_run_agentic_loop(
+        response=response,
+        model="gpt-4o",
+        messages=[],
+        tools=tools,
+        stream=False,
+        custom_llm_provider="openai",
+        kwargs=kwargs,
+    )
+    return should_run
+
+
+def _tool_results(plan: AgenticLoopPlan) -> list[object]:
+    patch_: Final = plan.request_patch
+    assert patch_ is not None
+    return [m.get("content") for m in patch_.messages if isinstance(m, dict) and m.get("role") == "tool"]
+
+
+async def _retrieve_plan(
+    guardrail: HeadroomGuardrail, retrieve_hash: str, response: object, kwargs: dict[str, object]
+) -> AgenticLoopPlan:
+    return await guardrail.async_build_agentic_loop_plan(
+        tools={
+            "tool_calls": [
+                {
+                    "id": "call_abc123",
+                    "type": "function",
+                    "name": HEADROOM_RETRIEVE_TOOL_NAME,
+                    "arguments": {"hash": retrieve_hash, "query": "what was dropped?"},
+                }
+            ]
+        },
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "What does it say?"}],
+        response=response,
+        anthropic_messages_provider_config=None,
+        anthropic_messages_optional_request_params={},
+        logging_obj=None,
+        stream=False,
+        kwargs=kwargs,
+    )
+
+
+@pytest.mark.asyncio
+async def test_guardrails_stacked_on_one_request_each_answer_the_hashes_they_issued():
+    hash_a: Final = "aaaaaaaaaaaaaaaaaaaaaaaa"
+    hash_b: Final = "bbbbbbbbbbbbbbbbbbbbbbbb"
+    handler_a: Final = MagicMock(
+        post=AsyncMock(return_value=_make_compress_response(COMPRESSED_MESSAGES_WITH_HASH, ccr_hashes=[hash_a])),
+        get=AsyncMock(return_value=_make_retrieve_response("rows only headroom-a stored")),
+    )
+    handler_b: Final = MagicMock(
+        post=AsyncMock(return_value=_make_compress_response(COMPRESSED_MESSAGES_WITH_HASH, ccr_hashes=[hash_b])),
+        get=AsyncMock(return_value=_make_retrieve_response("rows only headroom-b stored")),
+    )
+    guardrail_a: Final = _make_guardrail(guardrail_name="headroom-a", async_handler=handler_a)
+    guardrail_b: Final = _make_guardrail(
+        guardrail_name="headroom-b", api_base="https://headroom-b.example.com", async_handler=handler_b
+    )
+    request_data: Final[dict[str, object]] = {"model": "gpt-4o"}
+    inputs: Final = GenericGuardrailAPIInputs(texts=["A" * 5000], structured_messages=ORIGINAL_MESSAGES, tools=[])
+    compressed_by_a: Final = await guardrail_a.apply_guardrail(
+        inputs=inputs, request_data=request_data, input_type="request"
+    )
+    tools: Final = (
+        await guardrail_b.apply_guardrail(inputs=compressed_by_a, request_data=request_data, input_type="request")
+    ).get("tools")
+
+    def _asks_for(retrieve_hash: str) -> MagicMock:
+        return _make_openai_response_with_tool_call(
+            tool_name=HEADROOM_RETRIEVE_TOOL_NAME, arguments={"hash": retrieve_hash, "query": "what was dropped?"}
         )
 
-    assert plan.run_agentic_loop is True
-    follow_up_contents: Final = [
-        message.get("content")
-        for message in plan.request_patch.messages
-        if isinstance(message, dict) and message.get("role") == "tool"
-    ]
-    assert follow_up_contents == [original_content], "the issuing guardrail must retrieve its own hash in the plan"
+    kwargs: Final = dict(request_data)
+    claims_for_a: Final = [await _claims(g, _asks_for(hash_a), tools, kwargs) for g in (guardrail_a, guardrail_b)]
+    claims_for_b: Final = [await _claims(g, _asks_for(hash_b), tools, kwargs) for g in (guardrail_a, guardrail_b)]
+    assert claims_for_a == [True, False]
+    assert claims_for_b == [False, True]
+
+    plan_a: Final = await _retrieve_plan(guardrail_a, hash_a, _asks_for(hash_a), kwargs)
+    assert _tool_results(plan_a) == ["rows only headroom-a stored"]
+    assert plan_a.request_patch is not None
+    follow_up_kwargs: Final = dict(plan_a.request_patch.kwargs)
+    assert await _claims(guardrail_b, _asks_for(hash_b), tools, follow_up_kwargs), "b's hashes outlive a's round"
+    plan_b: Final = await _retrieve_plan(guardrail_b, hash_b, _asks_for(hash_b), follow_up_kwargs)
+    assert _tool_results(plan_b) == ["rows only headroom-b stored"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "edit",
+    [
+        {"guardrail_name": "headroom-b-renamed"},
+        {"api_base": "https://headroom-b-internal.example.com"},
+    ],
+)
+async def test_retrieve_issued_before_a_guardrail_edit_is_claimed_by_the_rebuilt_guardrail(edit: dict[str, str]):
+    from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
+    from litellm.types.guardrails import Guardrail
+
+    def _row(guardrail_name: str, api_base: str) -> Guardrail:
+        return Guardrail(
+            guardrail_id="headroom-b-row",
+            guardrail_name=guardrail_name,
+            litellm_params={"guardrail": "headroom", "mode": "pre_call", "api_base": api_base, "api_key": FAKE_API_KEY},
+        )
+
+    issued_hash: Final = "b573993006976af767214fac"
+    registry: Final = InMemoryGuardrailHandler()
+    try:
+        registry.initialize_guardrail(guardrail=_row("headroom-b", "https://headroom-b.example.com"), source="db")
+        issuer: Final = registry.guardrail_id_to_custom_guardrail["headroom-b-row"]
+        assert isinstance(issuer, HeadroomGuardrail)
+        kwargs: Final[dict[str, object]] = {
+            HEADROOM_REQUEST_CONTEXT_KEY: _issued_context(issued_hash, owner=issuer.request_context_owner)
+        }
+
+        registry.update_in_memory_guardrail(
+            "headroom-b-row",
+            _row(edit.get("guardrail_name", "headroom-b"), edit.get("api_base", "https://headroom-b.example.com")),
+        )
+
+        rebuilt: Final = registry.guardrail_id_to_custom_guardrail["headroom-b-row"]
+        assert isinstance(rebuilt, HeadroomGuardrail) and rebuilt is not issuer
+        response: Final = _make_openai_response_with_tool_call(
+            tool_name=HEADROOM_RETRIEVE_TOOL_NAME, arguments={"hash": issued_hash}
+        )
+        tools: Final = [{"type": "function", "function": {"name": HEADROOM_RETRIEVE_TOOL_NAME}}]
+        assert await _claims(rebuilt, response, tools, kwargs)
+    finally:
+        registry.delete_in_memory_guardrail("headroom-b-row")
 
 
 @pytest.mark.asyncio
@@ -724,7 +805,7 @@ async def test_async_build_agentic_loop_plan_handles_retrieve_404(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("context", [
     None, {"issued_hashes": ["deadbeef000000000000dead"]},
-    HeadroomRequestContext(frozenset({"deadbeef000000000000dead"}), None, 0.0),
+    _issued_context("deadbeef000000000000dead", expires_at=0.0),
 ])
 async def test_async_build_agentic_loop_plan_rejects_hash_with_no_known_call(
     guardrail: HeadroomGuardrail, context: object,
@@ -1176,9 +1257,9 @@ async def test_service_declared_ccr_hashes_drive_injection_and_validation(guardr
     )
 
     assert has_headroom_retrieve_tool(result.get("tools") or [])
-    context: Final = request_data[HEADROOM_REQUEST_CONTEXT_KEY]
-    assert isinstance(context, HeadroomRequestContext)
-    assert context.issued_hashes == frozenset({"98ca69107318", "b573993006976af767214fac"})
+    contexts: Final = request_data[HEADROOM_REQUEST_CONTEXT_KEY]
+    assert isinstance(contexts, tuple) and len(contexts) == 1
+    assert contexts[0].issued_hashes == frozenset({"98ca69107318", "b573993006976af767214fac"})
 
 
 @pytest.mark.asyncio
