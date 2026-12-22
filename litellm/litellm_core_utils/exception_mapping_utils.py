@@ -333,6 +333,11 @@ def _reply_error_object(response: object) -> Mapping[str, object] | None:
         return None
 
 
+def _is_openai_content_filter_error(original_exception: object) -> bool:
+    error: Final = _openai_error_object(original_exception)
+    return error is not None and error.get("code") == "content_filter"
+
+
 def _openai_cyber_policy_body(original_exception: object) -> Mapping[str, object] | None:
     error: Final = _openai_error_object(original_exception)
     return error if error is not None and error.get("code") == "cyber_policy" else None
@@ -597,6 +602,7 @@ def _map_openai_exception(
         ("invalid_request_error" in error_str and "content_policy_violation" in error_str)
         or ("Invalid prompt" in error_str and "violating our usage policy" in error_str)
         or ("request was rejected as a result of the safety system" in error_str.lower())
+        or _is_openai_content_filter_error(original_exception)
         or _openai_moderation_blocked(original_exception, response, custom_llm_provider, request_kwargs)
     ):
         raise ContentPolicyViolationError(

@@ -2212,6 +2212,59 @@ def test_a_full_context_window_reaches_the_caller_as_the_router_needs_it(provide
     assert raised.value.status_code == expected_status
 
 
+def test_azure_ai_content_filter_uses_the_content_policy_fallback(quiet_exception_mapping):
+    def answer(request: httpx.Request) -> httpx.Response:
+        if json.loads(request.content)["model"] == "strict-model":
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "The response was filtered due to the prompt triggering Azure OpenAI's content "
+                        "management policy. Please modify your prompt and retry.",
+                        "type": None,
+                        "param": "prompt",
+                        "code": "content_filter",
+                        "status": 400,
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "other-model",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "pong"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": f"azure_ai/{name}-model",
+                    "api_key": "test",
+                    "api_base": "https://example.services.ai.azure.com",
+                },
+            }
+            for name in ("strict", "other")
+        ],
+        content_policy_fallbacks=[{"strict": ["other"]}],
+        num_retries=0,
+    )
+
+    response: Final = router.completion(
+        model="strict",
+        messages=[{"role": "user", "content": "ping"}],
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(answer))),
+    )
+
+    assert response.choices[0].message.content == "pong"
+
+
 @pytest.mark.parametrize("provider", PROVIDERS_WITH_A_HANDLER)
 def test_a_content_policy_block_reaches_the_caller_as_the_router_needs_it(provider, quiet_exception_mapping):
     if provider in PROVIDERS_THAT_RECOGNISE_A_CONTENT_POLICY_BLOCK:
