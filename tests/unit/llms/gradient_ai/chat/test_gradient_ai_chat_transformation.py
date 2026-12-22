@@ -159,3 +159,65 @@ def test_completion_sends_request_when_caller_sets_provider_unvalidated_params(
         "temperature": 0.5,
         **forwarded_params,
     }
+
+
+@respx.mock
+def test_completion_forwards_tool_calling_and_sampling_params_and_returns_the_tool_call(monkeypatch):
+    monkeypatch.delenv("GRADIENT_AI_AGENT_ENDPOINT", raising=False)
+    messages = [{"role": "user", "content": "Weather in Paris?"}]
+    tool_call = {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+    }
+    documented_params = {
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+                },
+            }
+        ],
+        "tool_choice": "auto",
+        "logprobs": True,
+        "top_logprobs": 2,
+        "logit_bias": {"50256": -100},
+        "n": 2,
+        "seed": 7,
+        "reasoning_effort": "low",
+    }
+    route = respx.post(f"{GRADIENT_AI_SERVERLESS_ENDPOINT}/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-gradient",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "test-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "tool_calls",
+                        "message": {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+                    }
+                ],
+            },
+        )
+    )
+
+    response = litellm.completion(
+        model="gradient_ai/test-model",
+        messages=messages,
+        api_key="test-key",
+        **documented_params,
+    )
+
+    assert json.loads(route.calls.last.request.content) == {
+        "model": "test-model",
+        "messages": messages,
+        **documented_params,
+    }
+    (returned_call,) = response.choices[0].message.tool_calls
+    assert returned_call.model_dump() == tool_call
