@@ -129,7 +129,7 @@ where
         let endpoint = build(body)?;
         let routed = routing::call(gateway, identity, E::OP, E::PATH, &model, &endpoint).await?;
         let routing = Routing::from_routed(&routed);
-        let reported = ReportedModel::of(&model, &routed);
+        let reported = ReportedModel::of(&model, &routed).kept_raw(gateway.return_raw_model_name);
         let (mut output, recorded) = routed.output.response;
         let deployment = routing::served_deployment(
             gateway,

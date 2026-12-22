@@ -1,7 +1,8 @@
 //! The `model` an answer reports: the name the client asked for, in place of the provider's name
 //! for the deployment that served it, as the proxy's `_override_openai_response_model` restamps
 //! the answer of every route. A complete answer a fallback served keeps the provider's name, and
-//! a stream's event is restamped either way.
+//! a stream's event is restamped either way. With `general_settings.return_raw_model_name` every
+//! answer keeps the name the provider gave.
 //!
 //! A route restamps its own answer while it is still typed, before it renders it.
 
@@ -62,6 +63,7 @@ pub(crate) type StampEvent = fn(&str, &str) -> Stamp;
 pub(crate) struct ReportedModel<'a> {
     requested: &'a str,
     fell_back: bool,
+    raw: bool,
 }
 
 impl<'a> ReportedModel<'a> {
@@ -70,10 +72,16 @@ impl<'a> ReportedModel<'a> {
         Self {
             requested,
             fell_back: routed.attempted_fallbacks > 0,
+            raw: false,
         }
     }
 
-    /// `output` naming the model. A complete answer names it unless a fallback served it. A
+    /// Leaves the answer the name the provider gave when `raw`.
+    pub(crate) fn kept_raw(self, raw: bool) -> Self {
+        Self { raw, ..self }
+    }
+
+    /// `output` naming the model, unless its raw name is kept. A complete answer names it unless a fallback served it. A
     /// stream names it in the event `stamp` picks, whether or not a fallback served it.
     pub(crate) fn restamp<A: NamesModel, H, E: Send + 'static>(
         &self,
@@ -81,6 +89,7 @@ impl<'a> ReportedModel<'a> {
         stamp: StampEvent,
     ) -> RouteOutput<A, H, E> {
         match output {
+            output if self.raw => output,
             RouteOutput::Complete(body) if self.fell_back => RouteOutput::Complete(body),
             RouteOutput::Complete(body) => RouteOutput::Complete(body.naming(self.requested)),
             RouteOutput::Stream { head, mut chunks } => {

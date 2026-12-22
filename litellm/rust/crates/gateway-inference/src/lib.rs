@@ -89,6 +89,9 @@ pub struct Gateway<H> {
     /// `general_settings.forward_client_headers_to_llm_api is True`, which sends the client
     /// headers [`client_headers::forwarded`] keeps on to the provider.
     forward_client_headers_to_llm_api: bool,
+    /// `general_settings.return_raw_model_name is True`, which leaves an answer the model name the
+    /// provider gave it.
+    return_raw_model_name: bool,
 }
 
 impl<H: Host> Gateway<H> {
@@ -113,6 +116,13 @@ impl<H: Host> Gateway<H> {
     pub fn with_forward_client_headers_to_llm_api(self, forward: bool) -> Self {
         Self {
             forward_client_headers_to_llm_api: forward,
+            ..self
+        }
+    }
+
+    pub fn with_return_raw_model_name(self, raw: bool) -> Self {
+        Self {
+            return_raw_model_name: raw,
             ..self
         }
     }
@@ -257,6 +267,7 @@ impl<H: Host> Gateway<H> {
             use_x_forwarded_for: false,
             max_base64_length_for_logging: litellm_standard_logging::MAX_BASE64_LENGTH_FOR_LOGGING,
             forward_client_headers_to_llm_api: false,
+            return_raw_model_name: false,
         })
     }
 }
