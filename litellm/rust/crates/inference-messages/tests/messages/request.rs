@@ -341,6 +341,44 @@ async fn a_registry_host_reads_the_module_key_after_its_own(
     );
 }
 
+#[rstest]
+#[case::call_key(Some(" call "), &[("DASHSCOPE_API_KEY", "secret")], "call")]
+#[case::blank_call_key(Some("  "), &[("DASHSCOPE_API_KEY", "secret")], "secret")]
+#[case::only_blanks(Some("  "), &[("DASHSCOPE_API_KEY", " ")], "module")]
+#[case::blank_own_secret(None, &[("DASHSCOPE_API_KEY", " ")], "module")]
+#[tokio::test]
+async fn dashscope_passes_over_a_blank_key_for_the_next_one(
+    call: MessagesCall,
+    #[case] api_key: Option<&str>,
+    #[case] secrets: &[(&str, &str)],
+    #[case] expected: &str,
+) {
+    let upstream = upstream([message_response()]).await;
+    run_with(
+        Arc::new(RecordingSecrets::new(secrets.iter().copied())),
+        MessagesCall {
+            custom_llm_provider: Some("dashscope".into()),
+            api_key: api_key.map(Into::into),
+            api_base: Some(upstream.uri()),
+            shaping: MessagesShaping {
+                settings: MessagesSettings {
+                    module_api_key: Some(SecretValue::new("module")),
+                    ..MessagesSettings::default()
+                },
+                ..MessagesShaping::default()
+            },
+            ..call
+        },
+    )
+    .await
+    .expect("messages call succeeds");
+
+    assert_eq!(
+        only_request(&upstream).await.header("x-api-key"),
+        Some(expected)
+    );
+}
+
 /// Without a Python host, as in the Rust gateway, a deployment without a key fails before sending
 /// as in Python, whatever Entra ID settings it holds.
 #[rstest]
@@ -1044,9 +1082,11 @@ async fn null_safeguards_are_dropped_instead_of_sent_without_their_beta(
 #[case::aiand("aiand", false)]
 #[case::anthropic("anthropic", true)]
 #[case::azure_ai("azure_ai", false)]
+#[case::dashscope("dashscope", false)]
 #[case::deepseek("deepseek", false)]
 #[case::edenai("edenai", false)]
 #[case::minimax("minimax", false)]
+#[case::opencode_go("opencode_go", false)]
 #[case::tencent("tencent", false)]
 #[tokio::test]
 async fn resumption_fields_and_their_beta_are_sent_only_where_they_are_served(
@@ -1069,11 +1109,12 @@ async fn resumption_fields_and_their_beta_are_sent_only_where_they_are_served(
 
     let request = only_request(&upstream).await;
     let body = request.body_json::<Map<String, Value>>().unwrap();
+    let betas = request.header_values("anthropic-beta").concat();
     assert_eq!(
         (
             body.contains_key("resumption"),
             body.contains_key("server_timeout_minutes"),
-            sent_betas(&request).contains(&AnthropicBeta::Resumption20261008),
+            betas.contains(AnthropicBeta::Resumption20261008.as_str()),
         ),
         (served, served, served)
     );
