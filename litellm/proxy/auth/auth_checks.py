@@ -5326,16 +5326,21 @@ def _resolve_team_alias(
     team_model_aliases: Mapping[str, str] | None,
     team_id: str | None,
     llm_router: Router | None,
+    key_model_aliases: Mapping[str, str] | None,
 ) -> str | list[str]:
     if not team_model_aliases:
         return model
     if isinstance(model, str):
-        return _live_team_alias_target(model, team_model_aliases, team_id, llm_router)
-    return [_live_team_alias_target(name, team_model_aliases, team_id, llm_router) for name in model]
+        return _live_team_alias_target(model, team_model_aliases, team_id, llm_router, key_model_aliases)
+    return [_live_team_alias_target(name, team_model_aliases, team_id, llm_router, key_model_aliases) for name in model]
 
 
 def _live_team_alias_target(
-    model: str, team_model_aliases: Mapping[str, str], team_id: str | None, llm_router: RegistryReader | None
+    model: str,
+    team_model_aliases: Mapping[str, str],
+    team_id: str | None,
+    llm_router: RegistryReader | None,
+    key_model_aliases: Mapping[str, str] | None,
 ) -> str:
     target: Final = team_model_aliases.get(model)
     if target is None:
@@ -5345,7 +5350,10 @@ def _live_team_alias_target(
         and target.startswith(f"model_name_{team_id}_")
         and target not in llm_router.registry().index("model_name")
     )
-    return model if deleted_team_deployment else alias_target_model(target, llm_router, team_id)
+    if deleted_team_deployment:
+        return model
+    realiased: Final = target in litellm.model_alias_map or target in (key_model_aliases or {})
+    return target if realiased else alias_target_model(target, llm_router, team_id)
 
 
 async def can_agent_call_model(
@@ -5363,7 +5371,11 @@ async def can_agent_call_model(
             raise HTTPException(403, "This agent has no model grants")
         can_object_call_model(
             model=_resolve_team_alias(
-                model, team_model_aliases_for_auth_check(valid_token), valid_token.team_id, llm_router
+                model,
+                team_model_aliases_for_auth_check(valid_token),
+                valid_token.team_id,
+                llm_router,
+                key_model_aliases_for_auth_check(valid_token),
             ),
             llm_router=llm_router,
             models=list(managed_models),
@@ -5423,7 +5435,11 @@ async def _check_agent_access_group_model_access(
         return True
     ceilings: Final = await _agent_access_group_ceilings(valid_token, resolve_ceiling)
     dispatched: Final = _resolve_team_alias(
-        model, team_model_aliases_for_auth_check(valid_token), valid_token.team_id, llm_router
+        model,
+        team_model_aliases_for_auth_check(valid_token),
+        valid_token.team_id,
+        llm_router,
+        key_model_aliases_for_auth_check(valid_token),
     )
     for ceiling in ceilings:
         if not ceiling.models:
@@ -6185,7 +6201,9 @@ def _can_customer_scope_call_model(
 
     def check(name: str) -> None:
         team_target: Final = (
-            _live_team_alias_target(name, team_model_aliases, team_id, llm_router) if team_model_aliases else name
+            _live_team_alias_target(name, team_model_aliases, team_id, llm_router, key_model_aliases)
+            if team_model_aliases
+            else name
         )
         if team_target != name and name in models:
             return

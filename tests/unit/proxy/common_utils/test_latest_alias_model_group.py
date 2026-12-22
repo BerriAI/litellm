@@ -521,6 +521,24 @@ def test_a_latest_name_the_operator_maps_is_counted_only_as_itself(mapping: str,
     assert latest_alias_counted_models(alias, _operator_router(mapping, alias), "team-1") == (alias,)
 
 
+@pytest.mark.parametrize(("team_id", "counted"), [("team-1", (ALIAS, VERSIONED)), ("team-2", (ALIAS,))])
+def test_a_latest_name_mapped_to_a_group_counts_the_versioned_model_only_for_the_team_that_group_serves_it_to(
+    team_id: str, counted: tuple[str, ...]
+) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "pool", "litellm_params": {"model": ELSEWHERE, "api_key": "k"}},
+            {
+                "model_name": "pool_team-1",
+                "litellm_params": {"model": VERSIONED, "api_key": "k"},
+                "model_info": {"team_id": "team-1", "team_public_model_name": "pool"},
+            },
+        ],
+        model_group_alias={ALIAS: "pool"},
+    )
+    assert latest_alias_counted_models(ALIAS, router, team_id) == counted
+
+
 @pytest.mark.parametrize("alias", [ALIAS, BARE_ALIAS], ids=["provider name", "bare name"])
 @pytest.mark.parametrize(
     "mapping",
@@ -745,6 +763,40 @@ def test_a_customer_grant_sees_the_callers_team_model_an_alias_to_a_latest_name_
 ) -> None:
     router: Final = litellm.Router(model_list=[OURS, _team_model("team-1", ALIAS)])
     key: Final = _caller_aliasing(monkeypatch, "key aliases", "my-chain", ALIAS)
+    customer: Final = LiteLLM_EndUserTable(user_id="customer-1", blocked=False, models=list(models))
+    try:
+        can_customer_access_model("my-chain", customer, router, key)
+    except ProxyException:
+        assert not authorized
+        return
+    assert authorized
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("grantee", ["agent", "customer"])
+@pytest.mark.parametrize("realias", ["key aliases", "global model_alias_map"])
+@pytest.mark.parametrize(("models", "authorized"), [((VERSIONED,), False), (("ours",), True)], ids=["versioned", "ours"])
+async def test_a_team_alias_to_a_latest_name_the_caller_realiases_is_authorized_on_the_model_it_is_served_by(
+    monkeypatch: pytest.MonkeyPatch, grantee: str, realias: str, models: tuple[str, ...], authorized: bool
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    if realias == "global model_alias_map":
+        monkeypatch.setattr(litellm, "model_alias_map", {ALIAS: "ours"})
+    router: Final = litellm.Router(model_list=[OURS])
+    key: Final = UserAPIKeyAuth(
+        token="t",
+        team_id="team-1",
+        team_model_aliases={"my-chain": ALIAS},
+        aliases={ALIAS: "ours"} if realias == "key aliases" else {},
+        agent_id="agent-1" if grantee == "agent" else None,
+    )
+    if grantee == "agent":
+        key.managed_agent_policy = AgentResponse(
+            agent_id="agent-1", agent_name="agent", agent_card_params={}, object_permission={"models": list(models)}
+        )
+        assert await is_model_allowed_for_key("my-chain", key, router) is authorized
+        return
     customer: Final = LiteLLM_EndUserTable(user_id="customer-1", blocked=False, models=list(models))
     try:
         can_customer_access_model("my-chain", customer, router, key)

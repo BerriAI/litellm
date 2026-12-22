@@ -75,8 +75,8 @@ def _serving_model(deployment: Mapping[str, object]) -> _ServingModel:
     return _ServingModel(deployment_pricing_models(deployment), provider if isinstance(provider, str) else None)
 
 
-def _models_serving(name: str, registry: RouterRegistry) -> tuple[_ServingModel, ...]:
-    deployments: Final = registry.deployments(name, source="named")
+def _models_serving(name: str, registry: RouterRegistry, team_id: str | None) -> tuple[_ServingModel, ...]:
+    deployments: Final = _own_deployments(name, registry, team_id)
     return tuple(map(_serving_model, deployments)) if deployments else (_ServingModel((name,), None),)
 
 
@@ -130,7 +130,7 @@ def latest_alias_counted_models(model: str, llm_router: RegistryReader | None, t
     served: Final = (
         tuple(map(_serving_model, _own_deployments(model, registry, team_id)))
         if mapped is None
-        else tuple(itertools.chain.from_iterable(_models_serving(name, registry) for name in mapped))
+        else tuple(itertools.chain.from_iterable(_models_serving(name, registry, team_id) for name in mapped))
     )
     return expanded if all(_serves_latest_alias_target(serving, model) for serving in served) else (model,)
 
