@@ -523,8 +523,8 @@ def _plugin_entries(plugins_used: object) -> Mapping[str, Mapping[str, JsonValue
 def _plugin_class_names(path: str) -> frozenset[str] | None:
     """``__name__`` of each plugin class the file at a detect-secrets plugin ``path`` binds, by which detect-secrets
     finds a plugin, read from the file's module imported once per worker; none when there is no file there, and
-    None when the path cannot be resolved, importing the file raises or exits, or detect-secrets is not installed,
-    which its scans then report."""
+    None when the path cannot be resolved, importing the file or listing its classes raises or exits, or
+    detect-secrets is not installed, which its scans then report."""
     try:
         from detect_secrets.core.plugins.util import (
             get_plugins_from_module,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
@@ -532,11 +532,14 @@ def _plugin_class_names(path: str) -> frozenset[str] | None:
 
         file: Final = path[len("file://") :]
         module: Final = _plugin_module(file) if os.path.isfile(os.path.realpath(file)) else None
+        names: Final[frozenset[str]] = (
+            frozenset[str]()
+            if module is None
+            else frozenset(plugin.__name__ for plugin in get_plugins_from_module(module))  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]  # detect-secrets is not installed for type checking
+        )
     except Exception:  # noqa: BLE001  # importing an admin's plugin file runs their code, which can raise anything; its scans import it again and raise it
         return None
-    if module is None:
-        return frozenset()
-    return frozenset(plugin.__name__ for plugin in get_plugins_from_module(module))  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]  # detect-secrets is not installed for type checking
+    return names
 
 
 def _with_bundled_paths(plugins: Iterable[Mapping[str, JsonValue]]) -> Sequence[Mapping[str, JsonValue]]:

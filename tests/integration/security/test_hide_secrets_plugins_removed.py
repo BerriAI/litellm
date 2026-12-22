@@ -1070,19 +1070,22 @@ def test_guardrails_listing_the_same_plugin_files_in_opposite_orders_each_keep_t
             _assert_redacted(rig, _calls_carrying(guardrail, line), guardrail, redacted[guardrail], exact=True)
 
 
-EXITS_ON_IMPORT: Final = {
+FAILS_TO_LOAD: Final = {
     "sys-exit": "import sys\n\nsys.exit('own plugin settings are not set')\n",
     "keyboard-interrupt": "raise KeyboardInterrupt('own plugin import interrupted')\n",
     "own-base-exception": "class OwnPluginAbort(BaseException):\n    pass\n\n\nraise OwnPluginAbort('own plugin import aborted')\n",
+    "lists-a-class-it-cannot-load": "def __dir__():\n    return ['OwnDetector', 'LazyDetector']\n\n\n"
+    "def __getattr__(name):\n    if name == 'LazyDetector':\n        from own_missing_vendor_package import LazyDetector\n\n"
+    "        return LazyDetector\n    raise AttributeError(name)\n",
 }
 
 
-@pytest.mark.parametrize("exit_kind", tuple(EXITS_ON_IMPORT))
-def test_own_plugin_file_that_exits_on_import_fails_only_its_own_guardrails(tmp_path: Path, exit_kind: str) -> None:
+@pytest.mark.parametrize("failure", tuple(FAILS_TO_LOAD))
+def test_own_plugin_file_that_fails_to_load_fails_only_its_own_guardrails(tmp_path: Path, failure: str) -> None:
     plugins: Final = tmp_path / "plugins"
     plugins.mkdir()
     (plugins / "exiting.py").write_text(
-        PLUGIN_HEADER + _detector_class("OwnDetector", "Own Token", "owntok") + EXITS_ON_IMPORT[exit_kind]
+        PLUGIN_HEADER + _detector_class("OwnDetector", "Own Token", "owntok") + FAILS_TO_LOAD[failure]
     )
     entries: Final[JsonValue] = {"plugins_used": [{"name": "OwnDetector", "path": f"file://{plugins}/exiting.py"}]}
     defaults: Final = VARIANTS["defaults"]

@@ -1398,6 +1398,32 @@ def test_guardrail_whose_plugin_file_exits_on_import_builds_and_fails_its_scan(
         guardrail.redact_text("nothing sensitive here")
 
 
+def test_guardrail_whose_plugin_file_lists_a_class_it_cannot_load_builds_and_fails_its_scan(tmp_path: Path) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    plugin_file: Final = tmp_path / "lazy_plugins.py"
+    plugin_file.write_text(
+        "import re\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\n\n\n"
+        "class OwnDetector(RegexBasedDetector):\n"
+        "    secret_type = 'Own'\n"
+        "    denylist = [re.compile(r'own_[0-9]{8}')]\n\n\n"
+        "def __dir__():\n    return ['OwnDetector', 'LazyDetector']\n\n\n"
+        "def __getattr__(name):\n"
+        "    if name == 'LazyDetector':\n"
+        "        from hide_secrets_missing_vendor_package import LazyDetector\n\n"
+        "        return LazyDetector\n"
+        "    raise AttributeError(name)\n"
+    )
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="lazy-own-file",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [{"name": "OwnDetector", "path": f"file://{plugin_file}"}]},
+    )
+
+    with pytest.raises(ModuleNotFoundError, match="hide_secrets_missing_vendor_package"):
+        guardrail.redact_text("own_12345678")
+
+
 def test_guardrail_whose_plugin_path_holds_a_nul_character_builds_and_fails_its_scan(tmp_path: Path) -> None:
     get_mapping_from_secret_type_to_class.cache_clear()
     guardrail: Final = _ENTERPRISE_SecretDetection(
