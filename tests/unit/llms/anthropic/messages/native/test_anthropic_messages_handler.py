@@ -164,6 +164,11 @@ WEATHER_TOOL: Final = {
             {"model": "bedrock_mantle/openai.gpt-5.6-terra", "aws_region_name": "us-east-1"}, False, id="mantle"
         ),
         pytest.param({"model": "openai/gpt-5.3-codex"}, True, id="chat-completions-url-flag"),
+        pytest.param(
+            {"model": "openai/gpt-5.3-codex", "api_base": "https://gateway.example/v1"},
+            True,
+            id="chat-completions-url-flag-other-host",
+        ),
     ],
 )
 async def test_background_on_the_chat_route_answers_400_before_a_responses_api_starts_the_run(
@@ -208,39 +213,6 @@ async def test_background_on_the_chat_route_reaches_a_chat_completions_api_as_se
 
     assert result["content"] == [{"type": "text", "text": "done"}]
     assert json.loads(chat.calls.last.request.content)["background"] is True
-
-
-@pytest.mark.asyncio
-async def test_a_background_run_queued_on_the_chat_route_answers_the_v1_messages_400(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", True)
-    queued_run: Final = {
-        "id": "resp_queued",
-        "object": "response",
-        "created_at": 1,
-        "status": "queued",
-        "model": "gpt-5.3-codex",
-        "background": True,
-        "output": [],
-        "usage": None,
-    }
-    with respx.mock as upstream:
-        upstream.post("https://gateway.example/v1/responses").respond(200, json=queued_run)
-        with pytest.raises(litellm.UnsupportedParamsError) as rejected:
-            await litellm.anthropic.messages.acreate(
-                model="openai/gpt-5.3-codex",
-                api_base="https://gateway.example/v1",
-                max_tokens=40,
-                messages=[{"role": "user", "content": "hi"}],
-                api_key="test-api-key",
-                background=True,
-            )
-
-    assert rejected.value.status_code == 400
-    assert "/v1/messages does not support parameters: ['background']" in rejected.value.message
-    assert "started a background run" in rejected.value.message
 
 
 CONTAINER_RESPONSE: Final = {

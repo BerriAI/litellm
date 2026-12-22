@@ -1748,8 +1748,25 @@ async def _send_messages(api_base: str = "https://api.openai.com/v1", **request_
     )
 
 
+async def _send_messages_sync_or_async(api_base: str, *, sync: bool, **request_fields: object) -> object:
+    if not sync:
+        return await _send_messages(api_base, **request_fields)
+    return LiteLLMMessagesToResponsesAPIHandler.anthropic_messages_handler(
+        max_tokens=64,
+        messages=MESSAGES,
+        model="openai/gpt-6.3-astra",
+        custom_llm_provider="openai",
+        api_base=api_base,
+        **request_fields,
+    )
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
 @pytest.mark.parametrize("stream", [False, True], ids=["non-stream", "stream"])
+@pytest.mark.parametrize(
+    "api_base", ["https://api.openai.com/v1", str(OTHER_HOST["api_base"])], ids=["openai", "other-host"]
+)
 @pytest.mark.parametrize(
     "background_request",
     [
@@ -1759,19 +1776,21 @@ async def _send_messages(api_base: str = "https://api.openai.com/v1", **request_
         pytest.param({"background": 0}, id="background-zero"),
     ],
 )
-async def test_background_answers_400_on_openai_without_drop_params(
+async def test_background_answers_400_on_any_host_without_drop_params(
     background_request: Mapping[str, object],
+    api_base: str,
     stream: bool,
+    sync: bool,
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    upstream: Final = _responses_upstream(respx_mock, monkeypatch)
+    upstream: Final = _responses_upstream(respx_mock, monkeypatch, api_base)
 
     with pytest.raises(litellm.UnsupportedParamsError) as rejected:
-        await _send_messages(stream=stream, **background_request)
+        await _send_messages_sync_or_async(api_base, sync=sync, stream=stream, **background_request)
 
     assert rejected.value.status_code == 400
-    assert "['background']" in rejected.value.message
+    assert "/v1/messages does not support parameters: ['background']" in rejected.value.message
     assert upstream.call_count == 0
 
 
@@ -1839,49 +1858,6 @@ async def test_background_false_reaches_openai_as_the_caller_set_it(
     await _send_messages(**background_request)
 
     assert json.loads(upstream.calls.last.request.content)["background"] is False
-
-
-@pytest.mark.asyncio
-async def test_background_reaches_a_server_not_known_to_start_background_runs(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    api_base: Final = str(OTHER_HOST["api_base"])
-    upstream: Final = _responses_upstream(respx_mock, monkeypatch, api_base)
-
-    await _send_messages(api_base, background=True)
-
-    assert json.loads(upstream.calls.last.request.content)["background"] is True
-
-
-async def _send_messages_sync_or_async(api_base: str, *, sync: bool, **request_fields: object) -> object:
-    if not sync:
-        return await _send_messages(api_base, **request_fields)
-    return LiteLLMMessagesToResponsesAPIHandler.anthropic_messages_handler(
-        max_tokens=64,
-        messages=MESSAGES,
-        model="openai/gpt-6.3-astra",
-        custom_llm_provider="openai",
-        api_base=api_base,
-        **request_fields,
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
-async def test_a_background_run_another_server_queued_answers_400_instead_of_an_empty_message(
-    sync: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    api_base: Final = str(OTHER_HOST["api_base"])
-    _responses_upstream(respx_mock, monkeypatch, api_base).respond(
-        status_code=200, json={**TEXT_RESPONSE, "status": "queued", "background": True, "output": [], "usage": None}
-    )
-
-    with pytest.raises(litellm.UnsupportedParamsError) as rejected:
-        await _send_messages_sync_or_async(api_base, sync=sync, background=True)
-
-    assert rejected.value.status_code == 400
-    assert "/v1/messages does not support parameters: ['background']" in rejected.value.message
-    assert "started a background run" in rejected.value.message
 
 
 REASONING_MODEL: Final = "gpt-bridge-reasoning-cost"

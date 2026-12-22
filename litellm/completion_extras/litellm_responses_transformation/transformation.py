@@ -998,10 +998,6 @@ def requests_background_run(params: Mapping[str, object]) -> bool:
     )
 
 
-def is_unfinished_background_run(status: str | None, params: Mapping[str, object]) -> bool:
-    return status in _UNFINISHED_RUN_STATUSES and requests_background_run(params)
-
-
 _BACKGROUND_RUN_FIELDS: Final = frozenset({"background", "background_options"})
 
 
@@ -1024,25 +1020,38 @@ def without_dropped_background(params: Mapping[str, object]) -> Mapping[str, obj
     return without_background(params)
 
 
+_DROP_BACKGROUND_HINT: Final = (
+    "To drop it, pass `additional_drop_params=['background']`, set `litellm.drop_params=True`, "
+    "or for proxy:\n\n`litellm_settings:\n drop_params: true`\n"
+)
+
+
 def unretrievable_background_run(
-    model: str, custom_llm_provider: str | None, *, started: bool = False, serves_messages: bool = False
+    model: str, custom_llm_provider: str | None, *, started: bool = False
 ) -> litellm.UnsupportedParamsError:
-    started_run: Final = "The provider started a background run and answered with a response id"
-    refusal: Final = (
-        f"/v1/messages does not support parameters: ['background'], for model={model}. "
-        f"{started_run if started else 'A background run answers with a response id'} "
-        "the Anthropic Messages API has no way to retrieve. "
-        if serves_messages
-        else f"LiteLLM does not support parameters: ['background'], for model={model} outside the Responses API. "
-        f"{started_run if started else 'Unless the call streams live, a background run answers with a response id'} "
-        "that only the Responses API can retrieve. "
+    outcome: Final = (
+        "The provider started a background run and answered with a response id"
+        if started
+        else "Unless the call streams live, a background run answers with a response id"
     )
     return litellm.UnsupportedParamsError(
         model=model,
         llm_provider=custom_llm_provider,
         message=(
-            f"{refusal}To drop it, pass `additional_drop_params=['background']`, set `litellm.drop_params=True`, "
-            "or for proxy:\n\n`litellm_settings:\n drop_params: true`\n"
+            f"LiteLLM does not support parameters: ['background'], for model={model} outside the Responses API. "
+            f"{outcome} that only the Responses API can retrieve. {_DROP_BACKGROUND_HINT}"
+        ),
+    )
+
+
+def background_unsupported_on_messages(model: str, custom_llm_provider: str | None) -> litellm.UnsupportedParamsError:
+    return litellm.UnsupportedParamsError(
+        model=model,
+        llm_provider=custom_llm_provider,
+        message=(
+            f"/v1/messages does not support parameters: ['background'], for model={model}. "
+            "A background run answers with a response id the Anthropic Messages API has no way to retrieve. "
+            f"{_DROP_BACKGROUND_HINT}"
         ),
     )
 
@@ -2172,12 +2181,11 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         response_is_incomplete: Final = raw_response.status == "incomplete" or incomplete_reason is not None
 
         if len(choices) == 0 and not response_is_incomplete:
-            if is_unfinished_background_run(raw_response.status, request_data):
+            if raw_response.status in _UNFINISHED_RUN_STATUSES and requests_background_run(request_data):
                 raise unretrievable_background_run(
                     model,
                     _served_provider(litellm_params),
                     started=True,
-                    serves_messages=serves_anthropic_messages(logging_obj),
                 )
             raise ValueError(f"Unknown items in responses API response: {output_items}")
 

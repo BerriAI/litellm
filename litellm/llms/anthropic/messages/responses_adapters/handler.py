@@ -297,40 +297,15 @@ def _served_provider(model: str, kwargs: Mapping[str, object]) -> str:
     return provider_hint if isinstance(provider_hint, str) else litellm.get_llm_provider(model=model)[1]
 
 
-def _reject_unretrievable_background_run(model: str, kwargs: Mapping[str, object]) -> None:
+def _reject_background_run(model: str, kwargs: Mapping[str, object]) -> None:
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        background_unsupported_on_messages,
         requests_background_run,
-        unretrievable_background_run,
     )
-    from litellm.responses.main import native_responses_dispatch
 
     if not requests_background_run(kwargs) or drop_policy(kwargs).drops("background"):
         return
-    provider: Final = _served_provider(model, kwargs)
-    dispatch: Final = native_responses_dispatch(
-        model,
-        provider,
-        model_info_with_request_base_model(kwargs),
-        optional_str(kwargs.get("api_base") or kwargs.get("base_url")),
-    )
-    if dispatch is None or not dispatch.starts_background_runs():
-        return
-    raise unretrievable_background_run(model, provider, serves_messages=True)
-
-
-def _reject_unfinished_background_run(
-    model: str, responses_kwargs: Mapping[str, object], response: ResponsesAPIResponse
-) -> None:
-    from litellm.completion_extras.litellm_responses_transformation.transformation import (
-        is_unfinished_background_run,
-        unretrievable_background_run,
-    )
-
-    if not is_unfinished_background_run(response.status, responses_kwargs):
-        return
-    raise unretrievable_background_run(
-        model, _served_provider(model, responses_kwargs), started=True, serves_messages=True
-    )
+    raise background_unsupported_on_messages(model, _served_provider(model, kwargs))
 
 
 def _provider_returns_encrypted_reasoning(
@@ -706,7 +681,7 @@ def _build_responses_kwargs(
             llm_provider=target_provider if isinstance(target_provider, str) else None,
         )
     reject_malformed_text(messages, model, forwarded_kwargs)
-    _reject_unretrievable_background_run(model, forwarded_kwargs)
+    _reject_background_run(model, forwarded_kwargs)
     explicitly_dropped: Final = drop_policy(forwarded_kwargs).additional_drop_params
     explicitly_drops_mcp_servers: Final = "mcp_servers" in explicitly_dropped
     sent_mcp_servers: Final = None if explicitly_drops_mcp_servers else mcp_servers
@@ -1132,7 +1107,6 @@ class LiteLLMMessagesToResponsesAPIHandler:
 
         if not isinstance(result, ResponsesAPIResponse):
             raise ValueError(f"Expected ResponsesAPIResponse, got {type(result)}")
-        _reject_unfinished_background_run(model, responses_kwargs, result)
 
         served: Final = await with_safeguard_results(
             _with_applied_edits(_ADAPTER.translate_response(result, tool_search_name), polyfill_result),
@@ -1255,6 +1229,5 @@ class LiteLLMMessagesToResponsesAPIHandler:
 
         if not isinstance(result, ResponsesAPIResponse):
             raise ValueError(f"Expected ResponsesAPIResponse, got {type(result)}")
-        _reject_unfinished_background_run(model, responses_kwargs, result)
 
         return _with_applied_edits(_ADAPTER.translate_response(result, tool_search_name), polyfill_result)

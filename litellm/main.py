@@ -4352,6 +4352,7 @@ def _bridge_params_without_unretrievable_background_run(
     serves_messages: bool,
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        background_unsupported_on_messages,
         requests_background_run,
         unretrievable_background_run,
         without_background,
@@ -4370,8 +4371,10 @@ def _bridge_params_without_unretrievable_background_run(
         return optional_params
     if drop_policy(routing_kwargs).drops("background"):
         return without_background(optional_params)
+    if serves_messages:
+        raise background_unsupported_on_messages(model, custom_llm_provider)
     if dispatch.starts_background_runs():
-        raise unretrievable_background_run(model, custom_llm_provider, serves_messages=serves_messages)
+        raise unretrievable_background_run(model, custom_llm_provider)
     return optional_params
 
 
