@@ -51,6 +51,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     _bedrock_converse_messages_pt,
     _bedrock_tools_pt,
     assistant_turns_as_converse_sends_them,
+    has_bedrock_tool_spec,
     make_valid_bedrock_tool_name,
     user_turns_as_converse_sends_them,
 )
@@ -1859,8 +1860,9 @@ class AmazonConverseConfig(BaseConfig):
     ):
         optional_params = self._add_tools_to_optional_params(optional_params=optional_params, tools=tools)
 
+        sends_tool_config: Final = any(has_bedrock_tool_spec(tool) for tool in tools)
         replays: Final = (
-            bedrock_converse_rejects_streamed_tools if len(tools) > 0 else bedrock_converse_replays_empty_tool_list
+            bedrock_converse_rejects_streamed_tools if sends_tool_config else bedrock_converse_replays_empty_tool_list
         )
         if non_default_params.get("stream", False) is True and replays(model):
             optional_params["fake_stream"] = True

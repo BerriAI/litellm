@@ -2760,10 +2760,11 @@ def bedrock_converse_rejects_streamed_tools(
 def bedrock_converse_replays_empty_tool_list(
     model: str, model_cost_entry: Callable[[str], Mapping[str, object] | None] = _model_cost_row_with_configs
 ) -> bool:
-    """Whether a streamed request with ``tools: []`` is replayed from Converse.
+    """Whether a streamed request whose ``tools`` put nothing in ``toolConfig`` is replayed from Converse.
 
-    Llama 3.3 70B was replayed whenever the request had a ``tools`` key, even an empty one, and keeps that.
-    Every other model streams an empty list from ConverseStream, which accepts it.
+    Llama 3.3 70B was replayed whenever the request had a ``tools`` key, even an empty list or one holding only
+    tools Converse has no entry for, and keeps that. Every other model streams such a request from ConverseStream,
+    which accepts it.
     """
     return _REPLAYED_BY_NAME_BEFORE_THE_FLAG in model and bedrock_converse_rejects_streamed_tools(
         model, model_cost_entry

@@ -6986,6 +6986,16 @@ def _is_bedrock_tool_block(tool: Mapping[str, object]) -> bool:
     return isinstance(tool, dict) and ("systemTool" in tool or "toolSpec" in tool or "cachePoint" in tool)
 
 
+def has_bedrock_tool_spec(tool: Mapping[str, object]) -> bool:
+    """Whether Converse gets a ``toolConfig`` entry for this tool.
+
+    Responses built-in tools (web_search, image_generation, namespace, tool_search, custom) carry neither an OpenAI
+    "function" nor an Anthropic "input_schema" and have no Bedrock toolSpec equivalent, so they are dropped instead
+    of sent as an empty junk toolSpec.
+    """
+    return _is_bedrock_tool_block(tool) or "function" in tool or "input_schema" in tool
+
+
 def _bedrock_tools_pt(
     tools: list,
     model: str | None = None,
@@ -7063,10 +7073,7 @@ def _bedrock_tools_pt(
             tool_block_list.append(tool)
             continue
 
-        # Responses built-in tools (web_search, image_generation, namespace, tool_search,
-        # custom) carry neither an OpenAI "function" nor an Anthropic "input_schema" and have
-        # no Bedrock toolSpec equivalent; drop them instead of emitting an empty junk toolSpec.
-        if isinstance(tool, dict) and "function" not in tool and "input_schema" not in tool:
+        if isinstance(tool, dict) and not has_bedrock_tool_spec(tool):
             continue
 
         # OpenAI function tools, or Anthropic Messages / Claude Code ({name, input_schema, type, ...})
