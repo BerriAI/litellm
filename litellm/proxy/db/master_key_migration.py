@@ -197,19 +197,15 @@ async def reencrypt_auth_profile_secrets(
 
 
 async def _secret_columns_in(database: SupportsRawQueries) -> tuple[_SecretColumn, ...]:
-    existing: Final = await _columns_in(database)
-    return tuple(
-        secret_column for secret_column in _SECRET_COLUMNS if (secret_column.table, secret_column.column) in existing
-    )
-
-
-async def _columns_in(database: SupportsRawQueries) -> frozenset[tuple[object, object]]:
-    return frozenset(
+    existing: Final = frozenset(
         (row["table_name"], row["column_name"])
         for row in await database.query_raw(
             "SELECT table_name, column_name FROM information_schema.columns "
             "WHERE table_schema = ANY (current_schemas(false))"
         )
+    )
+    return tuple(
+        secret_column for secret_column in _SECRET_COLUMNS if (secret_column.table, secret_column.column) in existing
     )
 
 
@@ -251,8 +247,13 @@ async def _reencrypt_row(
 
 
 async def _history_pages(database: SupportsRawQueries) -> AsyncIterator[Sequence[Mapping[str, object]]]:
-    """Agent history a page at a time, since a row can be 256 KiB and the table only grows."""
-    if ("LiteLLM_AgentRevision", "config") not in await _columns_in(database):
+    """Agent history a page at a time, since a row holds a whole agent and the table only grows."""
+    readable: Final = await database.query_raw(
+        "SELECT attname::text AS column_name FROM pg_catalog.pg_attribute "
+        "WHERE attrelid = to_regclass('\"LiteLLM_AgentRevision\"') AND attname IN ('id', 'config') "
+        "AND NOT attisdropped AND has_column_privilege(attrelid, attnum, 'SELECT')"
+    )
+    if len(readable) < 2:
         return
     after = ""  # rebind-ok: the id the next page starts after
     while page := await database.query_raw(

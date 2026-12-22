@@ -62,6 +62,8 @@ def _encrypted(plaintext: str, key: str = PREVIOUS_KEY) -> str:
 
 
 class _FakeDatabase:
+    readable_history_columns: tuple[str, ...] = ("id", "config")
+
     def __init__(self, tables: Tables, tables_missing_from_the_schema: frozenset[str] = frozenset()) -> None:
         self.tables = tables
         self.tables_missing_from_the_schema = tables_missing_from_the_schema
@@ -70,12 +72,14 @@ class _FakeDatabase:
     async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]:
         if "information_schema.columns" in query:
             assert "table_schema = ANY (current_schemas(false))" in query
-            history = [{"table_name": "LiteLLM_AgentRevision", "column_name": "config"}]
             return [
                 {"table_name": secret_column.table, "column_name": secret_column.column}
                 for secret_column in _SECRET_COLUMNS
                 if secret_column.table not in self.tables_missing_from_the_schema
-            ] + (history if "LiteLLM_AgentRevision" in self.tables else [])
+            ]
+        if "pg_attribute" in query:
+            columns = self.readable_history_columns if "LiteLLM_AgentRevision" in self.tables else ()
+            return [{"column_name": name} for name in columns]
         if 'FROM "LiteLLM_AgentRevision"' in query:
             assert query == (
                 'SELECT "id", "config" FROM "LiteLLM_AgentRevision" '
@@ -1198,6 +1202,30 @@ async def test_agent_history_of_any_length_moves_to_the_new_key(count: int) -> N
     assert _agent_names(history[:count], NEW_KEY) == [f"agent-{number}" for number in range(count)]
     assert history[count:] == others
     assert await reencrypt_stored_values(database, from_key=PREVIOUS_KEY, to_key=NEW_KEY) == 0
+
+
+class _HistoryCannotBeRead(_FakeDatabase):
+    async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]:
+        if 'FROM "LiteLLM_AgentRevision"' in query:
+            raise PermissionError("permission denied for table LiteLLM_AgentRevision")
+        rows: Final = await super().query_raw(query, *args)
+        if "information_schema.columns" in query:  # lists a column the login may write but not read
+            return [*rows, {"table_name": "LiteLLM_AgentRevision", "column_name": "config"}]
+        return rows
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("readable", [(), ("id",), ("config",)])
+async def test_other_secrets_move_when_the_login_cannot_read_history(readable: tuple[str, ...]) -> None:
+    tables: Final = _history(2) | {
+        "LiteLLM_MCPUserCredentials": [{"id": "cred-row-1", "credential_b64": _encrypted("byok-secret")}]
+    }
+    history_before: Final = json.dumps(tables["LiteLLM_AgentRevision"])
+    database: Final = _HistoryCannotBeRead(tables)
+    database.readable_history_columns = readable
+    assert await count_values_encrypted_with(database, PREVIOUS_KEY) == 1
+    assert await reencrypt_stored_values(database, from_key=PREVIOUS_KEY, to_key=NEW_KEY) == 1
+    assert json.dumps(tables["LiteLLM_AgentRevision"]) == history_before
 
 
 @pytest.mark.asyncio
