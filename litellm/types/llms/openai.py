@@ -30,6 +30,7 @@ from openai.types.responses.response import (
 )
 from openai.types.responses.response_compaction_item import ResponseCompactionItem
 from openai.types.responses.response_create_params import (
+    Conversation,
     Reasoning,
     ResponseIncludable,
     ResponseInputParam,
@@ -1321,6 +1322,7 @@ class ResponsesAPIOptionalRequestParams(TypedDict, total=False):
     max_output_tokens: int | None
     metadata: Mapping[str, object] | None
     parallel_tool_calls: bool | None
+    conversation: ReadOnly[Conversation | None]
     previous_response_id: str | None
     reasoning: Reasoning | None
     store: bool | None
