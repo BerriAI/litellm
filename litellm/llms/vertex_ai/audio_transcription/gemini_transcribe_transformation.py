@@ -53,6 +53,9 @@ VIDEO_MIME_PREFIX: Final = "video/"
 SUPPORTED_RESPONSE_FORMATS: Final = ("json", "text", "verbose_json")
 _DECODED_JSON: Final = TypeAdapter(object)
 _KEYWORDS: Final = TypeAdapter(tuple[str, ...])
+# Vertex returns no speaker labels from these models once customVocabulary is set, so the labels
+# that word timestamps have always carried win and the vocabulary is left out of that request.
+_MODELS_WHERE_VOCABULARY_REMOVES_SPEAKER_LABELS: Final = frozenset({"gemini-transcribe-1"})
 _REJECTED_KEYWORDS: Final = (
     "Vertex AI Gemini transcription `keywords` must be a string or a list of strings. "
     "To drop it from the call, set `litellm.drop_params = True`"
@@ -188,6 +191,7 @@ class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexB
             ),
             generationConfig=VertexGeminiTranscriptionGenerationConfig(
                 audioTranscriptionConfig=_audio_transcription_config(
+                    model,
                     optional_params.get("language"),
                     optional_params.get("timestamp_granularities"),
                     optional_params.get("keywords"),
@@ -267,7 +271,7 @@ def _custom_vocabulary(keywords: object) -> tuple[str, ...]:
 
 
 def _audio_transcription_config(
-    language: object, timestamp_granularities: object, keywords: object
+    model: str, language: object, timestamp_granularities: object, keywords: object
 ) -> VertexGeminiTranscriptionAudioConfig:
     custom_vocabulary: Final = _custom_vocabulary(keywords)
     language_config: Final = (
@@ -281,7 +285,7 @@ def _audio_transcription_config(
     if not isinstance(timestamp_granularities, list) or "word" not in timestamp_granularities:
         return vocabulary_config
     word_timestamp_config: Final[VertexGeminiTranscriptionAudioConfig] = {
-        **vocabulary_config,
+        **(language_config if model in _MODELS_WHERE_VOCABULARY_REMOVES_SPEAKER_LABELS else vocabulary_config),
         "wordTimestamp": True,
         "diarization": True,
     }

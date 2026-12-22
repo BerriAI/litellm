@@ -305,16 +305,26 @@ def test_keywords_reach_vertex_as_custom_vocabulary(
     assert request_data.data["generationConfig"] == {"audioTranscriptionConfig": expected_config}
 
 
-def test_keywords_combine_with_language_and_word_timestamps(config: VertexGeminiAudioTranscriptionConfig) -> None:
+@pytest.mark.parametrize(
+    "model,expected_vocabulary",
+    [
+        ("gemini-3.5-transcribe", {"customVocabulary": ("Kubernetes",)}),
+        ("gemini-transcribe-1", {}),
+    ],
+)
+def test_word_timestamps_keep_speaker_labels_when_keywords_are_sent(
+    config: VertexGeminiAudioTranscriptionConfig, model: str, expected_vocabulary: dict[str, tuple[str, ...]]
+) -> None:
+    """gemini-transcribe-1 returns no speaker labels once customVocabulary is set, so it is left out there."""
     optional_params: Final = get_optional_params_transcription(
-        model="gemini-transcribe-1",
+        model=model,
         custom_llm_provider="vertex_ai",
         language="en",
         keywords=["Kubernetes"],
         timestamp_granularities=["word"],
     )
     request_data: Final = config.transform_audio_transcription_request(
-        model="gemini-transcribe-1",
+        model=model,
         audio_file=AUDIO_BYTES,
         optional_params=optional_params,
         litellm_params={},
@@ -322,7 +332,7 @@ def test_keywords_combine_with_language_and_word_timestamps(config: VertexGemini
     assert request_data.data["generationConfig"] == {
         "audioTranscriptionConfig": {
             "languageCodes": ("en-US",),
-            "customVocabulary": ("Kubernetes",),
+            **expected_vocabulary,
             "wordTimestamp": True,
             "diarization": True,
         }
