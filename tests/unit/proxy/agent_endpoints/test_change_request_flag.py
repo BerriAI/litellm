@@ -9,7 +9,8 @@ from pydantic import BaseModel
 
 from litellm.proxy import proxy_server
 from litellm.proxy._types import ConfigGeneralSettings
-from litellm.proxy.agent_endpoints.change_request_flag import ChangeRequestGatedRoute, change_requests_enabled
+from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
+from litellm.proxy.agent_endpoints.change_request_route import ChangeRequestGatedRoute
 
 
 _VARIABLE: Final = "LITELLM_ENABLE_AGENT_CHANGE_REQUESTS"

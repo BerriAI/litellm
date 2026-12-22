@@ -212,6 +212,69 @@ describe("Settings", () => {
     expect(sentSettings()[1]).not.toHaveProperty("alert_types");
   });
 
+  describe("agent change alerts", () => {
+    const changeAlerts = ["agent_change_proposed", "agent_change_decided"];
+    const openWith = async (slack: Record<string, unknown>, response: Record<string, unknown> = {}) => {
+      const alert = { name: "slack", variables: { SLACK_WEBHOOK_URL: null }, alerts_to_webhook: null, ...slack };
+      const callbacks = { callbacks: [], available_callbacks: [], alerts: [alert], ...response };
+      mockGetCallbacksCall.mockResolvedValue(callbacks);
+      renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+      const save = screen.getByRole("button", { name: "Save Changes" });
+      await waitFor(() => expect(save).toBeEnabled());
+      return save;
+    };
+    const savedOnce = async (save: HTMLElement) => {
+      fireEvent.click(save);
+      await waitFor(() => expect(setCallbacksCall).toHaveBeenCalledTimes(1));
+      return sentSettings()[0];
+    };
+    const sentWebhooks = (settings: ReturnType<typeof sentSettings>[number]) =>
+      Object.keys(settings?.alert_to_webhook_url ?? {}).filter((key) => changeAlerts.includes(key));
+
+    it("are not offered or saved while change requests are off", async () => {
+      const save = await openWith({ active_alerts: ["llm_exceptions"] });
+
+      expect(screen.queryByText("Agent change proposed")).not.toBeInTheDocument();
+      expect(screen.queryByText("Agent change decided")).not.toBeInTheDocument();
+      expect(sentWebhooks(await savedOnce(save))).toEqual([]);
+    });
+
+    it("are offered while on, without joining a stored list or gaining a webhook", async () => {
+      const save = await openWith({ active_alerts: ["llm_exceptions"] }, { agent_change_alerts: true });
+
+      const row = screen.getByRole("row", { name: /Agent change proposed/i });
+      expect(within(row).getByRole("switch")).not.toBeChecked();
+      expect(screen.getByText("Agent change decided")).toBeInTheDocument();
+      const unchanged = await savedOnce(save);
+      expect(unchanged).not.toHaveProperty("alert_types");
+      expect(sentWebhooks(unchanged)).toEqual([]);
+    });
+
+    it("are saved like the others when switched on", async () => {
+      const save = await openWith({ active_alerts: ["llm_exceptions"] }, { agent_change_alerts: true });
+
+      fireEvent.click(within(screen.getByRole("row", { name: /Agent change decided/i })).getByRole("switch"));
+
+      expect(await savedOnce(save)).toHaveProperty("alert_types", ["llm_exceptions", "agent_change_decided"]);
+    });
+
+    it("keep what was stored for them while their rows are hidden", async () => {
+      const urls = ["https://example.invalid/one", "https://example.invalid/two"];
+      const save = await openWith({
+        active_alerts: ["llm_exceptions", "agent_change_proposed"],
+        alerts_to_webhook: { agent_change_proposed: urls },
+      });
+
+      fireEvent.click(within(screen.getByRole("row", { name: /LLM Exceptions/i })).getByRole("switch"));
+      const settings = await savedOnce(save);
+
+      expect(screen.queryByText("Agent change proposed")).not.toBeInTheDocument();
+      expect(settings).toHaveProperty("alert_types", ["agent_change_proposed"]);
+      expect(settings?.alert_to_webhook_url).toHaveProperty("agent_change_proposed", urls);
+      expect(sentWebhooks(settings)).toEqual(["agent_change_proposed"]);
+    });
+  });
+
   it("opens callback creation from inside the Logging Callbacks tab only", async () => {
     const user = userEvent.setup();
     renderWithProviders(<Settings {...defaultProps} />);
