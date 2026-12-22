@@ -722,8 +722,6 @@ async def get_per_user_analytics(
         tag_condition, tag_params = _per_user_tag_condition(tag_filter, tag_filters)
         params: Final = [start_date, end_date, *tag_params]
 
-        # A request writes one LiteLLM_DailyTagSpend row per tag it carries, so summing tag rows across tags
-        # multiplies it. Unfiltered totals come from the per-user rollup, which holds each request once.
         user_totals: Final = (
             _USER_TOTALS.format(rollup='"LiteLLM_DailyUserSpend" rollup', tag_condition="")
             if tag_condition is None
