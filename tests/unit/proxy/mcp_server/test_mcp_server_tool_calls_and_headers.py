@@ -6863,6 +6863,47 @@ class TestGatewayCreateInitializationOptions:
         assert server.create_initialization_options().server_name == "litellm-mcp-server"
 
     @pytest.mark.asyncio
+    async def test_open_request_scope_does_not_keep_the_allowed_servers_alive(self):
+        import gc
+        import weakref
+
+        from litellm.proxy.mcp_server.server import (
+            _gateway_initialize_instructions_request_scope,
+            global_mcp_server_manager,
+            server,
+        )
+
+        allowed_servers: list[weakref.ref[MCPServer]] = []
+
+        async def allow_one_server(**_: object) -> list[MCPServer]:
+            allowed = MCPServer(
+                server_id="server-123",
+                name="upstream-server",
+                alias="grafana",
+                transport=MCPTransport.http,
+                url="https://example.com/mcp",
+            )
+            allowed_servers.append(weakref.ref(allowed))
+            return [allowed]
+
+        async def skip_probe(*_: object, **__: object) -> None:
+            return None
+
+        with (
+            patch("litellm.proxy.mcp_server.operations._get_allowed_mcp_servers", new=allow_one_server),
+            patch.object(global_mcp_server_manager, "ensure_upstream_initialize_instructions_cached", new=skip_probe),
+        ):
+            async with _gateway_initialize_instructions_request_scope(
+                user_api_key_auth=None,
+                mcp_servers=["grafana"],
+                client_ip=None,
+                scoped_server_endpoint=True,
+            ):
+                gc.collect()
+                assert server.create_initialization_options().server_name == "grafana"
+                assert [allowed() for allowed in allowed_servers] == [None]
+
+    @pytest.mark.asyncio
     async def test_initialize_with_no_granted_servers_returns_403(self):
         from fastapi import HTTPException
 

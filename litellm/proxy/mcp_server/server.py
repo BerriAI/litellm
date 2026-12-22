@@ -1303,15 +1303,14 @@ if MCP_AVAILABLE:
         raise_generic_mcp_access_denial,
     )
 
-    @contextlib.asynccontextmanager
-    async def _gateway_initialize_instructions_request_scope(
+    async def _resolve_gateway_initialize_instructions(
         user_api_key_auth: UserAPIKeyAuth | None,
-        mcp_servers: list[str] | None,
+        mcp_servers: list[str] | None,  # mutable-ok: handed unchanged to the grant lookups, which take a list
         client_ip: str | None,
-        scoped_server_endpoint: bool = False,
-        is_initialize: bool = False,
-        allow_unusable_profiles: bool = False,
-    ) -> AsyncIterator[None]:
+        scoped_server_endpoint: bool,
+        is_initialize: bool,
+        allow_unusable_profiles: bool,
+    ) -> tuple[str | None, str | None]:
         allowed: Final = (
             (
                 await resolve_effective_servers(
@@ -1356,6 +1355,20 @@ if MCP_AVAILABLE:
             scoped_server_name = (
                 scoped_server.alias or scoped_server.server_name or scoped_server.name or scoped_server.server_id
             )
+        return merged, scoped_server_name
+
+    @contextlib.asynccontextmanager
+    async def _gateway_initialize_instructions_request_scope(
+        user_api_key_auth: UserAPIKeyAuth | None,
+        mcp_servers: list[str] | None,
+        client_ip: str | None,
+        scoped_server_endpoint: bool = False,
+        is_initialize: bool = False,
+        allow_unusable_profiles: bool = False,
+    ) -> AsyncIterator[None]:
+        merged, scoped_server_name = await _resolve_gateway_initialize_instructions(
+            user_api_key_auth, mcp_servers, client_ip, scoped_server_endpoint, is_initialize, allow_unusable_profiles
+        )
         instructions_token: Final = mcp_gateway_initialize_instructions.set(merged)
         server_name_token: Final = mcp_gateway_server_name.set(scoped_server_name)
         try:
