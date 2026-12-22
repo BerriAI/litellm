@@ -1780,10 +1780,11 @@ class TestProxyInitializationHelpers:
         ("flag_version", "env_version", "expected_version"),
         [
             (None, None, None),
+            (None, "", None),
             (None, "2025-04-01-preview", "2025-04-01-preview"),
             ("2024-10-21", "2025-04-01-preview", "2024-10-21"),
         ],
-        ids=["no-flag-no-env", "env-wins-over-the-default", "flag-wins-over-the-env"],
+        ids=["no-flag-no-env", "no-flag-empty-env", "env-wins-over-the-default", "flag-wins-over-the-env"],
     )
     @patch("uvicorn.run")
     @patch("atexit.register")

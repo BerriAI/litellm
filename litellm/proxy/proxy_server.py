@@ -5622,6 +5622,9 @@ def _config_model_id(model: object) -> str | None:
     entry: Final = _str_keyed(model)
     if entry is None:
         return None
+    explicit_id: Final = _explicit_config_model_id(entry)
+    if explicit_id is not None:
+        return str(explicit_id)
     model_name: Final = entry.get("model_name")
     litellm_params: Final = _str_keyed(entry.get("litellm_params"))
     if not isinstance(model_name, str) or litellm_params is None:
@@ -10095,8 +10098,8 @@ async def initialize_from_worker_config(
 ) -> None:
     supported: Final = MappingProxyType({k: v for k, v in worker_config.items() if k not in LEGACY_WORKER_CONFIG_KEYS})
     await initialize(**supported, attach_coordination_redis=attach_coordination_redis)
-    if "api_version" in worker_config:
-        os.environ.setdefault("AZURE_API_VERSION", litellm.AZURE_DEFAULT_API_VERSION)
+    if "api_version" in worker_config and not os.environ.get("AZURE_API_VERSION"):
+        os.environ["AZURE_API_VERSION"] = litellm.AZURE_DEFAULT_API_VERSION
 
 
 async def initialize(

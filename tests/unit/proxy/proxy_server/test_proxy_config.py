@@ -325,6 +325,36 @@ async def test_config_models_sharing_params_under_explicit_ids_all_survive_the_d
     assert sorted(router.registry().names(kind="ids")) == ["azure-east", "azure-west"]
 
 
+@pytest.mark.asyncio
+async def test_a_complexity_router_with_a_routing_plugin_survives_the_db_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "db_sync_routing_plugin.py").write_text(
+        "class _Plugin:\n    async def run(self, context):\n        return context\n\nplugin = _Plugin()\n"
+    )
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n"
+        "  - model_name: gpt-4o-mini\n"
+        "    litellm_params:\n"
+        "      model: openai/gpt-4o-mini\n"
+        "      api_key: k\n"
+        "  - model_name: smart-router\n"
+        "    litellm_params:\n"
+        "      model: auto_router/complexity_router\n"
+        "      complexity_router_config:\n"
+        "        tiers: {SIMPLE: gpt-4o-mini}\n"
+        "        plugins: [db_sync_routing_plugin.plugin]\n"
+    )
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    served: Final = frozenset(router.registry().names(kind="ids"))
+    assert len(router.registry().names("smart-router", kind="ids")) == 1
+
+    await proxy_config._delete_deployment(db_models=[])
+
+    assert frozenset(router.registry().names(kind="ids")) == served
+
+
 from tests._master_key import MASTER_KEY
 
 
