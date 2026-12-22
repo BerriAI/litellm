@@ -128,7 +128,8 @@ class BaseRerankConfig(ABC):
 
         input_cost_per_token: Final = model_info.get("input_cost_per_token")
         input_tokens: Final = billed_units.get("input_tokens")
-        if input_cost_per_token is None or input_tokens is None:
+        billed_tokens: Final = input_tokens if input_tokens is not None else billed_units.get("total_tokens")
+        if input_cost_per_token is None or billed_tokens is None:
             return 0.0, 0.0
 
-        return input_cost_per_token * input_tokens, 0.0
+        return input_cost_per_token * billed_tokens, 0.0

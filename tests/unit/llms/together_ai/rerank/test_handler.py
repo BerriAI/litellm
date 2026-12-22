@@ -69,6 +69,28 @@ async def test_async_rerank_returns_the_upstream_ranking(rerank_route: respx.Rou
     _assert_is_the_reranking(await _rerank(is_async=True), rerank_route)
 
 
+async def test_token_priced_rerank_bills_the_total_tokens_together_reports(rerank_route: respx.Route):
+    rerank_route.mock(return_value=httpx.Response(200, json=RERANKED))
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": "reranker",
+                "litellm_params": {
+                    "model": "together_ai/my-org/dedicated-reranker",
+                    "api_key": "<API_KEY>",
+                    "api_base": API_BASE,
+                    "input_cost_per_token": 0.001,
+                },
+                "model_info": {"id": "together-reranker"},
+            }
+        ]
+    )
+
+    response = await router.arerank(model="reranker", query="capital of france", documents=["Berlin", "Paris"])
+
+    assert response._hidden_params["response_cost"] == pytest.approx(7 * 0.001)
+
+
 @pytest.mark.parametrize("payload", NON_OBJECT_BODIES)
 def test_rerank_rejects_non_object_bodies(rerank_route: respx.Route, payload: object):
     rerank_route.mock(return_value=httpx.Response(200, json=payload))
