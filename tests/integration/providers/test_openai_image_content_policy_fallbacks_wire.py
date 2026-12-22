@@ -78,7 +78,9 @@ def _blocked_then_image_for(provider: _Provider) -> Callable[[Request], Reply]:
 
 
 @_PROVIDERS
-def test_moderation_blocked_image_prompt_triggers_content_policy_fallback(gateway: Gateway, provider: _Provider) -> None:
+def test_moderation_blocked_image_prompt_triggers_content_policy_fallback(
+    gateway: Gateway, provider: _Provider
+) -> None:
     with wire_server(_blocked_then_image_for(provider)) as wire, gateway.scenario() as scenario:
         blocked: Final = scenario.model(model=provider.model, api_base=f"{wire.url}/blocked", **provider.parameters)
         fallback: Final = scenario.model(model=provider.model, api_base=f"{wire.url}/fallback", **provider.parameters)
@@ -96,6 +98,28 @@ def test_moderation_blocked_image_prompt_triggers_content_policy_fallback(gatewa
         assert [request.target for request in wire.drain()] == [
             provider.target("blocked", provider.model, "images/generations"),
             provider.target("fallback", provider.model, "images/generations"),
+        ]
+
+
+def _provider_error_fields(body: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    error: Final = body["error"]
+    assert isinstance(error, dict)
+    return {name: value for name, value in error.items() if name not in {"message", "type", "param"}}
+
+
+@_PROVIDERS
+def test_moderation_blocked_image_prompt_without_a_fallback_keeps_the_provider_error_fields(
+    gateway: Gateway, provider: _Provider
+) -> None:
+    with wire_server(_blocked_then_image_for(provider)) as wire, gateway.scenario() as scenario:
+        blocked: Final = scenario.model(model=provider.model, api_base=f"{wire.url}/blocked", **provider.parameters)
+        response: Final = gateway.request(
+            "POST", "/v1/images/generations", {"model": blocked, "prompt": "a transparent lighthouse at dawn"}
+        )
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["provider_specific_fields"] == _provider_error_fields(provider.blocked_body)
+        assert [request.target for request in wire.drain()] == [
+            provider.target("blocked", provider.model, "images/generations")
         ]
 
 

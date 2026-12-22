@@ -2398,10 +2398,17 @@ def _map_azure_exception(
             litellm_debug_info=extra_information,
             response=response,
         )
-    elif (
-        azure_error_code == "content_policy_violation"
-        or ExceptionCheckers.is_azure_content_policy_violation_error(error_str)
-        or _image_moderation_blocked(original_exception, response, custom_llm_provider, request_kwargs)
+    elif _image_moderation_blocked(original_exception, response, custom_llm_provider, request_kwargs):
+        raise ContentPolicyViolationError(
+            message=f"AzureException - {message}",
+            llm_provider="azure",
+            model=model,
+            litellm_debug_info=extra_information,
+            response=response,
+            body=getattr(original_exception, "body", None),
+        )
+    elif azure_error_code == "content_policy_violation" or ExceptionCheckers.is_azure_content_policy_violation_error(
+        error_str
     ):
         from litellm.llms.azure.exception_mapping import (
             AzureOpenAIExceptionMapping,
