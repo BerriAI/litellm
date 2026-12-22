@@ -3,6 +3,7 @@ from contextlib import suppress
 from typing import Final, Protocol
 
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, VLLM_CHOICE_FIELDS
+from litellm.exceptions import MidStreamFallbackError
 from litellm.litellm_core_utils.core_helpers import (
     decoded_json_object,
     json_contains,
@@ -11,6 +12,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.hidden_params import recorded_model_prefix, set_hidden_param
 from litellm.litellm_core_utils.stream_usage_chunks import is_injected_stream_usage_artifact
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.custom_httpx.stream_close import (
     AsyncStreamCloser,
     SupportsAclose,
@@ -22,6 +24,11 @@ from litellm.types.utils import Choices, ModelResponse, ModelResponseStream, Tex
 
 class _SupportsGet(Protocol):
     def get(self, key: str, /) -> object: ...
+
+
+class _CollectsChunks(Protocol):
+    @property
+    def chunks(self) -> list[ModelResponseStream]: ...  # mutable-ok: the wrapped stream appends as it reads
 
 
 class _StreamHolder(Protocol):
@@ -45,6 +52,12 @@ def _text_choice(chat_choice: object) -> TextChoices:
     return text_choices
 
 
+def text_stream_error(error: Exception) -> Exception:
+    if not isinstance(error, MidStreamFallbackError) or error.llm_provider != "text-completion-openai":
+        return error
+    return BaseLLMException(status_code=error.status_code, message=str(error))
+
+
 class TextCompletionStreamWrapper:
     def __init__(
         self,
@@ -53,6 +66,7 @@ class TextCompletionStreamWrapper:
         stream_options: Mapping[str, object] | None = None,
         custom_llm_provider: str | None = None,
         usage_injected_by_proxy: bool = False,
+        source_stream: _CollectsChunks | None = None,
     ):
         self.completion_stream = completion_stream
         self.model = model
@@ -67,6 +81,10 @@ class TextCompletionStreamWrapper:
         self.on_close: Callable[[], None] | None = None
         self.on_aclose: Callable[[], Awaitable[None]] | None = None
         self._closer: Final = AsyncStreamCloser()
+        self.source_stream: Final = source_stream
+        self.chunks: Final[list[ModelResponseStream]] = (  # mutable-ok: read back to bill a stream the client left
+            [] if source_stream is None else source_stream.chunks
+        )
 
     def set_close_callback(self, callback: Callable[[], None]) -> None:
         self.on_close = callback
@@ -166,7 +184,7 @@ class TextCompletionStreamWrapper:
             raise exception_type(
                 model=self.model,
                 custom_llm_provider=self.custom_llm_provider or "",
-                original_exception=e,
+                original_exception=text_stream_error(e),
                 completion_kwargs={},
                 extra_kwargs={},
             )
@@ -179,8 +197,11 @@ class TextCompletionStreamWrapper:
             async for chunk in self.completion_stream:
                 if chunk == "None" or chunk is None:
                     raise Exception
-                if isinstance(chunk, ModelResponseStream) and self._is_injected_usage_artifact(chunk):
-                    continue
+                if isinstance(chunk, ModelResponseStream):
+                    if self.source_stream is None:
+                        self.chunks.append(chunk)
+                    if self._is_injected_usage_artifact(chunk):
+                        continue
                 return self.convert_to_text_completion_object(chunk=chunk)
             raise StopIteration
         except (StopIteration, StopAsyncIteration):
