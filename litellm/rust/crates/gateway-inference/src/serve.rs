@@ -10,6 +10,8 @@ use axum::{
     http::{HeaderMap, header::USER_AGENT, request::Parts},
     response::Response,
 };
+use futures_util::future::BoxFuture;
+use litellm_call_scope::spawn_in_call;
 use litellm_core_utils::get_llm_provider_logic::LlmProviders;
 use litellm_gateway_auth::Authenticated;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
@@ -101,6 +103,14 @@ pub(crate) trait Endpoint: RouteAttempt {
 
     /// The output that served the call as the response the client reads.
     fn render(output: Self::Output, reported: ReportedModel<'_>) -> Result<Response, Error>;
+}
+
+/// Runs `answer`, a call answered whole, to its end even when its client leaves first, as the proxy
+/// does, so what the provider bills for it is still logged and charged.
+pub(crate) async fn to_its_end(answer: BoxFuture<'static, Response>) -> Response {
+    spawn_in_call(answer)
+        .await
+        .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
 }
 
 /// Serves `body` as one call of the route `build` makes of it. A body that could not be read is
