@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import datetime
 import errno
@@ -10,6 +11,7 @@ import socket
 import ssl
 import struct
 import threading
+import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -49,7 +51,7 @@ from litellm.rust_bridge._rust import StsFailure
 from litellm.rust_bridge.host import callbacks_legacy_python
 from litellm.rust_bridge.host.routes import messages as messages_host
 from litellm.rust_bridge.host.routes.messages import response
-from litellm.types.utils import ModelResponse, Usage
+from litellm.types.utils import CredentialItem, ModelResponse, Usage
 
 
 def test_response_is_a_detached_public_messages_dict() -> None:
@@ -4513,6 +4515,60 @@ def test_a_bedrock_call_is_priced_as_the_model_id_it_invokes(model: str) -> None
             model="claude-sonnet-5-5", usage=Usage(prompt_tokens=1000, completion_tokens=1000, total_tokens=2000)
         )
     ) == pytest.approx(1000 * (price["input_cost_per_token"] + price["output_cost_per_token"]))
+
+
+def _profile_readable_only_with(access_key_id: str) -> tuple[httpx.MockTransport, Sequence[str]]:
+    lookups: Final[list[str]] = []  # mutable-ok: the control plane records each lookup the test counts
+
+    def control_plane(request: httpx.Request) -> httpx.Response:
+        lookups.append(request.url.raw_path.decode())
+        if f"Credential={access_key_id}/" not in request.headers["authorization"]:
+            return httpx.Response(403, json={"message": "not authorized"}, request=request)
+        return httpx.Response(
+            200,
+            json={
+                "models": [{"modelArn": "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-haiku-5-5"}],
+                "type": "APPLICATION",
+            },
+            request=request,
+        )
+
+    return httpx.MockTransport(control_plane), lookups
+
+
+def test_a_profile_looked_up_with_a_named_credential_prices_the_messages_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    arn: Final = f"arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/{uuid.uuid4().hex[:12]}"
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="bedrock-profile-reader",
+                credential_values={"aws_access_key_id": "named-key-id", "aws_secret_access_key": "test-secret"},
+                credential_info={},
+            )
+        ],
+    )
+    transport, lookups = _profile_readable_only_with("named-key-id")
+    logger: Final = _priced_logger({})
+    request: Final = {
+        **_CALL,
+        "model": f"bedrock/invoke/anthropic/{arn}",
+        "aws_region_name": "us-east-1",
+        "litellm_credential_name": "bedrock-profile-reader",
+        "client": HTTPHandler(client=httpx.Client(transport=transport)),
+        "litellm_logging_obj": logger,
+    }
+
+    lookup: Final = messages_host.profile_lookup(request)
+    assert lookup is not None
+    looked_up: Final = asyncio.run(lookup)
+    pricing: Final = messages_host.settings({"litellm_logging_obj": logger}, request)["pricing"]
+
+    assert looked_up is not None
+    assert isinstance(pricing, dict)
+    assert pricing["base_model"] == looked_up
+    assert len(lookups) == 1
 
 
 def test_settings_leave_pricing_to_python_for_an_invoked_bedrock_model_id() -> None:

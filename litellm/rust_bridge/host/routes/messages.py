@@ -128,7 +128,7 @@ from litellm.llms.anthropic.wif import get_anthropic_wif_token
 from litellm.llms.base_llm.anthropic_messages.transformation import BaseAnthropicMessagesConfig
 from litellm.llms.base_llm.auth.provider_oauth import provider_oauth_token
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
-from litellm.llms.bedrock.chat.inference_profile_pricing import request_profile_pricing
+from litellm.llms.bedrock.chat.inference_profile_pricing import ApplicationProfilePricing, request_profile_pricing
 from litellm.llms.bedrock.common_utils import (
     bedrock_capability_model,
     bedrock_price_region,
@@ -1786,7 +1786,7 @@ def _with_named_credential(request: Mapping[str, object]) -> Mapping[str, object
 
 
 def profile_lookup(request: Mapping[str, object]) -> Coroutine[object, object, str | None] | None:
-    return None if runs_pre_request_hooks() else _profile_lookup(_with_named_credential(request))
+    return None if runs_pre_request_hooks() else _profile_lookup(request)
 
 
 def _profile_lookup(request: Mapping[str, object]) -> Coroutine[object, object, str | None] | None:
@@ -1796,12 +1796,16 @@ def _profile_lookup(request: Mapping[str, object]) -> Coroutine[object, object, 
         or _configured_base_model(request) is not None
     ):
         return None
-    pricing: Final = request_profile_pricing(str(request["model"]), _resolved_provider(request), request)
+    pricing: Final = _profile_pricing(request)
     return None if pricing is None else pricing.amodel_id()
 
 
+def _profile_pricing(request: Mapping[str, object]) -> ApplicationProfilePricing | None:
+    return request_profile_pricing(str(request["model"]), _resolved_provider(request), _with_named_credential(request))
+
+
 def _profile_model(request: Mapping[str, object], logger: LiteLLMLoggingObj) -> str | None:
-    pricing: Final = request_profile_pricing(str(request["model"]), _resolved_provider(request), request)
+    pricing: Final = _profile_pricing(request)
     model_id: Final = None if pricing is None else pricing.settled_model_id()
     if model_id is not None:
         logger.price_as_base_model(model_id)
