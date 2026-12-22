@@ -4,7 +4,7 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import TracebackType
-from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, cast
+from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
 
 from fastapi import HTTPException
 from pydantic import ConfigDict, TypeAdapter
@@ -38,6 +38,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (  # noqa: F401  # 
     get_salt_key,
 )
 from litellm.proxy.common_utils.fips import fips_mode_active
+from litellm.proxy.db.master_key_migration import reencrypted_json
 from litellm.proxy.mcp_server.oauth_identity_binding import (
     RefreshTokenPresented,
     credential_binding_matches,
@@ -1710,17 +1711,16 @@ def _reencrypt_mcp_credentials_blob(
     credentials: "str | Mapping[str, object] | None", new_master_key: str
 ) -> str | None:
     """Decrypt an at-rest MCP credentials blob with the current key and re-encrypt it under
-    new_master_key, returning the serialized blob or None when there is nothing to rotate. Shared by
+    new_master_key, returning the serialized blob or None when there is nothing to rotate. A value
+    that does not decrypt under the current key is kept as stored. Shared by
     every table that stores an encrypted MCP credentials blob so a master-key rotation covers them
     uniformly and cannot silently skip one."""
     if not credentials:
         return None
-    from litellm.litellm_core_utils.safe_json_dumps import safe_dumps  # noqa: PLC0415  # avoids circular import
-
-    creds_dict: Final = _credentials_blob_to_mutable_dict(credentials)
-    decrypted: Final = decrypt_credentials(credentials=cast(MCPCredentials, creds_dict))
-    encrypted: Final = encrypt_credentials(credentials=decrypted, encryption_key=new_master_key)
-    return safe_dumps(encrypted)
+    current_key: Final = get_salt_key()
+    if current_key is None:
+        return None
+    return reencrypted_json(credentials, from_key=current_key, to_key=new_master_key)
 
 
 async def rotate_mcp_server_credentials_master_key(prisma_client: PrismaClient, touched_by: str, new_master_key: str):

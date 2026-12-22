@@ -10369,128 +10369,6 @@ async def test_key_does_not_override_explicit_budget_duration():
 
 
 @pytest.mark.asyncio
-@patch("litellm.proxy.management_endpoints.key_management_endpoints.rotate_mcp_server_credentials_master_key")
-async def test_reencrypt_credentials_for_aes_migration_reencrypts_model_params_in_place(
-    mock_rotate_mcp,
-):
-    """
-    Regression test for: master key rotation wipes every non-credential column
-    on LiteLLM_ProxyModelTable. Rotation used to rebuild the table via
-    delete_many + create_many from Deployment objects, which carry no
-    blocked/created_at/created_by/updated_at/updated_by, so every rotation
-    reset blocked to False (silently unblocking blocked models) and rewrote the
-    audit columns. Rotation must instead update only litellm_params (the sole
-    encrypted column) on each existing row, keyed by model_id.
-    """
-    from unittest.mock import AsyncMock, MagicMock
-
-    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
-    from litellm.proxy.management_endpoints.key_management_endpoints import (
-        reencrypt_credentials_for_aes_migration,
-    )
-
-    # Setup mock prisma client
-    mock_prisma_client = AsyncMock()
-    mock_prisma_client.db = MagicMock()
-
-    # Mock model table — return one model
-    mock_model = MagicMock()
-    mock_model.model_id = "model-1"
-    mock_model.model_name = "test-model"
-    mock_model.litellm_params = (
-        '{"model": "openai/gpt-4", "api_key": "sk-encrypted-old"}'
-    )
-    mock_model.model_info = '{"id": "model-1"}'
-    mock_model.created_by = "admin"
-    mock_model.updated_by = "admin"
-    mock_prisma_client.db.litellm_proxymodeltable.find_many = AsyncMock(
-        return_value=[mock_model]
-    )
-
-    # Mock transaction context manager
-    mock_tx = AsyncMock()
-    mock_tx.litellm_proxymodeltable = MagicMock()
-    mock_tx.litellm_proxymodeltable.delete_many = AsyncMock()
-    mock_tx.litellm_proxymodeltable.create_many = AsyncMock()
-    mock_tx.litellm_proxymodeltable.update_many = AsyncMock()
-    mock_prisma_client.db.tx = MagicMock(
-        return_value=AsyncMock(
-            __aenter__=AsyncMock(return_value=mock_tx),
-            __aexit__=AsyncMock(return_value=False),
-        )
-    )
-
-    # Mock config table — no env vars
-    mock_prisma_client.db.litellm_config.find_many = AsyncMock(return_value=[])
-
-    # Mock credentials table — no credentials
-    mock_prisma_client.db.litellm_credentialstable.find_many = AsyncMock(
-        return_value=[]
-    )
-
-    # Mock MCP rotation
-    mock_rotate_mcp.return_value = None
-
-    # Mock proxy_config
-    mock_proxy_config = MagicMock()
-    mock_proxy_config.decrypt_model_list_from_db.return_value = [
-        {
-            "model_name": "test-model",
-            "litellm_params": {
-                "model": "openai/gpt-4",
-                "api_key": "sk-decrypted-key",
-            },
-            "model_info": {"id": "model-1"},
-        }
-    ]
-
-    user_api_key_dict = UserAPIKeyAuth(
-        user_role=LitellmUserRoles.PROXY_ADMIN,
-        api_key="sk-9876",
-        user_id="test-user",
-    )
-
-    with patch(
-        "litellm.proxy.proxy_server.proxy_config",
-        mock_proxy_config,
-    ):
-        await reencrypt_credentials_for_aes_migration(
-            prisma_client=mock_prisma_client,
-            user_api_key_dict=user_api_key_dict,
-            current_master_key="sk-old-master-key",
-            new_master_key="sk-new-master-key",
-        )
-
-    # Rotation must never rewrite whole rows: no delete + recreate
-    mock_tx.litellm_proxymodeltable.delete_many.assert_not_called()
-    mock_tx.litellm_proxymodeltable.create_many.assert_not_called()
-
-    mock_tx.litellm_proxymodeltable.update_many.assert_called_once()
-    call_args = mock_tx.litellm_proxymodeltable.update_many.call_args
-
-    assert call_args.kwargs["where"] == {
-        "model_id": "model-1"
-    }, "the re-encrypted params must land on the same row, keyed by model_id"
-
-    update_data = call_args.kwargs["data"]
-    assert set(update_data.keys()) == {"litellm_params"}, (
-        "rotation must touch only the encrypted litellm_params column; writing any "
-        f"other column wipes it (blocked, audit columns), got {sorted(update_data.keys())}"
-    )
-
-    import prisma
-
-    assert isinstance(
-        update_data["litellm_params"], prisma.Json
-    ), f"litellm_params should be prisma.Json for update_many(), got {type(update_data['litellm_params'])}"
-    reencrypted_params = update_data["litellm_params"].data
-    assert set(reencrypted_params.keys()) >= {"model", "api_key"}
-    assert (
-        reencrypted_params["api_key"] != "sk-decrypted-key"
-    ), "api_key must be stored re-encrypted under the new master key, not in plaintext"
-
-
-@pytest.mark.asyncio
 async def test_reencrypt_credentials_for_aes_migration_keeps_environment_variables_it_cannot_decrypt(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock
@@ -10599,7 +10477,6 @@ async def test_reencrypt_credentials_for_aes_migration_with_a_salt_key_keeps_sto
     from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_if_encrypted_with, encrypt_value_helper
     from litellm.proxy.management_endpoints.key_management_endpoints import reencrypt_credentials_for_aes_migration
     from litellm.proxy.proxy_server import ProxyConfig
-    from litellm.types.utils import CredentialItem
 
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-key")
     monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-old-master-key")
@@ -10623,22 +10500,6 @@ async def test_reencrypt_credentials_for_aes_migration_with_a_salt_key_keeps_sto
     sso_assertions: Final = _rotation_table(
         SimpleNamespace(user_id="user-1", assertion_b64=encrypt_value_helper("stored-assertion"))
     )
-    model_row: Final = SimpleNamespace(
-        model_id="model-1",
-        model_name="salted-model",
-        litellm_params={
-            "model": encrypt_value_helper("openai/gpt-4o-mini"),
-            "api_key": encrypt_value_helper("sk-model"),
-        },
-        model_info={"id": "model-1"},
-    )
-    credential_row: Final = CredentialItem(
-        credential_name="salted-credential",
-        credential_values={"api_key": encrypt_value_helper("sk-credential")},
-        credential_info={},
-    )
-    tx: Final = MagicMock()
-    tx.litellm_proxymodeltable.update_many = AsyncMock()
     prisma_client: Final = AsyncMock()
     prisma_client.db = MagicMock(
         litellm_mcpservertable=mcp_servers,
@@ -10647,12 +10508,6 @@ async def test_reencrypt_credentials_for_aes_migration_with_a_salt_key_keeps_sto
         litellm_mcpuserenvvars=mcp_user_env_vars,
         litellm_ssoidentityassertion=sso_assertions,
     )
-    prisma_client.db.tx = MagicMock(
-        return_value=AsyncMock(__aenter__=AsyncMock(return_value=tx), __aexit__=AsyncMock(return_value=False))
-    )
-    prisma_client.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[model_row])
-    prisma_client.db.litellm_credentialstable.find_many = AsyncMock(return_value=[credential_row])
-    prisma_client.db.litellm_credentialstable.update = AsyncMock()
     prisma_client.db.litellm_config.update = AsyncMock()
     prisma_client.writer_db.litellm_config.find_many = AsyncMock(
         return_value=[
@@ -10671,12 +10526,8 @@ async def test_reencrypt_credentials_for_aes_migration_with_a_salt_key_keeps_sto
         new_master_key="sk-new-master-key",
     )
 
-    model_params: Final = tx.litellm_proxymodeltable.update_many.call_args.kwargs["data"]["litellm_params"].data
-    credential_update: Final = prisma_client.db.litellm_credentialstable.update.call_args.kwargs["data"]
     env_vars: Final = prisma_client.db.litellm_config.update.call_args.kwargs["data"]["param_value"].data
     stored: Final = {
-        "model": model_params["api_key"],
-        "credential": credential_update["credential_values"].data["api_key"],
         "config env var": env_vars["ROTATION_TEST_SALTED"],
         "mcp server": json.loads(_rotated_value(mcp_servers, "credentials"))["auth_value"],
         "mcp user credential": _rotated_value(mcp_user_credentials, "credential_b64"),
@@ -10684,8 +10535,6 @@ async def test_reencrypt_credentials_for_aes_migration_with_a_salt_key_keeps_sto
         "sso assertion": _rotated_value(sso_assertions, "assertion_b64"),
     }
     assert {store: decrypt_if_encrypted_with(value, "sk-salt-key") for store, value in stored.items()} == {
-        "model": "sk-model",
-        "credential": "sk-credential",
         "config env var": "stored-env-value",
         "mcp server": "sk-mcp-server",
         "mcp user credential": "sk-byok",

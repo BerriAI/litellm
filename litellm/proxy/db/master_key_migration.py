@@ -39,9 +39,11 @@ _AUTH_PROFILE_COLUMN: Final = _SecretColumn(
     "LiteLLM_MCPServerTable", "server_id", "additional_auth", in_lock_order=True
 )
 _CONFIG_COLUMN: Final = _SecretColumn("LiteLLM_Config", "param_name", "param_value")
+_MODEL_PARAMS_COLUMN: Final = _SecretColumn("LiteLLM_ProxyModelTable", "model_id", "litellm_params")
+_CREDENTIAL_VALUES_COLUMN: Final = _SecretColumn("LiteLLM_CredentialsTable", "credential_id", "credential_values")
 _SECRET_COLUMNS: Final = (
-    _SecretColumn("LiteLLM_ProxyModelTable", "model_id", "litellm_params"),
-    _SecretColumn("LiteLLM_CredentialsTable", "credential_id", "credential_values"),
+    _MODEL_PARAMS_COLUMN,
+    _CREDENTIAL_VALUES_COLUMN,
     _CONFIG_COLUMN,
     _SecretColumn("LiteLLM_GuardrailsTable", "guardrail_id", "litellm_params", only_rows_with_marked_ciphertexts=True),
     _SecretColumn("LiteLLM_SSOConfig", "id", "sso_settings"),
@@ -170,14 +172,35 @@ class ProfileRotation:
 async def reencrypt_auth_profile_secrets(
     database: SupportsRawQueries, *, from_key: str, to_key: str
 ) -> ProfileRotation:
-    if not await _has_auth_profile_column(database):
+    return await _reencrypt_column(database, _AUTH_PROFILE_COLUMN, _reencrypting(from_key, to_key))
+
+
+async def reencrypt_model_and_credential_secrets(
+    database: SupportsRawQueries, *, from_key: str, to_key: str
+) -> ProfileRotation:
+    replacement_for: Final = _reencrypting(from_key, to_key)
+    models: Final = await _reencrypt_column(database, _MODEL_PARAMS_COLUMN, replacement_for)
+    credentials: Final = await _reencrypt_column(database, _CREDENTIAL_VALUES_COLUMN, replacement_for)
+    return ProfileRotation(
+        rotated=models.rotated + credentials.rotated, conflicts=models.conflicts + credentials.conflicts
+    )
+
+
+def reencrypted_json(stored: object, *, from_key: str, to_key: str) -> str | None:
+    value: Final = (
+        _STORED_VALUE.validate_json(stored) if isinstance(stored, str) else _STORED_VALUE.validate_python(stored)
+    )
+    replaced, count = replace_ciphertexts(value, _reencrypting(from_key, to_key))
+    return json.dumps(replaced) if count else None
+
+
+async def _reencrypt_column(
+    database: SupportsRawQueries, column: _SecretColumn, reencrypted: ReplaceCiphertext
+) -> ProfileRotation:
+    if column not in await _secret_columns_in(database):
         return ProfileRotation(rotated=0, conflicts=0)
-    reencrypted: Final = _reencrypting(from_key, to_key)
     counts: Final = tuple(
-        [
-            await _reencrypt_row(database, _AUTH_PROFILE_COLUMN, row, reencrypted, None)
-            for row in await _rows_of(database, _AUTH_PROFILE_COLUMN)
-        ]
+        [await _reencrypt_row(database, column, row, reencrypted, None) for row in await _rows_of(database, column)]
     )
     return ProfileRotation(
         rotated=sum(count or 0 for count in counts), conflicts=sum(count is None for count in counts)

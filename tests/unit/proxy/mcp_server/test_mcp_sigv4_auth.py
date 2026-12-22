@@ -950,20 +950,27 @@ class TestRotateCredentials:
     """Test rotate_mcp_server_credentials_master_key decrypts before re-encrypting."""
 
     @pytest.mark.asyncio
-    async def test_rotation_decrypts_then_reencrypts(self):
+    async def test_rotation_decrypts_then_reencrypts(self, monkeypatch):
         """Key rotation should decrypt with old key then encrypt with new key."""
+        from litellm.proxy.common_utils.encrypt_decrypt_utils import (
+            decrypt_if_encrypted_with,
+            encrypt_value_helper,
+        )
         from litellm.proxy.mcp_server.db import (
             rotate_mcp_server_credentials_master_key,
         )
 
+        monkeypatch.setenv("LITELLM_SALT_KEY", "old-key")
         server = MagicMock()
         server.server_id = "srv-1"
         server.credentials = {
-            "aws_access_key_id": "enc_old:AKI",
-            "aws_secret_access_key": "enc_old:SAK",
+            "aws_access_key_id": encrypt_value_helper("AKI"),
+            "aws_secret_access_key": encrypt_value_helper("SAK"),
             "aws_region_name": "us-east-1",
         }
         server.env_vars = None
+        server.static_headers = None
+        server.env = None
 
         mock_prisma = MagicMock()
         mock_prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[server])
@@ -971,30 +978,14 @@ class TestRotateCredentials:
         mock_prisma.db.litellm_mcpservertable.update = AsyncMock()
         mock_prisma.db.litellm_mcpserveroauthclient.find_many = AsyncMock(return_value=[])
 
-        with (
-            patch(
-                "litellm.proxy.mcp_server.db.get_salt_key",
-                return_value="old-key",
-            ),
-            patch(
-                "litellm.proxy.mcp_server.db.decrypt_value_helper",
-                side_effect=lambda value, key, exception_type="error", return_original_value=False: value.replace(
-                    "enc_old:", ""
-                ),
-            ),
-            patch(
-                "litellm.proxy.mcp_server.db.encrypt_value_helper",
-                side_effect=lambda value, new_encryption_key: f"enc_new:{value}",
-            ),
-        ):
-            await rotate_mcp_server_credentials_master_key(mock_prisma, "admin", "new-key")
+        await rotate_mcp_server_credentials_master_key(mock_prisma, "admin", "new-key")
 
         update_call = mock_prisma.db.litellm_mcpservertable.update
         assert update_call.called
         stored_creds = json.loads(update_call.call_args[1]["data"]["credentials"])
         # Should be decrypted from old, then encrypted with new
-        assert stored_creds["aws_access_key_id"] == "enc_new:AKI"
-        assert stored_creds["aws_secret_access_key"] == "enc_new:SAK"
+        assert decrypt_if_encrypted_with(stored_creds["aws_access_key_id"], "new-key") == "AKI"
+        assert decrypt_if_encrypted_with(stored_creds["aws_secret_access_key"], "new-key") == "SAK"
         # Non-secret fields should pass through unchanged
         assert stored_creds["aws_region_name"] == "us-east-1"
 

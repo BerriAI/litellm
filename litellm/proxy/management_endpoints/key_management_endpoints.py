@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from itertools import chain, groupby
-from types import MappingProxyType, TracebackType
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -76,7 +76,6 @@ from litellm.litellm_core_utils.duration_parser import (
     normalize_budget_window_start,
 )
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
-from litellm.models.credentials import CredentialItem
 from litellm.models.project import LiteLLM_ProjectTable
 from litellm.proxy._types import *
 from litellm.proxy._types import Litellm_EntityType, LiteLLM_VerificationToken, hash_token
@@ -137,7 +136,11 @@ from litellm.proxy.common_utils.timezone_utils import (
     keeps_budget_reset,
 )
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET, UserApiKeyCache
-from litellm.proxy.db.master_key_migration import reencrypt_auth_profile_secrets, reencrypt_stored_values
+from litellm.proxy.db.master_key_migration import (
+    reencrypt_auth_profile_secrets,
+    reencrypt_model_and_credential_secrets,
+    reencrypt_stored_values,
+)
 from litellm.proxy.guardrails.guardrail_helpers import validate_guardrail_names
 from litellm.proxy.hooks.key_management_event_hooks import KeyManagementEventHooks
 from litellm.proxy.hooks.model_max_budget_limiter import build_model_max_budget_usage
@@ -175,7 +178,7 @@ from litellm.proxy.management_endpoints.key_budget_change import (
 )
 from litellm.proxy.management_endpoints.model_management_endpoints import (  # noqa: F401  # legacy module exports
     _add_model_to_db,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
-    add_model_to_db,
+    add_model_to_db,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
 )
 from litellm.proxy.management_endpoints.router_weights import validate_router_settings_weights
 from litellm.proxy.management_endpoints.team_admin_field_permissions import (
@@ -250,8 +253,6 @@ from litellm.repositories.budget_limits_repository import (
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.config_repository import ConfigParam, ConfigRepository
-from litellm.repositories.credentials_repository import CredentialsRepository
-from litellm.repositories.model_repository import ModelRepository
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import (
@@ -290,7 +291,6 @@ from litellm.types.proxy.management_endpoints.key_management_endpoints import (
     SuccessfulKeyUpdate,
 )
 from litellm.types.proxy.management_endpoints.ui_sso import LiteLLM_UpperboundKeyGenerateParams
-from litellm.types.router import Deployment
 from litellm.types.utils import (
     BudgetConfig,
     PersonalUIKeyGenerationConfig,
@@ -321,31 +321,6 @@ class _UserRowLike(Protocol):
     def model_dump(self) -> Mapping[str, object]: ...
 
     def dict(self) -> Mapping[str, object]: ...
-
-
-class _TxTables(Protocol):
-    @property
-    def litellm_proxymodeltable(self) -> TableActions[object]: ...
-
-
-class _ModelReencryptTransaction(Protocol):
-    async def __aenter__(self) -> _TxTables: ...
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_value: BaseException | None,
-        traceback: TracebackType | None,
-        /,
-    ) -> None: ...
-
-
-class _ModelParamsUpdate(TypedDict):
-    litellm_params: ReadOnly["prisma.Json"]
-
-
-class _ModelRowWhere(TypedDict):
-    model_id: ReadOnly[str]
 
 
 class _KeyUpdateResult(TypedDict):
@@ -461,16 +436,6 @@ def _deleted_verification_token_table(
 
 def _user_table(prisma_client: PrismaClient) -> TableActions[_UserRowLike]:
     return UserRepository(prisma_client).table
-
-
-def _credentials_table(prisma_client: PrismaClient) -> TableActions[CredentialItem]:
-    return cast(  # cast-ok: the rotation loop reads and rewrites these rows through CredentialItem names only
-        "TableActions[CredentialItem]", CredentialsRepository(prisma_client).table
-    )
-
-
-def _model_reencrypt_transaction(prisma_client: PrismaClient) -> _ModelReencryptTransaction:
-    return prisma_client.db.tx(timeout=timedelta(minutes=2))
 
 
 def _config_table(prisma_client: PrismaClient, *, use_writer: bool = False) -> _ConfigTableActions:
@@ -6994,40 +6959,18 @@ async def reencrypt_credentials_for_aes_migration(
     encryption_key: Final = os.environ.get(SALT_KEY_ENV_VAR, new_master_key)
     stored_key: Final = os.environ.get(SALT_KEY_ENV_VAR, current_master_key)
     try:
-        models: list[object] | None = (
-            cast(  # cast-ok: find_many returns a real list, which TableActions widens to Sequence
-                "list[object]", await _prisma_table(ModelRepository(prisma_client)).find_many()
+        async with prisma_client.writer_db.tx(timeout=timedelta(minutes=2)) as tx:
+            model_rotation: Final = await reencrypt_model_and_credential_secrets(
+                tx, from_key=stored_key, to_key=encryption_key
             )
-        )
-    except Exception:
-        models = None
-    # 2. process model table
-    if models:
-        decrypted_models: Final = proxy_config.decrypt_model_list_from_db(new_models=models)
-        verbose_proxy_logger.debug("ABLE TO DECRYPT MODELS - len(decrypted_models): %s", len(decrypted_models))
-        reencrypted_models: Final = tuple(
-            [
-                reencrypted
-                for model in decrypted_models
-                if (
-                    reencrypted := await add_model_to_db(
-                        model_params=Deployment(**model),
-                        user_api_key_dict=user_api_key_dict,
-                        prisma_client=prisma_client,
-                        new_encryption_key=encryption_key,
-                        should_create_model_in_db=False,
-                    )
-                )
-            ]
-        )
-        verbose_proxy_logger.debug("Re-encrypting litellm_params on %s model rows", len(reencrypted_models))
-        async with _model_reencrypt_transaction(prisma_client) as tx:
-            for reencrypted_model in reencrypted_models:
-                await tx.litellm_proxymodeltable.update_many(
-                    data=_ModelParamsUpdate(litellm_params=prisma.Json(reencrypted_model.litellm_params)),
-                    where=_ModelRowWhere(model_id=reencrypted_model.model_id),
-                )
+        verbose_proxy_logger.info("Re-encrypted %s model and credential secrets", model_rotation.rotated)
+        if model_rotation.conflicts:
+            verbose_proxy_logger.warning(
+                "Skipped %s models or credentials edited during re-encryption", model_rotation.conflicts
+            )
         await publish_config_change(redis_cache=coordination_redis_cache(), object_type="litellm_proxymodeltable")
+    except Exception as e:  # noqa: BLE001  # one store's failure must not abort the re-encryption
+        verbose_proxy_logger.warning("Failed to re-encrypt model credentials: %s", str(e))
     # 3. process config table
     try:
         config = await _config_table(prisma_client, use_writer=True).find_many()
@@ -7117,40 +7060,6 @@ async def reencrypt_credentials_for_aes_migration(
         await rotate_search_tools_master_key(prisma_client=prisma_client, new_master_key=encryption_key)
     except Exception as e:  # noqa: BLE001  # one store's failure must not abort the master-key rotation
         verbose_proxy_logger.warning("Failed to rotate search tool credentials: %s", str(e))
-
-    # 5. process credentials table
-    try:
-        credentials = await _credentials_table(prisma_client).find_many()
-    except Exception:
-        credentials = None
-    if credentials:
-        from litellm.proxy.credential_endpoints.endpoints import update_db_credential
-
-        for cred in credentials:
-            try:
-                decrypted_cred = proxy_config.decrypt_credentials(cred)
-                encrypted_cred = update_db_credential(
-                    db_credential=cred,
-                    updated_patch=decrypted_cred,
-                    new_encryption_key=encryption_key,
-                )
-                _cred_data = dict[str, object](_as_object_dict(encrypted_cred.model_dump(exclude_none=True)))
-                if "credential_values" in _cred_data:
-                    _cred_data["credential_values"] = prisma.Json(_cred_data["credential_values"])
-                if "credential_info" in _cred_data:
-                    _cred_data["credential_info"] = prisma.Json(_cred_data["credential_info"])
-                await _credentials_table(prisma_client).update(
-                    where={"credential_name": cred.credential_name},
-                    data={
-                        **_cred_data,
-                        "updated_by": user_api_key_dict.user_id,
-                    },
-                )
-            except Exception as e:
-                verbose_proxy_logger.error("Failed to re-encrypt credential %s: %s", cred.credential_name, e)
-                # Continue with next credential instead of failing entire rotation
-                continue
-        verbose_proxy_logger.debug("Successfully re-encrypted %s credentials with new master key", len(credentials))
 
 
 async def rotate_master_key(prisma_client: PrismaClient, current_master_key: str, new_master_key: str) -> None:
