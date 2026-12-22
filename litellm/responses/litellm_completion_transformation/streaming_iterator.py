@@ -1424,13 +1424,35 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             else:
                 raise StopAsyncIteration
 
+    def _queue_reasoning_item_added(self) -> None:
+        self._reasoning_active = True
+        if self._cached_reasoning_item_id is None:
+            self._cached_reasoning_item_id = mint_reasoning_item_id()
+        self._reasoning_item_id = self._cached_reasoning_item_id
+        self._pending_response_events.append(
+            OutputItemAddedEvent(
+                type=ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED,
+                output_index=self._reasoning_index(),
+                item=BaseLiteLLMOpenAIResponseObject(
+                    **{
+                        "id": self._cached_reasoning_item_id,
+                        "type": "reasoning",
+                        "status": "in_progress",
+                        "summary": None,
+                    }
+                ),
+            )
+        )
+
     def _ensure_output_item_for_chunk(self, chunk: ModelResponseStream) -> None:
         # Change: Never return a value, just enqueue output item events
-        if self.sent_output_item_added_event:
-            return
         if not chunk.choices:
             return
         delta: Final = chunk.choices[0].delta
+        if self.sent_output_item_added_event:
+            if _delta_opens_reasoning(delta) and not (self._reasoning_active or self._reasoning_done_emitted):
+                self._queue_reasoning_item_added()
+            return
         opens_on_finish: Final = chunk.choices[0].finish_reason is not None and self._compaction_summary is None
         if not opens_on_finish and not _delta_carries_output(delta):
             return
@@ -1439,25 +1461,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
 
         # Reasoning-first
         if _delta_opens_reasoning(delta):
-            self._reasoning_active = True
-            if self._cached_reasoning_item_id is None:
-                self._cached_reasoning_item_id = mint_reasoning_item_id()
-            self._reasoning_item_id = self._cached_reasoning_item_id
-
-            self._pending_response_events.append(
-                OutputItemAddedEvent(
-                    type=ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED,
-                    output_index=self._reasoning_index(),
-                    item=BaseLiteLLMOpenAIResponseObject(
-                        **{
-                            "id": self._cached_reasoning_item_id,
-                            "type": "reasoning",
-                            "status": "in_progress",
-                            "summary": None,
-                        }
-                    ),
-                )
-            )
+            self._queue_reasoning_item_added()
             return
 
         # Tool-first

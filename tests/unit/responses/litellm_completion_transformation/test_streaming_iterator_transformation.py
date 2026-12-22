@@ -1720,6 +1720,37 @@ async def test_tool_then_reasoning_then_text_gives_message_its_own_output_index(
     assert len(output_indexes_by_item_id) == len(set(output_indexes_by_item_id.values()))
 
 
+@pytest.mark.parametrize("first_chunk", [_chunk("Let me check."), _tool_call_chunk()], ids=["text", "tool_call"])
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_reasoning_that_starts_after_other_output_is_announced_and_closed(
+    first_chunk: ModelResponseStream, sync_mode: bool
+):
+    iterator: Final = _build_iterator(
+        [first_chunk, _reasoning_chunk("think"), _reasoning_chunk("ing"), _chunk("Hello"), _chunk("", "stop")]
+    )
+
+    events: Final = await _collect_events(iterator, sync_mode)
+
+    added: Final = [event for event in events if event.type == ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED]
+    assert [event.output_index for event in added] == list(range(len(added)))
+    reasoning_id: Final = next(event.item.id for event in added if event.item.type == "reasoning")
+    reasoning_events: Final = [
+        event
+        for event in events
+        if reasoning_id in (getattr(event, "item_id", None), getattr(getattr(event, "item", None), "id", None))
+    ]
+    assert [event.type for event in reasoning_events] == [
+        ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED,
+        ResponsesAPIStreamEvents.REASONING_SUMMARY_TEXT_DELTA,
+        ResponsesAPIStreamEvents.REASONING_SUMMARY_TEXT_DELTA,
+        ResponsesAPIStreamEvents.REASONING_SUMMARY_TEXT_DONE,
+        ResponsesAPIStreamEvents.REASONING_SUMMARY_PART_DONE,
+        ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE,
+    ]
+    assert reasoning_events[-1].item.summary == [{"type": "summary_text", "text": "thinking"}]
+
+
 @pytest.mark.parametrize("sync_mode", [True, False])
 @pytest.mark.asyncio
 async def test_reasoning_item_closes_before_a_tool_call_from_the_same_chunk_opens(sync_mode: bool):
