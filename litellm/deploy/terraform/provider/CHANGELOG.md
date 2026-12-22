@@ -18,6 +18,10 @@ longer signal it.
 
 - **team, key**: `litellm_team` budget, limit, and model attributes (`tpm_limit`, `rpm_limit`, `max_budget`, `soft_budget`, `budget_duration`, `budget_limits`, `models`, `team_member_budget`, `team_member_budget_duration`, `team_member_rpm_limit`, `team_member_tpm_limit`, `team_member_key_duration`, `team_member_model_max_budget`, `model_rpm_limit`, and `model_tpm_limit`) now inspect raw Terraform configuration so explicit `0` values are sent on create and update, omitted attributes preserve UI-managed values with no perpetual diff, and `clear_fields` explicitly clears listed attributes on `/team/update` and in state. `litellm_key` now uses the same raw-configuration check for numeric limits (`max_budget`, `soft_budget`, `tpm_limit`, `rpm_limit`, and `max_parallel_requests`) so explicit `0` values are sent.
 
+### Fixed
+
+- **team_member, team_member_add**: An omitted `max_budget_in_team` is no longer sent as `0`, which gave the member a $0 budget and failed every request with `Budget has been exceeded`. The provider now reads the raw configuration, so an omitted budget is left out of `/team/member_add` and `/team/member_update`, an explicit `0` is still sent, and removing the argument sends `null` to clear the member budget. Both resources gain a computed `max_budget_in_team_configured` attribute so that switching between omitted and `0` shows up as a change. Members created by an earlier provider version keep their $0 budget until `max_budget_in_team` is set or the member is recreated, because Terraform sees no change to apply
+
 ### Added
 
 - **mcp_server**: Support `extra_headers` and `allow_all_keys` on `litellm_mcp_server`. Both attributes are read back from the proxy for drift tracking and preserve stored proxy values when omitted across updates and provider upgrades. Set `extra_headers = []` to clear forwarded headers and `allow_all_keys = false` to disable global virtual-key access.
