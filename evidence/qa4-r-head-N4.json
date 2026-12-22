@@ -1,0 +1,1625 @@
+[
+ {
+  "case": "router-nolog",
+  "label": "complexity router, no-log, prompt hits a keyword rule",
+  "alias": "N4-router-nolog",
+  "mark": "pm5aa48a657cb64714",
+  "status": 200,
+  "call_id": "e7e31ef4-0478-4498-972b-90ae5efc9a76",
+  "answer": "I can't deploy to Kubernetes because I don't have access to your cluster, tools, or the ref ID, so please run the deployment through your CI/CD pipeline or kubectl and share any errors you get back.",
+  "err": null,
+  "secs": 1.51,
+  "extra": {},
+  "answer_needle": "CD pipeline or kubectl and sha",
+  "prometheus": {
+   "litellm_requests_metric_total": 1.0,
+   "litellm_spend_metric_total": 3.98e-05,
+   "litellm_total_tokens_metric_total": 122.0,
+   "litellm_input_tokens_metric_total": 53.0,
+   "litellm_output_tokens_metric_total": 69.0,
+   "litellm_deployment_success_responses_total": 1.0,
+   "litellm_deployment_total_requests_total": 1.0,
+   "litellm_proxy_total_requests_metric_total": 1.0
+  },
+  "jaeger": {
+   "trace": true,
+   "span_names": [
+    "POST /v1/chat/completions",
+    "auth /v1/chat/completions",
+    "chat haiku",
+    "postgres.select LiteLLM_Config",
+    "postgres.select LiteLLM_ModelAccessGroupBudgetTable",
+    "postgres.select LiteLLM_VerificationToken",
+    "redis.mget router_cooldowns",
+    "redis.pipeline router_cooldowns",
+    "route haiku",
+    "route smart-router"
+   ],
+   "input_tokens": [
+    53
+   ],
+   "prompt_in_trace": false,
+   "router_needles_in_trace": [],
+   "routing_attrs": {
+    "litellm.routing.cause": "literal_keyword_match",
+    "litellm.routing.conversation_continuing": false,
+    "litellm.routing.escalated": false,
+    "litellm.routing.routed_model": "haiku",
+    "litellm.routing.router_config_fingerprint": "201216ba7e17fd333665b3a75fd429abcccca3ca5c13f5ce20e080ab4e75f50f",
+    "litellm.routing.router_config_id": "a198182ca95f91024a24c5f75608d613411470d0eeee8808effd1f6c830ad40c",
+    "litellm.routing.router_model_name": "smart-router",
+    "litellm.routing.router_type": "complexity",
+    "litellm.routing.savings_baseline_deployment_id": "153758ccbefa16560339e1bc2da78b6832441b44d576453fb0b0ab5d201fa366",
+    "litellm.routing.savings_baseline_model": "anthropic/claude-haiku-5-5",
+    "litellm.routing.tier": "REASONING"
+   },
+   "answer_in_trace": false,
+   "needles_in_trace": []
+  },
+  "langfuse": {
+   "observations": 1,
+   "usage": [
+    {
+     "input": 53,
+     "output": 69,
+     "total": 122,
+     "cache_creation_input_tokens": 0,
+     "cache_read_input_tokens": 0
+    }
+   ],
+   "cost": [
+    3.98e-05
+   ],
+   "input": [
+    "{'messages': [{'role': 'user', 'content': 'redacted-by-litellm'}]}"
+   ],
+   "output": [
+    "{'content': 'redacted-by-litellm', 'role': 'assistant', 'tool_calls': None, 'fun"
+   ],
+   "prompt_in_langfuse": false,
+   "router_needles_in_langfuse": [],
+   "answer_in_langfuse": false,
+   "needles_in_langfuse": []
+  },
+  "spend_logs": {
+   "rows": 1,
+   "spend": [
+    3.98e-05
+   ],
+   "total_tokens": [
+    122
+   ],
+   "prompt_tokens": [
+    53
+   ],
+   "completion_tokens": [
+    69
+   ],
+   "routing_decision_keys": [
+    [
+     "cause",
+     "conversation_continuing",
+     "escalated",
+     "routed_model",
+     "router_config_fingerprint",
+     "router_config_id",
+     "router_model_name",
+     "router_type",
+     "savings_baseline_deployment_id",
+     "savings_baseline_model",
+     "tier",
+     "tier_litellm_params"
+    ]
+   ],
+   "router_needles_in_row": [],
+   "status": [
+    "success"
+   ],
+   "stored_no_log": [
+    null
+   ],
+   "messages": [
+    "{}"
+   ],
+   "response": [
+    "{}"
+   ],
+   "request": [
+    "{}"
+   ],
+   "guardrail_information": [
+    []
+   ],
+   "error_message": [
+    "None"
+   ],
+   "prompt_in_row": false,
+   "answer_in_row": false,
+   "needles_in_row": [],
+   "guard_word_in_row": false
+  },
+  "key_spend": 3.98e-05,
+  "callback": {
+   "events": [
+    "success"
+   ],
+   "prompt_tokens": [
+    53
+   ],
+   "response_cost": [
+    3.98e-05
+   ],
+   "slo_messages": [
+    "[{'role': 'user', 'content': 'redacted-by-litellm'}]"
+   ],
+   "slo_response": [
+    "{'id': 'chatcmpl-4c161cd6-bba2-47a2-89f1-5b2b1c0802f3', 'cre"
+   ],
+   "stored_body_no_log": [
+    true
+   ],
+   "prompt_in_callback": false,
+   "router_needles_in_callback": [],
+   "routing_decision": [
+    {
+     "router_model_name": "smart-router",
+     "router_type": "complexity",
+     "router_config_id": "a198182ca95f91024a24c5f75608d613411470d0eeee8808effd1f6c830ad40c",
+     "router_config_fingerprint": "201216ba7e17fd333665b3a75fd429abcccca3ca5c13f5ce20e080ab4e75f50f",
+     "routed_model": "haiku",
+     "cause": "literal_keyword_match",
+     "tier": "REASONING",
+     "escalated": false,
+     "conversation_continuing": false,
+     "savings_baseline_model": "anthropic/claude-haiku-5-5",
+     "savings_baseline_deployment_id": "153758ccbefa16560339e1bc2da78b6832441b44d576453fb0b0ab5d201fa366",
+     "tier_litellm_params": {
+      "max_tokens": 128000
+     }
+    }
+   ],
+   "answer_in_callback": false,
+   "needles_in_callback": []
+  }
+ },
+ {
+  "case": "router-redact-header",
+  "label": "complexity router, x-litellm-enable-message-redaction: true",
+  "alias": "N4-router-redact-header",
+  "mark": "pm4e2e784c87f4471e",
+  "status": 200,
+  "call_id": "a98ddc02-f1b0-400b-9109-aed6ee2f9066",
+  "answer": "I can't deploy to your Kubernetes cluster because I have no access to your infrastructure or tools, but you can run `kubectl apply -f` with your LiteLLM manifests or use your Helm chart, and I can help write or troubleshoot them.",
+  "err": null,
+  "secs": 0.93,
+  "extra": {},
+  "answer_needle": "t deploy to your Kubernetes cl",
+  "prometheus": {
+   "litellm_requests_metric_total": 1.0,
+   "litellm_spend_metric_total": 4.69e-05,
+   "litellm_total_tokens_metric_total": 137.0,
+   "litellm_input_tokens_metric_total": 54.0,
+   "litellm_output_tokens_metric_total": 83.0,
+   "litellm_deployment_success_responses_total": 1.0,
+   "litellm_deployment_total_requests_total": 1.0,
+   "litellm_proxy_total_requests_metric_total": 1.0
+  },
+  "jaeger": {
+   "trace": true,
+   "span_names": [
+    "POST /v1/chat/completions",
+    "auth /v1/chat/completions",
+    "chat haiku",
+    "postgres.select LiteLLM_VerificationToken",
+    "redis.mget router_cooldowns",
+    "redis.pipeline router_cooldowns",
+    "route haiku",
+    "route smart-router"
+   ],
+   "input_tokens": [
+    54
+   ],
+   "prompt_in_trace": false,
+   "router_needles_in_trace": [],
+   "routing_attrs": {
+    "litellm.routing.cause": "literal_keyword_match",
+    "litellm.routing.conversation_continuing": false,
+    "litellm.routing.escalated": false,
+    "litellm.routing.routed_model": "haiku",
+    "litellm.routing.router_config_fingerprint": "201216ba7e17fd333665b3a75fd429abcccca3ca5c13f5ce20e080ab4e75f50f",
+    "litellm.routing.router_config_id": "a198182ca95f91024a24c5f75608d613411470d0eeee8808effd1f6c830ad40c",
+    "litellm.routing.router_model_name": "smart-router",
+    "litellm.routing.router_type": "complexity",
+    "litellm.routing.savings_baseline_deployment_id": "153758ccbefa16560339e1bc2da78b6832441b44d576453fb0b0ab5d201fa366",
+    "litellm.routing.savings_baseline_model": "anthropic/claude-haiku-5-5",
+    "litellm.routing.tier": "REASONING"
+   },
+   "answer_in_trace": false,
+   "needles_in_trace": []
+  },
+  "langfuse": {
+   "observations": 1,
+   "usage": [
+    {
+     "input": 54,
+     "output": 83,
+     "total": 137,
+     "cache_creation_input_tokens": 0,
+     "cache_read_input_tokens": 0
+    }
+   ],
+   "cost": [
+    4.69e-05
+   ],
+   "input": [
+    "{'messages': [{'role': 'user', 'content': 'redacted-by-litellm'}]}"
+   ],
+   "output": [
+    "{'content': 'redacted-by-litellm', 'role': 'assistant', 'tool_calls': None, 'fun"
+   ],
+   "prompt_in_langfuse": false,
+   "router_needles_in_langfuse": [],
+   "answer_in_langfuse": false,
+   "needles_in_langfuse": []
+  },
+  "spend_logs": {
+   "rows": 1,
+   "spend": [
+    4.69e-05
+   ],
+   "total_tokens": [
+    137
+   ],
+   "prompt_tokens": [
+    54
+   ],
+   "completion_tokens": [
+    83
+   ],
+   "routing_decision_keys": [
+    [
+     "cause",
+     "conversation_continuing",
+     "escalated",
+     "routed_model",
+     "router_config_fingerprint",
+     "router_config_id",
+     "router_model_name",
+     "router_type",
+     "savings_baseline_deployment_id",
+     "savings_baseline_model",
+     "tier",
+     "tier_litellm_params"
+    ]
+   ],
+   "router_needles_in_row": [],
+   "status": [
+    "success"
+   ],
+   "stored_no_log": [
+    null
+   ],
+   "messages": [
+    "{}"
+   ],
+   "response": [
+    "{'id': 'chatcmpl-a663dafb-d965-4238-8e51-4d0ead2c15f7', 'model': 'smart-router',"
+   ],
+   "request": [
+    "{'input': '', 'model': 'smart-router', 'prompt': '', 'messages': [{'role': 'user"
+   ],
+   "guardrail_information": [
+    []
+   ],
+   "error_message": [
+    "None"
+   ],
+   "prompt_in_row": false,
+   "answer_in_row": false,
+   "needles_in_row": [],
+   "guard_word_in_row": false
+  },
+  "key_spend": 4.69e-05,
+  "callback": {
+   "events": [
+    "success"
+   ],
+   "prompt_tokens": [
+    54
+   ],
+   "response_cost": [
+    4.69e-05
+   ],
+   "slo_messages": [
+    "[{'role': 'user', 'content': 'redacted-by-litellm'}]"
+   ],
+   "slo_response": [
+    "{'id': 'chatcmpl-a663dafb-d965-4238-8e51-4d0ead2c15f7', 'cre"
+   ],
+   "stored_body_no_log": [
+    null
+   ],
+   "prompt_in_callback": true,
+   "router_needles_in_callback": [
+    "deploy to k8s",
+    "LITELLM ESCALATE"
+   ],
+   "routing_decision": [
+    {
+     "router_model_name": "smart-router",
+     "router_type": "complexity",
+     "router_config_id": "a198182ca95f91024a24c5f75608d613411470d0eeee8808effd1f6c830ad40c",
+     "router_config_fingerprint": "201216ba7e17fd333665b3a75fd429abcccca3ca5c13f5ce20e080ab4e75f50f",
+     "routed_model": "haiku",
+     "cause": "literal_keyword_match",
+     "tier": "REASONING",
+     "escalated": false,
+     "conversation_continuing": false,
+     "savings_baseline_model": "anthropic/claude-haiku-5-5",
+     "savings_baseline_deployment_id": "153758ccbefa16560339e1bc2da78b6832441b44d576453fb0b0ab5d201fa366",
+     "tier_litellm_params": {
+      "max_tokens": 128000
+     }
+    }
+   ],
+   "answer_in_callback": true,
+   "needles_in_callback": []
+  }
+ },
+ {
+  "case": "router-plain",
+  "label": "complexity router, plain",
+  "alias": "N4-router-plain",
+  "mark": "pm5a135069ef3c4c0c",
+  "status": 200,
+  "call_id": "d6f927ae-9a4d-47c0-9601-14aa96b94b75",
+  "answer": "I can't deploy to Kubernetes because I don't have access to your cluster, tools, or the ticket system, so please run the deployment through your CI/CD pipeline or ask your on-call engineer to proceed with ref pm5a135069ef3c4c0c.",
+  "err": null,
+  "secs": 0.91,
+  "extra": {},
+  "answer_needle": "call engineer to proceed with ",
+  "prometheus": {
+   "litellm_requests_metric_total": 1.0,
+   "litellm_spend_metric_total": 4.9e-05,
+   "litellm_total_tokens_metric_total": 142.0,
+   "litellm_input_tokens_metric_total": 55.0,
+   "litellm_output_tokens_metric_total": 87.0,
+   "litellm_deployment_success_responses_total": 1.0,
+   "litellm_deployment_total_requests_total": 1.0,
+   "litellm_proxy_total_requests_metric_total": 1.0
+  },
+  "jaeger": {
+   "trace": true,
+   "span_names": [
+    "POST /v1/chat/completions",
+    "auth /v1/chat/completions",
+    "chat haiku",
+    "postgres.select LiteLLM_VerificationToken",
+    "redis.mget router_cooldowns",
+    "redis.pipeline router_cooldowns",
+    "route haiku",
+    "route smart-router"
+   ],
+   "input_tokens": [
+    55
+   ],
+   "prompt_in_trace": false,
+   "router_needles_in_trace": [],
+   "routing_attrs": {
+    "litellm.routing.cause": "literal_keyword_match",
+    "litellm.routing.conversation_continuing": false,
+    "litellm.routing.escalated": false,
+    "litellm.routing.routed_model": "haiku",
+    "litellm.routing.router_config_fingerprint": "201216ba7e17fd333665b3a75fd429abcccca3ca5c13f5ce20e080ab4e75f50f",
+    "litellm.routing.router_config_id": "a198182ca95f91024a24c5f75608d613411470d0eeee8808effd1f6c830ad40c",
+    "litellm.routing.router_model_name": "smart-router",
+    "litellm.routing.router_type": "complexity",
+    "litellm.routing.savings_baseline_deployment_id": "153758ccbefa16560339e1bc2da78b6832441b44d576453fb0b0ab5d201fa366",
+    "litellm.routing.savings_baseline_model": "anthropic/claude-haiku-5-5",
+    "litellm.routing.tier": "REASONING"
+   },
+   "answer_in_trace": false,
+   "needles_in_trace": []
+  },
+  "langfuse": {
+   "observations": 1,
+   "usage": [
+    {
+     "input": 55,
+     "output": 87,
+     "total": 142,
+     "cache_creation_input_tokens": 0,
+     "cache_read_input_tokens": 0
+    }
+   ],
+   "cost": [
+    4.9e-05
+   ],
+   "input": [
+    "{'messages': [{'role': 'user', 'content': 'LITELLM ESCALATE please deploy to k8s"
+   ],
+   "output": [
+    "{'content': \"I can't deploy to Kubernetes because I don't have access to your cl"
+   ],
+   "prompt_in_langfuse": true,
+   "router_needles_in_langfuse": [
+    "deploy to k8s",
+    "LITELLM ESCALATE"
+   ],
+   "answer_in_langfuse": true,
+   "needles_in_langfuse": []
+  },
+  "spend_logs": {
+   "rows": 1,
+   "spend": [
+    4.9e-05
+   ],
+   "total_tokens": [
+    142
+   ],
+   "prompt_tokens": [
+    55
+   ],
+   "completion_tokens": [
+    87
+   ],
+   "routing_decision_keys": [
+    [
+     "cause",
+     "conversation_continuing",
+     "escalated",
+     "escalation_keyword",
+     "matched_keyword",
+     "routed_model",
+     "router_config_fingerprint",
+     "router_config_id",
+     "router_model_name",
+     "router_type",
+     "savings_baseline_deployment_id",
+     "savings_baseline_model",
+     "tier",
+     "tier_litellm_params"
+    ]
+   ],
+   "router_needles_in_row": [
+    "deploy to k8s",
+    "LITELLM ESCALATE"
+   ],
+   "status": [
+    "success"
+   ],
+   "stored_no_log": [
+    null
+   ],
+   "messages": [
+    "{}"
+   ],
+   "response": [
+    "{'id': 'chatcmpl-f321ffdb-c1f4-423d-ac61-b7b5a812c66c', 'model': 'smart-router',"
+   ],
+   "request": [
+    "{'model': 'smart-router', 'messages': [{'role': 'user', 'content': 'LITELLM ESCA"
+   ],
+   "guardrail_information": [
+    []
+   ],
+   "error_message": [
+    "None"
+   ],
+   "prompt_in_row": true,
+   "answer_in_row": true,
+   "needles_in_row": [],
+   "guard_word_in_row": false
+  },
+  "key_spend": 4.9e-05,
+  "callback": {
+   "events": [
+    "success"
+   ],
+   "prompt_tokens": [
+    55
+   ],
+   "response_cost": [
+    4.9e-05
+   ],
+   "slo_messages": [
+    "[{'role': 'user', 'content': 'LITELLM ESCALATE please deploy"
+   ],
+   "slo_response": [
+    "{'id': 'chatcmpl-f321ffdb-c1f4-423d-ac61-b7b5a812c66c', 'cre"
+   ],
+   "stored_body_no_log": [
+    null
+   ],
+   "prompt_in_callback": true,
+   "router_needles_in_callback": [
+    "deploy to k8s",
+    "LITELLM ESCALATE"
+   ],
+   "routing_decision": [
+    {
+     "router_model_name": "smart-router",
+     "router_type": "complexity",
+     "router_config_id": "a198182ca95f91024a24c5f75608d613411470d0eeee8808effd1f6c830ad40c",
+     "router_config_fingerprint": "201216ba7e17fd333665b3a75fd429abcccca3ca5c13f5ce20e080ab4e75f50f",
+     "routed_model": "haiku",
+     "cause": "literal_keyword_match",
+     "tier": "REASONING",
+     "matched_keyword": "deploy to k8s",
+     "escalation_keyword": "LITELLM ESCALATE",
+     "escalated": false,
+     "conversation_continuing": false,
+     "savings_baseline_model": "anthropic/claude-haiku-5-5",
+     "savings_baseline_deployment_id": "153758ccbefa16560339e1bc2da78b6832441b44d576453fb0b0ab5d201fa366",
+     "tier_litellm_params": {
+      "max_tokens": 128000
+     }
+    }
+   ],
+   "answer_in_callback": true,
+   "needles_in_callback": []
+  }
+ },
+ {
+  "case": "chat-nolog-401-long",
+  "label": "chat, no-log, ~460-token prompt, provider rejects (401)",
+  "alias": "N4-chat-nolog-401-long",
+  "mark": "pmbaee2b0560f44b0d",
+  "status": 401,
+  "call_id": "5097fa1a-23c6-4dab-a9a0-4a6d0a797816",
+  "answer": "",
+  "err": null,
+  "secs": 0.3,
+  "extra": {},
+  "answer_needle": "",
+  "prometheus": {
+   "litellm_deployment_total_requests_total": 1.0,
+   "litellm_proxy_total_requests_metric_total": 1.0,
+   "litellm_llm_api_failed_requests_metric_total": 1.0,
+   "litellm_deployment_failure_responses_total": 1.0,
+   "litellm_proxy_failed_requests_metric_total": 1.0
+  },
+  "jaeger": {
+   "trace": true,
+   "span_names": [
+    "POST /v1/chat/completions",
+    "auth /v1/chat/completions",
+    "chat gpt-badkey-1",
+    "postgres.select LiteLLM_Config",
+    "postgres.select LiteLLM_ModelAccessGroupBudgetTable",
+    "postgres.select LiteLLM_VerificationToken",
+    "redis.incr router_usage",
+    "redis.pipeline router_cooldowns",
+    "redis.set router_cooldowns",
+    "route gpt-badkey-1"
+   ],
+   "input_tokens": [
+    0
+   ],
+   "prompt_in_trace": false,
+   "router_needles_in_trace": [],
+   "routing_attrs": {},
+   "answer_in_trace": false,
+   "needles_in_trace": []
+  },
+  "langfuse": {
+   "observations": 1,
+   "usage": [
+    {
+     "unit": "TOKENS",
+     "input": 0,
+     "output": 0,
+     "total": 0
+    }
+   ],
+   "cost": [
+    {}
+   ],
+   "input": [
+    "{'messages': [{'role': 'user', 'content': 'redacted-by-litellm'}]}"
+   ],
+   "output": [
+    "litellm.AuthenticationError: AuthenticationError: OpenAIException - Incorrect AP"
+   ],
+   "prompt_in_langfuse": false,
+   "router_needles_in_langfuse": [],
+   "answer_in_langfuse": false,
+   "needles_in_langfuse": []
+  },
+  "spend_logs": {
+   "rows": 1,
+   "spend": [
+    0.0
+   ],
+   "total_tokens": [
+    461
+   ],
+   "prompt_tokens": [
+    461
+   ],
+   "completion_tokens": [
+    0
+   ],
+   "routing_decision_keys": [
+    []
+   ],
+   "router_needles_in_row": [],
+   "status": [
+    "failure"
+   ],
+   "stored_no_log": [
+    null
+   ],
+   "messages": [
+    "{}"
+   ],
+   "response": [
+    "{}"
+   ],
+   "request": [
+    "{}"
+   ],
+   "guardrail_information": [
+    []
+   ],
+   "error_message": [
+    "litellm.AuthenticationError: AuthenticationError: OpenAIException - Incorrect API key provided: inva"
+   ],
+   "prompt_in_row": false,
+   "answer_in_row": false,
+   "needles_in_row": [],
+   "guard_word_in_row": false
+  },
+  "key_spend": 0.0,
+  "callback": {
+   "events": [
+    "failure"
+   ],
+   "prompt_tokens": [
+    0
+   ],
+   "response_cost": [
+    0.0
+   ],
+   "slo_messages": [
+    "[{'role': 'user', 'content': 'redacted-by-litellm'}]"
+   ],
+   "slo_response": [
+    "{'text': 'redacted-by-litellm'}"
+   ],
+   "stored_body_no_log": [
+    true
+   ],
+   "prompt_in_callback": false,
+   "router_needles_in_callback": [],
+   "routing_decision": [
+    null
+   ],
+   "answer_in_callback": false,
+   "needles_in_callback": []
+  }
+ },
+ {
+  "case": "chat-plain-401-long",
+  "label": "chat, plain, ~460-token prompt, provider rejects (401)",
+  "alias": "N4-chat-plain-401-long",
+  "mark": "pmc2e36c60df2547e3",
+  "status": 401,
+  "call_id": "9b6d4e84-7c97-45af-9f44-258918c80d22",
+  "answer": "",
+  "err": null,
+  "secs": 0.26,
+  "extra": {},
+  "answer_needle": "",
+  "prometheus": {
+   "litellm_deployment_total_requests_total": 1.0,
+   "litellm_proxy_total_requests_metric_total": 1.0,
+   "litellm_llm_api_failed_requests_metric_total": 1.0,
+   "litellm_deployment_failure_responses_total": 1.0,
+   "litellm_proxy_failed_requests_metric_total": 1.0
+  },
+  "jaeger": {
+   "trace": true,
+   "span_names": [
+    "POST /v1/chat/completions",
+    "auth /v1/chat/completions",
+    "chat gpt-badkey-2",
+    "postgres.select LiteLLM_VerificationToken",
+    "redis.incr router_usage",
+    "redis.pipeline router_cooldowns",
+    "redis.set router_cooldowns",
+    "route gpt-badkey-2"
+   ],
+   "input_tokens": [
+    0
+   ],
+   "prompt_in_trace": false,
+   "router_needles_in_trace": [],
+   "routing_attrs": {},
+   "answer_in_trace": false,
+   "needles_in_trace": []
+  },
+  "langfuse": {
+   "observations": 1,
+   "usage": [
+    {
+     "unit": "TOKENS",
+     "input": 0,
+     "output": 0,
+     "total": 0
+    }
+   ],
+   "cost": [
+    {}
+   ],
+   "input": [
+    "{'messages': [{'role': 'user', 'content': 'Summarize every open incident and who"
+   ],
+   "output": [
+    "litellm.AuthenticationError: AuthenticationError: OpenAIException - Incorrect AP"
+   ],
+   "prompt_in_langfuse": true,
+   "router_needles_in_langfuse": [],
+   "answer_in_langfuse": false,
+   "needles_in_langfuse": []
+  },
+  "spend_logs": {
+   "rows": 1,
+   "spend": [
+    0.0
+   ],
+   "total_tokens": [
+    461
+   ],
+   "prompt_tokens": [
+    461
+   ],
+   "completion_tokens": [
+    0
+   ],
+   "routing_decision_keys": [
+    []
+   ],
+   "router_needles_in_row": [],
+   "status": [
+    "failure"
+   ],
+   "stored_no_log": [
+    null
+   ],
+   "messages": [
+    "{}"
+   ],
+   "response": [
+    "{}"
+   ],
+   "request": [
+    "{'model': 'gpt-badkey-2', 'messages': [{'role': 'user', 'content': 'Summarize ev"
+   ],
+   "guardrail_information": [
+    []
+   ],
+   "error_message": [
+    "litellm.AuthenticationError: AuthenticationError: OpenAIException - Incorrect API key provided: inva"
+   ],
+   "prompt_in_row": true,
+   "answer_in_row": false,
+   "needles_in_row": [],
+   "guard_word_in_row": false
+  },
+  "key_spend": 0.0,
+  "callback": {
+   "events": [
+    "failure"
+   ],
+   "prompt_tokens": [
+    0
+   ],
+   "response_cost": [
+    0.0
+   ],
+   "slo_messages": [
+    "[{'role': 'user', 'content': 'Summarize every open incident "
+   ],
+   "slo_response": [
+    "{}"
+   ],
+   "stored_body_no_log": [
+    null
+   ],
+   "prompt_in_callback": true,
+   "router_needles_in_callback": [],
+   "routing_decision": [
+    null
+   ],
+   "answer_in_callback": false,
+   "needles_in_callback": []
+  }
+ },
+ {
+  "case": "messages-nolog-401-long",
+  "label": "/v1/messages, no-log, ~460-token prompt, Anthropic rejects (401)",
+  "alias": "N4-messages-nolog-401-long",
+  "mark": "pm360cc3dd6eff4267",
+  "status": 401,
+  "call_id": "bb3ef833-1c27-484e-8211-7d4556f2921f",
+  "answer": "",
+  "err": null,
+  "secs": 0.95,
+  "extra": {},
+  "answer_needle": "",
+  "prometheus": {
+   "litellm_deployment_total_requests_total": 1.0,
+   "litellm_proxy_total_requests_metric_total": 1.0,
+   "litellm_llm_api_failed_requests_metric_total": 1.0,
+   "litellm_deployment_failure_responses_total": 1.0,
+   "litellm_proxy_failed_requests_metric_total": 1.0
+  },
+  "jaeger": {
+   "trace": true,
+   "span_names": [
+    "POST /v1/messages",
+    "auth /v1/messages",
+    "chat haiku-badkey-1",
+    "postgres.select LiteLLM_VerificationToken",
+    "redis.incr router_usage",
+    "redis.pipeline router_cooldowns",
+    "redis.set router_cooldowns",
+    "route haiku-badkey-1"
+   ],
+   "input_tokens": [
+    0
+   ],
+   "prompt_in_trace": false,
+   "router_needles_in_trace": [],
+   "routing_attrs": {},
+   "answer_in_trace": false,
+   "needles_in_trace": []
+  },
+  "langfuse": {
+   "observations": 1,
+   "usage": [
+    {
+     "unit": "TOKENS",
+     "input": 0,
+     "output": 0,
+     "total": 0
+    }
+   ],
+   "cost": [
+    {}
+   ],
+   "input": [
+    "{'messages': [{'role': 'user', 'content': 'redacted-by-litellm'}]}"
+   ],
+   "output": [
+    "litellm.AuthenticationError: AnthropicException - {\"type\":\"error\",\"error\":{\"type"
+   ],
+   "prompt_in_langfuse": false,
+   "router_needles_in_langfuse": [],
+   "answer_in_langfuse": false,
+   "needles_in_langfuse": []
+  },
+  "spend_logs": {
+   "rows": 1,
+   "spend": [
+    0.0
+   ],
+   "total_tokens": [
+    458
+   ],
+   "prompt_tokens": [
+    458
+   ],
+   "completion_tokens": [
+    0
+   ],
+   "routing_decision_keys": [
+    []
+   ],
+   "router_needles_in_row": [],
+   "status": [
+    "failure"
+   ],
+   "stored_no_log": [
+    null
+   ],
+   "messages": [
+    "{}"
+   ],
+   "response": [
+    "{}"
+   ],
+   "request": [
+    "{}"
+   ],
+   "guardrail_information": [
+    []
+   ],
+   "error_message": [
+    "litellm.AuthenticationError: AnthropicException - {\"type\":\"error\",\"error\":{\"type\":\"authentication_er"
+   ],
+   "prompt_in_row": false,
+   "answer_in_row": false,
+   "needles_in_row": [],
+   "guard_word_in_row": false
+  },
+  "key_spend": 0.0,
+  "callback": {
+   "events": [
+    "failure"
+   ],
+   "prompt_tokens": [
+    0
+   ],
+   "response_cost": [
+    0.0
+   ],
+   "slo_messages": [
+    "[{'role': 'user', 'content': 'redacted-by-litellm'}]"
+   ],
+   "slo_response": [
+    "{'text': 'redacted-by-litellm'}"
+   ],
+   "stored_body_no_log": [
+    true
+   ],
+   "prompt_in_callback": false,
+   "router_needles_in_callback": [],
+   "routing_decision": [
+    null
+   ],
+   "answer_in_callback": false,
+   "needles_in_callback": []
+  }
+ },
+ {
+  "case": "messages-plain-401-long",
+  "label": "/v1/messages, plain, ~460-token prompt, Anthropic rejects (401)",
+  "alias": "N4-messages-plain-401-long",
+  "mark": "pm87c83fa2a4cd4a3c",
+  "status": 401,
+  "call_id": "5ac1bcef-9f2a-4e6e-b9a3-d0a31d3a7bdb",
+  "answer": "",
+  "err": null,
+  "secs": 0.22,
+  "extra": {},
+  "answer_needle": "",
+  "prometheus": {
+   "litellm_deployment_total_requests_total": 1.0,
+   "litellm_proxy_total_requests_metric_total": 1.0,
+   "litellm_llm_api_failed_requests_metric_total": 1.0,
+   "litellm_deployment_failure_responses_total": 1.0,
+   "litellm_proxy_failed_requests_metric_total": 1.0
+  },
+  "jaeger": {
+   "trace": true,
+   "span_names": [
+    "POST /v1/messages",
+    "auth /v1/messages",
+    "chat haiku-badkey-2",
+    "postgres.select LiteLLM_VerificationToken",
+    "redis.incr router_usage",
+    "redis.pipeline router_cooldowns",
+    "redis.set router_cooldowns",
+    "route haiku-badkey-2"
+   ],
+   "input_tokens": [
+    0
+   ],
+   "prompt_in_trace": false,
+   "router_needles_in_trace": [],
+   "routing_attrs": {},
+   "answer_in_trace": false,
+   "needles_in_trace": []
+  },
+  "langfuse": {
+   "observations": 1,
+   "usage": [
+    {
+     "unit": "TOKENS",
+     "input": 0,
+     "output": 0,
+     "total": 0
+    }
+   ],
+   "cost": [
+    {}
+   ],
+   "input": [
+    "{'messages': [{'role': 'user', 'content': 'Summarize every open incident and who"
+   ],
+   "output": [
+    "litellm.AuthenticationError: AnthropicException - {\"type\":\"error\",\"error\":{\"type"
+   ],
+   "prompt_in_langfuse": true,
+   "router_needles_in_langfuse": [],
+   "answer_in_langfuse": false,
+   "needles_in_langfuse": []
+  },
+  "spend_logs": {
+   "rows": 1,
+   "spend": [
+    0.0
+   ],
+   "total_tokens": [
+    462
+   ],
+   "prompt_tokens": [
+    462
+   ],
+   "completion_tokens": [
+    0
+   ],
+   "routing_decision_keys": [
+    []
+   ],
+   "router_needles_in_row": [],
+   "status": [
+    "failure"
+   ],
+   "stored_no_log": [
+    null
+   ],
+   "messages": [
+    "{}"
+   ],
+   "response": [
+    "{}"
+   ],
+   "request": [
+    "{'model': 'haiku-badkey-2', 'messages': [{'role': 'user', 'content': 'Summarize "
+   ],
+   "guardrail_information": [
+    []
+   ],
+   "error_message": [
+    "litellm.AuthenticationError: AnthropicException - {\"type\":\"error\",\"error\":{\"type\":\"authentication_er"
+   ],
+   "prompt_in_row": true,
+   "answer_in_row": false,
+   "needles_in_row": [],
+   "guard_word_in_row": false
+  },
+  "key_spend": 0.0,
+  "callback": {
+   "events": [
+    "failure"
+   ],
+   "prompt_tokens": [
+    0
+   ],
+   "response_cost": [
+    0.0
+   ],
+   "slo_messages": [
+    "[{'role': 'user', 'content': 'Summarize every open incident "
+   ],
+   "slo_response": [
+    "{}"
+   ],
+   "stored_body_no_log": [
+    null
+   ],
+   "prompt_in_callback": true,
+   "router_needles_in_callback": [],
+   "routing_decision": [
+    null
+   ],
+   "answer_in_callback": false,
+   "needles_in_callback": []
+  }
+ },
+ {
+  "case": "responses-nolog-401-long",
+  "label": "/v1/responses, no-log, ~460-token prompt, provider rejects (401)",
+  "alias": "N4-responses-nolog-401-long",
+  "mark": "pm9cfb237959714d62",
+  "status": 401,
+  "call_id": "5644482c-daec-4981-bf30-749c87bc8799",
+  "answer": "",
+  "err": null,
+  "secs": 0.63,
+  "extra": {},
+  "answer_needle": "",
+  "prometheus": {
+   "litellm_deployment_total_requests_total": 1.0,
+   "litellm_proxy_total_requests_metric_total": 1.0,
+   "litellm_llm_api_failed_requests_metric_total": 1.0,
+   "litellm_deployment_failure_responses_total": 1.0,
+   "litellm_proxy_failed_requests_metric_total": 1.0
+  },
+  "jaeger": {
+   "trace": true,
+   "span_names": [
+    "POST /v1/responses",
+    "auth /v1/responses",
+    "chat gpt-badkey-3",
+    "postgres.select LiteLLM_VerificationToken",
+    "redis.incr router_usage",
+    "redis.pipeline router_cooldowns",
+    "redis.set router_cooldowns",
+    "route gpt-badkey-3"
+   ],
+   "input_tokens": [
+    0
+   ],
+   "prompt_in_trace": false,
+   "router_needles_in_trace": [],
+   "routing_attrs": {},
+   "answer_in_trace": false,
+   "needles_in_trace": []
+  },
+  "langfuse": {
+   "observations": 1,
+   "usage": [
+    {
+     "unit": "TOKENS",
+     "input": 0,
+     "output": 0,
+     "total": 0
+    }
+   ],
+   "cost": [
+    {}
+   ],
+   "input": [
+    "{'messages': [{'role': 'user', 'content': 'redacted-by-litellm'}]}"
+   ],
+   "output": [
+    "litellm.AuthenticationError: AuthenticationError: OpenAIException - Incorrect AP"
+   ],
+   "prompt_in_langfuse": false,
+   "router_needles_in_langfuse": [],
+   "answer_in_langfuse": false,
+   "needles_in_langfuse": []
+  },
+  "spend_logs": {
+   "rows": 1,
+   "spend": [
+    0.0
+   ],
+   "total_tokens": [
+    458
+   ],
+   "prompt_tokens": [
+    458
+   ],
+   "completion_tokens": [
+    0
+   ],
+   "routing_decision_keys": [
+    []
+   ],
+   "router_needles_in_row": [],
+   "status": [
+    "failure"
+   ],
+   "stored_no_log": [
+    null
+   ],
+   "messages": [
+    "{}"
+   ],
+   "response": [
+    "{}"
+   ],
+   "request": [
+    "{}"
+   ],
+   "guardrail_information": [
+    []
+   ],
+   "error_message": [
+    "litellm.AuthenticationError: AuthenticationError: OpenAIException - Incorrect API key provided: inva"
+   ],
+   "prompt_in_row": false,
+   "answer_in_row": false,
+   "needles_in_row": [],
+   "guard_word_in_row": false
+  },
+  "key_spend": 0.0,
+  "callback": {
+   "events": [
+    "failure"
+   ],
+   "prompt_tokens": [
+    0
+   ],
+   "response_cost": [
+    0.0
+   ],
+   "slo_messages": [
+    "[{'role': 'user', 'content': 'redacted-by-litellm'}]"
+   ],
+   "slo_response": [
+    "{'text': 'redacted-by-litellm'}"
+   ],
+   "stored_body_no_log": [
+    true
+   ],
+   "prompt_in_callback": false,
+   "router_needles_in_callback": [],
+   "routing_decision": [
+    null
+   ],
+   "answer_in_callback": false,
+   "needles_in_callback": []
+  }
+ },
+ {
+  "case": "responses-plain-401-long",
+  "label": "/v1/responses, plain, ~460-token prompt, provider rejects (401)",
+  "alias": "N4-responses-plain-401-long",
+  "mark": "pm5bbd0837958c401e",
+  "status": 401,
+  "call_id": "1dd020bf-bbbf-41a5-abd1-cf8e8ab6890f",
+  "answer": "",
+  "err": null,
+  "secs": 0.23,
+  "extra": {},
+  "answer_needle": "",
+  "prometheus": {
+   "litellm_deployment_total_requests_total": 1.0,
+   "litellm_proxy_total_requests_metric_total": 1.0,
+   "litellm_llm_api_failed_requests_metric_total": 1.0,
+   "litellm_deployment_failure_responses_total": 1.0,
+   "litellm_proxy_failed_requests_metric_total": 1.0
+  },
+  "jaeger": {
+   "trace": true,
+   "span_names": [
+    "POST /v1/responses",
+    "auth /v1/responses",
+    "chat gpt-badkey-4",
+    "postgres.select LiteLLM_VerificationToken",
+    "redis.incr router_usage",
+    "redis.pipeline router_cooldowns",
+    "redis.set router_cooldowns",
+    "route gpt-badkey-4"
+   ],
+   "input_tokens": [
+    0
+   ],
+   "prompt_in_trace": false,
+   "router_needles_in_trace": [],
+   "routing_attrs": {},
+   "answer_in_trace": false,
+   "needles_in_trace": []
+  },
+  "langfuse": {
+   "observations": 1,
+   "usage": [
+    {
+     "unit": "TOKENS",
+     "input": 0,
+     "output": 0,
+     "total": 0
+    }
+   ],
+   "cost": [
+    {}
+   ],
+   "input": [
+    "{'messages': [{'role': 'user', 'content': 'Summarize every open incident and who"
+   ],
+   "output": [
+    "litellm.AuthenticationError: AuthenticationError: OpenAIException - Incorrect AP"
+   ],
+   "prompt_in_langfuse": true,
+   "router_needles_in_langfuse": [],
+   "answer_in_langfuse": false,
+   "needles_in_langfuse": []
+  },
+  "spend_logs": {
+   "rows": 1,
+   "spend": [
+    0.0
+   ],
+   "total_tokens": [
+    459
+   ],
+   "prompt_tokens": [
+    459
+   ],
+   "completion_tokens": [
+    0
+   ],
+   "routing_decision_keys": [
+    []
+   ],
+   "router_needles_in_row": [],
+   "status": [
+    "failure"
+   ],
+   "stored_no_log": [
+    null
+   ],
+   "messages": [
+    "{}"
+   ],
+   "response": [
+    "{}"
+   ],
+   "request": [
+    "{'input': 'Summarize every open incident and who owns it. Summarize every open i"
+   ],
+   "guardrail_information": [
+    []
+   ],
+   "error_message": [
+    "litellm.AuthenticationError: AuthenticationError: OpenAIException - Incorrect API key provided: inva"
+   ],
+   "prompt_in_row": true,
+   "answer_in_row": false,
+   "needles_in_row": [],
+   "guard_word_in_row": false
+  },
+  "key_spend": 0.0,
+  "callback": {
+   "events": [
+    "failure"
+   ],
+   "prompt_tokens": [
+    0
+   ],
+   "response_cost": [
+    0.0
+   ],
+   "slo_messages": [
+    "[{'role': 'user', 'content': 'Summarize every open incident "
+   ],
+   "slo_response": [
+    "{}"
+   ],
+   "stored_body_no_log": [
+    null
+   ],
+   "prompt_in_callback": true,
+   "router_needles_in_callback": [],
+   "routing_decision": [
+    null
+   ],
+   "answer_in_callback": false,
+   "needles_in_callback": []
+  }
+ },
+ {
+  "case": "chat-nolog-timeout-long",
+  "label": "chat, no-log, ~480-token prompt, provider read timeout (2 s deployment timeout)",
+  "alias": "N4-chat-nolog-timeout-long",
+  "mark": "pm3f9976ff19f44e97",
+  "status": 200,
+  "call_id": null,
+  "answer": "",
+  "err": null,
+  "secs": 1.62,
+  "extra": {},
+  "answer_needle": "",
+  "prometheus": {
+   "litellm_requests_metric_total": 1.0,
+   "litellm_spend_metric_total": 0.00088575,
+   "litellm_total_tokens_metric_total": 596.0,
+   "litellm_input_tokens_metric_total": 479.0,
+   "litellm_output_tokens_metric_total": 117.0,
+   "litellm_deployment_success_responses_total": 1.0,
+   "litellm_deployment_total_requests_total": 1.0,
+   "litellm_proxy_total_requests_metric_total": 1.0
+  },
+  "jaeger": {
+   "trace": false,
+   "span_names": [],
+   "input_tokens": [],
+   "prompt_in_trace": false,
+   "router_needles_in_trace": [],
+   "routing_attrs": {},
+   "answer_in_trace": false,
+   "needles_in_trace": []
+  },
+  "langfuse": {
+   "observations": 0,
+   "usage": [],
+   "cost": [],
+   "input": [],
+   "output": [],
+   "prompt_in_langfuse": false,
+   "router_needles_in_langfuse": [],
+   "answer_in_langfuse": false,
+   "needles_in_langfuse": []
+  },
+  "spend_logs": {
+   "rows": 0,
+   "spend": [],
+   "total_tokens": [],
+   "prompt_tokens": [],
+   "completion_tokens": [],
+   "routing_decision_keys": [],
+   "router_needles_in_row": [],
+   "status": [],
+   "stored_no_log": [],
+   "messages": [],
+   "response": [],
+   "request": [],
+   "guardrail_information": [],
+   "error_message": [],
+   "prompt_in_row": false,
+   "answer_in_row": false,
+   "needles_in_row": [],
+   "guard_word_in_row": false
+  },
+  "key_spend": 0.00088575,
+  "callback": {
+   "events": [
+    "success"
+   ],
+   "prompt_tokens": [
+    479
+   ],
+   "response_cost": [
+    0.00088575
+   ],
+   "slo_messages": [
+    "[{'role': 'user', 'content': 'redacted-by-litellm'}]"
+   ],
+   "slo_response": [
+    "{'id': 'chatcmpl-ExrNCZPyawMY28a1STBbYzOh89cQQ', 'created': "
+   ],
+   "stored_body_no_log": [
+    true
+   ],
+   "prompt_in_callback": false,
+   "router_needles_in_callback": [],
+   "routing_decision": [
+    null
+   ],
+   "answer_in_callback": false,
+   "needles_in_callback": []
+  }
+ },
+ {
+  "case": "chat-plain-timeout-long",
+  "label": "chat, plain, ~480-token prompt, provider read timeout (2 s deployment timeout)",
+  "alias": "N4-chat-plain-timeout-long",
+  "mark": "pm19e2b47e0ec44094",
+  "status": 408,
+  "call_id": "8e30896e-dfdc-4810-bc53-94a2c1f0bc94",
+  "answer": "",
+  "err": null,
+  "secs": 10.79,
+  "extra": {},
+  "answer_needle": "",
+  "prometheus": {
+   "litellm_spend_metric_total": 0.00108,
+   "litellm_total_tokens_metric_total": 1440.0,
+   "litellm_input_tokens_metric_total": 1440.0,
+   "litellm_output_tokens_metric_total": 0.0,
+   "litellm_deployment_total_requests_total": 1.0,
+   "litellm_proxy_total_requests_metric_total": 1.0,
+   "litellm_llm_api_failed_requests_metric_total": 1.0,
+   "litellm_deployment_failure_responses_total": 1.0,
+   "litellm_proxy_failed_requests_metric_total": 1.0
+  },
+  "jaeger": {
+   "trace": true,
+   "span_names": [
+    "POST /v1/chat/completions",
+    "auth /v1/chat/completions",
+    "chat gpt-slow-2",
+    "postgres.select LiteLLM_VerificationToken",
+    "redis.incr router_usage",
+    "redis.mget router_cooldowns",
+    "redis.pipeline",
+    "redis.pipeline router_cooldowns",
+    "redis.pipeline spend_counters",
+    "redis.set spend_counters",
+    "route gpt-slow-2"
+   ],
+   "input_tokens": [
+    0,
+    0,
+    0
+   ],
+   "prompt_in_trace": false,
+   "router_needles_in_trace": [],
+   "routing_attrs": {},
+   "answer_in_trace": false,
+   "needles_in_trace": []
+  },
+  "langfuse": {
+   "observations": 1,
+   "usage": [
+    {
+     "unit": "TOKENS",
+     "input": 0,
+     "output": 0,
+     "total": 0
+    }
+   ],
+   "cost": [
+    {}
+   ],
+   "input": [
+    "{'messages': [{'role': 'user', 'content': 'First write a 1500-word essay about l"
+   ],
+   "output": [
+    "litellm.Timeout: APITimeoutError - Request timed out. Error_str: Request timed o"
+   ],
+   "prompt_in_langfuse": true,
+   "router_needles_in_langfuse": [],
+   "answer_in_langfuse": false,
+   "needles_in_langfuse": []
+  },
+  "spend_logs": {
+   "rows": 1,
+   "spend": [
+    0.00036
+   ],
+   "total_tokens": [
+    480
+   ],
+   "prompt_tokens": [
+    480
+   ],
+   "completion_tokens": [
+    0
+   ],
+   "routing_decision_keys": [
+    []
+   ],
+   "router_needles_in_row": [],
+   "status": [
+    "failure"
+   ],
+   "stored_no_log": [
+    null
+   ],
+   "messages": [
+    "{}"
+   ],
+   "response": [
+    "{}"
+   ],
+   "request": [
+    "{'model': 'gpt-slow-2', 'messages': [{'role': 'user', 'content': 'First write a "
+   ],
+   "guardrail_information": [
+    []
+   ],
+   "error_message": [
+    "litellm.Timeout: APITimeoutError - Request timed out. Error_str: Request timed out. - timeout value="
+   ],
+   "prompt_in_row": true,
+   "answer_in_row": false,
+   "needles_in_row": [],
+   "guard_word_in_row": false
+  },
+  "key_spend": 0.00108,
+  "callback": {
+   "events": [
+    "failure"
+   ],
+   "prompt_tokens": [
+    0
+   ],
+   "response_cost": [
+    0.0
+   ],
+   "slo_messages": [
+    "[{'role': 'user', 'content': 'First write a 1500-word essay "
+   ],
+   "slo_response": [
+    "{}"
+   ],
+   "stored_body_no_log": [
+    null
+   ],
+   "prompt_in_callback": true,
+   "router_needles_in_callback": [],
+   "routing_decision": [
+    null
+   ],
+   "answer_in_callback": false,
+   "needles_in_callback": []
+  }
+ }
+]
