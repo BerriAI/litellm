@@ -207,5 +207,7 @@ def test_chat_completion_exception_azure_context_window(
     error: Final = json_response["error"]
     assert "ContextWindowExceededError" in error["message"]
     assert "maximum context length is 4096 tokens" in error["message"]
-    assert type(error["code"]) is str
-    assert isinstance(_openai_exception(response), openai.BadRequestError)
+    assert error["code"] == "context_length_exceeded"
+    openai_exception: Final = _openai_exception(response)
+    assert isinstance(openai_exception, openai.BadRequestError)
+    assert openai_exception.code == "context_length_exceeded"

@@ -145,6 +145,8 @@ def test_a_literal_route_shadows_a_path_parameter_of_another_category() -> None:
     ("method", "path"),
     [
         ("GET", "/credentials/by_name/oauth-provider"),
+        ("GET", "/access_group/team/prod/info"),
+        ("PUT", "/access_group/team/prod/budget"),
         ("GET", "/v1/access_group"),
         ("POST", "/policy/test"),
         ("GET", "/v1/access_group/group-1"),

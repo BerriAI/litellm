@@ -116,6 +116,13 @@ func resourceLiteLLMModel() *schema.Resource {
 				Optional:    true,
 				Description: "Human-readable name returned as display_name by /v1/models, shown in client model pickers instead of model_name",
 			},
+			"access_groups": {
+				Type:        schema.TypeSet,
+				Optional:    true,
+				Computed:    true,
+				Elem:        &schema.Schema{Type: schema.TypeString},
+				Description: "Model access groups this model belongs to (model_info.access_groups). A key or team whose models list contains a group name can use every model tagged with it. When set, it is the full list, so groups added another way are removed on the next apply, and [] removes them all. When omitted, groups already on the model are left untouched with no diff. Do not combine with a litellm_access_group that targets this model or manages a group named here, because the two resources keep removing each other's changes.",
+			},
 			"mode": {
 				Type:     schema.TypeString,
 				Optional: true,
@@ -135,7 +142,6 @@ func resourceLiteLLMModel() *schema.Resource {
 					"ocr",
 					"search",
 					"video_generation",
-					"evaluation",
 					"decisions",
 					"extraction",
 				}, false),

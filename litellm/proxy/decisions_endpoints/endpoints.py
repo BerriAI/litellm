@@ -120,17 +120,21 @@ _ApiName: TypeAlias = Literal["Decisions", "Extraction"]
 _RouteType: TypeAlias = Literal["adecisions", "asystemone", "aextraction"]
 
 
+def _api_name(route_type: _RouteType) -> _ApiName:
+    return "Extraction" if route_type == "aextraction" else "Decisions"
+
+
 async def _invalid_request(
     raw_data: Mapping[str, object],
     error: ValidationError | str,
     user_api_key_dict: UserAPIKeyAuth,
-    api_name: _ApiName,
+    route_type: _RouteType,
 ) -> Exception:
     from litellm.proxy.proxy_server import proxy_logging_obj, version
 
-    return await ProxyBaseLLMRequestProcessing(data=dict(raw_data)).handle_llm_api_exception(
+    return await ProxyBaseLLMRequestProcessing(data=dict(raw_data), route_type=route_type).handle_llm_api_exception(
         e=BadRequestError(
-            message=f"Invalid {api_name} request: {error}",
+            message=f"Invalid {_api_name(route_type)} request: {error}",
             model=str(raw_data.get("model", "")),
             llm_provider="",
         ),
@@ -340,16 +344,18 @@ async def _systemone_form_body(
 
 
 async def _json_request_data(
-    request: Request, user_api_key_dict: UserAPIKeyAuth, api_name: _ApiName
+    request: Request, user_api_key_dict: UserAPIKeyAuth, route_type: _RouteType
 ) -> Mapping[str, JsonValue]:
     if is_form_content_type(request.headers.get("content-type", "")):
         raise await _invalid_request(
-            raw_data={}, error="the body must be JSON", user_api_key_dict=user_api_key_dict, api_name=api_name
+            raw_data={}, error="the body must be JSON", user_api_key_dict=user_api_key_dict, route_type=route_type
         )
     try:
         return _REQUEST_DATA_ADAPTER.validate_json(await request.body())
     except ValidationError as error:
-        raise await _invalid_request(raw_data={}, error=error, user_api_key_dict=user_api_key_dict, api_name=api_name)
+        raise await _invalid_request(
+            raw_data={}, error=error, user_api_key_dict=user_api_key_dict, route_type=route_type
+        )
 
 
 def _with_authorized_model(
@@ -361,7 +367,7 @@ def _with_authorized_model(
 
 
 async def _request_body(
-    request: Request, form_body: _SystemOneFormBody, user_api_key_dict: UserAPIKeyAuth, api_name: _ApiName
+    request: Request, form_body: _SystemOneFormBody, user_api_key_dict: UserAPIKeyAuth, route_type: _RouteType
 ) -> Mapping[str, JsonValue]:
     match form_body:
         case _FormBody(data=data, files=files):
@@ -369,16 +375,16 @@ async def _request_body(
             return await _inlined_form_data(_with_authorized_model(data, authorized_data), files)
         case _InvalidFormBody(message=message):
             raise await _invalid_request(
-                raw_data={}, error=message, user_api_key_dict=user_api_key_dict, api_name=api_name
+                raw_data={}, error=message, user_api_key_dict=user_api_key_dict, route_type=route_type
             )
         case None:
-            return await _json_request_data(request, user_api_key_dict, api_name)
+            return await _json_request_data(request, user_api_key_dict, route_type)
 
 
 async def _request_data(
-    request: Request, form_body: _SystemOneFormBody, user_api_key_dict: UserAPIKeyAuth, api_name: _ApiName
+    request: Request, form_body: _SystemOneFormBody, user_api_key_dict: UserAPIKeyAuth, route_type: _RouteType
 ) -> Mapping[str, JsonValue]:
-    return _without_deployment_only_fields(await _request_body(request, form_body, user_api_key_dict, api_name))
+    return _without_deployment_only_fields(await _request_body(request, form_body, user_api_key_dict, route_type))
 
 
 async def _process_decisions(
@@ -412,12 +418,13 @@ async def _process_decisions(
         user_temperature as proxy_user_temperature,
     )
 
-    api_name: Final[_ApiName] = "Extraction" if route_type == "aextraction" else "Decisions"
-    data: Final = await _request_data(request, form_body, user_api_key_dict, api_name)
+    data: Final = await _request_data(request, form_body, user_api_key_dict, route_type)
     try:
         body_adapter.validate_python(_fields_checked_before_routing(data, route_type))
     except ValidationError as error:
-        raise await _invalid_request(raw_data=data, error=error, user_api_key_dict=user_api_key_dict, api_name=api_name)
+        raise await _invalid_request(
+            raw_data=data, error=error, user_api_key_dict=user_api_key_dict, route_type=route_type
+        )
     general_settings: Final = _GENERAL_SETTINGS_ADAPTER.validate_python(proxy_general_settings)
     user_api_base: Final = _OPTIONAL_STRING_ADAPTER.validate_python(proxy_user_api_base)
     user_model: Final = _OPTIONAL_STRING_ADAPTER.validate_python(proxy_user_model)
@@ -480,11 +487,13 @@ async def systemone(
     Judge a `state` against one or more named `questions` and get one calibrated answer per question name.
 
     Question types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with
-    `confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,
-    `legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).
-    TypeSafe models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`
-    body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part, and each asset names
-    the file part holding its image in `part`. Requests that break
+    `confidence` and `probabilities`, or with `multiple` set the `choices` at 0.5 or above and each one's
+    probability), `score` (an index into the `criteria` levels, with `confidence`, `legend` and `probabilities`)
+    and `box` (the image region the `instructions` describe with its `confidence`, or null when the model finds
+    no such object, plus a `found` score when the provider sends one).
+    TypeSafe, Eevo and Bivia models also take images in `assets`, each one referenced by its key in `state`. A
+    `multipart/form-data` body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part,
+    and each asset names the file part holding its image in `part`. Requests that break
     these rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format
     too, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.
 
@@ -528,7 +537,8 @@ async def decisions(
 
     Question types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with
     `probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the
-    `instructions` describe, with `confidence`). Requests that break these rules are rejected with a 400 before
+    `instructions` describe with its `confidence`, or null when the model finds no such object, plus a `found`
+    score when the provider sends one). Requests that break these rules are rejected with a 400 before
     any provider is called. `model` is any decision model in the proxy
     model list. System One decision models accept this format too, LiteLLM translates the request and the
     answers. Streaming is not supported.

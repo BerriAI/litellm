@@ -33,6 +33,7 @@ from opentelemetry import trace
 from pydantic import BaseModel, TypeAdapter
 
 import litellm
+from litellm.cost.shared.batch_rates import BATCH_DISCOUNT
 from litellm import APIConnectionError, Router
 from litellm._logging import verbose_logger, verbose_router_logger
 from litellm.caching import RedisClusterCache
@@ -1937,7 +1938,11 @@ def test_model_group_info_lists_every_cost_map_price_of_a_deployment(local_model
 
     assert group is not None
     assert [(p.provider, dict(p.costs), p.tiered_pricing) for p in group.deployment_pricing] == [
-        ("openai", dict(_HUB_PRICES), ())
+        (
+            "openai",
+            {**_HUB_PRICES, "output_cost_per_token_batches": _HUB_PRICES["output_cost_per_token"] * BATCH_DISCOUNT},
+            (),
+        )
     ]
 
 
@@ -2175,7 +2180,12 @@ def test_model_group_info_lists_custom_prices_of_an_unmapped_deployment_and_skip
     assert [(p.provider, dict(p.costs)) for p in group.deployment_pricing] == [
         (
             "openai",
-            {"input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06, "cache_read_input_token_cost": 1e-07},
+            {
+                "input_cost_per_token": 1e-06,
+                "output_cost_per_token": 2e-06,
+                "cache_read_input_token_cost": 1e-07,
+                "cache_read_input_token_cost_batches": 5e-08,
+            },
         )
     ]
 
@@ -4760,10 +4770,13 @@ async def test_an_over_window_prompt_without_a_pdf_fetches_its_remote_image_once
 ):
     monkeypatch.setattr(litellm, "user_url_validation", False)
     prompt: Final = [
-        {"role": "user", "content": [
-            {"type": "text", "text": caption},
-            {"type": "image_url", "image_url": {"url": _REMOTE_IMAGE_URL, "detail": "high"}},
-        ]}
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": caption},
+                {"type": "image_url", "image_url": {"url": _REMOTE_IMAGE_URL, "detail": "high"}},
+            ],
+        }
     ]
     router: Final = _window_router(1, _GEMINI_MODELS[0], _CLAUDE_MODELS[0])
 
@@ -4869,15 +4882,43 @@ def test_every_occurrence_of_a_pdf_is_repriced_for_the_deployment_it_fits(
     [
         {"messages": _PDF_DOCUMENT_PROMPT},
         {"input": _PDF_RESPONSES_INPUT},
-        {"messages": [{"role": "user", "content": [
-            {"type": "document", "source": {"type": "url", "url": _PDF_URL}},
-        ]}]},
-        {"messages": [{"role": "user", "content": [
-            {"type": "document", "source": {"type": "content", "content": _PDF_DOCUMENT_PROMPT[0]["content"]}},
-        ]}]},
-        {"messages": [{"role": "user", "content": [
-            {"type": "tool_result", "tool_use_id": "document-tool", "content": _PDF_DOCUMENT_PROMPT[0]["content"]},
-        ]}]},
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "document", "source": {"type": "url", "url": _PDF_URL}},
+                    ],
+                }
+            ]
+        },
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "document",
+                            "source": {"type": "content", "content": _PDF_DOCUMENT_PROMPT[0]["content"]},
+                        },
+                    ],
+                }
+            ]
+        },
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "document-tool",
+                            "content": _PDF_DOCUMENT_PROMPT[0]["content"],
+                        },
+                    ],
+                }
+            ]
+        },
     ],
     ids=["anthropic_document", "responses_input_file", "document_url", "nested_document", "tool_result"],
 )
@@ -14446,9 +14487,7 @@ class TestMemberAutoRouterInference:
         assert (await self._route(router, request)).model == "permitted-model"
         assert len(self.teams.lookups) == 1
         assert len(self.stores.team_membership.lookups) == 1
-        self.teams.rows["router-team"] = self.team.model_copy(
-            update={"members_with_roles": []}
-        )
+        self.teams.rows["router-team"] = self.team.model_copy(update={"members_with_roles": []})
         await delete_cache_team_object(
             team_id=self.team.team_id,
             team_alias=None,
@@ -15230,22 +15269,20 @@ class TestAutoRouterTraceProvenance:
         request: Final = {"metadata": {**stale}, "litellm_metadata": {**stale}}
         with logger.tracer.start_as_current_span("request") as root:
             set_request_root_span(root)
-            call: Final = router.async_get_available_deployment(
+            deployment: Final = await router.async_get_available_deployment(
                 model="semantic", request_kwargs=request, messages=[{"role": "user", "content": "query-retry"}]
             )
-            if build_fails:
-                with pytest.raises(ValueError, match="API call failed"):
-                    await call
-            else:
-                await call
         spans: Final = {span.name: span for span in exporter.get_finished_spans()}
+        assert deployment["model_name"] == "answer"
         assert spans["route semantic"].attributes["litellm.routing.router_config_id"] == "semantic-definition"
         assert not any(event.name == "litellm.routing.retry" for event in spans["request"].events)
+        assert "routing_decision" not in request["metadata"]
+        assert "_autorouter_baseline_route" not in request["metadata"]
+        assert "_autorouter_baseline_route" not in request["litellm_metadata"]
         if build_fails:
-            assert all(
-                "routing_decision" not in bucket and "_autorouter_baseline_route" not in bucket
-                for bucket in (request["metadata"], request["litellm_metadata"])
-            )
+            assert request["litellm_metadata"]["routing_decision"]["cause"] == "semantic_error"
+            assert request["litellm_metadata"]["routing_decision"]["routed_model"] == "answer"
+            assert request["litellm_metadata"]["routing_decision"]["router_model_name"] == "semantic"
         else:
             assert sum(json.loads(call.request.content)["input"] == ["query-retry"] for call in upstream.calls) == 2
             assert request["litellm_metadata"]["routing_decision"]["cause"] == "semantic_match"
