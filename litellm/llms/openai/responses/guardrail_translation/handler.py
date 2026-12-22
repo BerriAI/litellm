@@ -77,7 +77,7 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
     OpenAiResponsesToChatCompletionStreamIterator,
     tool_call_dict_from_output_item,
 )
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, has_attributes, loads_json_object
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, has_attributes
 from litellm.litellm_core_utils.tool_fields import qualified_member_name
 from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
@@ -586,12 +586,30 @@ def _is_tool_call_input_item(item: object) -> bool:
     return isinstance(item, Mapping) and item.get("type") in _INPUT_TOOL_CALL_ITEM_TYPES
 
 
+def _unique_keys_object(pairs: Sequence[tuple[str, object]]) -> Mapping[str, object]:
+    """A decoded JSON object, refusing one that repeats a key."""
+    keys: Final = tuple(key for key, _ in pairs)
+    if len(set(keys)) != len(keys):
+        raise ValueError
+    return dict(pairs)
+
+
+def _sent_arguments_object(sent: object) -> Mapping[str, object] | None:
+    """Sent tool-call arguments as an object, or None when they are not one JSON object with unique keys."""
+    if not isinstance(sent, str):
+        return as_str_mapping(sent)
+    try:
+        return as_str_mapping(json.loads(sent, object_pairs_hook=_unique_keys_object))
+    except (ValueError, RecursionError):
+        return None
+
+
 def _returned_arguments_text(returned: object, sent: object) -> object:
     """A guardrail's tool-call arguments answer, with an object written as JSON text, or the sent value when equal to it."""
     returned_object: Final = as_str_mapping(returned)
     if returned_object is None:
         return returned
-    sent_object: Final = loads_json_object(sent) if isinstance(sent, str) else as_str_mapping(sent)
+    sent_object: Final = _sent_arguments_object(sent)
     try:
         unchanged: Final = returned_object == sent_object
         text: Final = "" if unchanged else json.dumps(returned_object, ensure_ascii=False)
