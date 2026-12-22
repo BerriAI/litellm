@@ -1,5 +1,4 @@
 import React from "react";
-import { useForm } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { CircleCheck, Trash2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -7,6 +6,9 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { TableCell, TableRow } from "@/components/ui/table";
+import { useZodForm } from "@/lib/forms/useZodForm";
+import { isEmptyAlertingSubmission } from "./mapper";
+import { alertingFormSchema, type AlertingFormValues } from "./schema";
 
 interface AlertingSetting {
   field_name: string;
@@ -14,6 +16,7 @@ interface AlertingSetting {
   field_type: string;
   field_value: any;
   stored_in_db: boolean | null;
+  source?: string | null;
   premium_field: boolean;
 }
 
@@ -25,8 +28,6 @@ interface DynamicFormProps {
   premiumUser: boolean;
 }
 
-type AlertingFormValues = Record<string, string | boolean>;
-
 const DynamicForm: React.FC<DynamicFormProps> = ({
   alertingSettings,
   handleInputChange,
@@ -35,16 +36,10 @@ const DynamicForm: React.FC<DynamicFormProps> = ({
   premiumUser,
 }) => {
   const { t } = useTranslation();
-  const form = useForm<AlertingFormValues>({ defaultValues: {} });
+  const form = useZodForm(alertingFormSchema, { defaultValues: {} });
 
   const onFinish = (formData: AlertingFormValues) => {
-    const isEmpty = Object.entries(formData).every(([, value]) => {
-      if (typeof value === "boolean") {
-        return false;
-      }
-      return value === "" || value === null || value === undefined;
-    });
-    if (!isEmpty) {
+    if (!isEmptyAlertingSubmission(formData)) {
       handleSubmit(formData);
     }
   };
@@ -87,6 +82,24 @@ const DynamicForm: React.FC<DynamicFormProps> = ({
     return <Input value={setting.field_value ?? ""} onChange={(event) => handleTextChange(setting, event)} />;
   };
 
+  const renderStorageBadge = (setting: AlertingSetting) => {
+    if (setting.stored_in_db === true) {
+      return (
+        <Badge variant="secondary">
+          <CircleCheck />
+          {t("loggingAndAlerts.alerting.storage.inDb")}
+        </Badge>
+      );
+    }
+    if (setting.source === "default") {
+      return <Badge variant="outline">{t("loggingAndAlerts.alerting.storage.default")}</Badge>;
+    }
+    if (setting.stored_in_db === false && setting.source !== "unset") {
+      return <Badge variant="outline">{t("loggingAndAlerts.alerting.storage.inConfig")}</Badge>;
+    }
+    return <Badge variant="outline">{t("loggingAndAlerts.alerting.storage.notSet")}</Badge>;
+  };
+
   return (
     <form onSubmit={form.handleSubmit(onFinish)} noValidate>
       {alertingSettings.map((value, index) => (
@@ -106,18 +119,7 @@ const DynamicForm: React.FC<DynamicFormProps> = ({
           ) : (
             <TableCell>{renderControl(value)}</TableCell>
           )}
-          <TableCell>
-            {value.stored_in_db == true ? (
-              <Badge variant="secondary">
-                <CircleCheck />
-                {t("loggingAndAlerts.alerting.storage.inDb")}
-              </Badge>
-            ) : value.stored_in_db == false ? (
-              <Badge variant="outline">{t("loggingAndAlerts.alerting.storage.inConfig")}</Badge>
-            ) : (
-              <Badge variant="outline">{t("loggingAndAlerts.alerting.storage.notSet")}</Badge>
-            )}
-          </TableCell>
+          <TableCell>{renderStorageBadge(value)}</TableCell>
           <TableCell>
             <Button
               type="button"

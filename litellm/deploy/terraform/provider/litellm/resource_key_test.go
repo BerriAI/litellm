@@ -1719,3 +1719,60 @@ func TestResourceKeyUpdateRecreatesCascadeDeletedKeyWithMetadataChange(t *testin
 		t.Errorf("Id = %q, want the recreated key's new-token", d.Id())
 	}
 }
+
+func TestKeyCreateSendsExplicitZeroLimitsAndOmitsUnset(t *testing.T) {
+	ctx := context.Background()
+	var captured map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/key/generate":
+			body, _ := io.ReadAll(r.Body)
+			json.Unmarshal(body, &captured)
+			w.Write([]byte(`{"key":"tok-1","token":"tok-1"}`))
+		case "/key/info":
+			w.Write([]byte(`{"key":"tok-1","info":{"key_alias":"zero-key","tpm_limit":0,"rpm_limit":0,"max_budget":0}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	res := resourceKey()
+	client := NewClient(srv.URL, "test-key", true)
+	cfg := map[string]interface{}{
+		"key_alias":  "zero-key",
+		"tpm_limit":  0,
+		"rpm_limit":  0,
+		"max_budget": 0.0,
+	}
+	diff, err := res.Diff(ctx, nil, terraform.NewResourceConfigRaw(cfg), client)
+	if err != nil {
+		t.Fatalf("diff failed: %v", err)
+	}
+	attrTypes := res.CoreConfigSchema().ImpliedType().AttributeTypes()
+	vals := make(map[string]cty.Value, len(attrTypes))
+	for name, ty := range attrTypes {
+		vals[name] = cty.NullVal(ty)
+	}
+	vals["key_alias"] = cty.StringVal("zero-key")
+	vals["tpm_limit"] = cty.NumberIntVal(0)
+	vals["rpm_limit"] = cty.NumberIntVal(0)
+	vals["max_budget"] = cty.NumberFloatVal(0)
+	diff.RawConfig = cty.ObjectVal(vals)
+
+	if _, diags := res.Apply(ctx, nil, diff, client); diags.HasError() {
+		t.Fatalf("apply failed: %v", diags)
+	}
+	for _, field := range []string{"tpm_limit", "rpm_limit", "max_budget"} {
+		got, ok := captured[field]
+		if !ok || got != float64(0) {
+			t.Errorf("payload %s = %v (present=%v), want 0", field, got, ok)
+		}
+	}
+	for _, field := range []string{"soft_budget", "max_parallel_requests"} {
+		if _, present := captured[field]; present {
+			t.Errorf("omitted field %s should not be sent, got %v", field, captured[field])
+		}
+	}
+}

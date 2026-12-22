@@ -9,13 +9,13 @@ pub trait Lookup {
         self.get(name).filter(|value| !value.is_empty())
     }
 
-    fn enabled(&self, name: &str) -> Option<bool> {
+    fn is_enabled(&self, name: &str) -> Option<bool> {
         self.get(name)
             .is_some_and(|value| str_to_bool(&value) == Some(true))
             .then_some(true)
     }
 
-    fn parsed<T: FromStr>(&self, name: &str) -> Option<T>
+    fn get_parsed<T: FromStr>(&self, name: &str) -> Option<T>
     where
         Self: Sized,
     {
@@ -121,20 +121,20 @@ mod tests {
             ("OFF", "false"),
             ("ONE", "1"),
         ]);
-        assert_eq!(env.enabled("LOWER"), Some(true));
-        assert_eq!(env.enabled("PADDED"), Some(true));
-        assert_eq!(env.enabled("OFF"), None);
-        assert_eq!(env.enabled("ONE"), None);
-        assert_eq!(env.enabled("ABSENT"), None);
+        assert_eq!(env.is_enabled("LOWER"), Some(true));
+        assert_eq!(env.is_enabled("PADDED"), Some(true));
+        assert_eq!(env.is_enabled("OFF"), None);
+        assert_eq!(env.is_enabled("ONE"), None);
+        assert_eq!(env.is_enabled("ABSENT"), None);
     }
 
     #[test]
     fn parsed_trims_and_skips_values_that_do_not_parse() {
         let env = env_of(&[("PADDED", " 45 "), ("WORD", "soon"), ("FRACTION", "0.5")]);
-        assert_eq!(env.parsed::<u32>("PADDED"), Some(45));
-        assert_eq!(env.parsed::<u32>("WORD"), None);
-        assert_eq!(env.parsed::<f64>("FRACTION"), Some(0.5));
-        assert_eq!(env.parsed::<u32>("ABSENT"), None);
+        assert_eq!(env.get_parsed::<u32>("PADDED"), Some(45));
+        assert_eq!(env.get_parsed::<u32>("WORD"), None);
+        assert_eq!(env.get_parsed::<f64>("FRACTION"), Some(0.5));
+        assert_eq!(env.get_parsed::<u32>("ABSENT"), None);
     }
 
     #[derive(Debug, Default, PartialEq)]

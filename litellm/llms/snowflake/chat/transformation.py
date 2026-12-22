@@ -13,11 +13,14 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypedDict
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from typing_extensions import ReadOnly
 
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.prompt_templates.factory import (
     anthropic_process_openai_file_message,
     convert_to_anthropic_tool_result,
@@ -29,7 +32,12 @@ from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator as AnthropicStreamParser
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.common_utils import normalize_cache_control_in_anthropic_payload
-from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolCallChunk, ChatCompletionToolMessage
+from litellm.types.llms.openai import (
+    AllMessageValues,
+    ChatCompletionToolCallChunk,
+    ChatCompletionToolMessage,
+    ChatCompletionUsageBlock,
+)
 from litellm.types.utils import (
     Choices,
     GenericStreamingChunk,
@@ -54,6 +62,13 @@ ANTHROPIC_VERSION: Final = "2023-06-01"
 _CLAUDE_MODEL_PREFIXES: Final = (
     "claude-",
     "claude_",
+)
+
+_CORTEX_MESSAGES_ROUTE: Final = "cortex/v1/messages"
+_CORTEX_CHAT_COMPLETIONS_ROUTE: Final = "cortex/v1/chat/completions"
+_CORTEX_ENDPOINT_SUFFIXES: Final = (
+    f"/{_CORTEX_MESSAGES_ROUTE}",
+    f"/{_CORTEX_CHAT_COMPLETIONS_ROUTE}",
 )
 
 
@@ -102,6 +117,20 @@ def is_snowflake_claude_model(model: str) -> bool:
     """Return True if model name (after stripping snowflake/ prefix) is a Claude model."""
     name: Final = model.lower().removeprefix("snowflake/")
     return any(name.startswith(p) for p in _CLAUDE_MODEL_PREFIXES)
+
+
+def _rewrite_full_cortex_endpoint_url(api_base: str, route: str) -> str | None:
+    parts: Final = urlsplit(api_base)
+    normalized_path: Final = parts.path.rstrip("/")
+    matched_suffix: Final = next(
+        (suffix for suffix in _CORTEX_ENDPOINT_SUFFIXES if normalized_path.endswith(suffix)),
+        None,
+    )
+    if matched_suffix is None:
+        return None
+    base_path: Final = normalized_path.removesuffix(matched_suffix).rstrip("/")
+    rewritten_path: Final = f"{base_path}/{route}"
+    return urlunsplit((parts.scheme, parts.netloc, rewritten_path, parts.query, parts.fragment))
 
 
 def _convert_image_url_to_anthropic(block: Mapping[str, object]) -> object:
@@ -248,6 +277,8 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         ]
         if is_snowflake_claude_model(model):
             params.append("thinking")
+        else:
+            params.append("stream_options")
         return params
 
     def get_complete_url(
@@ -259,10 +290,13 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         litellm_params: Mapping[str, object],
         stream: bool | None = None,
     ) -> str:
-        api_base = self._get_api_base(api_base, optional_params)
-        if is_snowflake_claude_model(model):
-            return join_api_base(api_base, "cortex/v1/messages")
-        return join_api_base(api_base, "cortex/v1/chat/completions")
+        route: Final = _CORTEX_MESSAGES_ROUTE if is_snowflake_claude_model(model) else _CORTEX_CHAT_COMPLETIONS_ROUTE
+        if api_base:
+            rewritten_url: Final = _rewrite_full_cortex_endpoint_url(api_base, route)
+            if rewritten_url is not None:
+                return rewritten_url
+        resolved_base: Final = self._get_api_base(api_base, optional_params)
+        return join_api_base(resolved_base, route)
 
     def validate_environment(
         self,
@@ -586,6 +620,7 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
 
         returned_response: Final = ModelResponse(**response_json)
         returned_response.model = "snowflake/" + (returned_response.model or "")
+        set_hidden_param(returned_response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, "snowflake/")
 
         if model is not None:
             returned_response.hidden_params["model"] = model
@@ -650,6 +685,7 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         model_response.choices = [choice]
         model_response.usage = usage
         model_response.model = "snowflake/" + response_json.get("model", model)
+        set_hidden_param(model_response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, "snowflake/")
         model_response.id = response_json.get("id", "")
 
         if model is not None:
@@ -668,6 +704,26 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
             sync_stream=sync_stream,
             json_mode=json_mode,
         )
+
+
+def _openai_chunk_usage(chunk: Mapping[str, object]) -> ChatCompletionUsageBlock | None:
+    usage: Final = as_str_mapping(chunk.get("usage"))
+    if usage is None:
+        return None
+    prompt_tokens: Final = usage.get("prompt_tokens")
+    completion_tokens: Final = usage.get("completion_tokens")
+    if not isinstance(prompt_tokens, int) or not isinstance(completion_tokens, int):
+        return None
+    total_tokens: Final = usage.get("total_tokens")
+    prompt_details: Final = as_str_mapping(usage.get("prompt_tokens_details"))
+    completion_details: Final = as_str_mapping(usage.get("completion_tokens_details"))
+    return ChatCompletionUsageBlock(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens if isinstance(total_tokens, int) else prompt_tokens + completion_tokens,
+        prompt_tokens_details=None if prompt_details is None else dict(prompt_details),
+        completion_tokens_details=None if completion_details is None else dict(completion_details),
+    )
 
 
 class SnowflakeStreamingHandler(BaseModelResponseIterator):
@@ -696,17 +752,17 @@ class SnowflakeStreamingHandler(BaseModelResponseIterator):
 
     def chunk_parser(self, chunk: dict[str, object]) -> GenericStreamingChunk | ModelResponseStream:
         if "choices" in chunk:
-            return self._parse_openai_chunk(chunk)
+            return self._parse_openai_chunk(chunk, _openai_chunk_usage(chunk))
         return self._anthropic_parser.chunk_parser(chunk)
 
-    def _parse_openai_chunk(self, chunk: dict) -> GenericStreamingChunk:
+    def _parse_openai_chunk(self, chunk: dict, usage: ChatCompletionUsageBlock | None) -> GenericStreamingChunk:
         choices: Final = chunk.get("choices", [])
         if not choices:
             return GenericStreamingChunk(
                 text="",
                 is_finished=False,
                 finish_reason="",
-                usage=None,
+                usage=usage,
                 index=0,
                 tool_use=None,
             )
@@ -735,7 +791,7 @@ class SnowflakeStreamingHandler(BaseModelResponseIterator):
             text=text,
             is_finished=finish_reason != "",
             finish_reason=finish_reason,
-            usage=None,
+            usage=usage,
             index=choice.get("index", 0),
             tool_use=tool_use,
         )

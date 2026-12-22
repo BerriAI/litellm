@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Final, Literal, Protocol
 
 from typing_extensions import assert_never
@@ -44,6 +44,7 @@ from litellm.proxy.mcp_server.outbound_credentials.result import (
 )
 from litellm.proxy.mcp_server.outbound_credentials.types import (
     CredError,
+    OAuthEndpointTrust,
     ServerSpec,
     TokenExchangeConfig,
 )
@@ -94,6 +95,10 @@ class SubjectTokenRejected(Exception):
     def __init__(self, detail: str, *, claims: str | None = None) -> None:
         super().__init__(detail)
         self.claims = claims
+
+
+class TokenExchangeEndpointRefused(Exception):
+    pass
 
 
 class TokenExchangeClientError(Exception):
@@ -233,16 +238,21 @@ class OboTokenExchanger:
         self,
         http_post: ExchangeHttpPost,
         *,
+        trusted_http_post: Callable[
+            [str, Mapping[str, str], Mapping[str, str], OAuthEndpointTrust], Awaitable[Mapping[str, object] | None]
+        ]
+        | None = None,
         cache: TokenCacheBackend | None = None,
-        coordinator: RefreshCoordinator | None = None,
+        coordinator: RefreshCoordinator[OAuthToken | None] | None = None,
         clock: Callable[[], float] = time.time,
         default_ttl_seconds: float = _DEFAULT_TTL_SECONDS,
         min_ttl_seconds: float = _MIN_TTL_SECONDS,
         expiry_buffer_seconds: float = _EXPIRY_BUFFER_SECONDS,
     ) -> None:
         self._http_post = http_post
+        self._trusted_http_post = trusted_http_post
         self._cache: TokenCacheBackend = cache or InMemoryTokenCacheBackend(clock=clock)
-        self._coordinator: RefreshCoordinator = coordinator or InProcessRefreshCoordinator()
+        self._coordinator: RefreshCoordinator[OAuthToken | None] = coordinator or InProcessRefreshCoordinator()
         self._clock = clock
         self._default_ttl_seconds = default_ttl_seconds
         self._min_ttl_seconds = min_ttl_seconds
@@ -300,7 +310,11 @@ class OboTokenExchanger:
             verbose_logger.debug(
                 "Exchanging token for MCP server %s at %s (audience=%s)", server_id, endpoint, config.audience
             )
-            body: Final = await self._http_post(endpoint, form, client_auth.headers)
+            body: Final = (
+                await self._trusted_http_post(endpoint, form, client_auth.headers, config.endpoint_trust)
+                if self._trusted_http_post is not None
+                else await self._http_post(endpoint, form, client_auth.headers)
+            )
             if body is None:
                 return None
             token: Final = self._token_from_body(body)
@@ -315,6 +329,8 @@ class OboTokenExchanger:
 
         try:
             token: Final = await self._coordinator.run(cache_key, server_id, refresh=run_exchange, reread=reread)
+        except TokenExchangeEndpointRefused:
+            return Error(CredError.of_oauth_endpoint_refused(config.token_exchange_endpoint_field))
         except SubjectTokenRejected as rejected:
             # The IdP rejected the subject token (4xx). This is non-retryable: the caller must
             # re-authenticate with the IdP, so it surfaces as a 401 (the OBO challenge), not a 503.
@@ -346,7 +362,7 @@ class OboTokenExchanger:
         """Drop the cached exchanged token so the next call re-exchanges (e.g. after an upstream 401)."""
         await self._cache.delete(_cache_key(subject_token, tenant_id, config), server.server_id)
 
-    def _token_from_body(self, body: dict[str, object]) -> OAuthToken | None:
+    def _token_from_body(self, body: Mapping[str, object]) -> OAuthToken | None:
         access_token: Final = body.get("access_token")
         if not isinstance(access_token, str) or not access_token:
             return None

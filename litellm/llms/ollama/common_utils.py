@@ -7,9 +7,10 @@ import httpx
 from openai.types.chat import ChatCompletionChunk
 from pydantic import BaseModel, TypeAdapter
 
+import litellm
 from litellm import verbose_logger
 from litellm._uuid import uuid
-from litellm.litellm_core_utils.core_helpers import require_attributes
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, require_attributes
 from litellm.litellm_core_utils.model_cost_table import FailedLookup
 from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning
 from litellm.litellm_core_utils.url_utils import join_api_base
@@ -74,22 +75,24 @@ class OllamaError(BaseLLMException):
         super().__init__(status_code=status_code, message=message, headers=headers)
 
 
+def _carries_input_audio(message: object) -> bool:
+    fields: Final = as_str_mapping(message.model_dump() if isinstance(message, BaseModel) else message) or {}
+    parts: Final = as_object_list(fields.get("content")) or ()
+    return any((as_str_mapping(part) or {}).get("type") == "input_audio" for part in parts)
+
+
+def reject_input_audio(route: str, messages: Iterable[object], litellm_params: Mapping[str, object]) -> None:
+    if litellm.drop_params is True or litellm_params.get("drop_params") is True:
+        return
+    if any(map(_carries_input_audio, messages)):
+        raise OllamaError(
+            status_code=400,
+            message=f"{route} sends text and images only; remove input_audio from the message, or set drop_params: true to drop it",
+            headers={},
+        )
+
+
 _JPEG_AND_PNG_SIGNATURES: Final = (b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n")
-
-
-def _reencode_as_jpeg(raw_image: bytes, original: str) -> str:
-    try:
-        from PIL import Image
-    except Exception:
-        raise Exception("ollama image conversion failed please run `pip install Pillow`")
-
-    try:
-        picture: Final = Image.open(io.BytesIO(raw_image))
-    except Exception:
-        return original
-    jpeg_image: Final = io.BytesIO()
-    picture.convert("RGB").save(jpeg_image, "JPEG")
-    return base64.b64encode(jpeg_image.getvalue()).decode("utf-8")
 
 
 def convert_image(image: str) -> str:
@@ -100,7 +103,17 @@ def convert_image(image: str) -> str:
         return image
     if raw_image.startswith(_JPEG_AND_PNG_SIGNATURES):
         return payload
-    return _reencode_as_jpeg(raw_image, original=image)
+    try:
+        from PIL import Image
+    except ImportError:
+        return payload
+    try:
+        picture: Final = Image.open(io.BytesIO(raw_image))
+    except Exception:
+        return image
+    jpeg_image: Final = io.BytesIO()
+    picture.convert("RGB").save(jpeg_image, "JPEG")
+    return base64.b64encode(jpeg_image.getvalue()).decode("utf-8")
 
 
 _convert_image = convert_image
@@ -341,3 +354,12 @@ def ollama_think(model: str, reasoning_effort: object) -> object:
     if isinstance(reasoning_effort, str) and not think and reasoning_effort != "none":
         warn_dropped_reasoning("reasoning_effort", reasoning_effort, model, _THINK_OFF_REASON, drop_params_gated=False)
     return think
+
+
+def with_bearer_authorization(
+    headers: dict[str, object] | None,  # mutable-ok: logging holds this dict, so the header is added in place
+    api_key: str | None,
+) -> dict[str, object] | None:  # mutable-ok: the http handler adds its own headers to the returned dict
+    if headers is not None and api_key is not None and "Authorization" not in headers:
+        headers["Authorization"] = f"Bearer {api_key}"  # rebind-ok: logging reads this same dict
+    return headers

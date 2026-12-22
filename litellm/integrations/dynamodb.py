@@ -1,5 +1,5 @@
 #### What this does ####
-#    On success + failure, log events to Supabase
+#    On success + failure, log events to DynamoDB
 
 import os
 import traceback

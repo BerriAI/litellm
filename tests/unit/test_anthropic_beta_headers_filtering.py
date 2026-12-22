@@ -519,19 +519,41 @@ class TestAnthropicBetaHeadersFiltering:
 
         assert filtered == ["dangerous-tool-use-2026-09-03"]
 
-    @pytest.mark.parametrize("provider", ["anthropic", "vertex_ai"])
+    @pytest.mark.parametrize("provider", ["anthropic", "vertex_ai", "bedrock"])
     def test_inline_tools_forwarded(self, provider: str) -> None:
         """inline-tools-2026-09-15 lets a `tool_addition` system message carry a new tool mid-conversation.
         Anthropic documents it for the Claude API
         (https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages, fetched 2026-10-07),
         and a live Vertex rawPredict call on claude-opus-5-5 honored it on 2026-10-07 while answering 400 on the
-        `tool_addition` block without it."""
+        `tool_addition` block without it. AWS documents it for Bedrock InvokeModel and answers 400 to a
+        `tool_definition` block sent without it
+        (https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-anthropic-claude-messages-tool-use.html,
+        fetched 2026-11-29)."""
         filtered: Final = filter_and_transform_beta_headers(
             beta_headers=["inline-tools-2026-09-15"],
             provider=provider,
         )
 
         assert filtered == ["inline-tools-2026-09-15"]
+
+    def test_mcp_client_2026_11_21_forwarded_to_anthropic(self) -> None:
+        filtered: Final = filter_and_transform_beta_headers(
+            beta_headers=["mcp-client-2026-11-21"],
+            provider="anthropic",
+        )
+
+        assert filtered == ["mcp-client-2026-11-21"]
+
+    @pytest.mark.parametrize("provider", ["bedrock_converse", "bedrock", "bedrock_mantle", "vertex_ai", "databricks"])
+    def test_mcp_client_2026_11_21_follows_the_earlier_mcp_client_beta_on_platforms_without_mcp(
+        self, provider: str
+    ) -> None:
+        filtered: Final = filter_and_transform_beta_headers(
+            beta_headers=["mcp-client-2025-11-20", "mcp-client-2026-11-21"],
+            provider=provider,
+        )
+
+        assert filtered == []
 
     @pytest.mark.parametrize("provider", ["anthropic", "azure_ai", "vertex_ai"])
     def test_task_budgets_and_computer_use_betas_reach_every_platform(self, provider: str) -> None:

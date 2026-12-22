@@ -14,11 +14,13 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 import litellm
-from litellm.constants import LITELLM_TRUNCATED_PAYLOAD_FIELD, PREVIOUS_RESPONSE_IDS_METADATA_KEY
+from litellm.constants import LITELLM_TRUNCATED_PAYLOAD_FIELD, PREVIOUS_RESPONSE_IDS_METADATA_KEY, REDACTED_BY_LITELLM
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.prompt_templates.factory import EMPTY_TEXT_PLACEHOLDER
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
+from litellm.litellm_core_utils.redact_messages import redacted_standard_logging_payload
 from litellm.litellm_core_utils.tool_fields import chat_member_name, truncate_tool_name
+from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.proxy._types import SpendLogsPayload
 from litellm.proxy.spend_tracking.legacy_spend_log_rows import (
     _get_proxy_server_request_for_spend_logs_payload,
@@ -655,8 +657,10 @@ async def test_message_history_looks_up_the_decoded_chat_completion_id():
 class _StoredSpendLogs:
     def __init__(self, rows: tuple[dict, ...]) -> None:
         self.rows = rows
+        self.lookups = 0
 
     async def query_raw(self, query: str, request_ids: Sequence[str]) -> list[dict]:
+        self.lookups += 1
         sessions: Final = {row["session_id"] for row in self.rows if row["request_id"] in request_ids}
         return [row for row in self.rows if row["session_id"] in sessions]
 
@@ -775,6 +779,66 @@ def test_normalize_redacted_arguments_skips_custom_tool_calls():
 
     assert message.tool_calls[0].custom.input == "print(1)"
     assert message.tool_calls[1].function.arguments == "{}"
+
+
+def test_stored_tool_call_without_arguments_is_replayed_as_an_empty_json_object():
+    """A previous_response_id turn replays the stored assistant tool call to the provider."""
+    message: Final = Message(
+        content=None,
+        tool_calls=[{"id": "call_f", "type": "function", "function": {"name": "list_files", "arguments": ""}}],
+    )
+
+    _normalize_redacted_tool_call_arguments(message)
+
+    assert json.loads(message.tool_calls[0].function.arguments) == {}
+
+
+def test_stored_custom_tool_call_without_input_is_replayed_with_its_content_wrapper():
+    """The bridged schema of a custom tool requires content, and the cached copy of the same call carries it."""
+    history: Final = []
+
+    ResponsesSessionHandler.extend_chat_completion_message_with_spend_log_payload(
+        spend_log={
+            "response": {
+                "id": "chatcmpl-stored",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_patch",
+                                    "type": "function",
+                                    "function": {"name": "apply_patch", "arguments": ""},
+                                },
+                                {
+                                    "id": "call_list",
+                                    "type": "function",
+                                    "function": {"name": "list_files", "arguments": ""},
+                                },
+                            ],
+                        },
+                    }
+                ],
+            }
+        },
+        proxy_server_request_dict={
+            "input": "patch it",
+            "tools": [
+                {"type": "custom", "name": "apply_patch"},
+                {"type": "function", "name": "list_files", "parameters": {"type": "object", "properties": {}}},
+            ],
+        },
+        chat_completion_message_history=history,
+    )
+
+    replayed: Final = {
+        tool_call.function.name: json.loads(tool_call.function.arguments) for tool_call in history[-1].tool_calls
+    }
+    assert replayed == {"apply_patch": {"content": ""}, "list_files": {}}
 
 
 @pytest.mark.asyncio
@@ -1190,6 +1254,30 @@ async def test_reads_and_cancels_of_a_response_the_session_already_holds_replay_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stored_in", ["input", "output"])
+async def test_previous_response_history_leaves_out_the_web_searches_gemini_ran(stored_in: str) -> None:
+    searches: Final = [search.model_dump() for search in gemini_web_search_calls("resp_gemini", ["persimmon", "fig"])]
+    prompt: Final = [{"role": "user", "content": "Find a fruit tree"}]
+    answer: Final = [_identified_output_message("msg_answer", "A persimmon.")]
+    gemini_turn: Final = {
+        "request_id": "resp_gemini",
+        "call_type": "aresponses",
+        "session_id": "session-with-searches",
+        "proxy_server_request": json.dumps({"input": [*prompt, *searches] if stored_in == "input" else prompt}),
+        "response": {
+            "id": "resp_gemini",
+            "object": "response",
+            "status": "completed",
+            "output": [*searches, *answer] if stored_in == "output" else answer,
+        },
+    }
+
+    session: Final = await _history_from_stored_turns((gemini_turn,), "resp_gemini")
+
+    assert _replayed_roles_and_texts(session) == [("user", "Find a fruit tree"), ("assistant", "A persimmon.")]
+
+
+@pytest.mark.asyncio
 async def test_a_polled_background_response_replays_its_finished_output_once():
     answer: Final = [_identified_output_message("msg_answer", "One, two, three")]
     spend_logs: Final = (
@@ -1378,6 +1466,7 @@ class _SqliteBackedPrismaDB:
             'INSERT INTO "LiteLLM_SpendLogs" VALUES (?, ?, ?, ?, ?, ?, ?)',
             [(*row, json.dumps(metadata[row[0]]) if row[0] in metadata else None) for row in rows],
         )
+        self.reads: list[tuple[object, ...]] = []
 
     async def query_raw(self, query: str, *args: object) -> list[dict[str, object]]:
         sqlite_query: Final = (
@@ -1386,7 +1475,9 @@ class _SqliteBackedPrismaDB:
             .replace("IS NOT DISTINCT FROM", "IS")
         )
         sqlite_args: Final = tuple(json.dumps(arg) if isinstance(arg, list) else arg for arg in args)
-        return [dict(row) for row in self._connection.execute(sqlite_query, sqlite_args)]
+        rows: Final = [dict(row) for row in self._connection.execute(sqlite_query, sqlite_args)]
+        self.reads.append(tuple(row["request_id"] for row in rows))
+        return rows
 
 
 @pytest.mark.asyncio
@@ -1512,6 +1603,176 @@ async def test_the_replayed_turns_become_the_next_turns_path_to_the_root():
         )
 
     assert session["previous_response_ids"] == ("root", "b2")
+
+
+async def _path_stored_by_a_turn_whose_lookup_missed(
+    previous_response_id: str, client_response_ids: tuple[str, ...] = ()
+) -> Mapping[str, object]:
+    fake_prisma_client: Final = _FakePrismaClient(results=[])
+    fake_prisma_client.db = _SqliteBackedPrismaDB([])
+    with patch("litellm.proxy.proxy_server.prisma_client", fake_prisma_client):
+        session: Final = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
+            previous_response_id, client_response_ids=client_response_ids
+        )
+    assert session["messages"] == []
+    return _stored_path(*session["previous_response_ids"])
+
+
+@pytest.mark.asyncio
+async def test_follow_ups_of_turns_whose_lookups_missed_still_replay_every_ancestor_and_no_other_branch(
+    instant_session_lookup_retries: None,
+):
+    """Each miss turn was sent before the turn it continues was logged, the first naming it by its client's id."""
+    sqlite_db: Final = _SqliteBackedPrismaDB(
+        [
+            ("root", "key", "first-session", "2026-01-01T00:00:01", "", ""),
+            ("logged", "key", "first-session", "2026-01-01T00:00:02", "", ""),
+            ("missed-once", "key", "second-session", "2026-01-01T00:00:03", "", ""),
+            ("missed-twice", "key", "third-session", "2026-01-01T00:00:04", "", ""),
+            ("other-branch", "key", "third-session", "2026-01-01T00:00:05", "", ""),
+        ],
+        metadata={
+            "root": _stored_path(),
+            "logged": _stored_path("root"),
+            "missed-once": await _path_stored_by_a_turn_whose_lookup_missed("logged-as-routed", ("logged",)),
+            "missed-twice": await _path_stored_by_a_turn_whose_lookup_missed("missed-once"),
+            "other-branch": _stored_path("missed-twice"),
+        },
+    )
+
+    assert await _history_request_ids(sqlite_db, "missed-twice") == ["root", "logged", "missed-once", "missed-twice"]
+
+
+@pytest.mark.asyncio
+async def test_a_follow_up_of_missed_lookups_reads_each_turn_once_after_retention_deleted_the_root(
+    instant_session_lookup_retries: None,
+):
+    sqlite_db: Final = _SqliteBackedPrismaDB(
+        [
+            ("kept", "key", "session", "2026-01-01T00:00:02", "", ""),
+            ("missed-1", "key", "session", "2026-01-01T00:00:03", "", ""),
+            ("missed-2", "key", "session", "2026-01-01T00:00:04", "", ""),
+            ("missed-3", "key", "session", "2026-01-01T00:00:05", "", ""),
+        ],
+        metadata={
+            "kept": _stored_path("deleted-root"),
+            "missed-1": await _path_stored_by_a_turn_whose_lookup_missed("kept"),
+            "missed-2": await _path_stored_by_a_turn_whose_lookup_missed("missed-1"),
+            "missed-3": await _path_stored_by_a_turn_whose_lookup_missed("missed-2"),
+        },
+    )
+
+    replayed: Final = await _history_request_ids(sqlite_db, "missed-3")
+
+    assert replayed == ["kept", "missed-1", "missed-2", "missed-3"]
+    assert len(sqlite_db.reads) <= len(replayed) + 1
+    assert sum(map(len, sqlite_db.reads)) <= len(replayed) + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("rows", "metadata", "previous_response_id", "replayed"),
+    [
+        pytest.param(
+            [
+                ("root", "key", "session", "2026-01-01T00:00:01", "", ""),
+                ("child", "key", "session", "2026-01-01T00:00:03", "", ""),
+                ("other-branch", "key", "session", "2026-01-01T00:00:04", "", ""),
+            ],
+            {"root": _stored_path(), "child": _stored_path("never-logged"), "other-branch": _stored_path("root")},
+            "child",
+            ["child"],
+            id="the turn a missed lookup continued was never logged",
+        ),
+        pytest.param(
+            [
+                ("other-chat", "key", "session", "2026-01-01T00:00:01", "", ""),
+                ("blue", "key", "session", "2026-01-01T00:00:03", "", ""),
+                ("red", "key", "session", "2026-01-01T00:00:04", "", ""),
+                ("red-2", "key", "session", "2026-01-01T00:00:05", "", ""),
+            ],
+            {
+                "other-chat": _stored_path(),
+                "blue": _stored_path("deleted-root"),
+                "red": _stored_path("deleted-root"),
+                "red-2": _stored_path("deleted-root", "red"),
+            },
+            "red-2",
+            ["red", "red-2"],
+            id="retention deleted the first turn of a forked chat",
+        ),
+        pytest.param(
+            [
+                ("old-1", "key", "session", "2026-01-01T00:00:01", "", ""),
+                ("old-2", "key", "session", "2026-01-01T00:00:02", "", ""),
+                ("child", "key", "session", "2026-01-01T00:00:03", "", ""),
+            ],
+            {"child": _stored_path("old-2")},
+            "child",
+            ["old-1", "old-2", "child"],
+            id="the turn a missed lookup continued was logged before paths existed",
+        ),
+        pytest.param(
+            [
+                ("old-1", "key", "session", "2026-01-01T00:00:01", "", ""),
+                ("old-2", "key", "session", "2026-01-01T00:00:02", "", ""),
+                ("old-other-branch", "key", "session", "2026-01-01T00:00:03", "", ""),
+                ("child", "key", "session", "2026-01-01T00:00:04", "", ""),
+            ],
+            {"child": _stored_path("old-2")},
+            "child",
+            ["old-1", "old-2", "child"],
+            id="a turn logged before paths existed and its later sibling",
+        ),
+        pytest.param(
+            [
+                ("earlier-root", "key", "session", "2026-01-01T00:00:01", "", ""),
+                ("earlier-reply", "key", "session", "2026-01-01T00:00:02", "", ""),
+                ("root", "key", "session", "2026-01-01T00:00:03", "", ""),
+                ("child", "key", "session", "2026-01-01T00:00:04", "", ""),
+            ],
+            {
+                "earlier-root": _stored_path(),
+                "earlier-reply": _stored_path("earlier-root"),
+                "root": _stored_path(),
+                "child": _stored_path("root"),
+            },
+            "child",
+            ["root", "child"],
+            id="a new conversation reusing the session",
+        ),
+    ],
+)
+async def test_a_gap_in_a_stored_path_reads_the_session_only_before_a_turn_logged_before_paths_existed(
+    rows: list[tuple[str, str, str, str, str | None, str | None]],
+    metadata: Mapping[str, Mapping[str, object]],
+    previous_response_id: str,
+    replayed: list[str],
+):
+    """The session is the only record of the turns before one logged before paths existed, and anywhere else it would
+    bring in other branches and chats."""
+    assert await _history_request_ids(_SqliteBackedPrismaDB(rows, metadata), previous_response_id) == replayed
+
+
+@pytest.mark.asyncio
+async def test_a_turn_continued_along_a_stored_path_takes_the_session_of_the_turn_it_continues():
+    """The root of the path may belong to another session, and a follow-up without its own stays in its parent's."""
+    fake_prisma_client: Final = _FakePrismaClient(results=[])
+    fake_prisma_client.db = _SqliteBackedPrismaDB(
+        [
+            ("root", "key", "first-session", "2026-01-01T00:00:01", "", ""),
+            ("child", "key", "second-session", "2026-01-01T00:00:02", "", ""),
+        ],
+        metadata={"root": _stored_path(), "child": _stored_path("root")},
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", fake_prisma_client):
+        session: Final = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
+            "child"
+        )
+
+    assert session["previous_response_ids"] == ("root", "child")
+    assert session["litellm_session_id"] == "second-session"
 
 
 @pytest.mark.asyncio
@@ -1966,10 +2227,14 @@ STORED_ROWS: Final = (
 )
 
 
-def _kept_in_cold_storage(stored_turn: Mapping[str, object], stored_request: str = TRUNCATED_ROW) -> dict[str, object]:
+def _kept_in_cold_storage(
+    stored_turn: Mapping[str, object],
+    stored_request: str = TRUNCATED_ROW,
+    object_key: str = "cold/long-member-turn.json",
+) -> dict[str, object]:
     return {
         **stored_turn,
-        "metadata": json.dumps({"cold_storage_object_key": "cold/long-member-turn.json"}),
+        "metadata": json.dumps({"cold_storage_object_key": object_key}),
         "proxy_server_request": stored_request,
     }
 
@@ -2440,3 +2705,791 @@ async def test_a_stored_turn_with_no_answer_replays_no_empty_user_turn() -> None
         ("user", "And 3+3?"),
         ("assistant", "Six."),
     ]
+
+
+def _gemini_response_id(response_id: str) -> str:
+    return ResponsesAPIRequestUtils._build_responses_api_response_id(
+        custom_llm_provider="gemini", model_id=None, response_id=response_id
+    )
+
+
+def _turn_stored_redacted(response_id: str, prompt: str) -> dict[str, object]:
+    with patch(
+        "litellm.proxy.spend_tracking.spend_tracking_utils.should_store_prompts_and_responses_in_spend_logs",
+        return_value=True,
+    ):
+        stored_request: Final = json.loads(
+            _get_proxy_server_request_for_spend_logs_payload(
+                metadata={},
+                litellm_params={"proxy_server_request": {"body": {"model": "gemini-bridge", "input": prompt}}},
+                kwargs={"standard_callback_dynamic_params": {"turn_off_message_logging": True}},
+            )
+        )
+    return {
+        "request_id": response_id,
+        "call_type": "aresponses",
+        "session_id": "redacted-session",
+        "proxy_server_request": stored_request,
+        "response": _chat_completion_response(response_id, REDACTED_BY_LITELLM),
+    }
+
+
+def _turn_stored_in_full(response_id: str, turn_input: list[dict[str, str]], answer: str) -> dict[str, object]:
+    return {
+        "request_id": response_id,
+        "call_type": "aresponses",
+        "session_id": "redacted-session",
+        "proxy_server_request": {"model": "gemini-bridge", "input": turn_input},
+        "response": _chat_completion_response(response_id, answer),
+    }
+
+
+_CODE_WORD_TURN: Final = [{"role": "user", "content": "My code word is PLUM-42. Reply with OK only."}]
+
+
+@pytest.mark.parametrize("redacted_turn", [0, 1], ids=["earlier_turn", "referenced_turn"])
+async def test_previous_response_refuses_to_replay_turns_stored_redacted(
+    redacted_turn: int, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response_ids: Final = (_gemini_response_id("chatcmpl-turn-1"), _gemini_response_id("chatcmpl-turn-2"))
+    stored: Final = _StoredSpendLogs(
+        tuple(
+            _turn_stored_redacted(response_id, "My code word is PLUM-42.")
+            if index == redacted_turn
+            else _turn_stored_in_full(response_id, _CODE_WORD_TURN, "OK")
+            for index, response_id in enumerate(response_ids)
+        )
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        with pytest.raises(litellm.BadRequestError) as refusal:
+            await litellm.aresponses(
+                model="gemini/gemini-3.5-flash",
+                input="What is my code word?",
+                previous_response_id=response_ids[1],
+                api_key="test-gemini-key",
+            )
+
+    assert not route.called
+    assert (refusal.value.param, refusal.value.code) == ("previous_response_id", "previous_response_not_found")
+    assert response_ids[1] in refusal.value.message
+
+
+@pytest.mark.parametrize("stored_request", STORED_ROWS)
+async def test_previous_response_refuses_to_replay_a_redacted_turn_kept_in_cold_storage(
+    monkeypatch: pytest.MonkeyPatch, stored_request: str
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "cold_storage_custom_logger", "s3_v2")
+    response_id: Final = _gemini_response_id("chatcmpl-turn-1")
+    stored: Final = _StoredSpendLogs(
+        (_kept_in_cold_storage(_turn_stored_redacted(response_id, "My code word is PLUM-42."), stored_request),)
+    )
+
+    with (
+        patch.object(session_handler, "COLD_STORAGE_HANDLER") as cold_storage,
+        patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)),
+        respx.mock,
+    ):
+        cold_storage.get_proxy_server_request_from_cold_storage_with_object_key = AsyncMock(
+            return_value=dict(redacted_standard_logging_payload({"messages": _CODE_WORD_TURN}))
+        )
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        with pytest.raises(litellm.BadRequestError, match="cannot be replayed"):
+            await litellm.aresponses(
+                model="gemini/gemini-3.5-flash",
+                input="What is my code word?",
+                previous_response_id=response_id,
+                api_key="test-gemini-key",
+            )
+
+    assert not route.called
+
+
+_CODE_WORD_LOOKUP: Final = {"type": "function_call", "call_id": "call_code_word", "name": "read_code_word", "arguments": "{}"}
+_CODE_WORD_RESULT: Final = {"type": "function_call_output", "call_id": "call_code_word", "output": "PLUM-42"}
+
+
+@pytest.mark.parametrize(
+    "follow_up_input",
+    [
+        [{"role": "assistant", "content": "OK"}, {"role": "user", "content": "What is my code word?"}],
+        [_CODE_WORD_LOOKUP, _CODE_WORD_RESULT],
+        [_CODE_WORD_RESULT],
+    ],
+    ids=["last_reply_only", "tool_call_and_output", "tool_output_only"],
+)
+async def test_previous_response_on_turns_stored_redacted_refuses_input_that_resends_only_part_of_the_conversation(
+    follow_up_input: list[dict[str, str]], monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response_id: Final = _gemini_response_id("chatcmpl-turn-1")
+    stored: Final = _StoredSpendLogs((_turn_stored_redacted(response_id, "My code word is PLUM-42."),))
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        with pytest.raises(litellm.BadRequestError, match="cannot be replayed") as refusal:
+            await litellm.aresponses(
+                model="gemini/gemini-3.5-flash",
+                input=follow_up_input,
+                previous_response_id=response_id,
+                api_key="test-gemini-key",
+            )
+
+    assert not route.called
+    assert refusal.value.param == "previous_response_id"
+
+
+@pytest.mark.parametrize(
+    "resent_history",
+    [
+        [*_CODE_WORD_TURN, {"role": "assistant", "content": "OK"}, {"role": "user", "content": "What is my code word?"}],
+        [{"role": "user", "content": "Look up my code word."}, _CODE_WORD_LOOKUP, _CODE_WORD_RESULT],
+    ],
+    ids=["assistant_reply", "tool_call"],
+)
+async def test_previous_response_on_turns_stored_redacted_answers_from_the_history_resent_in_input(
+    resent_history: list[dict[str, str]], monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response_id: Final = _gemini_response_id("chatcmpl-turn-1")
+    stored: Final = _StoredSpendLogs((_turn_stored_redacted(response_id, "My code word is PLUM-42."),))
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        await litellm.aresponses(
+            model="gemini/gemini-3.5-flash",
+            input=resent_history,
+            previous_response_id=response_id,
+            api_key="test-gemini-key",
+        )
+        sent_body: Final = route.calls.last.request.content.decode()
+
+    assert "PLUM-42" in sent_body
+    assert REDACTED_BY_LITELLM not in sent_body
+
+
+_TOKYO_REPLY: Final = [{"role": "assistant", "content": "Day 1: Asakusa."}]
+_CODE_WORD_QUESTION: Final = [{"role": "user", "content": "What is my code word?"}]
+_FEW_SHOT_INPUT: Final = [{"role": "user", "content": "Plan a Tokyo trip."}, *_TOKYO_REPLY, *_CODE_WORD_QUESTION]
+
+
+def _two_turns_with_redacted(*redacted_turns: int) -> tuple[tuple[str, str], _StoredSpendLogs]:
+    response_ids: Final = (_gemini_response_id("chatcmpl-turn-1"), _gemini_response_id("chatcmpl-turn-2"))
+    return response_ids, _StoredSpendLogs(
+        tuple(
+            _turn_stored_redacted(response_id, "My code word is PLUM-42.")
+            if index in redacted_turns
+            else _turn_stored_in_full(response_id, _CODE_WORD_TURN, "OK")
+            for index, response_id in enumerate(response_ids)
+        )
+    )
+
+
+@pytest.mark.parametrize("redacted_turns", [(1,), (0, 1)], ids=["later_turn", "both_turns"])
+async def test_previous_response_on_turns_stored_redacted_refuses_input_with_fewer_replies_than_the_stored_turns(
+    redacted_turns: tuple[int, ...], monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response_ids, stored = _two_turns_with_redacted(*redacted_turns)
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        with pytest.raises(litellm.BadRequestError, match="cannot be replayed"):
+            await litellm.aresponses(
+                model="gemini/gemini-3.5-flash",
+                input=_FEW_SHOT_INPUT,
+                previous_response_id=response_ids[1],
+                api_key="test-gemini-key",
+            )
+
+    assert not route.called
+
+
+async def test_previous_response_on_turns_stored_redacted_refuses_one_reply_split_by_a_hosted_tool_search(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response_ids, stored = _two_turns_with_redacted(0, 1)
+    hosted_search: Final = {"call_id": "search_1", "execution": "server", "status": "completed"}
+    one_reply_with_a_hosted_search: Final = [
+        {"role": "user", "content": "Look up my code word."},
+        {"role": "assistant", "content": "Searching."},
+        {"type": "tool_search_call", "id": "tsc_1", **hosted_search},
+        {"type": "tool_search_output", "id": "tso_1", **hosted_search},
+        _CODE_WORD_LOOKUP,
+        _CODE_WORD_RESULT,
+    ]
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        with pytest.raises(litellm.BadRequestError, match="cannot be replayed"):
+            await litellm.aresponses(
+                model="gemini/gemini-3.5-flash",
+                input=one_reply_with_a_hosted_search,
+                previous_response_id=response_ids[1],
+                api_key="test-gemini-key",
+            )
+
+    assert not route.called
+
+
+async def test_previous_response_on_turns_stored_redacted_answers_two_replies_split_by_a_client_tool_search(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response_ids, stored = _two_turns_with_redacted(0, 1)
+    client_search: Final = {"call_id": "search_1", "execution": "client", "status": "completed"}
+    two_replies_around_a_client_search: Final = [
+        {"role": "user", "content": "My code word is PLUM-42. Search my notes, then reply with OK only."},
+        {"role": "assistant", "content": "Searching."},
+        {"type": "tool_search_call", "id": "tsc_1", **client_search},
+        {"type": "tool_search_output", "id": "tso_1", **client_search},
+        {"role": "assistant", "content": "OK"},
+        *_CODE_WORD_QUESTION,
+    ]
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        await litellm.aresponses(
+            model="gemini/gemini-3.5-flash",
+            input=two_replies_around_a_client_search,
+            previous_response_id=response_ids[1],
+            api_key="test-gemini-key",
+        )
+        sent_body: Final = route.calls.last.request.content.decode()
+
+    assert "PLUM-42" in sent_body
+    assert REDACTED_BY_LITELLM not in sent_body
+
+
+async def test_previous_response_on_two_turns_stored_redacted_answers_from_both_turns_resent_in_input(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response_ids, stored = _two_turns_with_redacted(0, 1)
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        await litellm.aresponses(
+            model="gemini/gemini-3.5-flash",
+            input=[*_CODE_WORD_TURN, {"role": "assistant", "content": "OK"}, *_FEW_SHOT_INPUT],
+            previous_response_id=response_ids[1],
+            api_key="test-gemini-key",
+        )
+        sent_body: Final = route.calls.last.request.content.decode()
+
+    assert "PLUM-42" in sent_body
+    assert REDACTED_BY_LITELLM not in sent_body
+
+
+def _stored_resend_after(first_turn: Mapping[str, object]) -> tuple[str, _StoredSpendLogs]:
+    resend_id: Final = _gemini_response_id("chatcmpl-turn-2")
+    resent_conversation: Final = [*_CODE_WORD_TURN, {"role": "assistant", "content": "OK"}, *_FEW_SHOT_INPUT[:1]]
+    return resend_id, _StoredSpendLogs(
+        (dict(first_turn), _turn_stored_in_full(resend_id, resent_conversation, "Day 1: Asakusa."))
+    )
+
+
+async def test_previous_response_replays_from_a_stored_turn_that_resent_the_conversation_over_redacted_turns(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    resend_id, stored = _stored_resend_after(
+        _turn_stored_redacted(_gemini_response_id("chatcmpl-turn-1"), "My code word is PLUM-42.")
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        await litellm.aresponses(
+            model="gemini/gemini-3.5-flash",
+            input="What is my code word?",
+            previous_response_id=resend_id,
+            api_key="test-gemini-key",
+        )
+        sent_body: Final = route.calls.last.request.content.decode()
+
+    assert "PLUM-42" in sent_body
+    assert REDACTED_BY_LITELLM not in sent_body
+
+
+async def test_previous_response_keeps_replaying_full_turns_before_a_stored_resend(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    resend_id, stored = _stored_resend_after(
+        _turn_stored_in_full(_gemini_response_id("chatcmpl-turn-1"), _CODE_WORD_TURN, "Noted, PLUM-42.")
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        await litellm.aresponses(
+            model="gemini/gemini-3.5-flash",
+            input="What is my code word?",
+            previous_response_id=resend_id,
+            api_key="test-gemini-key",
+        )
+
+    assert "Noted, PLUM-42." in route.calls.last.request.content.decode()
+
+
+async def test_previous_response_keeps_earlier_developer_messages_when_replaying_from_a_stored_resend(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response_ids: Final = tuple(map(_gemini_response_id, ("chatcmpl-turn-1", "chatcmpl-turn-2", "chatcmpl-turn-3")))
+    developer_message: Final = {"role": "developer", "content": "Answer in French."}
+    resent_conversation: Final = [*_CODE_WORD_TURN, {"role": "assistant", "content": "OK"}, *_FEW_SHOT_INPUT[:2]]
+    stored: Final = _StoredSpendLogs(
+        (
+            _turn_stored_in_full(response_ids[0], [developer_message, *_CODE_WORD_TURN], "OK"),
+            _turn_stored_redacted(response_ids[1], "Plan a Tokyo trip."),
+            _turn_stored_in_full(response_ids[2], [*resent_conversation, *_CODE_WORD_QUESTION], "PLUM-42"),
+        )
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        await litellm.aresponses(
+            model="gemini/gemini-3.5-flash",
+            input="Thanks.",
+            previous_response_id=response_ids[2],
+            api_key="test-gemini-key",
+        )
+        sent_body: Final = route.calls.last.request.content.decode()
+
+    assert "Answer in French." in sent_body
+    assert REDACTED_BY_LITELLM not in sent_body
+
+
+_RESENT_CONVERSATION: Final = [*_CODE_WORD_TURN, {"role": "assistant", "content": "OK"}, *_FEW_SHOT_INPUT[:1]]
+_RESEND_OF_THE_LAST_TWO_EXCHANGES: Final = [
+    *_FEW_SHOT_INPUT[:2],
+    {"role": "user", "content": "What should I pack?"},
+    {"role": "assistant", "content": "An umbrella."},
+    {"role": "user", "content": "Thanks."},
+]
+
+
+def _redacted_turn_after_a_stored_resend(earlier_redacted_turns: int) -> tuple[str, _StoredSpendLogs]:
+    redacted_id: Final = _gemini_response_id("chatcmpl-turn-3")
+    return redacted_id, _StoredSpendLogs(
+        (
+            *(
+                _turn_stored_redacted(_gemini_response_id(f"chatcmpl-turn-0-{index}"), "My code word is PLUM-42.")
+                for index in range(earlier_redacted_turns)
+            ),
+            _turn_stored_in_full(_gemini_response_id("chatcmpl-turn-2"), _RESENT_CONVERSATION, "Day 1: Asakusa."),
+            _turn_stored_redacted(redacted_id, "What should I pack?"),
+        )
+    )
+
+
+@pytest.mark.parametrize("earlier_redacted_turns", [1, 0], ids=["after_redacted_turns", "as_the_first_turn"])
+async def test_previous_response_refuses_a_resend_that_drops_exchanges_a_stored_turn_resent(
+    earlier_redacted_turns: int, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response_id, stored = _redacted_turn_after_a_stored_resend(earlier_redacted_turns)
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        with pytest.raises(litellm.BadRequestError, match="cannot be replayed"):
+            await litellm.aresponses(
+                model="gemini/gemini-3.5-flash",
+                input=_RESEND_OF_THE_LAST_TWO_EXCHANGES,
+                previous_response_id=response_id,
+                api_key="test-gemini-key",
+            )
+
+    assert not route.called
+
+
+async def test_previous_response_answers_from_a_resend_holding_the_exchanges_a_stored_turn_resent(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response_id, stored = _redacted_turn_after_a_stored_resend(1)
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        await litellm.aresponses(
+            model="gemini/gemini-3.5-flash",
+            input=[*_RESENT_CONVERSATION, *_RESEND_OF_THE_LAST_TWO_EXCHANGES[1:]],
+            previous_response_id=response_id,
+            api_key="test-gemini-key",
+        )
+        sent_body: Final = route.calls.last.request.content.decode()
+
+    assert "PLUM-42" in sent_body
+    assert REDACTED_BY_LITELLM not in sent_body
+
+
+async def test_previous_response_replays_from_a_stored_resend_whose_replies_a_client_tool_search_split(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response_ids: Final = tuple(map(_gemini_response_id, ("chatcmpl-turn-1", "chatcmpl-turn-2", "chatcmpl-turn-3")))
+    client_search: Final = {"call_id": "search_1", "execution": "client", "status": "completed"}
+    resent_conversation: Final = [
+        {"role": "user", "content": "My code word is PLUM-42. Search my notes, then reply with OK only."},
+        {"role": "assistant", "content": "Searching."},
+        {"type": "tool_search_call", "id": "tsc_1", **client_search},
+        {"type": "tool_search_output", "id": "tso_1", **client_search},
+        {"role": "assistant", "content": "OK"},
+        *_FEW_SHOT_INPUT[:1],
+    ]
+    stored: Final = _StoredSpendLogs(
+        (
+            _turn_stored_redacted(response_ids[0], "My code word is PLUM-42."),
+            _turn_stored_redacted(response_ids[1], "Search my notes."),
+            _turn_stored_in_full(response_ids[2], resent_conversation, "Day 1: Asakusa."),
+        )
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        await litellm.aresponses(
+            model="gemini/gemini-3.5-flash",
+            input="What is my code word?",
+            previous_response_id=response_ids[2],
+            api_key="test-gemini-key",
+        )
+        sent_body: Final = route.calls.last.request.content.decode()
+
+    assert "PLUM-42" in sent_body
+    assert REDACTED_BY_LITELLM not in sent_body
+
+
+@pytest.mark.parametrize("stored_request", STORED_ROWS)
+async def test_previous_response_replays_from_a_resend_kept_in_cold_storage_over_a_redacted_turn(
+    monkeypatch: pytest.MonkeyPatch, stored_request: str
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "cold_storage_custom_logger", "s3_v2")
+    response_ids: Final = tuple(map(_gemini_response_id, ("chatcmpl-turn-1", "chatcmpl-turn-2", "chatcmpl-turn-3")))
+    developer_message: Final = {"role": "developer", "content": "Answer in French."}
+    resent_conversation: Final = [*_CODE_WORD_TURN, {"role": "assistant", "content": "OK"}, *_FEW_SHOT_INPUT[:2]]
+    cold_objects: Final = MappingProxyType(
+        {
+            "cold/turn-1.json": {"messages": [developer_message, {"role": "user", "content": "Hi."}]},
+            "cold/turn-2.json": dict(redacted_standard_logging_payload({"messages": _FEW_SHOT_INPUT[:1]})),
+            "cold/turn-3.json": {"messages": [*resent_conversation, *_CODE_WORD_QUESTION]},
+        }
+    )
+    stored: Final = _StoredSpendLogs(
+        (
+            _kept_in_cold_storage(_turn_stored_in_full(response_ids[0], [], "Bonjour."), stored_request, "cold/turn-1.json"),
+            _kept_in_cold_storage(
+                _turn_stored_redacted(response_ids[1], "Plan a Tokyo trip."), stored_request, "cold/turn-2.json"
+            ),
+            _kept_in_cold_storage(_turn_stored_in_full(response_ids[2], [], "PLUM-42"), stored_request, "cold/turn-3.json"),
+        )
+    )
+
+    with (
+        patch.object(session_handler, "COLD_STORAGE_HANDLER") as cold_storage,
+        patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)),
+        respx.mock,
+    ):
+        cold_storage.get_proxy_server_request_from_cold_storage_with_object_key = AsyncMock(
+            side_effect=lambda object_key: cold_objects[object_key]
+        )
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        await litellm.aresponses(
+            model="gemini/gemini-3.5-flash",
+            input="Thanks.",
+            previous_response_id=response_ids[2],
+            api_key="test-gemini-key",
+        )
+        sent_body: Final = route.calls.last.request.content.decode()
+
+    assert "PLUM-42. Reply with OK only." in sent_body
+    assert "Answer in French." in sent_body
+    assert REDACTED_BY_LITELLM not in sent_body
+
+
+async def test_cold_storage_resend_over_a_redacted_turn_replays_a_long_call_under_the_shortened_name():
+    developer_message: Final = {"role": "developer", "content": "Answer in French."}
+    redacted_turn: Final = _turn_stored_redacted(_gemini_response_id("chatcmpl-turn-2"), "Plan a Tokyo trip.")
+    redacted_request: Final = redacted_turn["proxy_server_request"]
+    assert isinstance(redacted_request, dict)
+    resent_conversation: Final = (*_CODE_WORD_TURN, {"role": "assistant", "content": "OK"}, *_FEW_SHOT_INPUT[:2])
+
+    session: Final = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
+        "long-function-turn",
+        stored_turns=StoredTurns(
+            spend_logs=(
+                _turn_stored_in_full(_gemini_response_id("chatcmpl-turn-1"), [developer_message], "Bonjour."),
+                redacted_turn,
+                _kept_in_cold_storage(_long_function_call_turn()),
+            ),
+            proxy_server_requests=(
+                {"model": "gemini-bridge", "input": [developer_message]},
+                redacted_request,
+                _cold_storage_object(truncate_tool_name(LONG_FUNCTION), resent_conversation),
+            ),
+        ),
+    )
+    replayed: Final = session["messages"][-1]
+
+    assert _replayed_turns(session)[0] == ("developer", "Answer in French.")
+    assert isinstance(replayed, Message)
+    assert [str(tool_call.function.name) for tool_call in replayed.tool_calls or []] == [
+        truncate_tool_name(LONG_FUNCTION)
+    ]
+
+
+async def test_previous_response_refusal_is_not_rerun_for_num_retries(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response_id: Final = _gemini_response_id("chatcmpl-turn-1")
+    stored: Final = _StoredSpendLogs((_turn_stored_redacted(response_id, "My code word is PLUM-42."),))
+
+    async def refused_follow_up(num_retries: int) -> None:
+        with pytest.raises(litellm.BadRequestError, match="cannot be replayed"):
+            await litellm.aresponses(
+                model="gemini/gemini-3.5-flash",
+                input="What is my code word?",
+                previous_response_id=response_id,
+                api_key="test-gemini-key",
+                num_retries=num_retries,
+            )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        await refused_follow_up(num_retries=0)
+        lookups_for_one_try: Final = stored.lookups
+        await refused_follow_up(num_retries=2)
+
+    assert not route.called
+    assert stored.lookups == 2 * lookups_for_one_try
+
+
+_OPENAI_RESPONSES_URL: Final = "https://api.openai.com/v1/responses"
+
+
+async def test_previous_response_refusal_does_not_fall_back_to_another_model_group(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response_id: Final = _gemini_response_id("chatcmpl-turn-1")
+    stored: Final = _StoredSpendLogs((_turn_stored_redacted(response_id, "My code word is PLUM-42."),))
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "bridged", "litellm_params": {"model": "gemini/gemini-3.5-flash", "api_key": "test-key"}},
+            {"model_name": "native", "litellm_params": {"model": "openai/gpt-5.6", "api_key": "test-key"}},
+        ],
+        fallbacks=[{"bridged": ["native"]}],
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        bridged_route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        native_route: Final = respx.post(_OPENAI_RESPONSES_URL).mock(
+            return_value=httpx.Response(
+                400, json={"error": {"message": "Invalid previous_response_id", "type": "invalid_request_error"}}
+            )
+        )
+        with pytest.raises(litellm.BadRequestError) as refusal:
+            await router.aresponses(model="bridged", input="What is my code word?", previous_response_id=response_id)
+
+    assert not bridged_route.called
+    assert not native_route.called
+    assert (refusal.value.param, refusal.value.code) == ("previous_response_id", "previous_response_not_found")
+
+
+async def test_previous_response_refusal_does_not_cool_down_the_deployment(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response_id: Final = _gemini_response_id("chatcmpl-turn-1")
+    stored: Final = _StoredSpendLogs((_turn_stored_redacted(response_id, "My code word is PLUM-42."),))
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "bridged",
+                "litellm_params": {"model": "gemini/gemini-3.5-flash", "api_key": "test-key"},
+                "model_info": {"allowed_fails_policy": {"BadRequestErrorAllowedFails": 0}},
+            },
+            {"model_name": "native", "litellm_params": {"model": "openai/gpt-5.6", "api_key": "test-key"}},
+        ],
+        fallbacks=[{"bridged": ["native"]}],
+        cooldown_time=60,
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        bridged_route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        native_route: Final = respx.post(_OPENAI_RESPONSES_URL).mock(
+            return_value=httpx.Response(500, json={"error": {"message": "unexpected fallback"}})
+        )
+        for _ in range(2):
+            with pytest.raises(litellm.BadRequestError):
+                await router.aresponses(
+                    model="bridged", input="What is my code word?", previous_response_id=response_id
+                )
+        await router.aresponses(model="bridged", input="Plan a Tokyo trip.")
+
+    assert bridged_route.call_count == 1
+    assert not native_route.called
+
+
+async def test_previous_response_replays_a_turn_whose_own_messages_field_holds_the_redaction_marker(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response_id: Final = _gemini_response_id("chatcmpl-turn-1")
+    turn_with_marker_field: Final = {
+        **_turn_stored_in_full(response_id, _CODE_WORD_TURN, "OK"),
+        "proxy_server_request": {
+            "model": "gemini-bridge",
+            "input": _CODE_WORD_TURN,
+            "messages": [{"role": "user", "content": REDACTED_BY_LITELLM}],
+        },
+    }
+    stored: Final = _StoredSpendLogs((turn_with_marker_field,))
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        await litellm.aresponses(
+            model="gemini/gemini-3.5-flash",
+            input="What is my code word?",
+            previous_response_id=response_id,
+            api_key="test-gemini-key",
+        )
+        sent_body: Final = route.calls.last.request.content.decode()
+
+    assert "PLUM-42" in sent_body
+
+
+_SUMMARY_TEXT: Final = "Turn one planned Tokyo."
+
+
+def _input_with_summary(question: str) -> list[dict[str, str]]:
+    return [
+        {
+            "type": "compaction",
+            "id": "cmp_1",
+            "encrypted_content": json.dumps({"type": "compaction", "content": _SUMMARY_TEXT}),
+        },
+        {"role": "user", "content": question},
+    ]
+
+
+@pytest.mark.parametrize(
+    "turns_after_the_redacted_one, follow_up_input",
+    [
+        pytest.param((), _input_with_summary("And Osaka?"), id="follow_up_sends_a_compaction_item"),
+        pytest.param(
+            (_turn_stored_in_full(_gemini_response_id("chatcmpl-turn-2"), _input_with_summary("Hi."), "Hello."),),
+            "And Osaka?",
+            id="later_stored_turn_sent_a_compaction_item",
+        ),
+    ],
+)
+async def test_previous_response_replays_past_a_redacted_turn_a_compaction_summary_stands_in_for(
+    turns_after_the_redacted_one: tuple[dict[str, object], ...],
+    follow_up_input: str | list[dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    redacted_turn: Final = _turn_stored_redacted(_gemini_response_id("chatcmpl-turn-1"), "Plan a Tokyo trip.")
+    stored_turns: Final = (redacted_turn, *turns_after_the_redacted_one)
+    stored: Final = _StoredSpendLogs(stored_turns)
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        await litellm.aresponses(
+            model="gemini/gemini-3.5-flash",
+            input=follow_up_input,
+            previous_response_id=str(stored_turns[-1]["request_id"]),
+            api_key="test-gemini-key",
+        )
+        sent_body: Final = route.calls.last.request.content.decode()
+
+    assert _SUMMARY_TEXT in sent_body
+    assert REDACTED_BY_LITELLM not in sent_body
+
+
+EMPTY_PATCH_TOOL: Final = {"type": "custom", "name": "apply_patch", "description": "Apply a patch"}
+
+
+def _stored_empty_patch_call_turn(
+    response_id: str, placement: Callable[[Mapping[str, object]], SentTools]
+) -> dict[str, object]:
+    sent: Final = placement(EMPTY_PATCH_TOOL)
+    return {
+        "request_id": response_id,
+        "call_type": "aresponses",
+        "session_id": "long-member-session",
+        "proxy_server_request": {
+            "input": [*sent.stored_input, {"role": "user", "content": "Patch it"}],
+            "model": "gemini-flash",
+            "tools": sent.tools,
+        },
+        "response": {
+            "id": "chatcmpl-long-member",
+            "object": "chat.completion",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_empty_patch",
+                                "type": "function",
+                                "function": {"name": "apply_patch", "arguments": ""},
+                            }
+                        ],
+                    },
+                }
+            ],
+        },
+    }
+
+
+async def _empty_patch_call_arguments_sent_to_gemini(stored: _StoredSpendLogs, sent: SentTools) -> list[object]:
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        await litellm.aresponses(
+            model="gemini/gemini-3.5-flash",
+            input=[*sent.next_input, {"role": "user", "content": "Go on"}],
+            previous_response_id=_long_member_response_id(),
+            tools=sent.tools,
+            api_key="test-gemini-key",
+        )
+        sent_body: Final = json.loads(route.calls.last.request.content)
+
+    parts: Final = chain.from_iterable(turn["parts"] for turn in sent_body["contents"])
+    return [
+        part["function_call"]["args"]
+        for part in parts
+        if "function_call" in part and part["function_call"]["name"] == "apply_patch"
+    ]
+
+
+@SENT_TOOL_PLACEMENTS
+async def test_previous_response_replays_an_empty_custom_call_with_its_content_wrapper_wherever_the_tool_was_declared(
+    monkeypatch: pytest.MonkeyPatch, placement: Callable[[Mapping[str, object]], SentTools]
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    stored: Final = _StoredSpendLogs((_stored_empty_patch_call_turn(_long_member_response_id(), placement),))
+
+    sent_arguments: Final = await _empty_patch_call_arguments_sent_to_gemini(stored, placement(EMPTY_PATCH_TOOL))
+
+    assert sent_arguments == [{"content": ""}]
+
+
+async def test_previous_response_replays_an_empty_custom_call_whose_tool_an_earlier_turn_searched_for(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    stored: Final = _StoredSpendLogs(
+        (
+            _client_tool_search_turn("client-tool-search-turn", "search_1", EMPTY_PATCH_TOOL),
+            _stored_empty_patch_call_turn(_long_member_response_id(), _searched_on_client_earlier),
+        )
+    )
+
+    sent_arguments: Final = await _empty_patch_call_arguments_sent_to_gemini(
+        stored, _searched_on_client_earlier(EMPTY_PATCH_TOOL)
+    )
+
+    assert sent_arguments == [{"content": ""}]

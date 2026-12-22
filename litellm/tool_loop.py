@@ -42,8 +42,9 @@ def _tool_choice_in_effect(max_rounds: int, model: str, completion_kwargs: _Tool
         raise ValueError(f"max_rounds must be >= 1, got {max_rounds}")
     if completion_kwargs.get("stream"):
         raise ValueError("run_tool_loop requires whole responses; stream=True is not supported")
+    drop_params: Final = completion_kwargs.get("drop_params", completion_kwargs.get("best_effort"))
     return allowed_tools_tool_choice_in_effect(
-        completion_kwargs.get("tool_choice"), model, drops_unsupported_params(completion_kwargs.get("drop_params"))
+        completion_kwargs.get("tool_choice"), model, drops_unsupported_params(drop_params)
     )
 
 

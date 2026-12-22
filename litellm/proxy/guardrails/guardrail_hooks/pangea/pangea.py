@@ -36,7 +36,7 @@ from litellm.types.utils import (
 )
 
 if TYPE_CHECKING:
-    from litellm.types.proxy.guardrails.guardrail_hooks.base import GuardrailConfigModel
+    from litellm.types.proxy.guardrails.guardrail_hooks.pangea import PangeaGuardrailConfigModel
 
 _DECODED_JSON: Final = TypeAdapter(object)
 
@@ -71,7 +71,8 @@ class _TextCompletionRequest:
 
     # This mutates the original dict, but we'll still return it anyways
     def update_original_body(self, prompt_messages: object) -> dict[str, object]:
-        assert _json_len(prompt_messages) == 1
+        if (message_count := _json_len(prompt_messages)) != 1:
+            raise ValueError(f"Pangea returned {message_count} prompt messages, expected exactly one")
         self.body["prompt"] = subscript(subscript(prompt_messages, 0), "content")
         return self.body
 
@@ -349,7 +350,7 @@ class PangeaHandler(CustomGuardrail):
             ) from e
 
     @staticmethod
-    def get_config_model() -> type["GuardrailConfigModel"] | None:
+    def get_config_model() -> "type[PangeaGuardrailConfigModel]":
         from litellm.types.proxy.guardrails.guardrail_hooks.pangea import (
             PangeaGuardrailConfigModel,
         )

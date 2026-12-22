@@ -1,4 +1,4 @@
-# A router setting router-core serves through a host step the native host does not answer sends to
+# A router setting router-core serves through a host step the Rust host does not answer sends to
 # Python each request for a group whose call would make that step. These two reach every group, so
 # every request that names a model group goes, over the first of them.
 config:

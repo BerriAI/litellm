@@ -1,5 +1,5 @@
 # A per-model limit that borrows a model's idle capacity holds tokens before the call, which the
-# native app does not do, so a config that lists who borrows goes to Python.
+# Rust app does not do, so a config that lists who borrows goes to Python.
 config:
   model_list:
     - model_name: claude

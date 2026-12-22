@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from base64 import b64encode
 from collections.abc import Mapping
 from copy import deepcopy
@@ -85,6 +86,10 @@ COMPACTED_HISTORY = [
         (
             "data:application/pdf;base64,JVBERi0=",
             {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}},
+        ),
+        (
+            {"url": "data:image/png;base64,aW1hZ2U=", "audio_metadata": "bad", "video_metadata": 5},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aW1hZ2U="}},
         ),
     ),
 )
@@ -1322,6 +1327,42 @@ async def test_counter_sends_the_thinking_tool_choice_and_effort_messages_infere
     assert {name: body.get(name) for name in COUNT_TOKEN_OPTION_NAMES} == {
         name: inference.get(name) for name in COUNT_TOKEN_OPTION_NAMES
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport_clients")
+@_COUNTERS
+async def test_counter_logs_no_advisor_drop_for_the_history_it_reads_its_options_from(
+    counter_type: type[AnthropicTokenCounter] | type[AzureAIAnthropicTokenCounter],
+    count_endpoint: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+    messages: Final[list[dict[str, JsonValue]]] = [
+        {"role": "user", "content": "Build a worker pool."},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "advisor_tool_result", "tool_use_id": "srvtoolu_2", "content": "advice"},
+                {"type": "text", "text": "Done."},
+            ],
+        },
+        {"role": "user", "content": "Go on."},
+    ]
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        result, _ = await _counted_body(
+            counter_type,
+            count_endpoint,
+            messages,
+            None,
+            "anthropic",
+            count_options={"thinking": {"type": "adaptive"}, "output_config": {"effort": "low"}},
+        )
+
+    warnings: Final = [record.getMessage() for record in caplog.records if "advisor block" in record.getMessage()]
+    assert (result is not None, warnings) == (True, [])
 
 
 @pytest.mark.asyncio

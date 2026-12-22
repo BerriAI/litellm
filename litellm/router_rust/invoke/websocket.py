@@ -105,8 +105,8 @@ async def _count_usage_based_routing_tokens(
 
     routing_kwargs: Final = without(request_kwargs, "litellm_logging_obj")
     override: Final = routing_kwargs.get("routing_strategy")
-    strategy, scope, group = core.handle.routing_context(model_group, override if isinstance(override, str) else None)
-    selector: Final = core.selectors.selector_for(strategy, scope, group, routing_kwargs)
+    key: Final = core.handle.routing_context(model_group, override if isinstance(override, str) else None)
+    selector: Final = core.selectors.selector_for(key.strategy, key.scope, key.group, routing_kwargs)
     model_info: Final = deployment_metadata.get("model_info")
     deployment_id: Final = as_dict(model_info).get("id") if isinstance(model_info, dict) else None  # pyright: ignore[reportUnknownArgumentType]  # the routed model_info dict
     deployment_name: Final = deployment_metadata.get("deployment")
@@ -208,13 +208,13 @@ async def _admit_turn_through_routing_strategy(
 
     routing_kwargs: Final = without(request_kwargs, "litellm_logging_obj")
     override: Final = routing_kwargs.get("routing_strategy")
-    strategy, scope, group = core.handle.routing_context(model_group, override if isinstance(override, str) else None)
+    key: Final = core.handle.routing_context(model_group, override if isinstance(override, str) else None)
     selectors: Final = core.selectors
-    selector: Final = selectors.selector_for(strategy, scope, group, routing_kwargs)
-    if strategy == "simple-shuffle" or selector is None:
+    selector: Final = selectors.selector_for(key.strategy, key.scope, key.group, routing_kwargs)
+    if key.strategy == "simple-shuffle" or selector is None:
         return
     selected: Final = await pick_async(
-        strategy, selector, model_group, [dict(deployment)], None, None, dict(routing_kwargs)
+        key.strategy, selector, model_group, [dict(deployment)], None, None, dict(routing_kwargs)
     )
     if selected is None:
         no_deployment: Final = await async_raise_no_deployment_exception(
@@ -228,7 +228,7 @@ async def _admit_turn_through_routing_strategy(
             model=model_group,
             category=litellm_exceptions.RateLimitErrorCategory.LITELLM_RATE_LIMIT,
         ) from no_deployment
-    if selectors.is_override(strategy, selector):
+    if selectors.is_override(key.strategy, selector):
         await selector.async_pre_call_check(dict(deployment), None)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # every selector is a CustomLogger
 
 

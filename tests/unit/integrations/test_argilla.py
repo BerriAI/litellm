@@ -1,6 +1,7 @@
 import asyncio
 import json
 import re
+from typing import Final
 
 import httpx
 import pytest
@@ -108,3 +109,84 @@ def test_argilla_logger_refuses_to_start_without_a_supported_field_mapping(
 
     with pytest.raises(Exception, match=re.escape(message)):
         ArgillaLogger(argilla_api_key="argilla-key")
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param({"choices": ["it ships tomorrow"]}, id="first-choice-is-text"),
+        pytest.param({"choices": [{"message": "it ships tomorrow"}]}, id="message-is-text"),
+        pytest.param({"choices": "it ships tomorrow"}, id="choices-is-text"),
+        pytest.param({"choices": []}, id="no-choices"),
+    ],
+)
+async def test_argilla_logger_names_the_response_it_cannot_read_a_completion_from(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, response: object
+) -> None:
+    monkeypatch.setattr(litellm, "argilla_transformation_object", {"answer": "response"})
+    respx_mock.get(f"{ARGILLA_BASE_URL}/api/v1/me/datasets", params={"name": "support-chats"}).mock(
+        return_value=httpx.Response(200, json={"items": [{"id": "dataset-403"}]})
+    )
+    logger: Final = ArgillaLogger(
+        argilla_api_key="argilla-key", argilla_dataset_name="support-chats", argilla_base_url=ARGILLA_BASE_URL
+    )
+
+    try:
+        with pytest.raises(Exception, match=re.escape(f"Invalid response format: {response}")):
+            logger.get_str_response({"response": response})
+    finally:
+        await _cancel_background_tasks()
+
+
+async def _logger_from_env(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, env: dict[str, str], batch_size: int | None = None
+) -> ArgillaLogger:
+    for name in ("ARGILLA_SAMPLING_RATE", "ARGILLA_BATCH_SIZE", "LANGSMITH_SAMPLING_RATE"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(litellm, "argilla_transformation_object", {"prompt": "messages", "answer": "response"})
+    respx_mock.get(f"{ARGILLA_BASE_URL}/api/v1/me/datasets").mock(return_value=httpx.Response(200, json={}))
+    try:
+        return ArgillaLogger(argilla_api_key="argilla-key", argilla_base_url=ARGILLA_BASE_URL, batch_size=batch_size)
+    finally:
+        await _cancel_background_tasks()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("env_value", "expected"),
+    [("0.25", 0.25), ("0", 0.0), ("1", 1.0), ("", 1.0), ("2", 1.0), ("half", 1.0)],
+)
+async def test_argilla_sampling_rate_accepts_fractions_and_ignores_invalid_values(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, env_value: str, expected: float
+) -> None:
+    logger: Final = await _logger_from_env(monkeypatch, respx_mock, {"ARGILLA_SAMPLING_RATE": env_value})
+
+    assert logger.sampling_rate == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("explicit", "expected"), [(None, 3), (7, 7)], ids=["env", "argument wins"])
+async def test_argilla_batch_size_comes_from_the_argument_then_the_env(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, explicit: int | None, expected: int
+) -> None:
+    logger: Final = await _logger_from_env(monkeypatch, respx_mock, {"ARGILLA_BATCH_SIZE": "3"}, batch_size=explicit)
+
+    assert logger.batch_size == expected
+
+
+@pytest.mark.asyncio
+async def test_argilla_sync_logging_uses_its_own_sampling_rate(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr("litellm.integrations.argilla.random.random", lambda: 0.5)
+    logger: Final = await _logger_from_env(
+        monkeypatch, respx_mock, {"ARGILLA_SAMPLING_RATE": "0.25", "LANGSMITH_SAMPLING_RATE": "1"}
+    )
+
+    logger.log_success_event(
+        {"standard_logging_object": {"messages": [USER_MESSAGE], "response": "it ships tomorrow"}}, None, None, None
+    )
+
+    assert logger.log_queue == []

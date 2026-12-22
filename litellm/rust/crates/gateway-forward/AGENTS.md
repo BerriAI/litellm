@@ -20,17 +20,17 @@
 - Close idle client connections after Python's keep-alive timeout, as uvicorn did. Time only the wait for the next request, never an exchange in progress
 - Drain on EOF of stdin exactly as on SIGTERM, since the supervisor holds the only write end. `input_closed` reads on a plain thread, because a read blocked on tokio's blocking pool would hold up the runtime's exit
 
-### The native app and `admit`
+### The Rust app and `admit`
 
-- Take the native app as a tower `Service`, never an axum `Router`. Never branch on a route or path or attach a route layer. A behavior one endpoint needs is a protocol behavior every endpoint gets
-- Never forward to Python from an axum fallback, on a router or a method router. The route table would then decide part of what Python answers, and native layers would wrap those requests. `admit` is the only place that decides
+- Take the Rust app as a tower `Service`, never an axum `Router`. Never branch on a route or path or attach a route layer. A behavior one endpoint needs is a protocol behavior every endpoint gets
+- Never forward to Python from an axum fallback, on a router or a method router. The route table would then decide part of what Python answers, and Rust layers would wrap those requests. `admit` is the only place that decides
 - Take `admit` as a plain function beside it, never a `Layer`. Only `admit::in_front_of` composes the two, and only `serve` calls it
-- `admit` runs before every native layer. Only the connection and `ClientSocket` sit above it, for both answerers
-- Only `admit` sends a request to Python. A refused request touches no native layer, and an admitted one never reaches Python, even on a native 404
+- `admit` runs before every Rust layer. Only the connection and `ClientSocket` sit above it, for both answerers
+- Only `admit` sends a request to Python. A refused request touches no Rust layer, and an admitted one never reaches Python, even on a Rust 404
 - A refused request comes back from `admit` as the client sent it. The types cannot hold this, so `gateway/tests/forward.rs` does
 - Keep `Forward` crate-private and a leaf, so no caller can wrap it, layer it or fall back to it
 - Take the reason as `Display + Into<&'static str>`, and never depend on the gateway crate
-- Set `x-litellm-gateway` with `overriding`, outside the whole native app and outside `Forward`. It reads `rust` or `python; reason=<why>`, and a `NotForwarded` status counts as `python`
+- Set `x-litellm-gateway` with `overriding`, outside the whole Rust app and outside `Forward`. It reads `rust` or `python; reason=<why>`, and a `NotForwarded` status counts as `python`
 
 ## Layout
 

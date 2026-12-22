@@ -1,5 +1,5 @@
 //! Every native Messages provider runs the same cases through the public route, and what goes
-//! on the wire plus what the caller gets back is compared with a golden file recorded from main
+//! on the wire plus what the caller gets back is compared with a golden file recorded from Python
 //! under `tests/messages/conformance/<provider>/<case>.json`. Goldens are never hand-edited:
 //! run with `LITELLM_UPDATE_GOLDENS=1` to rewrite them, and only for an intended change.
 

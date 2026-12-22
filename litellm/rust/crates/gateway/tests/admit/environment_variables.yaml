@@ -1,5 +1,5 @@
 # A variable the config's environment_variables exports reaches Python's readers as a process
-# variable would, so one the native app does not honor sends every request to Python.
+# variable would, so one the Rust app does not honor sends every request to Python.
 config:
   model_list:
     - model_name: claude

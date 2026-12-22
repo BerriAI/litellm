@@ -851,13 +851,37 @@ def test_only_proxy_admin_reads_or_changes_credentials(
 def test_non_team_admin_patching_the_blocked_flag_gets_the_blocked_flag_refusal(
     request: pytest.FixtureRequest, fixture: str, caller: Caller
 ) -> None:
-    pytest.skip(
-        'BUG: PATCH /model/{id}/update {"blocked": ...} by a non-team-admin returns the auto-router refusal '
-        "instead of the blocked-flag refusal (https://github.com/BerriAI/litellm/issues/44792)"
-    )
     with gateway_from_environment() as gateway, gateway.scenario() as scenario:
         s: Final = _admin_only_team(request, fixture, scenario)
         model_id, _ = _team_model(s)
         response: Final = s.gateway.request("PATCH", f"/model/{model_id}/update", {"blocked": True}, key=s.keys[caller])
         assert (response.status_code, _refusal(response)) == _PATCH_BLOCKED_REFUSED, response.text
         assert _blocked(model_id) == [{"blocked": False}], response.text
+
+
+@pytest.mark.parametrize(
+    ("fixture", "caller"),
+    (("shared", "member"), ("shared", "outsider"), ("org_team", "org_admin")),
+    ids=("member", "outsider", "org_admin"),
+)
+def test_non_team_admin_creating_a_blocked_model_gets_the_blocked_flag_refusal(
+    request: pytest.FixtureRequest, fixture: str, caller: Caller
+) -> None:
+    with gateway_from_environment() as gateway, gateway.scenario() as scenario:
+        s: Final = _admin_only_team(request, fixture, scenario)
+        name: Final = f"matrix-{uuid.uuid4().hex}"
+        response: Final = s.gateway.request(
+            "POST", "/model/new", {**_team_model_body(s, name), "blocked": True}, key=s.keys[caller]
+        )
+        assert (response.status_code, _refusal(response)) == (
+            403,
+            {
+                "error": {
+                    "message": "Only proxy admins can set a model's blocked flag.",
+                    "type": "auth_error",
+                    "param": "blocked",
+                    "code": "403",
+                }
+            },
+        ), response.text
+        assert _model_rows(name) == [], response.text

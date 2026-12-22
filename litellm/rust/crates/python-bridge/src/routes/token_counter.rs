@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::{num::NonZero, thread::available_parallelism};
 
 use litellm_error::{Report, Source};
-use litellm_host_python::enter_native;
+use litellm_host_python::enter_rust;
 use litellm_token_counter::{
     CountableRequest, Error, InputTokenCount, TokenCounter as CoreTokenCounter,
 };
@@ -33,7 +33,7 @@ impl TokenCounter {
     #[staticmethod]
     #[pyo3(signature = (tokenizer, fast = false))]
     fn from_tokenizer(py: Python<'_>, tokenizer: &Tokenizer, fast: bool) -> PyResult<Self> {
-        enter_native()?;
+        enter_rust()?;
         let inner = CoreTokenCounter::new(tokenizer.counter(py, fast));
         Ok(Self {
             inner: Arc::new(inner),

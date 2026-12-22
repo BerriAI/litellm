@@ -4,6 +4,7 @@ import os
 import sys
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator, Mapping
 from contextlib import nullcontext
+from functools import partial
 from itertools import chain
 from typing import Final, Literal, Protocol, cast, runtime_checkable
 from unittest.mock import AsyncMock, patch
@@ -11,10 +12,16 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 import respx
+import time_machine
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../../../..")))
 
 import litellm
+from litellm.constants import (
+    DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
+    DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET,
+    DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
+)
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     TOOL_RESULT_IMAGE_BOUNDARY,
@@ -25,11 +32,17 @@ from litellm.llms.anthropic.messages.responses_adapters.handler import (
     LiteLLMMessagesToResponsesAPIHandler,
     _build_responses_kwargs,
 )
-from litellm.llms.anthropic.messages.utils import model_reasoning_efforts
+from litellm.llms.anthropic.messages.utils import (
+    MessagesKeyHashStamp,
+    messages_key_hash_stamp,
+    model_reasoning_efforts,
+)
 from litellm.llms.openai.responses.count_tokens.token_counter import OpenAITokenCounter
+from litellm.responses.instructions_length import RESPONSES_INSTRUCTIONS_MAX_LENGTH
 from litellm.router import Router
 from litellm.utils import is_generalized_model_info
 from litellm.litellm_core_utils.reasoning_effort_capability import resolve_supported_reasoning_efforts
+from litellm.litellm_core_utils.reasoning_effort_utils import PERSISTENT_REASONING_ITEM_TYPES
 from litellm.types.integrations.custom_logger import CONVERTED_STREAM_KEYS, converted_stream_requested
 from litellm.types.llms.anthropic import AnthropicOutputConfig
 
@@ -118,6 +131,62 @@ def test_explicit_caller_instructions_are_combined_with_preserved_system_text(
         ),
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
     ]
+
+
+OK_RESPONSE: Final = {
+    "id": "resp_ok",
+    "object": "response",
+    "created_at": 1,
+    "status": "completed",
+    "model": "gpt-6.2-sol",
+    "output": [
+        {
+            "type": "message",
+            "id": "msg_ok",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "OK", "annotations": []}],
+        }
+    ],
+    "usage": {"input_tokens": 10, "output_tokens": 1, "total_tokens": 11},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller", "moved"),
+    [("r" * RESPONSES_INSTRUCTIONS_MAX_LENGTH, True), ("Caller rule: answer in plain words.", False)],
+    ids=["joined_over_the_length_cap", "joined_under_the_length_cap"],
+)
+async def test_dropping_instructions_removes_only_the_joined_text_the_length_cap_left_in_instructions(
+    caller: str, moved: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post("https://api.openai.com/v1/responses").mock(
+            return_value=httpx.Response(200, json=OK_RESPONSE)
+        )
+        await litellm.anthropic.messages.acreate(
+            model="openai/responses/gpt-6.2-sol",
+            max_tokens=16,
+            system="Reply exactly OK.",
+            messages=[{"role": "user", "content": "hi"}],
+            api_key="<API_KEY>",
+            cache={"no-cache": True},
+            instructions=caller,
+            truncation="auto",
+            additional_drop_params=["instructions"],
+        )
+    sent: Final = json.loads(upstream.calls.last.request.content)
+    joined: Final = {
+        "type": "message",
+        "role": "system",
+        "content": [{"type": "input_text", "text": f"Reply exactly OK.\n{caller}"}],
+    }
+    user_turn: Final = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+
+    assert "instructions" not in sent
+    assert sent["input"] == ([joined, user_turn] if moved else [user_turn])
 
 
 def _messages_history(history: tuple[tuple[str, str], ...]) -> tuple[dict[str, str], ...]:
@@ -306,6 +375,75 @@ async def test_messages_rejects_previous_response_id_before_calling_the_provider
     assert "/v1/responses" in rejected.value.message
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "url", "provider_params"),
+    (
+        ("openai/responses/gpt-6.2-sol", "https://api.openai.com/v1/responses", {}),
+        (
+            "azure/responses/gpt-6.2-sol",
+            "https://example.openai.azure.com/openai/",
+            {"api_base": "https://example.openai.azure.com", "api_version": "2025-03-01-preview"},
+        ),
+        (
+            "azure/gpt-5.2-codex",
+            "https://example.openai.azure.com/openai/",
+            {"api_base": "https://example.openai.azure.com", "api_version": "2025-03-01-preview"},
+        ),
+    ),
+)
+@pytest.mark.parametrize(
+    "caller_override",
+    (
+        {"extra_body": {"user": "request-id", "store": False}},
+        {"drop_params": True, "additional_drop_params": ["user"], "extra_body": {"store": False}},
+    ),
+    ids=("extra-body-user", "drop-user"),
+)
+async def test_stamped_messages_keep_authenticated_user_in_responses_body(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    url: str,
+    provider_params: Mapping[str, str],
+    caller_override: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    stamp: Final = MessagesKeyHashStamp("authenticated-id", None)
+    with respx.mock(assert_all_called=True) as router, messages_key_hash_stamp(stamp):
+        upstream: Final = router.post(url__startswith=url).respond(
+            200,
+            json={
+                "id": "resp_wire",
+                "object": "response",
+                "created_at": 1789788253,
+                "status": "completed",
+                "model": "gpt-6.2-sol",
+                "output": [
+                    {
+                        "id": "msg_wire",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+                    }
+                ],
+                "usage": {"input_tokens": 10, "output_tokens": 0, "total_tokens": 10},
+            },
+        )
+        await litellm.anthropic.messages.acreate(
+            model=model,
+            max_tokens=16,
+            messages=[{"role": "user", "content": "hi"}],
+            **provider_params,
+            metadata={"user_id": stamp.key_hash},
+            api_key="<API_KEY>",
+            **caller_override,
+        )
+
+    body: Final = json.loads(upstream.calls.last.request.content)
+    assert (body["user"], body["store"]) == (stamp.key_hash, False)
+
+
 def test_build_responses_kwargs_never_asks_the_nested_call_to_replay_a_stream():
     responses_kwargs: Final = _build_responses_kwargs(
         max_tokens=1024,
@@ -363,6 +501,30 @@ def test_build_responses_kwargs_asks_openai_for_encrypted_reasoning_without_thin
     )
     assert responses_kwargs["include"] == ["reasoning.encrypted_content"]
     assert "reasoning" not in responses_kwargs
+
+
+@pytest.mark.parametrize(
+    "model, deployment_kwargs, asks_for_encrypted_reasoning",
+    [
+        ("openai/gpt-4o-mini", {"custom_llm_provider": "openai"}, False),
+        ("azure/gpt-4o-mini", {"custom_llm_provider": "azure"}, False),
+        ("azure/my-mini", {"custom_llm_provider": "azure", "model_info": {"base_model": "azure/gpt-4o-mini"}}, False),
+        ("azure/my-mini", {"custom_llm_provider": "azure", "base_model": "azure/gpt-4o-mini"}, False),
+        ("azure/my-luna", {"custom_llm_provider": "azure", "model_info": {"base_model": "azure/gpt-5.6-luna"}}, True),
+        ("openai/gpt-5.6-luna", {"custom_llm_provider": "openai"}, True),
+        ("openai/my-unlisted-deployment", {"custom_llm_provider": "openai"}, True),
+    ],
+)
+def test_build_responses_kwargs_asks_for_encrypted_reasoning_unless_the_model_is_known_not_to_reason(
+    model: str, deployment_kwargs: dict[str, object], asks_for_encrypted_reasoning: bool
+) -> None:
+    responses_kwargs: Final = _build_responses_kwargs(
+        max_tokens=1024,
+        messages=MESSAGES,
+        model=model,
+        extra_kwargs=deployment_kwargs,
+    )
+    assert ("reasoning.encrypted_content" in responses_kwargs.get("include", [])) == asks_for_encrypted_reasoning
 
 
 def test_build_responses_kwargs_skips_include_for_a_responses_provider_that_rejects_it():
@@ -604,6 +766,159 @@ def test_build_responses_kwargs_drops_a_client_none_a_reasoning_deployment_never
     )
 
     assert responses_kwargs.get("reasoning") == (None if drop_params else {"effort": "none"})
+
+
+MEDIUM_BUDGET_THINKING: Final = {"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET}
+
+
+@pytest.mark.parametrize(
+    "model_info",
+    [REASONS_WITHOUT_CONFIRMING_NONE, {"reasoning_effort_levels": ["low", "high"]}],
+    ids=["undeclared", "declared-levels"],
+)
+def test_build_responses_kwargs_sends_a_lower_explicit_effort_beside_an_enabled_budget(
+    model_info: dict[str, object],
+) -> None:
+    responses_kwargs: Final = _build_responses_kwargs(
+        max_tokens=8000,
+        messages=MESSAGES,
+        model="openai/reasoner-without-levels",
+        output_config={"effort": "low"},
+        thinking=MEDIUM_BUDGET_THINKING,
+        extra_kwargs={"custom_llm_provider": "openai", "drop_params": True, "model_info": model_info},
+    )
+
+    assert cast(Mapping[str, object], responses_kwargs["reasoning"])["effort"] == "low"
+
+
+@pytest.mark.parametrize("drop_params", [True, False], ids=["drop_params", "no-drop_params"])
+@pytest.mark.parametrize("effort", ["none", "turbo"])
+def test_build_responses_kwargs_lets_the_budget_decide_when_drop_params_drops_the_explicit_effort(
+    effort: str, drop_params: bool
+) -> None:
+    responses_kwargs: Final = _build_responses_kwargs(
+        max_tokens=8000,
+        messages=MESSAGES,
+        model="openai/reasoner-without-levels",
+        output_config=cast(AnthropicOutputConfig, {"effort": effort}),
+        thinking=MEDIUM_BUDGET_THINKING,
+        extra_kwargs={
+            "custom_llm_provider": "openai",
+            "drop_params": drop_params,
+            "model_info": REASONS_WITHOUT_CONFIRMING_NONE,
+        },
+    )
+
+    assert cast(Mapping[str, object], responses_kwargs["reasoning"])["effort"] == ("medium" if drop_params else effort)
+
+
+LOW_BUDGET_THINKING: Final = {"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET}
+HIGH_BUDGET_THINKING: Final = {"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET}
+
+
+@pytest.mark.parametrize("drop_params", [True, False], ids=["drop_params", "no-drop_params"])
+def test_build_responses_kwargs_sends_what_the_budget_alone_sends_when_the_model_refuses_the_explicit_effort(
+    openai_model_without_low_tiers: str, drop_params: bool
+) -> None:
+    def sent_reasoning(output_config: AnthropicOutputConfig | None) -> object:
+        return _build_responses_kwargs(
+            max_tokens=8000,
+            messages=MESSAGES,
+            model=openai_model_without_low_tiers,
+            output_config=output_config,
+            thinking=MEDIUM_BUDGET_THINKING,
+            extra_kwargs={"custom_llm_provider": "openai", "drop_params": drop_params},
+        ).get("reasoning")
+
+    assert sent_reasoning(cast(AnthropicOutputConfig, {"effort": "low"})) == (
+        sent_reasoning(None) if drop_params else {"effort": "low"}
+    )
+
+
+@pytest.mark.parametrize("drop_params", [True, False], ids=["drop_params", "no-drop_params"])
+def test_build_responses_kwargs_rounds_an_explicit_effort_beside_a_budget_as_beside_adaptive_thinking(
+    openai_model_without_low_tiers: str, drop_params: bool
+) -> None:
+    def sent_reasoning(thinking: dict[str, object]) -> object:
+        return _build_responses_kwargs(
+            max_tokens=8000,
+            messages=MESSAGES,
+            model=openai_model_without_low_tiers,
+            output_config=cast(AnthropicOutputConfig, {"effort": "minimal"}),
+            thinking=thinking,
+            extra_kwargs={"custom_llm_provider": "openai", "drop_params": drop_params},
+        ).get("reasoning")
+
+    beside_a_budget: Final = sent_reasoning(LOW_BUDGET_THINKING)
+    assert beside_a_budget is not None
+    assert beside_a_budget == sent_reasoning({"type": "adaptive"})
+
+
+@pytest.mark.parametrize("drop_params", [True, False], ids=["drop_params", "no-drop_params"])
+@pytest.mark.parametrize("effort", ["low", "minimal"])
+@pytest.mark.parametrize(
+    "base_model_kwargs",
+    [{"base_model": "azure/gpt-5.4-pro"}, {"model_info": {"base_model": "azure/gpt-5.4-pro"}}],
+    ids=["litellm_params", "model_info"],
+)
+def test_build_responses_kwargs_sends_a_custom_named_deployment_the_effort_its_base_model_gets(
+    base_model_kwargs: dict[str, object], effort: str, drop_params: bool
+) -> None:
+    def sent_reasoning(model: str, deployment_kwargs: Mapping[str, object]) -> object:
+        return _build_responses_kwargs(
+            max_tokens=8000,
+            messages=MESSAGES,
+            model=model,
+            output_config=cast(AnthropicOutputConfig, {"effort": effort}),
+            thinking=HIGH_BUDGET_THINKING,
+            extra_kwargs={"custom_llm_provider": "azure", "drop_params": drop_params, **deployment_kwargs},
+        ).get("reasoning")
+
+    assert sent_reasoning("azure/my-pro-deployment", base_model_kwargs) == sent_reasoning("azure/gpt-5.4-pro", {})
+
+
+@pytest.mark.parametrize(
+    "base_model_kwargs",
+    [{"base_model": "openai/gpt-5"}, {"model_info": {"base_model": "openai/gpt-5"}}],
+    ids=["litellm_params", "model_info"],
+)
+def test_build_responses_kwargs_sends_a_bare_effort_to_a_custom_named_deployment_whose_base_model_reasons(
+    base_model_kwargs: dict[str, object],
+) -> None:
+    def sent_reasoning(model: str, deployment_kwargs: Mapping[str, object]) -> object:
+        return _build_responses_kwargs(
+            max_tokens=8000,
+            messages=MESSAGES,
+            model=model,
+            output_config={"effort": "high"},
+            extra_kwargs={"custom_llm_provider": "openai", **deployment_kwargs},
+        ).get("reasoning")
+
+    effort_for_the_base_model: Final = sent_reasoning("openai/gpt-5", {})
+
+    assert effort_for_the_base_model is not None
+    assert sent_reasoning("openai/my-gpt5-deployment", base_model_kwargs) == effort_for_the_base_model
+
+
+@pytest.mark.parametrize("drop_params", [True, False], ids=["drop_params", "no-drop_params"])
+@pytest.mark.parametrize(
+    "model_info",
+    [REASONS_WITHOUT_CONFIRMING_NONE, {"reasoning_effort_levels": ["low", "medium", "high"]}],
+    ids=["undeclared", "declared-levels"],
+)
+def test_build_responses_kwargs_lets_the_budget_decide_beside_a_default_effort(
+    model_info: dict[str, object], drop_params: bool
+) -> None:
+    responses_kwargs: Final = _build_responses_kwargs(
+        max_tokens=8000,
+        messages=MESSAGES,
+        model="openai/reasoner-without-levels",
+        output_config=cast(AnthropicOutputConfig, {"effort": "default"}),
+        thinking=MEDIUM_BUDGET_THINKING,
+        extra_kwargs={"custom_llm_provider": "openai", "drop_params": drop_params, "model_info": model_info},
+    )
+
+    assert cast(Mapping[str, object], responses_kwargs["reasoning"])["effort"] == "medium"
 
 
 @pytest.mark.parametrize("drop_params", [True, False], ids=["drop_params", "no-drop_params"])
@@ -972,6 +1287,9 @@ OTHER_HOST: Final = {"custom_llm_provider": "openai", "api_base": "https://gatew
 EPHEMERAL: Final = {"type": "ephemeral"}
 
 
+LOOKUP_SCHEMA: Final = {"type": "object", "properties": {}}
+
+
 def _request_with_client_cache_marks(cache_control: dict[str, str] | None) -> dict[str, object]:
     mark: Final = {} if cache_control is None else {"cache_control": cache_control}
     return {
@@ -980,9 +1298,18 @@ def _request_with_client_cache_marks(cache_control: dict[str, str] | None) -> di
         "messages": [
             {"role": "user", "content": [{"type": "text", "text": "look", **mark}, {"type": "text", "text": "now"}]}
         ],
+        "tools": [{"name": "lookup", "input_schema": LOOKUP_SCHEMA, **mark}],
     }
 
 
+@pytest.mark.parametrize(
+    ("cache_control", "breakpoint"),
+    [
+        pytest.param({**EPHEMERAL, "ttl": "1h"}, {"mode": "explicit", "ttl": "12h"}, id="1h-asks-for-12h"),
+        pytest.param({**EPHEMERAL, "ttl": "5m"}, {"mode": "explicit"}, id="5m-keeps-the-request-ttl"),
+        pytest.param(EPHEMERAL, {"mode": "explicit"}, id="no-ttl-keeps-the-request-ttl"),
+    ],
+)
 @pytest.mark.parametrize(
     "extra_kwargs",
     [
@@ -991,15 +1318,137 @@ def _request_with_client_cache_marks(cache_control: dict[str, str] | None) -> di
     ],
 )
 def test_client_cache_control_reaches_gpt_5_6_as_a_prompt_cache_breakpoint_on_the_same_block(
-    extra_kwargs: dict[str, object],
+    extra_kwargs: dict[str, object], cache_control: dict[str, str], breakpoint: dict[str, str]
 ) -> None:
     responses_kwargs: Final = _build_responses_kwargs(
         model="openai/gpt-5.6",
         extra_kwargs=extra_kwargs,
-        **_request_with_client_cache_marks({**EPHEMERAL, "ttl": "1h"}),
+        **_request_with_client_cache_marks(cache_control),
     )
 
     assert "instructions" not in responses_kwargs
+    assert responses_kwargs["input"] == [
+        {
+            "type": "message",
+            "role": "developer",
+            "content": [
+                {"type": "input_text", "text": "Be concise."},
+                {"type": "input_text", "text": "Be helpful.", "prompt_cache_breakpoint": breakpoint},
+            ],
+        },
+        {
+            "type": "message",
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "look", "prompt_cache_breakpoint": breakpoint},
+                {"type": "input_text", "text": "now"},
+            ],
+        },
+    ]
+    assert responses_kwargs["tools"] == [
+        {
+            "type": "function",
+            "name": "lookup",
+            "strict": False,
+            "parameters": LOOKUP_SCHEMA,
+            "prompt_cache_breakpoint": breakpoint,
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("last_message", "marked_content"),
+    [
+        pytest.param(
+            {"role": "user", "content": [{"type": "text", "text": "look"}, {"type": "text", "text": "now"}]},
+            [
+                {"type": "input_text", "text": "look"},
+                {"type": "input_text", "text": "now", "prompt_cache_breakpoint": {"mode": "explicit", "ttl": "12h"}},
+            ],
+            id="block-list",
+        ),
+        pytest.param(
+            {"role": "user", "content": "now"},
+            [{"type": "input_text", "text": "now", "prompt_cache_breakpoint": {"mode": "explicit", "ttl": "12h"}}],
+            id="string-content",
+        ),
+    ],
+)
+def test_top_level_cache_control_marks_the_last_block_of_the_conversation(
+    last_message: dict[str, object], marked_content: list[dict[str, object]]
+) -> None:
+    responses_kwargs: Final = _build_responses_kwargs(
+        model="openai/gpt-5.6",
+        max_tokens=1024,
+        messages=[{"role": "user", "content": "earlier"}, {"role": "assistant", "content": "ok"}, last_message],
+        extra_kwargs={**OPENAI_API, "cache_control": {**EPHEMERAL, "ttl": "1h"}},
+    )
+
+    assert "cache_control" not in responses_kwargs
+    assert responses_kwargs["input"][0]["content"] == [{"type": "input_text", "text": "earlier"}]
+    assert responses_kwargs["input"][-1] == {"type": "message", "role": "user", "content": marked_content}
+
+
+def test_top_level_cache_control_marks_the_turn_before_an_assistant_prefill() -> None:
+    responses_kwargs: Final = _build_responses_kwargs(
+        model="openai/gpt-5.6",
+        max_tokens=1024,
+        messages=[{"role": "user", "content": "now"}, {"role": "assistant", "content": "Sure,"}],
+        extra_kwargs={**OPENAI_API, "cache_control": {**EPHEMERAL, "ttl": "1h"}},
+    )
+
+    assert responses_kwargs["input"] == [
+        {
+            "type": "message",
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "now", "prompt_cache_breakpoint": {"mode": "explicit", "ttl": "12h"}}
+            ],
+        },
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Sure,"}]},
+    ]
+
+
+def test_top_level_cache_control_marks_nothing_when_the_deployment_drops_it() -> None:
+    responses_kwargs: Final = _build_responses_kwargs(
+        model="openai/gpt-5.6",
+        max_tokens=1024,
+        messages=[{"role": "user", "content": "now"}],
+        extra_kwargs={
+            **OPENAI_API,
+            "cache_control": {**EPHEMERAL, "ttl": "1h"},
+            "additional_drop_params": ["cache_control"],
+        },
+    )
+
+    assert responses_kwargs["input"][-1] == {
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "now"}],
+    }
+
+
+def test_top_level_cache_control_keeps_the_mark_the_last_block_already_carries() -> None:
+    responses_kwargs: Final = _build_responses_kwargs(
+        model="openai/gpt-5.6",
+        max_tokens=1024,
+        messages=[{"role": "user", "content": [{"type": "text", "text": "now", "cache_control": EPHEMERAL}]}],
+        extra_kwargs={**OPENAI_API, "cache_control": {**EPHEMERAL, "ttl": "1h"}},
+    )
+
+    assert responses_kwargs["input"][-1]["content"] == [
+        {"type": "input_text", "text": "now", "prompt_cache_breakpoint": {"mode": "explicit"}}
+    ]
+
+
+def test_a_1h_cache_control_reaches_azure_ai_without_the_12h_ttl_only_openai_takes() -> None:
+    """Azure AI Foundry Responses answered 400 for a 12h breakpoint ttl on 2026-10-30."""
+    responses_kwargs: Final = _build_responses_kwargs(
+        model="gpt-6.1-sol",
+        extra_kwargs={"custom_llm_provider": "azure_ai"},
+        **_request_with_client_cache_marks({**EPHEMERAL, "ttl": "1h"}),
+    )
+
     assert responses_kwargs["input"] == [
         {
             "type": "message",
@@ -1068,17 +1517,20 @@ RAW_BREAKPOINT: Final = {"mode": "explicit"}
 
 RAW_LOG_OUTPUT: Final = [{"type": "input_text", "text": "build ok", "prompt_cache_breakpoint": RAW_BREAKPOINT}]
 RAW_QUESTION: Final = {"type": "input_text", "text": "q", "prompt_cache_breakpoint": RAW_BREAKPOINT}
+LOOKUP_FUNCTION: Final = {"type": "function", "name": "lookup", "strict": False, "parameters": LOOKUP_SCHEMA}
+RAW_LOOKUP_FUNCTION: Final = {**LOOKUP_FUNCTION, "prompt_cache_breakpoint": RAW_BREAKPOINT}
 
 
 @pytest.mark.parametrize(
-    ("model", "extra_kwargs", "log_output", "question"),
+    ("model", "extra_kwargs", "log_output", "question", "tool"),
     [
-        pytest.param("openai/gpt-5.5", OPENAI_API, RAW_LOG_OUTPUT, RAW_QUESTION, id="sent-as-is"),
+        pytest.param("openai/gpt-5.5", OPENAI_API, RAW_LOG_OUTPUT, RAW_QUESTION, RAW_LOOKUP_FUNCTION, id="sent-as-is"),
         pytest.param(
             "openai/gpt-5.5",
             {**OPENAI_API, "drop_params": True},
             "build ok",
             {"type": "input_text", "text": "q"},
+            LOOKUP_FUNCTION,
             id="dropped-under-drop-params",
         ),
         pytest.param(
@@ -1086,6 +1538,7 @@ RAW_QUESTION: Final = {"type": "input_text", "text": "q", "prompt_cache_breakpoi
             {**OTHER_HOST, "drop_params": True},
             RAW_LOG_OUTPUT,
             RAW_QUESTION,
+            RAW_LOOKUP_FUNCTION,
             id="kept-under-drop-params-for-a-model-that-takes-them",
         ),
         pytest.param(
@@ -1093,16 +1546,18 @@ RAW_QUESTION: Final = {"type": "input_text", "text": "q", "prompt_cache_breakpoi
             {**OTHER_HOST, "drop_params": True, "base_model": "gpt-5.6"},
             RAW_LOG_OUTPUT,
             RAW_QUESTION,
+            RAW_LOOKUP_FUNCTION,
             id="kept-under-drop-params-for-a-base-model-that-takes-them",
         ),
     ],
 )
 def test_raw_prompt_cache_breakpoints_reach_a_deployment_unless_drop_params_drops_them_for_a_model_that_takes_none(
-    model: str, extra_kwargs: dict[str, object], log_output: object, question: dict[str, object]
+    model: str, extra_kwargs: dict[str, object], log_output: object, question: dict[str, object], tool: object
 ) -> None:
     responses_kwargs: Final = _build_responses_kwargs(
         model=model,
         extra_kwargs=extra_kwargs,
+        tools=[{"name": "lookup", "input_schema": LOOKUP_SCHEMA, "prompt_cache_breakpoint": RAW_BREAKPOINT}],
         max_tokens=1024,
         messages=[
             {
@@ -1123,6 +1578,7 @@ def test_raw_prompt_cache_breakpoints_reach_a_deployment_unless_drop_params_drop
         {"type": "function_call_output", "call_id": "toolu_log", "output": log_output},
         {"type": "message", "role": "user", "content": [question]},
     ]
+    assert responses_kwargs["tools"] == [tool]
 
 
 def _gpt_5_6_input_for_a_cached_block(drop_params: bool, raw_mark: Mapping[str, object]) -> object:
@@ -1352,55 +1808,228 @@ async def test_recomputed_cost_of_a_served_bridge_response_prices_the_reasoning_
     assert logging_obj.cost_breakdown["reasoning_cost"] == pytest.approx(expected_reasoning)
 
 
-_DEEPWIKI_SERVER: Final = {"type": "url", "url": "https://mcp.deepwiki.com/mcp", "name": "deepwiki"}
-
-
-def test_mcp_servers_the_responses_bridge_cannot_run_answer_400(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(litellm, "drop_params", False)
-    with pytest.raises(litellm.UnsupportedParamsError) as rejected:
-        _build_responses_kwargs(
-            model="gpt-5.6",
-            extra_kwargs={**OPENAI_API, "mcp_servers": [_DEEPWIKI_SERVER]},
-            max_tokens=1024,
-            messages=MESSAGES,
-        )
-
-    assert rejected.value.status_code == 400
-    assert "to gpt-5.6 on openai, so the MCP server `deepwiki` would not run" in rejected.value.message
+DOCS_SERVER: Final = {"type": "url", "name": "docs", "url": "https://mcp.example.com/sse"}
 
 
 @pytest.mark.parametrize(
-    "drop_form",
-    [{"drop_params": True}, {"additional_drop_params": ["mcp_servers"]}],
-    ids=["drop_params", "additional_drop_params"],
+    ("speed", "extra_kwargs", "service_tier"),
+    [
+        pytest.param("fast", OPENAI_API, "priority", id="fast"),
+        pytest.param("fast", {**OPENAI_API, "service_tier": "flex"}, "flex", id="forwarded-tier-wins-over-fast"),
+        pytest.param("fast", {**OPENAI_API, "service_tier": "auto"}, "priority", id="fast-wins-over-auto"),
+        pytest.param(None, {**OPENAI_API, "service_tier": "flex"}, "flex", id="forwarded-tier"),
+        pytest.param(None, {**OPENAI_API, "service_tier": "auto"}, "auto", id="forwarded-auto"),
+        pytest.param(
+            None, {**OPENAI_API, "service_tier": "standard_only"}, "default", id="anthropic-standard-only-as-default"
+        ),
+    ],
 )
-def test_drop_params_keeps_mcp_servers_off_the_responses_request(
-    monkeypatch: pytest.MonkeyPatch, drop_form: Mapping[str, object]
+def test_speed_fast_asks_for_the_priority_tier_unless_a_specific_service_tier_is_forwarded(
+    speed: str | None, extra_kwargs: dict[str, object], service_tier: str
+) -> None:
+    responses_kwargs: Final = _build_responses_kwargs(
+        model="openai/gpt-5.6", max_tokens=1024, messages=MESSAGES, speed=speed, extra_kwargs=extra_kwargs
+    )
+    assert responses_kwargs["service_tier"] == service_tier
+
+
+CONTAINERS: Final = (
+    pytest.param("container_abc", id="container-id"),
+    pytest.param({"id": "container_abc"}, id="container-params"),
+)
+
+
+@pytest.mark.parametrize("container", CONTAINERS)
+def test_speed_mcp_servers_and_container_never_reach_the_responses_call_raw(
+    container: str | dict[str, object],
+) -> None:
+    responses_kwargs: Final = _build_responses_kwargs(
+        model="openai/gpt-5.6",
+        max_tokens=1024,
+        messages=MESSAGES,
+        speed="fast",
+        mcp_servers=[DOCS_SERVER],
+        container=container,
+        top_k=40,
+        extra_kwargs={**OPENAI_API, "drop_params": True, "inference_geo": "us"},
+    )
+    assert {"speed", "mcp_servers", "container", "top_k", "inference_geo"}.isdisjoint(responses_kwargs)
+    assert responses_kwargs["tools"] == [
+        {
+            "type": "mcp",
+            "server_label": "docs",
+            "server_url": "https://mcp.example.com/sse",
+            "require_approval": "never",
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("field", "request_fields"),
+    [
+        pytest.param("container", {"container": "container_abc"}, id="container-id"),
+        pytest.param("container", {"container": {"id": "container_abc"}}, id="container-params"),
+        pytest.param("top_k", {"top_k": 40}, id="top-k"),
+        pytest.param("inference_geo", {"extra_kwargs": {**OPENAI_API, "inference_geo": "us"}}, id="inference-geo"),
+    ],
+)
+def test_a_field_without_a_responses_equivalent_answers_400_without_drop_params(
+    field: str, request_fields: dict[str, object]
+) -> None:
+    with pytest.raises(litellm.UnsupportedParamsError) as rejected:
+        _build_responses_kwargs(
+            model="openai/gpt-5.6", max_tokens=1024, messages=MESSAGES, **{"extra_kwargs": OPENAI_API, **request_fields}
+        )
+
+    assert rejected.value.status_code == 400
+    assert f"no equivalent for {field}" in rejected.value.message
+
+
+@pytest.mark.parametrize("container", CONTAINERS)
+def test_additional_drop_params_leaves_out_a_listed_speed_and_container(
+    monkeypatch: pytest.MonkeyPatch, container: str | dict[str, object]
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
     responses_kwargs: Final = _build_responses_kwargs(
-        model="gpt-5.6",
-        extra_kwargs={**OPENAI_API, "mcp_servers": [_DEEPWIKI_SERVER], **drop_form},
+        model="openai/gpt-5.6",
         max_tokens=1024,
         messages=MESSAGES,
+        speed="fast",
+        container=container,
+        top_k=40,
+        extra_kwargs={
+            **OPENAI_API,
+            "inference_geo": "us",
+            "additional_drop_params": ["speed", "container", "top_k", "inference_geo"],
+        },
     )
 
-    assert "mcp_servers" not in responses_kwargs
-    assert responses_kwargs["input"]
+    assert {"service_tier", "speed", "container", "top_k", "inference_geo"}.isdisjoint(responses_kwargs)
 
 
-def test_drop_params_drops_the_mcp_toolset_tools_of_dropped_mcp_servers(monkeypatch: pytest.MonkeyPatch) -> None:
+WIRE_RESPONSE: Final = {
+    "id": "resp_fields",
+    "object": "response",
+    "created_at": 1,
+    "status": "completed",
+    "model": "gpt-5.6",
+    "output": [
+        {
+            "type": "message",
+            "id": "msg_1",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "{}", "annotations": []}],
+        }
+    ],
+    "parallel_tool_calls": False,
+    "tool_choice": "auto",
+    "tools": [],
+    "usage": {"input_tokens": 3, "output_tokens": 4, "total_tokens": 7},
+}
+
+
+@pytest.mark.parametrize(
+    ("request_fields", "wire_fields"),
+    [
+        pytest.param(
+            {
+                "tools": [
+                    dict(BASH_TOOL),
+                    {
+                        "type": "web_search_20250305",
+                        "name": "web_search",
+                        "max_uses": 2,
+                        "allowed_domains": ["docs.python.org"],
+                    },
+                ],
+                "tool_choice": {"type": "auto", "disable_parallel_tool_use": True},
+                "speed": "fast",
+                "output_format": {"type": "json_schema", "schema": {"type": "object", "properties": {}}},
+            },
+            {
+                "parallel_tool_calls": False,
+                "service_tier": "priority",
+                "max_tool_calls": 2,
+                "web_search": {"type": "web_search", "filters": {"allowed_domains": ["docs.python.org"]}},
+                "text": {
+                    "format": {
+                        "type": "json_schema",
+                        "name": "structured_output",
+                        "schema": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
+                        "strict": True,
+                    }
+                },
+            },
+            id="parallel-speed-web-search-structured-output",
+        ),
+        pytest.param(
+            {
+                "mcp_servers": [{**DOCS_SERVER, "authorization_token": "tok"}],
+                "tools": [
+                    {
+                        "type": "mcp_toolset",
+                        "mcp_server_name": "docs",
+                        "default_config": {"enabled": False},
+                        "configs": {"search": {"enabled": True}},
+                    }
+                ],
+            },
+            {
+                "mcp": {
+                    "type": "mcp",
+                    "server_label": "docs",
+                    "server_url": "https://mcp.example.com/sse",
+                    "require_approval": "never",
+                    "authorization": "tok",
+                    "allowed_tools": ["search"],
+                }
+            },
+            id="mcp-server",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_messages_fields_reach_the_openai_responses_request_body(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    request_fields: dict[str, object],
+    wire_fields: dict[str, object],
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-fields-test")
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/responses").respond(
+        status_code=200, json=WIRE_RESPONSE
+    )
+
+    await LiteLLMMessagesToResponsesAPIHandler.async_anthropic_messages_handler(
+        max_tokens=1024, messages=MESSAGES, model="openai/gpt-5.6", custom_llm_provider="openai", **request_fields
+    )
+
+    body: Final = json.loads(upstream.calls.last.request.content)
+    tools_by_type: Final = {tool["type"]: tool for tool in body.get("tools", [])}
+    sent: Final = {**body, **tools_by_type}
+    assert {key: sent.get(key) for key in wire_fields} == wire_fields
+    assert {"speed", "mcp_servers", "output_format"}.isdisjoint(body)
+
+
+def test_additional_drop_params_drops_mcp_servers_and_their_mcp_toolset_tools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
     weather_tool: Final = {"name": "get_weather", "input_schema": {"type": "object", "properties": {}}}
     responses_kwargs: Final = _build_responses_kwargs(
-        model="gpt-5.6",
-        extra_kwargs={**OPENAI_API, "mcp_servers": [_DEEPWIKI_SERVER], "drop_params": True},
+        model="openai/gpt-5.6",
         max_tokens=1024,
         messages=MESSAGES,
-        tools=[{"type": "mcp_toolset", "mcp_server_name": "deepwiki"}, weather_tool],
+        mcp_servers=[DOCS_SERVER],
+        tools=[{"type": "mcp_toolset", "mcp_server_name": "docs"}, weather_tool],
+        extra_kwargs={**OPENAI_API, "additional_drop_params": ["mcp_servers"]},
     )
 
-    assert [tool["name"] for tool in responses_kwargs["tools"]] == ["get_weather"]
+    assert [(tool["type"], tool.get("name")) for tool in responses_kwargs["tools"]] == [("function", "get_weather")]
+    assert "mcp_servers" not in responses_kwargs
 
 
 TEXT_RESPONSE: Final = {
@@ -1423,6 +2052,8 @@ TEXT_RESPONSE: Final = {
     "tools": [],
     "usage": {"input_tokens": 3, "output_tokens": 4, "total_tokens": 7},
 }
+
+
 CLEAR_EDIT: Final = {
     "type": "clear_tool_uses_20250919",
     "trigger": {"type": "tool_uses", "value": 1},
@@ -1732,6 +2363,7 @@ async def _body_sent_upstream(
     *,
     model: str = MODE_REFUSING_MODEL,
     upstream_url: str = "https://api.openai.com/v1/responses",
+    messages: list[dict[str, object]] = MESSAGES,
     **request_fields: object,
 ) -> Mapping[str, object]:
     monkeypatch.setenv("OPENAI_API_KEY", "sk-reasoning-test")
@@ -1760,12 +2392,510 @@ async def _body_sent_upstream(
     upstream: Final = respx_mock.post(upstream_url).respond(status_code=200, json=TEXT_RESPONSE)
     await LiteLLMMessagesToResponsesAPIHandler.async_anthropic_messages_handler(
         max_tokens=64,
-        messages=MESSAGES,
+        messages=messages,
         model=f"openai/{model}",
         custom_llm_provider="openai",
         **request_fields,
     )
     return json.loads(upstream.calls[0].request.content)
+
+
+PERSISTENT_REASONING: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
+
+
+def _register_persistence(monkeypatch: pytest.MonkeyPatch, model: str, *, persistent: bool) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "litellm_provider": "openai",
+            "mode": "responses",
+            "supports_reasoning": True,
+            "supports_persistent_reasoning": persistent,
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0,
+        },
+    )
+    monkeypatch.setattr(litellm, "open_ai_chat_completion_models", {*litellm.open_ai_chat_completion_models, model})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize(
+    "thinking_fields",
+    [
+        {},
+        {"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}},
+        {"thinking": {"type": "adaptive"}, "output_config": {"effort": "turbo"}},
+        {"thinking": {"type": "enabled", "budget_tokens": 2048}},
+    ],
+)
+@pytest.mark.parametrize(
+    "persistent_fields",
+    [{"reasoning_effort": PERSISTENT_REASONING}, {"extra_body": {"reasoning": PERSISTENT_REASONING}}],
+)
+async def test_messages_sends_persistent_reasoning_over_the_thinking_effort_with_one_clock_tool(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    drop_params: bool,
+    thinking_fields: dict[str, object],
+    persistent_fields: dict[str, object],
+) -> None:
+    _register_persistence(monkeypatch, "gpt-6.3-persistent", persistent=True)
+
+    body: Final = await _body_sent_upstream(
+        respx_mock,
+        monkeypatch,
+        model="gpt-6.3-persistent",
+        drop_params=drop_params,
+        **thinking_fields,
+        **persistent_fields,
+    )
+
+    assert body["reasoning"] == PERSISTENT_REASONING
+    assert body["tools"] == [{"type": "clock"}]
+
+
+@pytest.mark.asyncio
+async def test_messages_sends_an_anthropic_clock_tool_as_the_hosted_clock(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _register_persistence(monkeypatch, "gpt-6.3-persistent", persistent=True)
+
+    body: Final = await _body_sent_upstream(
+        respx_mock,
+        monkeypatch,
+        model="gpt-6.3-persistent",
+        reasoning_effort=PERSISTENT_REASONING,
+        tools=[{"type": "clock"}, {"name": "lookup", "input_schema": {"type": "object", "properties": {}}}],
+    )
+
+    assert body["tools"] == [
+        {"type": "clock"},
+        {"type": "function", "name": "lookup", "strict": False, "parameters": {"type": "object", "properties": {}}},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("persistent", "request_fields"),
+    [
+        (True, {"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}}),
+        (False, {"reasoning_effort": PERSISTENT_REASONING, "drop_params": True}),
+        (False, {"reasoning_effort": PERSISTENT_REASONING, "thinking": {"type": "adaptive"}, "drop_params": True}),
+        (True, {"reasoning_effort": PERSISTENT_REASONING, "extra_body": {"reasoning": None}}),
+    ],
+)
+async def test_messages_adds_no_clock_tool_unless_persistent_reasoning_is_sent(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    persistent: bool,
+    request_fields: dict[str, object],
+) -> None:
+    _register_persistence(monkeypatch, "gpt-6.3-model", persistent=persistent)
+
+    body: Final = await _body_sent_upstream(respx_mock, monkeypatch, model="gpt-6.3-model", **request_fields)
+
+    assert "experimental" not in cast(Mapping[str, object], body.get("reasoning") or {})
+    assert "tools" not in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "dropped",
+    [
+        ["reasoning_effort"],
+        ["reasoning"],
+        ["reasoning_effort.experimental"],
+        ["reasoning.experimental"],
+        ["reasoning_effort.experimental.persistent"],
+        ["reasoning.experimental.persistent"],
+    ],
+)
+@pytest.mark.parametrize(
+    "request_fields",
+    [
+        pytest.param({"reasoning_effort": PERSISTENT_REASONING}, id="deployment-effort"),
+        pytest.param(
+            {
+                "reasoning_effort": PERSISTENT_REASONING,
+                "thinking": {"type": "adaptive"},
+                "output_config": {"effort": "high"},
+            },
+            id="deployment-effort-under-client-thinking",
+        ),
+    ],
+)
+async def test_messages_sends_no_persistent_setup_when_the_client_drops_the_persistent_reasoning(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    dropped: list[str],
+    request_fields: dict[str, object],
+) -> None:
+    _register_persistence(monkeypatch, "gpt-6.3-persistent", persistent=True)
+
+    body: Final = await _body_sent_upstream(
+        respx_mock,
+        monkeypatch,
+        model="gpt-6.3-persistent",
+        messages=[
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": [{"type": "text", "text": "hi"}]},
+            {"role": "user", "content": "and again"},
+        ],
+        additional_drop_params=dropped,
+        **request_fields,
+    )
+
+    sent_types: Final = [item.get("type") for item in cast(list[dict[str, object]], body["input"])]
+    sent_experimental: Final = cast(Mapping[str, object], body.get("reasoning") or {}).get("experimental") or {}
+    assert "persistent" not in cast(Mapping[str, object], sent_experimental)
+    assert "tools" not in body
+    assert PERSISTENT_REASONING_ITEM_TYPES.isdisjoint(sent_types)
+
+
+@pytest.mark.parametrize(
+    ("thinking_fields", "sent_effort"),
+    [({}, None), ({"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}}, "high")],
+)
+def test_build_responses_kwargs_adds_no_clock_or_deadline_for_a_backend_that_ignores_persistence(
+    thinking_fields: dict[str, object], sent_effort: str | None
+) -> None:
+    responses_kwargs: Final = _build_responses_kwargs(
+        max_tokens=1024,
+        messages=[
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": [{"type": "text", "text": "hi"}]},
+            {"role": "user", "content": "and again"},
+        ],
+        model="xai/grok-4.7-latest",
+        extra_kwargs={"custom_llm_provider": "xai", "reasoning_effort": PERSISTENT_REASONING},
+        **thinking_fields,
+    )
+
+    sent_reasoning: Final = cast(Mapping[str, object], responses_kwargs.get("reasoning") or {})
+    sent_input: Final = cast(list[Mapping[str, object]], responses_kwargs["input"])
+    assert "tools" not in responses_kwargs
+    assert sent_reasoning.get("effort") == sent_effort
+    assert "experimental" not in sent_reasoning
+    assert not [item for item in sent_input if item.get("type") in ("reasoning_deadline", "current_time_reminder")]
+
+
+LOOKUP_TOOL: Final = {"name": "lookup", "input_schema": {"type": "object", "properties": {}}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("messages", "first_answer"),
+    [
+        (
+            [
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": [{"type": "text", "text": "hi"}]},
+                {"role": "user", "content": "and again"},
+            ],
+            {"role": "assistant"},
+        ),
+        (
+            [
+                {"role": "user", "content": "look it up"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "redacted_thinking", "data": encrypted_reasoning_signature("enc-1")},
+                        {"type": "tool_use", "id": "call_1", "name": "lookup", "input": {}},
+                    ],
+                },
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "found it"}]},
+            ],
+            {"type": "reasoning", "encrypted_content": "enc-1"},
+        ),
+    ],
+)
+async def test_messages_continues_persistent_reasoning_with_a_fresh_deadline_before_the_first_answer(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    messages: list[dict[str, object]],
+    first_answer: dict[str, object],
+) -> None:
+    _register_persistence(monkeypatch, "gpt-6.3-persistent", persistent=True)
+
+    with time_machine.travel(datetime.datetime(2026, 12, 16, 10, 7, 30, tzinfo=datetime.timezone.utc), tick=False):
+        body: Final = await _body_sent_upstream(
+            respx_mock,
+            monkeypatch,
+            model="gpt-6.3-persistent",
+            messages=messages,
+            tools=[LOOKUP_TOOL],
+            thinking={"type": "adaptive"},
+            reasoning_effort=PERSISTENT_REASONING,
+        )
+
+    items: Final = cast(list[dict[str, object]], body["input"])
+    timing: Final = [item for item in items if item.get("type") in ("reasoning_deadline", "current_time_reminder")]
+    deadline, reminder = timing
+    assert items[0]["role"] == "user"
+    assert items[1:3] == timing
+    assert first_answer.items() <= items[3].items()
+    assert (deadline["type"], deadline["reason"]) == ("reasoning_deadline", "activated")
+    assert (reminder["current_time"], deadline["deadline"]) == ("2026-12-16T10:05:00Z", "2026-12-17T10:05:00Z")
+
+
+OPENAI_DEADLINE: Final = {
+    "type": "reasoning_deadline",
+    "id": "rd_openai",
+    "deadline": "2026-12-16T00:00:00Z",
+    "reason": "activated",
+}
+OPENAI_REMINDER: Final = {"type": "current_time_reminder", "id": "ctr_openai", "current_time": "2026-12-15T00:00:00Z"}
+OPENAI_REASONING: Final = {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "enc-1"}
+REPLAYED_REASONING: Final = {"type": "reasoning", "summary": [], "encrypted_content": "enc-1"}
+OPENAI_CLOCK_CALL: Final = {"type": "clock_call", "id": "cc_openai", "call_id": "call_clock"}
+OPENAI_CLOCK_OUTPUT: Final = {
+    "type": "clock_call_output",
+    "id": "cco_openai",
+    "call_id": "call_clock",
+    "output": "2026-12-15T00:00:05Z",
+}
+OPENAI_TEXT: Final = {
+    "type": "message",
+    "id": "msg_1",
+    "status": "completed",
+    "role": "assistant",
+    "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+}
+OPENAI_LOOKUP_CALL: Final = {
+    "type": "function_call",
+    "id": "fc_1",
+    "call_id": "call_lookup",
+    "name": "lookup",
+    "arguments": "{}",
+    "status": "completed",
+}
+PERSISTENT_ANSWER: Final = (OPENAI_DEADLINE, OPENAI_REMINDER, OPENAI_REASONING, OPENAI_TEXT)
+
+
+def _persistent_response(output: tuple[Mapping[str, object], ...]) -> dict[str, object]:
+    return {
+        "id": "resp_persistent",
+        "object": "response",
+        "created_at": 1797299625,
+        "status": "completed",
+        "model": "gpt-6.3-persistent",
+        "output": list(output),
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+    }
+
+
+def _persistent_sse(output: tuple[Mapping[str, object], ...]) -> bytes:
+    def item_events(index: int, item: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+        added: Final = {**item, "content": []} if item["type"] == "message" else item
+        text: Final = (
+            ({"type": "response.output_text.delta", "item_id": item["id"], "output_index": index, "delta": "hi"},)
+            if item["type"] == "message"
+            else ()
+        )
+        return (
+            {"type": "response.output_item.added", "output_index": index, "item": added},
+            *text,
+            {"type": "response.output_item.done", "output_index": index, "item": item},
+        )
+
+    events: Final = (
+        {"type": "response.created", "response": {**_persistent_response(()), "status": "in_progress"}},
+        *chain.from_iterable(item_events(index, item) for index, item in enumerate(output)),
+        {"type": "response.completed", "response": _persistent_response(output)},
+    )
+    return "".join(f"data: {json.dumps(event)}\n\n" for event in events).encode()
+
+
+def _streamed_content(chunks: Iterator[bytes]) -> list[dict[str, object]]:
+    events: Final = [json.loads(chunk.decode().split("data: ", 1)[1]) for chunk in chunks]
+    starts: Final = [dict(event["content_block"]) for event in events if event["type"] == "content_block_start"]
+    for event in events:
+        if event["type"] != "content_block_delta":
+            continue
+        block, delta = starts[event["index"]], event["delta"]
+        match delta["type"]:
+            case "text_delta":
+                block["text"] = f"{block.get('text', '')}{delta['text']}"
+            case "thinking_delta":
+                block["thinking"] = f"{block.get('thinking', '')}{delta['thinking']}"
+            case "signature_delta":
+                block["signature"] = delta["signature"]
+    return starts
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
+@pytest.mark.parametrize(
+    ("answer", "replayed"),
+    [
+        (PERSISTENT_ANSWER, [OPENAI_DEADLINE, OPENAI_REMINDER, REPLAYED_REASONING]),
+        (
+            (OPENAI_DEADLINE, OPENAI_REMINDER, OPENAI_REASONING, OPENAI_CLOCK_CALL, OPENAI_CLOCK_OUTPUT, OPENAI_TEXT),
+            [OPENAI_DEADLINE, OPENAI_REMINDER, REPLAYED_REASONING, OPENAI_CLOCK_CALL, OPENAI_CLOCK_OUTPUT],
+        ),
+        ((OPENAI_DEADLINE, OPENAI_REMINDER, OPENAI_LOOKUP_CALL), [OPENAI_DEADLINE, OPENAI_REMINDER]),
+    ],
+    ids=["timing-before-reasoning", "clock-after-reasoning", "tool-call-without-reasoning"],
+)
+def test_messages_replays_the_deadline_openai_sent_instead_of_minting_a_new_one(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+    answer: tuple[Mapping[str, object], ...],
+    replayed: list[Mapping[str, object]],
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "<API_KEY>")
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.delenv("LITELLM_REASONING_AUTO_SUMMARY", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    _register_persistence(monkeypatch, "gpt-6.3-persistent", persistent=True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    first_reply: Final = (
+        httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=_persistent_sse(answer))
+        if stream
+        else httpx.Response(200, json=_persistent_response(answer))
+    )
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/responses")
+    upstream.side_effect = [first_reply, httpx.Response(200, json=TEXT_RESPONSE)]
+    first_user: Final = {"role": "user", "content": "hello"}
+    request: Final = partial(
+        LiteLLMMessagesToResponsesAPIHandler.anthropic_messages_handler,
+        max_tokens=64,
+        model="openai/gpt-6.3-persistent",
+        custom_llm_provider="openai",
+        thinking={"type": "adaptive"},
+        reasoning_effort=PERSISTENT_REASONING,
+    )
+
+    first: Final = request(messages=[first_user], stream=stream)
+    content: Final = (
+        _streamed_content(cast(Iterator[bytes], first)) if stream else cast(Mapping[str, object], first)["content"]
+    )
+    request(messages=[first_user, {"role": "assistant", "content": content}, {"role": "user", "content": "again"}])
+
+    items: Final = cast(list[dict[str, object]], json.loads(upstream.calls[1].request.content)["input"])
+    assert items[1 : 1 + len(replayed)] == replayed
+    assert [item for item in items if item.get("type") in PERSISTENT_REASONING_ITEM_TYPES] == [
+        item for item in replayed if item["type"] in PERSISTENT_REASONING_ITEM_TYPES
+    ]
+
+
+def test_messages_leaves_the_timing_items_out_when_the_next_turn_is_not_persistent(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "<API_KEY>")
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.delenv("LITELLM_REASONING_AUTO_SUMMARY", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    _register_persistence(monkeypatch, "gpt-6.3-persistent", persistent=True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    answer: Final = (
+        OPENAI_DEADLINE,
+        OPENAI_REMINDER,
+        OPENAI_REASONING,
+        OPENAI_CLOCK_CALL,
+        OPENAI_CLOCK_OUTPUT,
+        OPENAI_TEXT,
+    )
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/responses")
+    upstream.side_effect = [
+        httpx.Response(200, json=_persistent_response(answer)),
+        httpx.Response(200, json=TEXT_RESPONSE),
+    ]
+    first_user: Final = {"role": "user", "content": "hello"}
+    request: Final = partial(
+        LiteLLMMessagesToResponsesAPIHandler.anthropic_messages_handler,
+        max_tokens=64,
+        model="openai/gpt-6.3-persistent",
+        custom_llm_provider="openai",
+        thinking={"type": "adaptive"},
+    )
+
+    first: Final = cast(Mapping[str, object], request(messages=[first_user], reasoning_effort=PERSISTENT_REASONING))
+    request(
+        messages=[first_user, {"role": "assistant", "content": first["content"]}, {"role": "user", "content": "again"}]
+    )
+
+    request_body: Final = json.loads(upstream.calls[1].request.content)
+    items: Final = cast(list[dict[str, object]], request_body["input"])
+    assert [item for item in items if item.get("type") in PERSISTENT_REASONING_ITEM_TYPES] == []
+    assert REPLAYED_REASONING in items
+    assert {"type": "clock"} not in request_body.get("tools", [])
+
+
+
+@pytest.mark.parametrize("deployment_effort", [{}, {"reasoning_effort": PERSISTENT_REASONING}], ids=["plain", "persistent"])
+def test_messages_leaves_openai_timing_items_out_of_a_backend_that_ignores_persistence(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, deployment_effort: dict[str, object]
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "<API_KEY>")
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.delenv("LITELLM_REASONING_AUTO_SUMMARY", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    _register_persistence(monkeypatch, "gpt-6.3-persistent", persistent=True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    answer: Final = (
+        OPENAI_DEADLINE,
+        OPENAI_REMINDER,
+        OPENAI_REASONING,
+        OPENAI_CLOCK_CALL,
+        OPENAI_CLOCK_OUTPUT,
+        OPENAI_TEXT,
+    )
+    respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(200, json=_persistent_response(answer))
+    )
+    first_user: Final = {"role": "user", "content": "hello"}
+    first: Final = cast(
+        Mapping[str, object],
+        LiteLLMMessagesToResponsesAPIHandler.anthropic_messages_handler(
+            max_tokens=64,
+            messages=[first_user],
+            model="openai/gpt-6.3-persistent",
+            custom_llm_provider="openai",
+            thinking={"type": "adaptive"},
+            reasoning_effort=PERSISTENT_REASONING,
+        ),
+    )
+
+    responses_kwargs: Final = _build_responses_kwargs(
+        max_tokens=64,
+        messages=[first_user, {"role": "assistant", "content": first["content"]}, {"role": "user", "content": "again"}],
+        model="perplexity/perplexity/sonar",
+        extra_kwargs={"custom_llm_provider": "perplexity", **deployment_effort},
+    )
+
+    sent_input: Final = cast(list[Mapping[str, object]], responses_kwargs["input"])
+    assert [item for item in sent_input if item.get("type") in PERSISTENT_REASONING_ITEM_TYPES] == []
+    assert "tools" not in responses_kwargs
+
+
+@pytest.mark.asyncio
+async def test_messages_keeps_tool_choice_any_on_the_callers_tools_when_it_adds_the_clock(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _register_persistence(monkeypatch, "gpt-6.3-persistent", persistent=True)
+
+    body: Final = await _body_sent_upstream(
+        respx_mock,
+        monkeypatch,
+        model="gpt-6.3-persistent",
+        reasoning_effort=PERSISTENT_REASONING,
+        tools=[LOOKUP_TOOL],
+        tool_choice={"type": "any"},
+    )
+
+    assert body["tool_choice"] == {
+        "type": "allowed_tools",
+        "mode": "required",
+        "tools": [{"type": "function", "name": "lookup"}],
+    }
+    assert {"type": "clock"} in cast(list[object], body["tools"])
 
 
 @pytest.mark.asyncio
@@ -1922,7 +3052,9 @@ async def test_messages_prefers_extra_body_reasoning_over_a_reasoning_effort_obj
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", [MODE_REFUSING_MODEL, f"responses/{MODE_REFUSING_MODEL}"], ids=["bare", "responses-prefix"])
+@pytest.mark.parametrize(
+    "model", [MODE_REFUSING_MODEL, f"responses/{MODE_REFUSING_MODEL}"], ids=["bare", "responses-prefix"]
+)
 @pytest.mark.parametrize(
     "effort, expected_reasoning",
     [("minimal", {"summary": "detailed"}), ("xhigh", {"effort": "xhigh", "summary": "detailed"})],
@@ -2545,8 +3677,7 @@ async def _reply_types(served: object, *, stream: bool) -> list[object]:
     if not stream:
         return [cast(Mapping[str, object], served)["type"]]
     return [
-        json.loads(chunk.decode().split("data: ", 1)[1])["type"]
-        async for chunk in cast(AsyncIterator[bytes], served)
+        json.loads(chunk.decode().split("data: ", 1)[1])["type"] async for chunk in cast(AsyncIterator[bytes], served)
     ]
 
 
@@ -2722,3 +3853,315 @@ async def test_a_summary_refused_while_replayed_reasoning_is_resent_is_not_logge
     assert "summary" not in answered.get("reasoning", {})
     assert _replayed_reasoning_counts(upstream)[-1] == 0
     assert failure_log.rejections == ()
+
+
+WEB_SEARCH_FILTERS_REFUSAL: Final = {
+    "error": {
+        "message": "Parameter 'filters' not supported with model 'gpt-4o-mini'",
+        "type": "invalid_request_error",
+        "param": "tools",
+        "code": None,
+    }
+}
+FILTERED_WEB_SEARCH: Final = {
+    "type": "web_search_20250305",
+    "name": "web_search",
+    "allowed_domains": ["docs.litellm.ai"],
+    "user_location": {"type": "approximate", "city": "San Francisco", "country": "US"},
+}
+
+
+def _sends_filters(tools: list[dict[str, object]]) -> bool:
+    return any("filters" in tool for tool in tools)
+
+
+def _refuse_web_search_filters(request: httpx.Request) -> httpx.Response:
+    if _sends_filters(json.loads(request.content)["tools"]):
+        return httpx.Response(400, json=WEB_SEARCH_FILTERS_REFUSAL)
+    return httpx.Response(200, json=TEXT_RESPONSE)
+
+
+async def _filtered_search_turn(*, sync: bool, drop_params: bool) -> None:
+    if sync:
+        litellm.anthropic.messages.create(
+            max_tokens=64,
+            messages=MESSAGES,
+            model="openai/gpt-4o-mini",
+            tools=[dict(FILTERED_WEB_SEARCH)],
+            drop_params=drop_params,
+            num_retries=2,
+        )
+        return
+    await litellm.anthropic.messages.acreate(
+        max_tokens=64,
+        messages=MESSAGES,
+        model="openai/gpt-4o-mini",
+        tools=[dict(FILTERED_WEB_SEARCH)],
+        drop_params=drop_params,
+        num_retries=2,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_under_drop_params_web_search_filters_the_model_refuses_are_sent_again_once_without_them(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync: bool
+) -> None:
+    failure_log: Final = _FailureLog()
+    monkeypatch.setattr(litellm, "callbacks", [failure_log])
+    upstream: Final = _upstream_refusing_every_summary(respx_mock, monkeypatch, answer=_refuse_web_search_filters)
+
+    await _filtered_search_turn(sync=sync, drop_params=True)
+
+    first, second = (json.loads(call.request.content) for call in upstream.calls)
+    (search,) = first["tools"]
+    assert search["filters"] == {"allowed_domains": ["docs.litellm.ai"]}
+    assert second == {**first, "tools": [{key: value for key, value in search.items() if key != "filters"}]}
+    assert failure_log.rejections == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_without_drop_params_web_search_filters_the_model_refuses_are_never_dropped(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync: bool
+) -> None:
+    upstream: Final = _upstream_refusing_every_summary(respx_mock, monkeypatch, answer=_refuse_web_search_filters)
+
+    with pytest.raises(litellm.BadRequestError, match="Parameter 'filters' not supported"):
+        await _filtered_search_turn(sync=sync, drop_params=False)
+
+    assert all(_sends_filters(json.loads(call.request.content)["tools"]) for call in upstream.calls)
+
+
+@pytest.mark.asyncio
+async def test_under_drop_params_a_turn_refused_for_its_summary_then_its_web_search_filters_is_sent_without_both(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    upstream: Final = _upstream_after(
+        respx_mock,
+        monkeypatch,
+        (httpx.Response(400, json=SUMMARY_REFUSAL), httpx.Response(400, json=WEB_SEARCH_FILTERS_REFUSAL)),
+        False,
+    )
+
+    await LiteLLMMessagesToResponsesAPIHandler.async_anthropic_messages_handler(
+        max_tokens=1024,
+        messages=MESSAGES,
+        model="openai/gpt-5.6-luna",
+        custom_llm_provider="openai",
+        thinking={"type": "adaptive", "display": "summarized"},
+        output_config={"effort": "high"},
+        tools=[dict(FILTERED_WEB_SEARCH)],
+        drop_params=True,
+    )
+
+    bodies: Final = [json.loads(call.request.content) for call in upstream.calls]
+    assert [("summary" in body["reasoning"], _sends_filters(body["tools"])) for body in bodies] == [
+        (True, True),
+        (False, True),
+        (False, False),
+    ]
+
+
+def _make_messages_logging_obj(model: str, messages: list[dict[str, object]]) -> object:
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+
+    return LiteLLMLoggingObj(
+        model=model,
+        messages=messages,
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="call-recovered-test",
+        function_id="fn-recovered-test",
+        log_raw_request_response=True,
+    )
+
+
+def _standard_payload(logging_obj: object) -> Mapping[str, object]:
+    from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
+
+    payload: Final = get_standard_logging_object_payload(
+        kwargs=getattr(logging_obj, "model_call_details"),
+        init_response_obj={"id": "msg_1", "type": "message", "content": []},
+        start_time=datetime.datetime(2026, 1, 1),
+        end_time=datetime.datetime(2026, 1, 1),
+        logging_obj=logging_obj,  # pyright: ignore[reportArgumentType]
+        status="success",
+    )
+    assert payload is not None
+    return payload
+
+
+def _recovered_header(logging_obj: object) -> str | None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+
+    headers: Final = ProxyBaseLLMRequestProcessing.get_custom_headers(
+        user_api_key_dict=UserAPIKeyAuth(),
+        call_id="call-recovered-test",
+        model_id="model-recovered-test",
+        version="1.0.0",
+        litellm_logging_obj=logging_obj,  # pyright: ignore[reportArgumentType]
+    )
+    return headers.get("x-litellm-recovered-provider-errors")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_responses_adapter_reports_recovered_refused_fields_and_preserves_original_request(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    sync: bool,
+) -> None:
+    logging_obj: Final = _make_messages_logging_obj("openai/gpt-5.6-luna", list(MESSAGES))
+    upstream: Final = _upstream_after(
+        respx_mock,
+        monkeypatch,
+        (httpx.Response(400, json=SUMMARY_REFUSAL), httpx.Response(400, json=WEB_SEARCH_FILTERS_REFUSAL)),
+        False,
+    )
+
+    with caplog.at_level("WARNING", logger="LiteLLM"):
+        if sync:
+            litellm.anthropic.messages.create(
+                max_tokens=1024,
+                messages=MESSAGES,
+                model="openai/gpt-5.6-luna",
+                thinking={"type": "adaptive", "display": "summarized"},
+                output_config={"effort": "high"},
+                tools=[dict(FILTERED_WEB_SEARCH)],
+                drop_params=True,
+                litellm_logging_obj=logging_obj,
+            )
+        else:
+            await litellm.anthropic.messages.acreate(
+                max_tokens=1024,
+                messages=MESSAGES,
+                model="openai/gpt-5.6-luna",
+                thinking={"type": "adaptive", "display": "summarized"},
+                output_config={"effort": "high"},
+                tools=[dict(FILTERED_WEB_SEARCH)],
+                drop_params=True,
+                litellm_logging_obj=logging_obj,
+            )
+
+    first_wire, _, final_wire = (json.loads(call.request.content) for call in upstream.calls)
+    recorded: Final = getattr(logging_obj, "recovered_provider_errors", None)
+    assert recorded is not None
+    assert [(entry["attempt"], entry["status_code"], entry["trigger"]) for entry in recorded] == [
+        (1, 400, "reasoning_summary_drop"),
+        (2, 400, "web_search_filters_drop"),
+    ]
+    assert _standard_payload(logging_obj)["recovered_provider_errors"] == recorded
+    model_call_details: Final = getattr(logging_obj, "model_call_details")
+    assert model_call_details["raw_request_typed_dict"]["raw_request_body"] == first_wire
+    assert model_call_details["optional_params"]["reasoning"] == first_wire["reasoning"]
+    assert model_call_details["retried_request_body"] == final_wire
+    assert model_call_details["retried_request_body"] != first_wire
+    assert _recovered_header(logging_obj) == "2"
+    warning_messages: Final = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]
+    assert any(
+        "status=400" in msg and "trigger=reasoning_summary_drop" in msg and "attempt=1" in msg
+        for msg in warning_messages
+    )
+    assert any(
+        "status=400" in msg and "trigger=web_search_filters_drop" in msg and "attempt=2" in msg
+        for msg in warning_messages
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_responses_adapter_reports_recovered_rejected_reasoning_and_preserves_original_request(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    sync: bool,
+) -> None:
+    history: Final = _history(replayed_reasoning=True)
+    logging_obj: Final = _make_messages_logging_obj("openai/gpt-5.6-luna", history)
+    upstream: Final = _upstream_after(
+        respx_mock,
+        monkeypatch,
+        (httpx.Response(400, json=REJECTED_REPLAYED_REASONING),),
+        False,
+    )
+
+    with caplog.at_level("WARNING", logger="LiteLLM"):
+        if sync:
+            litellm.anthropic.messages.create(
+                max_tokens=64,
+                messages=history,
+                model="openai/gpt-5.6-luna",
+                tools=[dict(BASH_TOOL)],
+                litellm_logging_obj=logging_obj,
+            )
+        else:
+            await litellm.anthropic.messages.acreate(
+                max_tokens=64,
+                messages=history,
+                model="openai/gpt-5.6-luna",
+                tools=[dict(BASH_TOOL)],
+                litellm_logging_obj=logging_obj,
+            )
+
+    first_wire, final_wire = (json.loads(call.request.content) for call in upstream.calls)
+    recorded: Final = getattr(logging_obj, "recovered_provider_errors", None)
+    assert recorded is not None
+    assert [(entry["attempt"], entry["status_code"], entry["trigger"]) for entry in recorded] == [
+        (1, 400, "rejected_encrypted_reasoning_strip"),
+    ]
+    assert _standard_payload(logging_obj)["recovered_provider_errors"] == recorded
+    model_call_details: Final = getattr(logging_obj, "model_call_details")
+    assert model_call_details["raw_request_typed_dict"]["raw_request_body"] == first_wire
+    assert model_call_details["retried_request_body"] == final_wire
+    assert model_call_details["retried_request_body"] != first_wire
+    assert model_call_details["api_key"] is None
+    assert "headers" not in model_call_details["additional_args"]
+    assert model_call_details["additional_args"]["complete_input_dict"] == {}
+    assert _recovered_header(logging_obj) == "1"
+    warning_messages: Final = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]
+    assert any(
+        "status=400" in msg and "trigger=rejected_encrypted_reasoning_strip" in msg and "attempt=1" in msg
+        for msg in warning_messages
+    )
+
+
+def test_recovered_replay_snapshot_and_logging_tolerate_uncopyable_pydantic_message() -> None:
+    import threading
+    from pydantic import BaseModel, PrivateAttr
+    from litellm.llms.anthropic.messages.utils import _retried_request_body_snapshot
+
+    class _UncopyableMessage(BaseModel):
+        role: str = "user"
+        content: str = "hello"
+        _lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+
+    uncopyable: Final = _UncopyableMessage()
+    snapshot: Final = _retried_request_body_snapshot({"model": "openai/gpt-5.6-luna", "messages": [uncopyable]})
+    assert snapshot["model"] == "openai/gpt-5.6-luna"
+    assert snapshot["messages"] == [uncopyable]
+
+    logging_obj: Final = _make_messages_logging_obj("openai/gpt-5.6-luna", [{"role": "user", "content": "hi"}])
+    original_body: Final = {"model": "gpt-5.6-luna", "input": [uncopyable]}
+    retried_body: Final = {"model": "gpt-5.6-luna", "input": [uncopyable], "retried": True}
+    logging_obj.pre_call(
+        input=[uncopyable],
+        api_key="placeholder-key",
+        additional_args={"complete_input_dict": original_body, "headers": {"Authorization": "placeholder"}},
+    )
+    with logging_obj.preserving_original_request_for_replay():
+        logging_obj.pre_call(
+            input=[uncopyable],
+            api_key="placeholder-key",
+            additional_args={"complete_input_dict": retried_body},
+        )
+        logging_obj.post_call(original_response="ok", additional_args={"complete_input_dict": retried_body})
+
+    model_call_details: Final = getattr(logging_obj, "model_call_details")
+    assert model_call_details["retried_request_body"] == retried_body
+    assert model_call_details["additional_args"]["complete_input_dict"] == original_body
+    assert "headers" not in model_call_details["additional_args"]
+    assert model_call_details["api_key"] is None

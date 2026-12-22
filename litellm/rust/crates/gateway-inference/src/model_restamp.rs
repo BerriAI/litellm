@@ -5,13 +5,18 @@
 //!
 //! A route restamps its own answer while it is still typed, before it renders it.
 
-use futures_util::{StreamExt, future, stream::BoxStream};
+use bytes::Bytes;
 use litellm_framer::sse::SseBlock;
-use litellm_host::call::CallOutput;
 use litellm_inference_messages::MessagesBody;
 use litellm_llms_types::formats::messages::MessagesResponse;
 use litellm_router_core::RouterResponse;
 use serde_json::Value;
+
+use crate::{
+    observed_stream::{Report, Stage},
+    stream_event::Reading,
+    stream_outcome::RouteOutput,
+};
 
 /// A complete answer that names the model that served it.
 pub(crate) trait NamesModel {
@@ -68,44 +73,56 @@ impl<'a> ReportedModel<'a> {
         }
     }
 
-    /// `answer` naming the model. A complete answer names it unless a fallback served it. A
+    /// `output` naming the model. A complete answer names it unless a fallback served it. A
     /// stream names it in the event `stamp` picks, whether or not a fallback served it.
-    pub(crate) fn answer<A: NamesModel, H, E: Send + 'static>(
+    pub(crate) fn restamp<A: NamesModel, H, E: Send + 'static>(
         &self,
-        answer: CallOutput<A, H, SseBlock, E>,
+        output: RouteOutput<A, H, E>,
         stamp: StampEvent,
-    ) -> CallOutput<A, H, SseBlock, E> {
-        match answer {
-            CallOutput::Complete(answer) if self.fell_back => CallOutput::Complete(answer),
-            CallOutput::Complete(answer) => CallOutput::Complete(answer.naming(self.requested)),
-            CallOutput::Stream { head, chunks } => CallOutput::Stream {
-                head,
-                chunks: stamped(chunks, self.requested.to_owned(), stamp),
-            },
+    ) -> RouteOutput<A, H, E> {
+        match output {
+            RouteOutput::Complete(body) if self.fell_back => RouteOutput::Complete(body),
+            RouteOutput::Complete(body) => RouteOutput::Complete(body.naming(self.requested)),
+            RouteOutput::Stream { head, mut chunks } => {
+                chunks.push_stage(Stamping {
+                    requested: self.requested.to_owned(),
+                    stamp,
+                    settled: false,
+                });
+                RouteOutput::Stream { head, chunks }
+            }
         }
     }
 }
 
-/// `blocks` with the event `stamp` picks naming `requested`. Every block after the event that
+/// The stage that names `requested` in the event `stamp` picks. Every block after the event that
 /// settles it passes through as it is.
-fn stamped<E: Send + 'static>(
-    blocks: BoxStream<'static, Result<SseBlock, E>>,
+struct Stamping {
     requested: String,
     stamp: StampEvent,
-) -> BoxStream<'static, Result<SseBlock, E>> {
-    blocks
-        .scan(false, move |settled, block| {
-            let sent = match block {
-                Ok(block) if !*settled => {
-                    let (block, now_settled) = read(block, &requested, stamp);
-                    *settled = now_settled;
-                    Ok(block)
-                }
-                block => block,
-            };
-            future::ready(Some(sent))
-        })
-        .boxed()
+    settled: bool,
+}
+
+impl<E> Stage<E> for Stamping {
+    fn reads(&self) -> bool {
+        false
+    }
+
+    fn block(&mut self, block: &mut SseBlock, _: Option<&Reading>) -> Option<Report> {
+        if !self.settled {
+            let taken = std::mem::replace(
+                block,
+                SseBlock {
+                    bytes: Bytes::new(),
+                    event: None,
+                },
+            );
+            let (stamped, settled) = read(taken, &self.requested, self.stamp);
+            *block = stamped;
+            self.settled = settled;
+        }
+        None
+    }
 }
 
 /// `block` as `stamp` leaves it, and whether it settled which model the stream reports. Only the
@@ -123,14 +140,14 @@ fn read(block: SseBlock, requested: &str, stamp: StampEvent) -> (SseBlock, bool)
 
 #[cfg(test)]
 mod tests {
-    use bytes::Bytes;
-    use futures_util::stream;
+    use futures_util::{StreamExt, stream};
     use litellm_framer::sse;
     use litellm_router_core::{Served, call::StreamOrigin};
     use rstest::rstest;
     use serde_json::json;
 
     use super::*;
+    use crate::observed_stream::ObservedStream;
 
     const COMMENT: &str = ": keepalive\n\n";
     const PING: &str = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
@@ -179,15 +196,15 @@ mod tests {
         #[case] sent: Value,
         #[case] expected: Value,
     ) {
-        let answer: CallOutput<MessagesBody, (), SseBlock, Broke> =
-            CallOutput::Complete(MessagesBody::Unchecked(sent.as_object().cloned().unwrap()));
+        let output: RouteOutput<MessagesBody, (), Broke> =
+            RouteOutput::Complete(MessagesBody::Unchecked(sent.as_object().cloned().unwrap()));
 
-        let answered = ReportedModel::of("public", &reported(fallbacks)).answer(answer, stamp);
+        let restamped = ReportedModel::of("public", &reported(fallbacks)).restamp(output, stamp);
 
-        let CallOutput::Complete(answered) = answered else {
+        let RouteOutput::Complete(restamped) = restamped else {
             panic!("a complete answer came back as a stream");
         };
-        assert_eq!(serde_json::to_value(answered).unwrap(), expected);
+        assert_eq!(serde_json::to_value(restamped).unwrap(), expected);
     }
 
     #[derive(Debug, PartialEq)]
@@ -210,7 +227,20 @@ mod tests {
     ) {
         let chunks = stream::iter(chunks).map(|chunk| chunk.map(Bytes::from));
 
-        let sent: Vec<String> = stamped(sse::blocks(chunks).boxed(), "public".to_owned(), stamp)
+        let streamed = RouteOutput::<MessagesBody, (), Broke>::Stream {
+            head: (),
+            chunks: Box::new(ObservedStream::new(
+                sse::blocks(chunks).boxed(),
+                crate::messages::read_event,
+            )),
+        };
+        let RouteOutput::Stream { chunks, .. } =
+            ReportedModel::of("public", &reported(0)).restamp(streamed, stamp)
+        else {
+            panic!("a stream came back complete");
+        };
+
+        let sent: Vec<String> = chunks
             .map(|block| match block {
                 Ok(block) => String::from_utf8(block.bytes.to_vec()).unwrap(),
                 Err(Broke) => "<broke>".to_owned(),

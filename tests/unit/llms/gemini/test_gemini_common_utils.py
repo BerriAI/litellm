@@ -114,6 +114,26 @@ async def test_google_ai_studio_count_tokens_sends_a_union_root_tool_as_paramete
 
 
 @pytest.mark.asyncio
+async def test_google_ai_studio_count_tokens_sends_an_entry_without_parts_as_the_caller_wrote_it() -> None:
+    peer: Final = _GeminiCountTokensPeer()
+    client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(peer))
+    contents: Final = [{"role": "user"}, {"role": "user", "parts": [{"text": "hello"}]}]
+
+    with patch.object(gemini_count_tokens_handler, "get_async_httpx_client", return_value=client):
+        result: Final = await GoogleAIStudioTokenCounter().count_tokens(
+            model_to_use="gemini-2.5-flash",
+            messages=None,
+            contents=contents,
+            deployment={"litellm_params": {"api_key": "test-key", "api_base": "https://count-tokens.test"}},
+            request_model="gemini/gemini-2.5-flash",
+        )
+
+    assert result is not None
+    assert result.total_tokens == 11
+    assert peer.request_body == {"contents": contents}
+
+
+@pytest.mark.asyncio
 async def test_google_ai_studio_count_tokens_rejects_image_system_without_request() -> None:
     peer: Final = _GeminiCountTokensPeer()
     client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(peer))
@@ -427,6 +447,18 @@ def test_get_models_malformed_listing_raises_the_error_of_the_failing_lookup(
         GeminiModelInfo().get_models(api_key="test-key", api_base="https://models.test")
 
     assert raised.type is error
+
+
+@pytest.mark.parametrize("api_base", ["https://models.test", "https://models.test/v1beta", "https://models.test/v1beta/"])
+def test_get_models_lists_from_the_bare_host_or_the_versioned_base_chat_calls(
+    api_base: str, respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.get("https://models.test/v1beta/models").respond(
+        200, json={"models": [{"name": "models/gemini-next"}]}
+    )
+
+    assert GeminiModelInfo().get_models(api_key="test-key", api_base=api_base) == ["gemini/gemini-next"]
+    assert route.call_count == 1
 
 
 class TestGoogleAIStudioTokenCounter:

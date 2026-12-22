@@ -38,10 +38,12 @@ from ..common_utils import (
     client_error_details,
     with_inference_component_hint,
 )
+from ..embedding.cohere_transformation import cohere_extra_body_params
 from ..embedding.transformation import SagemakerEmbeddingConfig
 from .transformation import SagemakerConfig
 
 if TYPE_CHECKING:
+    from botocore.awsrequest import HTTPHeaders
     from botocore.credentials import Credentials
 
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
@@ -345,7 +347,7 @@ class SagemakerLLM(BaseAWSLLM):
     def make_sync_call(
         self,
         api_base: str,
-        headers: dict,
+        headers: "Mapping[str, object] | HTTPHeaders",
         data: str,
         logging_obj: LiteLLMLoggingObj,
         client: HTTPHandler | None = None,
@@ -368,7 +370,7 @@ class SagemakerLLM(BaseAWSLLM):
     async def make_async_call(
         self,
         api_base: str,
-        headers: dict,
+        headers: "Mapping[str, object] | HTTPHeaders",
         data: str,
         logging_obj: LiteLLMLoggingObj,
         client: AsyncHTTPHandler | None = None,
@@ -391,16 +393,6 @@ class SagemakerLLM(BaseAWSLLM):
             decoder: Final = AWSEventStreamDecoder(model="")
             completion_stream: Final = decoder.aiter_bytes(response.aiter_bytes(), response_headers=response.headers)
 
-            return completion_stream
-
-            # LOGGING
-            logging_obj.post_call(
-                input=[],
-                api_key="",
-                original_response="first stream response received",
-                additional_args={"complete_input_dict": data},
-            )
-
         except httpx.HTTPStatusError as err:
             error_code: Final = err.response.status_code
             raise SagemakerError(status_code=error_code, message=err.response.text)
@@ -408,6 +400,8 @@ class SagemakerLLM(BaseAWSLLM):
             raise SagemakerError(status_code=408, message="Timeout error occurred.")
         except Exception as e:
             raise SagemakerError(status_code=500, message=str(e))
+        else:
+            return completion_stream
 
     async def async_streaming(
         self,
@@ -564,7 +558,7 @@ class SagemakerLLM(BaseAWSLLM):
     def embedding(
         self,
         model: str,
-        input: list,
+        input: list[str] | list[int] | list[list[int]],  # mutable-ok: mirrors the provider transform contract
         model_response: EmbeddingResponse,
         print_verbose: Callable[[str], object],
         encoding: object,
@@ -612,9 +606,13 @@ class SagemakerLLM(BaseAWSLLM):
         inference_component_name: Final = embedding_params.get("model_id")
         if inference_component_name is not None and not isinstance(inference_component_name, str):
             raise SagemakerError(status_code=400, message="model_id must be the inference component name as a string")
-        body_params: Final = {k: v for k, v in embedding_params.items() if k not in ("model_id", "extra_body")}
+        extra_body: Final = extra_body_fields(embedding_params)
+        body_params: Final = {
+            **cohere_extra_body_params(provider_config, input, extra_body),
+            **{k: v for k, v in embedding_params.items() if k not in ("model_id", "extra_body")},
+        }
         request_data: Final = {
-            **extra_body_fields(embedding_params),
+            **extra_body,
             **provider_config.transform_embedding_request(endpoint_name, input, body_params, {}),
         }
         data: Final = json.dumps(request_data).encode("utf-8")

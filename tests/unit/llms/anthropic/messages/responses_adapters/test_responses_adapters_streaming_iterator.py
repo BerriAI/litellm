@@ -10,11 +10,12 @@ import json
 import os
 import sys
 import threading
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Annotated, Final, Literal
+from typing import Annotated, Final, Literal, NamedTuple
+from unittest.mock import Mock
 
 import anyio
 import httpx
@@ -26,6 +27,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../.
 import litellm
 from litellm.exceptions import MidStreamFallbackError
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     encrypted_reasoning_signature,
@@ -37,7 +39,9 @@ from litellm.llms.anthropic.messages.responses_adapters.streaming_iterator impor
     AnthropicResponsesStreamWrapper,
 )
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+from litellm.responses.mcp.mcp_streaming_iterator import MCPEnhancedStreamingIterator
 from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator, SyncResponsesAPIStreamingIterator
+from litellm.router_rust.invoke.streaming import FallbackResponsesStreamWrapper
 from litellm.types.llms.openai import ResponseFailedEvent, ResponsesAPIResponse
 
 
@@ -490,6 +494,84 @@ class TestResponseCompletedUsage:
             "cache_creation_input_tokens": 10,
             "cache_read_input_tokens": 4004,
         }
+
+
+_BRIDGED_PROMPT: Final = "What is the capital of France?"
+_BRIDGED_REPLY: Final = "The capital of France is Paris."
+
+
+def _bridged_responses_sse(usage: Mapping[str, object]) -> bytes:
+    response: Final = {
+        "id": "resp_bridged",
+        "object": "response",
+        "created_at": 1,
+        "model": "gpt-4o-mini",
+        "output": [],
+    }
+    events: Final = (
+        {"type": "response.created", "sequence_number": 0, "response": {**response, "status": "in_progress"}},
+        {
+            "type": "response.output_text.delta",
+            "sequence_number": 1,
+            "item_id": "msg_1",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": _BRIDGED_REPLY,
+        },
+        {
+            "type": "response.completed",
+            "sequence_number": 2,
+            "response": {**response, "status": "completed", "usage": usage},
+        },
+    )
+    return b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in events)
+
+
+@pytest.mark.parametrize(
+    ("usage", "served"),
+    [
+        ({"input_tokens": 12, "output_tokens": None, "total_tokens": 30}, lambda estimated_output: (12, 18)),
+        ({"input_tokens": "many", "output_tokens": 6, "total_tokens": 30}, lambda estimated_output: (24, 6)),
+        (
+            {"input_tokens": 12, "output_tokens": 2.5, "total_tokens": None},
+            lambda estimated_output: (12, estimated_output),
+        ),
+    ],
+    ids=["null_output_with_total", "unparseable_input_with_total", "fractional_output_without_total"],
+)
+async def test_messages_stream_bridged_to_the_responses_api_serves_missing_usage_counts_filled(
+    usage: Mapping[str, object], served: Callable[[int], tuple[int, int]]
+) -> None:
+    estimated_output: Final = litellm.token_counter(
+        model="gpt-4o-mini", text=_BRIDGED_REPLY, count_response_tokens=True
+    )
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": _BRIDGED_PROMPT}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="bridged-messages-usage",
+        function_id="bridged-messages-usage",
+    )
+    responses_stream: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(200, content=_bridged_responses_sse(usage)),
+        model="gpt-4o-mini",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        request_data={"model": "gpt-4o-mini", "input": _BRIDGED_PROMPT},
+        custom_llm_provider="openai",
+    )
+    bridge: Final = AnthropicResponsesStreamWrapper(responses_stream=responses_stream, model="gpt-4o-mini")
+
+    delta_usages: Final = [
+        as_str_mapping(chunk.get("usage")) or {} async for chunk in bridge if chunk.get("type") == "message_delta"
+    ]
+
+    assert estimated_output > 0
+    assert [(delta_usage.get("input_tokens"), delta_usage.get("output_tokens")) for delta_usage in delta_usages] == [
+        served(estimated_output)
+    ]
 
 
 class TestRefusalStreamEvents:
@@ -1338,6 +1420,12 @@ class _ToolCallProviderStream(httpx.AsyncByteStream):
         yield _RESPONSE_COMPLETED
 
 
+def _delta(chunk: Mapping[str, object], key: str) -> object:
+    delta: Final = chunk["delta"]
+    assert isinstance(delta, Mapping)
+    return delta[key]
+
+
 def _streamed_tool_uses(provider_stream: _ToolCallProviderStream) -> tuple[tuple[str, str, str | None], ...]:
     async def _run() -> list[Mapping[str, object]]:
         upstream: Final = ResponsesAPIStreamingIterator(
@@ -1510,3 +1598,364 @@ def test_a_disconnect_after_done_only_tool_calls_bills_the_arguments_the_client_
 
     assert billed_for_deltas
     assert billed_for_done_only == billed_for_deltas
+
+
+class _ProviderStreamThatHangsAfterAWholeReasoningItem(httpx.AsyncByteStream):
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        reasoning_item: Final = {
+            "type": "reasoning",
+            "id": "rs_whole",
+            "summary": [{"type": "summary_text", "text": "Weighing which fox story fits best."}],
+            "encrypted_content": None,
+        }
+        for event in (
+            _CREATED_TOOL_RESPONSE_EVENT,
+            {"type": "response.output_item.done", "sequence_number": 1, "output_index": 0, "item": reasoning_item},
+        ):
+            yield f"data: {json.dumps(event)}\n\n".encode()
+        await asyncio.Event().wait()
+
+
+async def _relayed(stream: ResponsesAPIStreamingIterator) -> AsyncGenerator[object, None]:
+    async for event in stream:
+        yield event
+
+
+@pytest.mark.parametrize("model_has_router_fallbacks", [False, True])
+@pytest.mark.asyncio
+async def test_a_disconnect_after_a_whole_reasoning_item_bills_the_thinking_the_client_received(
+    model_has_router_fallbacks: bool,
+) -> None:
+    provider_stream: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(200, stream=_ProviderStreamThatHangsAfterAWholeReasoningItem()),
+        model="gpt-5.4-nano",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=_logging_obj_that_records_failures(_FailureRecorder()),
+        request_data={"model": "gpt-5.4-nano", "input": "tell me a story"},
+        custom_llm_provider="openai",
+    )
+    upstream: Final = (
+        FallbackResponsesStreamWrapper(
+            async_generator=_relayed(provider_stream), attempt=Mock(), source_iterator=provider_stream
+        )
+        if model_has_router_fallbacks
+        else provider_stream
+    )
+    sse: Final = AnthropicResponsesStreamWrapper(responses_stream=upstream, model="m").async_anthropic_sse_wrapper()
+    await _read_until_blocks_close(sse, 1)
+
+    partial: Final = sse.partial_response_on_disconnect()
+    left_before_provider_output: Final = sse.relayed_no_provider_output
+    await sse.aclose()
+
+    assert left_before_provider_output is False, "relayed thinking is provider output the proxy must settle"
+    assert partial is not None, "thinking relayed from a whole reasoning item must still be billed"
+    assert partial.response.usage.output_tokens == litellm.token_counter(
+        model="gpt-5.4-nano", text="Weighing which fox story fits best."
+    )
+
+
+class _ProviderStreamThatSendsDeltasWithoutAnItemIdThenAWholeReasoningItem(httpx.AsyncByteStream):
+    def __init__(self, delta_type: str, streamed: str, whole_item_parts: tuple[str, ...]) -> None:
+        self._delta_type: Final = delta_type
+        self._streamed: Final = streamed
+        self._whole_item_parts: Final = whole_item_parts
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        reasoning_item: Final = {
+            "type": "reasoning",
+            "id": "rs_whole",
+            "summary": [{"type": "summary_text", "text": text} for text in self._whole_item_parts],
+            "encrypted_content": None,
+        }
+        for event in (
+            _CREATED_TOOL_RESPONSE_EVENT,
+            {"type": self._delta_type, "sequence_number": 1, "delta": self._streamed},
+            {"type": "response.output_item.done", "sequence_number": 2, "output_index": 0, "item": reasoning_item},
+        ):
+            yield f"data: {json.dumps(event)}\n\n".encode()
+        await asyncio.Event().wait()
+
+
+async def _frames_until_blocks_close(sse: AnthropicResponsesSSEByteStream, blocks: int) -> tuple[bytes, ...]:
+    frame: Final = await sse.__anext__()
+    still_to_close: Final = blocks - (b'"content_block_stop"' in frame)
+    return (frame, *(await _frames_until_blocks_close(sse, still_to_close) if still_to_close else ()))
+
+
+class _RelayedThinking(NamedTuple):
+    blocks_opened_and_closed: tuple[str, ...]
+    thinking: tuple[str, ...]
+    billed_output_tokens: int
+
+
+async def _relay_deltas_without_an_item_id_then_their_whole_item(
+    delta_type: str, streamed: str, whole_item_parts: tuple[str, ...], blocks: int
+) -> _RelayedThinking:
+    upstream: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(
+            200,
+            stream=_ProviderStreamThatSendsDeltasWithoutAnItemIdThenAWholeReasoningItem(
+                delta_type, streamed, whole_item_parts
+            ),
+        ),
+        model="gpt-5.4-nano",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=_logging_obj_that_records_failures(_FailureRecorder()),
+        request_data={"model": "gpt-5.4-nano", "input": "tell me a story"},
+        custom_llm_provider="openai",
+    )
+    sse: Final = AnthropicResponsesStreamWrapper(responses_stream=upstream, model="m").async_anthropic_sse_wrapper()
+    events: Final = [
+        json.loads(frame.split(b"data: ", 1)[1]) for frame in await _frames_until_blocks_close(sse, blocks)
+    ]
+    partial: Final = sse.partial_response_on_disconnect()
+    await sse.aclose()
+    assert partial is not None
+    return _RelayedThinking(
+        blocks_opened_and_closed=tuple(
+            f"{event['type']} {event['index']}"
+            for event in events
+            if event["type"] in ("content_block_start", "content_block_stop")
+        ),
+        thinking=tuple(
+            event["delta"]["thinking"]
+            for event in events
+            if event["type"] == "content_block_delta" and event["delta"]["type"] == "thinking_delta"
+        ),
+        billed_output_tokens=partial.response.usage.output_tokens,
+    )
+
+
+@pytest.mark.parametrize(
+    ("streamed", "whole_item_parts", "thinking_sent_once"),
+    [
+        pytest.param(
+            "Weighing which fox story fits best.",
+            ("Weighing which fox story fits best.",),
+            "Weighing which fox story fits best.",
+            id="whole_item_repeats_the_deltas",
+        ),
+        pytest.param(
+            "Weighing which fox story fits best.Picking the river one.",
+            ("Weighing which fox story fits best.", "Picking the river one."),
+            "Weighing which fox story fits best.Picking the river one.",
+            id="whole_item_repeats_the_deltas_as_two_summary_parts",
+        ),
+        pytest.param(
+            "Weighing which",
+            ("Weighing which fox story fits best.",),
+            "Weighing which fox story fits best.",
+            id="whole_item_carries_more_than_the_deltas",
+        ),
+        pytest.param(
+            "Weighing which fox story fits best.Picking",
+            ("Weighing which fox story fits best.", "Picking the river one."),
+            "Weighing which fox story fits best.Picking the river one.",
+            id="whole_item_carries_more_in_its_second_summary_part",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_thinking_streamed_without_an_item_id_is_sent_and_billed_once_when_its_whole_item_follows(
+    streamed: str, whole_item_parts: tuple[str, ...], thinking_sent_once: str
+) -> None:
+    relayed: Final = await _relay_deltas_without_an_item_id_then_their_whole_item(
+        "response.reasoning_summary_text.delta", streamed, whole_item_parts, blocks=1
+    )
+
+    assert relayed.blocks_opened_and_closed == ("content_block_start 0", "content_block_stop 0")
+    assert "".join(relayed.thinking) == thinking_sent_once
+    assert relayed.billed_output_tokens == litellm.token_counter(model="gpt-5.4-nano", text=thinking_sent_once)
+
+
+@pytest.mark.parametrize(
+    ("delta_type", "streamed", "whole_item_text"),
+    [
+        pytest.param(
+            "response.reasoning_text.delta",
+            "Foxes like rivers, so the river story fits.",
+            "Weighing which fox story fits best.",
+            id="summary_of_raw_reasoning_the_client_already_has",
+        ),
+        pytest.param(
+            "response.reasoning_summary_text.delta",
+            "Weighing which fox story fits best.",
+            "Picked the river story after all.",
+            id="summary_reworded_since_it_was_streamed",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_whole_reasoning_item_that_does_not_continue_thinking_streamed_without_an_item_id_is_sent_and_billed_whole(
+    delta_type: str, streamed: str, whole_item_text: str
+) -> None:
+    relayed: Final = await _relay_deltas_without_an_item_id_then_their_whole_item(
+        delta_type, streamed, (whole_item_text,), blocks=2
+    )
+
+    assert relayed.blocks_opened_and_closed == (
+        "content_block_start 0",
+        "content_block_stop 0",
+        "content_block_start 1",
+        "content_block_stop 1",
+    )
+    assert relayed.thinking == (streamed, whole_item_text)
+    assert relayed.billed_output_tokens == litellm.token_counter(model="gpt-5.4-nano", text=streamed + whole_item_text)
+
+
+@pytest.mark.asyncio
+async def test_a_whole_reasoning_item_from_the_mcp_tool_loop_is_relayed_as_thinking_and_billed_on_disconnect() -> None:
+    provider_stream: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(200, stream=_ProviderStreamThatHangsAfterAWholeReasoningItem()),
+        model="gpt-5.4-nano",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=_logging_obj_that_records_failures(_FailureRecorder()),
+        request_data={"model": "gpt-5.4-nano", "input": "tell me a story"},
+        custom_llm_provider="openai",
+    )
+    upstream: Final = MCPEnhancedStreamingIterator(base_iterator=provider_stream, mcp_events=[], tool_server_map={})
+    frames: Final = AnthropicResponsesStreamWrapper(responses_stream=upstream, model="m").__aiter__()
+    thinking: Final = [await frames.__anext__() for _ in range(3)][-1]
+
+    partial: Final = provider_stream.partial_response_on_disconnect()
+    await provider_stream.aclose()
+
+    assert thinking["delta"] == {"type": "thinking_delta", "thinking": "Weighing which fox story fits best."}
+    assert partial is not None, "thinking relayed through the MCP tool loop must still be billed"
+    assert partial.response.usage.output_tokens == litellm.token_counter(
+        model="gpt-5.4-nano", text="Weighing which fox story fits best."
+    )
+
+
+def test_an_mcp_call_streams_as_its_tool_use_and_result_blocks_before_the_answer() -> None:
+    call: Final = {
+        "type": "mcp_call",
+        "id": "mcp_0abc",
+        "server_label": "docs",
+        "name": "read_wiki_structure",
+        "arguments": '{"repoName": "BerriAI/litellm"}',
+        "output": "1 Overview",
+        "error": None,
+    }
+
+    chunks: Final = _process_all(
+        [
+            {"type": "response.output_item.added", "item": {**call, "arguments": "", "output": None}},
+            {"type": "response.mcp_call_arguments.delta", "item_id": "mcp_0abc", "delta": '{"repoName"'},
+            {"type": "response.output_item.done", "item": call},
+            {"type": "response.output_item.added", "item": {"type": "message", "id": "msg_1"}},
+            {"type": "response.output_text.delta", "item_id": "msg_1", "delta": "Overview"},
+            {"type": "response.output_item.done", "item": {"type": "message", "id": "msg_1"}},
+        ]
+    )
+
+    assert chunks == [
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {
+                "type": "mcp_tool_use",
+                "id": "mcp_0abc",
+                "name": "read_wiki_structure",
+                "server_name": "docs",
+                "input": {},
+            },
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": '{"repoName": "BerriAI/litellm"}'},
+        },
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {
+                "type": "mcp_tool_result",
+                "tool_use_id": "mcp_0abc",
+                "is_error": False,
+                "content": [{"type": "text", "text": "1 Overview"}],
+            },
+        },
+        {"type": "content_block_stop", "index": 1},
+        {"type": "content_block_start", "index": 2, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 2, "delta": {"type": "text_delta", "text": "Overview"}},
+        {"type": "content_block_stop", "index": 2},
+    ]
+
+
+class TestClientToolSearchStream:
+    @staticmethod
+    def _search_turn() -> list[object]:
+        done_item: Final = {
+            "type": "tool_search_call",
+            "id": "tsc_1",
+            "call_id": "call_search",
+            "execution": "client",
+            "arguments": {"query": "weather forecast"},
+            "status": "completed",
+        }
+        return [
+            {"type": "response.created"},
+            {
+                "type": "response.output_item.added",
+                "item": {
+                    "type": "tool_search_call",
+                    "id": "tsc_1",
+                    "call_id": "call_search",
+                    "execution": "client",
+                    "arguments": {},
+                    "status": "in_progress",
+                },
+            },
+            {"type": "response.output_item.done", "item": done_item},
+            {"type": "response.completed", "response": SimpleNamespace(output=[done_item], status="completed")},
+        ]
+
+    @staticmethod
+    def _drain(events: list[object], tool_search_name: str | None) -> list[Mapping[str, object]]:
+        async def _gen() -> AsyncIterator[object]:
+            for event in events:
+                yield event
+
+        async def _run() -> list[Mapping[str, object]]:
+            wrapper: Final = AnthropicResponsesStreamWrapper(
+                responses_stream=_gen(), model="m", tool_search_name=tool_search_name
+            )
+            return [chunk async for chunk in wrapper]
+
+        return asyncio.run(_run())
+
+    def test_search_call_streams_as_one_search_tool_use_and_stops_for_the_tool(self):
+        chunks: Final = self._drain(self._search_turn(), "ToolSearch")
+
+        assert [c["content_block"] for c in chunks if c["type"] == "content_block_start"] == [
+            {"type": "tool_use", "id": "call_search", "name": "ToolSearch", "input": {}}
+        ]
+        streamed_input: Final = "".join(
+            str(_delta(c, "partial_json"))
+            for c in chunks
+            if c["type"] == "content_block_delta" and _delta(c, "type") == "input_json_delta"
+        )
+        assert json.loads(streamed_input) == {"query": "weather forecast"}
+        assert [c["type"] for c in chunks if c["type"] == "content_block_stop"] == ["content_block_stop"]
+        assert [_delta(c, "stop_reason") for c in chunks if c["type"] == "message_delta"] == ["tool_use"]
+
+    def test_search_call_is_not_a_tool_use_without_a_client_search_tool(self):
+        chunks: Final = self._drain(self._search_turn(), None)
+
+        assert not [c for c in chunks if c["type"] == "content_block_start"]
+        assert [_delta(c, "stop_reason") for c in chunks if c["type"] == "message_delta"] == ["end_turn"]
+
+
+def test_messages_stream_bridged_to_the_responses_api_carries_the_provider_headers_to_the_proxy():
+    from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
+
+    provider_headers: Final = {"llm_provider-x-firerouter-served-model": "served-model-1"}
+    responses_stream: Final = SimpleNamespace(
+        _hidden_params={"additional_headers": provider_headers, "model_id": "responses-deployment"}
+    )
+    wrapper: Final = AnthropicResponsesStreamWrapper(responses_stream=responses_stream, model="m")
+
+    assert get_hidden_params_dict(wrapper.async_anthropic_sse_wrapper()) == {"additional_headers": provider_headers}

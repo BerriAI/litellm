@@ -1,10 +1,11 @@
 import asyncio
 import json
+import sys
 from bisect import bisect_left
-from collections.abc import Container, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial, reduce
-from itertools import chain, repeat
+from itertools import accumulate, chain, repeat
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
@@ -13,6 +14,7 @@ from pydantic import TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
+    DEFAULT_MAX_RECURSE_DEPTH,
     LITELLM_TRUNCATED_PAYLOAD_FIELD,
     PREVIOUS_RESPONSE_IDS_METADATA_KEY,
     REDACTED_BY_LITELLM,
@@ -46,6 +48,7 @@ from litellm.responses.litellm_completion_transformation.compaction_items import
     instruction_items,
     response_holds_compaction_block,
 )
+from litellm.responses.litellm_completion_transformation.custom_tools import extract_custom_tool_names
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.openai import (
     ALL_RESPONSES_API_TOOL_PARAMS,
@@ -76,23 +79,58 @@ class _CarriesArguments(Protocol):
     arguments: object
 
 
-def _normalize_redacted_function_arguments(tool_call: object) -> None:
+def _replayable_arguments(arguments: object, name: object, custom_tool_names: frozenset[str]) -> object:
+    if arguments in ("", None) and name in custom_tool_names:
+        return json.dumps({"content": ""})
+    if arguments in (REDACTED_BY_LITELLM, "", None):
+        return REDACTED_TOOL_CALL_ARGUMENTS_PLACEHOLDER
+    return arguments
+
+
+def _normalize_redacted_function_arguments(tool_call: object, custom_tool_names: frozenset[str]) -> None:
     function: Final = attribute_or_none(tool_call, "function")
     if function is None:
         return
     carrier: Final = require_attributes(function, _CarriesArguments, "arguments")
-    if carrier.arguments == REDACTED_BY_LITELLM:
-        carrier.arguments = REDACTED_TOOL_CALL_ARGUMENTS_PLACEHOLDER
+    carrier.arguments = _replayable_arguments(carrier.arguments, attribute_or_none(function, "name"), custom_tool_names)
 
 
-def _normalize_redacted_tool_call_arguments(message: Message) -> None:
-    """Redaction stores the bare sentinel (invalid JSON) in tool-call arguments;
-    normalize replayed history to "{}" so provider converters can parse it."""
+def _normalize_redacted_tool_call_arguments(message: Message, custom_tool_names: frozenset[str] = frozenset()) -> None:
+    """Redaction stores the bare sentinel in tool-call arguments, and a call without arguments is stored with an
+    empty string. Neither is JSON, so normalize replayed history to "{}" for providers that parse it, or to an empty
+    content wrapper for a custom tool, whose bridged schema requires ``content``."""
     for tool_call in message.tool_calls or []:
-        _normalize_redacted_function_arguments(tool_call)
+        _normalize_redacted_function_arguments(tool_call, custom_tool_names)
     function_call: Final = message.function_call
-    if function_call is not None and function_call.arguments == REDACTED_BY_LITELLM:
+    if function_call is not None and function_call.arguments in (REDACTED_BY_LITELLM, "", None):
         function_call.arguments = REDACTED_TOOL_CALL_ARGUMENTS_PLACEHOLDER
+
+
+def _custom_tool_names_loaded_in(proxy_server_request: Mapping[str, object] | None) -> frozenset[str]:
+    if proxy_server_request is None:
+        return frozenset()
+    return frozenset(extract_custom_tool_names(client_tool_search_loaded_tools(proxy_server_request.get("input"))))
+
+
+def _custom_tool_names_declared_in(proxy_server_request: Mapping[str, object] | None) -> frozenset[str]:
+    """A custom tool reaches a turn in its tools, in an additional_tools input item, or as a client tool search load."""
+    if proxy_server_request is None:
+        return frozenset()
+    hoisted: Final = with_additional_tools_hoisted(proxy_server_request, drop_params=False)
+    return frozenset(extract_custom_tool_names(as_object_list(hoisted.get("tools")))) | _custom_tool_names_loaded_in(
+        proxy_server_request
+    )
+
+
+def _custom_tool_names_by_turn(
+    proxy_server_requests: Sequence[Mapping[str, object] | None],
+) -> tuple[frozenset[str], ...]:
+    """Tools loaded by client tool search stay available to the turns after the one that loaded them."""
+    loaded_so_far: Final = accumulate(map(_custom_tool_names_loaded_in, proxy_server_requests), frozenset[str].union)
+    return tuple(
+        _custom_tool_names_declared_in(request) | loaded
+        for request, loaded in zip(proxy_server_requests, loaded_so_far, strict=True)
+    )
 
 
 _MCP_TOOL_CALL_TYPES: Final = frozenset((CallTypes.list_mcp_tools.value, CallTypes.call_mcp_tool.value))
@@ -235,6 +273,7 @@ def _stored_responses_api_output(stored_response: object) -> ResponseInputParam 
 class _ReplayStart:
     index: int
     at_output: bool
+    resent_replies: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,16 +292,55 @@ def _compaction_point(
     return None
 
 
-def _replay_start(
-    spend_logs: Sequence[Mapping[str, object]], proxy_server_requests: Sequence[Mapping[str, object] | None]
+def _stored_input_key(proxy_server_request: Mapping[str, object]) -> str:
+    return "messages" if proxy_server_request.get("input") is None else "input"
+
+
+def _stored_input(proxy_server_request: Mapping[str, object]) -> object:
+    return proxy_server_request.get(_stored_input_key(proxy_server_request))
+
+
+def _replies_through(start: _ReplayStart, turn: int) -> int:
+    return start.resent_replies + turn - start.index
+
+
+def _resend_point(
+    index: int,
+    proxy_server_requests: Sequence[Mapping[str, object] | None],
+    start: _ReplayStart,
+    resent_reply_count: Callable[[object], int | None],
+) -> _ReplayStart | None:
+    request: Final = proxy_server_requests[index]
+    if request is None or not any(map(_is_redacted_request, proxy_server_requests[start.index : index])):
+        return None
+    resent_replies: Final = resent_reply_count(_stored_input(request))
+    if resent_replies is None or resent_replies < _replies_through(start, index):
+        return None
+    return _ReplayStart(index=index, at_output=False, resent_replies=resent_replies)
+
+
+def _opening_start(
+    proxy_server_requests: Sequence[Mapping[str, object] | None],
+    resent_reply_count: Callable[[object], int | None],
 ) -> _ReplayStart:
-    return next(
-        (
-            start
-            for index in range(len(spend_logs) - 1, -1, -1)
-            if (start := _compaction_point(index, spend_logs[index], proxy_server_requests[index])) is not None
+    first_request: Final = proxy_server_requests[0] if proxy_server_requests else None
+    resent_replies: Final = None if first_request is None else resent_reply_count(_stored_input(first_request))
+    return _ReplayStart(index=0, at_output=False, resent_replies=resent_replies or 0)
+
+
+def _replay_start(
+    spend_logs: Sequence[Mapping[str, object]],
+    proxy_server_requests: Sequence[Mapping[str, object] | None],
+    resent_reply_count: Callable[[object], int | None],
+) -> _ReplayStart:
+    return reduce(
+        lambda start, index: (
+            _compaction_point(index, spend_logs[index], proxy_server_requests[index])
+            or _resend_point(index, proxy_server_requests, start, resent_reply_count)
+            or start
         ),
-        _ReplayStart(index=0, at_output=False),
+        range(len(spend_logs)),
+        _opening_start(proxy_server_requests, resent_reply_count),
     )
 
 
@@ -336,16 +414,13 @@ def _replayed_request(
 ) -> Mapping[str, object] | None:
     if proxy_server_request is None or index != start.index:
         return proxy_server_request
-    stored_input: Final = proxy_server_request.get("input")
+    stored_input: Final = _stored_input(proxy_server_request)
+    input_key: Final = _stored_input_key(proxy_server_request)
     if start.at_output:
-        return {
-            **proxy_server_request,
-            "input": [*earlier_instructions, *instruction_items(stored_input)],
-            "messages": None,
-        }
+        return {**proxy_server_request, input_key: [*earlier_instructions, *instruction_items(stored_input)]}
     if not earlier_instructions:
         return proxy_server_request
-    return {**proxy_server_request, "input": [*earlier_instructions, *input_items(stored_input)]}
+    return {**proxy_server_request, input_key: [*earlier_instructions, *input_items(stored_input)]}
 
 
 def _instruction_items_before(
@@ -353,7 +428,7 @@ def _instruction_items_before(
 ) -> tuple[object, ...]:
     return tuple(
         chain.from_iterable(
-            instruction_items(request.get("input"))
+            instruction_items(_stored_input(request))
             for request in proxy_server_requests[: start.index]
             if request is not None
         )
@@ -543,6 +618,15 @@ def _latest_replayable_instructions(proxy_server_requests: Sequence[Mapping[str,
     return None if latest == REDACTED_BY_LITELLM else latest
 
 
+def _is_redacted_request(proxy_server_request: Mapping[str, object] | None) -> bool:
+    return (
+        proxy_server_request is not None
+        and proxy_server_request.get("messages") == [{"role": "user", "content": REDACTED_BY_LITELLM}]
+        and not proxy_server_request.get("input")
+        and not proxy_server_request.get("prompt")
+    )
+
+
 _STORED_METADATA_ADAPTER: Final = TypeAdapter(dict[str, object])
 _REQUEST_IDS_ADAPTER: Final = TypeAdapter(list[str])
 
@@ -578,7 +662,7 @@ _SAME_OWNER_AS_REFERENCED: Final = """
 
 _OWNER_SCOPED_QUERY: Final = """
     WITH matching_session AS (
-        SELECT session_id, api_key, "user", team_id
+        SELECT session_id, api_key, "user", team_id, "endTime"
         FROM "LiteLLM_SpendLogs"
         WHERE request_id = ANY($1::text[])
     )
@@ -588,13 +672,69 @@ _OWNER_SCOPED_QUERY: Final = """
     ORDER BY "endTime" ASC;
 """
 
+
+class _ReadSpendLogs(Protocol):
+    def __call__(self, query: str, *args: object) -> Awaitable[Sequence[Mapping[str, object]]]: ...
+
+
+_SESSION_ID_INDEX_LOOKUP: Final = "logs.session_id IN (SELECT session_id FROM matching_session) AND"
+
 _SESSION_QUERY: Final = _OWNER_SCOPED_QUERY.format(
-    same_owner=_SAME_OWNER_AS_REFERENCED.format(same_conversation="matching_session.session_id = logs.session_id")
+    same_owner=_SESSION_ID_INDEX_LOOKUP
+    + _SAME_OWNER_AS_REFERENCED.format(same_conversation="matching_session.session_id = logs.session_id")
 )
 
 _PATH_QUERY: Final = _OWNER_SCOPED_QUERY.format(
     same_owner=_SAME_OWNER_AS_REFERENCED.format(same_conversation="logs.request_id = ANY($2::text[])")
 )
+
+_SESSION_BEFORE_QUERY: Final = _OWNER_SCOPED_QUERY.format(
+    same_owner=_SESSION_ID_INDEX_LOOKUP
+    + _SAME_OWNER_AS_REFERENCED.format(
+        same_conversation='matching_session.session_id = logs.session_id AND logs."endTime" < matching_session."endTime"'
+    )
+)
+
+
+async def _spend_logs_along(
+    read_spend_logs: _ReadSpendLogs, request_ids: Sequence[str], path: tuple[str, ...]
+) -> Sequence[Mapping[str, object]]:
+    return _in_path_order(await read_spend_logs(_PATH_QUERY, list(request_ids), list(path)), path)
+
+
+async def _with_session_turns_before(
+    read_spend_logs: _ReadSpendLogs, spend_logs: Sequence[Mapping[str, object]]
+) -> Sequence[Mapping[str, object]]:
+    in_hand: Final = frozenset(spend_log.get("request_id") for spend_log in spend_logs)
+    session_turns_before: Final = await read_spend_logs(_SESSION_BEFORE_QUERY, [spend_logs[0].get("request_id")])
+    return (*(turn for turn in session_turns_before if turn.get("request_id") not in in_hand), *spend_logs)
+
+
+async def _with_turns_before_missed_lookups(
+    read_spend_logs: _ReadSpendLogs,
+    request_ids: Sequence[str],
+    path: tuple[str, ...],
+    spend_logs: Sequence[Mapping[str, object]],
+    depth: int = 0,
+) -> Sequence[Mapping[str, object]]:
+    """A turn whose lookup missed stored only the turn it continued, so the turns before that one come from its path,
+    or from its session when the walk reaches a turn logged before paths were stored."""
+    if not spend_logs:
+        return spend_logs
+    read_ids: Final = frozenset(path)
+    first_turns_path: Final = _stored_previous_response_ids(spend_logs[0])
+    unread_path: Final = tuple(request_id for request_id in first_turns_path or () if request_id not in read_ids)
+    if unread_path and depth < DEFAULT_MAX_RECURSE_DEPTH:
+        return await _with_turns_before_missed_lookups(
+            read_spend_logs,
+            request_ids,
+            (*unread_path, *path),
+            (*await _spend_logs_along(read_spend_logs, request_ids, unread_path), *spend_logs),
+            depth + 1,
+        )
+    if first_turns_path is not None:
+        return spend_logs
+    return await _with_session_turns_before(read_spend_logs, spend_logs)
 
 
 class ResponsesSessionHandler:
@@ -613,6 +753,7 @@ class ResponsesSessionHandler:
         """
         from litellm.responses.litellm_completion_transformation.transformation import (
             ChatCompletionSession,
+            resent_reply_count,
             with_stored_calls_the_input_answers,
         )
 
@@ -627,20 +768,20 @@ class ResponsesSessionHandler:
         all_spend_logs: Final = turns.spend_logs
         verbose_proxy_logger.debug("found %s spend logs for this response id", len(all_spend_logs))
 
-        litellm_session_id: object = None
-        if len(all_spend_logs) > 0:
-            litellm_session_id = all_spend_logs[0].get("session_id")
-
         proxy_server_requests: Final = turns.proxy_server_requests
         replayable_turns: Final = _turns_through_referenced_response(
             all_spend_logs, _referenced_request_ids(previous_response_id, client_response_ids)
         )
-        start: Final = _replay_start(all_spend_logs[:replayable_turns], proxy_server_requests[:replayable_turns])
+        referenced_turn: Final = all_spend_logs[replayable_turns - 1] if all_spend_logs else None
+        start: Final = _replay_start(
+            all_spend_logs[:replayable_turns], proxy_server_requests[:replayable_turns], resent_reply_count
+        )
         replayed_turns: Final = (
             replayable_turns if _holds_compaction_point(all_spend_logs, proxy_server_requests) else len(all_spend_logs)
         )
         earlier_instructions: Final = _instruction_items_before(proxy_server_requests, start)
         names_by_turn: Final = _tool_names_by_turn(proxy_server_requests)
+        custom_names_by_turn: Final = _custom_tool_names_by_turn(proxy_server_requests)
         replayed_history: Final = ResponsesSessionHandler._history_of_turns(
             all_spend_logs[start.index : replayed_turns],
             [
@@ -652,6 +793,7 @@ class ResponsesSessionHandler:
             tool_call_provider_fields,
             empty_user_turn_text,
             keep_tool_references,
+            custom_tool_names=custom_names_by_turn[start.index : replayed_turns],
         )
         history_before_replay: Final = ResponsesSessionHandler._history_of_turns(
             all_spend_logs[: start.index],
@@ -661,6 +803,7 @@ class ResponsesSessionHandler:
             tool_call_provider_fields,
             empty_user_turn_text,
             keep_tool_references,
+            custom_tool_names=custom_names_by_turn[: start.index],
         )
         chat_completion_message_history: Final = (
             list(with_stored_calls_the_input_answers(replayed_history, history_before_replay))
@@ -674,12 +817,18 @@ class ResponsesSessionHandler:
         )
         return ChatCompletionSession(
             messages=chat_completion_message_history,
-            litellm_session_id=litellm_session_id,
+            litellm_session_id=None if referenced_turn is None else referenced_turn.get("session_id"),
             instructions=_latest_replayable_instructions(proxy_server_requests),
-            previous_response_ids=tuple(
-                _REQUEST_IDS_ADAPTER.validate_python(
-                    [spend_log["request_id"] for spend_log in all_spend_logs[:replayed_turns]]
+            replays_redacted_turns=any(map(_is_redacted_request, proxy_server_requests[start.index : replayed_turns])),
+            replayed_replies=_replies_through(start, replayed_turns),
+            previous_response_ids=(
+                tuple(
+                    _REQUEST_IDS_ADAPTER.validate_python(
+                        [spend_log["request_id"] for spend_log in all_spend_logs[:replayed_turns]]
+                    )
                 )
+                if all_spend_logs
+                else _referenced_request_ids(previous_response_id, client_response_ids)
             ),
         )
 
@@ -729,6 +878,8 @@ class ResponsesSessionHandler:
         tool_call_provider_fields: bool,
         empty_user_turn_text: str | None = None,
         keep_tool_references: bool = False,
+        *,
+        custom_tool_names: Sequence[frozenset[str]],
     ) -> list["SessionMessage"]:
         return reduce(
             lambda history, turn: ResponsesSessionHandler.extend_chat_completion_message_with_spend_log_payload(
@@ -740,8 +891,9 @@ class ResponsesSessionHandler:
                 empty_user_turn_text=empty_user_turn_text,
                 tool_names=turn[2],
                 keep_tool_references=keep_tool_references,
+                custom_tool_names=turn[3],
             ),
-            zip(spend_logs, proxy_server_requests, sent_tool_names, strict=True),
+            zip(spend_logs, proxy_server_requests, sent_tool_names, custom_tool_names, strict=True),
             [],
         )
 
@@ -762,6 +914,7 @@ class ResponsesSessionHandler:
         keep_tool_references: bool = False,
         *,
         tool_names: SentToolNames = _NO_TOOL_NAMES,
+        custom_tool_names: frozenset[str] | None = None,
     ):
         """
         Extend the chat completion message history with the spend log payload
@@ -779,10 +932,8 @@ class ResponsesSessionHandler:
         # Add Input messages for this Spend Log
         ############################################################
         if proxy_server_request_dict:
-            stored_request_input: Final = proxy_server_request_dict.get("input")
             _response_input_param: Final = _input_named_as_declared(
-                proxy_server_request_dict.get("messages") if stored_request_input is None else stored_request_input,
-                declared_tool_names,
+                _stored_input(proxy_server_request_dict), declared_tool_names
             )
             if isinstance(_response_input_param, (str, list)):
                 response_input_param = _response_input_param
@@ -798,6 +949,9 @@ class ResponsesSessionHandler:
             declared_tool_names,
             item_cache_control,
             tool_call_provider_fields,
+            _custom_tool_names_declared_in(proxy_server_request_dict)
+            if custom_tool_names is None
+            else custom_tool_names,
         )
         if response_input_param is not None:
             stored_input: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
@@ -839,6 +993,7 @@ class ResponsesSessionHandler:
         declared_tool_names: frozenset[str],
         item_cache_control: bool,
         tool_call_provider_fields: bool,
+        custom_tool_names: frozenset[str] = frozenset(),
     ) -> Sequence[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -871,7 +1026,7 @@ class ResponsesSessionHandler:
             choice.message for choice in model_response.choices if hasattr(choice, "message")
         )
         for message in chat_completion_messages:
-            _normalize_redacted_tool_call_arguments(message)
+            _normalize_redacted_tool_call_arguments(message, custom_tool_names)
         return chat_completion_messages
 
     @staticmethod
@@ -1009,6 +1164,9 @@ class ResponsesSessionHandler:
             RESPONSES_SESSION_LOOKUP_MAX_ATTEMPTS,
             RESPONSES_SESSION_LOOKUP_RETRY_INTERVAL,
         )
+
+        if "litellm.proxy.proxy_server" not in sys.modules:
+            return []
         from litellm.proxy.proxy_server import disable_spend_logs, prisma_client
         from litellm.proxy.utils import query_raw_rows
 
@@ -1029,7 +1187,9 @@ class ResponsesSessionHandler:
                 continue
             path = _path_through_referenced_rows(referenced_rows, request_ids)
             spend_logs = (
-                _in_path_order(await read_spend_logs(_PATH_QUERY, request_ids, list(path)), path)
+                await _with_turns_before_missed_lookups(
+                    read_spend_logs, request_ids, path, await _spend_logs_along(read_spend_logs, request_ids, path)
+                )
                 if path is not None
                 else await read_spend_logs(_SESSION_QUERY, request_ids)
             )

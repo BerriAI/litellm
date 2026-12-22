@@ -1,27 +1,38 @@
 import copy
 import json
 import os
-from collections.abc import Iterator, Mapping, Sequence
+import pickle
+from collections.abc import Generator, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar
+from dataclasses import dataclass
 from enum import Enum
-from itertools import chain
+from itertools import chain, starmap
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar, get_args
 
-from pydantic import ConfigDict, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly
 
 import litellm
+from litellm._logging import redact_string
 from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_INHERITED_METADATA_KEY,
     X_LITELLM_DISABLE_CALLBACKS,
 )
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.litellm_core_utils.internal_call_metadata import sanitize_user_api_key_auth
+from litellm.exceptions import BadRequestError, MissingMessageRoleError
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
+from litellm.litellm_core_utils.internal_call_metadata import minted_session_metadata, sanitize_user_api_key_auth
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import REASONING_EFFORT
-from litellm.types.utils import TRUSTED_CALLBACK_VARS_FIELD, ModelInfo, StandardCallbackDynamicParams
+from litellm.types.utils import (
+    TRUSTED_CALLBACK_VARS_FIELD,
+    ModelInfo,
+    StandardCallbackDynamicParams,
+    StandardLoggingRecoveredProviderError,
+)
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
@@ -84,16 +95,105 @@ def openai_strict_json_schema(schema: object) -> object:
     properties: Final = object_mapping(source.get("properties"))
     closing: Final[Mapping[str, object]] = (
         {"required": list(properties), "additionalProperties": False}
-        if properties is not None and _is_object_type(source.get("type"))
+        if properties is not None and _includes_type(source.get("type"), "object")
         else {}
     )
     return {**{key: _strict_subschema(key, value) for key, value in source.items()}, **closing}
 
 
-def _is_object_type(schema_type: object) -> bool:
-    """Whether a ``type`` keyword names an object, alone or in a union such as ``["object", "null"]``."""
+_OPENAI_STRICT_MODE_KEYWORDS: Final = frozenset(
+    {
+        "type",
+        "enum",
+        "const",
+        "format",
+        "pattern",
+        "minLength",
+        "maxLength",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+        "minItems",
+        "maxItems",
+        "items",
+        "properties",
+        "required",
+        "additionalProperties",
+        "anyOf",
+        *_SUBSCHEMA_MAP_KEYWORDS,
+        "title",
+        "description",
+        "default",
+        "examples",
+        "$schema",
+        "$id",
+        "$comment",
+        "deprecated",
+        "readOnly",
+        "writeOnly",
+        "nullable",
+        "contentEncoding",
+        "contentMediaType",
+        "discriminator",
+    }
+)
+_OPENAI_STRICT_MODE_FORMATS: Final = frozenset(
+    {"date-time", "time", "date", "duration", "email", "hostname", "ipv4", "ipv6", "uuid"}
+)
+_OPENAI_STRICT_MODE_TYPE_KEYWORDS: Final = frozenset({"type", "anyOf", "enum"})
+
+
+def fits_openai_strict_mode(schema: object) -> bool:
+    source: Final = object_mapping(schema)
+    if source is None:
+        return False
+    if "$ref" in source:
+        return all(key == "$ref" or key in _SUBSCHEMA_MAP_KEYWORDS for key in source) and _subschemas_fit(source)
+    return (
+        all(key in _OPENAI_STRICT_MODE_KEYWORDS or key.startswith("x-") for key in source)
+        and not _OPENAI_STRICT_MODE_TYPE_KEYWORDS.isdisjoint(source)
+        and _has_strict_mode_format(source)
+        and _has_strict_mode_shape(source)
+        and _subschemas_fit(source)
+    )
+
+
+def _has_strict_mode_format(source: Mapping[str, object]) -> bool:
+    if "format" not in source:
+        return True
+    schema_format: Final = source["format"]
+    return isinstance(schema_format, str) and schema_format in _OPENAI_STRICT_MODE_FORMATS
+
+
+def _has_strict_mode_shape(source: Mapping[str, object]) -> bool:
+    schema_type: Final = source.get("type")
+    if _includes_type(schema_type, "array") and "items" not in source:
+        return False
+    return not _includes_type(schema_type, "object") or object_mapping(source.get("properties")) is not None
+
+
+def _subschemas_fit(source: Mapping[str, object]) -> bool:
+    subschemas: Final = chain.from_iterable(_subschemas(key, value) for key, value in source.items())
+    return all(fits_openai_strict_mode(subschema) for subschema in subschemas)
+
+
+def _subschemas(key: str, value: object) -> tuple[object, ...]:
+    if key == "items":
+        return (value,)
+    if key == "properties" or key in _SUBSCHEMA_MAP_KEYWORDS:
+        named: Final = object_mapping(value)
+        return (None,) if named is None else tuple(named.values())
+    if key in _SUBSCHEMA_LIST_KEYWORDS:
+        variants: Final = _json_array(value)
+        return (None,) if variants is None else tuple(variants)
+    return ()
+
+
+def _includes_type(schema_type: object, name: str) -> bool:
     types: Final = _json_array(schema_type)
-    return schema_type == "object" if types is None else "object" in types
+    return schema_type == name if types is None else name in types
 
 
 def _strict_subschema(key: str, value: object) -> object:
@@ -120,6 +220,30 @@ class _ClaudeCodeUserId(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     session_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class MessagesKeyHashStamp:
+    key_hash: str
+    cache_key_hint: str | None
+
+
+_messages_key_hash_stamp: Final[ContextVar[MessagesKeyHashStamp | None]] = ContextVar(
+    "messages_key_hash_stamp", default=None
+)
+
+
+@contextmanager
+def messages_key_hash_stamp(stamp: MessagesKeyHashStamp | None) -> Generator[None]:
+    token: Final = _messages_key_hash_stamp.set(stamp)
+    try:
+        yield
+    finally:
+        _messages_key_hash_stamp.reset(token)
+
+
+def current_messages_key_hash_stamp() -> MessagesKeyHashStamp | None:
+    return _messages_key_hash_stamp.get()
 
 
 def prompt_cache_key_from_user_id(user_id: object) -> str | None:
@@ -154,6 +278,9 @@ PROXY_SUB_CALL_METADATA_KEYS: Final = (
     "user_api_key_user_model_max_budget",
     "user_api_key_team_member_model_max_budget",
     "user_api_key_end_user_model_max_budget",
+    "user_api_key_organization_model_max_budgets",
+    "user_api_key_project_model_max_budgets",
+    "user_api_key_tag_model_max_budgets",
     "litellm_call_id",
     "litellm_parent_otel_span",
     "headers",
@@ -183,15 +310,17 @@ def proxy_sub_call_metadata(
 ) -> dict[str, object]:  # mutable-ok: the router writes model_group and fallback keys into the metadata it is handed
     """The parent request's auth, budget, and header fields, so a sub-call bills the same key, team, and end
     user, the router filters deployments by the caller's access groups, and header-driven logging options
-    such as message redaction apply to it, plus the marker of a session the proxy minted, so the sub-call never
-    sends that session upstream as a provider affinity header, and the caller's session an ``x-litellm-trace-id``
-    header displaced, so the sub-call logs in the session the parent does. The sub-call is marked as inheriting that
-    session, so session-keyed routers never count it as a turn of the parent's conversation. The caller's auth object
-    goes without its budget reservation, which belongs to the parent request."""
+    such as message redaction apply to it, plus a session the proxy minted together with its marker, so session
+    totals, OTel conversation ids, and provider affinity headers treat that session on the sub-call as no caller's
+    just as they do on the parent, and the caller's session an ``x-litellm-trace-id`` header displaced, so the
+    sub-call logs in the session the parent does. The sub-call is marked as inheriting that session, so session-keyed
+    routers never count it as a turn of the parent's conversation. The caller's auth object goes without its budget
+    reservation, which belongs to the parent request."""
     if not parent_litellm_metadata:
         return {SESSION_ID_INHERITED_METADATA_KEY: True}
     carried: Final = {
         **{key: parent_litellm_metadata[key] for key in PROXY_SUB_CALL_METADATA_KEYS if key in parent_litellm_metadata},
+        **minted_session_metadata(parent_litellm_metadata),
         SESSION_ID_INHERITED_METADATA_KEY: True,
     }
     caller: Final = parent_litellm_metadata.get(_USER_API_KEY_AUTH_METADATA_KEY)
@@ -210,13 +339,14 @@ class ProxySubCallLoggingKwargs(StandardCallbackDynamicParams, total=False):
 def proxy_sub_call_logging_kwargs(parent_kwargs: Mapping[str, object]) -> ProxySubCallLoggingKwargs:
     """The parent request's callback params, proxy-stamped callback vars, and session and trace ids, so a sub-call
     logs in the same session and under the same message-logging and callback-disable settings as the request it
-    serves. The session, sent top-level or in ``litellm_metadata``, goes as the top-level ``litellm_session_id``
-    only, never as metadata ``session_id``, which
-    deployment affinity and complexity router tier pins read. Of the parent's ``proxy_server_request`` only the
-    ``x-litellm-disable-callbacks`` header is carried, since dispatch reads it there: the router reads per-request
-    routing inputs from the rest, such as the Claude Code session that would pull a sub-call off its configured model,
-    and redaction headers already ride in ``proxy_sub_call_metadata``. Beside it goes the Langfuse trace the parent
-    logs to, as ``langfuse_existing_trace_id``, so the sub-call lands in that trace without renaming it."""
+    serves. The session, sent top-level or in ``litellm_metadata``, goes as the top-level ``litellm_session_id``,
+    while metadata ``session_id``, which deployment affinity and complexity router tier pins read, carries only a
+    session the proxy minted, beside its marker, through ``proxy_sub_call_metadata``. Of the parent's
+    ``proxy_server_request`` only the ``x-litellm-disable-callbacks`` header is carried, since dispatch reads it there:
+    the router reads per-request routing inputs from the rest, such as the Claude Code session that would pull a
+    sub-call off its configured model, and redaction headers already ride in ``proxy_sub_call_metadata``. Beside it
+    goes the Langfuse trace the parent logs to, as ``langfuse_existing_trace_id``, so the sub-call lands in that trace
+    without renaming it."""
     parent_logging: Final = litellm_logging_obj_from_kwargs(parent_kwargs)
     session: Final = _parent_session(parent_kwargs)
     parent_params: Final[ProxySubCallLoggingKwargs] = (
@@ -310,6 +440,139 @@ def litellm_logging_obj_from_kwargs(kwargs: Mapping[str, object]) -> "LiteLLMLog
 
     candidate: Final = kwargs.get("litellm_logging_obj")
     return candidate if isinstance(candidate, Logging) else None
+
+
+_RECOVERED_REQUEST_BODY_FIELDS: Final = frozenset(
+    {
+        "model",
+        "messages",
+        "input",
+        "instructions",
+        "system",
+        "max_tokens",
+        "max_output_tokens",
+        "temperature",
+        "top_p",
+        "top_k",
+        "stream",
+        "tools",
+        "tool_choice",
+        "reasoning",
+        "reasoning_effort",
+        "reasoning_summary",
+        "thinking",
+        "include",
+        "metadata",
+        "store",
+        "stop",
+        "stop_sequences",
+        "text",
+        "output_format",
+        "output_config",
+        "context_management",
+        "extra_body",
+        "service_tier",
+        "prompt_cache_key",
+        "truncation",
+        "conversation",
+        "parallel_tool_calls",
+        "response_format",
+    }
+)
+
+
+def _recovered_error_fields(error: BadRequestError) -> tuple[int, str | None, str]:
+    raw_status: Final[object] = getattr(error, "status_code", 400)
+    status_code: Final[int] = raw_status if isinstance(raw_status, int) else 400
+    body: Final = as_str_mapping(getattr(error, "body", None))
+    nested: Final = as_str_mapping(body.get("error")) if body is not None else None
+    raw_type: Final[object] = (
+        nested.get("type")
+        if nested is not None
+        else (body.get("type") if body is not None else getattr(error, "type", None))
+    )
+    error_type: Final[str | None] = raw_type if isinstance(raw_type, str) and raw_type and raw_type != "error" else None
+    nested_message: Final[object] = nested.get("message") if nested is not None else None
+    body_message: Final[object] = body.get("message") if body is not None else None
+    raw_message: Final[str] = (
+        nested_message
+        if isinstance(nested_message, str) and nested_message
+        else (body_message if isinstance(body_message, str) and body_message else (error.message or str(error)))
+    )
+    return status_code, error_type, redact_string(raw_message)[:1000]
+
+
+_UNCOPYABLE_ERRORS: Final = (
+    TypeError,
+    copy.Error,
+    pickle.PickleError,
+    AttributeError,
+    RecursionError,
+    NotImplementedError,
+)
+_CopyT = TypeVar("_CopyT")
+
+
+def _try_deepcopy(value: _CopyT) -> _CopyT:
+    try:
+        return copy.deepcopy(value)
+    except _UNCOPYABLE_ERRORS:
+        try:
+            return copy.copy(value)
+        except _UNCOPYABLE_ERRORS:
+            return value
+
+
+def _retried_request_body_snapshot(request_kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        key: _try_deepcopy(value)
+        for key, value in request_kwargs.items()
+        if key in _RECOVERED_REQUEST_BODY_FIELDS and value is not None
+    }
+
+
+def preserving_original_request_for_replay(
+    logging_obj: "LiteLLMLoggingObject | None",
+) -> AbstractContextManager[None]:
+    if logging_obj is None:
+        return nullcontext()
+    return logging_obj.preserving_original_request_for_replay()
+
+
+def record_recovered_messages_adapter_error(
+    *,
+    logging_obj: "LiteLLMLoggingObject | None",
+    error: BadRequestError,
+    trigger: str,
+    model: str,
+    retried_request_kwargs: Mapping[str, object],
+) -> StandardLoggingRecoveredProviderError:
+    status_code, error_type, error_message = _recovered_error_fields(error)
+    existing: Final[tuple[StandardLoggingRecoveredProviderError, ...]] = (
+        tuple(logging_obj.recovered_provider_errors or ()) if logging_obj is not None else ()
+    )
+    attempt: Final = len(existing) + 1
+    litellm.verbose_logger.warning(
+        "Anthropic /v1/messages: retrying after a recoverable HTTP error "
+        "(status=%s, trigger=%s, model=%s, attempt=%s).",
+        status_code,
+        trigger,
+        model,
+        attempt,
+    )
+    entry: Final = StandardLoggingRecoveredProviderError(
+        attempt=attempt,
+        status_code=status_code,
+        trigger=trigger,
+        error_type=error_type,
+        error_message=error_message,
+    )
+    if logging_obj is not None:
+        logging_obj.record_recovered_provider_errors(
+            (*existing, entry),
+            retried_request_body=_retried_request_body_snapshot(retried_request_kwargs),
+        )
+    return entry
 
 
 def anthropic_sse_frame(event: Mapping[str, object]) -> bytes:
@@ -496,14 +759,61 @@ def is_unconfirmed_none(
     ) is None and _reasons_without_confirming_none(model_info)
 
 
-def maps_bare_output_effort(model: str, custom_llm_provider: str | None, *, deployment_model_info: object) -> bool:
-    from litellm.litellm_core_utils.reasoning_effort_capability import resolve_supported_reasoning_efforts
+def model_excludes_effort(
+    effort: str, *, model: str, custom_llm_provider: str | None, deployment_model_info: object
+) -> bool:
+    from litellm.litellm_core_utils.reasoning_effort_capability import deployment_rounds_reasoning_effort
 
-    model_info: Final = _deployment_model_info(model, custom_llm_provider, deployment_model_info)
+    if deployment_rounds_reasoning_effort(deployment_model_info):
+        return False
+    row_model: Final = _cost_map_model(model, deployment_model_info)
+    levels: Final = deployment_reasoning_efforts(row_model, custom_llm_provider, deployment_model_info) or ()
+    return (bool(levels) and effort not in levels) or is_unconfirmed_none(
+        effort, row_model, custom_llm_provider, deployment_model_info=deployment_model_info
+    )
+
+
+def deployment_base_model(deployment_model_info: object) -> str | None:
+    own_info: Final = as_str_mapping(deployment_model_info)
+    base_model: Final = own_info.get("base_model") if own_info is not None else None
+    return base_model if isinstance(base_model, str) and base_model else None
+
+
+def _cost_map_model(model: str, deployment_model_info: object) -> str:
+    return deployment_base_model(deployment_model_info) or model
+
+
+def maps_bare_output_effort(model: str, custom_llm_provider: str | None, *, deployment_model_info: object) -> bool:
+    from litellm.litellm_core_utils.reasoning_effort_capability import (
+        deployment_rounds_reasoning_effort,
+        resolve_supported_reasoning_efforts,
+    )
+
+    model_info: Final = _deployment_model_info(
+        _cost_map_model(model, deployment_model_info), custom_llm_provider, deployment_model_info
+    )
     return (
         model_info is not None
         and model_info.get("default_reasoning_effort") != REASONING_EFFORT_OFF
-        and resolve_supported_reasoning_efforts(model_info, deployment_is_mapped=True) != ()
+        and model_info.get("supports_reasoning") is not False
+        and (
+            deployment_rounds_reasoning_effort(deployment_model_info)
+            or resolve_supported_reasoning_efforts(model_info, deployment_is_mapped=True) != ()
+        )
+    )
+
+
+def unset_reasoning_effort(model: str, custom_llm_provider: str | None, *, deployment_model_info: object) -> str:
+    from litellm.litellm_core_utils.reasoning_effort_utils import ANTHROPIC_DEFAULT_EFFORT
+
+    model_info: Final = _deployment_model_info(
+        _cost_map_model(model, deployment_model_info), custom_llm_provider, deployment_model_info
+    )
+    declared: Final = model_info.get("default_reasoning_effort") if model_info is not None else None
+    return (
+        declared
+        if isinstance(declared, str) and declared in KNOWN_REASONING_EFFORTS and declared != REASONING_EFFORT_OFF
+        else ANTHROPIC_DEFAULT_EFFORT
     )
 
 
@@ -548,9 +858,91 @@ def normalize_reasoning_effort_value(
     ):
         return effort
 
-    supported: Final = model_reasoning_efforts(model, custom_llm_provider)
+    supported: Final = model_reasoning_efforts(_cost_map_model(model, deployment_model_info), custom_llm_provider)
     if not supported:
         return chain[-1]
 
     accepted_tiers: Final = tuple(level for level in supported if level != REASONING_EFFORT_OFF)
     return next((level for level in (*chain, *accepted_tiers) if level in supported), chain[-1])
+
+
+_MESSAGE_ROLES: Final = frozenset({"user", "assistant", "system"})
+_DROP_MALFORMED_MESSAGES_WARNING: Final = (
+    "Dropping %d message(s) with an unsupported role for model=%s (drop_params=True), the first at %s. The provider "
+    "never sees them, so the reply ignores what they held."
+)
+_Message = TypeVar("_Message")
+
+
+@dataclass(frozen=True, slots=True)
+class _MalformedMessage:
+    param: str
+    message: str
+    droppable: bool = False
+
+
+def _not_an_object(index: int) -> _MalformedMessage:
+    return _MalformedMessage(f"messages.{index}", f"messages.{index}: Input does not match the expected shape.")
+
+
+def message_fields(message: object) -> Mapping[str, object] | None:
+    return as_str_mapping(message.model_dump() if isinstance(message, BaseModel) else message)
+
+
+def _malformed_message(index: int, message: object) -> _MalformedMessage | None:
+    match message_fields(message):
+        case None:
+            return _not_an_object(index)
+        case {"role": str() as role} if role in _MESSAGE_ROLES:
+            return None
+        case {"role": str() as role} if role:
+            return _MalformedMessage(
+                f"messages.{index}.role",
+                f'messages: Unexpected role "{role}". Allowed roles are "user", "assistant" or "system"',
+                droppable=True,
+            )
+        case {"role": _}:
+            return _MalformedMessage(
+                f"messages.{index}.role", f"messages.{index}.role: Input should be 'user', 'assistant', 'system'"
+            )
+        case _:
+            return _MalformedMessage(f"messages.{index}.role", f"messages.{index}.role: Field required")
+
+
+def has_valid_role(message: object) -> bool:
+    return _malformed_message(0, message) is None
+
+
+def _rejection(error: _MalformedMessage, model: str, custom_llm_provider: str | None) -> MissingMessageRoleError:
+    return MissingMessageRoleError(
+        message=error.message,
+        model=model,
+        llm_provider=custom_llm_provider,
+        body={"type": "invalid_request_error", "param": error.param},
+    )
+
+
+def reject_messages_that_are_not_objects(messages: Sequence[object], model: str) -> None:
+    index: Final = next((index for index, message in enumerate(messages) if message_fields(message) is None), None)
+    if index is not None:
+        raise _rejection(_not_an_object(index), model, None)
+
+
+def messages_with_valid_roles(
+    messages: Sequence[_Message], model: str, custom_llm_provider: str | None, drop_params: object
+) -> Sequence[_Message]:
+    malformed: Final = tuple(starmap(_malformed_message, enumerate(messages)))
+    first_malformed: Final = next((error for error in malformed if error is not None), None)
+    if first_malformed is None:
+        return messages
+    kept: Final = tuple(message for message, error in zip(messages, malformed, strict=True) if error is None)
+    drops: Final = drops_unsupported_params(drop_params)
+    first_undroppable: Final = next(
+        (error for error in malformed if error is not None and not (drops and error.droppable)), None
+    )
+    if kept and first_undroppable is None:
+        litellm.verbose_logger.warning(
+            _DROP_MALFORMED_MESSAGES_WARNING, len(messages) - len(kept), model, first_malformed.param
+        )
+        return kept
+    raise _rejection(first_undroppable or first_malformed, model, custom_llm_provider)

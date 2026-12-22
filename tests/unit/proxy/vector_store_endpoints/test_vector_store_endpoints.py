@@ -1519,6 +1519,39 @@ class TestIndexCreate:
         assert result["index_name"] == "test-index"
         mock_prisma.db.litellm_managedvectorstoreindextable.create.assert_awaited_once()
 
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("fresh_vector_store_read_throughs")
+    async def test_index_created_here_resolves_while_the_table_reload_is_cooling_down(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        from litellm.proxy import proxy_server
+        from litellm.proxy.common_utils.registry_read_through import lookup_vector_store_index
+        from tests.unit.proxy.conftest import FakeVectorStoreIndexRow
+
+        prisma_client = MagicMock()
+        index_table = prisma_client.db.litellm_managedvectorstoreindextable
+        index_table.find_many = AsyncMock(return_value=[])
+        index_table.find_unique = AsyncMock(return_value=None)
+        index_table.create = AsyncMock(return_value=FakeVectorStoreIndexRow("kb-made-here", "azure-ai-search"))
+        monkeypatch.setattr(proxy_server, "prisma_client", prisma_client)
+        monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+
+        assert await lookup_vector_store_index("kb-made-here") == "unmanaged"
+        await index_create(
+            request=MagicMock(spec=Request),
+            index_create_request=IndexCreateRequest(
+                index_name="kb-made-here",
+                litellm_params={"vector_store_index": "kb-made-here", "vector_store_name": "azure-ai-search"},
+            ),
+            fastapi_response=MagicMock(),
+            user_api_key_dict=UserAPIKeyAuth(
+                token="sk-test", key_name="sk-...test", user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin-user"
+            ),
+        )
+
+        assert await lookup_vector_store_index("kb-made-here") == "managed"
+        assert index_table.find_many.await_count == 1
+
 
 class TestIndexList:
     def _admin(self) -> UserAPIKeyAuth:
@@ -3689,6 +3722,40 @@ async def test_vector_store_create_with_target_model_names_creates_a_managed_sto
     assert call["llm_router"] is llm_router
     assert call["create_request"]["name"] == "docs"
     assert "target_model_names" not in call["create_request"]
+
+
+@pytest.mark.asyncio
+async def test_managed_vector_store_create_drops_proxy_owned_fields_the_client_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import Response
+
+    from litellm.proxy.vector_store_endpoints.endpoints import vector_store_create
+
+    managed: Final = _RecordingManagedVectorStores()
+    _install_managed_vector_stores(monkeypatch, managed)
+    body_identity: Final = {"user_api_key_end_user_id": "body-end-user", "user_api_key_team_id": "body-team"}
+
+    await vector_store_create(
+        request=_vector_store_create_request(
+            {
+                "name": "docs",
+                "target_model_names": "embed-a",
+                **body_identity,
+                "metadata": {"project": "search", **body_identity},
+                "litellm_metadata": body_identity,
+            }
+        ),
+        fastapi_response=Response(),
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", team_id="real-team"),
+    )
+
+    (call,) = managed.calls
+    create_request: Final = call["create_request"]
+    assert create_request["name"] == "docs"
+    assert [key for key in create_request if key.startswith("user_api_key_")] == []
+    assert create_request["metadata"] == {"project": "search"}
+    assert create_request.get("litellm_metadata", {}) == {}
 
 
 @pytest.mark.asyncio

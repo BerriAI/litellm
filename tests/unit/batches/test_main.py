@@ -177,6 +177,21 @@ def test_create__vertex_ai_forwards_custom_endpoint(seams):
     assert seams.vertex.create_batch.call_args.kwargs["custom_endpoint"] is True
 
 
+@pytest.mark.parametrize(("sent", "forwarded"), [("yes", True), (1, True), ("", False), (0, False)])
+def test_create__vertex_ai_forwards_a_non_bool_custom_endpoint_as_its_truthiness(
+    seams: Seams, sent: object, forwarded: bool
+) -> None:
+    bm.create_batch(**CREATE_KW, custom_llm_provider="vertex_ai", custom_endpoint=sent)
+
+    assert seams.vertex.create_batch.call_args.kwargs["custom_endpoint"] is forwarded
+
+
+def test_create__vertex_ai_forwards_an_absent_custom_endpoint_as_false(seams: Seams) -> None:
+    bm.create_batch(**CREATE_KW, custom_llm_provider="vertex_ai")
+
+    assert seams.vertex.create_batch.call_args.kwargs["custom_endpoint"] is False
+
+
 def test_create__provider_config_routes_to_base_http_handler(seams):
     """model + a provider batches config (bedrock-style) routes to the generic
     base_llm_http_handler, NOT the per-provider instance."""
@@ -294,6 +309,47 @@ def test_retrieve__bedrock_model_invocation_job_arn(seams):
     seams.bedrock_arn.handle_async_invoke_status.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("custom_llm_provider", "status_host"),
+    [
+        ("bedrock", "https://bedrock-gateway.internal.example"),
+        ("openai", "https://bedrock-runtime.eu-west-1.amazonaws.com"),
+    ],
+)
+def test_retrieve__bedrock_async_invoke_arn_polls_api_base_only_when_it_is_a_bedrock_deployment(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, custom_llm_provider: str, status_host: str
+) -> None:
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    job_arn: Final = "arn:aws:bedrock:eu-west-1:123456789012:async-invoke/abc123def456"
+    status_route: Final = respx_mock.get(url__startswith=f"{status_host}/async-invoke/").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "invocationArn": job_arn,
+                "status": "completed",
+                "submitTime": 1796570889,
+                "lastModifiedTime": 1796570899,
+                "modelArn": "arn:aws:bedrock:eu-west-1::foundation-model/twelvelabs.marengo-embed-2-7-v1:0",
+                "outputDataConfig": {"s3OutputDataConfig": {"s3Uri": "s3://test-bucket/async-invoke-output/"}},
+            },
+        )
+    )
+
+    batch: Final = bm.retrieve_batch(
+        batch_id=job_arn,
+        custom_llm_provider=custom_llm_provider,
+        api_base="https://bedrock-gateway.internal.example",
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+    )
+
+    assert batch.id == job_arn
+    assert status_route.call_count == 1
+
+
 def test_retrieve__unsupported_provider_raises_badrequest(seams):
     with pytest.raises(litellm.exceptions.BadRequestError):
         bm.retrieve_batch(batch_id="batch-1", custom_llm_provider="cohere")  # type: ignore[arg-type]
@@ -342,8 +398,11 @@ def test_list__vertex_ai_dispatch(seams):
 
 def test_list__unsupported_provider_raises_badrequest(seams):
     # anthropic supports retrieve but NOT list - good negative case.
-    with pytest.raises(litellm.exceptions.BadRequestError):
+    with pytest.raises(litellm.exceptions.BadRequestError) as exc_info:
         bm.list_batches(custom_llm_provider="anthropic")  # type: ignore[arg-type]
+
+    assert "anthropic for 'list_batches'" in exc_info.value.message
+    assert exc_info.value.response.request.method.lower() == "list_batches"
 
     for m in _all_seam_methods(seams, "list_batches"):
         m.assert_not_called()
@@ -384,11 +443,15 @@ def test_cancel__vertex_ai_dispatch(seams):
 
 
 def test_cancel__unsupported_provider_raises_badrequest(seams):
-    with pytest.raises(litellm.exceptions.BadRequestError):
+    with pytest.raises(litellm.exceptions.BadRequestError) as exc_info:
         bm.cancel_batch(batch_id="batch-1", custom_llm_provider="cohere")
 
     for m in _all_seam_methods(seams, "cancel_batch"):
         m.assert_not_called()
+    assert exc_info.value.message == (
+        "litellm.BadRequestError: LiteLLM doesn't support cohere for 'cancel_batch'. "
+        "Supported providers: azure, bedrock, hosted_vllm, litellm_proxy, openai, vertex_ai, xai."
+    )
 
 
 def test_cancel__async_flag_propagates_is_async(seams):
@@ -1682,3 +1745,19 @@ def test_retrieve__gemini_routes_to_base_http_handler_with_gemini_config(seams):
     forwarded = seams.base_http.retrieve_batch.call_args.kwargs
     assert type(forwarded["provider_config"]).__name__ == "GeminiBatchesConfig"
     assert forwarded["batch_id"] == "la6"
+
+
+def test_create__model_that_is_not_a_string_skips_provider_inference(seams: Seams) -> None:
+    with patch.object(bm, "get_llm_provider") as provider_inference:
+        result: Final = bm.create_batch(**CREATE_KW, custom_llm_provider="openai", model=123)
+
+    assert result is seams.openai.create_batch.return_value
+    assert provider_inference.call_count == 0, provider_inference.call_args_list
+
+
+def test_retrieve__model_that_is_not_a_string_skips_provider_config_lookup(seams: Seams) -> None:
+    with patch.object(bm.ProviderConfigManager, "get_provider_batches_config") as config_lookup:
+        result: Final = bm.retrieve_batch(batch_id="batch-1", custom_llm_provider="openai", model=123)
+
+    assert result is seams.openai.retrieve_batch.return_value
+    assert config_lookup.call_count == 0, config_lookup.call_args_list

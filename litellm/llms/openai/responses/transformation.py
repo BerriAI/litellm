@@ -1,7 +1,7 @@
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from functools import lru_cache, partial
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, cast, get_type_hints
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, TypeAlias, cast, get_type_hints
 
 import httpx
 from openai.types.responses import ResponseReasoningItem
@@ -34,12 +34,15 @@ from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
 )
 from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
     cache_control_as_prompt_cache_breakpoint,
+    default_ttl_prompt_cache_breakpoint_for,
     prompt_cache_breakpoint_for_wire,
+    responses_prompt_cache_breakpoint_for,
     whole_prompt_cache_breakpoint_or_none,
     with_prompt_cache_breakpoint,
 )
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
+from litellm.llms.azure_ai.common_utils import is_azure_openai_host
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, RelayOnlyBodyLLMException
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.openai.chat.gpt_reasoning_transformation import (
@@ -53,6 +56,7 @@ from litellm.llms.openai.responses.instruction_items import (
     has_instruction_items,
     system_first_input_and_params,
 )
+from litellm.llms.vertex_ai.gemini.web_search_calls import is_gemini_web_search_call
 from litellm.responses.litellm_completion_transformation.custom_tools import TOOL_CALL_ITEM_ID_PREFIX_BY_TYPE
 from litellm.responses.litellm_completion_transformation.reasoning_items import is_litellm_minted_reasoning_item
 from litellm.responses.litellm_completion_transformation.tool_search import (
@@ -72,7 +76,7 @@ from litellm.types.utils import LlmProviders
 from litellm.types.workload_identity import OPENAI_WIF_KWARGS_KEYS
 from litellm.utils import declares_system_first
 
-from ..common_utils import OpenAIError, without_cache_control
+from ..common_utils import OpenAIError, is_openai_backed_api_base, without_cache_control
 from ..workload_identity import get_workload_identity_bearer_token, resolve_openai_workload_identity_config
 
 OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS: Final = 16
@@ -129,6 +133,7 @@ _COMPACT_REJECTED_PARAMS: Final = frozenset(
         "partial_images",
         "prompt",
         "safety_identifier",
+        "storage_routing",
         "store",
         "stream_options",
         "temperature",
@@ -217,20 +222,25 @@ def _provider_name(provider: LlmProviders | str) -> str:
     return provider.value if isinstance(provider, LlmProviders) else provider
 
 
-def _item_with_prompt_cache_breakpoints(item: object) -> object:
+_BreakpointFor: TypeAlias = Callable[[object], PromptCacheBreakpoint]
+
+
+def _item_with_prompt_cache_breakpoints(item: object, breakpoint_for: _BreakpointFor) -> object:
     """Marks on assistant output and on tools are left for the strip that follows: OpenAI writes no cache there."""
     try:
         fields: Final = _INPUT_ITEM.validate_python(item)
     except ValidationError:
         return item
     if fields.get("type") == "function_call_output":
-        return _with_prompt_cache_breakpoints_under(fields, "output")
+        return _with_prompt_cache_breakpoints_under(fields, "output", breakpoint_for)
     if fields.get("type", "message") == "message" and fields.get("role") in _ROLES_READING_PROMPT_CACHE_BREAKPOINTS:
-        return _with_prompt_cache_breakpoints_under(fields, "content")
+        return _with_prompt_cache_breakpoints_under(fields, "content", breakpoint_for)
     return item
 
 
-def _with_prompt_cache_breakpoints_under(item: Mapping[str, object], key: str) -> Mapping[str, object]:
+def _with_prompt_cache_breakpoints_under(
+    item: Mapping[str, object], key: str, breakpoint_for: _BreakpointFor
+) -> Mapping[str, object]:
     value: Final = item.get(key)
     item_mark: Final = item.get("cache_control")
     unmarked_item: Final = {name: field for name, field in item.items() if name != "cache_control"}
@@ -238,23 +248,28 @@ def _with_prompt_cache_breakpoints_under(item: Mapping[str, object], key: str) -
         if item_mark is None:
             return item
         text_part: Final[Mapping[str, object]] = {"type": "input_text", "text": value}
-        return {**unmarked_item, key: [with_prompt_cache_breakpoint(text_part, PromptCacheBreakpoint(mode="explicit"))]}
+        return {
+            **unmarked_item,
+            key: [with_prompt_cache_breakpoint(text_part, breakpoint_for(item_mark))],
+        }
     try:
         parts: Final = _CONTENT_PARTS.validate_python(value)
     except ValidationError:
         return item
-    swapped_parts: Final = tuple(_part_with_prompt_cache_breakpoint(part) for part in parts)
-    return {**unmarked_item, key: list(_with_breakpoint_on_last_reading_part(swapped_parts, item_mark))}
+    swapped_parts: Final = tuple(_part_with_prompt_cache_breakpoint(part, breakpoint_for) for part in parts)
+    return {**unmarked_item, key: list(_with_breakpoint_on_last_reading_part(swapped_parts, item_mark, breakpoint_for))}
 
 
-def _part_with_prompt_cache_breakpoint(part: Mapping[str, object]) -> Mapping[str, object]:
+def _part_with_prompt_cache_breakpoint(
+    part: Mapping[str, object], breakpoint_for: _BreakpointFor
+) -> Mapping[str, object]:
     if part.get("type") not in _PART_TYPES_READING_PROMPT_CACHE_BREAKPOINTS:
         return part
-    return cache_control_as_prompt_cache_breakpoint(part)
+    return cache_control_as_prompt_cache_breakpoint(part, breakpoint_for)
 
 
 def _with_breakpoint_on_last_reading_part(
-    parts: Sequence[Mapping[str, object]], item_mark: object
+    parts: Sequence[Mapping[str, object]], item_mark: object, breakpoint_for: _BreakpointFor
 ) -> Sequence[Mapping[str, object]]:
     if item_mark is None:
         return parts
@@ -264,7 +279,7 @@ def _with_breakpoint_on_last_reading_part(
     if not reading_indexes:
         return parts
     last: Final = reading_indexes[-1]
-    marked_last: Final = with_prompt_cache_breakpoint(parts[last], PromptCacheBreakpoint(mode="explicit"))
+    marked_last: Final = with_prompt_cache_breakpoint(parts[last], breakpoint_for(item_mark))
     return (*parts[:last], marked_last, *parts[last + 1 :])
 
 
@@ -465,7 +480,7 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
 
     @staticmethod
     def supports_reasoning_param(model: str) -> bool:
-        from litellm.utils import get_model_info_helper
+        from litellm.utils import catalog_with_runtime_registrations, get_model_info_helper
 
         try:
             info: Final = get_model_info_helper(
@@ -476,7 +491,12 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         declared: Final = info.get("supports_reasoning")
         if declared is not None:
             return declared
-        return info["key"] in _bundled_openai_reasoning_models()
+        if info["key"] in _bundled_openai_reasoning_models():
+            return True
+        # A Router writes a cost map row for every deployment, so an unlisted custom model resolves here with a
+        # row that says nothing about reasoning. Only a row the catalog or register_model wrote means the model
+        # is known not to reason. A row from the Router alone is still an unknown model, so it is not refused.
+        return info["key"] not in catalog_with_runtime_registrations()
 
     @staticmethod
     def _is_known_non_reasoning_model(model: str) -> bool:
@@ -777,7 +797,7 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         prompt_cache_options: object = None,
     ) -> tuple[str | ResponseInputParam, Sequence[ALL_RESPONSES_API_TOOL_PARAMS] | None]:
         validated_input: Final = self._validate_input_param(
-            self._drop_bridge_minted_reasoning_items(input), drop_params=drops_params(litellm_params)
+            self._drop_bridge_minted_items(input), drop_params=drops_params(litellm_params)
         )
         reads_breakpoints: Final = self._reads_prompt_cache_breakpoints(
             model=model, litellm_params=litellm_params, prompt_cache_options=prompt_cache_options
@@ -807,7 +827,11 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
     def _replayable_input(
         self, input: str | ResponseInputParam, reads_breakpoints: bool, maps_anthropic_tool_search: bool
     ) -> str | ResponseInputParam:
-        marked_input: Final = self._input_with_prompt_cache_breakpoints(input) if reads_breakpoints else input
+        marked_input: Final = (
+            self._input_with_prompt_cache_breakpoints(input, self._cache_control_breakpoint_for())
+            if reads_breakpoints
+            else input
+        )
         if not maps_anthropic_tool_search:
             return marked_input
         return input_without_unanswered_anthropic_tool_search_calls(marked_input)
@@ -879,11 +903,18 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
             model_info=deployment_model_info(litellm_params),
         )
 
+    def _cache_control_breakpoint_for(self) -> _BreakpointFor:
+        if self.custom_llm_provider == LlmProviders.OPENAI:
+            return responses_prompt_cache_breakpoint_for
+        return default_ttl_prompt_cache_breakpoint_for
+
     @staticmethod
-    def _input_with_prompt_cache_breakpoints(input: str | ResponseInputParam) -> str | ResponseInputParam:
+    def _input_with_prompt_cache_breakpoints(
+        input: str | ResponseInputParam, breakpoint_for: _BreakpointFor
+    ) -> str | ResponseInputParam:
         if not isinstance(input, list):
             return input
-        marked_items: Final = [_item_with_prompt_cache_breakpoints(item) for item in input]
+        marked_items: Final = [_item_with_prompt_cache_breakpoints(item, breakpoint_for) for item in input]
         return cast("ResponseInputParam", marked_items)  # cast-ok: items keep their shape, marks renamed in place
 
     def _tools_with_object_parameters(
@@ -954,10 +985,16 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
 
         return new_input, new_tools
 
-    def _drop_bridge_minted_reasoning_items(self, input: str | ResponseInputParam) -> str | ResponseInputParam:
-        if self.custom_llm_provider not in _PROVIDERS_REPLAYING_ONLY_THEIR_OWN_REASONING or not isinstance(input, list):
+    def _drop_bridge_minted_items(self, input: str | ResponseInputParam) -> str | ResponseInputParam:
+        if not isinstance(input, list):
             return input
-        replayable_items: Final = [item for item in input if not is_litellm_minted_reasoning_item(item)]
+        drops_minted_reasoning: Final = self.custom_llm_provider in _PROVIDERS_REPLAYING_ONLY_THEIR_OWN_REASONING
+        replayable_items: Final = [
+            item
+            for item in input
+            if not is_gemini_web_search_call(item)
+            and not (drops_minted_reasoning and is_litellm_minted_reasoning_item(item))
+        ]
         return cast("ResponseInputParam", replayable_items)  # cast-ok: the surviving items keep their shape
 
     def _drop_foreign_tool_call_item_ids(self, input: str | ResponseInputParam) -> str | ResponseInputParam:
@@ -1320,6 +1357,12 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
             except Exception as e:
                 verbose_logger.debug("Error getting model info in OpenAIResponsesAPIConfig: %s", e)
         return False
+
+    def starts_background_runs(self, model: str, api_base: str | None) -> bool:
+        served_from: Final = (
+            self.get_complete_url(api_base, {}) if self.custom_llm_provider is LlmProviders.OPENAI else api_base
+        )
+        return served_from is not None and (is_openai_backed_api_base(served_from) or is_azure_openai_host(served_from))
 
     def supports_native_websocket(self) -> bool:
         """OpenAI supports native WebSocket for Responses API"""

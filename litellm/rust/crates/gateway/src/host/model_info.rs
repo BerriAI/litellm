@@ -7,19 +7,19 @@ use serde_json::{Map, Value, json};
 /// deployment. Which model a wildcard's pattern routed a name to and the limits a background
 /// refresh discovered are not known here, so those two answer nothing, and the group-info reads
 /// are never made by this merge.
-pub(super) struct NativeModelInfoHost<'a> {
+pub(super) struct RustModelInfoHost<'a> {
     pub(super) catalog: &'a Catalog,
     pub(super) deployment: &'a Deployment,
 }
 
-fn unmapped(model: &str) -> Error {
+fn unmapped_model_error(model: &str) -> Error {
     Error::ModelInfo {
         exception: "Exception",
         detail: format!("This model isn't mapped yet. model={model}"),
     }
 }
 
-impl NativeModelInfoHost<'_> {
+impl RustModelInfoHost<'_> {
     /// `get_model_info(model=...)` over the names it tries, with whether a generalization rule
     /// made the row. The deployment's own model always has a row, since Python's router registers
     /// it into the cost map when it adds the deployment, and that row holds no window of its own.
@@ -48,8 +48,8 @@ impl NativeModelInfoHost<'_> {
     }
 }
 
-impl RegistryHost for NativeModelInfoHost<'_> {
-    async fn model_info(&self, lookup: &ModelInfoLookup) -> Result<Value, Error> {
+impl RegistryHost for RustModelInfoHost<'_> {
+    async fn find_model_info(&self, lookup: &ModelInfoLookup) -> Result<Value, Error> {
         Ok(match lookup {
             ModelInfoLookup::ModelInfo {
                 model,
@@ -63,7 +63,7 @@ impl RegistryHost for NativeModelInfoHost<'_> {
                     }
                     (Some((row, _)), _, false) => Value::Object(row),
                     (None, true, _) => json!({"failed": true}),
-                    (None, false, _) => return Err(unmapped(model)),
+                    (None, false, _) => return Err(unmapped_model_error(model)),
                 }
             }
             ModelInfoLookup::CostEntry { key, .. } => match self.catalog.lookup(key) {
@@ -72,16 +72,11 @@ impl RegistryHost for NativeModelInfoHost<'_> {
             },
             ModelInfoLookup::Provider { model } => {
                 let declared = self.deployment.params.custom_llm_provider.as_deref();
-                let resolved =
-                    get_custom_llm_provider(model, declared).ok_or_else(|| unmapped(model))?;
+                let resolved = get_custom_llm_provider(model, declared)
+                    .ok_or_else(|| unmapped_model_error(model))?;
                 json!([resolved.model, resolved.custom_llm_provider])
             }
             ModelInfoLookup::UserModelInfo => Value::Object(self.deployment.model_info.raw.clone()),
-            ModelInfoLookup::BedrockBase { model_id } => Value::String(model_id.clone()),
-            ModelInfoLookup::Log { level, message } => {
-                tracing::debug!(target: "litellm::router", ?level, message, "model info");
-                Value::Null
-            }
             ModelInfoLookup::PatternModels { .. }
             | ModelInfoLookup::Discovered { .. }
             | ModelInfoLookup::GroupParams { .. }

@@ -1,5 +1,6 @@
 "use client";
 
+import { displayTimestamp } from "@/i18n/displayDate";
 import type { ReactNode } from "react";
 import { Info } from "lucide-react";
 import { ColumnDef } from "@tanstack/react-table";
@@ -62,7 +63,7 @@ const getKeyStatus = (key: KeyResponse, t: TFunction): KeyStatus => {
       tone: "neutral",
       label: t("apiKeys.keyTableColumns.status.deleted"),
       tooltip: t("apiKeys.keyTableColumns.status.deletedTooltip", {
-        date: new Date(key.deleted_at).toLocaleString(),
+        date: displayTimestamp(new Date(key.deleted_at)),
         deletedBy: key.deleted_by ? t("apiKeys.keyTableColumns.status.deletedBy", { user: key.deleted_by }) : "",
       }),
     };
@@ -106,12 +107,11 @@ interface KeyTableColumnsDeps {
   allTeams: Team[];
   organizations: Organization[];
   teamMemberBudgets: Readonly<Record<string, TeamMemberBudgetSource>>;
-  onSelectKey: (key: KeyResponse) => void;
   applyUserBudgetToTeamKeys: boolean;
 }
 
 export const getKeyTableColumns = (
-  { allTeams, organizations, teamMemberBudgets, onSelectKey, applyUserBudgetToTeamKeys }: KeyTableColumnsDeps,
+  { allTeams, organizations, teamMemberBudgets, applyUserBudgetToTeamKeys }: KeyTableColumnsDeps,
   t: TFunction,
 ): ColumnDef<KeyResponse>[] => [
   {
@@ -148,7 +148,6 @@ export const getKeyTableColumns = (
               dataTestId={`key-status-${row.original.token_id}`}
             />
           }
-          onClick={() => onSelectKey(row.original)}
         />
       );
     },
@@ -162,7 +161,7 @@ export const getKeyTableColumns = (
     ),
     size: 120,
     enableSorting: true,
-    cell: (info) => <IdCell value={info.getValue() as string | null} onClick={() => onSelectKey(info.row.original)} />,
+    cell: (info) => <IdCell value={info.getValue() as string | null} />,
   },
   {
     id: "team_alias",

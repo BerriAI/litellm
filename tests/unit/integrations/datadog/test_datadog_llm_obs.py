@@ -124,6 +124,20 @@ async def test_batch_tags_leave_dd_tags_to_each_span(logger: DataDogLLMObsLogger
     ]
 
 
+@pytest.mark.parametrize("choices", [["hello"], [None], [], "hello"], ids=["text", "null", "empty", "not-a-list"])
+def test_a_response_without_a_readable_first_choice_ships_a_span_with_no_output_messages(
+    logger: DataDogLLMObsLogger, choices: object
+) -> None:
+    kwargs: Final = build_payload()
+    kwargs["standard_logging_object"]["response"] = {"choices": choices}
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+
+    span: Final = json.loads(safe_dumps(logger.create_llm_obs_payload(kwargs, start, start + timedelta(seconds=2))))
+
+    assert span["meta"]["output"]["messages"] == []
+    assert span["meta"]["input"]["messages"] == [{"role": "user", "content": "hi"}]
+
+
 def test_output_tool_calls_use_the_datadog_tool_call_schema(logger: DataDogLLMObsLogger) -> None:
     """Datadog reads name/arguments/tool_id off the tool call; OpenAI nests them under `function`."""
     payload = build(
@@ -141,7 +155,6 @@ def test_output_tool_calls_use_the_datadog_tool_call_schema(logger: DataDogLLMOb
         }
     ]
     assert "function" not in message["tool_calls"][0]
-
 
 
 def test_claude_server_tool_calls_are_reported_before_client_tool_calls(logger: DataDogLLMObsLogger) -> None:
@@ -177,6 +190,7 @@ def test_claude_server_tool_calls_are_reported_before_client_tool_calls(logger: 
             "type": "function",
         },
     ]
+
 
 def test_tool_call_identifiers_that_are_not_strings_are_blanked_not_stringified(logger: DataDogLLMObsLogger) -> None:
     payload = build(

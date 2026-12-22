@@ -7,16 +7,20 @@ middleware is a transparent pass-through when no recorder is injected.
 """
 
 import asyncio
+import re
 import threading
 from datetime import datetime, timezone
+from itertools import chain
 from typing import Final, List, Optional, Tuple
 
 import pytest
+from fastapi import FastAPI
+from fastapi.routing import APIRoute
 from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
-from starlette.routing import Route
+from starlette.routing import BaseRoute, Match, Route
 from starlette.testclient import TestClient
 
 from litellm.constants import OPENSEARCH_PASS_THROUGH_ROUTE_PREFIX
@@ -31,7 +35,7 @@ from litellm.proxy.middleware.billable_request_metrics_middleware import (
 from litellm.proxy.middleware.in_flight_requests_middleware import (
     InFlightRequestsMiddleware,
 )
-from litellm.rust_bridge._native import billable_route_passthrough_prefixes
+from litellm.rust_bridge._rust import billable_route_passthrough_prefixes
 from litellm.types.proxy.gateway_requests import GatewayRequestCounts, GatewayRequestKey
 
 
@@ -248,6 +252,61 @@ def test_classify_get_reads_are_not_billable(path: str):
     """GETs on inference resources (list videos, fetch a response) write no
     SpendLogs row and must not bill; only POST inference calls count."""
     assert classify_billable_request(path, "GET") is None
+
+
+_PATH_PARAM: Final = re.compile(r"\{[^}]+\}")
+_PREFIXES_AND_HOW_THEIR_CATCH_ALL_COUNTS: Final = (
+    *(
+        (prefix, (BillableCategory.LLM, prefix))
+        for prefix in billable_route_passthrough_prefixes()
+        if prefix.count("/") == 1
+    ),
+    ("/mcp", (BillableCategory.MCP, "/mcp")),
+)
+
+
+def _first_route_serving(app: Starlette, path: str) -> BaseRoute | None:
+    scope: Final = {"type": "http", "method": "POST", "path": path, "root_path": ""}
+    return next((route for route in app.router.routes if route.matches(scope)[0] is Match.FULL), None)
+
+
+async def _load_lazy_features_below(app: FastAPI, prefix: str) -> None:
+    from litellm.proxy._lazy_features import LAZY_FEATURES, _force_load
+
+    for feature in LAZY_FEATURES:
+        if feature.matches(f"{prefix}/"):
+            await _force_load(app, feature)
+
+
+@pytest.mark.parametrize("prefix, catch_all_classification", _PREFIXES_AND_HOW_THEIR_CATCH_ALL_COUNTS)
+def test_provider_scoped_routes_count_like_the_route_that_serves_them(
+    prefix: str, catch_all_classification: tuple[BillableCategory, str]
+) -> None:
+    from litellm.proxy.proxy_server import app as proxy_app
+
+    asyncio.run(_load_lazy_features_below(proxy_app, prefix))
+    provider_scoped_routes: Final = tuple(
+        route
+        for route in proxy_app.routes
+        if isinstance(route, APIRoute) and route.path.startswith("/{provider}/") and "POST" in route.methods
+    )
+    unscoped_post_paths: Final = frozenset(
+        _PATH_PARAM.sub("batch_abc", route.path.removeprefix("/{provider}")) for route in provider_scoped_routes
+    )
+
+    paths_and_their_neighbours: Final = frozenset(
+        chain.from_iterable((path, f"{path}/", f"{path}/file_abc") for path in unscoped_post_paths)
+    )
+
+    assert {"/v1/files", "/v1/batches", "/v1/batches/batch_abc/cancel"} <= unscoped_post_paths
+    assert {path: classify_billable_request(f"{prefix}{path}") for path in paths_and_their_neighbours} == {
+        path: (
+            classify_billable_request(path)
+            if _first_route_serving(proxy_app, f"{prefix}{path}") in provider_scoped_routes
+            else catch_all_classification
+        )
+        for path in paths_and_their_neighbours
+    }
 
 
 def test_classify_mcp_not_method_gated():

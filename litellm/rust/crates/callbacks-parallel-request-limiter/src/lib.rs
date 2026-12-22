@@ -14,6 +14,7 @@ mod python;
 mod refusal;
 mod scoped;
 mod settings;
+mod socket_turn;
 mod state;
 mod status;
 
@@ -48,14 +49,15 @@ pub use limiter::{
     manifest, prior_response,
 };
 pub use logged::{
-    LoggedCall, LoggedObject, RESPONSES_WEBSOCKET_CALL_TYPE, Resolved, SettledModel, UsageObject,
-    aggregate_only, charged_tokens, reconciled,
+    LoggedCall, LoggedObject, Resolved, SettledModel, UsageObject, aggregate_only, charged_tokens,
+    resolve_reconciled_usage,
 };
 pub use ptu::{Ceiling, Usage, settlement_tokens};
 pub use refusal::{
     BATCH_RATE_LIMITED, PTU_SHARE_EXCEEDED, PYTHON_ERROR, RATE_LIMITED, UNVERIFIABLE,
 };
-pub use scoped::{Action, Outcome, Scoped, ScopedInputs};
+pub use scoped::{Action, Outcome, Scoped, ScopedInputs, Selected};
 pub use settings::TokenRateLimitType;
+pub use socket_turn::{ReservedTurn, TurnTokens, frame_with_history};
 pub use state::{IoReservation, LimiterState, RateLimitedModel, Stash};
 pub use status::{Backend, Code, LimitKind, Response, Status, WindowIdentity, header_map};

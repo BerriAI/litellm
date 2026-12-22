@@ -5,8 +5,8 @@ from dataclasses import dataclass
 from typing import Final, Generic, TypeVar, final
 
 from litellm._internal_context import current_service_target, service_target
-from litellm.caching.redis_batch import Batch, NativePending, RequestRedisBatches, active_request_redis_batches
-from litellm.rust_bridge._native import NativeRequestRedis, NativeSend
+from litellm.caching.redis_batch import Batch, RequestRedisBatches, RustPending, active_request_redis_batches
+from litellm.rust_bridge._rust import RequestRedis, RustSend
 
 _T = TypeVar("_T")
 _U = TypeVar("_U")
@@ -48,10 +48,10 @@ class Route:
     ``native_result``, so the pre-call flush hooks run first and late readers join the same trip. The reply is
     reported under the service target the op was declared with, however late it is awaited."""
 
-    send: NativeSend
+    send: RustSend
     request: RequestRedisBatches | None
 
-    def result(self, pending: NativePending[_T]) -> Reply[_T]:
+    def result(self, pending: RustPending[_T]) -> Reply[_T]:
         request: Final = self.request
         if request is None:
             resolved: Final = pending.resolve()
@@ -73,12 +73,12 @@ def route(batch: Batch) -> Route:
     request: Final = active_request_redis_batches()
     match batch:
         case Batch.NONE:
-            return Route(NativeSend.Now(), None)
+            return Route(RustSend.Now(), None)
         case Batch.PRE_CALL | Batch.POST_CALL:
-            return Route(NativeSend.Now(), None) if request is None else Route(request.native_send(batch), request)
+            return Route(RustSend.Now(), None) if request is None else Route(request.native_send(batch), request)
 
 
-def post_call_request() -> NativeRequestRedis | None:
+def post_call_request() -> RequestRedis | None:
     """The current request's native batches for a post-call write nobody awaits, None outside a request."""
     request: Final = active_request_redis_batches()
     return None if request is None else request.native()

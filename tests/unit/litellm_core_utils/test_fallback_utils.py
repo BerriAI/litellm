@@ -30,7 +30,15 @@ from litellm.main import acompletion as python_acompletion
 from litellm.main import completion as python_completion
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
-from litellm.types.utils import CallTypes, CallTypesLiteral, Choices, CredentialItem, LLMResponseTypes, Message, ModelResponse
+from litellm.types.utils import (
+    CallTypes,
+    CallTypesLiteral,
+    Choices,
+    CredentialItem,
+    LLMResponseTypes,
+    Message,
+    ModelResponse,
+)
 from litellm.vector_stores.vector_store_registry import LiteLLM_ManagedVectorStore, VectorStoreRegistry
 
 LITELLM_PARAMS: Final = TypeAdapter(dict[str, object])
@@ -409,6 +417,92 @@ async def test_acompletion_fallbacks_with_dict_config(
     assert tuple(call.request.headers["authorization"] for call in route.calls) == (
         "Bearer invalid-key",
         "Bearer fallback-key",
+    )
+
+
+def _route_failing_the_first_model(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, fallback_status: int
+) -> respx.Route:
+    monkeypatch.setattr(litellm, "num_retries", 2)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    answer: Final = {
+        "id": "chatcmpl-fallback",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "second",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+    failure: Final = {"error": {"message": "boom", "type": "server_error"}}
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if json.loads(request.content)["model"] == "first":
+            return httpx.Response(500, json=failure)
+        return httpx.Response(fallback_status, json=answer if fallback_status == 200 else failure)
+
+    return respx_mock.post("https://fallbacks.test/v1/chat/completions").mock(side_effect=respond)
+
+
+def _completion_falling_back_to_second(*, sync: bool) -> object:
+    request: Final = {
+        "model": "openai/first",
+        "messages": [{"role": "user", "content": "hi"}],
+        "fallbacks": ["openai/second"],
+        "api_base": "https://fallbacks.test/v1",
+        "api_key": "unused",
+        "max_retries": 0,
+    }
+    return litellm.completion(**request) if sync else asyncio.run(litellm.acompletion(**request))
+
+
+def _models_requested(route: respx.Route) -> tuple[object, ...]:
+    return tuple(json.loads(call.request.content)["model"] for call in route.calls)
+
+
+@pytest.mark.parametrize("sync", [True, False])
+def test_litellm_num_retries_is_spent_on_the_first_model_before_falling_back(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync: bool
+) -> None:
+    route: Final = _route_failing_the_first_model(respx_mock, monkeypatch, fallback_status=200)
+
+    _completion_falling_back_to_second(sync=sync)
+
+    assert _models_requested(route) == ("first", "first", "first", "second")
+
+
+@pytest.mark.parametrize("sync", [True, False])
+def test_litellm_num_retries_is_spent_once_on_each_model_when_every_model_fails(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync: bool
+) -> None:
+    route: Final = _route_failing_the_first_model(respx_mock, monkeypatch, fallback_status=500)
+
+    with pytest.raises(Exception, match="All fallback attempts failed"):
+        _completion_falling_back_to_second(sync=sync)
+
+    assert _models_requested(route) == ("first", "first", "first", "second", "second", "second")
+
+
+@pytest.mark.parametrize("sync", [True, False])
+def test_litellm_num_retries_is_spent_once_when_a_responses_call_sent_as_chat_falls_back(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync: bool
+) -> None:
+    route: Final = _route_failing_the_first_model(respx_mock, monkeypatch, fallback_status=500)
+    request: Final = {
+        "model": "openai/first",
+        "input": "hi",
+        "use_chat_completions_api": True,
+        "fallbacks": ["openai/second"],
+        "api_base": "https://fallbacks.test/v1",
+        "api_key": "unused",
+        "max_retries": 0,
+    }
+
+    with pytest.raises(litellm.APIConnectionError, match="All fallback attempts failed"):
+        _ = litellm.responses(**request) if sync else asyncio.run(litellm.aresponses(**request))
+
+    assert _models_requested(route) == ("first", "second") * 3, (
+        "the responses call owns the retries, so the chain of two models is walked 1 + 2 times"
     )
 
 
