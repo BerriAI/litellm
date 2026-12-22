@@ -21,8 +21,8 @@ from claude_code._basic_messaging import run_basic_messaging_cell
 
 BEDROCK_CONVERSE_MODELS = [
     "claude-haiku-5-5-bedrock-converse",
-    "claude-sonnet-5-6-bedrock-converse",
-    "claude-opus-5-6-bedrock-converse",
+    "claude-sonnet-5-5-bedrock-converse",
+    "claude-opus-5-5-bedrock-converse",
 ]
 
 

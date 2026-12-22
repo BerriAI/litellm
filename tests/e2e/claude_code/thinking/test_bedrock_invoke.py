@@ -31,8 +31,8 @@ from claude_code.cli_driver import (
 
 BEDROCK_INVOKE_MODELS = [
     "claude-haiku-5-5-bedrock-invoke",
-    "claude-sonnet-5-6-bedrock-invoke",
-    "claude-opus-5-6-bedrock-invoke",
+    "claude-sonnet-5-5-bedrock-invoke",
+    "claude-opus-5-5-bedrock-invoke",
 ]
 
 THINKING_ARGS = ["--effort", "max"]
