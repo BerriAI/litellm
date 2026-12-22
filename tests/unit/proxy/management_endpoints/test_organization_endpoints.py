@@ -2510,14 +2510,22 @@ async def test_organization_member_add_by_unknown_email_creates_the_user(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_organization_member_add_refuses_a_blank_member(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_organization_member_add_with_a_blank_member_changes_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     tables: Final = _OrgMemberTables(users=())
 
     with pytest.raises(ProxyException) as exc_info:
-        await _add_org_members(monkeypatch, tables, member={"role": "internal_user", "user_email": ""})
+        await _add_org_members(
+            monkeypatch,
+            tables,
+            member=[
+                {"role": "internal_user", "user_email": "new@example.com"},
+                {"role": "internal_user", "user_email": ""},
+            ],
+            max_budget_in_organization=7.0,
+        )
 
     assert str(exc_info.value.code) == "400"
-    assert tables.users == ()
+    assert (tables.users, tables.budgets) == ((), ())
 
 
 _TWO_USERS_ONE_EMAIL: Final = (

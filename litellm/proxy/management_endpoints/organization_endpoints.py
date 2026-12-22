@@ -1486,6 +1486,9 @@ async def organization_member_add(
         else:
             members = [data.member]
 
+        if any(member.user_email == "" and not member.user_id for member in members):
+            raise HTTPException(status_code=400, detail={"error": "Either user_id or user_email must be provided"})
+
         updated_users: Final[list[LiteLLM_UserTable]] = []
         updated_organization_memberships: Final[list[LiteLLM_OrganizationMembershipTable]] = []
 
@@ -1812,9 +1815,6 @@ async def add_member_to_organization(
     - If not found, create a new user in LiteLLM_UserTable
     - Add user to organization in LiteLLM_OrganizationMembership
     """
-
-    if not member.user_id and not member.user_email:
-        raise HTTPException(status_code=400, detail={"error": "Either user_id or user_email must be provided"})
 
     try:
         user_object: LiteLLM_UserTable | None = None
