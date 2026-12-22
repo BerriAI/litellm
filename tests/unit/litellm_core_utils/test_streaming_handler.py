@@ -1820,13 +1820,13 @@ async def test_aborted_stream_raises_instead_of_finishing_successfully(
 class _FailureErrorClassRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
-        self.error_classes: Final = queue.SimpleQueue[object]()
+        self.errors: Final = queue.SimpleQueue[Mapping[str, object]]()
 
     def _record(self, kwargs: object) -> None:
         standard_logging_object: Final = cast(Mapping[str, Mapping[str, Mapping[str, object]]], kwargs)[
             "standard_logging_object"
         ]
-        self.error_classes.put(standard_logging_object["error_information"]["error_class"])
+        self.errors.put(standard_logging_object["error_information"])
 
     def log_failure_event(self, kwargs: object, response_obj: object, start_time: object, end_time: object) -> None:
         self._record(kwargs)
@@ -1835,6 +1835,45 @@ class _FailureErrorClassRecorder(CustomLogger):
         self, kwargs: object, response_obj: object, start_time: object, end_time: object
     ) -> None:
         self._record(kwargs)
+
+
+def _failure_recorder_and_logging(provider: str, async_stream: bool) -> tuple[_FailureErrorClassRecorder, Logging]:
+    recorder: Final = _FailureErrorClassRecorder()
+    call_type: Final = "acompletion" if async_stream else "completion"
+    logging_obj: Final = Logging(
+        model="test-model",
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type=call_type,
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id=f"stream-error-class-{call_type}",
+        function_id=f"stream-error-class-{call_type}",
+        dynamic_failure_callbacks=[recorder],
+        dynamic_async_failure_callbacks=[recorder],
+    )
+    logging_obj.update_environment_variables(
+        model="test-model",
+        optional_params={},
+        litellm_params=get_litellm_params(custom_llm_provider=provider, acompletion=async_stream),
+    )
+    return recorder, logging_obj
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_anthropic_stream_failure_logs_the_mapped_exception(sync_mode: bool) -> None:
+    recorder, logging_obj = _failure_recorder_and_logging("anthropic", not sync_mode)
+    error: Final = {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}
+    wrapper: Final = _anthropic_stream([*_ANTHROPIC_PARTIAL_EVENTS, error], sync_mode, logging_obj)
+
+    with pytest.raises(MidStreamFallbackError) as excinfo:
+        await _collect(wrapper, sync_mode)
+
+    await wrapper.wait_for_failure_logging(timeout=5)
+    assert not excinfo.value.is_pre_first_chunk
+    assert isinstance(excinfo.value.original_exception, litellm.InternalServerError)
+    info: Final = recorder.errors.get(timeout=5)
+    assert info["error_class"] == type(excinfo.value.original_exception).__name__
+    assert info["error_code"] == "500"
 
 
 def _aborted_stream_wrapper(transport: str, client: OpenAI | AsyncOpenAI, logging_obj: Logging) -> CustomStreamWrapper:
@@ -1867,40 +1906,13 @@ def _transport_provider(transport: str) -> str:
     return _RAW_SSE_ITERATORS[transport][0]
 
 
-_ABORT_ERRORS_SHIPPED_BEFORE_THIS_CHANGE: Final = MappingProxyType(
-    {
-        "http_handler": (
-            f"litellm.InternalServerError: InternalServerError: Hosted_vllmException - {UPSTREAM_ABORT_MESSAGE}",
-            "OpenAIError",
-        ),
-    }
-)
-
-
 @pytest.mark.parametrize("async_stream", [False, True])
 @pytest.mark.parametrize("transport", ["sdk", *_RAW_SSE_ITERATORS, *_TEXT_COMPLETION_PROVIDERS])
 async def test_aborted_stream_raises_on_every_route_and_keeps_the_error_a_route_already_raised(
     async_stream: bool, transport: str
 ) -> None:
     provider: Final = _transport_provider(transport)
-    recorder: Final = _FailureErrorClassRecorder()
-    call_type: Final = "acompletion" if async_stream else "completion"
-    logging_obj: Final = Logging(
-        model="test-model",
-        messages=[{"role": "user", "content": "Hey"}],
-        stream=True,
-        call_type=call_type,
-        start_time=datetime.datetime(2026, 1, 1),
-        litellm_call_id=f"aborted-error-class-{call_type}",
-        function_id=f"aborted-error-class-{call_type}",
-        dynamic_failure_callbacks=[recorder],
-        dynamic_async_failure_callbacks=[recorder],
-    )
-    logging_obj.update_environment_variables(
-        model="test-model",
-        optional_params={},
-        litellm_params=get_litellm_params(custom_llm_provider=provider, acompletion=async_stream),
-    )
+    recorder, logging_obj = _failure_recorder_and_logging(provider, async_stream)
     client: Final = AsyncOpenAI(api_key="unused") if async_stream else OpenAI(api_key="unused")
     response: Final = _aborted_stream_wrapper(transport, client, logging_obj)
 
@@ -1914,13 +1926,15 @@ async def test_aborted_stream_raises_on_every_route_and_keeps_the_error_a_route_
         else:
             client.close()
 
-    expected_message, expected_error_class = _ABORT_ERRORS_SHIPPED_BEFORE_THIS_CHANGE.get(
-        transport, (f"litellm.InternalServerError: {UPSTREAM_ABORT_MESSAGE}", "InternalServerError")
+    expected_message: Final = (
+        f"litellm.InternalServerError: InternalServerError: Hosted_vllmException - {UPSTREAM_ABORT_MESSAGE}"
+        if transport == "http_handler"
+        else f"litellm.InternalServerError: {UPSTREAM_ABORT_MESSAGE}"
     )
     assert isinstance(excinfo.value.original_exception, litellm.InternalServerError)
     assert str(excinfo.value.original_exception) == expected_message
     assert excinfo.value.original_exception.llm_provider == provider
-    assert recorder.error_classes.get(timeout=5) == expected_error_class
+    assert recorder.errors.get(timeout=5)["error_class"] == type(excinfo.value.original_exception).__name__
 
 
 @pytest.mark.parametrize("async_stream", [False, True])

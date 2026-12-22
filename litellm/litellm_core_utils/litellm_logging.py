@@ -9619,6 +9619,10 @@ class StandardLoggingPayloadSetup:
         traceback_str: str | None = None,
     ) -> StandardLoggingPayloadErrorInformation:
         from litellm.constants import MAXIMUM_TRACEBACK_LINES_TO_LOG
+        from litellm.exceptions import MidStreamFallbackError
+
+        if isinstance(original_exception, MidStreamFallbackError) and original_exception.original_exception is not None:
+            original_exception = original_exception.original_exception
 
         # ProxyException uses .code, LiteLLM exceptions use .status_code,
         # httpx.HTTPStatusError exposes status only as .response.status_code.
