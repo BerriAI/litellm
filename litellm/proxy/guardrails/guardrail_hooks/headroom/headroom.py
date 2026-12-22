@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, ClassVar, Final, Literal, Protocol, TypeGuard
 import httpx
 from fastapi import HTTPException
 from httpx import Response as HttpxResponse
-from pydantic import TypeAdapter
+from pydantic import SecretStr, TypeAdapter
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -642,10 +642,11 @@ class HeadroomGuardrail(CustomGuardrail):
         value: Final = headers.get(BYPASS_HEADER)
         return str(value).lower() == "true"
 
-    def _request_headers(self, affinity: str | None) -> dict[str, str]:
+    @staticmethod
+    def _request_headers(affinity: str | None, api_key: str | None) -> dict[str, str]:
         headers: Final[dict[str, str]] = {"Content-Type": "application/json"}
-        if self.headroom_api_key:
-            headers["Authorization"] = f"Bearer {self.headroom_api_key}"
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
         if affinity is not None:
             headers["x-headroom-affinity"] = affinity
         return headers
@@ -797,7 +798,7 @@ class HeadroomGuardrail(CustomGuardrail):
             sent: Final[HttpxResponse] = await self.async_handler.post(  # pyright: ignore[reportUnknownMemberType]  # AsyncHTTPHandler.post is untyped
                 url=f"{self.headroom_api_base}/v1/compress",
                 json=dict(payload),
-                headers=self._request_headers(affinity),
+                headers=self._request_headers(affinity, self.headroom_api_key),
                 timeout=self.timeout,
             )
         except httpx.HTTPStatusError as e:
@@ -954,14 +955,17 @@ class HeadroomGuardrail(CustomGuardrail):
         )
         add_guardrail_to_applied_guardrails_header(request_data=request_data, guardrail_name=self.guardrail_name)
 
-    async def _call_retrieve(
-        self, hash_value: str, affinity: str | None, api_base: str, query: str | None = None
-    ) -> str:
+    def _retrieve_key(self, context: HeadroomRequestContext) -> str | None:
+        if context.api_base == self.headroom_api_base:
+            return self.headroom_api_key
+        return context.api_key.get_secret_value() if context.api_key is not None else None
+
+    async def _call_retrieve(self, hash_value: str, context: HeadroomRequestContext, query: str | None = None) -> str:
         try:
             raw_response: HttpxResponse = await self.async_handler.get(  # pyright: ignore[reportUnknownMemberType]  # AsyncHTTPHandler.get is untyped
-                url=f"{api_base}/v1/retrieve/{hash_value}",
+                url=f"{context.api_base}/v1/retrieve/{hash_value}",
                 params={"query": query} if query else {},
-                headers=self._request_headers(affinity),
+                headers=self._request_headers(context.affinity, self._retrieve_key(context)),
                 timeout=self.timeout,
             )
         except (httpx.ConnectError, httpx.TimeoutException, httpx.TransportError, litellm.Timeout) as e:
@@ -1096,6 +1100,7 @@ class HeadroomGuardrail(CustomGuardrail):
                     expires_at,
                     owner=self.request_context_owner,
                     api_base=self.headroom_api_base,
+                    api_key=SecretStr(self.headroom_api_key) if self.headroom_api_key else None,
                 ),
             ),
         )
@@ -1157,10 +1162,7 @@ class HeadroomGuardrail(CustomGuardrail):
         arguments: Final = tool_call.get("arguments", {})
         query: Final = arguments.get("query") if _is_str_object_dict(arguments) else None
         content: Final = await issuer._call_retrieve(
-            hash_value=hash_value,
-            affinity=context.affinity,
-            api_base=context.api_base,
-            query=str(query) if query else None,
+            hash_value=hash_value, context=context, query=str(query) if query else None
         )
         verbose_proxy_logger.debug("Headroom CCR: retrieved hash=%s (%d chars)", hash_value, len(content))
         return content

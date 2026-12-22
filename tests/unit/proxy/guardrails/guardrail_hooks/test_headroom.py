@@ -32,6 +32,7 @@ import httpx
 import pytest
 import respx
 from fastapi import HTTPException
+from pydantic import SecretStr
 
 import litellm
 from litellm.litellm_core_utils.chat_completion_agentic_loop import billed_responses_follow_up
@@ -169,7 +170,11 @@ def _issued_context(
     owner: str | None = None,
 ) -> tuple[HeadroomRequestContext, ...]:
     issuer: Final = owner if owner is not None else _make_guardrail().request_context_owner
-    return (HeadroomRequestContext(frozenset(hashes), affinity, expires_at, issuer, FAKE_API_BASE),)
+    return (
+        HeadroomRequestContext(
+            frozenset(hashes), affinity, expires_at, issuer, FAKE_API_BASE, SecretStr(FAKE_API_KEY)
+        ),
+    )
 
 
 def _recorded_guardrail_entries(request_data: dict) -> list:
@@ -670,7 +675,14 @@ async def test_retrieve_issued_before_a_guardrail_edit_is_claimed_by_the_rebuilt
 
 
 @pytest.mark.asyncio
-async def test_retrieve_after_an_edit_moves_the_guardrail_goes_to_the_service_that_compressed_the_rows():
+@pytest.mark.parametrize(
+    "new_base, expected_key",
+    [
+        ("https://headroom-b-new.example.com", "key-before-the-edit"),
+        ("https://headroom-b.example.com", "key-after-the-edit"),
+    ],
+)
+async def test_retrieve_after_an_edit_goes_to_the_service_that_compressed_the_rows(new_base: str, expected_key: str):
     issued_hash: Final = "b573993006976af767214fac"
     old_base: Final = "https://headroom-b.example.com"
     rows: Final = "rows only the old service stored"
@@ -682,7 +694,9 @@ async def test_retrieve_after_an_edit_moves_the_guardrail_goes_to_the_service_th
         post=AsyncMock(return_value=_make_compress_response(COMPRESSED_MESSAGES_WITH_HASH, ccr_hashes=[issued_hash])),
         get=AsyncMock(side_effect=retrieve),
     )
-    before_edit: Final = _make_guardrail(guardrail_id="headroom-b-row", api_base=old_base, async_handler=handler)
+    before_edit: Final = _make_guardrail(
+        guardrail_id="headroom-b-row", api_base=old_base, api_key="key-before-the-edit", async_handler=handler
+    )
     request_data: Final[dict[str, object]] = {"model": "gpt-4o"}
     tools: Final = (
         await before_edit.apply_guardrail(
@@ -692,7 +706,7 @@ async def test_retrieve_after_an_edit_moves_the_guardrail_goes_to_the_service_th
         )
     ).get("tools")
     after_edit: Final = _make_guardrail(
-        guardrail_id="headroom-b-row", api_base="https://headroom-b-new.example.com", async_handler=handler
+        guardrail_id="headroom-b-row", api_base=new_base, api_key="key-after-the-edit", async_handler=handler
     )
     response: Final = _make_openai_response_with_tool_call(
         tool_name=HEADROOM_RETRIEVE_TOOL_NAME, arguments={"hash": issued_hash}
@@ -702,7 +716,9 @@ async def test_retrieve_after_an_edit_moves_the_guardrail_goes_to_the_service_th
     assert await _claims(after_edit, response, tools, kwargs)
     plan: Final = await _retrieve_plan(after_edit, (issued_hash,), response, kwargs)
     assert _tool_results(plan) == [rows]
-    assert [c.kwargs["url"] for c in handler.get.await_args_list] == [f"{old_base}/v1/retrieve/{issued_hash}"]
+    assert [(c.kwargs["url"], c.kwargs["headers"]["Authorization"]) for c in handler.get.await_args_list] == [
+        (f"{old_base}/v1/retrieve/{issued_hash}", f"Bearer {expected_key}")
+    ]
 
 
 @pytest.mark.asyncio
@@ -3641,7 +3657,7 @@ async def test_retrieve_call_passes_bounded_timeout(guardrail: HeadroomGuardrail
         new_callable=AsyncMock,
         return_value=_make_retrieve_response("original"),
     ) as mock_get:
-        result = await guardrail._call_retrieve("a" * 24, affinity=None, api_base=guardrail.headroom_api_base)
+        result = await guardrail._call_retrieve("a" * 24, _issued_context("a" * 24)[0])
 
     assert result == "original"
     timeout = _timeout_of(mock_get.call_args)

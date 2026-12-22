@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from typing import Final, Literal, TypeAlias
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr
 
 from .base import GuardrailConfigModel
 
@@ -17,6 +17,7 @@ class HeadroomRequestContext:
     expires_at: float
     owner: str
     api_base: str
+    api_key: SecretStr | None
 
 
 class HeadroomGuardrailConfigModel(GuardrailConfigModel[BaseModel]):
