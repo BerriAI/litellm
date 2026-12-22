@@ -399,6 +399,7 @@ _PRISMA_MODELS: Final[frozenset[str]] = frozenset(
         "LiteLLM_RoleAssignment",
         "LiteLLM_LensSignalConfig",
         "LiteLLM_LensTraceSignal",
+        "LiteLLM_LensPullRequest",
     )
 )
 PRISMA_RELATIONS: Final[frozenset[str]] = _PRISMA_MODELS | _PRISMA_VIEWS

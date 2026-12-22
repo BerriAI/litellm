@@ -2605,6 +2605,28 @@ model LiteLLM_LensTraceSignal {
   @@id([trace_id, trace_ref])
 }
 
+model LiteLLM_LensPullRequest {
+  id           String    @id @default(uuid())
+  provider     String // "github" or "gitlab"
+  repo         String // "owner/name"
+  pr_number    Int
+  session_id   String?
+  user_id      String? // copied at capture time, so moving a key later does not rewrite history
+  team_id      String? // copied at capture time, so moving a key later does not rewrite history
+  api_key      String? // hashed key, same value as LiteLLM_SpendLogs.api_key
+  author_login String?
+  author_email String?
+  head_branch  String?
+  match_source String    @default("none") // "session", "branch", "email" or "none"
+  opened_at    DateTime?
+  merged_at    DateTime?
+  state        String?
+  created_at   DateTime  @default(now())
+  updated_at   DateTime  @default(now()) @updatedAt
+
+  @@unique([provider, repo, pr_number])
+}
+
 model LiteLLM_TelemetryReport {
   id           String   @id
   window_start Float
