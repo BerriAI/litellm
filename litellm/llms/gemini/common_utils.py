@@ -12,6 +12,7 @@ from typing_extensions import TypedDict as ExtraItemsTypedDict
 
 import litellm
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+from litellm.cost.row_configs import with_row_configs
 from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.url_utils import ensure_api_route, join_api_base
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo, BaseTokenCounter
@@ -381,9 +382,10 @@ def _gemini_max_image_size(model: str) -> object:
     )
     return next(
         (
-            row["gemini_max_image_size"]
+            size
             for candidate in (model, f"gemini/{name}", f"vertex_ai/{name}", name)
-            if (row := catalog.get(candidate)) is not None and "gemini_max_image_size" in row
+            if (row := catalog.get(candidate)) is not None
+            and (size := with_row_configs(row).get("gemini_max_image_size")) is not None
         ),
         None,
     )

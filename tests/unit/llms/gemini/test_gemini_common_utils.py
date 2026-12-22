@@ -645,6 +645,21 @@ def test_size_mapping_respects_model_image_limits(prefix: str, model: str, size:
     assert map_openai_image_params_to_gemini({"size": size}, prefix + model, ["size"]) == {"imageConfig": expected}
 
 
+@pytest.mark.parametrize(
+    "row",
+    ({"gemini_max_image_size": "8K"}, {"gemini_chat_model_config": {"max_image_size": "8K"}}),
+    ids=("flat", "nested"),
+)
+def test_size_mapping_reads_the_largest_tier_from_a_flat_or_nested_row(
+    monkeypatch: pytest.MonkeyPatch, row: dict[str, object]
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "gemini/an-8k-image-model", row)
+
+    assert map_openai_image_params_to_gemini({"size": "11648x6528"}, "gemini/an-8k-image-model", ["size"]) == {
+        "imageConfig": {"aspectRatio": "16:9", "imageSize": "8K"}
+    }
+
+
 @pytest.mark.parametrize("raw_image_config", ["[1, 2]", '"16:9"', "null"])
 def test_map_openai_image_params_to_gemini_drops_or_refuses_a_non_object_image_config(raw_image_config: str):
     with contextlib.suppress(litellm.UnsupportedParamsError):
