@@ -319,6 +319,7 @@ jobs:
               tests/unit/llms/duckduckgo
               tests/unit/llms/e2b
               tests/unit/llms/edenai
+              tests/unit/llms/eevo
               tests/unit/llms/elevenlabs
               tests/unit/llms/empiriolabs
               tests/unit/llms/exa_ai

@@ -9041,8 +9041,6 @@ def test_capture_rate_rejects_a_range_over_the_maximum(client, monkeypatch):
         openai_project_ids=(),
         anthropic_workspace_ids=(),
         bedrock_scope=None,
-        azure_scope=None,
-        gcp_scope=None,
         use_stored_bill=False,
     ):
         windows.append((start_date, end_date))

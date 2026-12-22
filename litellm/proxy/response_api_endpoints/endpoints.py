@@ -87,6 +87,7 @@ from litellm.proxy.common_request_processing import (
     cost_headers,
     create_response,
     proxy_exception_from_route_error,
+    refuse_response_vector_stores_the_key_may_not_use,
     refuse_s3_media_the_key_may_not_read,
     resolve_counted_tool_fields,
     resolve_litellm_call_id,
@@ -2438,6 +2439,16 @@ async def _refuse_s3_media_this_proxy_bars(data: Mapping[str, object], user_api_
     )
 
 
+async def _refuse_vector_stores_the_key_may_not_use(
+    data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth
+) -> None:
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    await refuse_response_vector_stores_the_key_may_not_use(
+        data, user_api_key_dict, proxy_logging_obj.get_proxy_hook("managed_files")
+    )
+
+
 def _responses_ws_frame_guard(
     admitted: Mapping[str, object],
     user_api_key_dict: UserAPIKeyAuth,
@@ -2447,6 +2458,9 @@ def _responses_ws_frame_guard(
     team_object: Callable[[UserAPIKeyAuth], Awaitable[LiteLLM_TeamTable | None]] = _key_team_object,
     refuse_s3_media: Callable[[Mapping[str, object], UserAPIKeyAuth], Awaitable[None]] = (
         _refuse_s3_media_this_proxy_bars
+    ),
+    refuse_vector_stores: Callable[[Mapping[str, object], UserAPIKeyAuth], Awaitable[None]] = (
+        _refuse_vector_stores_the_key_may_not_use
     ),
 ) -> ResponsesWsFrameGuard:
     """Socket admission skips guardrails (the first frame's ``input`` is not part of the admitted request), so every
@@ -2522,6 +2536,7 @@ def _responses_ws_frame_guard(
         try:
             _reject_guarded_field_beside_nested_response(frame_obj, nested)
             await refuse_s3_media({**frame_obj, **body, "model": model}, user_api_key_dict)
+            await refuse_vector_stores({**frame_obj, **body, "model": model}, user_api_key_dict)
             await _check_frame_may_modify_guardrails(selection_sources, user_api_key_dict, team_object)
             frame_data: Final = {
                 **turn_data,

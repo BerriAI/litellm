@@ -169,11 +169,14 @@ from ..common_utils import (
     refusal_params,
     requests_thinking,
     requires_native_compaction_beta,
+    resolve_native_advisor_model,
     stop_reason_provider_specific_fields,
     strip_advisor_blocks_from_messages,
     tool_search_result_renamed,
     tools_marked_for_a_tool_config_point,
+    validated_object_list,
     validated_object_mapping,
+    with_mcp_toolsets,
     without_stale_tool_search_results,
 )
 
@@ -222,6 +225,7 @@ _NATIVE_OUTPUT_STRING_FORMATS: Final = frozenset(
 NATIVE_OUTPUT_MAX_UNION_PARAMETERS: Final = 16
 NATIVE_OUTPUT_MAX_OPTIONAL_PARAMETERS: Final = 24
 NATIVE_OUTPUT_MAX_GRAMMAR_BRANCHES: Final = 2048
+STRICT_TOOLS_MAX_PER_REQUEST: Final = 20
 
 
 def _iteration_tokens(iteration: Mapping[str, object], field: str) -> int:
@@ -917,6 +921,107 @@ def _own_max_output_tokens(model: str) -> int | None:
         return None
 
 
+def _strict_openai_tool(tool: Mapping[str, object], nested: bool) -> tuple[str, Mapping[str, object]] | None:
+    if "input_schema" in tool:
+        return None
+    function: Final = object_mapping(tool.get("function")) or (tool if nested else {})
+    name: Final = function.get("name")
+    if function.get("strict") is not True or not isinstance(name, str):
+        return None
+    return name, object_mapping(function.get("parameters")) or {}
+
+
+def _parameters_of_openai_tools_requesting_strict(tools: object) -> Mapping[str, Mapping[str, object]]:
+    top_level: Final = tuple(
+        fields for tool in validated_object_list(tools) or () if (fields := object_mapping(tool)) is not None
+    )
+    nested: Final = chain.from_iterable(
+        validated_object_list(tool.get("tools")) or () for tool in top_level if tool.get("type") == "namespace"
+    )
+    candidates: Final = chain(
+        (_strict_openai_tool(tool, nested=False) for tool in top_level if tool.get("type") != "namespace"),
+        (_strict_openai_tool(object_mapping(tool) or {}, nested=True) for tool in nested),
+    )
+    return dict(candidate for candidate in candidates if candidate is not None)
+
+
+def _with_strict_input_schema(
+    tool: Mapping[str, object], openai_parameters: Mapping[str, object]
+) -> Mapping[str, object] | None:
+    translated_schema: Final = object_mapping(tool.get("input_schema"))
+    if translated_schema is None:
+        return None
+    translation_lost_a_root_ref: Final = "$ref" in openai_parameters
+    input_schema: Final = openai_parameters if translation_lost_a_root_ref else translated_schema
+    strict_schema: Final = AnthropicConfig.native_output_schema(defs_unpacked(input_schema, keep_ref_siblings=True))
+    if strict_schema is None:
+        return None
+    return {**tool, "input_schema": sanitize_input_schema_for_anthropic(strict_schema), "strict": True}
+
+
+STRICT_FORWARDED_TOOL_NAMES_PARAM: Final = "litellm_strict_forwarded_tool_names"
+
+
+def _within_strict_request_limits(strict_schemas: Sequence[Mapping[str, object]], strict_tool_count: int) -> bool:
+    return (
+        strict_tool_count <= STRICT_TOOLS_MAX_PER_REQUEST
+        and sum(map(schema_optional_property_count, strict_schemas)) <= NATIVE_OUTPUT_MAX_OPTIONAL_PARAMETERS
+        and sum(map(schema_union_property_count, strict_schemas)) <= NATIVE_OUTPUT_MAX_UNION_PARAMETERS
+    )
+
+
+def _tools_with_strict_forwarded(
+    tools: Sequence[object],
+    requested: Mapping[str, Mapping[str, object]],
+    route_takes_strict: bool,
+    output_format: object,
+) -> Sequence[object]:
+    """
+    Put ``strict: true`` on the translated tools whose OpenAI form asked for it.
+
+    Claude compiles every strict tool and the native output schema into one grammar, and it rejects the whole
+    request when a schema cannot be compiled or the request holds too many strict tools, optional parameters, or
+    union parameters. A tool keeps ``strict`` only while the request stays acceptable, so a request that works
+    without ``strict`` never starts failing because of it.
+    """
+    fields_by_tool: Final = tuple(object_mapping(tool) or {} for tool in tools)
+    candidates: Final = {
+        str(fields["name"]): strict_tool
+        for fields in fields_by_tool
+        if route_takes_strict
+        and fields.get("type") == "custom"
+        and fields.get("name") in requested
+        and (strict_tool := _with_strict_input_schema(fields, requested[str(fields["name"])])) is not None
+    }
+    caller_strict_tools: Final = tuple(
+        fields for fields in fields_by_tool if fields.get("strict") is True and fields.get("name") not in candidates
+    )
+    strict_schemas: Final = tuple(
+        schema
+        for source in (*candidates.values(), *caller_strict_tools)
+        if (schema := object_mapping(source.get("input_schema"))) is not None
+    ) + tuple(
+        schema
+        for schema in (object_mapping((object_mapping(output_format) or {}).get("schema")),)
+        if schema is not None
+    )
+    within_limits: Final = _within_strict_request_limits(strict_schemas, len(candidates) + len(caller_strict_tools))
+    forwarded: Final = candidates if within_limits else {}
+    dropped: Final = sorted(requested.keys() - forwarded.keys())
+    if dropped:
+        litellm.verbose_logger.warning(
+            "litellm sent the tools %s without `strict`, so the provider does not enforce their schemas, because %s.",
+            dropped,
+            "this model on this route is not declared to take strict tools. Set "
+            "`supports_native_structured_output: true` in its model_info when the provider account accepts them"
+            if not route_takes_strict
+            else "the request holds more strict tools, optional parameters, or union parameters than Claude compiles"
+            if not within_limits
+            else "Claude cannot compile their schemas",
+        )
+    return [forwarded.get(str(fields.get("name")), tool) for fields, tool in zip(fields_by_tool, tools, strict=True)]
+
+
 class AnthropicConfig(AnthropicModelInfo, BaseConfig):
     """
     Reference: https://docs.anthropic.com/claude/reference/messages_post
@@ -961,6 +1066,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         return AnthropicConfig._supports_model_capability(
             model, "supports_native_structured_output", self._resolved_provider
         )
+
+    def forwards_strict_tools(self, model: str) -> bool:
+        return self._resolved_provider == "anthropic" and self.uses_native_structured_output(model)
 
     @classmethod
     def get_config(
@@ -1560,7 +1668,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             _advisor_tool: Final = AnthropicAdvisorTool(
                 type=ANTHROPIC_ADVISOR_TOOL_TYPE,
                 name="advisor",
-                model=advisor_model,
+                model=resolve_native_advisor_model(advisor_model),
             )
             if _tool_dict.get("max_uses") is not None:
                 _advisor_tool["max_uses"] = _tool_dict["max_uses"]
@@ -1715,6 +1823,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         return ANTHROPIC_BETA_HEADER_VALUES.MCP_CLIENT_2025_04_04.value not in get_unsupported_headers(
             self._resolved_provider
         )
+
+    def sends_mcp_toolsets(self) -> bool:
+        return self.runs_hosted_mcp()
 
     def hosted_mcp_tool_handling(self, model: str) -> HostedMcpToolHandling:
         return "runs" if self.runs_hosted_mcp() else "drops"
@@ -2540,6 +2651,26 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             non_default_params=request_params, optional_params=optional_params
         )
 
+        strict_requested: Final = _parameters_of_openai_tools_requesting_strict(requested_params.get("tools"))
+        mapped_tools: Final = validated_object_list(mapped_params.get("tools"))
+        if strict_requested and mapped_tools is not None and requested_params.get("tool_choice") != "none":
+            tools_sent: Final = _tools_with_strict_forwarded(
+                tools=mapped_tools,
+                requested=strict_requested,
+                route_takes_strict=self.forwards_strict_tools(model),
+                output_format=mapped_params.get("output_format"),
+            )
+            mapped_params["tools"] = tools_sent
+            strict_forwarded: Final = sorted(
+                str(fields["name"])
+                for tool in tools_sent
+                if (fields := object_mapping(tool)) is not None
+                and fields.get("strict") is True
+                and fields.get("name") in strict_requested
+            )
+            if strict_forwarded:
+                mapped_params[STRICT_FORWARDED_TOOL_NAMES_PARAM] = strict_forwarded
+
         return optional_params
 
     def _create_json_tool_call_for_response_format(
@@ -2994,7 +3125,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         extra_body: Final = request_extra_body(request_params.get("extra_body"))
         if isinstance(extra_body, AnthropicError):
             raise extra_body
-        self.update_headers_with_optional_anthropic_beta(
+        sent_headers: Final = self.update_headers_with_optional_anthropic_beta(
             headers=headers,
             optional_params=dict(with_extra_body_fields(request_params)),
             messages=anthropic_messages,
@@ -3099,12 +3230,19 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         if output_format is not None and not isinstance(output_format, Mapping) and drop_params:
             request_params.pop("output_format")
 
-        request_body: Final = {
+        translated_body: Final[Mapping[str, object]] = {
             "model": model,
             "messages": anthropic_messages,
-            **{key: value for key, value in request_params.items() if key != "extra_body"},
+            **{
+                key: value
+                for key, value in request_params.items()
+                if key not in ("extra_body", STRICT_FORWARDED_TOOL_NAMES_PARAM)
+            },
             **({} if marked_tools is None else {"tools": list(marked_tools)}),
         }
+        request_body: Final = dict(
+            with_mcp_toolsets(translated_body, sent_headers) if self.sends_mcp_toolsets() else translated_body
+        )
         self._apply_output_config(data=request_body, model=model, optional_params=optional_params)
         admitted: Final = admitted_extra_body(extra_body, request_body, drop_params)
         if isinstance(admitted, AnthropicError):

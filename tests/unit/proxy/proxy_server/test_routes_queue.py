@@ -120,6 +120,27 @@ def test_queue_chat_completions_drops_client_sent_stream_usage_flags(
     assert forwarded["messages"] == [{"role": "user", "content": "hi"}]
 
 
+def test_queue_chat_completions_drops_only_the_user_api_key_fields_the_client_sent(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_queue: MagicMock,
+) -> None:
+    payload: Final = {
+        "model": "gpt-4",
+        "messages": [{"role": "user", "content": "hi"}],
+        "priority": 0,
+        "user_api_key_end_user_id": "body-end-user",
+        "user_api_key_team_id": "body-team",
+        "mock_response": "body reply",
+    }
+    with auth_as():
+        response: Final = client.post("/queue/chat/completions", json=payload)
+    assert response.status_code == 200, response.text
+    forwarded: Final = patched_queue.schedule_acompletion.call_args.kwargs
+    assert [key for key in forwarded if key.startswith("user_api_key_")] == []
+    assert forwarded["mock_response"] == "body reply"
+
+
 def test_queue_chat_completions_no_router_error(client, auth_as, queue_no_router):
     """Pins ``POST /queue/chat/completions`` (error: no llm_router)."""
     payload = {"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}]}

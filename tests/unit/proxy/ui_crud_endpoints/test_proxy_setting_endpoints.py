@@ -1863,6 +1863,41 @@ class TestProxySettingEndpoints:
             where={"id": "ui_settings"}
         )
 
+    def test_get_ui_settings_leaves_change_requests_out_while_they_are_off(
+        self, mock_proxy_config: dict[str, object], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.proxy import proxy_server
+
+        monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+        monkeypatch.setattr("litellm.proxy.proxy_server.database_url_configured", False)
+
+        def answer() -> bytes:
+            response: Final = client.get("/get/ui_settings")
+            assert response.status_code == 200
+            return response.content
+
+        variable: Final = "LITELLM_ENABLE_AGENT_CHANGE_REQUESTS"
+        monkeypatch.delenv(variable, raising=False)
+        monkeypatch.setitem(proxy_server.general_settings, "enable_change_requests", True)
+        unset: Final = answer()
+        monkeypatch.setenv(variable, "false")
+        off: Final = answer()
+        monkeypatch.setenv(variable, "true")
+        on: Final = answer()
+
+        assert off == unset
+        assert json.loads(off).keys() == {
+            "values",
+            "field_schema",
+            "source",
+            "supports_similarity_threshold",
+            "ui_theme_image_uploads_available",
+        }
+        assert json.loads(on) == {**json.loads(off), "enable_change_requests": True}
+        assert off == on.replace(b'"enable_change_requests":true,', b"")
+        model: Final = proxy_server.app.openapi()["components"]["schemas"]["UISettingsResponse"]
+        assert "enable_change_requests" not in model["properties"]
+
     @pytest.mark.parametrize("stored_opt_out", [None, False, True])
     def test_get_ui_settings_reports_sources(self, monkeypatch: pytest.MonkeyPatch, stored_opt_out: bool | None) -> None:
         from unittest.mock import AsyncMock, MagicMock
