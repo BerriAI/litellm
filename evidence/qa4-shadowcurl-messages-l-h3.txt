@@ -1,0 +1,40 @@
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\"}" | jq -r .key)
+
+$ curl -s -D $HDR localhost:$PORT/v1/messages -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -d "{\"model\": \"msg-primary\", \"max_tokens\": 200, \"system\": \"Answer plainly in one sentence. sys $INS\", \"messages\": [{\"role\": \"user\", \"content\": \"Write one short sentence about a lighthouse at night. ref $MARK\"}], \"tools\": [{\"name\": \"$TOOL\", \"description\": \"Look up a lighthouse by name.\", \"input_schema\": {\"type\": \"object\", \"properties\": {\"name\": {\"type\": \"string\"}}}}], \"no-log\": true}" | jq -c "{model, answer: ([.content[]? | select(.type == \"text\") | .text] | join(\"\")), usage: {input_tokens: .usage.input_tokens, output_tokens: .usage.output_tokens}}"
+{"model":"msg-primary","answer":"The lighthouse's beam swept across the dark, restless sea, guiding ships safely home through the night.","usage":{"input_tokens":430,"output_tokens":35}}
+
+$ grep -iE "^HTTP|x-litellm-call-id" $HDR
+HTTP/1.1 200 OK
+x-litellm-call-id: b0861cd4-39cb-45b4-8cc7-d9f57050c446
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c ".[] | {model_group, is_silent_experiment: .metadata.is_silent_experiment, status, spend, prompt_tokens, completion_tokens, messages, response, proxy_server_request}"
+{"model_group":"msg-shadow","is_silent_experiment":true,"status":"success","spend":0.0000625,"prompt_tokens":430,"completion_tokens":39,"messages":{},"response":{"id":"msg_011CiGe82PvzHYg1BDzo5RnT","model":"claude-haiku-5-5","usage":{"speed":"standard","iterations":null,"service_tier":"standard","total_tokens":469,"inference_geo":"global","prompt_tokens":430,"completion_tokens":39,"prompt_tokens_details":{"text_tokens":430,"audio_tokens":null,"image_tokens":null,"video_tokens":null,"cached_tokens":0,"cache_write_tokens":0,"cache_creation_tokens":0,"initial_prompt_tokens":null,"cache_creation_token_details":{"ephemeral_1h_input_tokens":0,"ephemeral_5m_input_tokens":0,"ephemeral_12h_input_tokens":null,"ephemeral_30m_input_tokens":null}},"cache_read_input_tokens":0,"completion_tokens_details":{"text_tokens":39,"reasoning_tokens":0},"cache_creation_input_tokens":0},"object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"redacted-by-litellm","tool_calls":null,"function_call":null,"provider_specific_fields":{"citations":null,"thinking_blocks":null}},"finish_reason":"stop"}],"created":1797936871},"proxy_server_request":{}}
+{"model_group":"msg-primary","is_silent_experiment":null,"status":"success","spend":0.00006049999999999999,"prompt_tokens":430,"completion_tokens":35,"messages":{},"response":{},"proxy_server_request":{}}
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -oE "$MARK|$INS|$TOOL|redacted-by-litellm" | sort | uniq -c
+   1 redacted-by-litellm
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"$ALIAS\"" | grep -E "^litellm_(requests|spend)_metric_total" | sed -E "s/^([a-z_]+)\{.*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/"
+litellm_requests_metric_total requested_model=msg-shadow 1.0
+litellm_requests_metric_total requested_model=msg-primary 1.0
+litellm_spend_metric_total requested_model=msg-shadow 6.25e-05
+litellm_spend_metric_total requested_model=msg-primary 6.049999999999999e-05
+
+$ curl -s "localhost:25204/api/traces?service=qa4-$NAME&lookback=1h&limit=3000" | jq -c --arg a "$ALIAS" "[.data[] | select([.spans[].tags[]? | select(.value == \$a)] | length > 0) | [.spans[] | .operationName + ((([.tags[] | select(.key | test(\"usage.(input|output)_tokens\")) | (.key | sub(\".*usage.\"; \"\")) + \"=\" + (.value | tostring)]) | if length > 0 then \" (\" + join(\" \") + \")\" else \"\" end))] | map(select(test(\"^(postgres|redis)\") | not)) | sort] | map(select(length > 0))"
+[["Received Proxy Server Request","generate_key_fn"],["litellm_request (input_tokens=430 output_tokens=39)","raw_gen_ai_request"],["Received Proxy Server Request","auth","litellm_request (input_tokens=430 output_tokens=35)","proxy_pre_call","self"]]
+
+$ curl -s "localhost:25204/api/traces?service=qa4-$NAME&lookback=1h&limit=3000" | grep -oE "$MARK|$INS|$TOOL" | sort | uniq -c
+   2 pmb3c021f8b98bdeaa
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:25205/api/public/observations?limit=100" | jq -c --arg n "litellm:$ALIAS" "[.data[] | select(.name == \$n) | {model, input: (.input | tostring | .[0:90]), output: ([.output | .. | objects | (.text // .content) | strings] | join(\" \") | .[0:60]), usage: .usageDetails.total}]"
+[{"model":"anthropic/claude-haiku-5-5","input":"{\"messages\":[{\"role\":\"user\",\"content\":\"redacted-by-litellm\"}],\"tools\":[{\"name\":\"qa_tool_6e","output":"redacted-by-litellm","usage":469},{"model":"anthropic/claude-haiku-5-5","input":"{\"messages\":[{\"role\":\"user\",\"content\":\"redacted-by-litellm\"}],\"tools\":[{\"name\":\"qa_tool_6e","output":"redacted-by-litellm","usage":465}]
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:25205/api/public/observations?limit=100" | grep -oE "$MARK|$INS|$TOOL" | sort | uniq -c
+   2 pmb3c021f8b98bdeaa
+   2 qa_tool_6e6a4177
+
+$ grep -h "\"$ALIAS\"" $CB_EVENTS | jq -c "{event, model_group, is_silent_experiment, prompt_tokens, response_cost, slo_messages: .slo_messages[0:60], prompt_marks}"
+{"event":"success","model_group":"msg-shadow","is_silent_experiment":true,"prompt_tokens":430,"response_cost":0.0000625,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]","prompt_marks":["pmb3c021f8b98bdeaa"]}
+{"event":"success","model_group":"msg-primary","is_silent_experiment":null,"prompt_tokens":430,"response_cost":0.00006049999999999999,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]","prompt_marks":["pmb3c021f8b98bdeaa"]}
+
+CALL_ID=b0861cd4-39cb-45b4-8cc7-d9f57050c446 MARK=pm4045c2ffda695f9d INS=pmb3c021f8b98bdeaa TOOL=qa_tool_6e6a4177
