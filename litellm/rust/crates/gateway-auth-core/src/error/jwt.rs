@@ -167,6 +167,10 @@ pub enum TokenError {
     AudienceRequired,
     #[error("audience must be provided for an issuer with spiffe_trust_domain")]
     SvidAudienceRequired,
+    #[error(
+        "Issuer (iss) matches no configured SPIFFE issuer, so its SPIFFE ID (sub) cannot be trusted"
+    )]
+    SpiffeIssuerNotMatched,
 }
 
 /// Why the selected JWK cannot check the token's signature (`PyJWK` and `prepare_key`).

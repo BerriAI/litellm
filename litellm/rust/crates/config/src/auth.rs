@@ -231,6 +231,24 @@ fn trust_domain_name<'de, D: Deserializer<'de>>(
     }
 }
 
+/// `JWTIssuerConfig.validate_spiffe_issuer`: without an audience check, a JWT-SVID minted for any other service
+/// would be accepted here.
+fn trustworthy_issuers<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Box<[JwtIssuerConfig]>>, D::Error> {
+    let issuers = Option::<Box<[JwtIssuerConfig]>>::deserialize(deserializer)?;
+    if issuers
+        .iter()
+        .flatten()
+        .any(|issuer| issuer.spiffe_trust_domain.is_some() && issuer.disable_audience_validation)
+    {
+        return Err(D::Error::custom(
+            "spiffe_trust_domain needs audience validation",
+        ));
+    }
+    Ok(issuers)
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentIdentityProvider {
@@ -291,6 +309,7 @@ pub struct JwtAuthSettings {
     pub routing_overrides: Option<Box<[JwtRoutingOverride]>>,
     pub team_claim_fallback: bool,
     pub fallback_to_db_teams: bool,
+    #[serde(deserialize_with = "trustworthy_issuers")]
     pub issuers: Option<Box<[JwtIssuerConfig]>>,
     #[serde(flatten)]
     #[redact(with = "[REDACTED]")]
@@ -435,7 +454,7 @@ mod tests {
     use rstest::rstest;
     use serde_json::json;
 
-    use super::JwtIssuerConfig;
+    use super::{JwtAuthSettings, JwtIssuerConfig};
 
     fn trust_domain(value: serde_json::Value) -> Result<Option<String>, String> {
         serde_json::from_value::<JwtIssuerConfig>(
@@ -469,6 +488,33 @@ mod tests {
         let error = trust_domain(json!(name)).unwrap_err();
         assert!(
             error.contains("spiffe_trust_domain must be a lowercase SPIFFE trust domain name"),
+            "{error}"
+        );
+    }
+
+    fn load_issuers(issuer: serde_json::Value) -> Result<usize, String> {
+        serde_json::from_value::<JwtAuthSettings>(json!({"issuers": [issuer]}))
+            .map(|settings| settings.issuers.map_or(0, |issuers| issuers.len()))
+            .map_err(|error| error.to_string())
+    }
+
+    #[rstest]
+    #[case::spiffe_with_audience(json!({"issuer": "i", "spiffe_trust_domain": "example.org", "audience": "litellm"}))]
+    #[case::plain_jwt_without_audience_validation(json!({"issuer": "i", "disable_audience_validation": true}))]
+    fn an_issuer_that_validates_what_it_must_loads(#[case] issuer: serde_json::Value) {
+        assert_eq!(load_issuers(issuer), Ok(1));
+    }
+
+    #[rstest]
+    fn a_spiffe_issuer_with_audience_validation_off_fails_to_load() {
+        let error = load_issuers(json!({
+            "issuer": "i",
+            "spiffe_trust_domain": "example.org",
+            "disable_audience_validation": true,
+        }))
+        .unwrap_err();
+        assert!(
+            error.contains("spiffe_trust_domain needs audience validation"),
             "{error}"
         );
     }
