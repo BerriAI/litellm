@@ -1,10 +1,13 @@
 import json
+import logging
+from typing import Final
 
 import httpx
 import pytest
 import respx
 from fastapi import HTTPException
 
+from litellm._logging import verbose_proxy_logger
 from litellm.proxy.guardrails.guardrail_hooks.aporia_ai.aporia_ai import AporiaGuardrail
 
 pytestmark = pytest.mark.usefixtures("httpx_transport")
@@ -108,19 +111,54 @@ async def test_guardrail_reads_its_key_and_base_from_the_environment(
 
 
 @pytest.mark.asyncio
-async def test_guardrail_prefers_the_documented_env_names_over_the_legacy_ones(
+async def test_guardrail_keeps_using_the_legacy_env_names_when_both_spellings_are_set(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:
-    monkeypatch.setenv("APORIA_API_KEY", "documented-key")
-    monkeypatch.setenv("APORIA_API_BASE", _API_BASE)
+    monkeypatch.setenv("APORIA_API_KEY", "stale-documented-key")
+    monkeypatch.setenv("APORIA_API_BASE", "https://stale.example.test/project-0")
     monkeypatch.setenv("APORIO_API_KEY", "legacy-key")
-    monkeypatch.setenv("APORIO_API_BASE", "https://legacy.example.test/project-1")
+    monkeypatch.setenv("APORIO_API_BASE", _API_BASE)
     route = respx_mock.post(f"{_API_BASE}/validate").respond(json={"action": "passthrough"})
 
     guardrail = AporiaGuardrail(guardrail_name="aporia-guard", event_hook="during_call", default_on=True)
     await guardrail.make_aporia_api_request(request_data={}, new_messages=[_USER_MESSAGE])
 
-    assert route.calls.last.request.headers["X-APORIA-API-KEY"] == "documented-key"
+    assert route.calls.last.request.headers["X-APORIA-API-KEY"] == "legacy-key"
+
+
+@pytest.mark.parametrize(
+    ("prefix", "expected_renames"),
+    [
+        pytest.param("APORIA", (), id="documented-name"),
+        pytest.param(
+            "APORIO",
+            (("APORIO_API_KEY", "APORIA_API_KEY"), ("APORIO_API_BASE", "APORIA_API_BASE")),
+            id="legacy-misspelled-name",
+        ),
+    ],
+)
+def test_guardrail_warns_to_rename_only_the_legacy_env_names_it_reads(
+    prefix: str,
+    expected_renames: tuple[tuple[str, str], ...],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    for name in _ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(f"{prefix}_API_KEY", "env-key")
+    monkeypatch.setenv(f"{prefix}_API_BASE", _API_BASE)
+
+    verbose_proxy_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
+            AporiaGuardrail(guardrail_name="aporia-guard", event_hook="during_call", default_on=True)
+    finally:
+        verbose_proxy_logger.removeHandler(caplog.handler)
+
+    warnings: Final = frozenset(record.getMessage() for record in caplog.records if record.levelno == logging.WARNING)
+    assert len(warnings) == len(expected_renames)
+    for legacy_name, documented_name in expected_renames:
+        assert any(legacy_name in warning and documented_name in warning for warning in warnings)
 
 
 def test_guardrail_without_a_key_names_the_documented_env_var(monkeypatch: pytest.MonkeyPatch) -> None:

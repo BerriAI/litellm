@@ -42,7 +42,16 @@ if TYPE_CHECKING:
 
 
 def _env_with_legacy_name(name: str, legacy_name: str) -> str:
-    value: Final = os.environ.get(name) or os.environ.get(legacy_name)
+    legacy_value: Final = os.environ.get(legacy_name)
+    if legacy_value is not None:
+        verbose_proxy_logger.warning(
+            "%s is a deprecated misspelling of %s and is used instead of it while set. Rename it to %s.",
+            legacy_name,
+            name,
+            name,
+        )
+        return legacy_value
+    value: Final = os.environ.get(name)
     if value is None:
         raise KeyError(name)
     return value
