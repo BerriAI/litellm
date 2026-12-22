@@ -202,9 +202,9 @@ def _azure_image_generation() -> object:
 
 
 @pytest.mark.parametrize(
-    "call",
+    ("call", "carries_provider_body"),
     [
-        pytest.param(_azure_image_generation, id="image_generation"),
+        pytest.param(_azure_image_generation, False, id="image_generation"),
         pytest.param(
             lambda: asyncio.run(
                 litellm.aimage_generation(
@@ -215,6 +215,7 @@ def _azure_image_generation() -> object:
                     api_version=_AZURE_API_VERSION,
                 )
             ),
+            True,
             id="aimage_generation",
         ),
         pytest.param(
@@ -226,6 +227,7 @@ def _azure_image_generation() -> object:
                 api_key="azure-test-key",
                 api_version=_AZURE_API_VERSION,
             ),
+            True,
             id="image_edit",
         ),
         pytest.param(
@@ -239,12 +241,13 @@ def _azure_image_generation() -> object:
                     api_version=_AZURE_API_VERSION,
                 )
             ),
+            True,
             id="aimage_edit",
         ),
     ],
 )
 def test_azure_moderation_blocked_image_rejection_is_a_content_policy_violation(
-    call: Callable[[], object], provider_upstream: respx.MockRouter
+    call: Callable[[], object], carries_provider_body: bool, provider_upstream: respx.MockRouter
 ) -> None:
     upstream: Final = provider_upstream.route().mock(
         return_value=httpx.Response(400, json=_AZURE_MODERATION_BLOCKED_BODY)
@@ -256,10 +259,57 @@ def test_azure_moderation_blocked_image_rejection_is_a_content_policy_violation(
     assert caught.value.llm_provider == "azure"
     upstream_error: Final = _AZURE_MODERATION_BLOCKED_BODY["error"]
     assert caught.value.code in (None, upstream_error["code"])
-    assert relayed_provider_specific_fields(caught.value) in (
-        None,
-        {"code": upstream_error["code"], "moderation_details": upstream_error["moderation_details"]},
+    upstream_fields: Final = {
+        "code": upstream_error["code"],
+        "moderation_details": upstream_error["moderation_details"],
+    }
+    relayed: Final = relayed_provider_specific_fields(caught.value)
+    assert relayed == upstream_fields or (relayed is None and not carries_provider_body)
+
+
+def test_azure_image_rejection_with_content_filter_details_keeps_them_when_it_is_also_moderation_blocked() -> None:
+    upstream_error: Final = {
+        **_AZURE_MODERATION_BLOCKED_BODY["error"],
+        "inner_error": {
+            "code": "ResponsibleAIPolicyViolation",
+            "content_filter_results": {"sexual": {"filtered": True}},
+        },
+    }
+    request: Final = httpx.Request("POST", f"{_AZURE_API_BASE}/openai/deployments/gpt-image-2/images/generations")
+    original: Final = openai.BadRequestError(
+        "Error code: 400",
+        response=httpx.Response(400, request=request, json={"error": upstream_error}),
+        body=upstream_error,
     )
+    with pytest.raises(litellm.ContentPolicyViolationError) as caught:
+        exception_type(
+            model="gpt-image-2",
+            original_exception=original,
+            custom_llm_provider="azure",
+            completion_kwargs={},
+            extra_kwargs=_image_request_kwargs(),
+        )
+    assert (caught.value.provider_specific_fields or {}).get("inner_error") == upstream_error["inner_error"]
+
+
+# Body shape from a live Azure OpenAI gpt-image-1-mini repro (api-version 2025-04-01-preview) on 2026-12-15
+_AZURE_INVALID_SIZE_BODY: Final = {
+    "error": {
+        "message": "Invalid size '17x17'. Supported sizes are 1024x1024, 1024x1536, 1536x1024, and auto.",
+        "type": "image_generation_user_error",
+        "param": "size",
+        "code": "invalid_value",
+    }
+}
+
+
+def test_azure_image_rejection_with_another_code_stays_a_bad_request(provider_upstream: respx.MockRouter) -> None:
+    upstream: Final = provider_upstream.route().mock(return_value=httpx.Response(400, json=_AZURE_INVALID_SIZE_BODY))
+    with pytest.raises(litellm.BadRequestError) as caught:
+        _azure_image_generation()
+    assert upstream.called
+    assert not isinstance(caught.value, litellm.ContentPolicyViolationError)
+    assert caught.value.status_code == 400
 
 
 @pytest.mark.parametrize(

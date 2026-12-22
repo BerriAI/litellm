@@ -65,7 +65,7 @@ _AZURE: Final = _Provider(
     route_prefix="/openai/deployments/{deployment}",
     query=f"?api-version={_AZURE_API_VERSION}",
 )
-_PROVIDERS: Final = pytest.mark.parametrize("provider", [_OPENAI, _AZURE], ids=["openai", "azure"])
+_PROVIDERS: Final = pytest.mark.parametrize("vendor", [_OPENAI, _AZURE], ids=["openai", "azure"])
 
 
 def _blocked_then_image_for(provider: _Provider) -> Callable[[Request], Reply]:
@@ -78,12 +78,10 @@ def _blocked_then_image_for(provider: _Provider) -> Callable[[Request], Reply]:
 
 
 @_PROVIDERS
-def test_moderation_blocked_image_prompt_triggers_content_policy_fallback(
-    gateway: Gateway, provider: _Provider
-) -> None:
-    with wire_server(_blocked_then_image_for(provider)) as wire, gateway.scenario() as scenario:
-        blocked: Final = scenario.model(model=provider.model, api_base=f"{wire.url}/blocked", **provider.parameters)
-        fallback: Final = scenario.model(model=provider.model, api_base=f"{wire.url}/fallback", **provider.parameters)
+def test_moderation_blocked_image_prompt_triggers_content_policy_fallback(gateway: Gateway, vendor: _Provider) -> None:
+    with wire_server(_blocked_then_image_for(vendor)) as wire, gateway.scenario() as scenario:
+        blocked: Final = scenario.model(model=vendor.model, api_base=f"{wire.url}/blocked", **vendor.parameters)
+        fallback: Final = scenario.model(model=vendor.model, api_base=f"{wire.url}/fallback", **vendor.parameters)
         response: Final = gateway.request(
             "POST",
             "/v1/images/generations",
@@ -96,8 +94,8 @@ def test_moderation_blocked_image_prompt_triggers_content_policy_fallback(
         assert response.status_code == 200, response.text
         assert response.json()["data"][0]["b64_json"] == _FALLBACK_IMAGE
         assert [request.target for request in wire.drain()] == [
-            provider.target("blocked", provider.model, "images/generations"),
-            provider.target("fallback", provider.model, "images/generations"),
+            vendor.target("blocked", vendor.model, "images/generations"),
+            vendor.target("fallback", vendor.model, "images/generations"),
         ]
 
 
@@ -109,17 +107,17 @@ def _provider_error_fields(body: Mapping[str, JsonValue]) -> Mapping[str, JsonVa
 
 @_PROVIDERS
 def test_moderation_blocked_image_prompt_without_a_fallback_keeps_the_provider_error_fields(
-    gateway: Gateway, provider: _Provider
+    gateway: Gateway, vendor: _Provider
 ) -> None:
-    with wire_server(_blocked_then_image_for(provider)) as wire, gateway.scenario() as scenario:
-        blocked: Final = scenario.model(model=provider.model, api_base=f"{wire.url}/blocked", **provider.parameters)
+    with wire_server(_blocked_then_image_for(vendor)) as wire, gateway.scenario() as scenario:
+        blocked: Final = scenario.model(model=vendor.model, api_base=f"{wire.url}/blocked", **vendor.parameters)
         response: Final = gateway.request(
             "POST", "/v1/images/generations", {"model": blocked, "prompt": "a transparent lighthouse at dawn"}
         )
         assert response.status_code == 400, response.text
-        assert response.json()["error"]["provider_specific_fields"] == _provider_error_fields(provider.blocked_body)
+        assert response.json()["error"]["provider_specific_fields"] == _provider_error_fields(vendor.blocked_body)
         assert [request.target for request in wire.drain()] == [
-            provider.target("blocked", provider.model, "images/generations")
+            vendor.target("blocked", vendor.model, "images/generations")
         ]
 
 
@@ -155,10 +153,10 @@ _PNG: Final = (
 
 
 @_PROVIDERS
-def test_moderation_blocked_image_edit_triggers_content_policy_fallback(gateway: Gateway, provider: _Provider) -> None:
-    with wire_server(_blocked_then_image_for(provider)) as wire, gateway.scenario() as scenario:
-        blocked: Final = scenario.model(model=provider.model, api_base=f"{wire.url}/blocked", **provider.parameters)
-        fallback: Final = scenario.model(model=provider.model, api_base=f"{wire.url}/fallback", **provider.parameters)
+def test_moderation_blocked_image_edit_triggers_content_policy_fallback(gateway: Gateway, vendor: _Provider) -> None:
+    with wire_server(_blocked_then_image_for(vendor)) as wire, gateway.scenario() as scenario:
+        blocked: Final = scenario.model(model=vendor.model, api_base=f"{wire.url}/blocked", **vendor.parameters)
+        fallback: Final = scenario.model(model=vendor.model, api_base=f"{wire.url}/fallback", **vendor.parameters)
         key: Final = scenario.key(router_settings={"content_policy_fallbacks": [{blocked: [fallback]}]})
         response: Final = gateway.request_multipart(
             "/v1/images/edits",
@@ -169,23 +167,19 @@ def test_moderation_blocked_image_edit_triggers_content_policy_fallback(gateway:
         assert response.status_code == 200, response.text
         assert response.json()["data"][0]["b64_json"] == _FALLBACK_IMAGE
         assert [request.target for request in wire.drain()] == [
-            provider.target("blocked", provider.model, "images/edits"),
-            provider.target("fallback", provider.model, "images/edits"),
+            vendor.target("blocked", vendor.model, "images/edits"),
+            vendor.target("fallback", vendor.model, "images/edits"),
         ]
 
 
 @_PROVIDERS
-def test_moderation_blocked_chat_stays_a_bad_request(gateway: Gateway, provider: _Provider) -> None:
+def test_moderation_blocked_chat_stays_a_bad_request(gateway: Gateway, vendor: _Provider) -> None:
     def respond(request: Request) -> Reply:
-        return Reply(status=400, body=json.dumps(provider.blocked_body).encode())
+        return Reply(status=400, body=json.dumps(vendor.blocked_body).encode())
 
     with wire_server(respond) as wire, gateway.scenario() as scenario:
-        blocked: Final = scenario.model(
-            model=provider.chat_model, api_base=f"{wire.url}/blocked", **provider.parameters
-        )
-        fallback: Final = scenario.model(
-            model=provider.chat_model, api_base=f"{wire.url}/fallback", **provider.parameters
-        )
+        blocked: Final = scenario.model(model=vendor.chat_model, api_base=f"{wire.url}/blocked", **vendor.parameters)
+        fallback: Final = scenario.model(model=vendor.chat_model, api_base=f"{wire.url}/fallback", **vendor.parameters)
         response: Final = gateway.request(
             "POST",
             "/v1/chat/completions",
@@ -197,7 +191,7 @@ def test_moderation_blocked_chat_stays_a_bad_request(gateway: Gateway, provider:
         )
         assert response.status_code == 400, response.text
         assert [request.target for request in wire.drain()] == [
-            provider.target("blocked", provider.chat_model, "chat/completions")
+            vendor.target("blocked", vendor.chat_model, "chat/completions")
         ]
 
 
