@@ -1786,3 +1786,45 @@ def test_ollama_chat_stream_raises_the_error_ollama_sent_in_a_chunk(respx_mock: 
     assert raised.value.status_code == 500
     assert ollama_error in str(raised.value)
     assert "KeyError" not in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("pieces", "reasoning", "answer"),
+    [
+        (("<think>", "why", " not", "</think>", "It is ", "42"), "why not", "It is 42"),
+        (("<think>why", " not</think>It is 42"), "why not", "It is 42"),
+        (("<think>why not</think>It is 42",), "why not", "It is 42"),
+        (("Write <think>", " to open a thought"), "", "Write <think> to open a thought"),
+    ],
+)
+def test_ollama_chat_stream_splits_think_tags_the_way_the_unary_response_does(
+    respx_mock: respx.MockRouter, pieces: tuple[str, ...], reasoning: str, answer: str
+) -> None:
+    def line(content: str, done: bool) -> dict[str, object]:
+        return {"model": "deepseek-r1", "message": {"role": "assistant", "content": content}, "done": done}
+
+    respx_mock.post("http://ollama.test:11434/api/chat").mock(
+        side_effect=[
+            httpx.Response(200, json=line("".join(pieces), True)),
+            httpx.Response(
+                200,
+                text="".join(json.dumps(line(piece, False)) + "\n" for piece in pieces) + json.dumps(line("", True)),
+                headers={"Content-Type": "application/x-ndjson"},
+            ),
+        ]
+    )
+
+    def call(stream: bool) -> object:
+        return litellm.completion(
+            model="ollama_chat/deepseek-r1",
+            messages=[{"role": "user", "content": "why?"}],
+            api_base="http://ollama.test:11434",
+            stream=stream,
+        )
+
+    unary: Final = call(stream=False).choices[0].message
+    deltas: Final = [chunk.choices[0].delta for chunk in call(stream=True)]
+
+    assert (getattr(unary, "reasoning_content", None) or "", unary.content) == (reasoning, answer)
+    assert "".join(getattr(delta, "reasoning_content", None) or "" for delta in deltas) == reasoning
+    assert "".join(delta.content or "" for delta in deltas) == answer

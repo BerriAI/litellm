@@ -600,6 +600,8 @@ def _raise_error_sent_in_chunk(chunk: Mapping[str, object]) -> None:
 class OllamaChatCompletionResponseIterator(BaseModelResponseIterator):
     started_reasoning_content: bool = False
     finished_reasoning_content: bool = False
+    inside_think_tag: bool = False
+    seen_answer_content: bool = False
     seen_tool_calls: bool = False
     _next_tool_call_index: int = 0
 
@@ -611,6 +613,21 @@ class OllamaChatCompletionResponseIterator(BaseModelResponseIterator):
             return True
         except Exception:
             return False
+
+    def _split_think_tag(self, message_content: str) -> tuple[str | None, str | None]:
+        opens_thought: Final = not self.seen_answer_content and message_content.lstrip().startswith("<think>")
+        if opens_thought:
+            self.started_reasoning_content = True
+        if not opens_thought and not self.inside_think_tag:
+            self.finished_reasoning_content = self.started_reasoning_content
+            self.seen_answer_content = self.seen_answer_content or bool(message_content.strip())
+            return None, message_content
+        text: Final = message_content.replace("<think>", "", 1) if opens_thought else message_content
+        thought, closing_tag, answer = text.partition("</think>")
+        self.inside_think_tag = not closing_tag
+        self.finished_reasoning_content = bool(closing_tag)
+        self.seen_answer_content = bool(answer.strip())
+        return thought or None, answer or None
 
     def chunk_parser(self, chunk: dict) -> ModelResponseStream:
         _raise_error_sent_in_chunk(cast("Mapping[str, object]", chunk))  # cast-ok: a decoded JSON object
@@ -665,23 +682,10 @@ class OllamaChatCompletionResponseIterator(BaseModelResponseIterator):
                 reasoning_content = chunk["message"].get("thinking")
                 self.started_reasoning_content = True
             if chunk["message"].get("content"):
-                if self.started_reasoning_content and not self.finished_reasoning_content:
-                    self.finished_reasoning_content = True
-
-                message_content = chunk["message"].get("content")
-                if "<think>" in message_content:
-                    message_content = message_content.replace("<think>", "")
-
-                    self.started_reasoning_content = True
-
-                if "</think>" in message_content and self.started_reasoning_content:
-                    message_content = message_content.replace("</think>", "")
-                    self.finished_reasoning_content = True
-
-                if self.started_reasoning_content and not self.finished_reasoning_content:
-                    reasoning_content = message_content
-                else:
-                    content = message_content
+                thought, content = self._split_think_tag(
+                    cast(str, chunk["message"]["content"])  # cast-ok: Ollama sends message content as a string
+                )
+                reasoning_content = thought or reasoning_content
 
             delta: Final = Delta(
                 content=content,
