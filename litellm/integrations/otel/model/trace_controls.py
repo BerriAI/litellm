@@ -59,8 +59,9 @@ def caller_trace_controls(
         return any(_is_set(value) for value in (from_header, *(body.get(control) for body in bodies)))
 
     caller_tags: Final = next((tags for body in bodies if (tags := _str_items(body.get("tags")))), ())
+    # litellm_metadata, when present, holds the proxy's own values, so the caller's metadata must not override them
     default_tags: Final = (
-        default_langfuse_tags(kwargs, {**model_metadata, **user_metadata}, completed=langfuse_defaults == "completed")
+        default_langfuse_tags(kwargs, {**user_metadata, **model_metadata}, completed=langfuse_defaults == "completed")
         if langfuse_defaults is not None
         else ()
     )

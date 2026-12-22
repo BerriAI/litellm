@@ -810,6 +810,24 @@ def test_langfuse_default_tags_are_added_to_the_request_and_generation(
     assert tuple(generation_attrs["langfuse.trace.tags"]) == (*request_tags, f"cache_hit:{cache_hit}")
 
 
+def test_caller_metadata_cannot_override_proxy_values_in_langfuse_default_tags(monkeypatch):
+    monkeypatch.setattr(litellm, "langfuse_default_tags", ["model_group", "environment"])
+    logger, exporter = _logger(capture="no_content")
+
+    # Routes such as /v1/messages keep the caller's metadata in "metadata" and the proxy's in "litellm_metadata"
+    root_attrs, generation_attrs = _run_named_request(
+        logger,
+        exporter,
+        {
+            "metadata": {"model_group": "spoofed", "environment": "prod"},
+            "litellm_metadata": {"model_group": "real-group"},
+        },
+    )
+
+    for attrs in (root_attrs, generation_attrs):
+        assert tuple(attrs["langfuse.trace.tags"]) == ("model_group:real-group", "environment:prod")
+
+
 def test_langfuse_user_and_session_headers_beat_body_metadata_on_both_spans():
     logger, exporter = _logger()
 
