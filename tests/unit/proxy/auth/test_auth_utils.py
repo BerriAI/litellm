@@ -28,6 +28,7 @@ from litellm.proxy.auth.auth_utils import (
     is_authentication_failure,
     refusals_fail_authentication,
     _allow_model_level_clientside_configurable_parameters,
+    _check_valid_ip,
     _get_customer_id_from_standard_headers,
     abbreviate_api_key,
     check_complete_credentials,
@@ -99,6 +100,24 @@ def test_key_ip_allowlist_enforces_the_resolved_address(
         with pytest.raises(HTTPException) as denial:
             enforce_key_ip_allowlist(allowlist, request, use_xff)
         assert denial.value.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "allowlist,peer,permitted",
+    [
+        (["192.0.2.7"], "192.0.2.7", True),
+        (["192.0.2.7"], "::ffff:192.0.2.7", True),
+        (["192.0.2.0/24"], "192.0.2.7", True),
+        (["192.0.2.0/24"], "192.0.3.7", False),
+        (["2001:db8::/32"], "2001:db8::7", True),
+    ],
+)
+def test_general_allowed_ips_matches_like_the_key_allowlist(
+    allowlist: list[str], peer: str, permitted: bool
+) -> None:
+    request: Final = Request({"type": "http", "client": (peer, 8000), "headers": []})
+
+    assert _check_valid_ip(allowlist, request) == (permitted, peer)
 
 
 @pytest.mark.parametrize(

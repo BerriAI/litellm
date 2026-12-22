@@ -232,6 +232,17 @@ def parse_key_ip_network(entry: str) -> IPv4Network | IPv6Network:
     return network
 
 
+def _client_ip_is_allowed(client_ip: str | None, allowed_ips: Sequence[str]) -> bool:
+    try:
+        address: Final = ip_address(client_ip or "")
+        mapped: Final = address.ipv4_mapped if isinstance(address, IPv6Address) else None
+        client_address: Final = mapped if mapped is not None else address
+        networks: Final = tuple(parse_key_ip_network(entry) for entry in allowed_ips)
+    except ValueError:
+        return False
+    return any(client_address in network for network in networks)
+
+
 def enforce_key_ip_allowlist(
     allowed_ips: Sequence[str] | None,
     request: Request,
@@ -241,15 +252,8 @@ def enforce_key_ip_allowlist(
         return
 
     client_ip: Final = get_request_ip_address(request, use_x_forwarded_for)
-    try:
-        address: Final = ip_address(client_ip or "")
-        mapped: Final = address.ipv4_mapped if isinstance(address, IPv6Address) else None
-        client_address: Final = mapped if mapped is not None else address
-        networks: Final = tuple(parse_key_ip_network(entry) for entry in allowed_ips)
-        if any(client_address in network for network in networks):
-            return
-    except ValueError:
-        pass
+    if _client_ip_is_allowed(client_ip, allowed_ips):
+        return
     raise HTTPException(status.HTTP_403_FORBIDDEN, "Client IP is not allowed for this virtual key")
 
 
@@ -276,8 +280,7 @@ def _check_valid_ip(
     # if general_settings.get("use_x_forwarded_for") is True then use x-forwarded-for
     client_ip: Final = get_request_ip_address(request=request, use_x_forwarded_for=use_x_forwarded_for)
 
-    # Check if IP address is allowed
-    if client_ip not in allowed_ips:
+    if not _client_ip_is_allowed(client_ip, allowed_ips):
         return False, client_ip
 
     return True, client_ip
