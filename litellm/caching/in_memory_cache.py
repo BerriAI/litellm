@@ -8,6 +8,7 @@ Has 4 methods:
     - async_get_cache
 """
 
+import dataclasses
 import heapq
 import json
 import sys
@@ -30,11 +31,19 @@ DEFAULT_MAX_SIZE_IN_MEMORY: Final = 200
 _UNTYPED_VALUE: Final = TypeAdapter(object)
 
 
+def _json_default(value: object) -> object:
+    if isinstance(value, (bytes, bytearray)):
+        return "0" * len(value)
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {field.name: getattr(value, field.name) for field in dataclasses.fields(value)}
+    return str(value)
+
+
 def _serialize(value: object) -> str:
     try:
         if isinstance(value, BaseModel):
             return value.model_dump_json(warnings=False)
-        return json.dumps(value, default=str)
+        return json.dumps(value, default=_json_default)
     except (TypeError, ValueError):
         return repr(value)
 
@@ -189,12 +198,12 @@ class InMemoryCache(BaseCache):
         with self._write_lock:
             if kwargs.get("preserve_newer_response") is True and self._has_newer_response(key, value):
                 return
+            if not self.check_value_size(_UNTYPED_VALUE.validate_python(value)):
+                return
             # Always prune expired/outdated heap roots before inserting.
             # This keeps expiration_heap bounded even when the live cache stays
             # below max_size_in_memory and keys are reinserted after TTL expiry.
             self.evict_cache(incoming_key=key)
-            if not self.check_value_size(_UNTYPED_VALUE.validate_python(value)):
-                return
 
             self.cache_dict[key] = value
             if kwargs.get("replace_ttl") is True or self.allow_ttl_override(key):

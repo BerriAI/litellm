@@ -37,7 +37,7 @@ ARCHIVE_CACHE_TTL_SECONDS: Final = 3600
 _ARCHIVE_CACHE: Final = InMemoryCache(
     max_size_in_memory=MAX_CACHED_ARCHIVES,
     default_ttl=ARCHIVE_CACHE_TTL_SECONDS,
-    max_size_per_item=MAX_CACHED_ARCHIVE_BYTES // 1024,
+    max_size_per_item=MAX_CACHED_ARCHIVE_BYTES // 1024 + 1,
 )
 
 _NON_SLUG_PATTERN: Final = re.compile(r"[^a-z0-9]+")

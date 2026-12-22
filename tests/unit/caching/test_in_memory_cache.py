@@ -4,7 +4,8 @@ import random
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
 from typing import Final
 from unittest.mock import MagicMock, patch
@@ -126,15 +127,44 @@ def test_in_memory_cache_max_size_per_item():
     ],
     ids=["dict", "list", "non_json_keys"],
 )
-def test_in_memory_cache_max_size_per_item_counts_container_contents(wrap):
-    in_memory_cache = InMemoryCache(max_size_per_item=1)
-    oversized, small = wrap("a" * 5000), wrap("ok")
+def test_in_memory_cache_max_size_per_item_counts_container_contents(wrap: Callable[[str], object]) -> None:
+    in_memory_cache: Final = InMemoryCache(max_size_per_item=1)
+    oversized: Final = wrap("a" * 5000)
+    small: Final = wrap("ok")
 
     in_memory_cache.set_cache(key="oversized", value=oversized)
     in_memory_cache.set_cache(key="small", value=small)
 
     assert in_memory_cache.get_cache(key="oversized") is None
     assert in_memory_cache.get_cache(key="small") == small
+
+
+def test_in_memory_cache_oversized_write_does_not_evict_existing_entries() -> None:
+    in_memory_cache: Final = InMemoryCache(max_size_in_memory=1, max_size_per_item=1)
+    in_memory_cache.set_cache(key="kept", value={"response": "ok"})
+
+    in_memory_cache.set_cache(key="oversized", value={"response": "a" * 5000})
+
+    assert in_memory_cache.get_cache(key="kept") == {"response": "ok"}
+    assert in_memory_cache.get_cache(key="oversized") is None
+
+
+@dataclass(frozen=True, slots=True)
+class _BinaryAsset:
+    content: bytes
+    media_type: str
+
+
+def test_in_memory_cache_max_size_per_item_counts_dataclass_bytes_at_raw_length() -> None:
+    in_memory_cache: Final = InMemoryCache(max_size_per_item=2)
+    within_limit: Final = _BinaryAsset(content=bytes([0xFF]) * 1024, media_type="image/png")
+    oversized: Final = _BinaryAsset(content=bytes([0xFF]) * 4096, media_type="image/png")
+
+    in_memory_cache.set_cache(key="within_limit", value=within_limit)
+    in_memory_cache.set_cache(key="oversized", value=oversized)
+
+    assert in_memory_cache.get_cache(key="within_limit") == within_limit
+    assert in_memory_cache.get_cache(key="oversized") is None
 
 
 def test_in_memory_cache_ttl():
