@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import sys
+import threading
 import time
 import traceback
 import types
@@ -11509,3 +11510,63 @@ def test_anthropic_messages_pt_sends_a_search_result_back_in_the_later_turn_that
         [("server_tool_use", "srvtoolu_late"), ("tool_use", "toolu_one")],
         second_assistant_turn,
     ], "a result is replayed only in answer to a server_tool_use an earlier turn left unanswered"
+
+
+async def test_a_slow_image_url_in_a_converse_tool_result_does_not_block_other_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    image_url: Final = f"https://images.example/{uuid.uuid4()}.png"
+    download_started: Final = threading.Event()
+    other_request_ran: Final = threading.Event()
+
+    def _image_that_waits_for_another_request(_request: httpx.Request) -> httpx.Response:
+        download_started.set()
+        assert other_request_ran.wait(timeout=5), "the event loop was blocked while the image was downloading"
+        return httpx.Response(200, content=b"png-bytes", headers={"content-type": "image/png"})
+
+    async def _other_request() -> None:
+        while not download_started.is_set():
+            await asyncio.sleep(0.01)
+        other_request_ran.set()
+
+    with respx.mock:
+        respx.get(image_url).mock(side_effect=_image_that_waits_for_another_request)
+        converse: Final = respx.post(url__regex=r"https://bedrock-runtime\..*/converse").respond(
+            json={
+                "output": {"message": {"role": "assistant", "content": [{"text": "a cat"}]}},
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+            }
+        )
+        other: Final = asyncio.create_task(_other_request())
+        await litellm.acompletion(
+            model="bedrock/converse/anthropic.claude-sonnet-4-5-20250929-v1:0",
+            messages=[
+                {"role": "user", "content": "What is in the screenshot?"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"id": "tooluse_1", "type": "function", "function": {"name": "screenshot", "arguments": "{}"}}
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "tooluse_1",
+                    "content": [{"type": "image_url", "image_url": {"url": image_url}}],
+                },
+            ],
+            tools=[{"type": "function", "function": {"name": "screenshot", "parameters": {"type": "object"}}}],
+            aws_access_key_id="unused",
+            aws_secret_access_key="unused",
+            aws_region_name="us-west-2",
+        )
+        await other
+
+    tool_result: Final = json.loads(converse.calls.last.request.content)["messages"][-1]["content"][0]["toolResult"]
+    assert tool_result["content"] == [
+        {"image": {"format": "png", "source": {"bytes": base64.b64encode(b"png-bytes").decode()}}}
+    ]

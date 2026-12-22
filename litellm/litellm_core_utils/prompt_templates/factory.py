@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import copy
 import hashlib
@@ -5402,6 +5403,17 @@ def _build_bedrock_tool_result_content_blocks(
     return [], False
 
 
+async def _convert_to_bedrock_tool_call_result_async(
+    message: ChatCompletionToolMessage | ChatCompletionFunctionMessage,
+    *,
+    drop_params: bool,
+) -> BedrockContentBlock:
+    content: Final[object] = message.get("content")
+    if isinstance(content, list) and any(message_field(part, "type") != "text" for part in content):
+        return await asyncio.to_thread(_convert_to_bedrock_tool_call_result, message, drop_params=drop_params)
+    return _convert_to_bedrock_tool_call_result(message, drop_params=drop_params)
+
+
 def _convert_to_bedrock_tool_call_result(
     message: ChatCompletionToolMessage | ChatCompletionFunctionMessage,
     drop_params: bool = False,
@@ -6249,7 +6261,9 @@ class BedrockConverseMessagesProcessor:
             tool_content: list[BedrockContentBlock] = []
             while msg_i < message_count and messages[msg_i]["role"] == "tool":
                 current_message = messages[msg_i]
-                tool_call_result = _convert_to_bedrock_tool_call_result(current_message, drop_params=drop_params)
+                tool_call_result = await _convert_to_bedrock_tool_call_result_async(
+                    current_message, drop_params=drop_params
+                )
                 tool_content.append(tool_call_result)
                 tool_content.extend(
                     _bedrock_tool_results_for_split_ids(
