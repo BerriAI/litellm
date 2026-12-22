@@ -67705,7 +67705,7 @@
     },
     "wandb/deepseek-ai/DeepSeek-V3.1": {
         "cache_read_input_token_cost": 2e-07,
-        "deprecation_date": "2027-01-11",
+        "deprecation_date": "2026-12-21",
         "deprecation_source": "https://docs.wandb.ai/inference/lifecycle",
         "supports_reasoning": true,
         "max_input_tokens": 128000,
