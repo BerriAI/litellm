@@ -468,7 +468,7 @@ class LangsmithLogger(CustomBatchLogger):
     async def _log_batch_on_langsmith(
         self,
         credentials: LangsmithCredentialsObject,
-        queue_objects: list[LangsmithQueueObject],
+        queue_objects: Sequence[LangsmithQueueObject],
     ):
         """
         Logs a batch of runs to Langsmith
