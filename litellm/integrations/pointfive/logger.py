@@ -12,12 +12,9 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Final
 
-from pydantic import TypeAdapter
-
 import litellm
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
-from litellm.integrations.custom_logger import cost_left_after_exported_failures
 from litellm.integrations.pointfive.payload import chunk_lines, encode_lines, serialize_records
 from litellm.integrations.pointfive.upload_client import PointFiveUploadClient, PointFiveUploadError
 from litellm.litellm_core_utils.redact_messages import (
@@ -30,7 +27,6 @@ from litellm.types.integrations.base_health_check import IntegrationHealthCheckS
 from litellm.types.integrations.pointfive import DEFAULT_API_URL, PointFiveInitParams, PointFiveUploadFailure
 
 _ENV_REFERENCE_PREFIX: Final = "os.environ/"
-_STANDARD_PAYLOAD: Final = TypeAdapter(Mapping[str, object])
 
 
 def _resolved_secret(value: str | None) -> str | None:
@@ -215,12 +211,9 @@ class PointFiveLogger(CustomBatchLogger):
         payload: Final = details.get("standard_logging_object")
         if not isinstance(payload, dict):
             return None
-        fields: Final = _STANDARD_PAYLOAD.validate_python(payload)
-        record: Final = redacted_standard_logging_payload(fields) if should_redact_message_logging(details) else fields
-        cost: Final = record.get("response_cost")
-        if not isinstance(cost, (int, float)):
-            return record
-        return {**record, "response_cost": cost_left_after_exported_failures(record.get("status"), kwargs, cost)}
+        if should_redact_message_logging(details):
+            return redacted_standard_logging_payload(payload)
+        return payload
 
     def _drop_overflow(self) -> None:
         """

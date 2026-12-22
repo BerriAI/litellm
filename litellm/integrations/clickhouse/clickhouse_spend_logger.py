@@ -21,7 +21,6 @@ from litellm.constants import ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY, USAGE_BA
 from litellm.integrations.clickhouse.clickhouse_batch_logger import ClickHouseBatchLogger
 from litellm.integrations.clickhouse.schema import SPEND_LOGS_TABLE
 from litellm.integrations.clickhouse.spend_log_types import SpendLogPayload, SpendLogRecord
-from litellm.integrations.custom_logger import cost_left_after_exported_failures
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.internal_call_metadata import logged_event_key
 from litellm.litellm_core_utils.llm_response_utils.get_headers import get_provider_request_id
@@ -178,9 +177,7 @@ def spend_log_row_from_payload(
     response_cost: Final = payload.get("response_cost")
     unknown_success_cost: Final[bool] = payload.get("status") == "success" and kwargs.get("response_cost") is None
     spend: Final = (
-        None
-        if unknown_success_cost or response_cost is None or not isfinite(response_cost)
-        else cost_left_after_exported_failures(payload.get("status"), kwargs, response_cost)
+        None if unknown_success_cost or response_cost is None or not isfinite(response_cost) else response_cost
     )
     litellm_params: Final = _METADATA_MAPPING.validate_python(kwargs.get("litellm_params") or {})
     request_metadata: Final = (

@@ -276,6 +276,7 @@ from litellm.types.utils import (
     AgenticLoopParams,
     CachingDetails,
     CallTypes,
+    CarriedSpend,
     CostBreakdown,
     CostPerToken,
     CustomPricingLiteLLMParams,
@@ -493,6 +494,133 @@ _LOGGING_OWNED_BILLING_FIELDS: Final = frozenset({"failed_attempts_billed_on_suc
 
 def _without_logging_owned_billing_fields(request_fields: Mapping[str, object]) -> Mapping[str, object]:
     return {key: value for key, value in request_fields.items() if key not in _LOGGING_OWNED_BILLING_FIELDS}
+
+
+_CONTINUED_PARTIAL_COST_KEY: Final = "mid_stream_partial_cost"
+_FAILURE_EVENT_HOOKS: Final = ("async_log_failure_event",)
+_SYNC_FAILURE_EVENT_HOOKS: Final = ("log_failure_event",)
+_FAILED_ATTEMPT_HOOKS: Final = ("async_log_failed_attempt", "async_log_failure_event")
+_STRING_FAILURE_LOGGERS: Final = frozenset({"lunary", "sentry", "langfuse", "traceloop", "logfire"})
+
+
+def _audience_key(callback: object) -> int | str:
+    return callback if isinstance(callback, str) else id(callback)
+
+
+def _hears_failure(callback: object, hooks: tuple[str, ...], reaches_v2: bool) -> bool:
+    match callback:
+        case str():
+            return callback in _STRING_FAILURE_LOGGERS
+        case CustomLoggerV2():
+            return reaches_v2 and callback.counts_failed_attempt_spend
+        case CustomLogger():
+            return any(subclass_overrides_hook(type(callback), hook) for hook in hooks)
+        case _:
+            return callable(callback)
+
+
+def _failure_audience(
+    callbacks: Iterable[object], hooks: tuple[str, ...], reaches_v2: bool = False
+) -> frozenset[int | str]:
+    """The loggers whose own failure hook a failure dispatched to these callbacks reaches."""
+    return frozenset(_audience_key(callback) for callback in callbacks if _hears_failure(callback, hooks, reaches_v2))
+
+
+def _failed_attempt_recipients(callbacks: Iterable[object], exception: BaseException) -> tuple[CustomLogger, ...]:
+    return tuple(
+        callback
+        for callback in callbacks
+        if isinstance(callback, CustomLogger) and callback.logs_failed_attempt(exception)
+    )
+
+
+def _breakdown_without_seen_cuts(breakdown: Mapping[str, object], seen_cost: float) -> Mapping[str, object]:
+    additional: Final = _METADATA_MAPPING.validate_python(breakdown.get("additional_costs") or {})
+    partial_cost: Final = additional.get(_CONTINUED_PARTIAL_COST_KEY)
+    total: Final = breakdown.get("total_cost")
+    return {
+        **breakdown,
+        **({"total_cost": total - seen_cost} if isinstance(total, int | float) else {}),
+        **(
+            {"additional_costs": {**additional, _CONTINUED_PARTIAL_COST_KEY: partial_cost - seen_cost}}
+            if isinstance(partial_cost, int | float)
+            else {}
+        ),
+    }
+
+
+def _payload_without_seen_cuts(
+    payload: Mapping[str, object], usage: Usage, seen_cost: float | None
+) -> dict[str, object]:  # mutable-ok: loggers take a dict
+    metadata: Final = payload.get("metadata")
+    breakdown: Final = payload.get("cost_breakdown")
+    cost: Final = payload.get("response_cost")
+    return {
+        **payload,
+        "prompt_tokens": usage.prompt_tokens,
+        "completion_tokens": usage.completion_tokens,
+        "total_tokens": usage.total_tokens,
+        **(
+            {"metadata": {**_METADATA_MAPPING.validate_python(metadata), "usage_object": usage.model_dump()}}
+            if isinstance(metadata, dict)
+            else {}
+        ),
+        **({"response_cost": cost - seen_cost} if seen_cost is not None and isinstance(cost, int | float) else {}),
+        **(
+            {"cost_breakdown": _breakdown_without_seen_cuts(_METADATA_MAPPING.validate_python(breakdown), seen_cost)}
+            if seen_cost is not None and isinstance(breakdown, dict)
+            else {}
+        ),
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class _ContinuedCuts:
+    """The cut Responses streams a fallback's success log bills on top of its own usage and the failed attempts it
+    owes. A logger whose failure hook already received a cut gets a success log without it."""
+
+    own_usage: Usage
+    cuts: tuple[CarriedSpend, ...]
+    owed: tuple[ServedRound, ...] = ()
+
+    def seen_by(self, logger_key: int | str) -> tuple[bool, ...]:
+        return tuple(logger_key in cut.failure_logged_by for cut in self.cuts)
+
+    def details_without(
+        self,
+        seen: tuple[bool, ...],
+        details: dict[str, object],  # mutable-ok: returned as is when no cut was seen
+    ) -> dict[str, object]:  # mutable-ok: loggers take a dict
+        if not any(seen):
+            return details
+        unseen: Final = tuple(cut.spend[0] for cut, was_seen in zip(self.cuts, seen, strict=True) if not was_seen)
+        seen_cost: Final = sum((cut.spend[1] for cut, was_seen in zip(self.cuts, seen, strict=True) if was_seen), 0.0)
+        usage: Final = BaseTokenUsageProcessor.combine_usage_objects(
+            usage_objects=[self.own_usage, *unseen, *(attempt_usage for attempt_usage, _ in self.owed)]
+        )
+        cost: Final = details.get("response_cost")
+        cost_billed: Final = isinstance(cost, int | float)
+        payload: Final = details.get("standard_logging_object")
+        return {
+            **details,
+            "combined_usage_object": usage,
+            **({"response_cost": cost - seen_cost} if isinstance(cost, int | float) else {}),
+            **(
+                {
+                    "standard_logging_object": _payload_without_seen_cuts(
+                        _METADATA_MAPPING.validate_python(payload), usage, seen_cost if cost_billed else None
+                    )
+                }
+                if isinstance(payload, dict)
+                else {}
+            ),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class _BilledUsage:
+    usage: Usage | None
+    continued_cuts: _ContinuedCuts | None = None
 
 
 _UNSERIALIZABLE_METADATA_KEYS: Final[frozenset[str]] = frozenset(
@@ -795,6 +923,7 @@ _GOOGLE_USAGE_FIELDS: Final = frozenset(UsageMetadata.__annotations__)
 _REDACTED_RESULT: Final = TypeAdapter(object)
 _AGENT_PRICE: Final[TypeAdapter[float]] = TypeAdapter(Annotated[NonNegativeFloat, AllowInfNan(False)])
 _DECODED_BODY: Final = TypeAdapter(object)
+_RECORDED_ITEMS: Final = TypeAdapter(tuple[object, ...])
 _LoggedResponse = TypeVar("_LoggedResponse")
 _LoggedMessages = TypeVar("_LoggedMessages")
 _Isolated = TypeVar("_Isolated")
@@ -1695,11 +1824,12 @@ class Logging(LiteLLMLoggingBaseClass):
         self._stream_refused_in_band: Exception | None = None
         self._stash_owed_on_success: bool = False
         self._stash_failure_logged: bool = False
-        self._stash_failure_exported: bool = False
+        self._stash_failure_logged_by: frozenset[int | str] = frozenset()
         self._stash_billed_by_continuation: bool = False
+        self._failed_attempts_billed_by_continuation: tuple[ServedRound, ...] = ()
         self._failed_attempts_owed_on_success: tuple[ServedRound, ...] = ()
         self._failure_logged_cost_owed_on_success: float = 0.0
-        self._exported_failure_cost_owed_on_success: float = 0.0
+        self._continued_cuts: _ContinuedCuts | None = None
         self.failed_attempts_billed_on_success: tuple[ServedRound, ...] = ()
         self.shadow_eval_request_snapshot: GuardrailRequestSnapshot | None = None
         self.logging_only_guardrail_masked: bool = False
@@ -4040,6 +4170,26 @@ class Logging(LiteLLMLoggingBaseClass):
             current_marker, logged_marker
         )
 
+    def _failure_audience_for(self, exception: BaseException) -> frozenset[int | str]:
+        """The loggers whose failure hook this attempt's failure log will reach."""
+        if not self.failure_callbacks_blocked_for_attempt():
+            return self._failure_event_audience(not self.v2_failure_delivered)
+        return _failure_audience(
+            _failed_attempt_recipients(self._async_failure_callbacks(), exception), _FAILED_ATTEMPT_HOOKS
+        )
+
+    def _failure_event_audience(self, reaches_v2: bool) -> frozenset[int | str]:
+        return _failure_audience(self._async_failure_callbacks(), _FAILURE_EVENT_HOOKS, reaches_v2) | _failure_audience(
+            self.get_combined_callback_list(
+                dynamic_success_callbacks=self.dynamic_failure_callbacks, global_callbacks=litellm.failure_callback
+            ),
+            (),
+        )
+
+    @property
+    def stashed_failure_audience(self) -> frozenset[int | str]:
+        return self._stash_failure_logged_by
+
     async def _log_failed_attempt(
         self,
         exception: Exception,
@@ -4053,15 +4203,12 @@ class Logging(LiteLLMLoggingBaseClass):
         ):
             return
         self._telemetry_failure_logged_attempt = marker
-        callbacks: Final = tuple(
-            callback
-            for callback in self._async_failure_callbacks()
-            if isinstance(callback, CustomLogger) and callback.logs_failed_attempt(exception)
-        )
+        callbacks: Final = _failed_attempt_recipients(self._async_failure_callbacks(), exception)
         if not callbacks:
             return
         if any(not callback.logs_every_failed_attempt for callback in callbacks):
             self._stash_failure_logged = True
+        self._stash_failure_logged_by = _failure_audience(callbacks, _FAILED_ATTEMPT_HOOKS)
         attempt: Final = self.attempt_scoped_copy()
         attempt.model_call_details.pop("standard_logging_object", None)
         attempt.model_call_details.pop(FAILED_PROMPT_TOKEN_ESTIMATE_KEY, None)
@@ -4125,6 +4272,7 @@ class Logging(LiteLLMLoggingBaseClass):
         shared_payload: Final = self.model_call_details.get("standard_logging_object")
         attempt_marker: Final = self.model_call_details.get("current_attempt_api_call_start_time")
         attempt: Final = self.attempt_scoped_copy()
+        self._stash_failure_logged_by = self._failure_audience_for(exception)
 
         def publish() -> None:
             attempt_payload: Final = attempt.model_call_details.get("standard_logging_object")
@@ -4147,9 +4295,8 @@ class Logging(LiteLLMLoggingBaseClass):
         """Move what a failed earlier attempt stashed off the retry sharing this logging object, so the retry logs its
         own usage while the request's failure log still bills every attempt."""
         failure_logged: Final = self._stash_failure_logged
-        failure_exported: Final = self._stash_failure_exported
         self._stash_failure_logged = False
-        self._stash_failure_exported = False
+        self._stash_failure_logged_by = frozenset()
         if self._carry_parked_success():
             return
         usage: Final = self._model_call_details_view.get("combined_usage_object")
@@ -4170,13 +4317,14 @@ class Logging(LiteLLMLoggingBaseClass):
             *self.model_call_details.get("failed_attempts_usage", ()),
             attempt,
         )
-        if not owed_on_success or billed_by_continuation:
+        if billed_by_continuation:
+            self._failed_attempts_billed_by_continuation = (*self._failed_attempts_billed_by_continuation, attempt)
+            return
+        if not owed_on_success:
             return
         self._failed_attempts_owed_on_success = (*self._failed_attempts_owed_on_success, attempt)
         if failure_logged:
             self._failure_logged_cost_owed_on_success = self._failure_logged_cost_owed_on_success + attempt[1]
-        if failure_exported:
-            self._exported_failure_cost_owed_on_success = self._exported_failure_cost_owed_on_success + attempt[1]
 
     def _carry_parked_success(self) -> bool:
         """A billed response the router discards after its success log was parked (a safeguard refusal it falls
@@ -4205,49 +4353,74 @@ class Logging(LiteLLMLoggingBaseClass):
     def mark_stash_billed_by_continuation(self) -> None:
         self._stash_billed_by_continuation = True
 
-    def record_continued_partial(
-        self, usage: Usage, response_cost: float, response_id: str | None, exported_failure_cost: float = 0.0
-    ) -> None:
-        """Bill what a cut stream already consumed on this continuation's success log, under the id the caller saw
-        when the continuation keeps the cut stream's id."""
+    def settle_attempts_billed_by_continuation(self) -> None:
+        settled: Final = frozenset(id(attempt) for attempt in self._failed_attempts_billed_by_continuation)
+        recorded: Final = self.model_call_details.get("failed_attempts_usage")
+        carried: Final = _RECORDED_ITEMS.validate_python(recorded) if isinstance(recorded, tuple) else ()
+        self._failed_attempts_billed_by_continuation = ()
+        if not settled or not carried:
+            return
+        self.model_call_details["failed_attempts_usage"] = tuple(
+            attempt for attempt in carried if id(attempt) not in settled
+        )
+
+    def record_continued_partial(self, usage: Usage, response_cost: float, response_id: str) -> None:
+        """Bill what a cut stream already consumed on this continuation's success log, under the id the caller saw."""
         self.model_call_details["continued_partial_usage"] = usage
         self.model_call_details["continued_partial_cost"] = response_cost
-        self.model_call_details["continued_partial_exported_failure_cost"] = exported_failure_cost
-        if response_id is not None:
-            self.model_call_details["continued_response_id"] = response_id
+        self.model_call_details["continued_response_id"] = response_id
 
-    def _add_continued_partial_spend(self, response: object) -> Usage | None:
+    def record_continued_cuts(self, cuts: tuple[CarriedSpend, ...]) -> None:
+        """Bill the cut Responses streams this fallback answers for on its success log, each left out of the success
+        log of a logger whose failure hook already received it."""
+        self.model_call_details["continued_cuts"] = cuts
+        self.model_call_details["continued_partial_usage"] = BaseTokenUsageProcessor.combine_usage_objects(
+            usage_objects=[cut.spend[0] for cut in cuts]
+        )
+        self.model_call_details["continued_partial_cost"] = sum((cut.spend[1] for cut in cuts), 0.0)
+
+    @property
+    def recorded_cuts(self) -> tuple[CarriedSpend, ...]:
+        recorded: Final = self.model_call_details.get("continued_cuts")
+        items: Final = _RECORDED_ITEMS.validate_python(recorded) if isinstance(recorded, tuple) else ()
+        return tuple(cut for cut in items if isinstance(cut, CarriedSpend))
+
+    def _add_continued_partial_spend(self, response: object) -> _BilledUsage:
         partial_usage: Final = self.model_call_details.get("continued_partial_usage")
         partial_cost: Final = self.model_call_details.get("continued_partial_cost")
         own_usage: Final = _billed_usage(response)
         own_cost: Final = self.model_call_details.get("response_cost")
         if not (isinstance(partial_usage, Usage) and isinstance(partial_cost, float) and isinstance(own_usage, Usage)):
-            return own_usage if isinstance(own_usage, Usage) else None
+            return _BilledUsage(own_usage)
+        cuts: Final = self.recorded_cuts
+        continued_cuts: Final = _ContinuedCuts(own_usage, cuts) if cuts else None
         combined_usage: Final = BaseTokenUsageProcessor.combine_usage_objects(usage_objects=[own_usage, partial_usage])
         self.model_call_details["combined_usage_object"] = combined_usage
         if not isinstance(own_cost, (int, float)):
-            return combined_usage
+            return _BilledUsage(combined_usage, continued_cuts)
         self.model_call_details["response_cost"] = own_cost + partial_cost
-        self.model_call_details["failure_logged_cost_billed_on_success"] = FailureLoggedCost(partial_cost)
-        exported_partial_cost: Final = self.model_call_details.get("continued_partial_exported_failure_cost")
-        self.model_call_details["exported_failure_cost_billed_on_success"] = FailureLoggedCost(
-            exported_partial_cost if isinstance(exported_partial_cost, float) else 0.0
-        )
+        if continued_cuts is None:
+            self.model_call_details["failure_logged_cost_billed_on_success"] = FailureLoggedCost(partial_cost)
         if self.cost_breakdown is not None:
             self.cost_breakdown = self.cost_breakdown | CostBreakdown(
                 total_cost=own_cost + partial_cost,
                 additional_costs={
                     **self.cost_breakdown.get("additional_costs", {}),
-                    "mid_stream_partial_cost": partial_cost,
+                    _CONTINUED_PARTIAL_COST_KEY: partial_cost,
                 },
             )
-        return combined_usage
+        return _BilledUsage(combined_usage, continued_cuts)
 
-    def _add_failed_attempts_spend(self, own_usage: Usage | None) -> None:
-        if own_usage is None:
-            return
-        failed_attempts: Final = self._failed_attempts_owed_on_success
-        if not failed_attempts:
+    def _add_failed_attempts_spend(self, billed_usage: _BilledUsage) -> None:
+        own_usage: Final = billed_usage.usage
+        failed_attempts: Final = self._failed_attempts_owed_on_success if own_usage is not None else ()
+        continued_cuts: Final = billed_usage.continued_cuts
+        self._continued_cuts = (
+            None
+            if continued_cuts is None
+            else _ContinuedCuts(continued_cuts.own_usage, continued_cuts.cuts, failed_attempts)
+        )
+        if own_usage is None or not failed_attempts:
             return
         stored_cost: Final = self.model_call_details.get("response_cost")
         own_cost: Final = stored_cost if isinstance(stored_cost, (int, float)) else 0.0
@@ -4263,11 +4436,6 @@ class Logging(LiteLLMLoggingBaseClass):
         self.model_call_details["failure_logged_cost_billed_on_success"] = FailureLoggedCost(
             self._failure_logged_cost_owed_on_success
             + (continued_partial_logged.cost if isinstance(continued_partial_logged, FailureLoggedCost) else 0.0)
-        )
-        continued_partial_exported: Final = self.model_call_details.get("exported_failure_cost_billed_on_success")
-        self.model_call_details["exported_failure_cost_billed_on_success"] = FailureLoggedCost(
-            self._exported_failure_cost_owed_on_success
-            + (continued_partial_exported.cost if isinstance(continued_partial_exported, FailureLoggedCost) else 0.0)
         )
         if self.cost_breakdown is not None:
             self.cost_breakdown = _with_failed_attempts_cost(self.cost_breakdown, own_cost, failed_attempts_cost)
@@ -4706,12 +4874,12 @@ class Logging(LiteLLMLoggingBaseClass):
             self.model_call_details["response_cost"] = self.finalized_cost.amount
         elif self.model_call_details.get("cache_hit") is True:
             self.model_call_details["response_cost"] = 0.0
-            self._add_failed_attempts_spend(_billed_usage(logging_result))
+            self._add_failed_attempts_spend(_BilledUsage(_billed_usage(logging_result)))
         elif "response_cost" in hidden_params:
             hidden_response_cost: Final = subscript(hidden_params, "response_cost")
             self.model_call_details["response_cost"] = hidden_response_cost
             self._record_zero_cost_diagnostic(logging_result, hidden_response_cost)
-            self._add_failed_attempts_spend(_billed_usage(logging_result))
+            self._add_failed_attempts_spend(_BilledUsage(_billed_usage(logging_result)))
         elif (
             existing_cost := None
             if self._route_priced_cost is not None
@@ -4725,7 +4893,7 @@ class Logging(LiteLLMLoggingBaseClass):
             pass
         else:
             self.model_call_details["response_cost"] = self.response_cost_calculator(result=logging_result)
-            self._add_failed_attempts_spend(_billed_usage(logging_result))
+            self._add_failed_attempts_spend(_BilledUsage(_billed_usage(logging_result)))
 
         if not build_logging_payload:
             return None
@@ -5583,13 +5751,19 @@ class Logging(LiteLLMLoggingBaseClass):
         return _own_hook_outcome_from(own_details, own_result, streamed_reply_keys)
 
     def _deliver_sync_success(self, run: _SyncSuccessRun, callback: object, _kwargs: object) -> None:
-        call_details: Final = run.call_details
+        call_details: Final = (
+            run.call_details
+            if isinstance(callback, CustomLogger)
+            else self.without_spend_logged_to(callback, run.call_details)
+        )
         start_time: Final = run.start_time
         end_time: Final = run.end_time
         complete_streaming_response: Final = run.complete_streaming_response
         is_sync_request: Final = run.is_sync_request
         for_async_request: Final = run.for_async_request
-        call_details_view: Final = run.call_details_view
+        call_details_view: Final = (
+            run.call_details_view if call_details is run.call_details else MappingProxyType(call_details)
+        )
         delivers_final_stream_log: Final = complete_streaming_response is not None or self._is_pass_through_call()
         sends_success_log: Final = delivers_final_stream_log or not run.logs_mid_stream_chunk
         result = run.result  # rebind-ok: integrations swap in the assembled stream for later callbacks
@@ -5866,7 +6040,9 @@ class Logging(LiteLLMLoggingBaseClass):
                         result = call_details_view["complete_response"]  # rebind-ok: seen by later callbacks
 
                     success_details: Final = callback.redact_standard_logging_payload_from_model_call_details(
-                        call_details if own_outcome is None else own_outcome.details
+                        self.without_spend_logged_to(
+                            callback, call_details if own_outcome is None else own_outcome.details
+                        )
                     )
                     callback.log_success_event(
                         kwargs=redacted_model_call_details_for_custom_logger(
@@ -6173,21 +6349,22 @@ class Logging(LiteLLMLoggingBaseClass):
         self.mark_logging_complete(event_type="async_success")
         self.release_held_sync_success()
 
-        await _deliver_attempt_ended(
-            delivery_callbacks,
-            self.model_call_details,
-            functools.partial(self._deliver_async_success, result, start_time, end_time, delivers_final_stream_log),
-            include_v2,
-            self,
-            HookArgs(
-                request=self.model_call_details,
-                result=result,
-                start_time=start_time,
-                end_time=end_time,
-                outcome=Outcome.success,
-                logging_obj=self,
-            ),
-        )
+        for view_callbacks, view in self._attempt_ended_views(delivery_callbacks):
+            await _deliver_attempt_ended(
+                view_callbacks,
+                view,
+                functools.partial(self._deliver_async_success, result, start_time, end_time, delivers_final_stream_log),
+                include_v2,
+                self,
+                HookArgs(
+                    request=view,
+                    result=result,
+                    start_time=start_time,
+                    end_time=end_time,
+                    outcome=Outcome.success,
+                    logging_obj=self,
+                ),
+            )
         if not self.stream:
             try:
                 self.handle_sync_success_callbacks_for_async_calls(
@@ -6382,7 +6559,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 if self.stream:
                     if delivers_final_stream_log:
                         await customLogger.async_log_event(
-                            kwargs=self.model_call_details,
+                            kwargs=self.without_spend_logged_to(callback, self.model_call_details),
                             response_obj=self._model_call_details_view["async_complete_streaming_response"],
                             start_time=start_time,
                             end_time=end_time,
@@ -6709,6 +6886,9 @@ class Logging(LiteLLMLoggingBaseClass):
                 )
             )
             self.mark_logging_complete(event_type="sync_failure")
+            reaches_v2: Final = self.claim_v2_failure(not (for_async_request or async_handler_follows))
+            if is_sync_request:
+                self._stash_failure_logged_by = _failure_audience(callbacks, _SYNC_FAILURE_EVENT_HOOKS, reaches_v2)
             run: Final = _FailureRun(
                 exception=exception,
                 traceback_exception=traceback_exception,
@@ -6724,7 +6904,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 callbacks,
                 self.model_call_details,
                 functools.partial(self._deliver_sync_failure, run),
-                include_v2=self.claim_v2_failure(not (for_async_request or async_handler_follows)),
+                include_v2=reaches_v2,
                 owner=self,
                 args=HookArgs(
                     request=self.model_call_details,
@@ -6922,9 +7102,10 @@ class Logging(LiteLLMLoggingBaseClass):
         if self._on_failure_payload_built is not None:
             self._on_failure_payload_built()
         callbacks: Final = self._async_failure_callbacks()
+        reaches_v2: Final = self.claim_v2_failure(True)
 
         self._stash_failure_logged = True
-        self._stash_failure_exported = True
+        self._stash_failure_logged_by = self._failure_event_audience(reaches_v2)
         self.mark_logging_complete(event_type="async_failure")
         await _deliver_attempt_ended(
             callbacks,
@@ -6934,7 +7115,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 start_time,  # pyright: ignore[reportUnknownArgumentType]  # untyped failure helper
                 end_time,  # pyright: ignore[reportUnknownArgumentType]  # untyped failure helper
             ),
-            self.claim_v2_failure(True),
+            reaches_v2,
             self,
             HookArgs(
                 request=self.model_call_details,
@@ -7104,10 +7285,41 @@ class Logging(LiteLLMLoggingBaseClass):
         self, callback: CustomLogger, own_outcome: _OwnHookOutcome | None
     ) -> dict[str, object]:  # mutable-ok: loggers take a dict
         if own_outcome is not None:
-            return own_outcome.details
+            return self.without_spend_logged_to(callback, own_outcome.details)
         if callback.exempt_from_message_redaction():
-            return self._model_call_details_with_request_messages()
-        return self.model_call_details
+            return self.without_spend_logged_to(callback, self._model_call_details_with_request_messages())
+        return self.without_spend_logged_to(callback, self.model_call_details)
+
+    def without_spend_logged_to(
+        self,
+        callback: object,
+        details: dict[str, object],  # mutable-ok: returned as is when this logger saw no cut
+    ) -> dict[str, object]:  # mutable-ok: loggers take a dict
+        continued_cuts: Final = self._continued_cuts
+        if continued_cuts is None:
+            return details
+        return continued_cuts.details_without(continued_cuts.seen_by(_audience_key(callback)), details)
+
+    def _attempt_ended_views(
+        self, callbacks: Sequence[object]
+    ) -> tuple[tuple[tuple[object, ...], dict[str, object]], ...]:  # mutable-ok: loggers take a dict
+        continued_cuts: Final = self._continued_cuts
+        if continued_cuts is None:
+            return ((tuple(callbacks), self.model_call_details),)
+        no_cut_seen: Final = tuple(False for _ in continued_cuts.cuts)
+        seen: Final = tuple(
+            continued_cuts.seen_by(id(callback)) if isinstance(callback, CustomLoggerV2) else no_cut_seen
+            for callback in callbacks
+        )
+        return tuple(
+            (
+                tuple(
+                    callback for callback, callback_seen in zip(callbacks, seen, strict=True) if callback_seen == group
+                ),
+                continued_cuts.details_without(group, self.model_call_details),
+            )
+            for group in dict.fromkeys((no_cut_seen, *seen))
+        )
 
     def _model_call_details_with_request_messages(self) -> dict[str, object]:  # mutable-ok: loggers take a dict
         """The success-event payload with the request messages put back where `turn_off_message_logging`

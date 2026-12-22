@@ -106,7 +106,7 @@ from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterat
 from litellm.router_rust.invoke.slots import hold_slot_until_closed
 from litellm.router_rust.surface.health import failure_already_logged, logged_call
 from litellm.types.llms.openai import ResponsesAPIStreamEvents
-from litellm.types.utils import CostBreakdown, ModelResponse, ModelResponseStream, Usage
+from litellm.types.utils import CarriedSpend, CostBreakdown, ModelResponse, ModelResponseStream, Usage
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.agentic_followup_failure import ServedRound
@@ -115,7 +115,13 @@ if TYPE_CHECKING:
     from litellm.router_python_host import PythonHost
     from litellm.router_rust.core import RustCore
     from litellm.router_utils.pre_call_checks.continuation_prefill_check import ContinuationOutput, ContinuedPartial
-    from litellm.types.llms.openai import ResponseAPIUsage, ResponseIncompleteEvent, ResponsesAPIResponse
+    from litellm.types.llms.openai import (
+        InputTokensDetails,
+        OutputTokensDetails,
+        ResponseAPIUsage,
+        ResponseIncompleteEvent,
+        ResponsesAPIResponse,
+    )
 
 # A stream that never emits content or an error could grow a held-frame buffer without bound, so
 # hitting either cap commits the stream instead.
@@ -1042,26 +1048,14 @@ def _price_cut_partial(cut_stream: CustomStreamWrapper, partial_response: object
     priced_partial._hidden_params = without(  # pyright: ignore[reportUnknownMemberType]  # no public accessor
         get_hidden_params_dict(partial_response), "response_cost"
     )
-    own_cost: Final = cut_logging.response_cost_calculator(result=priced_partial) or 0.0  # pyright: ignore[reportUnknownArgumentType]  # a ModelResponse
     return ContinuedPartial(
         usage=BaseTokenUsageProcessor.combine_usage_objects(
             usage_objects=[partial_usage, inherited_usage] if isinstance(inherited_usage, Usage) else [partial_usage]
         ),
-        response_cost=own_cost + (inherited_cost if isinstance(inherited_cost, float) else 0.0),
+        response_cost=(cut_logging.response_cost_calculator(result=priced_partial) or 0.0)  # pyright: ignore[reportUnknownArgumentType]  # a ModelResponse
+        + (inherited_cost if isinstance(inherited_cost, float) else 0.0),
         response_id=inherited_id if isinstance(inherited_id, str) else str(getattr(partial_response, "id", "")),
-        exported_failure_cost=_exported_failure_cost(cut_logging, own_cost),
     )
-
-
-def _exported_failure_cost(cut_logging: "LiteLLMLogging", own_cost: float, inherited_billed: bool = False) -> float:
-    """What the cut legs' failure logs gave every callback and no success row has subtracted yet. A cut on a logging
-    object whose earlier attempt already took the request's failure log reaches only the callbacks that log every
-    failed attempt."""
-    inherited: Final = cut_logging.model_call_details.get("continued_partial_exported_failure_cost")
-    own_exported: Final = 0.0 if cut_logging.failure_callbacks_blocked_for_attempt() else own_cost
-    if inherited_billed or not isinstance(inherited, float):
-        return own_exported
-    return own_exported + inherited
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -1070,7 +1064,7 @@ class _CutResponsesLeg:
     log bills for it with any partial it inherited, each priced at the deployment that served it."""
 
     own: "ServedRound | None"
-    billed: "ContinuedPartial | None"
+    billed: tuple[CarriedSpend, ...]
 
 
 def _logged_spend(usage: object, cost: object) -> "ServedRound | None":
@@ -1080,30 +1074,13 @@ def _logged_spend(usage: object, cost: object) -> "ServedRound | None":
 
 
 def _cut_responses_leg(cut_logging: "LiteLLMLogging", inherited_billed: bool) -> _CutResponsesLeg:
-    from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
-    from litellm.router_utils.pre_call_checks.continuation_prefill_check import ContinuedPartial
-
     details: Final = cut_logging.model_call_details
     own: Final = _logged_spend(details.get("combined_usage_object"), details.get("response_cost"))
-    inherited: Final = (
-        None
-        if inherited_billed
-        else _logged_spend(details.get("continued_partial_usage"), details.get("continued_partial_cost"))
+    billed: Final = (
+        *(() if own is None else (CarriedSpend(own, cut_logging.stashed_failure_audience),)),
+        *(() if inherited_billed else cut_logging.recorded_cuts),
     )
-    billed: Final = tuple(spend for spend in (own, inherited) if spend is not None)
-    if not billed:
-        return _CutResponsesLeg(own=None, billed=None)
-    return _CutResponsesLeg(
-        own=own,
-        billed=ContinuedPartial(
-            usage=BaseTokenUsageProcessor.combine_usage_objects(usage_objects=[usage for usage, _ in billed]),
-            response_cost=sum((cost for _, cost in billed), 0.0),
-            response_id=None,
-            exported_failure_cost=_exported_failure_cost(
-                cut_logging, own[1] if own is not None else 0.0, inherited_billed
-            ),
-        ),
-    )
+    return _CutResponsesLeg(own=own, billed=billed)
 
 
 def _finished_rounds_spend(stream: object) -> "ServedRound | None":
@@ -1127,30 +1104,40 @@ def _with_finished_rounds(own: "ServedRound | None", finished: "ServedRound | No
 
 def _bill_cut_responses_leg(source_iterator: BaseResponsesAPIStreamingIterator) -> _CutResponsesLeg:
     """Takes the cut stream's bill off its logging object, so whichever stream answers next bills it once. A partial
-    the cut stream inherited is already on its finished rounds' success row when it has one, so it is not carried."""
+    the cut stream inherited is already on its finished rounds' success row when it has one, so it is neither carried
+    nor billed again on the request's failure row."""
     cut_logging: Final = _responses_stream_logging(source_iterator)
     finished: Final = _finished_rounds_spend(source_iterator)
     cut_leg: Final = (
         _cut_responses_leg(cut_logging, inherited_billed=finished is not None)
         if cut_logging is not None
-        else _CutResponsesLeg(None, None)
+        else _CutResponsesLeg(None, ())
     )
-    if cut_logging is not None and cut_leg.billed is not None:
+    if cut_logging is not None and cut_leg.billed:
         cut_logging.mark_stash_billed_by_continuation()
+    if cut_logging is not None and finished is not None:
+        cut_logging.settle_attempts_billed_by_continuation()
     return dataclasses.replace(cut_leg, own=_with_finished_rounds(cut_leg.own, finished))
 
 
 def _carry_partial_spend_to_fallback(fallback_response: object, cut_partial: "ContinuedPartial | None") -> None:
     """Bill what the cut legs consumed on the continuation's success log."""
-    fallback_logging: Final = _responses_stream_logging(fallback_response)
-    if cut_partial is None or fallback_logging is None:
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+
+    fallback_logging: Final = getattr(fallback_response, "logging_obj", None)
+    if cut_partial is None or not isinstance(fallback_logging, LiteLLMLogging):
         return
     fallback_logging.record_continued_partial(
         usage=cut_partial.usage,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # a Usage
         response_cost=cut_partial.response_cost,
         response_id=cut_partial.response_id,
-        exported_failure_cost=cut_partial.exported_failure_cost,
     )
+
+
+def _carry_cuts_to_fallback(fallback_response: object, cuts: tuple[CarriedSpend, ...]) -> None:
+    fallback_logging: Final = _responses_stream_logging(fallback_response)
+    if cuts and fallback_logging is not None:
+        fallback_logging.record_continued_cuts(cuts)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -2352,9 +2339,35 @@ def _add_cut_leg_usage(item: object, cut_spend: "ServedRound") -> None:
             "input_tokens": usage.input_tokens + cut_usage.prompt_tokens,
             "output_tokens": usage.output_tokens + cut_usage.completion_tokens,
             "total_tokens": usage.total_tokens + cut_usage.total_tokens,
+            "input_tokens_details": _with_cut_cached_tokens(usage.input_tokens_details, cut_usage),
+            "output_tokens_details": _with_cut_reasoning_tokens(usage.output_tokens_details, cut_usage),
             **({} if usage.cost is None else {"cost": usage.cost + cut_cost}),
         }
     )
+
+
+def _with_cut_cached_tokens(details: "InputTokensDetails | None", cut_usage: Usage) -> "InputTokensDetails | None":
+    from litellm.types.llms.openai import InputTokensDetails
+
+    prompt_details: Final = cut_usage.prompt_tokens_details
+    cut_cached: Final = (prompt_details.cached_tokens if prompt_details is not None else None) or 0
+    if not cut_cached:
+        return details
+    if details is None:
+        return InputTokensDetails(cached_tokens=cut_cached)
+    return details.model_copy(update={"cached_tokens": details.cached_tokens + cut_cached})
+
+
+def _with_cut_reasoning_tokens(details: "OutputTokensDetails | None", cut_usage: Usage) -> "OutputTokensDetails | None":
+    from litellm.types.llms.openai import OutputTokensDetails
+
+    completion_details: Final = cut_usage.completion_tokens_details
+    cut_reasoning: Final = (completion_details.reasoning_tokens if completion_details is not None else None) or 0
+    if not cut_reasoning:
+        return details
+    if details is None:
+        return OutputTokensDetails(reasoning_tokens=cut_reasoning)
+    return details.model_copy(update={"reasoning_tokens": (details.reasoning_tokens or 0) + cut_reasoning})
 
 
 def _stream_logging(stream: object) -> "LiteLLMLogging | None":
@@ -2878,7 +2891,7 @@ async def _responses_recover_stream_error(
         trigger: Final = _mid_stream_retry_trigger(e)
         retried: Final = await attempt.retry(trigger)
         if not isinstance(retried, BaseException):
-            _carry_partial_spend_to_fallback(retried[0], cut_leg.billed)
+            _carry_cuts_to_fallback(retried[0], cut_leg.billed)
             async for retried_item in _responses_yield_retried(
                 retried, wrapper_ref, attempt.explain_failure, cut_leg.own
             ):
@@ -2982,7 +2995,7 @@ async def _responses_fallback_attempt(
             hop.explain_failure = None
         prepared: Final = _adopt_responses_fallback_headers(wrapper_ref, fallback_response)
         if hasattr(fallback_response, "__aiter__"):
-            _carry_partial_spend_to_fallback(fallback_response, cut_leg.billed)
+            _carry_cuts_to_fallback(fallback_response, cut_leg.billed)
             spliced: Final = cast(  # cast-ok: the fallback's events
                 "AsyncIterator[object]",
                 seam.splice(fallback_response),  # pyright: ignore[reportArgumentType]  # an async stream

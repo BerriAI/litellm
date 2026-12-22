@@ -6,7 +6,7 @@ from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from datetime import datetime
 from types import MappingProxyType
-from typing import Final
+from typing import ClassVar, Final
 
 from pydantic import TypeAdapter
 
@@ -356,6 +356,8 @@ def _on_async_line(hook: Hook) -> bool:
 
 
 class _SpendLogRustLogger(RustLogger):
+    counts_failed_attempt_spend: ClassVar[bool] = False
+
     async def run_rust(
         self, hook: Hook, reads: frozenset[Field], view: object, ctx: CallContext[object]
     ) -> Patch | Abort | None:

@@ -22,7 +22,6 @@ from litellm.types.utils import (
     AdapterCompletionStreamWrapper,
     CallTypes,
     CallTypesLiteral,
-    FailureLoggedCost,
     LLMResponseTypes,
     ModelResponse,
     StandardAuditLogPayload,
@@ -1230,12 +1229,3 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
 def subclass_overrides_hook(cls: type, hook_name: str, base: type = CustomLogger) -> bool:
     below_base: Final = takewhile(lambda klass: klass is not base, cls.__mro__)
     return any(hook_name in vars(klass) for klass in below_base)
-
-
-def cost_left_after_exported_failures(status: object, kwargs: Mapping[str, object], cost: float) -> float:
-    """A success row's cost less what the request's earlier failure rows already carried, so an exporter that writes
-    a row for both events counts each cost once when its rows are summed."""
-    exported: Final = kwargs.get("exported_failure_cost_billed_on_success")
-    if status != "success" or not isinstance(exported, FailureLoggedCost):
-        return cost
-    return max(cost - exported.cost, 0.0)

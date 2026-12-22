@@ -7,6 +7,7 @@ from typing import Final
 
 import pytest
 import pytest_asyncio
+import respx
 from pydantic import TypeAdapter
 
 import litellm
@@ -39,6 +40,11 @@ from litellm.rust_bridge._rust import DatabaseEndpoint, RustDatabase, RustSpendL
 from litellm.types.integrations.custom_logger_v2 import Outcome
 from litellm.types.utils import StandardLoggingGuardrailInformation
 from tests.unit.proxy.db.test_rust_spend_log_writer import FakePrismaClient
+from tests.unit.test_router.test_router import (
+    backup_bill,
+    mock_a_cut_primary_and_an_answering_backup,
+    stream_a_cut_responses_fallback_on_the_proxy_logging_object,
+)
 
 _SETTINGS: Final = TypeAdapter(Mapping[str, object])
 _UNREACHABLE: Final = "postgresql://litellm:secret@db.invalid:5432/proxy?pool_timeout=1"
@@ -426,6 +432,28 @@ async def test_a_responses_turn_replayed_from_the_database_wakes_the_monitor(pro
 
     assert len(rows) == 1
     assert flush_requested.is_set()
+
+
+@pytest.mark.asyncio
+async def test_a_cut_responses_stream_that_falls_back_charges_the_cut_and_the_answer_once(
+    proxy: Proxy, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    mock_a_cut_primary_and_an_answering_backup(respx_mock)
+
+    await stream_a_cut_responses_fallback_on_the_proxy_logging_object("ledger-call", _KEYED)
+
+    rows: Final = await proxy.rows()
+    assert len(rows) == 1
+    cut_tokens: Final = (
+        TypeAdapter(int).validate_python(rows[0]["prompt_tokens"]) - 1000,
+        TypeAdapter(int).validate_python(rows[0]["completion_tokens"]) - 700,
+    )
+    assert cut_tokens[0] > 0 and cut_tokens[1] > 0
+    assert rows[0]["spend"] == pytest.approx(
+        backup_bill()
+        + sum(litellm.cost_per_token(model="gpt-4o", prompt_tokens=cut_tokens[0], completion_tokens=cut_tokens[1]))
+    )
 
 
 @pytest.mark.asyncio

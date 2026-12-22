@@ -13,6 +13,7 @@ from types import MappingProxyType
 from typing import Final
 
 import httpx
+import json
 import litellm
 import pytest
 import respx
@@ -867,7 +868,7 @@ _BILLED_REFUSAL: Final = {
 }
 
 
-class _ServedImageCost(CustomLogger):
+class _ServedCost(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         self.cost: float | None = None
@@ -887,7 +888,7 @@ def _upstream_answer(answer: Mapping[str, object], request: httpx.Request) -> ht
 
 async def _billed_image_request(
     router: Router,
-    served: _ServedImageCost,
+    served: _ServedCost,
     call_id: str,
     answers: tuple[Mapping[str, object], ...],
     request_fields: Mapping[str, object] = MappingProxyType({}),
@@ -913,7 +914,7 @@ async def _billed_image_request(
     return served.cost
 
 
-def _budgeted_image_router(monkeypatch, deployments: int = 2) -> tuple[Router, _ServedImageCost, RouterBudgetLimiting]:
+def _budgeted_image_router(monkeypatch, deployments: int = 2) -> tuple[Router, _ServedCost, RouterBudgetLimiting]:
     monkeypatch.setattr(litellm, "callbacks", [])
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     groups: Final = _IMAGE_GROUPS[:deployments]
@@ -933,7 +934,7 @@ def _budgeted_image_router(monkeypatch, deployments: int = 2) -> tuple[Router, _
         num_retries=0,
         provider_budget_config={"gemini": {"budget_limit": 100, "time_period": "1d"}},
     )
-    served: Final = _ServedImageCost()
+    served: Final = _ServedCost()
     litellm.logging_callback_manager.add_litellm_callback(served)
     limiter: Final = router.get_router_deployment_budget_limiter()
     assert limiter is not None
@@ -996,6 +997,126 @@ async def test_a_request_cannot_change_its_router_budget_charge_by_naming_a_bill
 
     assert honest is not None and honest > 0
     assert await limiter._get_current_provider_spend("gemini") == pytest.approx(2 * honest)
+
+
+_CHAIN: Final = MappingProxyType({"primary": "gpt-6.3-astra", "middle": "gpt-6.2-sol", "fallback": "gpt-6.2-astra"})
+_CUT_USAGE: Final = (12, 7)
+_ANSWER_USAGE: Final = (40, 5)
+
+
+def _responses_sse(*events: Mapping[str, object]) -> httpx.Response:
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content="".join(
+            f"event: {event['type']}\ndata: {json.dumps({**event, 'sequence_number': index})}\n\n"
+            for index, event in enumerate(events)
+        ),
+    )
+
+
+def _response(model: str, status: str, **fields: object) -> Mapping[str, object]:
+    return {
+        "id": f"resp_{model}",
+        "object": "response",
+        "created_at": 0,
+        "status": status,
+        "model": model,
+        "output": [],
+        **fields,
+    }
+
+
+def _usage(tokens: tuple[int, int]) -> Mapping[str, int]:
+    return {"input_tokens": tokens[0], "output_tokens": tokens[1], "total_tokens": sum(tokens)}
+
+
+def _chain_hop(group: str, model: str) -> httpx.Response:
+    created: Final = {"type": "response.created", "response": _response(model, "in_progress")}
+    if group == "fallback":
+        return _responses_sse(
+            created,
+            {"type": "response.completed", "response": _response(model, "completed", usage=_usage(_ANSWER_USAGE))},
+        )
+    interrupted: Final = {"code": "server_error", "message": "interrupted"}
+    return _responses_sse(
+        created,
+        {
+            "type": "response.output_text.delta",
+            "item_id": "msg",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": "Every evening, Mara",
+        },
+        {
+            "type": "response.failed",
+            "response": _response(model, "failed", error=interrupted, usage=_usage(_CUT_USAGE)),
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_chain_sharing_the_proxy_logging_object_counts_every_cut_stream_once(
+    disable_budget_sync, monkeypatch
+):
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": group,
+                "litellm_params": {
+                    "model": f"openai/{model}",
+                    "api_key": "test-key",
+                    "api_base": f"https://{group}.invalid/v1",
+                },
+            }
+            for group, model in _CHAIN.items()
+        ],
+        fallbacks=[{"primary": ["middle", "fallback"]}],
+        num_retries=0,
+        provider_budget_config={"openai": {"budget_limit": 100, "time_period": "1d"}},
+    )
+    served: Final = _ServedCost()
+    litellm.logging_callback_manager.add_litellm_callback(served)
+    limiter: Final = router.get_router_deployment_budget_limiter()
+    assert limiter is not None
+    prompt: Final = "Write a short story about a lighthouse keeper."
+    shared_logging, _ = litellm.utils.function_setup(
+        original_function="aresponses",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime.now(),
+        model="primary",
+        input=prompt,
+        stream=True,
+        litellm_call_id="budgeted-chain",
+    )
+    with respx.mock(assert_all_called=True) as upstream:
+        for group, model in _CHAIN.items():
+            upstream.post(url__startswith=f"https://{group}.invalid/").mock(return_value=_chain_hop(group, model))
+        try:
+            stream: Final = await router.aresponses(
+                model="primary",
+                input=prompt,
+                stream=True,
+                litellm_call_id="budgeted-chain",
+                litellm_logging_obj=shared_logging,
+            )
+            _ = [event async for event in stream]
+            await asyncio.wait_for(served.logged.wait(), 10)
+        finally:
+            router.retire()
+
+    provider_bill: Final = sum(
+        sum(
+            litellm.cost_per_token(
+                model=f"openai/{_CHAIN[group]}", prompt_tokens=tokens[0], completion_tokens=tokens[1]
+            )
+        )
+        for group, tokens in (("primary", _CUT_USAGE), ("middle", _CUT_USAGE), ("fallback", _ANSWER_USAGE))
+    )
+    assert served.cost == pytest.approx(provider_bill)
+    assert await limiter._get_current_provider_spend("openai") == pytest.approx(provider_bill)
 
 
 @pytest.mark.asyncio

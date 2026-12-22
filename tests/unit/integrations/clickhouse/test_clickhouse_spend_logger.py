@@ -32,7 +32,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     SETTLES_BACKGROUND_RESPONSE_KWARG,
     BackgroundResponseSettlement,
 )
-from litellm.types.utils import BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN, FailureLoggedCost, StandardLoggingPayload
+from litellm.types.utils import BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN, StandardLoggingPayload
 
 _JSON_OBJECT_ADAPTER: Final = TypeAdapter(Mapping[str, JsonValue])
 
@@ -594,17 +594,6 @@ def test_standard_payload_spend_preserves_unknown_and_known_costs(
     row: Final = spend_log_row_from_payload(payload, {"response_cost": llm_cost})
     assert row["spend"] == expected
     assert json.loads(json.dumps(row, allow_nan=False))["spend"] == expected
-
-
-@pytest.mark.parametrize(("status", "expected_spend"), [("success", 0.5), ("failure", 0.7)])
-def test_spend_leaves_out_only_what_the_request_failure_rows_already_carried(
-    status: Literal["success", "failure"], expected_spend: float
-) -> None:
-    payload: Final = cast(StandardLoggingPayload, _payload(status=status, response_cost=0.7))
-    row: Final = spend_log_row_from_payload(
-        payload, {"response_cost": 0.7, "exported_failure_cost_billed_on_success": FailureLoggedCost(0.2)}
-    )
-    assert row["spend"] == pytest.approx(expected_spend)
 
 
 @pytest.mark.parametrize("response_cost", (float("nan"), float("inf")))

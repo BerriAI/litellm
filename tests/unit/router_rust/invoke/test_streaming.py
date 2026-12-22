@@ -1190,6 +1190,23 @@ def test_reported_text_completion_stream_skips_cached_replies(stream_attempt: St
     assert wrapper.on_aclose is None
 
 
+def test_cut_leg_usage_leaves_a_fallback_answer_without_usage_unbilled() -> None:
+    from litellm.router_rust.invoke.streaming import _add_cut_leg_usage
+    from litellm.types.llms.openai import ResponseCompletedEvent, ResponsesAPIResponse
+    from litellm.types.utils import Usage
+
+    answer: Final = ResponseCompletedEvent(
+        type="response.completed",
+        response=ResponsesAPIResponse(
+            id="resp_fallback", created_at=0, output=[], model="fallback-model", status="completed", usage=None
+        ),
+    )
+
+    _add_cut_leg_usage(answer, (Usage(prompt_tokens=17, completion_tokens=7, total_tokens=24), 0.000045))
+
+    assert answer.response.usage is None
+
+
 @pytest.mark.asyncio
 async def test_leased_async_stream_cancellation_closes_upstream_before_lease_release() -> None:
     from litellm.router_rust.invoke.streaming import _LeasedAsyncStream

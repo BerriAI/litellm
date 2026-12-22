@@ -9,7 +9,6 @@ import pytest
 from litellm.integrations.pointfive.logger import PointFiveLogger
 from litellm.integrations.pointfive.upload_client import PointFiveUploadError
 from litellm.types.integrations.pointfive import DEFAULT_API_URL, PointFiveInitParams, PointFiveUploadFailure
-from litellm.types.utils import FailureLoggedCost
 
 OBJECT_KEY = "some/object.ndjson.gz"
 
@@ -84,30 +83,6 @@ async def test_failed_requests_are_logged_too():
 
     await _settle(logger)
     assert [record["id"] for record in upload_client.records()] == ["failed"]
-
-
-@pytest.mark.asyncio
-async def test_a_success_record_leaves_out_the_cost_its_failure_record_already_carried():
-    upload_client = FakeUploadClient()
-    logger = _logger(upload_client, batch_size=2)
-
-    await logger.async_log_failure_event(
-        {"standard_logging_object": {"id": "cut", "status": "failure", "response_cost": 0.2}}, None, None, None
-    )
-    await logger.async_log_success_event(
-        {
-            "standard_logging_object": {"id": "served", "status": "success", "response_cost": 0.7},
-            "exported_failure_cost_billed_on_success": FailureLoggedCost(0.2),
-        },
-        None,
-        None,
-        None,
-    )
-
-    await _settle(logger)
-    assert {record["id"]: record["response_cost"] for record in upload_client.records()} == pytest.approx(
-        {"cut": 0.2, "served": 0.5}
-    )
 
 
 @pytest.mark.asyncio
