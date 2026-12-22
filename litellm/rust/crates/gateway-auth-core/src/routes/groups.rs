@@ -32,7 +32,7 @@ impl Entries {
     }
 }
 
-const OPENAI_MODELS_ROUTE: &str = "/v1/models";
+const V1_ROOT: &str = "/v1/";
 const GEMINI_V1_ACTIONS: [&str; 3] = [":countTokens", ":generateContent", ":streamGenerateContent"];
 
 /// `GEMINI_V1_ACTION_ROUTE`: google-genai's default `/v1/models/{model}:<action>` inference path.
@@ -49,14 +49,16 @@ fn is_gemini_v1_action(route: &str) -> bool {
         .is_some_and(|model| !model.contains('\n'))
 }
 
-/// `grants_reaching_route`: an OpenAI model-listing grant (`/v1/models`, `/v1/models/{model_id}`,
-/// `/v1/models*`) shares the Gemini v1 prefix but never grants Gemini inference.
+/// `grants_reaching_route`: a grant narrower than `/v1/*` (`/v1/models`, `/v1/models/{model_id}`,
+/// `/v1/model*`) only shares the Gemini v1 prefix, so Gemini inference needs its own route or
+/// template, or a grant of all of `/v1`.
 fn reaches_gemini_v1_action(route: &str, allowed: &str) -> bool {
     allowed == route
         || is_gemini_v1_action(allowed)
-        || !allowed
+        || allowed
             .trim_end_matches('*')
-            .starts_with(OPENAI_MODELS_ROUTE)
+            .strip_prefix(V1_ROOT)
+            .is_none_or(str::is_empty)
 }
 
 /// `LiteLLMRoutes` by member name, which the host hands in with its settings.
@@ -199,7 +201,7 @@ impl RouteGroups {
 }
 
 /// `route_matches_wildcard_pattern` over `grants_reaching_route`: an exact route or a prefix ending
-/// in `*`, never an OpenAI model-listing grant for a Gemini v1 action.
+/// in `*`, never a grant that only shares a Gemini v1 action's prefix.
 pub(crate) fn grants_route(route: &str, allowed: &str) -> bool {
     (!is_gemini_v1_action(route) || reaches_gemini_v1_action(route, allowed))
         && matches_wildcard(route, allowed)
@@ -307,6 +309,22 @@ mod tests {
         false
     )]
     #[case::model_list_wildcard_still_retrieves("/v1/models*", "/v1/models/gpt-4o", true)]
+    #[case::shorter_model_wildcard_is_not_gemini_v1(
+        "/v1/model*",
+        "/v1/models/gemini-2.5-flash:generateContent",
+        false
+    )]
+    #[case::shortest_model_wildcard_is_not_gemini_v1(
+        "/v1/m*",
+        "/v1/models/gemini-2.5-flash:streamGenerateContent",
+        false
+    )]
+    #[case::shorter_model_wildcard_still_retrieves("/v1/model*", "/v1/models/gpt-4o", true)]
+    #[case::v1_prefix_wildcard_reaches_gemini_v1(
+        "/v1*",
+        "/v1/models/gemini-2.5-flash:generateContent",
+        true
+    )]
     #[case::v1_wildcard_reaches_gemini_v1(
         "/v1/*",
         "/v1/models/gemini-2.5-flash:streamGenerateContent",

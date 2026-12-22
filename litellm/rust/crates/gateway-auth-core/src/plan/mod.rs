@@ -155,7 +155,7 @@ mod tests {
                 "/spend/calculate".to_owned(),
                 "/metrics".to_owned(),
                 "/metrics/".to_owned(),
-                "/v1/models*".to_owned(),
+                "/v1/model*".to_owned(),
             ]))),
             ..GeneralSettings::default()
         };

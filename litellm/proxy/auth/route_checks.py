@@ -134,7 +134,7 @@ _UNBILLED_ROUTES: Final[frozenset[str]] = frozenset(
 _TOKEN_COUNTING_SEGMENTS: Final[frozenset[str]] = frozenset({"count_tokens", "count-tokens"})
 _TOKEN_COUNTING_ACTION: Final = "countTokens"
 GEMINI_V1_ACTION_ROUTE: Final = re.compile(r"^/v1/models/(.*):(?:countTokens|generateContent|streamGenerateContent)$")
-_OPENAI_MODELS_ROUTE: Final = "/v1/models"
+_V1_ROOT: Final = "/v1/"
 _GEMINI_V1_ACTION_TEMPLATES: Final = frozenset(
     template for template in LiteLLMRoutes.google_routes.value if GEMINI_V1_ACTION_ROUTE.match(template)
 )
@@ -776,7 +776,8 @@ class RouteChecks:
             for allowed_route in allowed_routes
             if allowed_route == route
             or allowed_route in _GEMINI_V1_ACTION_TEMPLATES
-            or not allowed_route.rstrip("*").startswith(_OPENAI_MODELS_ROUTE)
+            or allowed_route.rstrip("*") == _V1_ROOT
+            or not allowed_route.startswith(_V1_ROOT)
         )
 
     @staticmethod
