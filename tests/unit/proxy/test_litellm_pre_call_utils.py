@@ -629,6 +629,32 @@ async def test_add_litellm_data_to_request_strips_all_user_api_key_prefix_keys()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("auth_end_user", [None, "alice"])
+async def test_batch_create_body_key_never_sets_the_cost_tracked_end_user(auth_end_user: str | None) -> None:
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+    from litellm.utils import get_end_user_id_for_cost_tracking
+
+    updated: Final = await add_litellm_data_to_request(
+        data={
+            "input_file_id": "file-abc",
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h",
+            "user_api_key_end_user_id": "body-end-user",
+            "user_api_key_team_id": "body-team",
+        },
+        request=_batches_request_mock(),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", team_id="real-team", end_user_id=auth_end_user),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    assert get_end_user_id_for_cost_tracking(updated) == auth_end_user
+    assert updated["litellm_metadata"]["user_api_key_team_id"] == "real-team"
+    assert [key for key in updated["proxy_server_request"]["body"] if key.startswith("user_api_key_")] == []
+
+
+@pytest.mark.asyncio
 async def test_add_litellm_data_to_request_string_metadata_does_not_crash():
     """Regression: pre-strip code that pre-populated data['metadata'][k]=v
     before the string-to-dict parse would crash on JSON-string metadata.
@@ -10007,6 +10033,102 @@ async def test_semantic_cache_uses_authenticated_policy_and_reports_scope(
     headers = ProxyBaseLLMRequestProcessing.get_custom_headers(user_api_key_dict=key, request_data=updated)
     assert headers["x-litellm-cache-scope"] == scope
     assert cache.should_use_cache(**updated) is uses_cache
+
+
+_SEMANTIC_SCOPE_PROMPT: Final = "What is the capital of France?"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route, body",
+    [
+        pytest.param(
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": _SEMANTIC_SCOPE_PROMPT}]},
+            id="chat-completions",
+        ),
+        pytest.param(
+            "/v1/messages",
+            {"max_tokens": 16, "messages": [{"role": "user", "content": _SEMANTIC_SCOPE_PROMPT}]},
+            id="messages",
+        ),
+        pytest.param("/v1/responses", {"input": _SEMANTIC_SCOPE_PROMPT}, id="responses"),
+    ],
+)
+@pytest.mark.parametrize(
+    "caller",
+    [
+        pytest.param(UserAPIKeyAuth(api_key="hashed-key-b", team_id="team-1"), id="virtual-key"),
+        pytest.param(UserAPIKeyAuth(api_key=None, user_id="jwt-user", team_id="team-1"), id="jwt"),
+    ],
+)
+async def test_semantic_cache_scope_ignores_caller_sent_user_api_key(
+    route: str, body: dict[str, object], caller: UserAPIKeyAuth
+):
+    cache: Final = Cache(
+        type=LiteLLMCacheType.REDIS_SEMANTIC,
+        redis_url="redis://localhost:6379",
+        similarity_threshold=0.8,
+    )
+    victim: Final = UserAPIKeyAuth(api_key="hashed-key-a", team_id="team-1")
+    forged_identity: Final = {"user_api_key": victim.api_key}
+
+    async def cache_key(user_api_key_dict: UserAPIKeyAuth, extra: dict[str, object]) -> str:
+        updated: Final = await add_litellm_data_to_request(
+            data={"model": "gpt-5.4-mini", **copy.deepcopy(body), **extra},
+            request=_make_request_mock(route, {"content-type": "application/json"}),
+            user_api_key_dict=user_api_key_dict,
+            proxy_config=MagicMock(),
+            general_settings={},
+            version="test-version",
+        )
+        return cache.get_cache_key(**updated)
+
+    own_key: Final = await cache_key(caller, {})
+    forged_key: Final = await cache_key(
+        caller,
+        {
+            "metadata": {**forged_identity},
+            "litellm_metadata": {**forged_identity},
+            "litellm_params": {"metadata": {**forged_identity}, "litellm_metadata": {**forged_identity}},
+        },
+    )
+
+    assert forged_key == own_key
+    assert own_key != await cache_key(victim, {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route, body",
+    [
+        pytest.param(
+            "/v1/messages",
+            {"max_tokens": 16, "messages": [{"role": "user", "content": _SEMANTIC_SCOPE_PROMPT}]},
+            id="messages",
+        ),
+        pytest.param("/v1/responses", {"input": _SEMANTIC_SCOPE_PROMPT}, id="responses"),
+    ],
+)
+async def test_spend_is_charged_to_the_authenticated_key_when_the_caller_sends_user_api_key(
+    route: str, body: dict[str, object]
+):
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+
+    caller: Final = UserAPIKeyAuth(api_key="hashed-key-b", team_id="team-1")
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": "gpt-5.4-mini", **copy.deepcopy(body), "metadata": {"user_api_key": "hashed-key-a"}},
+        request=_make_request_mock(route, {"content-type": "application/json"}),
+        user_api_key_dict=caller,
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+    litellm_params: Final = get_litellm_params(
+        metadata=updated.get("metadata"), litellm_metadata=updated.get("litellm_metadata")
+    )
+
+    assert get_litellm_metadata_from_kwargs({"litellm_params": litellm_params})["user_api_key"] == caller.api_key
 
 
 @pytest.mark.asyncio

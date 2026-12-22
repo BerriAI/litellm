@@ -44,10 +44,6 @@ class _HasModelDump(Protocol):
     def model_dump(self) -> object: ...
 
 
-class _Poppable(Protocol):
-    def pop(self, key: str, default: None, /) -> object: ...
-
-
 class _MlflowSpan(Protocol):
     @property
     def parent_id(self) -> object: ...
@@ -264,8 +260,9 @@ class MlflowLogger(CustomLogger):
         if tools := kwargs.get("tools"):
             inputs["tools"] = tools
 
+        optional_params: Final = require_get(kwargs.get("optional_params", {}))
         for key in ["functions", "tools", "stream", "tool_choice", "user"]:
-            if value := require_attributes(kwargs.get("optional_params", {}), _Poppable, "pop").pop(key, None):
+            if value := optional_params.get(key, None):
                 inputs[key] = value
 
         if prediction := kwargs.get("prediction"):

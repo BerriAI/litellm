@@ -264,6 +264,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_low_reasoning_effort: bool | None
     supports_xhigh_reasoning_effort: bool | None
     supports_max_reasoning_effort: bool | None
+    supports_persistent_reasoning: ReadOnly[bool | None]
     reasoning_effort_levels: ReadOnly[Sequence[str] | None]
     reasoning_modes: ReadOnly[Sequence[str] | None]
     reasoning_contexts: ReadOnly[Sequence[str] | None]
@@ -3265,6 +3266,11 @@ class StandardLoggingMCPToolCall(TypedDict, total=False):
     Name of the MCP server that the tool call was made to
     """
 
+    mcp_server_id: ReadOnly[str | None]
+    """
+    Id of the MCP server that the tool call was made to. Unlike the name, it never changes
+    """
+
     mcp_server_logo_url: str | None
     """
     Optional logo URL of the MCP server that the tool call was made to
@@ -4461,6 +4467,7 @@ DEPLOYMENT_SCOPED_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
         "supports_continuation",
         "reasoning_modes",
         "reasoning_contexts",
+        "supports_persistent_reasoning",
     }
 )
 
@@ -4863,6 +4870,7 @@ class LlmProviders(str, Enum):
     STRANDS_DECIDER = "strands_decider"
     LAYA = "laya"
     BESPOKE = "bespoke"
+    EEVO = "eevo"
     BIVIA = "bivia"
     EMPIRIOLABS = "empiriolabs"
     EU_JEV = "eu_jev"

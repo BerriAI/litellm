@@ -335,6 +335,16 @@ describe("provider_info_helpers", () => {
       expect(logo).toContain("tencent");
     });
 
+    it("should resolve the eevo slug and Eevo enum key to the Eevo name and bundled logo", () => {
+      const fromSlug = getProviderLogoAndName("eevo");
+      expect(fromSlug.displayName).toBe(Providers.Eevo);
+      expect(fromSlug.logo).toContain("eevo");
+
+      const fromEnumKey = getProviderLogoAndName("Eevo");
+      expect(fromEnumKey.displayName).toBe(Providers.Eevo);
+      expect(fromEnumKey.logo).toBe(fromSlug.logo);
+    });
+
     it("should resolve the typesafe slug and TypeSafe enum key to the TypeSafe name and bundled logo", () => {
       const fromSlug = getProviderLogoAndName("typesafe");
       expect(fromSlug.displayName).toBe(Providers.TypeSafe);
@@ -480,6 +490,7 @@ describe("provider_info_helpers", () => {
     it.each([
       [Providers.Laya, "laya/english"],
       [Providers.Bespoke, "bespoke/nimble"],
+      [Providers.Eevo, "eevo/eevo-1"],
       [Providers.Bivia, "bivia/dec-1"],
     ])("should return the %s decisions model placeholder", (provider, placeholder) => {
       expect(getPlaceholder(provider)).toBe(placeholder);

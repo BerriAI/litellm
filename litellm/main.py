@@ -163,6 +163,7 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
     reasoning_effort_needs_allowing,
     resolve_chat_reasoning,
 )
+from litellm.litellm_core_utils.reasoning_effort_utils import without_dropped_reasoning_fields
 from litellm.litellm_core_utils.request_timeout_resolver import (
     get_configured_request_timeout,
 )
@@ -1209,6 +1210,10 @@ class _AsyncTextCompletionStream:
 
     def __aiter__(self) -> "_AsyncTextCompletionStream":
         return self
+
+    @property
+    def source_stream(self) -> object | None:
+        return self._resolved if self._resolved is not None else self._response
 
     async def _resolve_source(self, source: object) -> object:
         if not asyncio.iscoroutine(source):
@@ -4375,8 +4380,6 @@ def _bridge_params_without_dropped_reasoning_fields(
     optional_params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
     routing_kwargs: Mapping[str, object],
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
-    from litellm.responses.utils import without_dropped_reasoning_fields
-
     extra_body: Final = as_str_mapping(optional_params.get("extra_body"))
     if extra_body is None:
         return optional_params
