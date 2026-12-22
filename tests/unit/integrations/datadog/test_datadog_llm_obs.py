@@ -1376,12 +1376,8 @@ def test_sync_sdk_call_gives_up_on_a_stalled_intake_within_seconds(
     assert all(0 < seconds <= 10 for seconds in timeouts.values())
 
 
-@pytest.mark.parametrize("hook", ["log_success_event", "log_failure_event"])
-def test_sync_sdk_call_returns_to_the_caller_before_a_slow_intake_replies(
-    logger_built_without_event_loop: DataDogLLMObsLogger,
-    respx_mock: respx.MockRouter,
-    sync_sends: ThreadPoolExecutor,
-    hook: str,
+def test_failed_sync_sdk_call_raises_to_the_caller_before_a_slow_intake_replies(
+    logger_built_without_event_loop: DataDogLLMObsLogger, respx_mock: respx.MockRouter, sync_sends: ThreadPoolExecutor
 ) -> None:
     caller_resumed: Final = threading.Event()
     caller_resumed_before_reply: Final[list[bool]] = []
@@ -1393,11 +1389,22 @@ def test_sync_sdk_call_returns_to_the_caller_before_a_slow_intake_replies(
     _ = respx_mock.post(INTAKE_URL).mock(side_effect=reply_slowly)
     start: Final = datetime(2026, 9, 1, 12, 0, 0)
 
-    getattr(logger_built_without_event_loop, hook)(build_payload(), None, start, start + timedelta(seconds=2))
+    logger_built_without_event_loop.log_failure_event(build_payload(), None, start, start + timedelta(seconds=2))
     caller_resumed.set()
     sync_sends.shutdown(wait=True)
 
     assert caller_resumed_before_reply == [True]
+
+
+def test_successful_sync_sdk_span_is_sent_before_the_logging_thread_moves_on(
+    logger_built_without_event_loop: DataDogLLMObsLogger, respx_mock: respx.MockRouter
+) -> None:
+    intake: Final = respx_mock.post(INTAKE_URL).respond(202)
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+
+    logger_built_without_event_loop.log_success_event(build_payload(), None, start, start + timedelta(seconds=2))
+
+    assert intake.call_count == 1, "a script that exits right after its call cannot hand the send to another thread"
 
 
 @pytest.mark.respx(assert_all_called=False)

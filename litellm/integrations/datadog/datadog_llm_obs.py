@@ -592,19 +592,12 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         api_key_header: Final = {"DD-API-KEY": self.DD_API_KEY} if self.DD_API_KEY else {}
         return body, {"Content-Type": "application/json", **api_key_header}
 
-    def _log_sync_event(
-        self,
-        kwargs: dict[str, object],  # mutable-ok: create_llm_obs_payload takes the callback kwargs dict
-        start_time: datetime,
-        end_time: datetime,
-    ) -> None:
+    def _should_send_sync_span(self, kwargs: Mapping[str, object]) -> bool:
         from litellm.litellm_core_utils.litellm_logging import Logging
 
         if not Logging.is_sync_litellm_request(_mapping_field(kwargs, "litellm_params")):
-            return
-        if self._async_queued_sync_call_ids.pop(str(kwargs.get("litellm_call_id")), "absent") is None:
-            return
-        _ = executor.submit(self._send_sync_span, kwargs, start_time, end_time)
+            return False
+        return self._async_queued_sync_call_ids.pop(str(kwargs.get("litellm_call_id")), "absent") is not None
 
     def _send_sync_span(
         self,
@@ -638,7 +631,8 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         start_time: datetime,
         end_time: datetime,
     ) -> None:
-        self._log_sync_event(kwargs, start_time, end_time)
+        if self._should_send_sync_span(kwargs):
+            self._send_sync_span(kwargs, start_time, end_time)
 
     def log_failure_event(
         self,
@@ -647,7 +641,9 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         start_time: datetime,
         end_time: datetime,
     ) -> None:
-        self._log_sync_event(kwargs, start_time, end_time)
+        # The failure hook runs on the caller's thread, unlike the success hook, so sending here would delay the error
+        if self._should_send_sync_span(kwargs):
+            _ = executor.submit(self._send_sync_span, kwargs, start_time, end_time)
 
     def _remember_async_queued_sync_call(self, kwargs: Mapping[str, object]) -> None:
         from litellm.litellm_core_utils.litellm_logging import Logging
