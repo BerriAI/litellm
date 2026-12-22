@@ -1,0 +1,37 @@
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"headline-no-log\"}" | jq -r .key)
+
+$ curl -s -D $HDR localhost:$PORT/v1/chat/completions -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -d "{\"model\": \"gpt-mini\", \"messages\": [{\"role\": \"user\", \"content\": \"Write one short sentence about a lighthouse at night. ref $MARK\"}], \"no-log\": true}" | jq -c "{model, answer: .choices[0].message.content, usage: {prompt_tokens: .usage.prompt_tokens, completion_tokens: .usage.completion_tokens}}"
+{"model":"gpt-mini","answer":"The lighthouse beam cut through the dark night, guiding ships safely along the coast.","usage":{"prompt_tokens":29,"completion_tokens":19}}
+
+$ grep -iE "^HTTP|x-litellm-call-id|x-litellm-response-cost" $HDR
+HTTP/1.1 200 OK
+x-litellm-call-id: 4713e058-d9e1-4747-bcbd-fc2e6c5f0440
+x-litellm-response-cost: 0.00010725
+x-litellm-response-cost-original: 0.00010725
+x-litellm-response-cost-discount-amount: 0.0
+x-litellm-response-cost-margin-amount: 0.0
+x-litellm-response-cost-margin-percent: 0.0
+x-litellm-response-cost-input: 2.175e-05
+x-litellm-response-cost-output: 8.55e-05
+x-litellm-response-cost-tool-usage: 0.0
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"headline-no-log\"" | grep -E "^litellm_(requests|spend|total_tokens)_metric_total" | sed -E "s/hashed_api_key=\"<redacted>\"/hashed_api_key=\"<hash>\"/"
+litellm_requests_metric_total{api_key_alias="headline-no-log",api_provider="openai",client_ip="127.0.0.1",end_user="None",hashed_api_key="<hash>",model="gpt-5.4-mini",model_id="f0eaae7bdb6d3cbb070d4c5ea20d3c0c2b5df5f68dc6fcb0eee72bc7f3e55336",org_alias="None",org_id="None",requested_model="gpt-mini",team="None",team_alias="None",user="None",user_agent="curl/8.7.1",user_email="None"} 1.0
+litellm_spend_metric_total{api_key_alias="headline-no-log",api_provider="openai",client_ip="127.0.0.1",end_user="None",hashed_api_key="<hash>",model="gpt-5.4-mini",model_id="f0eaae7bdb6d3cbb070d4c5ea20d3c0c2b5df5f68dc6fcb0eee72bc7f3e55336",org_alias="None",org_id="None",requested_model="gpt-mini",service_tier="default",team="None",team_alias="None",user="None",user_agent="curl/8.7.1",user_email="None"} 0.00010725
+litellm_total_tokens_metric_total{api_key_alias="headline-no-log",api_provider="openai",end_user="None",hashed_api_key="<hash>",model="gpt-5.4-mini",model_id="f0eaae7bdb6d3cbb070d4c5ea20d3c0c2b5df5f68dc6fcb0eee72bc7f3e55336",org_alias="None",org_id="None",requested_model="gpt-mini",team="None",team_alias="None",user="None",user_email="None"} 48.0
+
+$ curl -s "localhost:$PORT/spend/logs?request_id=$CALL_ID" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c ".[] | {status, spend, total_tokens, messages, response, stored_no_log: .proxy_server_request[\"no-log\"]}"
+{"status":"success","spend":0.00010725,"total_tokens":48,"messages":{},"response":{"id":"chatcmpl-ExnbX7DFOog92Exaw3nxi0SiuYLAk","model":"gpt-mini","usage":{"total_tokens":48,"prompt_tokens":29,"completion_tokens":19,"prompt_tokens_details":{"audio_tokens":0,"cached_tokens":0},"completion_tokens_details":{"audio_tokens":0,"reasoning_tokens":0,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}},"object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"redacted-by-litellm","refusal":null,"tool_calls":null,"annotations":null,"function_call":null},"finish_reason":"stop","provider_specific_fields":{}}],"created":1797920739,"service_tier":"default","system_fingerprint":null},"stored_no_log":true}
+
+$ curl -s "localhost:28204/api/traces?service=qa-$NAME&lookback=1h&tags=%7B%22litellm.call_id%22%3A%22$CALL_ID%22%7D" | jq -c "[.data[].spans[] | {span: .operationName, usage: ([.tags[] | select(.key | test(\"usage|cost\")) | {(.key): .value}] | add)}]"
+[{"span":"postgres.select LiteLLM_ModelAccessGroupBudgetTable","usage":null},{"span":"auth /v1/chat/completions","usage":null},{"span":"route gpt-mini","usage":null},{"span":"redis.pipeline router_cooldowns","usage":null},{"span":"POST /v1/chat/completions","usage":null},{"span":"chat gpt-mini","usage":{"gen_ai.usage.cache_read.input_tokens":0,"gen_ai.usage.completion_tokens":19,"gen_ai.usage.input_tokens":29,"gen_ai.usage.output_tokens":19,"gen_ai.usage.prompt_tokens":29,"gen_ai.usage.total_tokens":48,"litellm.cost.discount_amount":0,"litellm.cost.discount_percent":0,"litellm.cost.input":0.00002175,"litellm.cost.margin_fixed_amount":0,"litellm.cost.margin_percent":0,"litellm.cost.margin_total_amount":0,"litellm.cost.original":0.00010725,"litellm.cost.output":0.0000855,"litellm.cost.tool_usage":0,"litellm.cost.total":0.00010725}},{"span":"postgres.select LiteLLM_VerificationToken","usage":null}]
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:28205/api/public/observations?limit=100" | jq -c --arg id $CALL_ID "[.data[] | select(.metadata.litellm_call_id == \$id) | {name, input, output, usageDetails, totalCost: .calculatedTotalCost}]"
+[{"name":"litellm:headline-no-log","input":{"messages":[{"role":"user","content":"redacted-by-litellm"}]},"output":{"content":"redacted-by-litellm","role":"assistant","tool_calls":null,"function_call":null,"provider_specific_fields":null,"annotations":null,"refusal":null},"usageDetails":{"input":29,"output":19,"total":48,"cache_creation_input_tokens":0,"cache_read_input_tokens":0},"totalCost":0.00010725}]
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:28205/api/public/observations?limit=100" | grep -c "$MARK"
+0
+
+$ grep -h "$CALL_ID" $CB_EVENTS | jq -c "{event, prompt_tokens, completion_tokens, response_cost, slo_messages, slo_response, prompt_marks}"
+{"event":"success","prompt_tokens":29,"completion_tokens":19,"response_cost":0.00010725,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]","slo_response":"{'id': 'chatcmpl-ExnbX7DFOog92Exaw3nxi0SiuYLAk', 'created': 1797920739, 'model': 'gpt-mini', 'object': 'chat.completion', 'system_fingerprint': None, 'choices':","prompt_marks":[]}
+
