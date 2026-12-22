@@ -49189,6 +49189,28 @@
                 "description": "Filter by category",
                 "title": "Category"
               }
+            },
+            {
+              "description": "Filter by deployment mode ('remote' or 'self_hosted')",
+              "in": "query",
+              "name": "deployment_mode",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "remote",
+                      "self_hosted"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Filter by deployment mode ('remote' or 'self_hosted')",
+                "title": "Deployment Mode"
+              }
             }
           ],
           "responses": {
