@@ -169,6 +169,7 @@ from ..common_utils import (
     refusal_params,
     requests_thinking,
     requires_native_compaction_beta,
+    resolve_native_advisor_model,
     stop_reason_provider_specific_fields,
     strip_advisor_blocks_from_messages,
     tool_search_result_renamed,
@@ -1667,7 +1668,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             _advisor_tool: Final = AnthropicAdvisorTool(
                 type=ANTHROPIC_ADVISOR_TOOL_TYPE,
                 name="advisor",
-                model=advisor_model,
+                model=resolve_native_advisor_model(advisor_model),
             )
             if _tool_dict.get("max_uses") is not None:
                 _advisor_tool["max_uses"] = _tool_dict["max_uses"]
