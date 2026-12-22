@@ -32,16 +32,29 @@ def _accepts_reasoning_effort(model: str) -> bool:
     return row is None or row.get("supports_reasoning") is True
 
 
+def _effort_level(effort: object) -> object:
+    match effort:
+        case {"effort": str(level)}:
+            return level
+        case Mapping():
+            return None
+        case _:
+            return effort
+
+
 def _reasoning_effort_param(
     effort: object, model: str, drop_params: bool, rounding: ReasoningEffortRounding
 ) -> Mapping[str, object]:
     """Rounds onto the levels the catalog row declares, for the same sibling reason as _accepts_reasoning_effort"""
-    if effort == DEFAULT_REASONING_EFFORT:
+    level: Final = _effort_level(effort)
+    if level == DEFAULT_REASONING_EFFORT:
         return _NO_PARAM
-    declared: Final = declared_reasoning_efforts_for_map_key(f"nebius/{model}")
-    if declared is None or not isinstance(effort, str):
-        return MappingProxyType({"reasoning_effort": effort})
-    accepted: Final = nearest_declared_reasoning_effort(effort, declared, rounding)
+    if not isinstance(level, str):
+        return _NO_PARAM if drop_params else MappingProxyType({"reasoning_effort": effort})
+    declared: Final = declared_reasoning_efforts_for_map_key(f"nebius/{model.removeprefix('nebius/')}")
+    if declared is None:
+        return MappingProxyType({"reasoning_effort": level})
+    accepted: Final = nearest_declared_reasoning_effort(level, declared, rounding)
     if accepted not in declared and drop_params:
         return _NO_PARAM
     return MappingProxyType({"reasoning_effort": accepted})

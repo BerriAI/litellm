@@ -241,6 +241,34 @@ def test_nebius_sends_only_a_declared_reasoning_effort_at_least_as_strong(model:
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("model", _models_declaring_reasoning_levels())
+@pytest.mark.parametrize("effort", REASONING_EFFORT_STRENGTH_ORDER)
+def test_nebius_sends_an_object_reasoning_effort_as_the_string_level_it_would_send_for_that_effort(
+    model: str, effort: str
+) -> None:
+    sent: Final = _sent_body(model, reasoning_effort={"effort": effort, "summary": "auto"})["reasoning_effort"]
+
+    assert sent == _sent_body(model, reasoning_effort=effort)["reasoning_effort"]
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_nebius_drops_a_reasoning_effort_with_no_effort_level_when_drop_params_is_on() -> None:
+    model: Final = _models_declaring_reasoning_levels()[0]
+
+    assert "reasoning_effort" not in _sent_body(model, reasoning_effort={"summary": "auto"}, drop_params=True)
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("model", _models_declaring_reasoning_levels())
+@pytest.mark.parametrize("effort", REASONING_EFFORT_STRENGTH_ORDER)
+def test_a_nebius_prefixed_model_name_rounds_reasoning_effort_like_the_bare_name(model: str, effort: str) -> None:
+    def mapped(name: str) -> dict[str, object]:
+        return litellm.NebiusConfig().map_openai_params({"reasoning_effort": effort}, {}, name, drop_params=False)
+
+    assert mapped(f"nebius/{model}") == mapped(model)
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
 @pytest.mark.parametrize("effort", ["none", *REASONING_EFFORT_STRENGTH_ORDER])
 def test_nebius_forwards_reasoning_effort_unchanged_for_a_model_the_catalog_does_not_describe(effort: str) -> None:
     assert _sent_body("acme/unlisted-reasoner", reasoning_effort=effort)["reasoning_effort"] == effort
@@ -281,7 +309,11 @@ def test_nebius_rounds_reasoning_effort_the_way_each_deployment_configured() -> 
                 "litellm_params": deployment,
                 "model_info": {"id": "rounds-down", "reasoning_effort_rounding": "down"},
             },
-            {"model_name": "rounds-by-default", "litellm_params": deployment, "model_info": {"id": "rounds-by-default"}},
+            {
+                "model_name": "rounds-by-default",
+                "litellm_params": deployment,
+                "model_info": {"id": "rounds-by-default"},
+            },
         ]
     )
     with respx.mock() as upstream:
