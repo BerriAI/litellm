@@ -62,7 +62,7 @@ impl PricedDecision<'_> {
             requested_model: Some(self.request_model.into()),
             service_tier: None,
             data_residency: identity.data_residency.clone(),
-            vertex_location: None,
+            vertex_location: identity.vertex_location.as_deref().map(Into::into),
             at,
             adjust: Some(AdjustFacts {
                 provider: Some(provider.into()),
@@ -316,6 +316,25 @@ mod tests {
         cached_usage(),
         Some("eu"),
         0.001298
+    )]
+    #[case::vertex_ai(
+        DecisionsProvider::VertexAi,
+        "judge",
+        cached_rates(),
+        cached_usage(),
+        None,
+        0.00257
+    )]
+    #[case::vertex_ai_over_its_token_threshold(
+        DecisionsProvider::VertexAi,
+        "judge",
+        json!({"input_cost_per_token": 3e-6, "output_cost_per_token": 9e-6, "input_cost_per_token_above_200k_tokens": 6e-6}),
+        DecisionsIRUsage { input_tokens: 300_000, output_tokens: 20, ..DecisionsIRUsage::default() },
+        None,
+        1.80018
+    )]
+    #[case::vertex_ai_with_no_residency_uplift(
+        DecisionsProvider::VertexAi, "judge", eu_uplift(json!({})), cached_usage(), Some("eu"), 0.00318
     )]
     #[case::hosted_vllm_with_a_residency_uplift(
         DecisionsProvider::HostedVllm, "judge", eu_uplift(json!({})), cached_usage(), Some("eu"), 0.003498

@@ -96,6 +96,8 @@ pub struct CallIdentity {
     pub provider_response_model: Option<String>,
     /// `_hidden_params["model"]`, read when the response names no model
     pub hidden_model: Option<String>,
+    /// A Decisions call, for which Vertex AI models other than Claude are priced here too
+    pub decisions: bool,
 }
 
 /// The rows to try in order, each tried only when the one before it could not be priced, then what is left
@@ -213,7 +215,11 @@ enum Step {
 
 /// The rows Python would try to price `call` with, in its order
 pub fn candidates<T: CandidateTable + ?Sized>(table: &T, call: &CallIdentity) -> CandidateRows {
-    Walk { table }.candidates(call)
+    Walk {
+        table,
+        decisions: call.decisions,
+    }
+    .candidates(call)
 }
 
 /// Port of `decisions/call.py` `_pricing_model`, the `provider_response_model` a Decisions response carries: the
@@ -251,11 +257,16 @@ pub fn priced_row<T: CandidateTable + ?Sized>(
     provider: &str,
     region: Option<&str>,
 ) -> Result<Option<RowRef>, RustRefusal> {
-    Walk { table }.priced_row(model, provider, region)
+    Walk {
+        table,
+        decisions: false,
+    }
+    .priced_row(model, provider, region)
 }
 
 struct Walk<'a, T: ?Sized> {
     table: &'a T,
+    decisions: bool,
 }
 
 impl<T: CandidateTable + ?Sized> Walk<'_, T> {
@@ -528,7 +539,7 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
             .find(|name| self.table.contains(name))
             .unwrap_or(model);
         let lookup = match provider {
-            CostProvider::VertexAi if !without_prefix.contains("claude") => {
+            CostProvider::VertexAi if !self.decisions && !without_prefix.contains("claude") => {
                 return Step::Defer(RustRefusal::ModelName);
             }
             CostProvider::VertexAi => self.lookup(without_prefix, p),

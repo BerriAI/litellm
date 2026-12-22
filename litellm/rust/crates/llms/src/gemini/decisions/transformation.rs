@@ -22,17 +22,18 @@ const PREDICATE_INSTRUCTIONS: &str = "Does the input match the true rather than 
 const CHOICE_INSTRUCTIONS: &str = "Choose the option that best matches the input.";
 const SCORE_INSTRUCTIONS: &str = "Rate the input against the ordered criteria.";
 
-/// `names_unnamed_model` is Python's `GeminiSystemOneConfig`, the config a System One caller uses
+/// `names_unnamed_model_under` is the provider Python's `GeminiSystemOneConfig`, the config a System One
+/// caller uses, names a model with when the answer names none
 pub struct GeminiDecisionsConfig {
-    names_unnamed_model: bool,
+    pub(crate) names_unnamed_model_under: Option<&'static str>,
 }
 
 pub const GEMINI_DECISIONS_CONFIG: GeminiDecisionsConfig = GeminiDecisionsConfig {
-    names_unnamed_model: false,
+    names_unnamed_model_under: None,
 };
 
 pub const GEMINI_SYSTEMONE_CONFIG: GeminiDecisionsConfig = GeminiDecisionsConfig {
-    names_unnamed_model: true,
+    names_unnamed_model_under: Some("gemini"),
 };
 
 impl BaseDecisionsConfig for GeminiDecisionsConfig {
@@ -182,11 +183,11 @@ impl BaseDecisionsConfig for GeminiDecisionsConfig {
         request: &DecisionsIRRequest,
     ) -> Result<DecisionsIRResponse, DecisionsResponseError> {
         let response = read_decisions_response(self, body, request)?;
-        if !self.names_unnamed_model || response.model.is_some() {
-            return Ok(response);
-        }
+        let named = self
+            .names_unnamed_model_under
+            .map(|provider| format!("{provider}/{}", sent.model));
         Ok(DecisionsIRResponse {
-            model: Some(format!("gemini/{}", sent.model)),
+            model: response.model.or(named),
             ..response
         })
     }

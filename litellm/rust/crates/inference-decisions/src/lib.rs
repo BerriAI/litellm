@@ -13,10 +13,12 @@ mod provider;
 #[cfg(test)]
 mod test_support;
 mod validate;
+mod vertex;
 
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
+use litellm_auth::AuthServices;
 use litellm_cost::candidates::TokenPricing;
 use litellm_host::interceptors::Interceptors;
 use litellm_host::observation::ObservationSender;
@@ -32,6 +34,7 @@ use crate::types::{DecisionsReply, DecisionsRequest};
 pub struct DecisionsRoute {
     http: litellm_http::Client,
     media: MediaFetcher,
+    auth: Arc<AuthServices>,
     secrets: Arc<dyn SecretSource>,
     pricing: Option<Arc<dyn TokenPricing>>,
 }
@@ -40,11 +43,13 @@ impl DecisionsRoute {
     pub fn new(
         http: litellm_http::Client,
         media: MediaFetcher,
+        auth: Arc<AuthServices>,
         secrets: Arc<dyn SecretSource>,
     ) -> Self {
         Self {
             http,
             media,
+            auth,
             secrets,
             pricing: None,
         }
@@ -90,6 +95,7 @@ impl DecisionsRoute {
             let call = prepare::prepare(request, provider, upstream_model, &*secrets)?;
             litellm_inference::diagnostic::record_provider(&call.model, call.provider_name());
             let call = images::checked(call, &self.media).await?;
+            let call = vertex::signed_in(call, &self.auth.vertex_login).await?;
             handler::send(
                 &self.http,
                 interceptors,
@@ -104,9 +110,15 @@ impl DecisionsRoute {
 }
 
 /// Whether the route serves a call to `model` itself, the decision it declines an unported
-/// provider by, so a host can hand such a call to Python before it is made
-pub fn serves(model: &str, custom_llm_provider: Option<&str>) -> bool {
-    prepare::ported(model, custom_llm_provider).is_ok()
+/// provider or model by, so a host can hand such a call to Python before it is made. `decisions_mode`
+/// is what the catalog says of the model, as in `CatalogFacts`
+pub fn serves(
+    model: &str,
+    custom_llm_provider: Option<&str>,
+    decisions_mode: Option<bool>,
+) -> bool {
+    prepare::ported(model, custom_llm_provider)
+        .is_ok_and(|(provider, model)| provider.serves(model, decisions_mode))
 }
 
 /// Whether Python may sign a call to `model` with no `api_key` of its own by a credential it

@@ -29,6 +29,7 @@ use serde_json::{Map, Value};
 use crate::{
     CallType, Checked, Error, Gateway,
     error::ErrorFormat,
+    messages::ANTHROPIC_API_HEADERS,
     model_restamp::{NamesModel, ReportedModel},
     pricing,
     record::Recorder,
@@ -162,7 +163,7 @@ impl<'a, H: Host, F: Format> DecisionsAttempt<'a, H, F> {
             gateway,
             call: DecisionsCall::read::<F>(body.clone())?,
             body,
-            provider_specific_header: typesafe_danger_zone_headers(headers),
+            provider_specific_header: provider_specific_headers(headers),
             format: PhantomData,
         })
     }
@@ -220,29 +221,38 @@ impl<'a, H: Host, F: Format> DecisionsAttempt<'a, H, F> {
                 &params.model,
                 params.custom_llm_provider.as_deref(),
             ),
+            vertex: params.vertex.clone(),
             pricing: pricing::identity(deployment, cost_map.catalog(), &|_| None),
         })
     }
 }
 
-/// The client's `typesafe-danger-zone-*` headers, scoped to TypeSafe as the proxy scopes them
-fn typesafe_danger_zone_headers(headers: &HeaderMap) -> Option<ProviderSpecificHeaders> {
-    let extra_headers: Map<String, Value> = headers
-        .iter()
-        .filter(|(name, _)| {
-            name.as_str()
-                .starts_with(TYPESAFE_DANGER_ZONE_HEADER_PREFIX)
-        })
-        .filter_map(|(name, value)| {
-            Some((name.as_str().to_owned(), Value::from(value.to_str().ok()?)))
-        })
-        .collect();
-    (!extra_headers.is_empty()).then(|| {
-        ProviderSpecificHeaders::One(ProviderSpecificHeader {
-            custom_llm_provider: "typesafe".to_owned(),
+/// The client's headers the proxy forwards, each scoped to the one Decisions provider it is for:
+/// `typesafe-danger-zone-*` to TypeSafe and the Anthropic API ones to Vertex AI
+fn provider_specific_headers(headers: &HeaderMap) -> Option<ProviderSpecificHeaders> {
+    let scoped = |provider: &str, forwards: fn(&str) -> bool| {
+        let extra_headers: Map<String, Value> = headers
+            .iter()
+            .filter(|(name, _)| forwards(name.as_str()))
+            .filter_map(|(name, value)| {
+                Some((name.as_str().to_owned(), Value::from(value.to_str().ok()?)))
+            })
+            .collect();
+        (!extra_headers.is_empty()).then(|| ProviderSpecificHeader {
+            custom_llm_provider: provider.to_owned(),
             extra_headers,
         })
-    })
+    };
+    let forwarded: Vec<_> = [
+        scoped("typesafe", |name| {
+            name.starts_with(TYPESAFE_DANGER_ZONE_HEADER_PREFIX)
+        }),
+        scoped("vertex_ai", |name| ANTHROPIC_API_HEADERS.contains(&name)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!forwarded.is_empty()).then_some(ProviderSpecificHeaders::Many(forwarded))
 }
 
 fn invalid(detail: ErrorDetail) -> Error {
@@ -266,6 +276,18 @@ pub fn reads_body(systemone: bool, body: &Map<String, Value>) -> bool {
     } else {
         OpenAi::body(body).is_ok()
     }
+}
+
+/// Whether the route serves a call to `deployment` itself, which on Vertex AI depends on the mode
+/// `catalog` lists the model with
+pub fn serves(catalog: Option<&Catalog>, deployment: &Deployment) -> bool {
+    let params = &deployment.params;
+    let provider = params.custom_llm_provider.as_deref();
+    litellm_inference_decisions::serves(
+        &params.model,
+        provider,
+        catalog.and_then(|catalog| catalog_facts(catalog, &params.model, provider).decisions_mode),
+    )
 }
 
 /// Whether the body carries what a deployment can refuse to take: audio, videos or an `input_json`
@@ -365,6 +387,13 @@ fn catalog_facts(catalog: &Catalog, model: &str, provider: Option<&str>) -> Cata
         supports_box_questions: flag("supports_box_questions"),
         supports_audio_input: flag("supports_audio_input"),
         supports_video_input: flag("supports_video_input"),
+        supported_regions: fields
+            .get("supported_regions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|region| region.as_str().map(str::to_owned))
+            .collect(),
     }
 }
 
@@ -511,10 +540,14 @@ mod tests {
     #[rstest]
     #[case::scoped_to_typesafe(
         &[("typesafe-danger-zone-images", "true"), ("x-trace", "7")],
-        Some(json!({"custom_llm_provider": "typesafe", "extra_headers": {"typesafe-danger-zone-images": "true"}}))
+        Some(json!([{"custom_llm_provider": "typesafe", "extra_headers": {"typesafe-danger-zone-images": "true"}}]))
+    )]
+    #[case::scoped_to_vertex_ai(
+        &[("anthropic-version", "2023-06-01"), ("anthropic-beta", "b1"), ("anthropic-other", "7")],
+        Some(json!([{"custom_llm_provider": "vertex_ai", "extra_headers": {"anthropic-version": "2023-06-01", "anthropic-beta": "b1"}}]))
     )]
     #[case::none_sent(&[("x-trace", "7")], None)]
-    fn only_typesafe_danger_zone_headers_are_forwarded_to_typesafe(
+    fn a_client_header_is_forwarded_to_the_provider_it_is_for(
         #[case] sent: &[(&str, &str)],
         #[case] forwarded: Option<Value>,
     ) {
@@ -524,8 +557,7 @@ mod tests {
             .collect();
 
         assert_eq!(
-            typesafe_danger_zone_headers(&headers)
-                .map(|scoped| serde_json::to_value(scoped).unwrap()),
+            provider_specific_headers(&headers).map(|scoped| serde_json::to_value(scoped).unwrap()),
             forwarded
         );
     }

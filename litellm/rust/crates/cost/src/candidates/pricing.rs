@@ -248,6 +248,7 @@ fn named_candidates<T: CandidateTable + ?Sized>(
                     table,
                     &CallIdentity {
                         response_model: decisions_pricing_model(table, call),
+                        decisions: true,
                         ..call.clone()
                     },
                 ),
