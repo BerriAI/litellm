@@ -9,8 +9,10 @@ import threading
 import time
 import traceback
 import types
+from collections import deque
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
+from itertools import chain
 from typing import Final
 
 import httpx
@@ -429,11 +431,17 @@ class LangsmithLogger(CustomBatchLogger):
 
         This was added to support key/team based logging on langsmith
         """
-        for batch_group in self._group_batches_by_credentials(self._take_queue_objects()).values():
-            await self._log_batch_on_langsmith(
-                credentials=batch_group.credentials,
-                queue_objects=batch_group.queue_objects,
-            )
+        unsent: Final = deque(self._group_batches_by_credentials(self._take_queue_objects()).values())
+        try:
+            while unsent:
+                await self._log_batch_on_langsmith(
+                    credentials=unsent[0].credentials,
+                    queue_objects=unsent[0].queue_objects,
+                )
+                unsent.popleft()
+        finally:
+            # asyncio.run cancels an upload when its loop closes, and a later call can still send those runs
+            self._put_back(tuple(chain.from_iterable(batch_group.queue_objects for batch_group in unsent)))
 
     def _add_endpoint_to_url(self, url: str, endpoint: str, api_version: str = "/api/v1") -> str:
         if api_version not in url:
@@ -507,6 +515,8 @@ class LangsmithLogger(CustomBatchLogger):
         except httpx.HTTPStatusError as e:
             verbose_logger.exception("Langsmith HTTP Error: %s - %s", e.response.status_code, e.response.text)
             return e.response.status_code == 429 or e.response.status_code >= 500
+        except httpx.UnsupportedProtocol:
+            verbose_logger.exception("Langsmith Layer Error, the base URL needs http:// or https://")
         except (httpx.TransportError, litellm.Timeout):
             verbose_logger.exception("Langsmith Layer Error - %s", traceback.format_exc())
             return True
@@ -671,10 +681,15 @@ class LangsmithLogger(CustomBatchLogger):
                 self._requeue(batch_group.queue_objects)
 
     def _requeue(self, queue_objects: Sequence[LangsmithQueueObject]) -> None:
+        self._put_back(queue_objects)
+        self._start_sync_flusher()
+
+    def _put_back(self, queue_objects: Sequence[LangsmithQueueObject]) -> None:
+        if not queue_objects:
+            return
         with self._queue_lock:
             self.log_queue[:0] = queue_objects
             del self.log_queue[: max(0, len(self.log_queue) - self.max_queue_size)]
-        self._start_sync_flusher()
 
     async def flush_queue(self) -> None:
         async with self.flush_lock:

@@ -845,8 +845,9 @@ def _sent_names(route: respx.Route) -> list[list[str]]:
         (httpx.Response(503), ["a", "b", "c", "d"]),
         (httpx.ConnectError("down"), ["a", "b", "c", "d"]),
         (httpx.Response(401), ["c", "d"]),
+        (httpx.UnsupportedProtocol("no scheme"), ["c", "d"]),
     ],
-    ids=["server error", "unreachable", "refused key"],
+    ids=["server error", "unreachable", "refused key", "url without a scheme"],
 )
 def test_sync_logging_keeps_runs_only_when_sending_them_again_could_help(
     respx_mock: respx.MockRouter, first_answer: httpx.Response | Exception, second_upload: list[str]
@@ -993,3 +994,33 @@ def test_a_run_logged_by_a_later_exit_hook_is_still_sent(respx_mock: respx.MockR
     logger.log_success_event(_sync_event("after"), None, None, None)
 
     assert _sent_names(route) == [["before"], ["after"]]
+
+
+def test_an_upload_cut_off_by_its_closing_loop_is_sent_by_the_next_one(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    started: Final[list[None]] = []
+
+    async def hang_once(request: httpx.Request) -> httpx.Response:
+        if not started:
+            started.append(None)
+            await asyncio.sleep(60)
+        return httpx.Response(202)
+
+    route: Final = respx_mock.post("https://langsmith.example/api/v1/runs/batch").mock(side_effect=hang_once)
+    logger: Final = LangsmithLogger(langsmith_api_key="key", langsmith_base_url="https://langsmith.example")
+
+    async def log_and_leave(name: str) -> None:
+        logger.flush_lock = asyncio.Lock()
+        logger.async_httpx_client = AsyncHTTPHandler()
+        logger.log_queue.append({"data": {"name": name}, "credentials": logger.default_credentials})
+        upload: Final = asyncio.create_task(logger.flush_queue())
+        await asyncio.wait((upload,), timeout=0.2)
+
+    asyncio.run(log_and_leave("first"))
+    assert [run["data"]["name"] for run in logger.log_queue] == ["first"]
+    asyncio.run(log_and_leave("second"))
+
+    assert _sent_names(route)[-1] == ["first", "second"]
+    assert logger.log_queue == []
