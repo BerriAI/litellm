@@ -23318,10 +23318,11 @@ async def get_routes():
     """
     from litellm.proxy.agent_endpoints.change_request_flag import ChangeRequestGatedRoute
     from litellm.proxy.common_utils.get_routes import GetRoutes
+    from litellm.proxy.management.roles.feature_flag import RolesGatedRoute
 
     routes: Final = []
     for route in app.routes:
-        if isinstance(route, ChangeRequestGatedRoute):
+        if isinstance(route, (ChangeRequestGatedRoute, RolesGatedRoute)):
             continue
         endpoint_route = attribute_or_none(route, "endpoint")
         if endpoint_route is not None:
