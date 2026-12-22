@@ -23,6 +23,7 @@ from pydantic import (
     PrivateAttr,
     TypeAdapter,
     ValidationError,
+    ValidationInfo,
     ValidatorFunctionWrapHandler,
     WrapValidator,
     field_validator,
@@ -45,7 +46,7 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     validate_langfuse_span_scope_value,
     validate_no_callback_env_reference,
 )
-from litellm.litellm_core_utils.routing_common_utils import carries_fallback_failure
+from litellm.litellm_core_utils.routing_common_utils import extract_fallback_failure_detail
 from litellm.models.budget import BudgetLimitList, BudgetLimits, BudgetRolloverCap
 from litellm.proxy.auth.access_group_rules import AccessGroupRule, _validate_rules
 from litellm.proxy.common_utils.budget_alerts import OrganizationBudgetMetadata
@@ -322,6 +323,8 @@ class LiteLLMRoutes(enum.Enum):
         # fine_tuning
         "/fine_tuning/jobs",
         "/v1/fine_tuning/jobs",
+        "/fine_tuning/jobs/{fine_tuning_job_id}",
+        "/v1/fine_tuning/jobs/{fine_tuning_job_id}",
         "/fine_tuning/jobs/{fine_tuning_job_id}/cancel",
         "/v1/fine_tuning/jobs/{fine_tuning_job_id}/cancel",
         # models
@@ -485,6 +488,7 @@ class LiteLLMRoutes(enum.Enum):
         "/skill-hub/skills/{name}/unpublish",
         "/skill-hub/skills/{name}/upload",
         "/skill-hub/skills/{name}/refresh",
+        "/skill-hub/refresh-schedule",
         "/skill-hub/submissions",
         "/skill-hub/submissions/{submission_id}",
         "/skill-hub/submissions/{submission_id}/archive",
@@ -687,6 +691,7 @@ class LiteLLMRoutes(enum.Enum):
     team_service_account_key_routes = (
         KeyManagementRoutes.KEY_GENERATE.value,
         KeyManagementRoutes.KEY_UPDATE.value,
+        KeyManagementRoutes.KEY_DELETE.value,
     )
 
     management_routes = (
@@ -939,6 +944,8 @@ class LiteLLMRoutes(enum.Enum):
         # sharing or deleting needs the owner or a proxy admin.
         "/artifact/list",
         "/artifact/{artifact_id}",
+        "/artifact/{artifact_id}/comments",
+        "/artifact/{artifact_id}/comments/{comment_id}",
         "/lens",
         "/lens/{path:path}",
         "/telemetry/ui_events",
@@ -2246,6 +2253,14 @@ class BlockModelRequest(LiteLLMPydanticObjectBase):
 CALLBACK_VAR_NAMES: Final = frozenset({*StandardCallbackDynamicParams.__annotations__, *OTEL_DESTINATION_VARS})
 
 
+STORED_CALLBACK_ENTRY: Final = "stored_callback_entry"
+"""Validation context key for entries read back from key or team metadata.
+
+A new entry with a null variable is rejected. An entry stored before that check keeps resolving the way it always
+has, so a callback that works today is not dropped at request time.
+"""
+
+
 class AddTeamCallback(LiteLLMPydanticObjectBase):
     callback_name: str
     callback_type: Literal["success", "failure", "success_and_failure"] | None = "success_and_failure"
@@ -2253,13 +2268,18 @@ class AddTeamCallback(LiteLLMPydanticObjectBase):
 
     @model_validator(mode="before")
     @classmethod
-    def validate_callback_vars(cls, values):
+    def validate_callback_vars(cls, values, info: ValidationInfo):
+        is_stored_entry: Final = bool(info.context and info.context.get(STORED_CALLBACK_ENTRY))
         callback_vars: Final = values.get("callback_vars", {})
         for key, value in callback_vars.items():
             if key not in CALLBACK_VAR_NAMES:
                 raise ValueError(f"Invalid callback variable: {key}. Must be one of {set(CALLBACK_VAR_NAMES)}")
             if key in OTEL_DESTINATION_VARS and not isinstance(value, str):
                 raise ValueError(f"{key} must be a string, got {type(value).__name__}")
+            if key == "arize_project_name" and value is not None and not isinstance(value, str):
+                raise ValueError(f"{key} must be a string, got {type(value).__name__}")
+            if value is None and not is_stored_entry:
+                continue
             callback_vars[key] = str(value)
             validate_no_callback_env_reference(key, callback_vars[key], source="key/team callback metadata")
             if key == "langfuse_environment":
@@ -2696,6 +2716,16 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         ),
     )
 
+    team_guardrails_resolve_os_environ: bool = Field(
+        False,
+        strict=True,
+        description="Resolve os.environ/ references in the api_key and api_base of team-submitted guardrails, as config guardrails do. When false, those values stay as submitted.",
+    )
+    team_guardrails_apply_to_all_teams: bool = Field(
+        False,
+        strict=True,
+        description="Run a team-submitted guardrail on every team's requests. When false, it runs only on requests whose key belongs to the submitting team. A change applies to loaded guardrails at their next sync from the database.",
+    )
     ldap_sync: LDAPSyncSettings | None = Field(
         None,
         description="Periodically synchronize LDAP groups to teams and existing users' memberships. Requires Redis.",
@@ -2730,6 +2760,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         False,
         description="Return 400 for a request whose merged guardrails (request, key, team, project, policy and model level) name a guardrail that is not registered on the proxy, instead of serving it without that guardrail.",
     )
+    fail_startup_on_invalid_guardrail: bool = Field(
+        False,
+        description="Refuse to start the proxy when a guardrail in the config file fails to initialize, for example because its mode or `stream_scope` is not supported or, for a guardrail that checks its API key at startup, the key is missing, instead of logging the error and serving traffic without that guardrail. A guardrail still loads when it reads its API key only on the first request, ignores an unknown setting, or replaces an invalid value of one of its own settings with the default. Guardrails stored in the database are not checked, so a guardrail saved from the Admin UI never stops a restart or a rollback.",
+    )
 
     request_tag_mappings: Sequence[RequestTagMapping] | None = Field(
         None,
@@ -2745,7 +2779,15 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
             raise ValueError("Only one mapping is allowed for each baggage key/value, including its any-value fallback")
         return rules
 
+    parse_request_body_like_route: bool = Field(
+        True, strict=True, description="Parse request bodies consistently during authorization and routing."
+    )
     completion_model: str | None = Field(None, description="proxy level default model for all chat completion calls")
+    bill_all_guardrail_entries_on_failure: bool = Field(
+        False,
+        strict=True,
+        description="Include custom guardrail charges added after the proxy cleans request metadata on failed calls",
+    )
     max_in_flight_requests_per_worker: int | None = Field(
         None, gt=0, description="maximum concurrent requests handled by each worker"
     )
@@ -3356,6 +3398,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     skill_scanner: SkillScannerConfig | None = Field(
         None, description="Opt-in external scanner for manual admin review of skill submissions"
     )
+    skill_hub_refresh_tokens: Mapping[str, str] | None = Field(
+        None,
+        description="Read-only access tokens the scheduled Skills Hub refresh uses, one per Git host, e.g. {'gitlab.example.com': 'os.environ/GITLAB_SKILLS_TOKEN'}. A host on a port other than 443 is written as 'host:port'. A token is sent only to its own host. Can only be set in the YAML config file.",
+    )
     mcp_required_fields: list[str] | None = Field(
         None,
         description="List of MCP server fields that must be filled in for a submission to pass standards checks (e.g. ['description', 'source_url', 'alias']).",
@@ -3568,6 +3614,7 @@ class UserInfoV2Response(LiteLLMPydanticObjectBase):
     effective_max_budget: float | None = Field(default=None, exclude_if=lambda value: value is None)
     tpm_limit: int | None = None
     rpm_limit: int | None = None
+    max_parallel_requests: int | None = None
     models: list[str] = []
     budget_duration: str | None = None
     budget_reset_at: datetime | None = None
@@ -3878,7 +3925,7 @@ class TokenCountRequest(LiteLLMPydanticObjectBase):
 
     tools: list[dict] | None = None
     tool_choice: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
-    drop_params: bool | None = None
+    drop_params: bool | None = Field(default=None, validation_alias=AliasChoices("drop_params", "best_effort"))
     additional_drop_params: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
     system: Any | None = None
     thinking: JsonValue = None
@@ -4262,12 +4309,21 @@ class ManagementEndpointLoggingPayload(LiteLLMPydanticObjectBase):
     end_time: datetime | None = None
 
 
+# Litellm router.py returns "No healthy deployment available" when there are no deployments available
+# Should map to 429 errors https://github.com/BerriAI/litellm/issues/2487
+_NO_DEPLOYMENT_MESSAGES: Final = ("No healthy deployment available", "No deployments available")
+_RATE_LIMIT_ERROR_PREFIX: Final = "litellm.RateLimitError: "
+
+
+def _is_router_no_deployment_error(detail: str) -> bool:
+    return detail.removeprefix(_RATE_LIMIT_ERROR_PREFIX).startswith(_NO_DEPLOYMENT_MESSAGES)
+
+
 def proxy_exception_status_code(message: str, code: str) -> str:
-    if carries_fallback_failure(message):
-        return code
-    # Litellm router.py returns "No healthy deployment available" when there are no deployments available
-    # Should map to 429 errors https://github.com/BerriAI/litellm/issues/2487
-    if "No healthy deployment available" in message or "No deployments available" in message:
+    fallback_failure: Final = extract_fallback_failure_detail(message)
+    if fallback_failure is not None:
+        return "429" if _is_router_no_deployment_error(fallback_failure) else code
+    if any(no_deployment in message for no_deployment in _NO_DEPLOYMENT_MESSAGES):
         return "429"
     if RouterErrors.no_deployments_with_tag_routing.value in message:
         return "401"
@@ -4286,6 +4342,7 @@ class ProxyException(Exception):
         headers: dict[str, str] | None = None,
         openai_code: str | None = None,  # maps to 'code'  in openai
         provider_specific_fields: dict[str, object] | None = None,
+        keep_status: bool = False,
     ):
         self.message = str(message)
         super().__init__(self.message)
@@ -4302,7 +4359,7 @@ class ProxyException(Exception):
                     headers[k] = str(v)
         self.headers = headers or {}
         self.provider_specific_fields = provider_specific_fields
-        self.code = proxy_exception_status_code(self.message, self.code)
+        self.code = self.code if keep_status else proxy_exception_status_code(self.message, self.code)
 
     def to_dict(self) -> dict:
         """Converts the ProxyException instance to a dictionary."""
@@ -5703,12 +5760,28 @@ class DefaultInternalUserParams(LiteLLMPydanticObjectBase):
         default=None,
         description="Default budget duration for new users (e.g. 'daily', 'weekly', 'monthly')",
     )
+    max_parallel_requests: int | None = Field(
+        default=None, ge=0, le=2_147_483_647, description="Default maximum parallel requests for new users"
+    )
+    tpm_limit: int | None = Field(
+        default=None, ge=0, le=2**53 - 1, description="Default tokens per minute limit for new users"
+    )
+    rpm_limit: int | None = Field(
+        default=None, ge=0, le=2**53 - 1, description="Default requests per minute limit for new users"
+    )
     models: list[str] | None = Field(default=None, description="Default list of models that new users can access")
 
     teams: list[str] | list[NewUserRequestTeam] | None = Field(
         default=None,
         description="Default teams for new users created",
     )
+
+
+class StoredDefaultInternalUserParams(DefaultInternalUserParams):
+    __doc__ = DefaultInternalUserParams.__doc__
+    model_config = ConfigDict(frozen=True)
+
+    _read_limits = field_validator("max_parallel_requests", "tpm_limit", "rpm_limit", mode="wrap")(_none_when_invalid)
 
 
 class BaseDailySpendTransaction(TypedDict):

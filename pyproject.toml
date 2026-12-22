@@ -1,6 +1,6 @@
 [project]
 name = "litellm"
-version = "1.115.0"
+version = "1.116.0"
 description = "Library to easily interface with LLM API providers"
 readme = "README.md"
 requires-python = ">=3.10, <3.16"
@@ -97,8 +97,8 @@ proxy = [
     "mcp>=2.3.0,<3",
     "httpx2>=2.10.0,<3",
     "pydantic>=2.12.0,<3",
-    "litellm-proxy-extras==0.4.127",
-    "litellm-enterprise==0.1.95",
+    "litellm-proxy-extras==0.4.129",
+    "litellm-enterprise==0.1.97",
     "RestrictedPython>=8.5,<9.0",
     "rich>=13.9.4,<14.0",
     "InquirerPy>=0.3.4,<1.0",
@@ -269,7 +269,7 @@ e2e-dev = [
     "mcp>=2.3.0,<3",
 ]
 admin-mcp = [
-    "litellm-admin-mcp @ https://github.com/BerriAI/liteadmin-mcp/archive/fcd6f9cb64d84a2ed6d3ff2d37741b2806f039fa.tar.gz#sha256=4b79452473363ed7b88442a0e9f2d202f4860e0dd14fda36e237357c4e395aed ; python_version >= '3.12'",
+    "litellm-admin-mcp @ https://github.com/BerriAI/liteadmin-mcp/archive/569b4a8a7e5c4178d55d1d350a82496768165fca.tar.gz#sha256=a2498f46757dc36537e464a05570438f2cde2fdd3615cba42f762ae49dac36bf ; python_version >= '3.12'",
 ]
 proxy-dev = [
     "sqlalchemy==2.0.49",
@@ -374,6 +374,7 @@ include = [
     "litellm/proxy/common_utils/codex_bundled_models_0.166.0.json",
     "litellm/proxy/common_utils/codex_bedrock_mantle_models_0.166.0.json",
     "litellm/proxy/common_utils/codex_bedrock_runtime_models_0.166.0.json",
+    "litellm/proxy/schema.prisma",
     { path = "model_prices_and_context_window.json", format = "sdist" },
 ]
 exclude = [
@@ -459,7 +460,7 @@ litellm-enterprise = { workspace = true }
 members = ["litellm/enterprise", "litellm/proxy-extras", "litellm/packaging/litellm-proxy"]
 
 [tool.commitizen]
-version = "1.115.0"
+version = "1.116.0"
 version_files = [
     "pyproject.toml:^version",
     "litellm/packaging/litellm-proxy/pyproject.toml:^version",
@@ -640,4 +641,4 @@ reportAny = "error"
 
 [[tool.pyright.executionEnvironments]]
 root = "tests/e2e_harness"
-extraPaths = ["tests/e2e", "tests/e2e/batches", "tests/e2e/guardrails", "tests/e2e/llm_translation", "tests/e2e/perf", "tests/e2e/logging"]
+extraPaths = ["tests/e2e", "tests/e2e/batches", "tests/e2e/guardrails", "tests/e2e/llm_translation", "tests/e2e/perf", "tests/e2e/logging", "tests/e2e/mcp"]

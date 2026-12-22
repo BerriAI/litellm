@@ -14,6 +14,7 @@ from litellm.litellm_core_utils.core_helpers import (
     process_response_headers,
     stamp_litellm_bill_on_usage,
 )
+from litellm.litellm_core_utils.hidden_params import PricedAtStreamEnd
 from litellm.litellm_core_utils.llm_response_utils.get_api_base import get_api_base
 from litellm.litellm_core_utils.logging_utils import LiteLLMLoggingObject
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
@@ -122,6 +123,10 @@ def response_timing_metrics(
 
 _HIDDEN_PARAMS_DICT: Final = TypeAdapter(dict[str, object])
 _OPAQUE_REQUEST_KWARGS: Final = TypeAdapter(object)
+_DECISIONS_CALL_TYPES: Final = frozenset(
+    call_type.value
+    for call_type in (CallTypes.decisions, CallTypes.adecisions, CallTypes.systemone, CallTypes.asystemone)
+)
 
 
 def _hidden_params_mapping(hidden_params: object) -> Mapping[str, object]:
@@ -169,6 +174,12 @@ def _is_under(url: str, base: str | None) -> bool:
     )
 
 
+def _configured_or_called_origin(configured: str | None, called: str | None) -> str | None:
+    if called is None or (configured is not None and _origin(called) == _origin(configured)):
+        return configured
+    return _origin(called)
+
+
 def _reported_api_base(
     model: str, request: object, logging_obj: LiteLLMLoggingObject, cache_hit: bool | None
 ) -> str | None:
@@ -176,12 +187,14 @@ def _reported_api_base(
     racing: Final = bool(_hidden_params_mapping(request).get("fastest_response"))
     called: Final = _called_url(logging_obj)
     match getattr(logging_obj, "custom_llm_provider", None):
+        case "vertex_ai" if getattr(logging_obj, "call_type", None) in _DECISIONS_CALL_TYPES:
+            return _configured_or_called_origin(configured, called)
         case "vertex_ai" | "vertex_ai_beta" if cache_hit is True or racing:
             return configured
         case "vertex_ai" | "vertex_ai_beta" if called is not None and not _is_under(called, configured):
             return called
-        case "bedrock" if configured is not None and called is not None and _origin(called) != _origin(configured):
-            return _origin(called)
+        case "bedrock" if configured is not None:
+            return _configured_or_called_origin(configured, called)
         case _:
             return configured
 
@@ -233,11 +246,17 @@ class ResponseMetadata:
                 model or "", _OPAQUE_REQUEST_KWARGS.validate_python(kwargs), logging_obj, cache_hit
             ),
             "model_id": model_id,
-            "response_cost": logging_obj.response_cost_calculator(
-                result=self.result,
-                litellm_model_name=model,
-                router_model_id=model_id,
-                cache_hit=cache_hit,
+            **(
+                {}
+                if isinstance(self.result, PricedAtStreamEnd)
+                else {
+                    "response_cost": logging_obj.response_cost_calculator(
+                        result=self.result,
+                        litellm_model_name=model,
+                        router_model_id=model_id,
+                        cache_hit=cache_hit,
+                    )
+                }
             ),
             "additional_headers": process_response_headers(
                 self._get_additional_headers_from_hidden_params() or {},
@@ -293,7 +312,7 @@ class ResponseMetadata:
         # 2. Add callback processing duration
         #########################################################
         callback_duration_ms: Final[float | None] = getattr(logging_obj, "callback_duration_ms", None)
-        if callback_duration_ms is not None:
+        if callback_duration_ms is not None and not isinstance(self.result, PricedAtStreamEnd):
             self._update_hidden_params(
                 {
                     "callback_duration_ms": round(callback_duration_ms, 4),
@@ -348,7 +367,7 @@ _RESPONSES_CALL_TYPES: Final = frozenset(
 )
 
 
-def _stamp_responses_usage_cost(result: object) -> None:
+def _stamp_responses_usage_cost(result: object, custom_llm_provider: str | None) -> None:
     """A non-streaming Responses body carries in ``usage.cost`` the bill its response-cost header reports, the way
     the streamed terminal event does."""
     if not isinstance(result, ResponsesAPIResponse) or UPSTREAM_USAGE_COST in result.hidden_params:
@@ -358,7 +377,7 @@ def _stamp_responses_usage_cost(result: object) -> None:
     if not isinstance(usage, ResponseAPIUsage) or isinstance(bill, bool) or not isinstance(bill, (int, float)):
         return
     if bill > 0 or isinstance(usage.cost, (int, float)):
-        stamp_litellm_bill_on_usage(result, usage, float(bill))
+        stamp_litellm_bill_on_usage(result, usage, float(bill), custom_llm_provider)
 
 
 def update_response_metadata(
@@ -397,7 +416,7 @@ def update_response_metadata(
     metadata.set_hidden_params(logging_obj, model, kwargs, cache_hit=cache_hit)
     metadata.apply()
     if logging_obj.stream is not True and logging_obj.call_type in _RESPONSES_CALL_TYPES:
-        _stamp_responses_usage_cost(result)
+        _stamp_responses_usage_cost(result, logging_obj.model_call_details.get("custom_llm_provider"))
     if logging_obj.stream is True:
         # the response assembled from the chunks never inherits the stream wrapper's
         # ``_hidden_params``, so the logging payload reads the timing from the logging object

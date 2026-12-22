@@ -51,14 +51,20 @@ def cost_per_generated_song(response: object | None, model_info: "ModelInfo") ->
 
 def _generated_songs(response: object | None) -> int:
     from litellm.types.interactions import InteractionsAPIResponse
-    from litellm.types.utils import ModelResponse
+    from litellm.types.utils import ModelResponse, TextCompletionResponse
 
+    if isinstance(response, TextCompletionResponse):
+        songs: Final = response.hidden_params.get("generated_audio_outputs", 0)
+        return songs if isinstance(songs, int) else 0
     if isinstance(response, ModelResponse):
         return sum(
             1 for choice in response.choices if getattr(getattr(choice, "message", None), "audio", None) is not None
         )
     if isinstance(response, InteractionsAPIResponse):
-        return sum(_audio_blocks(step) for step in response.steps or ())
+        streamed: Final = response.hidden_params.get("generated_audio_outputs", 0)
+        return sum(_audio_blocks(step) for step in response.steps or ()) or (
+            streamed if isinstance(streamed, int) else 0
+        )
     return 0
 
 

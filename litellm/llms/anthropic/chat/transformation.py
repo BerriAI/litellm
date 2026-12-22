@@ -46,6 +46,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_get,
     subscript,
 )
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     defs_unpacked,
     invalid_type_message,
@@ -97,6 +98,7 @@ from litellm.types.llms.anthropic import (
     ANTHROPIC_BETA_HEADER_VALUES,
     ANTHROPIC_HOSTED_TOOLS,
     ANTHROPIC_TOOL_SEARCH_TOOL_TYPES,
+    FIRST_PARTY_ANTHROPIC_API_PROVIDERS,
     AllAnthropicPassThroughMessageValues,
     AllAnthropicToolsValues,
     AnthropicCodeExecutionTool,
@@ -162,6 +164,7 @@ from ..common_utils import (
     disables_thinking,
     drop_clear_thinking_edits_for_model,
     eager_input_streaming_flag,
+    is_malformed_billing_header,
     process_anthropic_headers,
     refusal_params,
     requests_thinking,
@@ -843,11 +846,18 @@ DROP_UNSUPPORTED_ADAPTIVE_THINKING_WARNING: Final = (
 DROP_UNSUPPORTED_SPEED_WARNING: Final = (
     "Dropping unsupported `speed` for model=%s (drop_params=True). Fast mode is only supported on select Opus models."
 )
-SERVICE_TIER_PROVIDERS: Final = frozenset({"anthropic", "azure_ai"})
+SERVICE_TIER_PROVIDERS: Final = FIRST_PARTY_ANTHROPIC_API_PROVIDERS | {"azure_ai"}
 
 OPENAI_TO_ANTHROPIC_SERVICE_TIER: Final = MappingProxyType(
     {"auto": "auto", "default": "standard_only", "standard_only": "standard_only"}
 )
+
+ANTHROPIC_TO_OPENAI_SERVICE_TIER: Final = MappingProxyType({"standard_only": "default"})
+
+
+def openai_service_tier(anthropic_tier: str) -> str:
+    return ANTHROPIC_TO_OPENAI_SERVICE_TIER.get(anthropic_tier, anthropic_tier)
+
 
 DROP_UNSUPPORTED_SERVICE_TIER_WARNING: Final = (
     "Dropping unsupported `service_tier` for model=%s (drop_params=True). "
@@ -1092,14 +1102,20 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
     def _model_supports_speed_param(model: str, custom_llm_provider: str | None = None) -> bool:
         """Whether the model accepts Anthropic's ``speed`` parameter (fast mode).
 
-        Fast mode is direct Anthropic API-only (not Bedrock, Vertex, or Azure).
+        Fast mode is first-party Claude API-only (not Bedrock, Vertex, or Azure).
         Those providers strip their prefix before this shared transform runs, so a
         bare ``claude-opus-4-8`` would otherwise resolve to the direct-API entry;
-        the routed provider is checked explicitly to keep them out.
+        the routed provider is checked explicitly to keep them out, and each
+        first-party host reads its own entry, since they offer fast mode on different models.
         """
-        if custom_llm_provider is not None and custom_llm_provider != "anthropic":
+        if custom_llm_provider is not None and custom_llm_provider not in FIRST_PARTY_ANTHROPIC_API_PROVIDERS:
             return False
-        return AnthropicModelInfo._get_exact_model_capability(model, "supports_speed") is True
+        return (
+            AnthropicModelInfo._get_exact_model_capability(
+                AnthropicModelInfo._host_model_map_key(model, custom_llm_provider), "supports_speed"
+            )
+            is True
+        )
 
     @staticmethod
     def _maybe_drop_speed_param(
@@ -2568,6 +2584,19 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         """
         return False
 
+    def should_strip_malformed_billing_metadata(self) -> bool:
+        """
+        Whether to drop system blocks that carry the billing prefix without Claude Code's fields.
+
+        Hosts that keep Claude Code's block and answer 400 to any other use of the prefix override this to True.
+        """
+        return False
+
+    def _strips_billing_metadata(self, text: str) -> bool:
+        if self.should_strip_billing_metadata():
+            return text.startswith(ANTHROPIC_BILLING_METADATA_PREFIX)
+        return self.should_strip_malformed_billing_metadata() and is_malformed_billing_header(text)
+
     def translate_system_message(self, messages: list[AllMessageValues]) -> list[AnthropicSystemMessageContent]:
         """
         Translate system message to anthropic format.
@@ -2584,9 +2613,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 if isinstance(system_message_block["content"], str):
                     if not system_message_block["content"].strip():
                         continue
-                    if self.should_strip_billing_metadata() and system_message_block["content"].startswith(
-                        ANTHROPIC_BILLING_METADATA_PREFIX
-                    ):
+                    if self._strips_billing_metadata(system_message_block["content"]):
                         continue
                     anthropic_system_message_content = AnthropicSystemMessageContent(
                         type="text",
@@ -2602,10 +2629,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                         if _content.get("type") == "text" and is_blank_text:
                             continue
                         if (
-                            self.should_strip_billing_metadata()
-                            and _content.get("type") == "text"
-                            and text_value
-                            and text_value.startswith(ANTHROPIC_BILLING_METADATA_PREFIX)
+                            _content.get("type") == "text"
+                            and isinstance(text_value, str)
+                            and self._strips_billing_metadata(text_value)
                         ):
                             continue
                         anthropic_system_message_content = AnthropicSystemMessageContent(
@@ -3549,9 +3575,20 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             for result in _RESPONSE_BLOCKS.validate_python(web_search_results)
             if isinstance((tool_use_id := result.get("tool_use_id")), str)
         }
+        tool_uses: Final = tuple(filter(None, map(_hosted_web_tool_use, blocks)))
+        tool_use_ids: Final = frozenset(call_id for call_id, _, _ in tool_uses)
         return [
-            _hosted_web_call(call_id, tool_name, tool_input, results_by_call.get((call_id, f"{tool_name}_tool_result")))
-            for call_id, tool_name, tool_input in filter(None, map(_hosted_web_tool_use, blocks))
+            *(
+                _hosted_web_call(call_id, str(result_type).removesuffix("_tool_result"), {}, result)
+                for (call_id, result_type), result in results_by_call.items()
+                if call_id not in tool_use_ids
+            ),
+            *(
+                _hosted_web_call(
+                    call_id, tool_name, tool_input, results_by_call.get((call_id, f"{tool_name}_tool_result"))
+                )
+                for call_id, tool_name, tool_input in tool_uses
+            ),
         ]
 
     def _build_provider_specific_fields(
@@ -3824,6 +3861,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             tool_name_reverse_map=tool_name_reverse_map,
             response_format_schema=response_format_schema,
         )
+        if litellm_params.get("anthropic_auth_type") == "claude_subscription":
+            set_hidden_param(model_response, "custom_llm_provider", "anthropic")
+            set_hidden_param(model_response, "anthropic_auth_type", "claude_subscription")
         return model_response
 
     @staticmethod

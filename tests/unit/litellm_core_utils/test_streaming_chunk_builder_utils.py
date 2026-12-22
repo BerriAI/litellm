@@ -2550,6 +2550,65 @@ def test_stream_chunk_builder_multiple_tool_calls() -> None:
     ]
 
 
+def test_stream_chunk_builder_rebuilds_a_tool_call_whose_upstream_id_is_a_number() -> None:
+    response: Final = stream_chunk_builder(
+        chunks=[
+            {
+                "id": "chatcmpl-numeric-tool-call-id",
+                "created": 1,
+                "model": "openai/gpt-4o",
+                "object": "chat.completion.chunk",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "tool_calls",
+                        "delta": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "id": 12345,
+                                    "index": 0,
+                                    "type": "function",
+                                    "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                                }
+                            ],
+                        },
+                    }
+                ],
+            }
+        ]
+    )
+
+    assert response is not None
+    rebuilt_call: Final = response.choices[0].message.tool_calls[0]
+    assert (rebuilt_call.id, rebuilt_call.function.name) == (12345, "get_weather")
+    assert response.usage.completion_tokens > 0
+
+
+def test_stream_chunk_builder_counts_the_whole_tool_call_when_the_provider_sent_no_usage() -> None:
+    tool_call: Final = ChatCompletionDeltaToolCall(
+        id="toolu_weather_lookup_for_paris",
+        index=0,
+        type="function",
+        function=Function(name="get_weather", arguments='{"city": "Paris"}'),
+        provider_specific_fields={"caller": {"type": "direct"}},
+    )
+
+    response: Final = stream_chunk_builder(
+        chunks=[_legacy_stream_chunk("openai/gpt-4o", tool_calls=(tool_call,), finish_reason="tool_calls")]
+    )
+
+    assert response is not None
+    rebuilt_call: Final = response.choices[0].message.tool_calls[0]
+    assert (rebuilt_call.id, rebuilt_call.provider_specific_fields) == (
+        "toolu_weather_lookup_for_paris",
+        {"caller": {"type": "direct"}},
+    )
+    assert response.usage.completion_tokens == litellm.token_counter(
+        model="openai/gpt-4o", text=rebuilt_call.model_dump_json(), count_response_tokens=True
+    ), "only a Gemini thought signature is left out of the local estimate, the id and other provider fields are counted"
+
+
 def test_grok_bug() -> None:
     chunks: Final = (
         _legacy_stream_chunk(
@@ -3351,3 +3410,61 @@ def test_anthropic_fallback_attempts_survive_stream_assembly():
 
     assert _refusal_cost([attempt]) == 0
     assert _refusal_cost([attempt, attempt]) > 0
+
+
+def _provider_fields_chunk(provider_specific_fields: dict[str, object]) -> ModelResponseStream:
+    return ModelResponseStream(
+        id="chatcmpl-1",
+        created=1,
+        model="gemini-4-argon",
+        choices=[
+            StreamingChoices(
+                index=0, delta=Delta(role="assistant", content="", provider_specific_fields=provider_specific_fields)
+            )
+        ],
+    )
+
+
+def test_rebuilt_gemini_stream_keeps_every_signature_and_the_whole_server_side_tool_invocation():
+    """Live on 2026-12-17, Gemini answered a replayed stream with 400 "Corrupted tool call context" when the
+    rebuilt message kept only the last chunk's signature and the toolResponse half of the invocation."""
+    rebuilt = stream_chunk_builder(
+        chunks=[
+            _provider_fields_chunk(
+                {
+                    "thought_signatures": ["call-signature"],
+                    "server_side_tool_invocations": [
+                        {"id": "call_1", "tool_type": "MEDIA_PROCESSING", "args": None, "thought_signature": "call-sig"}
+                    ],
+                }
+            ),
+            _provider_fields_chunk(
+                {
+                    "thought_signatures": ["response-signature"],
+                    "server_side_tool_invocations": [
+                        {
+                            "id": "call_1",
+                            "tool_type": None,
+                            "response": None,
+                            "response_thought_signature": "response-sig",
+                        }
+                    ],
+                }
+            ),
+            _provider_fields_chunk({"thought_signatures": ["answer-signature"]}),
+        ]
+    )
+
+    assert rebuilt.choices[0].message.provider_specific_fields == {
+        "thought_signatures": ["call-signature", "response-signature", "answer-signature"],
+        "server_side_tool_invocations": [
+            {
+                "id": "call_1",
+                "tool_type": "MEDIA_PROCESSING",
+                "args": None,
+                "thought_signature": "call-sig",
+                "response": None,
+                "response_thought_signature": "response-sig",
+            }
+        ],
+    }
