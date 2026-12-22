@@ -30,7 +30,7 @@ from integration._support.prometheus_series import scrape
 from integration._support.wire import Reply, wire_server
 from integration.spend._partial_stream import DELIVERED_PIECES, broken_stream, failure_spend, priced_model
 from integration.spend._partial_stream import peer as partial_stream_peer
-from pydantic import JsonValue
+from pydantic import JsonValue, TypeAdapter
 
 pytestmark: Final = pytest.mark.shares_worker_state
 
@@ -53,6 +53,12 @@ _KEY_SPEND_LOG_TOTAL: Final = 'SELECT COALESCE(SUM(spend), 0) AS spend FROM "Lit
 _REMAINING_USER_BUDGET: Final = "litellm_remaining_user_budget_metric"
 _GAUGE_BUDGET: Final = 10.0
 _EMBEDDING_COST_PER_TOKEN: Final = 0.001
+_MCP_HEADER_MARKER: Final = "user_api_key_team_from_mcp_header"
+_JSON_LIST: Final = TypeAdapter(list[JsonValue])
+_FORGED_MARKER_BODIES: Final = (
+    pytest.param({"metadata": {_MCP_HEADER_MARKER: True}}, id="metadata"),
+    pytest.param({"litellm_params": {"litellm_metadata": {_MCP_HEADER_MARKER: True}}}, id="litellm_params"),
+)
 
 
 @pytest.mark.covers("spend.user_budget.opted_in_team_key_is_denied_once_owner_budget_is_exhausted")
@@ -379,6 +385,44 @@ def test_a_personal_key_mcp_call_under_a_trusted_team_header_still_charges_the_u
         user_info: Final = object_value(proxy.get("/user/info", {"user_id": user})["user_info"])
         window: Final = object_value(object_value(user_info["budget_limits_usage"])["30d"])
         assert window["current_spend"] == pytest.approx(_MCP_TOOL_COST)
+
+
+def _spend_log_rows(proxy: Gateway, key: str) -> list[JsonValue]:
+    listed: Final = proxy.request("GET", "/spend/logs", params={"api_key": key})
+    assert listed.status_code == 200, listed.text
+    return _JSON_LIST.validate_json(listed.content)
+
+
+def _marker_stored_for_a_refused_call_carrying_a_forged_marker(
+    proxy: Gateway, forged: Mapping[str, JsonValue]
+) -> JsonValue:
+    with proxy.scenario() as scenario:
+        allowed: Final = scenario.model(input_cost_per_token=_TEAM_RATES[0], output_cost_per_token=_TEAM_RATES[1])
+        refused: Final = scenario.model(input_cost_per_token=_TEAM_RATES[0], output_cost_per_token=_TEAM_RATES[1])
+        key: Final = scenario.key(team_id=scenario.team(models=[allowed]))
+        denied: Final = proxy.request(
+            "POST",
+            "/v1/chat/completions",
+            {"model": refused, "messages": [{"role": "user", "content": f"forged {uuid.uuid4().hex}"}], **forged},
+            key=key,
+        )
+        assert denied.status_code == 403, denied.text
+        rows: Final = eventually(lambda: _spend_log_rows(proxy, key), lambda listed: len(listed) == 1, seconds=70)
+        return object_value(object_value(rows[0])["metadata"]).get(_MCP_HEADER_MARKER, "absent")
+
+
+@pytest.mark.parametrize("forged", _FORGED_MARKER_BODIES)
+def test_a_refused_call_cannot_store_a_client_sent_mcp_header_marker_by_default(
+    gateway: Gateway, forged: Mapping[str, JsonValue]
+) -> None:
+    assert _marker_stored_for_a_refused_call_carrying_a_forged_marker(gateway, forged) == "absent"
+
+
+@pytest.mark.parametrize("forged", _FORGED_MARKER_BODIES)
+def test_a_refused_call_cannot_store_a_client_sent_mcp_header_marker_when_excluded(
+    excluding_gateway: Gateway, forged: Mapping[str, JsonValue]
+) -> None:
+    assert _marker_stored_for_a_refused_call_carrying_a_forged_marker(excluding_gateway, forged) == "absent"
 
 
 def test_a_ui_session_request_still_charges_the_signed_in_user_when_excluded(excluding_gateway: Gateway) -> None:

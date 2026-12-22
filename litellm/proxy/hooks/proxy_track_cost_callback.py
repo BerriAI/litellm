@@ -337,12 +337,17 @@ def _with_guardrail_information(
     return {**others, _GUARDRAIL_INFORMATION_KEY: list(entries)} if entries else others
 
 
+_MCP_HEADER_TEAM_MARKER: Final = "user_api_key_team_from_mcp_header"
+_PROXY_STAMPED_FAILURE_METADATA_KEYS: Final = (*PROXY_STAMPED_AGENT_METADATA_KEYS, _MCP_HEADER_TEAM_MARKER)
+
+
 def _billed_litellm_metadata_update(
     metadata: object, entries: tuple[Mapping[str, object], ...]
 ) -> Mapping[str, object]:
     if not is_str_keyed_mapping(metadata):
         return {}
-    return {"litellm_metadata": _with_guardrail_information(metadata, entries)}
+    unstamped: Final = {key: value for key, value in metadata.items() if key != _MCP_HEADER_TEAM_MARKER}
+    return {"litellm_metadata": _with_guardrail_information(unstamped, entries)}
 
 
 def _bills_all_guardrail_entries_on_failure() -> bool:
@@ -623,7 +628,7 @@ def _apply_failure_metadata(target: object, updates: Mapping[str, object]) -> No
     if not isinstance(target, dict):
         return
     fields: Final = cast(dict[object, object], target)  # cast-ok: isinstance(target, dict) verified immediately above
-    for key in PROXY_STAMPED_AGENT_METADATA_KEYS:
+    for key in _PROXY_STAMPED_FAILURE_METADATA_KEYS:
         fields.pop(key, None)
     fields.update(updates)
 
@@ -660,7 +665,7 @@ def _failure_spend_request(
         **{
             k: v
             for k, v in _str_keyed_fields(request_data.get("metadata")).items()
-            if k not in PROXY_STAMPED_AGENT_METADATA_KEYS
+            if k not in _PROXY_STAMPED_FAILURE_METADATA_KEYS
         },
         **_routed_metadata_fallback(request_data),
         **_proxy_stamped_request_fields(request_data, request_route),
