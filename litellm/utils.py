@@ -3494,6 +3494,7 @@ _DEEPSEEK_TOKENIZER_MODEL: Final = re.compile(
     r"|(?:^|/)(?:azure|azure_ai|deepseek(?:-ai)?|fireworks/models|github|kyma|sambanova|snowflake|streamlake)/deepseek[-_.]r1$"
     r"|(?:^|/)deepseek-(?:chat|reasoner|flash)(?::free)?$"
     r"|(?:^|/)mai-ds-r1(?:-fp8)?$"
+    r"|(?:^|/)volcengine/deepseek-r1-\d{6}$"
     r"|(?:^|/)deepseek-(?:tng-)?r1t2?-chimera(?::free)?$",
     re.IGNORECASE,
 )

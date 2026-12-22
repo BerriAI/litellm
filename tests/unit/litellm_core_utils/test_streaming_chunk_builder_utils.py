@@ -3263,6 +3263,8 @@ def test_stream_chunk_builder_counts_a_custom_named_deployments_missing_usage_wi
         ("r1-alias", "kyma", "deepseek-r1", "kyma/deepseek-r1"),
         ("r1-alias", "hosted_vllm", "deepseek-r1", "r1-alias"),
         ("deepseek-r1-0528", "ollama", "deepseek-r1:8b", "deepseek-r1:8b"),
+        ("deepseek-reasoner", "hosted_vllm", "Qwen/Qwen3-8B", "Qwen/Qwen3-8B"),
+        ("deepseek-chat", "azure_ai", "my-dsv3-prod", "deepseek-chat"),
     ],
 )
 def test_stream_chunk_builder_counts_a_bare_deepseek_r1_with_the_tokenizer_its_provider_serves(

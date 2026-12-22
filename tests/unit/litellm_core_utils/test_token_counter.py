@@ -64,6 +64,7 @@ from litellm.litellm_core_utils.token_counter import (
     openai_tokenizer_encoding,
     resize_image_high_res,
     split_embedding_input_tokens,
+    usage_tokenizer_model,
 )
 from litellm.litellm_core_utils.token_counter import token_counter as token_counter_new
 from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
@@ -1660,6 +1661,7 @@ def _deepseek_token_count(text: str) -> int:
         "openrouter/tngtech/deepseek-r1t2-chimera",
         "hosted_vllm/tngtech/DeepSeek-TNG-R1T2-Chimera",
         "hosted_vllm/tngtech/DeepSeek-R1T-Chimera",
+        "volcengine/deepseek-r1-250528",
     ],
 )
 def test_token_counter_counts_deepseek_v3_v4_and_r1_with_the_packaged_deepseek_tokenizer(model: str):
@@ -1689,10 +1691,15 @@ def test_token_counter_counts_deepseek_v3_v4_and_r1_with_the_packaged_deepseek_t
         "lm_studio/deepseek-r1",
         "deepseek-r1",
         "cloudflare/@cf/deepseek-ai/deepseek-r1-distill-qwen-32b",
+        "volcengine/deepseek-r1-distill-qwen-32b-250120",
     ],
 )
 def test_token_counter_skips_the_deepseek_tokenizer_for_deepseek_models_built_on_other_vocabularies(model: str):
     assert litellm.token_counter(model=model, text=_CODE_SAMPLE) != _deepseek_token_count(_CODE_SAMPLE)
+
+
+def test_usage_tokenizer_model_keeps_a_llama_alias_over_the_ollama_tag_it_dispatches_to():
+    assert usage_tokenizer_model("llama-3.1-8b", None, "ollama", "llama3.1:8b") == "llama-3.1-8b"
 
 
 @pytest.mark.parametrize("model", ["newhost/deepseek-r2-preview", "openrouter/newhost/deepseek-r2-preview"])

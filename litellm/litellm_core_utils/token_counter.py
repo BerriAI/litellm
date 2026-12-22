@@ -1740,12 +1740,15 @@ def unresolved_tokenizer_model(model: str) -> str:
     return "gpt-3.5-turbo" if moved_off_cl100k else model
 
 
+_DEEPSEEK_DISTILL_MODEL: Final = re.compile(r"distill|qwen|llama|deepseek-r1(?:-0528)?:", re.IGNORECASE)
+
+
 def usage_tokenizer_model(model: str, base_model: str | None, provider: object, dispatched_model: object = None) -> str:
     """The model to estimate missing usage with: a deployment's `base_model` when it names an OpenAI or DeepSeek
     model, since a custom deployment name says nothing about its tokenizer, else the model the call was dispatched
     with (`model` when unknown) when it names a full DeepSeek model read with its provider, since hosts report the
-    full R1 by the same bare name as its distills, else `model`, unless that is a client's alias naming DeepSeek for
-    a deployment that is not."""
+    full R1 by the same bare name as its distills, or when `model` names DeepSeek but the dispatched name is an R1
+    distill, the Qwen or Llama model one is built on, or an Ollama R1 size tag, else `model`."""
     if base_model is not None and (
         is_openai_model(base_model) or litellm.utils.huggingface_tokenizer_kind(base_model) == "deepseek"
     ):
@@ -1754,7 +1757,8 @@ def usage_tokenizer_model(model: str, base_model: str | None, provider: object, 
     chosen: Final = tokenizer_choice_model(_provider_qualified_model(sent_as, provider), sent_as)
     if litellm.utils.huggingface_tokenizer_kind(chosen) == "deepseek":
         return chosen
-    return sent_as if litellm.utils.huggingface_tokenizer_kind(model) == "deepseek" else model
+    serves_a_distill: Final = _DEEPSEEK_DISTILL_MODEL.search(sent_as) is not None
+    return sent_as if serves_a_distill and litellm.utils.huggingface_tokenizer_kind(model) == "deepseek" else model
 
 
 def tokenizer_choice_model(qualified: str | None, stripped: str) -> str:
