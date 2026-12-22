@@ -6593,6 +6593,16 @@ def test_get_model_from_request_vertex_ai_passthrough(request_data, route, expec
     assert model == expected_model
 
 
+def test_request_cannot_select_subscription_billing() -> None:
+    with pytest.raises(ValueError, match="anthropic_auth_type"):
+        is_request_body_safe(
+            request_body={"model": "anthropic/claude-sonnet-5-5", "anthropic_auth_type": "claude_subscription"},
+            general_settings={},
+            llm_router=None,
+            model="anthropic/claude-sonnet-5-5",
+        )
+
+
 @pytest.mark.parametrize(
     "field",
     ["github_copilot_auth_type", "github_copilot_host", "user_provider_credentials", "github_copilot_user_session"],

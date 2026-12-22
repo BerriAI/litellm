@@ -7,12 +7,14 @@ blocking), batch logging, and Anthropic format handling.
 
 import json
 import os
+from types import SimpleNamespace
 from typing import Any, Dict, Final
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
 
+import litellm
 from litellm.integrations.custom_guardrail import ModifyResponseException
 from litellm.integrations.rubrik import (
     RubrikLogger,
@@ -2088,6 +2090,43 @@ class TestBlockPayloadCallerAttribution:
         else:
             assert "user_api_key_app_id" not in metadata
             assert "user_api_key_app_alias" not in metadata
+
+
+_TEXT_PART: Final = {"type": "text", "text": "What is in this picture?"}
+_IMAGE_PART: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="}}
+
+
+@pytest.mark.parametrize(
+    ("strip_files", "logged_content"),
+    [(True, [_TEXT_PART]), (False, [_TEXT_PART, _IMAGE_PART])],
+)
+async def test_enqueued_block_event_messages_drop_attachments_only_when_strip_base64_files_from_logs_is_on(
+    handler: RubrikLogger,
+    user_api_key_dict: UserAPIKeyAuth,
+    monkeypatch: pytest.MonkeyPatch,
+    strip_files: bool,
+    logged_content: list[dict[str, object]],
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip_files)
+    logging_obj: Final = SimpleNamespace(
+        model_call_details={
+            "litellm_call_id": "call-attachment",
+            "model": "claude-3",
+            "messages": [{"role": "user", "content": [_TEXT_PART, _IMAGE_PART]}],
+            "optional_params": {},
+        }
+    )
+    request_data: Final = {"litellm_call_id": "call-attachment", "_rubrik_logging_obj": logging_obj}
+    exc: Final = ModifyResponseException(
+        message="prompt blocked", model="claude-3", request_data=request_data, guardrail_name="rubrik"
+    )
+
+    await handler.async_post_call_failure_hook(
+        request_data=request_data, original_exception=exc, user_api_key_dict=user_api_key_dict
+    )
+
+    assert len(handler.log_queue) == 1
+    assert handler.log_queue[0]["messages"] == [{"role": "user", "content": logged_content}]
 
 
 # -- async_send_batch empty queue and flush_queue edge cases ------------------

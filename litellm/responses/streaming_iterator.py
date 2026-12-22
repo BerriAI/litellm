@@ -51,10 +51,12 @@ from litellm.exceptions import (
 from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.core_helpers import (
     UPSTREAM_USAGE_COST,
+    as_object_list,
     as_str_mapping,
     attribute_or_none,
     callable_of,
     error_status_code,
+    get_provider_response_headers_from_hidden_params,
     int_of,
     process_response_headers,
     provider_reported_usage_cost,
@@ -77,6 +79,7 @@ from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
     update_response_metadata,
 )
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import instruction_text
+from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_deadline_items
 from litellm.litellm_core_utils.service_tier_utils import usage_with_service_tier
 from litellm.litellm_core_utils.socket_logging import (
     forget_turn_give_backs,
@@ -340,6 +343,7 @@ _ERROR_CODE_HTTP_STATUS: Final[Mapping[str, int]] = MappingProxyType(
         "failed_to_download_image": 400,
         "image_file_not_found": 400,
         "invalid_request_error": 400,
+        "InvalidParameter": 400,
         "invalid_api_key": 401,
         "context_length_exceeded": 400,
         "content_policy_violation": 400,
@@ -1000,6 +1004,9 @@ class BaseResponsesAPIStreamingIterator:
 
         return None
 
+    def _response_for_cache(self, response_obj: ResponsesAPIResponse) -> ResponsesAPIResponse:
+        return response_obj
+
     def _persist_completed_response_to_cache(self, *, is_async: bool) -> None:
         if self._completed_response_cached:
             return
@@ -1052,7 +1059,7 @@ class BaseResponsesAPIStreamingIterator:
         if cache is None:
             return
 
-        cached_response: Final = _dump_json_safely(response_obj)
+        cached_response: Final = _dump_json_safely(self._response_for_cache(response_obj))
         if cached_response is None:
             return
         if is_async:
@@ -1827,9 +1834,21 @@ class MockResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             transformed=transformed,
             logging_obj=logging_obj,
             chunk_size=self.CHUNK_SIZE,
+            provider_headers=get_provider_response_headers_from_hidden_params(transformed),
         )
         self._idx = 0
         self.completed_response = self._events[-1]
+
+    def _response_for_cache(self, response_obj: ResponsesAPIResponse) -> ResponsesAPIResponse:
+        """The cache keeps the upstream's usage, so a replay that cannot read the served model from provider
+        headers does not show litellm's bill for the first request as a cost the upstream reported."""
+        hidden: Final = as_str_mapping(getattr(response_obj, "_hidden_params", None))
+        usage: Final = response_obj.usage
+        if hidden is None or UPSTREAM_USAGE_COST not in hidden or hidden[UPSTREAM_USAGE_COST] is not None:
+            return response_obj
+        if not isinstance(usage, ResponseAPIUsage):
+            return response_obj
+        return response_obj.model_copy(update={"usage": usage.model_copy(update={"cost": None})})
 
     def __aiter__(self):
         return self
@@ -2019,7 +2038,7 @@ def _build_content_part_done_event(
     elif part_type == "reasoning_text":
         part = openai_types.ContentPartDonePartReasoningText(
             type="reasoning_text",
-            reasoning=str(part_payload.get("reasoning") or ""),
+            text=str(part_payload.get("text") or ""),
         )
     else:
         return None
@@ -2457,9 +2476,10 @@ def build_synthetic_response_events(
     transformed: ResponsesAPIResponse,
     logging_obj: LiteLLMLoggingObj | None,
     chunk_size: int,
+    provider_headers: Mapping[str, str] | None = None,
 ) -> list[ResponsesAPIStreamingResponse]:
     openai_types: Final = get_openai_response_types()
-    stamp_responses_usage_cost(transformed, logging_obj)
+    stamp_responses_usage_cost(transformed, logging_obj, provider_headers)
 
     events: Final[list[ResponsesAPIStreamingResponse]] = [
         _build_response_status_event(openai_types.ResponsesAPIStreamEvents.RESPONSE_CREATED, transformed),
@@ -3274,6 +3294,7 @@ class ResponsesWebSocketStreaming:
         self.turn_usage_recorder: ResponsesWsTurnUsageRecorder | None = turn_usage_recorder
         self.token_limits: ResponsesWsTokenLimits | None = token_limits
         self._served_histories: Mapping[str, ResponsesWsTurnHistory] = MappingProxyType({})
+        self._connection_timing: tuple[Mapping[str, object], ...] = ()
 
     def _start_turn(
         self,
@@ -3378,6 +3399,10 @@ class ResponsesWebSocketStreaming:
             return
         if event_obj.get("type") in _HISTORY_TERMINAL_EVENT_TYPES:
             self._served_histories = _with_served_history(self._served_histories, event_obj)
+            served_response: Final = event_obj.get("response")
+            self._remember_connection_timing(
+                served_response.get("output") if _is_json_object(served_response) else None
+            )
             await self._record_turn_usage(turn)
         self._open_turns = self._open_turns[1:]
         self._log_turn(turn)
@@ -3530,9 +3555,18 @@ class ResponsesWebSocketStreaming:
         if self.request_defaults is None:
             return msg_obj
         nested: Final = msg_obj.get("response")
+        turn: Final = self.request_defaults.merged_into(
+            nested if _is_json_object(nested) else msg_obj, self._connection_timing
+        )
+        self._remember_connection_timing(turn.get("input"))
         if _is_json_object(nested):
-            return {**msg_obj, "response": self.request_defaults.merged_into(nested)}
-        return {**self.request_defaults.merged_into(msg_obj), "type": msg_obj["type"]}
+            return {**msg_obj, "response": turn}
+        return {**turn, "type": msg_obj["type"]}
+
+    def _remember_connection_timing(self, items: object) -> None:
+        if self.request_defaults is None or self._connection_timing:
+            return
+        self._connection_timing = reasoning_deadline_items(as_object_list(items) or ())
 
     async def _mask_response_create(self, message: str) -> str:
         """
@@ -4573,13 +4607,25 @@ class ManagedResponsesWebSocketHandler:
     # Main entry point
     # ------------------------------------------------------------------
 
+    async def _reject_buffer_first_frame(self, raw_message: str) -> bool:
+        with contextlib.suppress(json.JSONDecodeError):
+            msg_type: Final = _load_json_object(raw_message).get("type")
+            if isinstance(msg_type, str) and msg_type.startswith("content_part_buffer."):
+                await self._send_error(
+                    400,
+                    f"{msg_type} is not supported for this model. It has no native Responses WebSocket.",
+                    "invalid_request_error",
+                )
+                return True
+        return False
+
     async def run(self) -> Exception | None:
         """
         Main loop: accept ``response.create`` events sequentially and handle
         each one before waiting for the next message.
         """
         try:
-            if self.first_message is not None:
+            if self.first_message is not None and not await self._reject_buffer_first_frame(self.first_message):
                 await self._process_response_create(self.first_message)
 
             while True:
