@@ -622,7 +622,7 @@ def _model_obeying_tool_choice(request: httpx.Request) -> httpx.Response:
     ids=["required with only search", "hosted web_search", "hosted web_search_preview", "the search function"],
 )
 async def test_responses_forced_search_answers_after_one_search(
-    tools: list[dict],
+    tools: list[dict[str, object]],
     tool_choice: object,
     first_tool_choice: object,
     monkeypatch: pytest.MonkeyPatch,
