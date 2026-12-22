@@ -32,7 +32,7 @@ from litellm.proxy.management_endpoints.scim.scim_v2 import (
     _set_user_keys_blocked,  # pyright: ignore[reportPrivateUsage]  # same key block SCIM deactivation applies
 )
 from litellm.proxy.management_endpoints.team_endpoints import new_team
-from litellm.proxy.management_helpers.audit_logs import create_object_audit_log
+from litellm.proxy.management_helpers.audit_logs import create_object_audit_log, is_audit_logging_enabled
 from litellm.proxy.management_helpers.team_roster_sync import (
     MembersMissing,
     RosterSync,
@@ -51,6 +51,7 @@ LOCK_EXTEND_INTERVAL_SECONDS: Final = 30.0
 LDAP_SYNC_ACTOR_NAME: Final = "ldap_sync"
 # Bounds the directory lookups one run spends on disabled users, so team rosters still sync within the time budget.
 DEACTIVATIONS_PER_RUN: Final = 200
+SHARED_CHECK_BATCH: Final = 20
 
 
 class _UserMetadata(BaseModel):
@@ -274,22 +275,32 @@ class LDAPSync:
         candidates: Final = sorted(unambiguous, key=lambda pair: self.shared_last_seen.get(pair[1].user_id, 0))[
             :DEACTIVATIONS_PER_RUN
         ]
-        if not candidates:
-            return
+        self.deprovision_runs += 1
+        still_pending: Final = frozenset(user.user_id for _, user in unambiguous)
+        self.shared_last_seen = {
+            user_id: run for user_id, run in self.shared_last_seen.items() if user_id in still_pending
+        }
+        # Small batches, so a slow directory still deactivates the users it already answered for.
+        for start in range(0, len(candidates), SHARED_CHECK_BATCH):
+            if not await self._deprovision_batch(candidates[start : start + SHARED_CHECK_BATCH], settings, deadline):
+                return
+
+    async def _deprovision_batch(
+        self, batch: Sequence[tuple[str, LiteLLM_UserTable]], settings: LDAPSyncSettings, deadline: float
+    ) -> bool:
+        """Deactivate the users of ``batch`` whose identity no enabled account shares. False stops the run."""
         shared: Final = await self._read(
-            partial(read_shared_identities, identities=tuple(identity for identity, _ in candidates)),
+            partial(read_shared_identities, identities=tuple(identity for identity, _ in batch)),
             settings,
             deadline,
         )
         if shared is None:
-            return
-        self.deprovision_runs += 1
-        still_pending: Final = frozenset(user.user_id for _, user in unambiguous)
+            return False
         self.shared_last_seen = {
-            **{user_id: run for user_id, run in self.shared_last_seen.items() if user_id in still_pending},
-            **{user.user_id: self.deprovision_runs for identity, user in candidates if identity in shared},
+            **self.shared_last_seen,
+            **{user.user_id: self.deprovision_runs for identity, user in batch if identity in shared},
         }
-        for identity, user in candidates:
+        for identity, user in batch:
             if identity in shared:
                 verbose_proxy_logger.warning(
                     "LDAP sync left user_id=%s active: "
@@ -306,7 +317,7 @@ class LDAPSync:
                     "LDAP sync reached its time budget before deactivating every disabled user; "
                     "retrying next scheduled run"
                 )
-                return
+                return False
             try:
                 await self._deactivate(user)
             except Exception as exc:  # noqa: BLE001  # isolate failed users so later users are still deactivated
@@ -315,6 +326,7 @@ class LDAPSync:
                     user.user_id,
                     type(exc).__name__,
                 )
+        return True
 
     async def _read(
         self,
@@ -349,10 +361,12 @@ class LDAPSync:
         if snapshot is None:
             return
         if self.settings.disabled_user_filter is not None:
-            disabled: Final = await self._read(read_disabled_identities, directory_settings, deadline)
+            # Disabled users get at most half of what is left, so team rosters still sync in the same run.
+            disabled_deadline: Final = loop.time() + (deadline - loop.time()) / 2
+            disabled: Final = await self._read(read_disabled_identities, directory_settings, disabled_deadline)
             if disabled:
                 try:
-                    await self.deprovision_disabled(disabled, directory_settings, deadline)
+                    await self.deprovision_disabled(disabled, directory_settings, disabled_deadline)
                 except Exception as exc:  # noqa: BLE001  # a failed user lookup must not stop the roster sync
                     verbose_proxy_logger.warning(
                         "LDAP sync failed to deactivate disabled users (%s); retrying next scheduled run",
@@ -441,6 +455,12 @@ def ldap_sync_settings(general_settings: Mapping[str, object]) -> LDAPSyncSettin
     return LDAPSyncSettings.model_validate(raw)
 
 
+def _audit_entries_are_written() -> bool:
+    from litellm.proxy.proxy_server import premium_user
+
+    return premium_user is True and is_audit_logging_enabled()
+
+
 def initialize_ldap_sync(
     scheduler: LDAPScheduler,
     settings: LDAPSyncSettings,
@@ -451,6 +471,11 @@ def initialize_ldap_sync(
 ) -> None:
     if pod_lock_manager.redis_cache is None:
         raise ValueError("ldap_sync requires shared Redis for cross-worker coordination")
+    if settings.disabled_user_filter is not None and not _audit_entries_are_written():
+        verbose_proxy_logger.warning(
+            "LDAP sync will deactivate disabled users without writing audit log entries, because audit logging is "
+            "off. Audit logging needs an enterprise license and litellm_settings.store_audit_logs: true"
+        )
     trigger: Final = ldap_cron_trigger(settings.schedule)
     job: Final = LDAPSync(settings, prisma_client, pod_lock_manager, user_api_key_cache, proxy_logging_obj)
     scheduler.add_job(

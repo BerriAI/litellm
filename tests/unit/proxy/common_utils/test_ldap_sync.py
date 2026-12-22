@@ -630,6 +630,38 @@ def test_initialize_registers_one_utc_cron_job_without_immediate_startup_run():
     )
 
 
+@pytest.mark.parametrize(
+    ("audit_logging", "warnings"),
+    [
+        (
+            False,
+            [
+                "LDAP sync will deactivate disabled users without writing audit log entries, because audit logging "
+                "is off. Audit logging needs an enterprise license and litellm_settings.store_audit_logs: true"
+            ],
+        ),
+        (True, []),
+    ],
+)
+def test_initialize_warns_when_deactivations_will_not_be_audited(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, audit_logging: bool, warnings: Sequence[str]
+):
+    import litellm
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "premium_user", audit_logging)
+    monkeypatch.setattr(litellm, "store_audit_logs", audit_logging)
+    initialize_ldap_sync(
+        RecordingScheduler(),
+        SETTINGS.model_copy(update={"disabled_user_filter": DISABLED_FILTER}),
+        _FakePrisma(),  # pyright: ignore[reportArgumentType]  # transactional in-process Prisma boundary
+        PodLockManager(LeaseRedis()),  # pyright: ignore[reportArgumentType]  # in-process Redis boundary
+        UserApiKeyCache(),
+        None,  # pyright: ignore[reportArgumentType]  # proxy logging is unused at registration
+    )
+    assert [record.getMessage() for record in caplog.records if "audit log entries" in record.message] == warnings
+
+
 def test_initialize_requires_shared_redis():
     with pytest.raises(ValueError, match="shared Redis"):
         initialize_ldap_sync(
@@ -901,6 +933,56 @@ async def test_user_skipped_for_a_shared_identity_does_not_keep_later_users_from
         None,
         {"scim_active": False},
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("rust_auth_stores")
+async def test_users_the_directory_answered_for_are_deactivated_when_a_later_lookup_fails(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from litellm.proxy.common_utils import ldap_sync
+
+    monkeypatch.setattr(ldap_sync, "SHARED_CHECK_BATCH", 1)
+    prisma: Final = _disabled_alice_prisma(monkeypatch)
+    bob_dn: Final = "uid=bob,ou=people,dc=example,dc=org"
+    alice: Final = entry(ALICE, mail=["alice@example.com"], objectClass=["person"])
+    bob: Final = entry(bob_dn, mail=["bob@example.com"], objectClass=["person"])
+    connection: Final = Connection(
+        [group(TEAM, member=[ALICE, bob_dn])],
+        {ALICE: [alice], bob_dn: [bob]},
+        disabled=[alice, bob],
+        unanswered_identities=["bob@example.com"],
+    )
+    await job_for(prisma, connection, DEPROVISIONING).run()
+    users: Final = prisma.writer_db.litellm_usertable.rows
+    assert [users[user_id].model_dump().get("metadata") for user_id in ("alice", "bob")] == [
+        {"scim_active": False},
+        None,
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("rust_auth_stores")
+async def test_slow_disabled_user_lookup_leaves_time_for_the_team_roster_sync(monkeypatch: pytest.MonkeyPatch):
+    prisma: Final = _disabled_alice_prisma(monkeypatch, _user("carol", TEAM))
+    prisma.writer_db.litellm_teamtable.rows[TEAM].members_with_roles.append(_member("carol"))
+    clock: Final = _SkippableLoopClock(monkeypatch)
+    users: Final = prisma.writer_db.litellm_usertable
+    find_users: Final = users.find_many
+    lookups: Final[list[object]] = []
+
+    async def first_lookup_takes_40_seconds(where: Mapping[str, object], **options: object) -> object:
+        lookups.append(where)
+        result: Final = await find_users(where, **options)
+        if len(lookups) == 1:
+            clock.skip(40)
+        return result
+
+    monkeypatch.setattr(users, "find_many", first_lookup_takes_40_seconds)
+    await job_for(prisma, _disabled_alice_connection(), DEPROVISIONING.model_copy(update={"max_run_seconds": 60})).run()
+    roster: Final = prisma.writer_db.litellm_teamtable.rows[TEAM].members_with_roles
+    assert [member.user_id for member in roster] == ["alice", "bob"]
+    assert users.rows["alice"].model_dump().get("metadata") is None, "the disabled users' half of the budget was spent"
 
 
 @pytest.mark.asyncio

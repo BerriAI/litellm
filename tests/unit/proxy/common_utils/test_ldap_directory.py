@@ -62,10 +62,12 @@ class Connection:
         disabled_result_code: int = 0,
         enabled: Iterable[Mapping[str, object]] = (),
         shared_result_code: int = 0,
+        unanswered_identities: Iterable[str] = (),
     ) -> None:
         self.groups = groups
         self.enabled = enabled
         self.shared_result_code = shared_result_code
+        self.unanswered_identities = frozenset(unanswered_identities)
         self.disabled = disabled
         self.disabled_result_code = disabled_result_code
         self.paged_searches: list[tuple[str, str]] = []  # mutable-ok: records each paged search base and filter
@@ -112,10 +114,10 @@ class Connection:
             self.result = {"result": self.disabled_result_code}
             return self.disabled
         if search_base == SETTINGS.user_search_base:
-            self.result = {"result": self.shared_result_code}
             both: Final = search_filter.startswith("(&(")
             carried: Final = search_filter[2 : -len(DISABLED_FILTER) - 1] if both else search_filter
             attribute, _, value = carried[1:-1].partition("=")
+            self.result = {"result": 4 if value in self.unanswered_identities else self.shared_result_code}
             return [
                 found
                 for found in (self.disabled if both else (*self.disabled, *self.enabled))
