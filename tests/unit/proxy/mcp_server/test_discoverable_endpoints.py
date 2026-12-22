@@ -17699,3 +17699,81 @@ async def test_saving_a_client_reads_the_primary_while_the_replica_is_behind(
     assert saved is not None
     assert (result, saved.get("scopes"), "client_id" in saved) == ("persisted", ["after-edit"], True)
     assert server.client_id == "registered"
+
+
+class _ClientStore:
+    """One database's copy of the store that holds the client of a config.yaml server."""
+
+    def __init__(self) -> None:
+        self.rows: Final[dict[str, SimpleNamespace]] = {}
+
+    async def find_unique(self, *, where: "Mapping[str, str]") -> SimpleNamespace | None:
+        return self.rows.get(where["server_id"])
+
+    async def find_many(self, **_: object) -> list[SimpleNamespace]:
+        return list(self.rows.values())
+
+    async def create(self, **_: object) -> None:
+        raise AssertionError("nothing creates a client in the replica")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("from_config", [False, True], ids=["server_row", "config_server"])
+async def test_a_save_that_loses_to_another_sign_in_reuses_its_client_while_the_replica_is_behind(
+    monkeypatch: pytest.MonkeyPatch, from_config: bool
+) -> None:
+    from prisma.errors import UniqueViolationError
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.db.prisma_client import PrismaWrapper
+    from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
+    from litellm.proxy.mcp_server.db import encrypt_credentials
+    from litellm.proxy.mcp_server.discoverable_endpoints import _persist_dcr_client_registration
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "registration-save-salt")
+    redirect_uri: Final = "https://gateway.example/callback"
+    edited_at: Final = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    winner: Final = encrypt_credentials(
+        credentials={"client_id": "winner", "redirect_uris": [redirect_uri]}, encryption_key="registration-save-salt"
+    )
+    rows: Final = () if from_config else (_server_row(["admin"], edited_at),)
+
+    class _ServerRowsWhereAnotherSignInSavesFirst(_ServerRows):
+        async def update_many(self, *, where: "Mapping[str, object]", data: "Mapping[str, object]") -> int:
+            await self.update(where={"server_id": "replicated"}, data={"credentials": json.dumps(winner)})
+            return await super().update_many(where=where, data=data)
+
+    class _StoreWhereAnotherSignInSavesFirst(_ClientStore):
+        async def create(self, **_: object) -> None:
+            self.rows["replicated"] = SimpleNamespace(credentials=dict(winner))
+            raise UniqueViolationError({"user_facing_error": {"meta": {}, "message": "already saved"}})
+
+    primary: Final = _Database()
+    primary.litellm_mcpservertable = _ServerRowsWhereAnotherSignInSavesFirst(*rows)
+    primary.litellm_mcpserveroauthclient = _StoreWhereAnotherSignInSavesFirst()
+    replica: Final = _Database(*rows)
+    replica.litellm_mcpserveroauthclient = _ClientStore()
+    routed: Final = RoutingPrismaWrapper(
+        writer=PrismaWrapper(original_prisma=primary, iam_token_db_auth=False),
+        reader=PrismaWrapper(original_prisma=replica, iam_token_db_auth=False),
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=routed, writer_db=routed.writer))
+    server: Final = MCPServer(
+        server_id="replicated",
+        name="replicated",
+        transport="http",
+        auth_type=MCPAuth.oauth2,
+        url="https://resource.example/mcp",
+        authorization_url="https://idp.example/authorize",
+        token_url="https://idp.example/token",
+    )
+    monkeypatch.setattr(global_mcp_server_manager, "registry", {})
+    monkeypatch.setattr(global_mcp_server_manager, "config_mcp_servers", {"replicated": server} if from_config else {})
+
+    result: Final = await _persist_dcr_client_registration(
+        server, {"client_id": "loser"}, redirect_uri, replace_stale_client=False if from_config else True
+    )
+
+    assert (result, server.client_id) == ("reused", "winner")

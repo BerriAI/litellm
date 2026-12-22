@@ -661,10 +661,10 @@ def _team_table_actions(
 
 
 def _oauth_client_table_actions(
-    prisma_client: PrismaClient,
+    prisma_client: PrismaClient, *, use_writer: bool = False
 ) -> "TableActions[prisma_db_models.LiteLLM_MCPServerOAuthClient]":
     table: Final[TableActions[prisma_db_models.LiteLLM_MCPServerOAuthClient]] = MCPServerOAuthClientRepository(
-        prisma_client
+        prisma_client, use_writer=use_writer
     ).table
     return table
 
@@ -1680,14 +1680,16 @@ async def update_mcp_server(
     return LiteLLM_MCPServerTable.model_validate(updated_mcp_server.model_dump()) if updated_mcp_server else None
 
 
-async def get_mcp_server_oauth_client_credentials(prisma_client: PrismaClient, server_id: str) -> object | None:
+async def get_mcp_server_oauth_client_credentials(
+    prisma_client: PrismaClient, server_id: str, *, use_writer: bool = False
+) -> object | None:
     """Read the persisted (encrypted) DCR OAuth client blob for a server from the
     server-scoped store, or None. Config.yaml-declared servers have no
     LiteLLM_MCPServerTable row, so their dynamically registered client lives here keyed
     by server_id. The returned value is the raw credentials blob for
     ``_get_persisted_dcr_credentials`` to parse."""
     row: Final[prisma_db_models.LiteLLM_MCPServerOAuthClient | None] = await _oauth_client_table_actions(
-        prisma_client
+        prisma_client, use_writer=use_writer
     ).find_unique(where={"server_id": server_id})
     if row is None:
         return None
