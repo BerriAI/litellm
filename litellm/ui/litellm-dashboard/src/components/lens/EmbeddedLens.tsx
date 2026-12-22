@@ -15,6 +15,7 @@ import {
 import { serverRootPath } from "@/lib/serverRootPath";
 import { resolveApiBase } from "@/lib/http/resolveApiBase";
 import { LensIntroduction } from "./LensIntroduction";
+import { LENS_WORKSPACE_PARAMETERS } from "./lensView";
 import { LENS_FRAME_CHANNEL, lensFrameMessage, useSetLensNavigation } from "./GatewayLensNavigation";
 
 type Workspace = { state: "checking" | "reconnecting" } | LensWorkspaceAvailability;
@@ -22,34 +23,7 @@ type Workspace = { state: "checking" | "reconnecting" } | LensWorkspaceAvailabil
 const gatewayUrl = (path: string): string =>
   `${resolveApiBase({ explicitBase: getProxyBaseUrl(), serverRootPath })}${path}`;
 
-const workspaceParameters = [
-  "tab",
-  "company_scope",
-  "skill_date",
-  "days",
-  "start",
-  "end",
-  "group_by",
-  "match",
-  "from",
-  "to",
-  "trace",
-  "trace_ref",
-  "span",
-  "agent",
-  "signal",
-  "view",
-  "span_tab",
-  "experience",
-  "demo",
-  "demo_view",
-  "prompt",
-  "prompt_version",
-  "prompt_view",
-  "prompt_tab",
-] as const;
-
-const workspaceParsers = Object.fromEntries(workspaceParameters.map((key) => [key, parseAsString]));
+const workspaceParsers = Object.fromEntries(LENS_WORKSPACE_PARAMETERS.map((key) => [key, parseAsString]));
 
 function LensFrame({ credentials, onRetry }: { credentials: LensCredentials | null; onRetry: () => void }) {
   const { t } = useTranslation();
@@ -85,7 +59,7 @@ function LensFrame({ credentials, onRetry }: { credentials: LensCredentials | nu
     if (!parsed.success) return;
     if (parsed.data.type === "location") {
       const search = new URLSearchParams(parsed.data.search);
-      void setWorkspaceLocation(Object.fromEntries(workspaceParameters.map((key) => [key, search.get(key)])));
+      void setWorkspaceLocation(Object.fromEntries(LENS_WORKSPACE_PARAMETERS.map((key) => [key, search.get(key)])));
       return;
     }
     setStartup("ready");

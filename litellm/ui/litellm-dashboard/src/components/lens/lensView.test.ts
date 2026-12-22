@@ -3,15 +3,15 @@ import { resolveLensView } from "./lensView";
 
 describe("resolveLensView", () => {
   it("opens Spend Insights by default", () => {
-    expect(resolveLensView(null, null)).toBe("insights");
+    expect(resolveLensView(null, false)).toBe("insights");
   });
 
   it("keeps Lens workspace deep links on Traces", () => {
-    expect(resolveLensView(null, "traces")).toBe("traces");
+    expect(resolveLensView(null, true)).toBe("traces");
   });
 
   it("lets an explicit choice win over workspace params", () => {
-    expect(resolveLensView("insights", "traces")).toBe("insights");
-    expect(resolveLensView("traces", null)).toBe("traces");
+    expect(resolveLensView("insights", true)).toBe("insights");
+    expect(resolveLensView("traces", false)).toBe("traces");
   });
 });

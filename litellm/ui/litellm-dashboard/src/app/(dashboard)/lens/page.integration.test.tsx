@@ -229,11 +229,11 @@ const REAL_INSIGHTS = {
 
 const NO_SPEND = { ...REAL_INSIGHTS, total_spend: 0, labeled_spend: 0, by_task: [] };
 
-const answerInsights = (respond: () => Response | Promise<Response>) => {
+const answerInsights = (respond: (request: Request) => Response | Promise<Response>) => {
   const handler = network.getMockImplementation()!;
   network.mockImplementation(async (input, init) => {
     const request = input instanceof Request ? input : new Request(new URL(String(input), window.location.href), init);
-    if (new URL(request.url).pathname === "/lens/spend-insights") return respond();
+    if (new URL(request.url).pathname === "/lens/spend-insights") return respond(request);
     return handler(input, init);
   });
 };
@@ -266,7 +266,11 @@ it.each([
 it("shows real spend without the demo badge once the proxy returns labeled spend", async () => {
   window.history.replaceState(null, "", "/ui/lens/");
   document.cookie = `token=${session("Alice", Math.floor(Date.now() / 1000) + 3600)}; Path=/`;
-  answerInsights(() => Response.json(REAL_INSIGHTS));
+  answerInsights((request) =>
+    request.headers.get("X-Admin-Key") === "Bearer sk-alice" && !request.headers.get("Authorization")
+      ? Response.json(REAL_INSIGHTS)
+      : Response.json({ detail: "Invalid bearer" }, { status: 401 }),
+  );
   renderWithProviders(dashboard());
   expect(await screen.findByText("$1,234.50")).toBeVisible();
   expect(screen.queryByText("Demo data")).not.toBeInTheDocument();

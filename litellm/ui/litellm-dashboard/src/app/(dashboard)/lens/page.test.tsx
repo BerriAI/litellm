@@ -103,9 +103,16 @@ describe("Lens route", () => {
     expect(pageRange).toEqual({ start_date: expect.any(String), end_date: expect.any(String) });
   });
 
-  it("keeps Lens workspace deep links on Traces", () => {
-    renderWithProviders(<LensPage />, { searchParams: "?tab=traces&team_id=team-1" });
+  it.each([
+    "?tab=traces&team_id=team-1",
+    "?trace=trace-1",
+    "?trace_ref=ref-1&span=span-1",
+    "?view=sessions",
+    "?days=7",
+  ])("keeps the Lens workspace deep link %s on Traces", (search) => {
+    renderWithProviders(<LensPage />, { searchParams: search });
     expect(screen.getByText("Lens workspace")).toBeVisible();
+    expect(screen.queryByText("1 · Where is my AI spend going?")).not.toBeInTheDocument();
   });
 
   it("uses the authorized token key and custom header while the global header is still Authorization", () => {

@@ -1,9 +1,5 @@
 import type { SpendInsights, TaskSpendMap, TeamPerson } from "./spendInsightsApi";
 
-/**
- * Built-in Acme dataset shown until the proxy returns labeled spend, so the page shows
- * its value on first click. Every total adds up: tasks + unlabeled = total_spend = months.
- */
 const TASKS = [
   "feature",
   "debugging",
@@ -22,7 +18,6 @@ const byTask = (values: readonly number[]): TaskSpendMap =>
 
 const sum = (values: readonly number[]) => values.reduce((total, value) => total + value, 0);
 
-// [team_id, alias, labeled spend per task, unlabeled spend, merged PRs]
 const TEAMS = [
   ["team-eng", "Engineering", [9100, 4200, 3600, 2100, 1900, 700, 600, 900, 100, 300], 1300, 412],
   ["team-platform", "Platform", [2100, 1800, 900, 600, 1500, 1300, 2400, 300, 200, 200], 700, 138],
@@ -31,7 +26,6 @@ const TEAMS = [
   ["team-product", "Product", [600, 200, 300, 100, 50, 50, 50, 900, 500, 1100], 200, 14],
 ] as const;
 
-// Share of the team's spend and merged PRs each person accounts for.
 const PEOPLE: Readonly<Record<string, readonly (readonly [string, number])[]>> = {
   "team-eng": [
     ["maya", 0.3],

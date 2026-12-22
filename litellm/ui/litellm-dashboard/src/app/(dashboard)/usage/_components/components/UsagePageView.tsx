@@ -619,7 +619,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
             {/* Your Usage / Global Usage Panel */}
             {(usageView === "global" || usageView === "my-usage") && (
               <>
-                {usageView === "global" && (
+                {usageView === "global" && effectiveUserId === null && (
                   <div className="mb-3">
                     <LensSpendTeaser startTime={startTime} endTime={endTime} />
                   </div>

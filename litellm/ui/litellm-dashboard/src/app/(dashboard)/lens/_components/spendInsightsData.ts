@@ -1,7 +1,6 @@
 import { formatCompactUsd, formatUsd } from "@/app/(dashboard)/usage/_components/components/overview/overviewData";
 import type { SpendInsights, TaskSpendMap } from "./spendInsightsApi";
 
-/** Sub-cent spend keeps three significant digits so a handful of requests still reads as a change. */
 export const spendUsd = (value: number): string =>
   value > 0 && value < 0.01 ? `$${value.toPrecision(3)}` : formatCompactUsd(value);
 
@@ -82,7 +81,6 @@ export const roi = (byMonth: SpendInsights["by_month"]): Roi => {
 export const heatmapMax = (rows: readonly { by_task: TaskSpendMap }[]): number =>
   Math.max(0, ...rows.flatMap((row) => Object.values(row.by_task)));
 
-/** Cell opacity in [0, 1]; empty cells stay blank and any spend stays visible. */
 export const cellIntensity = (spend: number | undefined, max: number): number => {
   if (!spend || spend <= 0 || max <= 0) return 0;
   return Math.max(0.08, Math.min(1, spend / max));
@@ -90,7 +88,6 @@ export const cellIntensity = (spend: number | undefined, max: number): number =>
 
 const isoDay = (date: Date): string => date.toISOString().slice(0, 10);
 
-/** The fixed window the page reports on: the current month plus the five before it. */
 export const insightsWindow = (now: Date, months = 6): { start_date: string; end_date: string } => ({
   start_date: isoDay(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - (months - 1), 1))),
   end_date: isoDay(now),

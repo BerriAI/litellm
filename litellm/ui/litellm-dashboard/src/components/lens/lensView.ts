@@ -3,15 +3,48 @@ import { parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
 export const LENS_VIEWS = ["insights", "traces"] as const;
 export type LensView = (typeof LENS_VIEWS)[number];
 
-const lensViewParsers = { section: parseAsStringLiteral(LENS_VIEWS), tab: parseAsString };
+export const LENS_WORKSPACE_PARAMETERS = [
+  "tab",
+  "company_scope",
+  "skill_date",
+  "days",
+  "start",
+  "end",
+  "group_by",
+  "match",
+  "from",
+  "to",
+  "trace",
+  "trace_ref",
+  "span",
+  "agent",
+  "signal",
+  "view",
+  "span_tab",
+  "experience",
+  "demo",
+  "demo_view",
+  "prompt",
+  "prompt_version",
+  "prompt_view",
+  "prompt_tab",
+] as const;
 
-/** Deep links into the Lens workspace carry its own `tab` param, so they still open Traces. */
-export const resolveLensView = (section: LensView | null, workspaceTab: string | null): LensView =>
-  section ?? (workspaceTab ? "traces" : "insights");
+const lensViewParsers = {
+  section: parseAsStringLiteral(LENS_VIEWS),
+  ...Object.fromEntries(LENS_WORKSPACE_PARAMETERS.map((key) => [key, parseAsString])),
+};
+
+export const resolveLensView = (section: LensView | null, hasWorkspaceLocation: boolean): LensView =>
+  section ?? (hasWorkspaceLocation ? "traces" : "insights");
 
 export const useLensView = (): readonly [LensView, (next: LensView) => void] => {
-  const [{ section, tab }, setParams] = useQueryStates(lensViewParsers);
+  const [{ section, ...workspace }, setParams] = useQueryStates(lensViewParsers);
+  const hasWorkspaceLocation = Object.values(workspace).some((value) => value !== null);
   const select = (next: LensView) =>
-    void setParams({ section: next === resolveLensView(null, tab) ? null : next }, { history: "push" });
-  return [resolveLensView(section, tab), select] as const;
+    void setParams(
+      { section: next === resolveLensView(null, hasWorkspaceLocation) ? null : next },
+      { history: "push" },
+    );
+  return [resolveLensView(section, hasWorkspaceLocation), select] as const;
 };

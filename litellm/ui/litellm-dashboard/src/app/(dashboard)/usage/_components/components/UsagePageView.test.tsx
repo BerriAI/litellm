@@ -28,6 +28,10 @@ import type ClientUsagePanel from "./ClientUsagePanel";
 const mockEntityUsageMounted = vi.hoisted(() => vi.fn());
 const mockClientUsagePanel = vi.hoisted(() => vi.fn());
 
+vi.mock("@/app/(dashboard)/lens/_components/LensSpendTeaser", () => ({
+  LensSpendTeaser: () => <div>Lens spend teaser</div>,
+}));
+
 vi.mock("./ClientUsagePanel", () => ({
   default: (props: ComponentProps<typeof ClientUsagePanel>) => {
     mockClientUsagePanel(props);
@@ -679,6 +683,20 @@ describe("UsagePage", () => {
     });
     expect(mockSubscriptionUsageCall).not.toHaveBeenCalled();
     expect(screen.getByTestId("subscription-cost-card")).toHaveAttribute("data-usage", "null");
+  });
+
+  it("shows the account-wide Lens teaser in Global Usage but hides it once an admin filters by user", async () => {
+    const { unmount } = renderWithProviders(<UsagePage {...defaultProps} />);
+    expect(await screen.findByText("Lens spend teaser")).toBeVisible();
+    unmount();
+
+    renderWithProviders(<UsagePage {...defaultProps} />, { searchParams: "?user=user-001" });
+    await waitFor(() => {
+      expect(mockUserDailyActivityAggregatedCall).toHaveBeenCalledWith(
+        expect.objectContaining({ entityIds: ["user-001"] }),
+      );
+    });
+    expect(screen.queryByText("Lens spend teaser")).not.toBeInTheDocument();
   });
 
   it("should render and fetch usage data on mount", async () => {

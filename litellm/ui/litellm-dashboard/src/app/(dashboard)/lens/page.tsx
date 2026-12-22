@@ -6,6 +6,7 @@ import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { Segmented } from "@/app/(dashboard)/usage/_components/components/overview/Primitives";
 import { EmbeddedLens } from "@/components/lens/EmbeddedLens";
 import { type LensView, useLensView } from "@/components/lens/lensView";
+import { sessionAuthHeaderName } from "@/components/lens/sessionAuthHeader";
 import { PageHeader, PageHeaderDescription, PageHeaderTitle } from "@/components/shared/PageHeader";
 import { decodeToken } from "@/utils/jwtUtils";
 import { SpendInsights } from "./_components/SpendInsights";
@@ -40,9 +41,7 @@ export default function LensPage() {
   const session: Record<string, unknown> | null = decodeToken(token);
   const accessToken = session?.key;
   if (typeof accessToken !== "string" || !accessToken.trim()) return null;
-  const configuredHeader = session?.auth_header_name;
-  const headerName =
-    typeof configuredHeader === "string" && configuredHeader.trim() ? configuredHeader : "Authorization";
+  const headerName = sessionAuthHeaderName(session);
   const options: readonly { value: LensView; label: string }[] = [
     { value: "insights", label: t("lensSpendInsights.views.insights") },
     { value: "traces", label: t("lensSpendInsights.views.traces") },

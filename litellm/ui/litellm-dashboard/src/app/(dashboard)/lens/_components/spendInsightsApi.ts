@@ -3,7 +3,9 @@ import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { getGlobalLitellmHeaderName, getProxyBaseUrl } from "@/components/networking";
+import { sessionAuthHeaderName } from "@/components/lens/sessionAuthHeader";
 import { createApiClient } from "@/lib/http/client";
+import { decodeToken } from "@/utils/jwtUtils";
 import { demoInsights, demoTeamPeople } from "./spendInsightsDemo";
 
 // TODO: switch to schema.d.ts types (npm run gen:api) once the litellm_lens_spend_insights backend routes merge
@@ -47,12 +49,19 @@ export interface InsightsRange {
   end_date: string;
 }
 
-const quietClient = createApiClient({
-  getBaseUrl: () => getProxyBaseUrl(),
-  getAuthHeaderName: () => getGlobalLitellmHeaderName(),
-});
+const useLensClient = () => {
+  const { token, accessToken } = useAuthorized();
+  const headerName = useMemo(
+    () => (token ? sessionAuthHeaderName(decodeToken(token)) : getGlobalLitellmHeaderName()),
+    [token],
+  );
+  const client = useMemo(
+    () => createApiClient({ getBaseUrl: () => getProxyBaseUrl(), getAuthHeaderName: () => headerName }),
+    [headerName],
+  );
+  return { client, accessToken };
+};
 
-/** The page shows real spend when the proxy has it, else the built-in demo (endpoint missing, failing or empty). */
 export interface SpendInsightsResult {
   data: SpendInsights | undefined;
   isLoading: boolean;
@@ -61,10 +70,10 @@ export interface SpendInsightsResult {
 
 export const useSpendInsights = (range: InsightsRange | null): SpendInsightsResult => {
   const { t } = useTranslation();
-  const { accessToken } = useAuthorized();
+  const { client, accessToken } = useLensClient();
   const options = {
-    queryKey: ["lensSpendInsights", range],
-    queryFn: () => quietClient.get<SpendInsights>("/lens/spend-insights", { accessToken, query: { ...range } }),
+    queryKey: ["lensSpendInsights", accessToken, range],
+    queryFn: () => client.get<SpendInsights>("/lens/spend-insights", { accessToken, query: { ...range } }),
     enabled: Boolean(accessToken && range),
     retry: false,
   };
@@ -85,11 +94,11 @@ export const useSpendInsights = (range: InsightsRange | null): SpendInsightsResu
 };
 
 export const useTeamPeople = (teamId: string, range: InsightsRange, isDemo: boolean) => {
-  const { accessToken } = useAuthorized();
+  const { client, accessToken } = useLensClient();
   const options = {
-    queryKey: ["lensSpendInsightsPeople", teamId, range],
+    queryKey: ["lensSpendInsightsPeople", accessToken, teamId, range],
     queryFn: () =>
-      quietClient.get<TeamPerson[]>(`/lens/spend-insights/teams/${encodeURIComponent(teamId)}/people`, {
+      client.get<TeamPerson[]>(`/lens/spend-insights/teams/${encodeURIComponent(teamId)}/people`, {
         accessToken,
         query: { ...range },
       }),
