@@ -128,7 +128,6 @@ RUNTIME_UPDATABLE_ROUTER_SETTINGS: Final[frozenset[str]] = frozenset(
         "max_retries",
         "retry_after",
         "fallbacks",
-        "default_fallbacks",
         "context_window_fallbacks",
         "content_policy_fallbacks",
         "retry_policy",
