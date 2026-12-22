@@ -3138,6 +3138,16 @@ def _is_client_disconnect(e: BaseException) -> bool:
     return getattr(e, "status_code", None) == 499 and getattr(e, "detail", None) == _CLIENT_DISCONNECT_DETAIL
 
 
+def _stream_teardown_logged_the_disconnect(request_data: Mapping[str, object]) -> bool:
+    logging_obj: Final = request_data.get("litellm_logging_obj")
+    if not isinstance(logging_obj, LiteLLMLoggingObj):
+        return False
+    return (
+        logging_obj.model_call_details.get("has_dispatched_final_stream_success") is True
+        or not logging_obj.claim_stream_failure_report()
+    )
+
+
 def log_llm_api_exception(e: Exception, litellm_call_id: str | None) -> None:
     if _is_client_disconnect(e):
         verbose_proxy_logger.info(
@@ -4595,6 +4605,10 @@ class ProxyBaseLLMRequestProcessing:
         async def _audit_late_failure(exc: Exception) -> HTTPException | None:
             # Once a keepalive is on the wire this can no longer raise, so the
             # caller's `except` never runs its own post_call_failure_hook.
+            if _is_client_disconnect(exc) and _stream_teardown_logged_the_disconnect(
+                _REQUEST_FIELDS.validate_python(self.data)  # pyright: ignore[reportUnknownMemberType]  # self.data is the untyped request dict
+            ):
+                return None
             return await proxy_logging_obj.post_call_failure_hook(
                 user_api_key_dict=user_api_key_dict,
                 original_exception=with_answered_status(exc) if answers_as_anthropic else exc,

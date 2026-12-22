@@ -16474,6 +16474,81 @@ async def test_base_process_llm_request_audits_a_failure_that_lands_after_its_ke
     assert collected[-1] == b"data: [DONE]\n\n"
 
 
+class _SilentProviderStream:
+    def __init__(self, reading: asyncio.Event) -> None:
+        self._reading: Final = reading
+
+    def __aiter__(self) -> "_SilentProviderStream":
+        return self
+
+    async def __anext__(self) -> bytes:
+        self._reading.set()
+        await asyncio.Event().wait()
+        raise StopAsyncIteration
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider_stream_opened", [True, False])
+async def test_a_client_that_leaves_during_keepalives_is_reported_as_one_failure(
+    provider_stream_opened: bool,
+):
+    """Once the provider's stream is open its own teardown reports the disconnect, so the keepalive relay
+    reporting it again counted one abandoned request as two failures."""
+    waiting: Final = asyncio.Event()
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="left-during-keepalives",
+        function_id="left-during-keepalives",
+    )
+    proxy_logging_obj: Final = ProxyLogging(user_api_key_cache=DualCache())
+    proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+    user_api_key_dict: Final = ProxyUserAPIKeyAuth()
+    processor: Final = ProxyBaseLLMRequestProcessing(
+        data={"model": "gpt-4o", "stream": True, "litellm_logging_obj": logging_obj}
+    )
+
+    async def answer(self: ProxyBaseLLMRequestProcessing, **kwargs: object) -> object:
+        if not provider_stream_opened:
+            waiting.set()
+            await asyncio.Event().wait()
+        return await create_response(
+            generator=ProxyBaseLLMRequestProcessing.async_sse_data_generator(
+                response=_SilentProviderStream(waiting),
+                user_api_key_dict=user_api_key_dict,
+                request_data=self.data,
+                proxy_logging_obj=proxy_logging_obj,
+            ),
+            media_type="text/event-stream",
+            headers={},
+        )
+
+    with (
+        patch.object(litellm, "sse_keepalive_ping_interval_seconds", 0.05),
+        patch.object(ProxyBaseLLMRequestProcessing, "_process_llm_request", answer),
+    ):
+        response: Final = await processor.base_process_llm_request(
+            request=MagicMock(spec=Request, headers={}),
+            fastapi_response=Response(),
+            user_api_key_dict=user_api_key_dict,
+            route_type="acompletion",
+            proxy_logging_obj=proxy_logging_obj,
+            general_settings={},
+            proxy_config=MagicMock(spec=ProxyConfig),
+        )
+        assert await response.body_iterator.__anext__() == TTFT_PING
+        await waiting.wait()
+        await response.body_iterator.aclose()
+
+    assert [
+        reported.kwargs["original_exception"].status_code
+        for reported in proxy_logging_obj.post_call_failure_hook.await_args_list
+    ] == [499]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "deployment_keepalive, expect_ping",
