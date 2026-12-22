@@ -6459,31 +6459,6 @@ def _deployment_reasoning_effort_levels(model_info: Mapping[str, object] | None)
     return deployment_reasoning_effort_levels(model_info)
 
 
-def _map_bedrock_invoke_params(
-    provider_config: BaseConfig,
-    *,
-    non_default_params: dict[str, object],  # mutable-ok: map_openai_params takes the caller's dicts
-    optional_params: dict[str, object],  # mutable-ok: map_openai_params fills and returns the caller's dict
-    model: str,
-    drop_params: bool,
-    allowed_openai_params: Sequence[str] | None,
-) -> dict[str, object]:  # mutable-ok: get_optional_params keeps building on the mapped params
-    if isinstance(provider_config, litellm.CohereChatConfig):
-        return provider_config.map_openai_params(
-            non_default_params=non_default_params,
-            optional_params=optional_params,
-            model=model,
-            drop_params=drop_params,
-            allowed_openai_params=allowed_openai_param_names(allowed_openai_params),
-        )
-    return provider_config.map_openai_params(
-        non_default_params=non_default_params,
-        optional_params=optional_params,
-        model=model,
-        drop_params=drop_params,
-    )
-
-
 def _map_params_with_provider_config(
     provider_config: BaseConfig,
     *,
@@ -6525,14 +6500,6 @@ def _map_params_with_provider_config(
             drop_params=drop_params,
             reasoning_drop_logger=reasoning_drop_logger,
             declared_reasoning_efforts=_declared_reasoning_efforts(model_info),
-            allowed_openai_params=allowed_openai_param_names(allowed_openai_params),
-        )
-    if isinstance(provider_config, litellm.CohereChatConfig):
-        return provider_config.map_openai_params(
-            non_default_params=non_default_params,
-            optional_params=optional_params,
-            model=model,
-            drop_params=drop_params,
             allowed_openai_params=allowed_openai_param_names(allowed_openai_params),
         )
     from litellm.llms.openai_like.dynamic_config import MapsAllowedOpenAIParams
@@ -6939,13 +6906,11 @@ def get_optional_params(
                     drop_params=bool(drop_params),
                 )
         elif provider_config is not None:
-            optional_params = _map_bedrock_invoke_params(
-                provider_config,
+            optional_params = provider_config.map_openai_params(
                 non_default_params=non_default_params,
                 optional_params=optional_params,
                 model=model,
                 drop_params=bool(drop_params),
-                allowed_openai_params=allowed_openai_params,
             )
             if bedrock_route == "claude_platform":
                 optional_params = bedrock_model_info.map_claude_platform_auth_params(

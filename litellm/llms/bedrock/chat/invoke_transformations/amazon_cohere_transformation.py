@@ -1,5 +1,5 @@
 import types
-from collections.abc import Collection, Mapping
+from collections.abc import Mapping
 from typing import Final
 
 from litellm.llms.bedrock.chat.invoke_transformations.base_invoke_transformation import (
@@ -65,13 +65,11 @@ class AmazonCohereConfig(AmazonInvokeConfig, CohereChatConfig):
         optional_params: dict[str, object],
         model: str,
         drop_params: bool,
-        allowed_openai_params: Collection[str] = (),
     ) -> dict[str, object]:
-        return CohereChatConfig.map_openai_params(
+        return CohereChatConfig.map_params_cohere_v1_can_send(
             self,
             non_default_params=non_default_params,
             optional_params=optional_params,
             model=model,
             drop_params=drop_params,
-            allowed_openai_params=allowed_openai_params,
         )

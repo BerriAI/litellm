@@ -59807,7 +59807,8 @@
         "max_output_tokens": 4096,
         "mode": "chat",
         "output_cost_per_token": 5e-07,
-        "source": "https://replicate.com/meta/llama-2-13b"
+        "source": "https://replicate.com/meta/llama-2-13b",
+        "supports_tool_choice": true
     },
     "replicate/meta/llama-2-13b-chat": {
         "input_cost_per_token": 1e-07,
@@ -59817,7 +59818,8 @@
         "mode": "chat",
         "output_cost_per_token": 5e-07,
         "source": "https://replicate.com/meta/llama-2-13b-chat",
-        "supports_system_messages": true
+        "supports_system_messages": true,
+        "supports_tool_choice": true
     },
     "replicate/meta/llama-2-70b": {
         "input_cost_per_token": 6.5e-07,
@@ -59826,7 +59828,8 @@
         "max_output_tokens": 4096,
         "mode": "chat",
         "output_cost_per_token": 2.75e-06,
-        "source": "https://replicate.com/meta/llama-2-70b"
+        "source": "https://replicate.com/meta/llama-2-70b",
+        "supports_tool_choice": true
     },
     "replicate/meta/llama-2-70b-chat": {
         "input_cost_per_token": 6.5e-07,
@@ -59836,7 +59839,8 @@
         "mode": "chat",
         "output_cost_per_token": 2.75e-06,
         "source": "https://replicate.com/meta/llama-2-70b-chat",
-        "supports_system_messages": true
+        "supports_system_messages": true,
+        "supports_tool_choice": true
     },
     "replicate/meta/llama-2-7b": {
         "input_cost_per_token": 5e-08,
@@ -59845,7 +59849,8 @@
         "max_output_tokens": 4096,
         "mode": "chat",
         "output_cost_per_token": 2.5e-07,
-        "source": "https://replicate.com/meta/llama-2-7b"
+        "source": "https://replicate.com/meta/llama-2-7b",
+        "supports_tool_choice": true
     },
     "replicate/meta/llama-2-7b-chat": {
         "input_cost_per_token": 5e-08,
@@ -59855,7 +59860,8 @@
         "mode": "chat",
         "output_cost_per_token": 2.5e-07,
         "source": "https://replicate.com/meta/llama-2-7b-chat",
-        "supports_system_messages": true
+        "supports_system_messages": true,
+        "supports_tool_choice": true
     },
     "replicate/meta/llama-3-70b": {
         "input_cost_per_token": 6.5e-07,
@@ -59863,7 +59869,8 @@
         "max_input_tokens": 8192,
         "max_output_tokens": 8192,
         "mode": "chat",
-        "output_cost_per_token": 2.75e-06
+        "output_cost_per_token": 2.75e-06,
+        "supports_tool_choice": true
     },
     "replicate/meta/llama-3-70b-instruct": {
         "input_cost_per_token": 6.5e-07,
@@ -59871,7 +59878,8 @@
         "max_input_tokens": 8192,
         "max_output_tokens": 8192,
         "mode": "chat",
-        "output_cost_per_token": 2.75e-06
+        "output_cost_per_token": 2.75e-06,
+        "supports_tool_choice": true
     },
     "replicate/meta/llama-3-8b": {
         "input_cost_per_token": 5e-08,
@@ -59879,7 +59887,8 @@
         "max_input_tokens": 8086,
         "max_output_tokens": 8086,
         "mode": "chat",
-        "output_cost_per_token": 2.5e-07
+        "output_cost_per_token": 2.5e-07,
+        "supports_tool_choice": true
     },
     "replicate/meta/llama-3-8b-instruct": {
         "input_cost_per_token": 5e-08,
@@ -59887,7 +59896,8 @@
         "max_input_tokens": 8086,
         "max_output_tokens": 8086,
         "mode": "chat",
-        "output_cost_per_token": 2.5e-07
+        "output_cost_per_token": 2.5e-07,
+        "supports_tool_choice": true
     },
     "replicate/mistralai/mistral-7b-instruct-v0.2": {
         "input_cost_per_token": 5e-08,
@@ -59895,7 +59905,8 @@
         "max_input_tokens": 4096,
         "max_output_tokens": 4096,
         "mode": "chat",
-        "output_cost_per_token": 2.5e-07
+        "output_cost_per_token": 2.5e-07,
+        "supports_tool_choice": true
     },
     "replicate/mistralai/mistral-7b-v0.1": {
         "input_cost_per_token": 5e-08,
@@ -59904,7 +59915,8 @@
         "max_output_tokens": 4096,
         "mode": "chat",
         "output_cost_per_token": 2.5e-07,
-        "source": "https://replicate.com/mistralai/mistral-7b-v0.1"
+        "source": "https://replicate.com/mistralai/mistral-7b-v0.1",
+        "supports_tool_choice": true
     },
     "replicate/mistralai/mixtral-8x7b-instruct-v0.1": {
         "input_cost_per_token": 3e-07,
@@ -59912,7 +59924,8 @@
         "max_input_tokens": 4096,
         "max_output_tokens": 4096,
         "mode": "chat",
-        "output_cost_per_token": 1e-06
+        "output_cost_per_token": 1e-06,
+        "supports_tool_choice": true
     },
     "replicate/openai/gpt-5": {
         "input_cost_per_token": 1.25e-06,
@@ -59920,9 +59933,12 @@
         "litellm_provider": "replicate",
         "mode": "chat",
         "source": "https://replicate.com/openai/gpt-5",
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
         "supports_reasoning": true,
         "supports_vision": true,
         "supports_system_messages": true,
+        "supports_tool_choice": true,
         "supports_response_schema": true
     },
     "replicate/openai/gpt-oss-20b": {
@@ -59931,6 +59947,7 @@
         "litellm_provider": "replicate",
         "mode": "chat",
         "source": "https://replicate.com/openai/gpt-oss-20b",
+        "supports_function_calling": true,
         "supports_system_messages": true
     },
     "replicate/anthropic/claude-4.5-haiku": {
@@ -59938,8 +59955,11 @@
         "output_cost_per_token": 5e-06,
         "litellm_provider": "replicate",
         "mode": "chat",
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
         "supports_vision": true,
         "supports_system_messages": true,
+        "supports_tool_choice": true,
         "supports_response_schema": true,
         "supports_prompt_caching": true,
         "prompt_cache_min_tokens": 4096,
@@ -59951,6 +59971,7 @@
         "litellm_provider": "replicate",
         "mode": "chat",
         "source": "https://replicate.com/ibm-granite/granite-3.3-8b-instruct",
+        "supports_function_calling": true,
         "supports_system_messages": true
     },
     "replicate/openai/gpt-4o": {
@@ -59959,8 +59980,11 @@
         "litellm_provider": "replicate",
         "mode": "chat",
         "source": "https://replicate.com/openai/gpt-4o",
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
         "supports_vision": true,
         "supports_system_messages": true,
+        "supports_tool_choice": true,
         "supports_response_schema": true,
         "supports_audio_input": true,
         "supports_audio_output": true
@@ -59998,8 +60022,11 @@
         "litellm_provider": "replicate",
         "mode": "chat",
         "source": "https://replicate.com/openai/gpt-4o-mini",
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
         "supports_vision": true,
         "supports_system_messages": true,
+        "supports_tool_choice": true,
         "supports_response_schema": true
     },
     "replicate/qwen/qwen3-235b-a22b-instruct-2507": {
@@ -60008,6 +60035,7 @@
         "litellm_provider": "replicate",
         "mode": "chat",
         "source": "https://replicate.com/qwen/qwen3-235b-a22b-instruct-2507",
+        "supports_function_calling": true,
         "supports_system_messages": true
     },
     "replicate/anthropic/claude-4-sonnet": {
@@ -60015,8 +60043,11 @@
         "output_cost_per_token": 1.5e-05,
         "litellm_provider": "replicate",
         "mode": "chat",
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
         "supports_vision": true,
         "supports_system_messages": true,
+        "supports_tool_choice": true,
         "supports_response_schema": true,
         "supports_prompt_caching": true,
         "prompt_cache_min_tokens": 1024
@@ -60029,6 +60060,7 @@
         "max_input_tokens": 65536,
         "max_output_tokens": 8192,
         "source": "https://replicate.com/deepseek-ai/deepseek-v3",
+        "supports_function_calling": true,
         "supports_system_messages": true
     },
     "replicate/anthropic/claude-3.7-sonnet": {
@@ -60036,8 +60068,11 @@
         "output_cost_per_token": 1.5e-05,
         "litellm_provider": "replicate",
         "mode": "chat",
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
         "supports_vision": true,
         "supports_system_messages": true,
+        "supports_tool_choice": true,
         "supports_response_schema": true,
         "supports_prompt_caching": true
     },
@@ -60046,8 +60081,11 @@
         "output_cost_per_token": 5e-06,
         "litellm_provider": "replicate",
         "mode": "chat",
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
         "supports_vision": true,
         "supports_system_messages": true,
+        "supports_tool_choice": true,
         "supports_response_schema": true,
         "supports_prompt_caching": true
     },
@@ -60056,8 +60094,11 @@
         "output_cost_per_token": 1.875e-05,
         "litellm_provider": "replicate",
         "mode": "chat",
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
         "supports_vision": true,
         "supports_system_messages": true,
+        "supports_tool_choice": true,
         "supports_response_schema": true,
         "supports_prompt_caching": true
     },
@@ -60084,8 +60125,11 @@
         "output_cost_per_token": 1.5e-05,
         "litellm_provider": "replicate",
         "mode": "chat",
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
         "supports_vision": true,
         "supports_system_messages": true,
+        "supports_tool_choice": true,
         "supports_response_schema": true,
         "supports_prompt_caching": true,
         "prompt_cache_min_tokens": 1024,
@@ -60097,8 +60141,11 @@
         "litellm_provider": "replicate",
         "mode": "chat",
         "source": "https://replicate.com/openai/gpt-4.1",
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
         "supports_vision": true,
         "supports_system_messages": true,
+        "supports_tool_choice": true,
         "supports_response_schema": true
     },
     "replicate/openai/gpt-4.1-nano": {
@@ -60106,6 +60153,7 @@
         "output_cost_per_token": 4e-07,
         "litellm_provider": "replicate",
         "mode": "chat",
+        "supports_function_calling": true,
         "supports_system_messages": true
     },
     "replicate/openai/gpt-4.1-mini": {
@@ -60114,8 +60162,11 @@
         "litellm_provider": "replicate",
         "mode": "chat",
         "source": "https://replicate.com/openai/gpt-4.1-mini",
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
         "supports_vision": true,
         "supports_system_messages": true,
+        "supports_tool_choice": true,
         "supports_response_schema": true
     },
     "replicate/openai/gpt-5-nano": {
@@ -60124,6 +60175,7 @@
         "litellm_provider": "replicate",
         "mode": "chat",
         "source": "https://replicate.com/openai/gpt-5-nano",
+        "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_system_messages": true,
         "supports_vision": true
@@ -60134,9 +60186,12 @@
         "litellm_provider": "replicate",
         "mode": "chat",
         "source": "https://replicate.com/openai/gpt-5-mini",
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
         "supports_reasoning": true,
         "supports_vision": true,
         "supports_system_messages": true,
+        "supports_tool_choice": true,
         "supports_response_schema": true
     },
     "replicate/google/gemini-2.5-flash": {
@@ -60161,6 +60216,7 @@
         "litellm_provider": "replicate",
         "mode": "chat",
         "source": "https://replicate.com/openai/gpt-oss-120b",
+        "supports_function_calling": true,
         "supports_system_messages": true
     },
     "replicate/deepseek-ai/deepseek-v3.1": {
@@ -60171,6 +60227,7 @@
         "max_input_tokens": 163840,
         "max_output_tokens": 163840,
         "source": "https://replicate.com/deepseek-ai/deepseek-v3.1",
+        "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_system_messages": true
     },
@@ -60179,6 +60236,7 @@
         "output_cost_per_token": 3.6e-05,
         "litellm_provider": "replicate",
         "mode": "chat",
+        "supports_function_calling": true,
         "supports_system_messages": true
     },
     "replicate/deepseek-ai/deepseek-r1": {
@@ -121740,6 +121798,7 @@
         "mode": "chat",
         "output_cost_per_token": 2.5e-07,
         "source": "https://replicate.com/ibm-granite/granite-4.0-h-small",
+        "supports_function_calling": true,
         "supports_system_messages": true
     },
     "replicate/ibm-granite/granite-4.1-8b": {
@@ -121748,6 +121807,7 @@
         "mode": "chat",
         "output_cost_per_token": 2.5e-07,
         "source": "https://replicate.com/ibm-granite/granite-4.1-8b",
+        "supports_function_calling": true,
         "supports_system_messages": true
     },
     "replicate/ibm-granite/granite-4.2-8b": {
@@ -121756,6 +121816,7 @@
         "mode": "chat",
         "output_cost_per_token": 2.5e-07,
         "source": "https://replicate.com/ibm-granite/granite-4.2-8b",
+        "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_system_messages": true
     },

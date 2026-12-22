@@ -1360,8 +1360,7 @@ def test_cohere_v2_responses_function_tool_reaches_cohere_without_strict(
         model=f"cohere_chat/{TOOL_CHOICE_MODEL}",
         input="What is the weather in Paris?",
         tools=[
-            {"type": "function", "name": name, "parameters": CITY_PARAMETERS, **flag}
-            for name, flag in zip(names, flags)
+            {"type": "function", "name": name, "parameters": CITY_PARAMETERS, **flag} for name, flag in zip(names, flags)
         ],
         api_key="cohere-test-key",
     )
@@ -1763,9 +1762,7 @@ def test_cohere_v2_callers_non_boolean_strict_tools_is_a_400_without_drop_params
     ("tools", "cohere_fields"),
     [
         pytest.param(
-            _tools_without_strict(CITY_PARAMETERS),
-            {"tools": _tools_without_strict(CITY_PARAMETERS)},
-            id="no-tool-strict",
+            _tools_without_strict(CITY_PARAMETERS), {"tools": _tools_without_strict(CITY_PARAMETERS)}, id="no-tool-strict"
         ),
         pytest.param(
             _strict_tools(CITY_PARAMETERS),
@@ -2245,17 +2242,26 @@ _WEATHER_TOOLS: Final = [
 _COHERE_V1_ROUTES: Final = [("v1/command-r", "cohere_chat"), ("cohere.command-r-v1:0", "bedrock")]
 
 
-@pytest.mark.parametrize(("model", "provider"), _COHERE_V1_ROUTES)
-@pytest.mark.parametrize("tool_choice", ["required", "none", {"type": "function", "function": {"name": "get_weather"}}])
-def test_cohere_v1_tool_choice_it_cannot_send_is_a_400_without_drop_params(
-    model: str, provider: str, tool_choice: object
-) -> None:
+_UNSENDABLE_TOOL_CHOICES: Final = ["required", "none", {"type": "function", "function": {"name": "get_weather"}}]
+
+
+@pytest.mark.parametrize("tool_choice", _UNSENDABLE_TOOL_CHOICES)
+def test_cohere_v1_tool_choice_it_cannot_send_is_a_400_without_drop_params(tool_choice: object) -> None:
     with pytest.raises(litellm.UnsupportedParamsError) as error:
         litellm.utils.get_optional_params(
-            model=model, custom_llm_provider=provider, tools=_WEATHER_TOOLS, tool_choice=tool_choice
+            model="v1/command-r", custom_llm_provider="cohere_chat", tools=_WEATHER_TOOLS, tool_choice=tool_choice
         )
 
     assert error.value.status_code == 400
+
+
+@pytest.mark.parametrize("tool_choice", _UNSENDABLE_TOOL_CHOICES)
+def test_bedrock_cohere_still_sends_the_tools_and_leaves_tool_choice_out(tool_choice: object) -> None:
+    mapped: Final = litellm.utils.get_optional_params(
+        model="cohere.command-r-v1:0", custom_llm_provider="bedrock", tools=_WEATHER_TOOLS, tool_choice=tool_choice
+    )
+
+    assert mapped == {"stream": False, "tools": _WEATHER_TOOLS}
 
 
 @pytest.mark.parametrize(("model", "provider"), _COHERE_V1_ROUTES)

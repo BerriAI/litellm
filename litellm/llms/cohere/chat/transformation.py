@@ -12,6 +12,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 import litellm
 from litellm.litellm_core_utils.prompt_templates.factory import cohere_messages_pt_v2
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException, ChatCallTarget
+from litellm.llms.openai_like.dynamic_config import MapsAllowedOpenAIParams
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse, Usage
@@ -75,7 +76,7 @@ class CohereError(BaseLLMException):
         )
 
 
-class CohereChatConfig(BaseConfig):
+class CohereChatConfig(BaseConfig, MapsAllowedOpenAIParams):
     """
     Configuration class for Cohere's API interface.
 
@@ -189,14 +190,51 @@ class CohereChatConfig(BaseConfig):
         optional_params: dict[str, object],
         model: str,
         drop_params: bool,
-        allowed_openai_params: Collection[str] = (),
     ) -> dict[str, object]:
-        tool_choice_has_no_effect_to_lose: Final = (
-            not (non_default_params.get("tools") or non_default_params.get("functions"))
-            or drop_params
-            or litellm.drop_params is True
-            or "tool_choice" in allowed_openai_params
+        return self.map_openai_params_allowing(
+            non_default_params=non_default_params,
+            optional_params=optional_params,
+            model=model,
+            drop_params=drop_params,
+            allowed_openai_params=(),
         )
+
+    def map_openai_params_allowing(
+        self,
+        non_default_params: dict[str, object],  # mutable-ok: same caller dicts map_openai_params takes
+        optional_params: dict[str, object],  # mutable-ok: filled in place like map_openai_params
+        model: str,
+        drop_params: bool,
+        allowed_openai_params: Collection[str],
+    ) -> dict[str, object]:  # mutable-ok: get_optional_params keeps building on the mapped params
+        tool_choice: Final = non_default_params.get("tool_choice")
+        has_tools: Final = bool(non_default_params.get("tools") or non_default_params.get("functions"))
+        is_dropped_or_forwarded: Final = (
+            drop_params or litellm.drop_params is True or "tool_choice" in allowed_openai_params
+        )
+        if tool_choice not in (None, "auto") and has_tools and not is_dropped_or_forwarded:
+            raise litellm.utils.UnsupportedParamsError(
+                status_code=400,
+                message=(
+                    f"Cohere's v1 chat API has no tool_choice, so {model} cannot take "
+                    f"tool_choice={reprlib.repr(tool_choice)}. Set `litellm.drop_params=True` or pass "
+                    "`drop_params=True` to drop it."
+                ),
+            )
+        return self.map_params_cohere_v1_can_send(
+            non_default_params=non_default_params,
+            optional_params=optional_params,
+            model=model,
+            drop_params=drop_params,
+        )
+
+    def map_params_cohere_v1_can_send(
+        self,
+        non_default_params: dict[str, object],  # mutable-ok: same caller dicts map_openai_params takes
+        optional_params: dict[str, object],  # mutable-ok: filled in place like map_openai_params
+        model: str,
+        drop_params: bool,
+    ) -> dict[str, object]:  # mutable-ok: get_optional_params keeps building on the mapped params
         for param, value in non_default_params.items():
             if param == "stream":
                 optional_params["stream"] = value
@@ -220,15 +258,6 @@ class CohereChatConfig(BaseConfig):
                 optional_params["tools"] = value
             if param == "seed":
                 optional_params["seed"] = value
-            if param == "tool_choice" and value != "auto" and not tool_choice_has_no_effect_to_lose:
-                raise litellm.utils.UnsupportedParamsError(
-                    status_code=400,
-                    message=(
-                        f"Cohere's v1 chat API has no tool_choice, so {model} cannot take "
-                        f"tool_choice={reprlib.repr(value)}. Set `litellm.drop_params=True` or pass "
-                        '`drop_params=True` to drop it, or pass `allowed_openai_params=["tool_choice"]` to send it as is.'
-                    ),
-                )
         return optional_params
 
     def transform_request(

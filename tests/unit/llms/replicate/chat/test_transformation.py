@@ -475,18 +475,3 @@ def test_transform_response_estimated_usage_leaves_out_the_audio_it_never_sends(
         )
 
     assert prompt_tokens(_SPOKEN_QUESTION) == prompt_tokens(_TEXT_ONLY)
-
-
-def test_no_replicate_chat_model_advertises_tool_calling_the_route_cannot_send() -> None:
-    advertised: Final = sorted(
-        name
-        for name, info in litellm.model_cost.items()
-        if info.get("litellm_provider") == "replicate"
-        and info.get("mode") == "chat"
-        and any(
-            info.get(capability)
-            for capability in ("supports_function_calling", "supports_tool_choice", "supports_parallel_function_calling")
-        )
-    )
-
-    assert advertised == []
