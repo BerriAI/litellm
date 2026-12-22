@@ -296,6 +296,7 @@ class HostModelInfo:
     _core_usage_store: RouterUsage
     _has_wildcard_catalog: bool
     _group_counters_cache: dict[str, "GroupCounters"]  # mutable-ok: by model group
+    _deployment_catalog_keys: dict[tuple[str, str], str | None]  # mutable-ok: by deployment id and model
 
     def _live_handle(self) -> "RouterCoreHandle | None": ...  # the registry's: the handle ``RustCore`` set
 
@@ -922,15 +923,26 @@ class HostModelInfo:
         )
 
     def _deployment_supported_endpoints(self, deployment: Mapping[str, object]) -> tuple[str, ...] | None:
-        declared: Final = _endpoint_list(_configured_model_info(deployment).get("supported_endpoints"))
+        model_info: Final = _configured_model_info(deployment)
+        declared: Final = _endpoint_list(model_info.get("supported_endpoints"))
         if declared is not None:
             return declared
-        resolved: Final = as_str_mapping(self._routable_deployment_model_info(deployment))
-        catalog_key: Final = None if resolved is None else resolved.get(COST_MAP_LOOKUP_KEY)
-        catalog_entry: Final = (
-            catalog_with_runtime_registrations().get(catalog_key) if isinstance(catalog_key, str) else None
-        )
+        catalog_key: Final = self._deployment_catalog_key(model_info.get("id"), deployment)
+        catalog_entry: Final = None if catalog_key is None else catalog_with_runtime_registrations().get(catalog_key)
         return None if catalog_entry is None else _endpoint_list(catalog_entry.get("supported_endpoints"))
+
+    def _deployment_catalog_key(self, deployment_id: object, deployment: Mapping[str, object]) -> str | None:
+        model: Final = (as_str_mapping(deployment.get("litellm_params")) or {}).get("model")
+        if not isinstance(deployment_id, str) or not isinstance(model, str):
+            return None
+        cache_key: Final = (deployment_id, model)
+        if cache_key in self._deployment_catalog_keys:
+            return self._deployment_catalog_keys[cache_key]
+        resolved: Final = as_str_mapping(self._routable_deployment_model_info(deployment))
+        found: Final = None if resolved is None else resolved.get(COST_MAP_LOOKUP_KEY)
+        catalog_key: Final = found if isinstance(found, str) else None
+        self._deployment_catalog_keys[cache_key] = catalog_key
+        return catalog_key
 
     def _group_usage_counters(self, model_group: str) -> tuple[tuple[UsageCounter, ...], ...] | None:
         """This minute's tpm and rpm counters of every deployment in ``model_group`` (can be a wildcard route),

@@ -1075,6 +1075,7 @@ class HostRegistry(HostModelInfo):
         self._zero_cost_cache: dict[str, bool] = {}  # mutable-ok: the auth checks write into it
         self._group_members_cache: dict[str, tuple[object, GroupMembers | None]] = {}  # mutable-ok: by model group
         self._group_counters_cache = {}
+        self._deployment_catalog_keys = {}
         # The routing cache usage reads come from; RustCore sets it to the one its Rust core writes.
         self._core_cache: DualCache = DualCache()
         # The tpm/rpm store usage reads come from; RustCore sets it to the one its Rust core writes.
@@ -1351,6 +1352,7 @@ class HostRegistry(HostModelInfo):
         self._core_cached_deployment_model_info.cache_clear()  # pyright: ignore[reportFunctionMemberAccess]  # an lru_cache
         self.cached_deployment_tracks_usage.cache_clear()  # pyright: ignore[reportFunctionMemberAccess]  # an lru_cache
         self._zero_cost_cache.clear()
+        self._deployment_catalog_keys.clear()
 
     def set_routing_groups(self, groups: Sequence[RoutingGroup]) -> None:
         """``_init_routing_groups``' registry side: the groups by name, and the caches they feed."""
