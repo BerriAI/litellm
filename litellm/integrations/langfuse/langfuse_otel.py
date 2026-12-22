@@ -892,6 +892,7 @@ def _output_items(item: object) -> tuple[dict[str, object], ...]:
         )
     if item_type == "function_call":
         arguments: Final = _attr(item, "arguments", "{}")
+        namespace: Final = _attr(item, "namespace")
         return (
             {
                 "id": _attr(item, "id", ""),
@@ -899,6 +900,7 @@ def _output_items(item: object) -> tuple[dict[str, object], ...]:
                 "call_id": _attr(item, "call_id", ""),
                 "type": "function_call",
                 "arguments": safe_json_loads(arguments, default={}) if isinstance(arguments, str) else arguments,
-            },
+            }
+            | ({} if namespace is None or arguments == REDACTED_BY_LITELLM else {"namespace": namespace}),
         )
     return ()

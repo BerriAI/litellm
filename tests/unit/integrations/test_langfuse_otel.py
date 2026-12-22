@@ -1083,6 +1083,63 @@ class TestLangfuseOtelResponsesAPI:
             assert output_data[0]["arguments"]["location"] == "San Francisco"
             assert output_data[0]["arguments"]["unit"] == "celsius"
 
+    @pytest.mark.parametrize(
+        ("namespace", "arguments", "expected_arguments", "expected_namespace"),
+        [
+            ("diagnostics", '{"value": "hello"}', {"value": "hello"}, {"namespace": "diagnostics"}),
+            ("", '{"value": "hello"}', {"value": "hello"}, {"namespace": ""}),
+            (None, '{"value": "hello"}', {"value": "hello"}, {}),
+            ("diagnostics", REDACTED_BY_LITELLM, {}, {}),
+        ],
+    )
+    def test_responses_api_function_call_keeps_its_namespace(
+        self,
+        namespace: str | None,
+        arguments: str,
+        expected_arguments: dict[str, str],
+        expected_namespace: dict[str, str],
+    ) -> None:
+        from litellm.types.integrations.langfuse_otel import LangfuseSpanAttributes
+
+        response_obj: Final = ResponsesAPIResponse(
+            id="response-789",
+            created_at=1625247700,
+            output=[
+                ResponseFunctionToolCall(
+                    id="fc-123",
+                    type="function_call",
+                    name="echo",
+                    namespace=namespace,
+                    call_id="call-abc",
+                    arguments=arguments,
+                    status="completed",
+                )
+            ],
+        )
+        kwargs: Final = {
+            "call_type": "responses",
+            "messages": [{"role": "user", "content": "Call diagnostics.echo"}],
+            "model": "gpt-4o",
+            "optional_params": {},
+        }
+        span: Final = TracerProvider().get_tracer(__name__).start_span("litellm_request")
+
+        LangfuseOtelLogger._set_langfuse_specific_attributes(span, kwargs, response_obj)
+
+        assert isinstance(span, ReadableSpan)
+        output: Final = (span.attributes or {})[LangfuseSpanAttributes.OBSERVATION_OUTPUT.value]
+        assert isinstance(output, str)
+        assert json.loads(output) == [
+            {
+                "id": "fc-123",
+                "name": "echo",
+                "call_id": "call-abc",
+                "type": "function_call",
+                "arguments": expected_arguments,
+                **expected_namespace,
+            }
+        ]
+
     def test_responses_api_function_call_with_redacted_arguments(self):
         """Sentinel arguments (invalid JSON) must not kill the whole observation output."""
         from openai.types.responses import ResponseFunctionToolCall

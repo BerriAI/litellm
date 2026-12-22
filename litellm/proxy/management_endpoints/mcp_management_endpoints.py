@@ -263,6 +263,7 @@ if MCP_AVAILABLE:
         register_client_with_server,
         resolve_ephemeral_dcr_client,
     )
+    from litellm.proxy.mcp_server.mcp_catalog import CatalogPreset, load_mcp_catalog
     from litellm.proxy.mcp_server.mcp_server_manager import (
         global_mcp_server_manager,
     )
@@ -3539,27 +3540,6 @@ if MCP_AVAILABLE:
 
     # --- MCP Discovery ---
 
-    _MCP_REGISTRY_PATH: Final = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-        "mcp_registry.json",
-    )
-
-    _mcp_registry_cache: Mapping[str, Sequence[Mapping[str, str]]] | None = None
-
-    def _load_mcp_registry() -> Mapping[str, Sequence[Mapping[str, str]]]:
-        """Load the curated MCP registry from disk. Cached after first read."""
-        global _mcp_registry_cache
-        if _mcp_registry_cache is not None:
-            return _mcp_registry_cache
-        try:
-            with open(_MCP_REGISTRY_PATH, "r") as f:
-                data: Mapping[str, Sequence[Mapping[str, str]]] = json.load(f)
-        except Exception as e:
-            verbose_proxy_logger.warning("Failed to load MCP registry from %s: %s", _MCP_REGISTRY_PATH, e)
-            data = {"servers": []}
-        _mcp_registry_cache = data
-        return data
-
     def _server_deployment_mode(server: Mapping[str, object]) -> str:
         mode: Final = server.get("deployment_mode")
         if isinstance(mode, str) and mode:
@@ -3589,34 +3569,21 @@ if MCP_AVAILABLE:
 
         Used by the UI to show a discovery grid when adding new MCP servers.
         """
-        registry: Final = _load_mcp_registry()
-        all_servers: Final = registry.get("servers", [])
-
-        mode_servers: Final = (
-            [s for s in all_servers if _server_deployment_mode(s) == deployment_mode]
-            if deployment_mode
-            else list(all_servers)
+        in_mode: Final = tuple(
+            server
+            for server in load_mcp_catalog()["servers"]
+            if deployment_mode is None or _server_deployment_mode(server) == deployment_mode
         )
-        servers = mode_servers
+        search: Final = (query or "").casefold()
 
-        if query:
-            query_lower: Final = query.lower()
-            servers = [
-                s
-                for s in servers
-                if query_lower in s.get("name", "").lower()
-                or query_lower in s.get("title", "").lower()
-                or query_lower in s.get("description", "").lower()
-            ]
-
-        if category:
-            servers = [s for s in servers if s.get("category", "") == category]
-
-        categories: Final = sorted(set(s.get("category", "Other") for s in mode_servers))
+        def matches(server: CatalogPreset) -> bool:
+            if category and server["category"] != category:
+                return False
+            return any(search in value.casefold() for value in (server["name"], server["title"], server["description"]))
 
         return {
-            "servers": servers,
-            "categories": categories,
+            "servers": [server for server in in_mode if matches(server)],
+            "categories": sorted({server["category"] for server in in_mode}),
         }
 
     # --- OpenAPI Registry ---
