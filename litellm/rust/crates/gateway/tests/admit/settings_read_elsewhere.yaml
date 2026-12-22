@@ -6,6 +6,24 @@ config:
       litellm_params:
         model: anthropic/claude-haiku-5-5
         api_key: provider-key
+  litellm_settings:
+    audit_log_callbacks: [s3_v2]
+    s3_audit_callback_params: {s3_bucket_name: audit}
+    default_internal_user_params: {user_role: internal_user_viewer, max_budget: 5}
+    default_team_params: {max_budget: 50}
+    default_key_generate_params: {duration: 30d}
+    upperbound_key_generate_params: {max_budget: 100}
+    key_generation_settings: {team_key_generation: {allowed_team_member_roles: [admin]}}
+    max_internal_user_budget: 10
+    internal_user_budget_duration: 1mo
+    ui_theme_config: {logo_url: https://logo.example/logo.png}
+    public_model_groups: [claude]
+    datadog_params: {turn_off_message_logging: true}
+    vertex_ai_safety_settings: []
+    require_managed_files: true
+    suppress_debug_info: true
+    model_fallbacks: []
+    telemetry: false
   general_settings:
     master_key: gateway-key
     ui_access_mode: admin_only

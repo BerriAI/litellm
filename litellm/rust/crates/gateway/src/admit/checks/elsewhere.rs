@@ -122,3 +122,71 @@ pub(super) fn general(key: &str) -> bool {
         .iter()
         .any(|keys| keys.contains(&key))
 }
+
+/// Keys, teams, users, budgets a new one starts with, audit logs and the admin UI.
+/// `default_internal_user_params` is not here, since signing in with a JWT can create a user.
+const LITELLM_MANAGEMENT: &[&str] = &[
+    "audit_log_callbacks",
+    "default_key_generate_params",
+    "default_max_internal_user_budget",
+    "default_team_params",
+    "enable_key_alias_format_validation",
+    "internal_user_budget_duration",
+    "key_alias_pattern",
+    "key_generation_settings",
+    "max_internal_user_budget",
+    "max_ui_session_budget",
+    "s3_audit_callback_params",
+    "ui_theme_config",
+    "upperbound_key_generate_params",
+];
+
+/// Batches and files, realtime, MCP, memory, agents, skills and the public hub, and the settings
+/// of providers and callbacks `admit` never serves. A callback the Rust app does not run is
+/// refused over its own name.
+const LITELLM_OTHER_ROUTES: &[&str] = &[
+    "agent_search_embedding_model",
+    "aws_sqs_callback_params",
+    "batch_line_item_callbacks",
+    "beta_memory_features_enabled",
+    "datadog_llm_observability_params",
+    "datadog_params",
+    "disable_copilot_system_to_assistant",
+    "disable_vertex_batch_output_transformation",
+    "enable_gemini_default_thinking_level_low",
+    "enable_loadbalancing_on_batch_endpoints",
+    "gemini_include_thoughts_default",
+    "logged_real_time_event_types",
+    "mcp_aliases",
+    "mcp_tool_search",
+    "memory_embedding_model",
+    "memory_s3_vector_index",
+    "newrelic_params",
+    "openai_system_messages_first",
+    "pointfive_params",
+    "public_agent_groups",
+    "public_mcp_servers",
+    "public_model_groups",
+    "public_model_groups_links",
+    "public_skills_index",
+    "require_managed_files",
+    "skill_search_embedding_model",
+    "vertex_ai_safety_settings",
+];
+
+/// What the Python process prints as it starts, and the keys no Python code reads.
+/// `model_fallbacks` only logs a warning, since the proxy takes its fallbacks from the router
+/// settings.
+const UNREAD: &[&str] = &[
+    "model_fallbacks",
+    "suppress_debug_info",
+    "suppress_startup_output",
+    "telemetry",
+];
+
+/// Whether `litellm_settings.<key>` is read only where no Rust route goes.
+pub(super) fn litellm(key: &str) -> bool {
+    [LITELLM_MANAGEMENT, LITELLM_OTHER_ROUTES, UNREAD]
+        .iter()
+        .any(|keys| keys.contains(&key))
+}
