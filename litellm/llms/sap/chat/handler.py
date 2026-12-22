@@ -28,12 +28,9 @@ class GenAIHubOrchestrationError(BaseLLMException):
 
 def newest_orchestration_deployment_url(deployments: Sequence[tuple[str, str]]) -> str:
     if not deployments:
-        raise GenAIHubOrchestrationError(
-            status_code=404,
-            message=(
-                "No orchestration deployment was found in the configured SAP AI Core resource group. "
-                "Create one there, or point AICORE_RESOURCE_GROUP at a resource group that has one."
-            ),
+        raise ValueError(
+            "No orchestration deployment was found in the configured SAP AI Core resource group. "
+            "Create one there, or point AICORE_RESOURCE_GROUP at a resource group that has one."
         )
     return max(deployments, key=lambda deployment: deployment[1])[0]
 
