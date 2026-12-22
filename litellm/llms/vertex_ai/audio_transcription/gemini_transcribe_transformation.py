@@ -4,7 +4,7 @@ from collections.abc import Mapping, Sequence
 from typing import Final
 
 from httpx import Headers, Response
-from pydantic import TypeAdapter, ValidationError
+from pydantic import TypeAdapter
 
 import litellm
 from litellm.exceptions import UnsupportedParamsError
@@ -23,7 +23,12 @@ from litellm.llms.vertex_ai.audio_transcription.transformation import (
     validate_vertex_transcription_location,
     validate_vertex_transcription_project_id,
 )
-from litellm.llms.vertex_ai.common_utils import VertexAIError, get_vertex_base_url, pop_vertex_request_labels
+from litellm.llms.vertex_ai.common_utils import (
+    VertexAIError,
+    get_vertex_base_url,
+    pop_vertex_request_labels,
+    vertex_ai_keeps_speaker_labels_with_custom_vocabulary,
+)
 from litellm.llms.vertex_ai.request_labels import vertex_request_label_fields, without_caller_labels_header
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.types.llms.openai import (
@@ -52,14 +57,9 @@ AUDIO_MODALITY: Final = "AUDIO"
 VIDEO_MIME_PREFIX: Final = "video/"
 SUPPORTED_RESPONSE_FORMATS: Final = ("json", "text", "verbose_json")
 _DECODED_JSON: Final = TypeAdapter(object)
-_KEYWORDS: Final = TypeAdapter(tuple[str, ...])
-# Vertex returns no speaker labels from these models once customVocabulary is set, so the labels
-# that word timestamps have always carried win and the vocabulary is left out of that request.
-_MODELS_WHERE_VOCABULARY_REMOVES_SPEAKER_LABELS: Final = frozenset({"gemini-transcribe-1"})
-_REJECTED_KEYWORDS: Final = (
-    "Vertex AI Gemini transcription `keywords` must be a string or a list of strings. "
-    "To drop it from the call, set `litellm.drop_params = True`"
-)
+_KEYWORD_ENTRIES: Final = TypeAdapter(tuple[object, ...])
+# Vertex answers 400 to a customVocabulary of more than this many entries.
+_VERTEX_MAX_CUSTOM_VOCABULARY_TERMS: Final = 1000
 
 
 class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexBase):
@@ -84,19 +84,11 @@ class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexB
             **optional_params,
             **{k: v for k, v in non_default_params.items() if k in supported_params},
         }
-        drops_unsupported: Final = drop_params or litellm.drop_params is True
-        if _accepted_keywords(mapped.get("keywords")) is None and not drops_unsupported:
-            raise UnsupportedParamsError(status_code=400, message=_REJECTED_KEYWORDS)
-        accepted: Final = (
-            mapped
-            if _accepted_keywords(mapped.get("keywords")) is not None
-            else {k: v for k, v in mapped.items() if k != "keywords"}
-        )
-        response_format: Final = accepted.get("response_format")
+        response_format: Final = mapped.get("response_format")
         if response_format is None or response_format in SUPPORTED_RESPONSE_FORMATS:
-            return accepted
-        if drops_unsupported:
-            return {k: v for k, v in accepted.items() if k != "response_format"}
+            return mapped
+        if drop_params or litellm.drop_params:
+            return {k: v for k, v in mapped.items() if k != "response_format"}
         raise UnsupportedParamsError(
             status_code=400,
             message=(
@@ -253,21 +245,21 @@ def _audio_mime_type(content_type: str) -> str:
     )
 
 
-def _accepted_keywords(keywords: object) -> tuple[str, ...] | None:
-    if keywords is None:
-        return ()
-    try:
-        terms: Final = _KEYWORDS.validate_python([keywords] if isinstance(keywords, str) else keywords)
-    except ValidationError:
-        return None
-    return tuple(term for term in terms if term.strip())
-
-
 def _custom_vocabulary(keywords: object) -> tuple[str, ...]:
-    terms: Final = _accepted_keywords(keywords)
-    if terms is None:
-        raise VertexAIError(status_code=400, message=_REJECTED_KEYWORDS)
-    return terms
+    """The caller's keywords as Vertex takes them.
+
+    Before keywords were sent, any value here returned a transcript, so nothing in it fails the
+    call now: entries that are not text are left out, and so is every term past Vertex's limit.
+    """
+    entries: Final = (
+        (keywords,)
+        if isinstance(keywords, str)
+        else _KEYWORD_ENTRIES.validate_python(keywords)
+        if isinstance(keywords, (list, tuple))
+        else ()
+    )
+    terms: Final = (entry for entry in entries if isinstance(entry, str) and entry.strip())
+    return tuple(itertools.islice(terms, _VERTEX_MAX_CUSTOM_VOCABULARY_TERMS))
 
 
 def _audio_transcription_config(
@@ -285,7 +277,9 @@ def _audio_transcription_config(
     if not isinstance(timestamp_granularities, list) or "word" not in timestamp_granularities:
         return vocabulary_config
     word_timestamp_config: Final[VertexGeminiTranscriptionAudioConfig] = {
-        **(language_config if model in _MODELS_WHERE_VOCABULARY_REMOVES_SPEAKER_LABELS else vocabulary_config),
+        # Word timestamps have always carried speaker labels, and Vertex returns none from some
+        # models once customVocabulary is set, so the vocabulary goes out only where both come back.
+        **(vocabulary_config if vertex_ai_keeps_speaker_labels_with_custom_vocabulary(model) else language_config),
         "wordTimestamp": True,
         "diarization": True,
     }

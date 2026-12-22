@@ -298,6 +298,7 @@ provider_config! {
         supported_audio_formats: Vec<AudioFormat>,
         supports_logprobs: bool,
         supports_search_tools_with_functions: bool,
+        supports_speaker_labels_with_custom_vocabulary: bool,
         supports_speech_metadata: bool,
         supports_url_context: bool,
         uses_embed_content: bool,
@@ -737,6 +738,11 @@ mod tests {
     #[case::vertex_ai_provider_config_shared_key(
         "vertex_ai_provider_config",
         json!({"supports_speech_metadata": true, "supports_logprobs": true}),
+        true
+    )]
+    #[case::vertex_ai_provider_config_speaker_labels_with_custom_vocabulary(
+        "vertex_ai_provider_config",
+        json!({"supports_speaker_labels_with_custom_vocabulary": true}),
         true
     )]
     #[case::vertex_ai_provider_config_audio_formats(

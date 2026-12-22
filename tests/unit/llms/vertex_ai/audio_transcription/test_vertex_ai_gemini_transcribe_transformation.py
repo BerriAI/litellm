@@ -315,7 +315,7 @@ def test_keywords_reach_vertex_as_custom_vocabulary(
 def test_word_timestamps_keep_speaker_labels_when_keywords_are_sent(
     config: VertexGeminiAudioTranscriptionConfig, model: str, expected_vocabulary: dict[str, tuple[str, ...]]
 ) -> None:
-    """gemini-transcribe-1 returns no speaker labels once customVocabulary is set, so it is left out there."""
+    """Vocabulary goes out with word timestamps only for a model whose cost map row says it keeps speaker labels."""
     optional_params: Final = get_optional_params_transcription(
         model=model,
         custom_llm_provider="vertex_ai",
@@ -339,30 +339,26 @@ def test_word_timestamps_keep_speaker_labels_when_keywords_are_sent(
     }
 
 
-@pytest.mark.parametrize("keywords", [["Kubernetes", 7], {"term": "Kubernetes"}])
-def test_keywords_that_are_not_strings_are_rejected(config: VertexGeminiAudioTranscriptionConfig, keywords: object) -> None:
-    with pytest.raises(VertexAIError, match="keywords") as error:
-        config.transform_audio_transcription_request(
-            model="gemini-transcribe-1",
-            audio_file=AUDIO_BYTES,
-            optional_params={"keywords": keywords},
-            litellm_params={},
-        )
-    assert error.value.status_code == 400
-
-
-@pytest.mark.parametrize("keywords", [["Kubernetes", 7], {"term": "Kubernetes"}])
-def test_keywords_that_are_not_strings_raise_unless_params_are_dropped(config: VertexGeminiAudioTranscriptionConfig, keywords: object) -> None:
-    with pytest.raises(litellm.utils.UnsupportedParamsError, match="keywords") as error:
-        get_optional_params_transcription(model="gemini-transcribe-1", custom_llm_provider="vertex_ai", keywords=keywords)
-    assert error.value.status_code == 400
+@pytest.mark.parametrize(
+    "keywords,expected_config",
+    [
+        (["Kubernetes", 7], {"customVocabulary": ("Kubernetes",)}),
+        ({"term": "Kubernetes"}, {}),
+        ([f"term{number}" for number in range(1001)], {"customVocabulary": tuple(f"term{number}" for number in range(1000))}),
+    ],
+    ids=["non_string_entry", "not_a_list", "more_than_vertex_takes"],
+)
+def test_keywords_vertex_would_refuse_never_fail_the_call(
+    config: VertexGeminiAudioTranscriptionConfig, keywords: object, expected_config: dict[str, tuple[str, ...]]
+) -> None:
+    """These requests returned a transcript before keywords were sent, so they still build a request Vertex takes."""
     optional_params: Final = get_optional_params_transcription(
-        model="gemini-transcribe-1", custom_llm_provider="vertex_ai", keywords=keywords, drop_params=True
+        model="gemini-transcribe-1", custom_llm_provider="vertex_ai", keywords=keywords
     )
     request_data: Final = config.transform_audio_transcription_request(
         model="gemini-transcribe-1", audio_file=AUDIO_BYTES, optional_params=optional_params, litellm_params={}
     )
-    assert request_data.data["generationConfig"] == {"audioTranscriptionConfig": {}}
+    assert request_data.data["generationConfig"] == {"audioTranscriptionConfig": expected_config}
 
 
 class TestTransformResponse:
