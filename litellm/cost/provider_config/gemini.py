@@ -11,11 +11,6 @@ class GeminiProviderCostMapConfig(BaseProviderCostMapConfig):
     the row wrote, so a row that writes `null` stays unset and a reader can prefer the row's flat value.
     """
 
-    supports_prompt_caching: StrictBool | None = True
-    supports_response_schema: StrictBool | None = True
-    supports_tool_choice: StrictBool | None = True
-    supports_web_search: StrictBool | None = True
-
     supports_logprobs: StrictBool | None = None
     supports_search_tools_with_functions: StrictBool | None = None
     supports_speech_metadata: StrictBool | None = None

@@ -1057,6 +1057,7 @@ PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS: Final = frozenset({"ollama", "ollama_
 FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS: Final = 60
 
 SUBSCRIPTION_BACKED_PROVIDERS: Final = frozenset({"chatgpt"})
+PROVIDERS_WHOSE_ROW_DESCRIBES_AN_UNPREFIXED_BASE_MODEL: Final = frozenset({"github_copilot"})
 A2A_CHAT_COMPLETION_BRIDGE_PROVIDERS: Final = frozenset({"databricks_agent"})
 A2A_COMPLETION_BRIDGE_WORKING_MESSAGE: Final = "Processing request..."
 
@@ -2259,6 +2260,7 @@ LITELLM_SETTINGS_SAFE_DB_OVERRIDES: Final = [
     "max_ui_session_budget",
     "budget_rollover",
     "personal_key_model_access_from_teams",
+    "strip_base64_files_from_logs",
     "mcp_tool_search",
     "turn_off_message_logging",
     "datadog_params",
@@ -2615,15 +2617,10 @@ SPEND_CAPTURE_RATE_MAX_RANGE_DAYS: Final[int] = 180
 SPEND_CAPTURE_RATE_MAX_SETTLE_DAYS: Final[int] = 30
 SPEND_CAPTURE_RATE_DOCS_URL: Final[str] = "https://docs.litellm.ai/docs/proxy/spend_capture_rate"
 OPENAI_ADMIN_API_DEFAULT_BASE: Final[str] = "https://api.openai.com/v1"
-AZURE_COST_MANAGEMENT_DEFAULT_ENDPOINT: Final[str] = "https://management.azure.com"
-AZURE_COST_MANAGEMENT_API_VERSION: Final[str] = "2025-03-01"
-AZURE_COST_MANAGEMENT_MAX_DAILY_QUERY_DAYS: Final[int] = 31
-GCP_BILLING_BIGQUERY_DEFAULT_ENDPOINT: Final[str] = "https://bigquery.googleapis.com"
-GCP_BILLING_DEFAULT_SERVICES: Final[tuple[str, ...]] = ("Vertex AI",)
-GCP_BILLING_QUERY_TIMEOUT_MS: Final[int] = 25_000
 AWS_COST_EXPLORER_DEFAULT_ENDPOINT: Final[str] = "https://ce.us-east-1.amazonaws.com"
 AWS_COST_EXPLORER_SIGNING_REGION: Final[str] = "us-east-1"
-BEDROCK_COST_EXPLORER_DEFAULT_SERVICES: Final[tuple[str, ...]] = ("Amazon Bedrock",)
+BEDROCK_COST_EXPLORER_SERVICE_NAMES: Final[frozenset[str]] = frozenset({"Amazon Bedrock", "Amazon Bedrock Service"})
+BEDROCK_COST_EXPLORER_SERVICE_SUFFIX: Final[str] = "(Amazon Bedrock Edition)"
 # Buckets per page the OpenAI costs endpoint allows (1 to 180, default 7), 2026-09-24
 OPENAI_ORGANIZATION_COSTS_PAGE_LIMIT: Final[int] = 180
 ANTHROPIC_ADMIN_API_DEFAULT_BASE: Final[str] = "https://api.anthropic.com/v1"

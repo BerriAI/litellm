@@ -6,7 +6,7 @@
  * Works at 1m+ spend logs, by querying an aggregate table instead.
  */
 
-import { AlertTriangle, BarChart3, Download, Link2, Search, X } from "lucide-react";
+import { AlertTriangle, BarChart3, Check, ChevronDown, Download, Link2, Search, X } from "lucide-react";
 import { useQueryStates } from "nuqs";
 import type { DateRangePickerValue } from "@/components/shared/date_picker_types";
 import BetaBadge from "@/components/BetaBadge";
@@ -21,15 +21,22 @@ import { PageHeader, PageHeaderTitle, PageHeaderDescription, PageHeaderControls 
 import { ProviderLogo } from "@/components/molecules/models/ProviderLogo";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "@/components/ui/input-group";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { cn } from "@/lib/cva.config";
 
 import { useAgents } from "@/app/(dashboard)/hooks/agents/useAgents";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import { useCurrentUser } from "@/app/(dashboard)/hooks/users/useCurrentUser";
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import useIsOrgAdmin from "@/app/(dashboard)/hooks/useIsOrgAdmin";
-import { useCurrentUser } from "@/app/(dashboard)/hooks/users/useCurrentUser";
 import { useOrganizations } from "@/app/(dashboard)/hooks/organizations/useOrganizations";
 import i18n from "@/i18n/i18n";
 import { toast } from "@/lib/toast";
@@ -51,6 +58,7 @@ import {
   Organization,
   requestErrorActivityCall,
   tagListCall,
+  type UserInfoV2Response,
   userDailyActivityUserPageCall,
 } from "@/components/networking";
 import AdvancedDatePicker from "@/components/shared/advanced_date_picker";
@@ -81,6 +89,10 @@ import ModelViewToggle, { ModelViewType } from "./ModelViewToggle";
 import TopKeyView, { type TopKeyItem } from "@/components/UsagePage/components/EntityUsage/TopKeyView";
 import { getGlobalTopKeys } from "./EntityUsage/entityUsageAggregations";
 import { AriaUsageTrigger } from "@/components/liteadmin/LiteAdmin";
+import {
+  usePromptCacheAlertsEnabled,
+  useSpendReconciliationEnabled,
+} from "@/app/(dashboard)/hooks/uiSettings/useExperimentalCostFeatures";
 import ProviderCostReconciliation from "./ProviderCostReconciliation/ProviderCostReconciliation";
 import { allowedUsageOptions, UsageViewSelect } from "./UsageViewSelect/UsageViewSelect";
 import UserRecordLink from "./UserRecordLink";
@@ -101,6 +113,7 @@ import {
   usageUrlParsers,
   usageViewFromParams,
   usageViewPatch,
+  type UsageTab,
 } from "../usageUrlState";
 import { overviewTotals, providerSpendRows } from "./overview/overviewData";
 import TopAgents from "./overview/TopAgents";
@@ -110,6 +123,7 @@ import { resolveClientUsageScope } from "../hooks/clientUsageScope";
 import { useUsagePanelContext } from "../hooks/useUsagePanelContext";
 import ClientUsageSelect from "./ClientUsageSelect";
 import SpendByProvider from "./EntityUsage/SpendByProvider";
+import TopTeams from "./overview/TopTeams";
 import SubscriptionCosts from "./SubscriptionCost/SubscriptionCosts";
 import { useTagSummary } from "@/app/(dashboard)/hooks/tags/useTagSummary";
 import { Panel, Segmented } from "./overview/Primitives";
@@ -118,6 +132,14 @@ import PromptCachingTab from "./promptCaching/PromptCachingTab";
 import { computePromptCachingAnalytics } from "./promptCaching/promptCachingData";
 
 const GATEWAY_ENDPOINT_COLORS = ["#2b3fd6", "#ef4444"];
+
+const ownSpendBudget = (
+  user: Pick<UserInfoV2Response, "effective_max_budget" | "max_budget" | "budget_limits">,
+): number | null | undefined => {
+  const maxBudget = user.effective_max_budget ?? user.max_budget ?? null;
+  if (maxBudget === null && (user.budget_limits?.length ?? 0) > 0) return undefined;
+  return maxBudget;
+};
 
 interface UsagePageProps {
   teams: Team[];
@@ -172,7 +194,16 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
   const [isCloudZeroModalOpen, setIsCloudZeroModalOpen] = useState(false);
   const [isGlobalExportModalOpen, setIsGlobalExportModalOpen] = useState(false);
   const selectedUsageView = usageViewFromParams(urlParams);
-  const selectedTab = usageTabFromParams(urlParams, isAdmin, canViewErrors);
+  const spendReconciliationEnabled = useSpendReconciliationEnabled();
+  const promptCacheAlertsEnabled = usePromptCacheAlertsEnabled();
+  const disabledTabs = useMemo(
+    () => [
+      ...(spendReconciliationEnabled ? [] : (["reconciliation"] as const)),
+      ...(promptCacheAlertsEnabled ? [] : (["prompt-caching"] as const)),
+    ],
+    [spendReconciliationEnabled, promptCacheAlertsEnabled],
+  );
+  const selectedTab = usageTabFromParams(urlParams, isAdmin, canViewErrors, disabledTabs);
   const usageView = allowedViews.includes(selectedUsageView) ? selectedUsageView : DEFAULT_USAGE_VIEW;
 
   const selectedClient = CLIENT_USAGE_VIEWS.includes(usageView) ? urlParams.client : null;
@@ -394,6 +425,10 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
     () => overviewTotals(userSpendData.metadata, gatewayActivity),
     [userSpendData.metadata, gatewayActivity],
   );
+  const openModels = () => void setUrlParams(usageTabPatch("models"));
+  const openKeys = () => void setUrlParams(usageTabPatch("keys"));
+  const openUsers = () => void setUrlParams(usageTabPatch("users"));
+  const openErrors = () => void setUrlParams(usageTabPatch("errors"));
   const providerSpend = useMemo(() => providerSpendRows(userSpendData.results), [userSpendData.results]);
   const {
     data: tagSummary,
@@ -437,6 +472,31 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
       ),
     [sortedDailyResults, modelViewType, cacheAlertThreshold],
   );
+
+  const overflowTabs = useMemo(() => {
+    const items: Array<{ value: UsageTab; label: string; disabled?: boolean; tooltip?: string; beta?: boolean }> = [
+      { value: "mcp", label: t("usage.pageView.tabs.mcpServerActivity") },
+      { value: "endpoints", label: t("usage.pageView.tabs.endpointActivity") },
+    ];
+    if (isAdmin) {
+      const errorsTab = {
+        value: "errors" as const,
+        label: t("usage.pageView.tabs.errors"),
+        disabled: !canViewErrors,
+        tooltip: controlPlane ? t("controlPlane.actionUnavailable") : undefined,
+      };
+      items.push(errorsTab);
+      if (spendReconciliationEnabled) {
+        items.push({
+          value: "reconciliation",
+          label: t("usage.pageView.tabs.providerCostReconciliation"),
+          beta: true,
+        });
+      }
+    }
+    return items;
+  }, [t, isAdmin, canViewErrors, controlPlane, spendReconciliationEnabled]);
+  const activeOverflowTab = overflowTabs.find((tab) => tab.value === selectedTab) ?? null;
 
   const fetchTopApiKeys = useCallback(
     (model: string) =>
@@ -482,13 +542,38 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
 
   return (
     <>
-      <PageHeader ref={pageRef}>
-        <PageHeaderTitle>
-          <BarChart3 />
-          {t("usage.viewSelect.title")}
-        </PageHeaderTitle>
-        <PageHeaderDescription>{t("usage.viewSelect.description")}</PageHeaderDescription>
-        <PageHeaderControls>
+      <div ref={pageRef} className="space-y-5">
+        <PageHeader
+          aside={
+            <>
+              {(usageView === "global" || usageView === "my-usage") && (
+                <>
+                  <AriaUsageTrigger />
+                  <Button variant="outline" size="sm" onClick={() => setIsGlobalExportModalOpen(true)}>
+                    <Download />
+                    {t("usage.pageView.exportData")}
+                  </Button>
+                </>
+              )}
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label={t("usage.pageView.copyShareLink")}
+                title={t("usage.pageView.copyShareLink")}
+                onClick={() => void copyToClipboard(window.location.href, t("usage.pageView.linkCopied"))}
+              >
+                <Link2 />
+              </Button>
+            </>
+          }
+        >
+          <PageHeaderTitle>
+            <BarChart3 />
+            {t("usage.viewSelect.title")}
+          </PageHeaderTitle>
+          <PageHeaderDescription>{t("usage.overview.description")}</PageHeaderDescription>
+        </PageHeader>
+        <PageHeaderControls className="mt-0">
           <UsageViewSelect
             title={null}
             value={usageView}
@@ -499,7 +584,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
           />
           {isAdmin && usageView === "global" && (
             <div className="flex items-center gap-2">
-              <div className="w-64">
+              <div className="w-56 max-w-full">
                 <UserDropdown value={urlParams.user} onChange={(user) => void setUrlParams({ user })} />
               </div>
               {urlParams.user && <UserRecordLink userId={urlParams.user} />}
@@ -518,15 +603,8 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
               className="max-w-full flex-wrap"
             />
           )}
-          <Button
-            variant="outline"
-            onClick={() => void copyToClipboard(window.location.href, t("usage.pageView.linkCopied"))}
-          >
-            <Link2 />
-            {t("usage.pageView.copyShareLink")}
-          </Button>
         </PageHeaderControls>
-      </PageHeader>
+      </div>
       <PageContent>
         {aggregatedFailed && (
           <ErrorState
@@ -546,62 +624,89 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                   className="gap-3"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <TabsList
-                      variant="line"
-                      className="max-w-full flex-wrap justify-start group-data-horizontal/tabs:h-auto"
-                    >
-                      <TabsTrigger value="cost" className="flex-none px-3">
-                        {t("usage.pageView.tabs.overview")}
-                      </TabsTrigger>
-                      <TabsTrigger value="models" className="flex-none px-3">
-                        {t("usage.pageView.tabs.modelActivity")}
-                      </TabsTrigger>
-                      <TabsTrigger value="prompt-caching" className="flex-none px-3">
-                        <span className="inline-flex items-center gap-1.5">
-                          <span>{t("usage.pageView.tabs.promptCaching")}</span>
-                          {!loading && promptCachingAnalytics.flaggedRows.length > 0 && (
-                            <Badge variant="destructive" className="h-4 px-1.5 text-[10px]">
-                              {t("usage.pageView.promptCaching.lowBadge", {
-                                count: promptCachingAnalytics.flaggedRows.length,
-                              })}
-                            </Badge>
-                          )}
-                          <BetaBadge />
-                        </span>
-                      </TabsTrigger>
-                      <TabsTrigger value="keys" className="flex-none px-3">
-                        {t("usage.pageView.tabs.keyActivity")}
-                      </TabsTrigger>
-                      <TabsTrigger value="users" className="flex-none px-3">
-                        {t("usage.pageView.tabs.userActivity")}
-                      </TabsTrigger>
-                      <TabsTrigger value="mcp" className="flex-none px-3">
-                        {t("usage.pageView.tabs.mcpServerActivity")}
-                      </TabsTrigger>
-                      <TabsTrigger value="endpoints" className="flex-none px-3">
-                        {t("usage.pageView.tabs.endpointActivity")}
-                      </TabsTrigger>
-                      {isAdmin && (
-                        <ControlPlaneActionTooltip
-                          reason={controlPlane ? t("controlPlane.actionUnavailable") : undefined}
-                        >
-                          <TabsTrigger value="errors" className="flex-none px-3" disabled={!canViewErrors}>
-                            {t("usage.pageView.tabs.errors")}
-                          </TabsTrigger>
-                        </ControlPlaneActionTooltip>
-                      )}
-                      {isAdmin && (
-                        <TabsTrigger value="reconciliation" className="flex-none gap-2 px-3">
-                          {t("usage.pageView.tabs.providerCostReconciliation")} <BetaBadge />
+                    <div className="flex min-w-0 max-w-full flex-wrap items-center gap-0.5">
+                      <TabsList
+                        variant="line"
+                        className="max-w-full flex-wrap justify-start group-data-horizontal/tabs:h-auto"
+                      >
+                        <TabsTrigger value="cost" className="flex-none px-3">
+                          {t("usage.pageView.tabs.overview")}
                         </TabsTrigger>
-                      )}
-                    </TabsList>
-                    <div className="flex items-center gap-2">
-                      <AriaUsageTrigger />
-                      <Button variant="outline" size="sm" onClick={() => setIsGlobalExportModalOpen(true)}>
-                        <Download />
-                        {t("usage.pageView.exportData")}
-                      </Button>
+                        <TabsTrigger value="models" className="flex-none px-3">
+                          {t("usage.pageView.tabs.modelActivity")}
+                        </TabsTrigger>
+                        {promptCacheAlertsEnabled && (
+                          <TabsTrigger value="prompt-caching" className="flex-none px-3">
+                            <span className="inline-flex items-center gap-1.5">
+                              <span>{t("usage.pageView.tabs.promptCaching")}</span>
+                              {!loading && promptCachingAnalytics.flaggedRows.length > 0 && (
+                                <Badge variant="destructive" className="h-4 px-1.5 text-[10px]">
+                                  {t("usage.pageView.promptCaching.lowBadge", {
+                                    count: promptCachingAnalytics.flaggedRows.length,
+                                  })}
+                                </Badge>
+                              )}
+                              <BetaBadge />
+                            </span>
+                          </TabsTrigger>
+                        )}
+                        <TabsTrigger value="keys" className="flex-none px-3">
+                          {t("usage.pageView.tabs.keyActivity")}
+                        </TabsTrigger>
+                        <TabsTrigger value="users" className="flex-none px-3">
+                          {t("usage.pageView.tabs.userActivity")}
+                        </TabsTrigger>
+                      </TabsList>
+                      <DropdownMenu>
+                        <DropdownMenuTrigger
+                          className={cn(
+                            "relative inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md px-3 text-sm font-medium whitespace-nowrap transition-colors outline-none hover:text-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 after:absolute after:inset-x-0 after:bottom-[-5px] after:h-0.5 after:bg-foreground after:transition-opacity",
+                            activeOverflowTab
+                              ? "text-foreground after:opacity-100"
+                              : "text-foreground/60 after:opacity-0 dark:text-muted-foreground",
+                          )}
+                        >
+                          <span>{activeOverflowTab ? activeOverflowTab.label : t("usage.pageView.tabs.more")}</span>
+                          {activeOverflowTab?.beta && (
+                            <>
+                              {" "}
+                              <BetaBadge />
+                            </>
+                          )}
+                          <ChevronDown className="size-3.5" />
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="start" className="w-auto min-w-52">
+                          {overflowTabs.map((item) => {
+                            const menuItem = (
+                              <DropdownMenuItem
+                                key={item.value}
+                                disabled={item.disabled}
+                                onClick={() => void setUrlParams(usageTabPatch(item.value))}
+                                className="justify-between gap-3"
+                              >
+                                <span className="inline-flex items-center gap-2">
+                                  <span>{item.label}</span>
+                                  {item.beta && (
+                                    <>
+                                      {" "}
+                                      <BetaBadge />
+                                    </>
+                                  )}
+                                </span>
+                                {selectedTab === item.value && <Check className="size-3.5 text-primary" />}
+                              </DropdownMenuItem>
+                            );
+                            if (item.tooltip) {
+                              return (
+                                <ControlPlaneActionTooltip key={item.value} reason={item.tooltip}>
+                                  {menuItem}
+                                </ControlPlaneActionTooltip>
+                              );
+                            }
+                            return menuItem;
+                          })}
+                        </DropdownMenuContent>
+                      </DropdownMenu>
                     </div>
                   </div>
                   <TabsContent value="cost" keepMounted>
@@ -610,50 +715,61 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       totals={totals}
                       loading={loading}
                       requestCountsPending={requestCountsPending}
-                      budget={currentUser?.max_budget ?? null}
+                      ownBudget={
+                        currentUser && effectiveUserId !== null && effectiveUserId === userID
+                          ? ownSpendBudget(currentUser)
+                          : undefined
+                      }
+                      onOpenModels={openModels}
+                      onOpenKeys={openKeys}
+                      onOpenUsers={openUsers}
+                      onOpenErrors={canViewErrors && effectiveUserId === null ? openErrors : undefined}
                       promptCachingAlert={
-                        !loading && promptCachingAnalytics.flaggedRows.length > 0 ? (
-                          <Alert
-                            variant="warning"
-                            className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between"
+                        promptCacheAlertsEnabled && !loading && promptCachingAnalytics.flaggedRows.length > 0 ? (
+                          <div
+                            role="alert"
+                            className="flex flex-col gap-2 rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-xs sm:flex-row sm:items-center sm:justify-between sm:gap-3 dark:border-warning/40 dark:bg-warning/15"
                           >
-                            <div className="flex items-start gap-2.5">
-                              <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-                              <div className="space-y-1">
-                                <AlertTitle>
-                                  {t("usage.pageView.promptCaching.overviewAlertTitle", {
-                                    count: promptCachingAnalytics.flaggedRows.length,
-                                    threshold: cacheAlertThreshold,
+                            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
+                              <AlertTriangle className="size-3.5 shrink-0 text-warning" />
+                              <span className="font-medium text-foreground">
+                                {t("usage.pageView.promptCaching.overviewAlertTitle", {
+                                  count: promptCachingAnalytics.flaggedRows.length,
+                                  threshold: cacheAlertThreshold,
+                                })}
+                              </span>
+                              {promptCachingAnalytics.flaggedRows.slice(0, 2).map((row) => (
+                                <span
+                                  key={row.model}
+                                  className="inline-flex items-center gap-1 rounded border bg-background/80 px-1.5 py-0.5 text-xs text-foreground"
+                                >
+                                  <ProviderLogo provider={row.provider} className="size-3 rounded-[2px]" />
+                                  <span className="max-w-[160px] truncate font-mono">{row.model}</span>
+                                  <span className="font-semibold text-destructive tabular-nums">
+                                    {`${row.hitRate.toFixed(1)}%`}
+                                    {!row.isLow && row.isRegression && row.deltaPct !== null
+                                      ? ` (${t("usage.pageView.promptCaching.deltaPp", { delta: row.deltaPct.toFixed(0) })})`
+                                      : ""}
+                                  </span>
+                                </span>
+                              ))}
+                              {promptCachingAnalytics.flaggedRows.length > 2 && (
+                                <span className="text-muted-foreground">
+                                  {t("usage.pageView.promptCaching.moreFlagged", {
+                                    count: promptCachingAnalytics.flaggedRows.length - 2,
                                   })}
-                                </AlertTitle>
-                                <AlertDescription className="flex flex-wrap items-center gap-2">
-                                  {promptCachingAnalytics.flaggedRows.slice(0, 3).map((row) => (
-                                    <span
-                                      key={row.model}
-                                      className="inline-flex items-center gap-1.5 rounded-md border bg-background/80 px-2 py-0.5 text-xs text-foreground"
-                                    >
-                                      <ProviderLogo provider={row.provider} className="size-3.5 rounded-[3px]" />
-                                      <span className="font-mono font-medium">{row.model}</span>
-                                      <span className="font-semibold text-destructive tabular-nums">
-                                        {`${row.hitRate.toFixed(1)}%`}
-                                        {!row.isLow && row.isRegression && row.deltaPct !== null
-                                          ? ` (${t("usage.pageView.promptCaching.deltaPp", { delta: row.deltaPct.toFixed(0) })})`
-                                          : ""}
-                                      </span>
-                                    </span>
-                                  ))}
-                                </AlertDescription>
-                              </div>
+                                </span>
+                              )}
                             </div>
                             <Button
                               size="sm"
                               variant="outline"
-                              className="shrink-0"
+                              className="h-7 shrink-0 self-start px-2.5 text-xs sm:self-center"
                               onClick={() => void setUrlParams(usageTabPatch("prompt-caching"))}
                             >
                               {t("usage.pageView.promptCaching.openTab")}
                             </Button>
-                          </Alert>
+                          </div>
                         ) : null
                       }
                       subscriptionCosts={
@@ -668,13 +784,27 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       }
                       topKeys={
                         <TopKeyView
+                          compact
                           topKeys={topKeys}
                           teams={null}
                           topKeysLimit={topKeysLimit}
                           setTopKeysLimit={setTopKeysLimit}
                         />
                       }
-                      topUsers={<TopUsersView fetchUserPage={fetchUserPage} />}
+                      topUsers={<TopUsersView compact fetchUserPage={fetchUserPage} />}
+                      topTeams={
+                        showTopAgents && tagDailyRequest ? (
+                          <TopTeams
+                            request={tagDailyRequest}
+                            onOpen={(teamId) =>
+                              void setUrlParams({
+                                ...usageViewPatch("team"),
+                                ...entitySelectionPatch("team", teamId ? [teamId] : []),
+                              })
+                            }
+                          />
+                        ) : null
+                      }
                       gatewayByEndpoint={
                         gatewayActivity && gatewayActivity.by_route.length > 0 ? (
                           <Panel
@@ -704,6 +834,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       topAgents={
                         showTopAgents ? (
                           <TopAgents
+                            compact
                             rows={tagSummary}
                             daily={tagDaily}
                             loading={tagSummaryLoading || tagDailyLoading}
@@ -825,7 +956,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       />
                     </TabsContent>
                   )}
-                  {isAdmin && (
+                  {isAdmin && spendReconciliationEnabled && (
                     <TabsContent value="reconciliation">
                       <ProviderCostReconciliation />
                     </TabsContent>

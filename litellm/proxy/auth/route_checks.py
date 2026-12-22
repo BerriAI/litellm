@@ -7,7 +7,9 @@ from typing import Final, cast
 import httpx
 from fastapi import HTTPException, Request, status
 
+import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.file_id_codec import is_base64_encoded_unified_file_id
 from litellm.proxy._types import (
     MODEL_LIST_ROUTES,
     UI_TEAM_ID,
@@ -93,7 +95,6 @@ _METHOD_SCOPED_ROUTE_GROUPS: Final[Mapping[str, tuple[tuple[str, str], ...]]] = 
         ("GET", "/skill-hub/skills/{name}/archive"),
     ),
     "skill_hub_upload_routes": (("POST", "/skill-hub/skills/upload"),),
-    "hosted_connector_routes": (("GET", "/v1/mcp/connectors"), ("POST", "/v1/mcp/connectors")),
 }
 """Groups a key's ``allowed_routes`` may name that grant a path for one HTTP method alone, so reading a
 skill cannot reach the update or delete on the same path. They are kept out of ``LiteLLMRoutes``
@@ -132,6 +133,11 @@ _UNBILLED_ROUTES: Final[frozenset[str]] = frozenset(
 )
 _TOKEN_COUNTING_SEGMENTS: Final[frozenset[str]] = frozenset({"count_tokens", "count-tokens"})
 _TOKEN_COUNTING_ACTION: Final = "countTokens"
+GEMINI_V1_ACTION_ROUTE: Final = re.compile(r"^/v1/models/(.*):(?:countTokens|generateContent|streamGenerateContent)$")
+_V1_ROOT: Final = "/v1/"
+_GEMINI_V1_ACTION_TEMPLATES: Final = frozenset(
+    template for template in LiteLLMRoutes.google_routes.value if GEMINI_V1_ACTION_ROUTE.match(template)
+)
 
 
 _PROXY_CREDENTIAL_PASS_THROUGH_ROUTES: Final = ("/watsonx", "/langfuse", "/fal_ai")
@@ -202,6 +208,17 @@ class RouteChecks:
         return valid_token.metadata.get("password_reset_required") is True
 
     @staticmethod
+    def is_raw_provider_fine_tuning_job_route(route: str) -> bool:
+        return (
+            "/fine_tuning/jobs/" in route
+            and any(
+                RouteChecks._route_matches_pattern(route=route, pattern=pattern)
+                for pattern in ("/fine_tuning/jobs/{fine_tuning_job_id}", "/v1/fine_tuning/jobs/{fine_tuning_job_id}")
+            )
+            and not is_base64_encoded_unified_file_id(route.rpartition("/")[2])
+        )
+
+    @staticmethod
     def key_allowed_routes_grant(route: str, valid_token: UserAPIKeyAuth) -> bool:
         try:
             return RouteChecks.assert_key_allowed_routes_grant(route=route, valid_token=valid_token)
@@ -225,8 +242,10 @@ class RouteChecks:
 
         denied_auth_enforced_pass_through_route = False
 
+        route_grants: Final = RouteChecks.grants_reaching_route(route=route, allowed_routes=valid_token.allowed_routes)
+
         # explicit check for allowed routes (exact match or prefix match)
-        for allowed_route in valid_token.allowed_routes:
+        for allowed_route in route_grants:
             if RouteChecks._route_matches_allowed_route(route=route, allowed_route=allowed_route):
                 return True
             if allowed_route in _METHOD_SCOPED_ROUTE_GROUPS and RouteChecks._is_method_scoped_route(
@@ -238,9 +257,13 @@ class RouteChecks:
         if any(allowed_route in LiteLLMRoutes._member_names_ for allowed_route in valid_token.allowed_routes):
             for allowed_route in valid_token.allowed_routes:
                 if allowed_route in LiteLLMRoutes._member_names_:
-                    if RouteChecks.check_route_access(
+                    if not RouteChecks.is_raw_provider_fine_tuning_job_route(
+                        route=route
+                    ) and RouteChecks.check_route_access(
                         route=route,
-                        allowed_routes=LiteLLMRoutes[allowed_route].value,
+                        allowed_routes=RouteChecks.grants_reaching_route(
+                            route=route, allowed_routes=LiteLLMRoutes[allowed_route].value
+                        ),
                     ):
                         if (
                             allowed_route in _AUTH_ENFORCED_PASS_THROUGH_ROUTE_GROUPS
@@ -308,7 +331,7 @@ class RouteChecks:
                             return True
 
         # check if wildcard pattern is allowed
-        for allowed_route in valid_token.allowed_routes:
+        for allowed_route in route_grants:
             if RouteChecks.route_matches_wildcard_pattern(route=route, pattern=allowed_route):
                 return True
 
@@ -480,7 +503,7 @@ class RouteChecks:
             )
         ):
             pass
-        elif valid_token.allowed_routes is not None:
+        elif valid_token.allowed_routes:
             # check if route is in allowed_routes (exact match or prefix match)
             route_allowed = False
             for allowed_route in valid_token.allowed_routes:
@@ -494,6 +517,8 @@ class RouteChecks:
 
             if not route_allowed:
                 RouteChecks._raise_admin_only_route_exception(user_obj=user_obj, route=route)
+        elif litellm.beta_memory_features_enabled and valid_token.user_id and re.match(r"^/v1/memory(?:/|$)", route):
+            request.state.scoped_memory_only = True  # rebind-ok: request-local grant for scoped handlers
         else:
             RouteChecks._raise_admin_only_route_exception(user_obj=user_obj, route=route)
 
@@ -552,6 +577,9 @@ class RouteChecks:
         """
         # Ensure route is a string before performing checks
         if not isinstance(route, str):
+            return False
+
+        if RouteChecks.is_raw_provider_fine_tuning_job_route(route=route):
             return False
 
         if route in LiteLLMRoutes.openai_routes.value:
@@ -620,9 +648,10 @@ class RouteChecks:
     @staticmethod
     def _is_get_mcp_server_discovery_route(route: str, request: Request | None) -> bool:
         """
-        Returns True if `request` is a GET against one of the two read-only
+        Returns True if `request` is a GET against one of the read-only
         MCP-server discovery paths:
 
+        - GET `/v1/mcp/discover`             (curated MCP catalog)
         - GET `/v1/mcp/server`               (list)
         - GET `/v1/mcp/server/{server_id}`   (single server, single segment)
 
@@ -632,7 +661,7 @@ class RouteChecks:
         """
         if request is None or request.method.upper() != "GET":
             return False
-        if route == "/v1/mcp/server":
+        if route in ("/v1/mcp/discover", "/v1/mcp/server"):
             return True
         prefix: Final = "/v1/mcp/server/"
         if not route.startswith(prefix):
@@ -738,6 +767,19 @@ class RouteChecks:
     def route_matches_wildcard_pattern(route: str, pattern: str) -> bool:
         """A trailing `*` matches by prefix, anything else exactly."""
         return auth_route_matches_wildcard(route, pattern)
+
+    @staticmethod
+    def grants_reaching_route(route: str, allowed_routes: Collection[str]) -> Collection[str]:
+        if GEMINI_V1_ACTION_ROUTE.match(route) is None:
+            return allowed_routes
+        return tuple(
+            allowed_route
+            for allowed_route in allowed_routes
+            if allowed_route == route
+            or allowed_route in _GEMINI_V1_ACTION_TEMPLATES
+            or allowed_route.rstrip("*") == _V1_ROOT
+            or not allowed_route.startswith(_V1_ROOT)
+        )
 
     @staticmethod
     def _route_matches_allowed_route(route: str, allowed_route: str) -> bool:
