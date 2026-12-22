@@ -255,12 +255,39 @@ it.each([
   renderWithProviders(dashboard());
   expect(await screen.findByText("Demo data")).toBeVisible();
   expect(screen.getByText(/Real numbers appear once Lens spend labeling is enabled/)).toBeVisible();
-  expect(screen.getByText("$54,050.00")).toBeVisible();
-  for (const title of ["By team and person", "2 · What is my ROI?", "3 · How do I optimize it?"])
-    expect(screen.getByText(title)).toBeVisible();
-  fireEvent.click(screen.getByRole("button", { name: "Engineering" }));
-  expect(await screen.findByText("maya@acme.example")).toBeVisible();
+  expect(screen.getByRole("group", { name: "Merged PRs" })).toHaveTextContent("238");
   expect(screen.queryByTitle("Lens")).not.toBeInTheDocument();
+});
+
+it("keeps one selection across the team table, the detail panel, and the work charts", async () => {
+  window.history.replaceState(null, "", "/ui/lens/");
+  document.cookie = `token=${session("Alice", Math.floor(Date.now() / 1000) + 3600)}; Path=/`;
+  const onUrlUpdate = vi.fn();
+  renderWithProviders(dashboard(), { onUrlUpdate });
+  const scrolledTo = vi.spyOn(Element.prototype, "scrollIntoView");
+  const clickThrough = async (target: HTMLElement, search: string) => {
+    fireEvent.click(target);
+    await waitFor(() => expect(onUrlUpdate.mock.lastCall?.[0].searchParams.toString()).toBe(search));
+  };
+
+  expect(await screen.findByText("$21,616.12 spent · 930 sessions · 238 merged PRs")).toBeVisible();
+  expect(screen.getAllByText("All teams · 930 sessions")).toHaveLength(2);
+
+  const person = "insight_team=team-engineering&insight_person=developer";
+  await clickThrough(screen.getByText("Developer"), person);
+  expect(screen.getByText("$2,532.08 spent · 93 sessions · 32 merged PRs")).toBeVisible();
+  expect(screen.getAllByText("Developer · 93 sessions")).toHaveLength(2);
+  expect(scrolledTo).not.toHaveBeenCalled();
+
+  fireEvent.click(screen.getByText("Spend"));
+  expect(await screen.findAllByText("Developer · $2,393.08")).toHaveLength(2);
+
+  await clickThrough(screen.getAllByText("Code review")[1], `${person}&insight_task=code_review`);
+  expect(screen.getByText("Code review is $755.02 of $2,393.08 for Developer")).toBeVisible();
+  expect(scrolledTo.mock.contexts.at(-1)).toBe(screen.getByLabelText("Gateway activity"));
+
+  await clickThrough(screen.getByText("Show all teams"), "insight_team=all");
+  expect(screen.getByText("$21,616.12 spent · 930 sessions · 238 merged PRs")).toBeVisible();
 });
 
 it("shows real spend without the demo badge once the proxy returns labeled spend", async () => {

@@ -1,11 +1,11 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderWithProviders } from "../../../../tests/test-utils";
 import { getGlobalLitellmHeaderName, setGlobalLitellmHeaderName } from "@/components/networking";
 import LensPage from "./page";
 
 const { auth, workspace, insights, people } = vi.hoisted(() => ({
-  auth: vi.fn<() => { token: string | null; isLoading: boolean; isAuthorized: boolean }>(),
+  auth: vi.fn<() => { token: string | null; isLoading: boolean; isAuthorized: boolean; userRole?: string }>(),
   workspace: vi.fn(),
   insights: vi.fn(),
   people: vi.fn(),
@@ -42,7 +42,7 @@ describe("Lens route", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     setGlobalLitellmHeaderName("Authorization");
-    auth.mockReturnValue({ token: session(), isLoading: false, isAuthorized: true });
+    auth.mockReturnValue({ token: session(), isLoading: false, isAuthorized: true, userRole: "Admin" });
     insights.mockReturnValue({ data: DATA, isLoading: false, isDemo: false });
     people.mockReturnValue({ data: [], isLoading: false, isError: false });
   });
@@ -61,7 +61,7 @@ describe("Lens route", () => {
   it("opens on Spend Insights and switches to Traces through the URL", async () => {
     const onUrlUpdate = vi.fn();
     renderWithProviders(<LensPage />, { onUrlUpdate });
-    expect(screen.getByText("1 · Where is my AI spend going?")).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Engineering outcomes" })).toBeVisible();
     expect(workspace).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole("radio", { name: "Traces" }));
@@ -69,7 +69,7 @@ describe("Lens route", () => {
     await waitFor(() => expect(onUrlUpdate.mock.lastCall?.[0].searchParams.toString()).toBe("section=traces"));
 
     fireEvent.click(screen.getByRole("radio", { name: "Spend Insights" }));
-    expect(screen.getByText("1 · Where is my AI spend going?")).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Engineering outcomes" })).toBeVisible();
     expect(screen.queryByText("Lens workspace")).not.toBeInTheDocument();
     await waitFor(() => expect(onUrlUpdate.mock.lastCall?.[0].searchParams.toString()).toBe(""));
   });
@@ -86,21 +86,94 @@ describe("Lens route", () => {
     insights.mockReturnValue({ data: { ...DATA, by_month: byMonth }, isLoading: false, isDemo: false });
     renderWithProviders(<LensPage />);
     expect(screen.getByRole("link", { name: "Connect GitHub to see merged PRs" })).toBeVisible();
-    expect(screen.queryByText("Cost per merged PR")).not.toBeInTheDocument();
+    expect(screen.queryByText("Cost per PR")).not.toBeInTheDocument();
     expect(screen.queryByText("Merged PRs")).not.toBeInTheDocument();
   });
 
-  it("loads a team's people for the same date range as the page when the team is expanded", () => {
-    const byTeam = [
-      { team_id: "team-eng", team_alias: "Engineering", spend: 1000, merged_prs: null, by_task: { code_review: 1000 } },
-    ];
+  const team = (team_id: string, team_alias: string, spend: number, merged_prs: number | null = null) => ({
+    team_id,
+    team_alias,
+    spend,
+    merged_prs,
+    by_task: { code_review: spend },
+  });
+  it("loads the open team's people for the page's date range and follows the team you select", () => {
+    const byTeam = [team("team-ops", "Operations", 200), team("team-eng", "Engineering", 800)];
     insights.mockReturnValue({ data: { ...DATA, by_team: byTeam }, isLoading: false, isDemo: false });
     renderWithProviders(<LensPage />);
-    expect(people).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Engineering" }));
     const [[pageRange]] = insights.mock.calls;
-    expect(people).toHaveBeenCalledWith("team-eng", pageRange, false);
     expect(pageRange).toEqual({ start_date: expect.any(String), end_date: expect.any(String) });
+    expect(people).toHaveBeenLastCalledWith("team-eng", pageRange, false);
+    fireEvent.click(screen.getByRole("button", { name: "Operations" }));
+    expect(people).toHaveBeenLastCalledWith("team-ops", pageRange, false);
+    expect(screen.getByRole("region", { name: "Operations" })).toHaveTextContent("$200.00 spent");
+  });
+
+  it("collapses the open team when it is selected again", () => {
+    insights.mockReturnValue({
+      data: { ...DATA, by_team: [team("team-eng", "Engineering", 1000)] },
+      isLoading: false,
+      isDemo: false,
+    });
+    people.mockReturnValue({
+      data: [{ user_id: "u1", user_email: "dev@example.com", spend: 900, merged_prs: 3, by_task: {} }],
+      isLoading: false,
+      isError: false,
+    });
+    renderWithProviders(<LensPage />);
+    expect(screen.getByRole("button", { name: "dev@example.com" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Engineering" }));
+    expect(screen.queryByRole("button", { name: "dev@example.com" })).not.toBeInTheDocument();
+  });
+
+  it("says a team has no PR data instead of showing zero PRs", () => {
+    const byTeam = [team("team-eng", "Engineering", 800, 4), team("team-ops", "Operations", 200)];
+    insights.mockReturnValue({ data: { ...DATA, by_team: byTeam }, isLoading: false, isDemo: false });
+    renderWithProviders(<LensPage />);
+    expect(screen.getByRole("row", { name: /Engineering/ })).toHaveTextContent("$200.00");
+    const operations = screen.getByRole("row", { name: /Operations/ });
+    expect(within(operations).getByText("No PR data")).toBeVisible();
+    expect(screen.queryByRole("columnheader", { name: "Sessions" })).not.toBeInTheDocument();
+  });
+
+  it("leaves out measures real data does not have yet", () => {
+    renderWithProviders(<LensPage />);
+    for (const label of ["Median cycle time", "Post-release defects", "Delivery health"])
+      expect(screen.queryByText(label)).not.toBeInTheDocument();
+    expect(screen.queryByText(/came from cache/)).not.toBeInTheDocument();
+  });
+
+  it("shows gateway activity as unavailable for real data and still opens Traces", () => {
+    renderWithProviders(<LensPage />);
+    expect(screen.getByText(/not available from this proxy yet/)).toBeVisible();
+    expect(screen.queryByRole("radio", { name: "Sessions" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Open traces" }));
+    expect(screen.getByText("Lens workspace")).toBeVisible();
+  });
+
+  it.each(["", "?insight=outcomes", "?insight=teams", "?insight=work&insight_team=gone"])(
+    "answers everything on one page at %j",
+    (searchParams) => {
+      renderWithProviders(<LensPage />, { searchParams });
+      const sections = screen.getAllByRole("heading", { level: 2 }).map((heading) => heading.textContent);
+      expect(sections).toEqual(["Engineering outcomes", "AI spend by team", "Gateway activity"]);
+      expect(screen.queryByRole("tab")).not.toBeInTheDocument();
+      expect(screen.getAllByRole("link", { name: /Find savings/ })).toHaveLength(1);
+      expect(screen.getAllByRole("button", { name: "Export report" })).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    ["Admin", 1],
+    ["Internal User", 0],
+  ])("links %s to budgets only when they can open that page", (userRole, links) => {
+    auth.mockReturnValue({ token: session(), isLoading: false, isAuthorized: true, userRole });
+    renderWithProviders(<LensPage />);
+    expect(screen.queryAllByRole("link", { name: "Review budget" })).toHaveLength(links);
+    expect(screen.getByRole("link", { name: /Find savings/ })).toHaveAttribute(
+      "href",
+      expect.stringMatching(/cost-optimization$/),
+    );
   });
 
   it.each([
@@ -112,7 +185,7 @@ describe("Lens route", () => {
   ])("keeps the Lens workspace deep link %s on Traces", (search) => {
     renderWithProviders(<LensPage />, { searchParams: search });
     expect(screen.getByText("Lens workspace")).toBeVisible();
-    expect(screen.queryByText("1 · Where is my AI spend going?")).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Engineering outcomes" })).not.toBeInTheDocument();
   });
 
   it("uses the authorized token key and custom header while the global header is still Authorization", () => {
@@ -133,13 +206,10 @@ describe("Lens route", () => {
   });
 
   it("marks demo data with a badge and asks the people hook for demo people", () => {
-    const byTeam = [
-      { team_id: "team-eng", team_alias: "Engineering", spend: 1000, merged_prs: 9, by_task: { code_review: 1000 } },
-    ];
+    const byTeam = [team("team-eng", "Engineering", 1000, 9)];
     insights.mockReturnValue({ data: { ...DATA, by_team: byTeam }, isLoading: false, isDemo: true });
     renderWithProviders(<LensPage />);
     expect(screen.getByText("Demo data")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Engineering" }));
     expect(people).toHaveBeenCalledWith("team-eng", expect.anything(), true);
   });
 

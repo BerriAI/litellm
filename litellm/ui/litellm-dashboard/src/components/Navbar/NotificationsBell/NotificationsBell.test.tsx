@@ -80,7 +80,7 @@ describe("NotificationsBellView", () => {
     const user = userEvent.setup();
     renderWithProviders(<NotificationsBellView currentVersion="1.103.0" latestRelease={RELEASE} />);
     await user.click(bell(2));
-    const link = screen.getByRole("link", { name: /^open spend insights$/i });
+    const link = screen.getByRole("link", { name: /^open lens spend insights$/i });
     expect(announcement(LENS_TITLE)).toContainElement(link);
     expect(link).toHaveAttribute("href", "/ui/lens");
     expect(link).not.toHaveAttribute("target");

@@ -12,6 +12,8 @@ const TASK_LABEL_KEYS = {
   data: "lensSpendInsights.tasks.data",
   docs: "lensSpendInsights.tasks.docs",
   unlabeled: "lensSpendInsights.tasks.unlabeled",
+  other_tasks: "lensSpendInsights.tasks.other",
+  other_series: "lensSpendInsights.tasks.other",
 } as const;
 
 const isKnownTask = (task: string): task is keyof typeof TASK_LABEL_KEYS => Object.hasOwn(TASK_LABEL_KEYS, task);

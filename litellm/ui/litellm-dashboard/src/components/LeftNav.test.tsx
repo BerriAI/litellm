@@ -424,6 +424,12 @@ describe("Sidebar (leftnav)", () => {
     expect(placementsOf("lens")).toEqual(["OBSERVABILITY"]);
   });
 
+  it("lists Lens Spend Insights directly after Usage", () => {
+    const observability = menuGroups.find(({ groupLabel }) => groupLabel === "OBSERVABILITY")!.items;
+    const pages = observability.map(({ page }) => page);
+    expect(pages[pages.indexOf("new_usage") + 1]).toBe("lens");
+  });
+
   it("has no duplicate keys among all menu items and their children", () => {
     // React keys must be unique across the whole nav config, otherwise the
     // active-item highlight and group expansion collide.
@@ -639,7 +645,7 @@ describe("Sidebar (leftnav)", () => {
 
       expect(screen.queryByText("Guardrails Monitor")).not.toBeInTheDocument();
       expect(screen.getByText("Usage")).toBeInTheDocument();
-      expect(screen.getByRole("link", { name: "Spend Insights Lens" })).toHaveAttribute("href", "/ui/lens");
+      expect(screen.getByRole("link", { name: "Lens Spend Insights" })).toHaveAttribute("href", "/ui/lens");
       expect(screen.getByText("Cost Optimization")).toBeInTheDocument();
     });
 
@@ -664,7 +670,7 @@ describe("Sidebar (leftnav)", () => {
       mockUseAuthorized.mockReturnValue(authFor("internal"));
       try {
         renderWithProviders(<Sidebar {...defaultProps} />);
-        expect(screen.getByRole("link", { name: "Spend Insights Lens" })).toBeVisible();
+        expect(screen.getByRole("link", { name: "Lens Spend Insights" })).toBeVisible();
         expect(screen.queryByRole("link", { name: "Lens Settings" })).not.toBeInTheDocument();
       } finally {
         lensService.connected = true;
@@ -888,7 +894,7 @@ describe("Sidebar (leftnav)", () => {
   it("sends a Spend Insights click from another page to the Lens landing, not Traces", () => {
     navState.pathname = "/ui/usage/";
     renderWithProviders(<Sidebar {...defaultProps} />);
-    const link = screen.getByRole("link", { name: "Spend Insights Lens" });
+    const link = screen.getByRole("link", { name: "Lens Spend Insights" });
     expect(link).toHaveAttribute("href", "/ui/lens");
     expect(link).not.toHaveAttribute("data-active");
   });
@@ -896,7 +902,7 @@ describe("Sidebar (leftnav)", () => {
   it("keeps the gateway nav with Spend Insights active on the Lens landing page", () => {
     navState.pathname = "/ui/lens/";
     renderWithProviders(<Sidebar {...defaultProps} />);
-    expect(screen.getByRole("link", { name: "Spend Insights Lens" })).toHaveAttribute("data-active");
+    expect(screen.getByRole("link", { name: "Lens Spend Insights" })).toHaveAttribute("data-active");
     expect(screen.getByRole("link", { name: "Logs" })).toBeVisible();
   });
 
@@ -1030,7 +1036,7 @@ describe("getBreadcrumb", () => {
 
   it("resolves the Lens settings page under Settings and Spend Insights under Observability", () => {
     expect(getBreadcrumb("/ui/lens-settings")).toMatchObject({ title: "Lens Settings" });
-    expect(getBreadcrumb("/ui/lens")).toMatchObject({ title: "Spend Insights" });
+    expect(getBreadcrumb("/ui/lens")).toMatchObject({ title: "Lens" });
   });
 
   it("falls back to a prettified title with no section for unknown routes", () => {

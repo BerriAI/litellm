@@ -97,11 +97,11 @@ import {
 } from "../utils/roles";
 import { useGrantedApps } from "@/app/(dashboard)/apps/_components/useGrantedApps";
 import { useLensService } from "@/components/lens/useLensService";
+import { NavLeafLabel } from "@/components/NavLeafLabel";
 import { useLensView } from "@/components/lens/lensView";
 import type { MenuVisibilityContext } from "@/components/menuVisibilityContext";
 
 export type { MenuVisibilityContext };
-import BetaBadge from "./BetaBadge";
 import SidebarAccountMenu from "./SidebarAccountMenu/SidebarAccountMenu";
 import SidebarUsageCard from "./SidebarUsageCard";
 import { routeSegmentForPathname, uiHref } from "@/utils/uiHref";
@@ -122,6 +122,7 @@ export interface MenuItem {
   route?: string;
   label: React.ReactNode;
   untranslatedLabel?: string;
+  secondaryLabel?: "shell.nav.items.spendInsights";
   badge?: React.ReactNode;
   roles?: string[];
   children?: MenuItem[];
@@ -370,6 +371,21 @@ const menuGroups: MenuGroup[] = [
         label: "shell.nav.items.usage",
       },
       {
+        key: "lens",
+        page: "lens",
+        label: null,
+        untranslatedLabel: productNames.lens,
+        secondaryLabel: "shell.nav.items.spendInsights",
+        icon: <Aperture {...ICON} />,
+      },
+      {
+        key: "lens-settings-personal",
+        page: "lens-settings",
+        label: "shell.nav.items.lensSettings",
+        icon: <SettingsIcon {...ICON} />,
+        roles: internalUserRoles,
+      },
+      {
         key: "alerts",
         page: "alerts",
         label: "shell.nav.items.alerts",
@@ -384,20 +400,6 @@ const menuGroups: MenuGroup[] = [
         label: "shell.nav.items.costOptimization",
       },
       { key: "logs", page: "logs", label: "shell.nav.items.logs", icon: <Activity {...ICON} /> },
-      {
-        key: "lens",
-        page: "lens",
-        label: "shell.nav.items.spendInsights",
-        badge: <BetaBadge label={productNames.lens} />,
-        icon: <Aperture {...ICON} />,
-      },
-      {
-        key: "lens-settings-personal",
-        page: "lens-settings",
-        label: "shell.nav.items.lensSettings",
-        icon: <SettingsIcon {...ICON} />,
-        roles: internalUserRoles,
-      },
       {
         key: "guardrails-monitor",
         page: "guardrails-monitor",
@@ -725,7 +727,7 @@ const Sidebar_: React.FC<SidebarProps> = ({
   const leafContent = (item: MenuItem) => (
     <>
       {item.icon}
-      <span className="flex-1 truncate group-data-[collapsible=icon]:hidden">{labelOf(item)}</span>
+      <NavLeafLabel label={labelOf(item)} secondary={item.secondaryLabel && t(item.secondaryLabel)} />
       {item.badge && (
         <>
           {" "}
@@ -737,11 +739,13 @@ const Sidebar_: React.FC<SidebarProps> = ({
       )}
     </>
   );
+  const titleOf = (item: MenuItem) =>
+    [term(labelText(item)), item.secondaryLabel && t(item.secondaryLabel)].filter(Boolean).join(" ");
   const renderLeaf = (item: MenuItem, nested = false) => (
     <SidebarLeaf
       key={item.key}
       active={selectedKeys.includes(item.key)}
-      title={!nested && collapsed ? term(labelText(item)) : undefined}
+      title={!nested && collapsed ? titleOf(item) : undefined}
       link={leafLink(item)}
       nested={nested}
       className={nested ? navMenuSubButtonClassName : navMenuButtonClassName}

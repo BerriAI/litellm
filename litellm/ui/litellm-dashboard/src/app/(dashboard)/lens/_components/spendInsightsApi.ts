@@ -1,15 +1,66 @@
 import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { useTranslation } from "react-i18next";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { getGlobalLitellmHeaderName, getProxyBaseUrl } from "@/components/networking";
 import { sessionAuthHeaderName } from "@/components/lens/sessionAuthHeader";
 import { createApiClient } from "@/lib/http/client";
 import { decodeToken } from "@/utils/jwtUtils";
-import { demoInsights, demoTeamPeople } from "./spendInsightsDemo";
+import { DEMO_INSIGHTS, demoTeamPeople } from "./spendInsightsDemo";
 
 // TODO: switch to schema.d.ts types (npm run gen:api) once the litellm_lens_spend_insights backend routes merge
 export type TaskSpendMap = Readonly<Record<string, number>>;
+
+export interface MonthRow {
+  month: string;
+  spend: number;
+  merged_prs: number | null;
+  total_tokens?: number | null;
+}
+
+export interface TeamRow {
+  team_id: string;
+  team_alias: string | null;
+  spend: number;
+  merged_prs: number | null;
+  by_task: TaskSpendMap;
+  gateway_spend?: number | null;
+  sessions?: number | null;
+}
+
+export interface OutcomeTotals {
+  spend: number;
+  total_tokens: number;
+  merged_prs: number;
+  median_cycle_hours: number;
+  post_release_defects: number;
+}
+
+export interface EngineeringOutcomes extends OutcomeTotals {
+  team_id: string;
+  gateway_spend: number;
+  previous: OutcomeTotals;
+  by_task: readonly { task: string; spend: number }[];
+  by_month: readonly { month: string; total_tokens: number; merged_prs: number }[];
+  delivery: {
+    deployments_per_day: number;
+    change_failure_rate: number;
+    lead_time_hours: number;
+    recovery_minutes: number;
+  };
+  cache: CacheUse;
+}
+
+export interface CacheUse {
+  read_share: number;
+  improvable_sessions: number;
+}
+
+export interface InsightsPeriod {
+  start: string;
+  end: string;
+  previous_start?: string;
+  previous_end?: string;
+}
 
 export interface SpendInsights {
   total_spend: number;
@@ -17,15 +68,13 @@ export interface SpendInsights {
   total_tokens: number;
   sessions: number;
   by_task: readonly { task: string; spend: number }[];
-  by_team: readonly {
-    team_id: string;
-    team_alias: string | null;
-    spend: number;
-    merged_prs: number | null;
-    by_task: TaskSpendMap;
-  }[];
-  by_month: readonly { month: string; spend: number; merged_prs: number | null }[];
+  by_team: readonly TeamRow[];
+  by_month: readonly MonthRow[];
   optimize?: readonly OptimizeItem[];
+  gateway_spend?: number | null;
+  period?: InsightsPeriod;
+  outcomes?: EngineeringOutcomes;
+  cache?: CacheUse;
 }
 
 export interface OptimizeItem {
@@ -42,6 +91,19 @@ export interface TeamPerson {
   spend: number;
   merged_prs: number | null;
   by_task: TaskSpendMap;
+  gateway_spend?: number | null;
+  sessions?: number | null;
+}
+
+export interface ActivityCount {
+  sessions: number;
+  spend: number;
+}
+
+export interface ActivityDay {
+  date: string;
+  by_task: Readonly<Record<string, ActivityCount>>;
+  by_model: Readonly<Record<string, ActivityCount>>;
 }
 
 export interface InsightsRange {
@@ -69,7 +131,6 @@ export interface SpendInsightsResult {
 }
 
 export const useSpendInsights = (range: InsightsRange | null): SpendInsightsResult => {
-  const { t } = useTranslation();
   const { client, accessToken } = useLensClient();
   const options = {
     queryKey: ["lensSpendInsights", accessToken, range],
@@ -80,32 +141,22 @@ export const useSpendInsights = (range: InsightsRange | null): SpendInsightsResu
   const { data, isLoading, isError } = useQuery(options);
   const noSpend = data !== undefined && !(data.total_spend > 0);
   const isDemo = Boolean(range) && (isError || noSpend);
-  const demo = useMemo(() => {
-    if (!isDemo || !range) return undefined;
-    const text = {
-      routineTitle: t("lensSpendInsights.demo.routineTitle"),
-      routineDetail: t("lensSpendInsights.demo.routineDetail"),
-      cacheTitle: t("lensSpendInsights.demo.cacheTitle"),
-      cacheDetail: t("lensSpendInsights.demo.cacheDetail"),
-    };
-    return demoInsights(range.end_date, text);
-  }, [isDemo, range, t]);
-  return { data: demo ?? data, isLoading, isDemo };
+  return { data: isDemo ? DEMO_INSIGHTS : data, isLoading, isDemo };
 };
 
-export const useTeamPeople = (teamId: string, range: InsightsRange, isDemo: boolean) => {
+export const useTeamPeople = (teamId: string | null, range: InsightsRange, isDemo: boolean) => {
   const { client, accessToken } = useLensClient();
   const options = {
     queryKey: ["lensSpendInsightsPeople", accessToken, teamId, range],
     queryFn: () =>
-      client.get<TeamPerson[]>(`/lens/spend-insights/teams/${encodeURIComponent(teamId)}/people`, {
+      client.get<TeamPerson[]>(`/lens/spend-insights/teams/${encodeURIComponent(teamId ?? "")}/people`, {
         accessToken,
         query: { ...range },
       }),
-    enabled: Boolean(accessToken) && !isDemo,
+    enabled: Boolean(accessToken && teamId) && !isDemo,
     retry: false,
   };
   const query = useQuery(options);
-  const demo = useMemo(() => (isDemo ? demoTeamPeople(teamId) : undefined), [isDemo, teamId]);
+  const demo = useMemo(() => (isDemo && teamId ? demoTeamPeople(teamId) : undefined), [isDemo, teamId]);
   return demo ? { data: demo, isLoading: false, isError: false } : query;
 };

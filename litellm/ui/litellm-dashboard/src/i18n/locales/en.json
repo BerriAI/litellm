@@ -9687,7 +9687,7 @@
       "lensSpendInsights": {
         "title": "Lens Spend Insights",
         "description": "See where your AI spend goes by task and team, what it returns in merged PRs, and how to cut it.",
-        "link": "Open Spend Insights"
+        "link": "Open Lens Spend Insights"
       }
     },
     "dashboardCommunityLinks": {
@@ -23067,43 +23067,136 @@
   },
   "lensSpendInsights": {
     "title": "Lens Spend Insights",
-    "window": "Last 6 months",
+    "description": "What your AI spend delivered, which teams spent it, and the work behind it.",
     "views": {
       "label": "Lens view",
       "insights": "Spend Insights",
       "traces": "Traces"
     },
     "tracesUnconfigured": "Traces needs the Lens service, which is not configured on this proxy",
-    "spend": {
-      "title": "1 · Where is my AI spend going?",
+    "actions": {
+      "reviewBudget": "Review budget",
+      "exportReport": "Export report",
+      "allTeams": "All teams",
+      "viewWork": "View work",
+      "findSavings": "Find savings",
+      "openTraces": "Open traces",
+      "showAllTeams": "Show all teams"
+    },
+    "kpis": {
       "aiSpend": "AI spend",
       "aiTokens": "AI tokens",
       "costPerSession": "Cost per session",
       "costPerMillionTokens": "Cost per 1M tokens",
-      "byTask": "Spend by task",
-      "empty": "No AI spend in this range yet",
-      "summarySingle": "{{task}} drives {{share}}% of {{spend}} in AI spend",
-      "summaryTopTwo": "{{first}} and {{second}} drive {{share}}% of {{spend}} in AI spend",
-      "footer": "Labeled automatically from gateway traffic · prompts are never stored"
+      "mergedPrs": "Merged PRs",
+      "cycleTime": "Median cycle time",
+      "cycleTimeHours": "Median cycle time (hours)",
+      "defects": "Post-release defects",
+      "costPerPr": "Cost per PR",
+      "gatewayOnly": "Gateway only",
+      "costsGatewayOnly": "Costs count gateway spend only"
+    },
+    "units": {
+      "hours": "{{value}}h",
+      "minutes": "{{value}} min",
+      "perDay": "{{value}} per day"
+    },
+    "outcomes": {
+      "title": "Engineering outcomes",
+      "chartTitle": "AI usage and delivery",
+      "sameDays": "Days {{from}}–{{to}} of each month",
+      "spendByTask": "Spend by task",
+      "classified": "{{spend}} classified gateway spend",
+      "classifiedAndSubscriptions": "{{spend}} classified gateway spend · {{subscriptions}} in subscriptions",
+      "connectGithub": "Connect GitHub to see merged PRs",
+      "teamOnly": "{{name}} only",
+      "description": "What the AI spend delivered"
+    },
+    "takeaway": {
+      "prs": {
+        "up_one": "Engineering merged {{count}} more PR.",
+        "up_other": "Engineering merged {{count}} more PRs.",
+        "down_one": "Engineering merged {{count}} fewer PR.",
+        "down_other": "Engineering merged {{count}} fewer PRs."
+      },
+      "cycle": {
+        "up_one": "Median cycle time rose by {{count}} hour.",
+        "up_other": "Median cycle time rose by {{count}} hours.",
+        "down_one": "Median cycle time fell by {{count}} hour.",
+        "down_other": "Median cycle time fell by {{count}} hours."
+      },
+      "cost": {
+        "up": "Spend rose faster than output, adding {{amount}} per PR.",
+        "down": "Each PR cost {{amount}} less."
+      },
+      "caveat": "Cost per PR includes subscriptions. These trends do not establish cause."
+    },
+    "delivery": {
+      "title": "Delivery health",
+      "deployments": "Deployments",
+      "changeFailureRate": "Change failure rate",
+      "leadTime": "Lead time for changes",
+      "recoveryTime": "Median recovery time"
+    },
+    "cache": {
+      "share": "{{share}}% of input tokens across all teams came from cache",
+      "detail_one": "{{count}} session could reuse more input. Compare cache and model changes.",
+      "detail_other": "{{count}} sessions could reuse more input. Compare cache and model changes.",
+      "unknown": "Look for savings",
+      "compare": "Compare cache and model changes."
     },
     "teams": {
-      "title": "By team and person",
-      "subtitle": "Click a team to see its people",
-      "team": "Team",
+      "title": "AI spend by team",
+      "subtitle": "Gateway and subscriptions. Select a team or person to see their work below.",
+      "tableTitle": "AI spend vs merged PRs",
+      "heatHint": "Deeper color means a higher total",
+      "teamOrPerson": "Team / person",
+      "costPerPr": "Cost / PR",
+      "sessions": "Sessions",
       "spend": "Spend",
+      "noPrData": "No PR data",
+      "footnote": "Expand a team to see its people. Teams without linked GitHub data show no PRs. Reviews, support, and research can deliver value without a merge.",
+      "gatewayByTask": "Gateway spend by task",
+      "spent": "{{spend}} spent",
+      "prCount_one": "{{count}} merged PR",
+      "prCount_other": "{{count}} merged PRs",
+      "sources": "{{gateway}} via LiteLLM · {{subscriptions}} in direct subscriptions",
+      "empty": "No team has AI spend in this range yet",
       "loadingPeople": "Loading people…",
       "peopleError": "Could not load people",
       "noPeople": "No people with labeled spend",
-      "cell": "{{task}}: {{spend}}"
+      "subtitleGateway": "Gateway spend. Select a team or person to see their work below.",
+      "allTeams": "All teams"
     },
-    "roi": {
-      "title": "2 · What is my ROI?",
-      "mergedPrs": "Merged PRs",
-      "costPerMergedPr": "Cost per merged PR",
-      "connectGithub": "Connect GitHub to see merged PRs"
+    "work": {
+      "title": "Gateway activity",
+      "subtitle": "{{sessions}} through the gateway, by UTC day",
+      "metric": "Show activity by",
+      "sessionCount_one": "{{total}} session",
+      "sessionCount_other": "{{total}} sessions",
+      "byTask": {
+        "sessions": "Agent work by session",
+        "spend": "Agent work by spend"
+      },
+      "byModel": {
+        "sessions": "Model usage by session",
+        "spend": "Model usage by spend"
+      },
+      "focus": "{{task}} is {{value}} of {{total}} for {{name}}",
+      "focusHint": "Select a category to single it out, or open Traces to inspect the sessions behind it.",
+      "unavailable": "Daily activity by task and model is not available from this proxy yet.",
+      "subtitleUnavailable": "By UTC day",
+      "scopedTotal": "{{name}} · {{total}}",
+      "person": "{{name}}, {{team}}"
+    },
+    "export": {
+      "scope": "Scope",
+      "metric": "Metric",
+      "current": "Current period",
+      "previous": "Previous period"
     },
     "optimize": {
-      "title": "3 · How do I optimize it?",
+      "title": "Ways to save",
       "save": "Save ~{{amount}}/mo",
       "routerSettings": "Open router settings",
       "viewLogs": "View logs"
@@ -23114,25 +23207,28 @@
       "open": "Open Lens Spend Insights ->"
     },
     "tasks": {
-      "feature": "Feature development",
+      "feature": "Implementation",
       "debugging": "Debugging",
       "incident": "Incident response",
       "code_review": "Code review",
-      "testing": "Testing",
+      "testing": "Testing & evaluation",
       "refactor": "Refactoring and migration",
       "infra": "Infra and DevOps",
       "research": "Research and Q&A",
       "data": "Data and analytics",
       "docs": "Docs and communication",
-      "unlabeled": "Unlabeled"
+      "unlabeled": "Unlabeled",
+      "other": "Other",
+      "empty": "No labeled spend in this range yet"
     },
     "demo": {
       "badge": "Demo data",
-      "notice": "Showing Acme demo data. Real numbers appear once Lens spend labeling is enabled on the proxy.",
-      "routineTitle": "Route code review and docs to a smaller model",
-      "routineDetail": "72% of code review and docs requests run on the most expensive model. A smaller model handles them at similar acceptance rates.",
-      "cacheTitle": "Turn on prompt caching for Platform",
-      "cacheDetail": "Platform repeats long system prompts with a 4% cache hit rate across 31K requests a month."
+      "notice": "Real numbers appear once Lens spend labeling is enabled on the proxy."
+    },
+    "period": {
+      "compared": "{{current}} vs {{previous}}",
+      "sources": "GitHub, Jira, and billing data",
+      "gateway": "Gateway spend"
     }
   }
 }
