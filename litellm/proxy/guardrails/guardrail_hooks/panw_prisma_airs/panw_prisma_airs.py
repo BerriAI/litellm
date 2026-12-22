@@ -21,6 +21,7 @@ from fastapi import HTTPException
 from pydantic import ConfigDict, TypeAdapter, ValidationError, field_validator
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
+from litellm._internal_context import in_during_call_scan
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.caching import DualCache
@@ -305,6 +306,14 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         if self.fallback_on_error == "allow":
             verbose_proxy_logger.warning(
                 "PANW Prisma AIRS Guardrail '%s': fallback_on_error='allow' - requests will proceed without scanning when API is unavailable.",
+                guardrail_name,
+            )
+
+        if _mask_request_content and self._scans_prompts_beside_the_call():
+            verbose_proxy_logger.warning(
+                "PANW Prisma AIRS Guardrail '%s': mask_request_content and mask_on_block mask prompts only in mode "
+                "pre_call or pre_mcp_call. In during_call and during_mcp_call the model or MCP tool gets the original prompt, so a "
+                "prompt AIRS blocks still gets 400 and a prompt AIRS allows is not masked.",
                 guardrail_name,
             )
 
@@ -670,6 +679,17 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         if masked_data and isinstance(masked_data, dict):
             return masked_data.get("data")
         return None
+
+    def _scans_prompts_beside_the_call(self) -> bool:
+        return self.event_hook is not None and any(
+            self._event_hook_is_event_type(event)
+            for event in (GuardrailEventHooks.during_call, GuardrailEventHooks.during_mcp_call)
+        )
+
+    def _masks_instead_of_blocking(self, is_response: bool) -> bool:
+        if is_response:
+            return self.mask_response_content
+        return self.mask_request_content and not in_during_call_scan()
 
     @staticmethod
     def _mask_content_list(content_list: Sequence[object], masked_text: str) -> list:
@@ -1633,9 +1653,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
             if action == "allow":
                 if masked_args:
                     self._set_tool_call_arguments(tool_call, masked_args)
-            elif masked_args and (
-                (is_response and self.mask_response_content) or (not is_response and self.mask_request_content)
-            ):
+            elif masked_args and self._masks_instead_of_blocking(is_response):
                 self._set_tool_call_arguments(tool_call, masked_args)
             else:
                 # Tool calls now go out as ordinary prompt/response text, so a
@@ -2023,9 +2041,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
 
             if action == "allow":
                 new_texts.append(masked_text if masked_text else text)
-            elif masked_text and (
-                (is_response and self.mask_response_content) or (not is_response and self.mask_request_content)
-            ):
+            elif masked_text and self._masks_instead_of_blocking(is_response):
                 new_texts.append(masked_text)
             else:
                 error_detail = self._build_error_detail(scan_result, is_response=is_response)
@@ -2098,7 +2114,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
                             masked_text,
                             is_blocked=False,
                         )
-                elif masked_text and self.mask_request_content:
+                elif masked_text and self._masks_instead_of_blocking(is_response=False):
                     self._apply_mcp_masking(request_data, mcp_arguments, masked_text)
                 else:
                     error_detail = self._build_error_detail(mcp_scan_result, is_response=False)

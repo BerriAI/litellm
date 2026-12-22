@@ -43,6 +43,8 @@ _mirrored_call: Final[ContextVar[bool]] = ContextVar("mirrored_call", default=Fa
 
 _unsent_transform: Final[ContextVar[bool]] = ContextVar("unsent_transform", default=False)
 
+_during_call_scan: Final[ContextVar[bool]] = ContextVar("during_call_scan", default=False)
+
 _resent_on: Final[ContextVar[Callable[[Exception], bool] | None]] = ContextVar("resent_on", default=None)
 
 _nested_tool_call_failure: Final[ContextVar[bool]] = ContextVar("nested_tool_call_failure", default=False)
@@ -187,6 +189,20 @@ def unsent_transform() -> Generator[None]:
 
 def in_unsent_transform() -> bool:
     return _unsent_transform.get()
+
+
+@contextmanager
+def during_call_scan() -> Generator[None]:
+    """Scope a during_call hook's scans. It runs beside the call it scans, so a rewritten request never reaches it."""
+    token: Final = _during_call_scan.set(True)
+    try:
+        yield
+    finally:
+        _restore(_during_call_scan, token)
+
+
+def in_during_call_scan() -> bool:
+    return _during_call_scan.get()
 
 
 @contextmanager
