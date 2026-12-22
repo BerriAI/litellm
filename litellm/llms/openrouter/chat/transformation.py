@@ -9,21 +9,14 @@ Docs: https://openrouter.ai/docs/parameters
 from collections.abc import AsyncIterator, Iterator, Mapping
 from dataclasses import replace
 from enum import Enum
-from itertools import chain
 from typing import TYPE_CHECKING, Final, cast
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
 
 import litellm
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, finite_cost
+from litellm.litellm_core_utils.core_helpers import finite_cost
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, set_hidden_params
-from litellm.litellm_core_utils.reasoning_effort_capability import (
-    configured_reasoning_effort_rounding,
-    declared_reasoning_efforts,
-    declared_reasoning_efforts_for_map_key,
-)
-from litellm.litellm_core_utils.reasoning_effort_strength import nearest_declared_reasoning_effort
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget, with_class_defaults
 from litellm.secret_managers.main import get_secret_str
@@ -39,9 +32,6 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
-
-
-_MODEL_LIST: Final = TypeAdapter(tuple[object, ...], config=ConfigDict(hide_input_in_errors=True))
 
 
 _RESPONSE_CHOICES: Final = TypeAdapter(tuple[Mapping[str, object], ...], config=ConfigDict(hide_input_in_errors=True))
@@ -85,31 +75,12 @@ def openrouter_model_supports_cache_control(model: str) -> bool:
     return any(supported_model.value in model_lower for supported_model in CacheControlSupportedModels)
 
 
-def _declared_efforts(model: str) -> tuple[str, ...]:
-    lowered: Final = model.lower()
-    spellings: Final = (model, model.partition(":")[0], lowered, lowered.partition(":")[0])
-    keys: Final = tuple(f"openrouter/{name}" for name in spellings)
-    loaded: Final = (declared_reasoning_efforts_for_map_key(key) for key in keys)
-    bundled: Final = (
-        declared_reasoning_efforts(litellm.utils.get_bundled_model_cost_map().get(key, {})) for key in keys
+def _rejects_max_effort(e: httpx.HTTPStatusError) -> bool:
+    return (
+        e.response.status_code in (400, 422)
+        and "effort" in e.response.text.lower()
+        and _JSON_OBJECT.validate_json(e.request.content or b"{}").get("reasoning_effort") == "max"
     )
-    return next(filter(None, chain(loaded, bundled)), ())
-
-
-def _effort_routed_models_accept(model: str, optional_params: Mapping[str, object]) -> Mapping[str, object]:
-    requested: Final = optional_params.get("reasoning_effort")
-    extra_body: Final = as_str_mapping(optional_params.get("extra_body")) or {}
-    listed: Final = extra_body.get("models", optional_params.get("models"))
-    fallbacks: Final = _MODEL_LIST.validate_python(listed) if isinstance(listed, (list, tuple)) else ()
-    if not isinstance(requested, str) or (fallbacks and requested != "max"):
-        return {}
-    rounding: Final = configured_reasoning_effort_rounding()
-    efforts: Final = (
-        nearest_declared_reasoning_effort(requested, _declared_efforts(name), rounding)
-        for name in (model, *fallbacks)
-        if isinstance(name, str)
-    )
-    return {"reasoning_effort": next((effort for effort in efforts if effort != requested), requested)}
 
 
 class OpenrouterConfig(OpenAIGPTConfig):
@@ -334,8 +305,24 @@ class OpenrouterConfig(OpenAIGPTConfig):
             json_mode=json_mode,
         )
 
+    def should_retry_llm_api_inside_llm_translation_on_http_error(
+        self, e: httpx.HTTPStatusError, litellm_params: Mapping[str, object]
+    ) -> bool:
+        return _rejects_max_effort(e)
+
+    def get_http_error_retry_trigger(self, e: httpx.HTTPStatusError) -> str:
+        return "max_effort_lowered_to_xhigh"
+
+    @property
+    def max_retry_on_unprocessable_entity_error(self) -> int:
+        return 2
+
+    def transform_request_on_unprocessable_entity_error(
+        self, e: httpx.HTTPStatusError, request_data: Mapping[str, object]
+    ) -> dict[str, object]:  # mutable-ok: the base hook returns the request body as a dict
+        return {**request_data, "reasoning_effort": "xhigh"}
+
     def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
-        accepted_effort: Final = _effort_routed_models_accept(target.model, target.optional_params)
         return replace(
             target,
             api_base=target.api_base
@@ -353,9 +340,7 @@ class OpenrouterConfig(OpenAIGPTConfig):
                 **(target.headers or litellm.headers or {}),
             },
             optional_params=with_class_defaults(
-                {**target.optional_params, **accepted_effort},
-                type(self).get_config(),
-                merged_keys=frozenset({"extra_body"}),
+                target.optional_params, type(self).get_config(), merged_keys=frozenset({"extra_body"})
             ),
         )
 

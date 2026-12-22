@@ -16,11 +16,6 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.get_model_cost_map import (
-    GetModelCostMap,
-    ModelCostMapReloaded,
-    install_model_cost_map,
-)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
@@ -605,11 +600,18 @@ def test_openrouter_non_reasoning_models_support_reasoning_params():
     assert "thinking" in supported_params
 
 
-def _effort_sent_to_openrouter(model: str, requested: str, stream: bool, **params: object) -> object:
-    sent_bodies: Final[list[dict[str, object]]] = []
+_EFFORT_REJECTION: Final = "Unexpected reasoning effort {}. Supported types are xhigh (default), medium, and low."
 
+
+def _openrouter_replies(sent_efforts: list[object], rejected: tuple[str, ...], stream: bool, message: str, status: int):
     def respond(request: httpx.Request) -> httpx.Response:
-        sent_bodies.append(json.loads(request.content))
+        effort: Final = json.loads(request.content).get("reasoning_effort")
+        sent_efforts.append(effort)
+        if effort in rejected:
+            raw: Final = json.dumps({"error": {"message": message.format(effort)}})
+            return httpx.Response(
+                status, json={"error": {"message": "Provider returned error", "code": status, "metadata": {"raw": raw}}}
+            )
         if stream:
             return httpx.Response(200, text="data: [DONE]\n\n", headers={"content-type": "text/event-stream"})
         return httpx.Response(
@@ -618,85 +620,83 @@ def _effort_sent_to_openrouter(model: str, requested: str, stream: bool, **param
                 "id": "gen-1",
                 "object": "chat.completion",
                 "created": 1700000000,
-                "model": model,
+                "model": "z-ai/glm-5.4",
                 "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}],
             },
         )
 
-    litellm.completion(
-        model=f"openrouter/{model}",
-        messages=[{"role": "user", "content": "hi"}],
-        reasoning_effort=requested,
-        stream=stream,
-        api_key="<API_KEY>",
-        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond))),
-        **params,
-    )
-    (body,) = sent_bodies
-    return body["reasoning_effort"]
+    return httpx.MockTransport(respond)
 
 
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize(
-    ("model", "requested", "sent"),
-    [
-        ("z-ai/glm-5.4", "max", "max"),
-        ("z-ai/glm-5.4", "xhigh", "xhigh"),
-        ("elorian/glimpse", "max", "xhigh"),
-        ("elorian/glimpse:nitro", "max", "xhigh"),
-        ("elorian/glimpse-20261016", "max", "xhigh"),
-        ("Elorian/Glimpse", "max", "xhigh"),
-        ("ELORIAN/GLIMPSE:nitro", "max", "xhigh"),
-        ("elorian/glimpse", "high", "xhigh"),
-        ("elorian/glimpse", "medium", "medium"),
-        ("elorian/glimpse", "none", "none"),
-    ],
-)
-def test_openrouter_rounds_effort_only_for_a_model_whose_catalog_levels_leave_it_out(
-    model: str, requested: str, sent: str, stream: bool
-):
-    assert _effort_sent_to_openrouter(model, requested, stream) == sent
-
-
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("nested_in_extra_body", [False, True])
-@pytest.mark.parametrize(
-    ("model", "fallbacks", "requested", "sent"),
-    [
-        ("z-ai/glm-5.4", ["z-ai/glm-5.4", "elorian/glimpse"], "max", "xhigh"),
-        ("z-ai/glm-5.4", ["z-ai/glm-5.4", "openai/gpt-5"], "max", "max"),
-        ("z-ai/glm-5.4", ["z-ai/glm-5.4", "elorian/glimpse"], "high", "high"),
-        ("elorian/glimpse", ["elorian/glimpse", "z-ai/glm-5.4"], "high", "high"),
-        ("elorian/glimpse", ["elorian/glimpse", "z-ai/glm-5.4"], "minimal", "minimal"),
-    ],
-)
-def test_openrouter_changes_only_max_when_the_request_lists_fallback_models(
-    model: str, fallbacks: list[str], requested: str, sent: str, nested_in_extra_body: bool, stream: bool
-):
-    params: Final = {"extra_body": {"models": fallbacks}} if nested_in_extra_body else {"models": fallbacks}
-
-    assert _effort_sent_to_openrouter(model, requested, stream, **params) == sent
-
-
-def test_openrouter_sends_an_effort_set_in_extra_body_as_is():
-    extra_body: Final = {"reasoning_effort": "max", "models": ["elorian/glimpse"]}
-
-    assert _effort_sent_to_openrouter("z-ai/glm-5.4", "high", stream=False, extra_body=extra_body) == "max"
-
-
-def test_openrouter_follows_the_configured_rounding_direction(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(litellm, "reasoning_effort_rounding", "down")
-
-    assert _effort_sent_to_openrouter("elorian/glimpse", "high", stream=False) == "medium"
-
-
-def test_openrouter_lowers_max_when_the_hosted_cost_map_has_no_row_for_the_model():
-    catalog: Final = {
-        key: row for key, row in GetModelCostMap.load_local_model_cost_map().items() if "elorian/glimpse" not in key
+async def _efforts_sent_to_openrouter(
+    requested: str,
+    *,
+    use_async: bool = False,
+    stream: bool = False,
+    rejected: tuple[str, ...] = (),
+    message: str = _EFFORT_REJECTION,
+    status: int = 400,
+) -> list[object]:
+    sent_efforts: Final[list[object]] = []
+    transport: Final = _openrouter_replies(sent_efforts, rejected, stream, message, status)
+    params: Final = {
+        "model": "openrouter/z-ai/glm-5.4",
+        "messages": [{"role": "user", "content": "hi"}],
+        "reasoning_effort": requested,
+        "stream": stream,
+        "api_key": "<API_KEY>",
+        "num_retries": 0,
     }
-    assert isinstance(install_model_cost_map(json.dumps(catalog).encode()), ModelCostMapReloaded)
+    try:
+        if use_async:
+            async_client: Final = AsyncHTTPHandler()
+            async_client.client = httpx.AsyncClient(transport=transport)
+            await litellm.acompletion(**params, client=async_client)
+        else:
+            litellm.completion(**params, client=HTTPHandler(client=httpx.Client(transport=transport)))
+    except litellm.BadRequestError:
+        sent_efforts.append("raised")
+    return sent_efforts
 
-    assert _effort_sent_to_openrouter("elorian/glimpse", "max", stream=False) == "xhigh"
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("effort", ["max", "xhigh", "high", "medium", "low", "minimal", "none"])
+async def test_openrouter_sends_the_requested_reasoning_effort(effort: str, stream: bool, use_async: bool):
+    assert await _efforts_sent_to_openrouter(effort, stream=stream, use_async=use_async) == [effort]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("status", [400, 422])
+async def test_openrouter_retries_once_with_xhigh_when_the_model_rejects_max(
+    status: int, stream: bool, use_async: bool
+):
+    sent: Final = await _efforts_sent_to_openrouter(
+        "max", stream=stream, use_async=use_async, rejected=("max",), status=status
+    )
+
+    assert sent == ["max", "xhigh"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    ("requested", "rejected", "message", "sent"),
+    [
+        ("max", ("max", "xhigh"), _EFFORT_REJECTION, ["max", "xhigh", "raised"]),
+        ("high", ("high",), _EFFORT_REJECTION, ["high", "raised"]),
+        ("max", ("max",), "max_tokens is too large", ["max", "raised"]),
+    ],
+)
+async def test_openrouter_raises_a_rejection_that_lowering_max_cannot_fix(
+    requested: str, rejected: tuple[str, ...], message: str, sent: list[str], use_async: bool
+):
+    assert (
+        await _efforts_sent_to_openrouter(requested, rejected=rejected, message=message, use_async=use_async) == sent
+    )
 
 
 def test_openrouter_reasoning_effort_max_does_not_mutate_caller_dict():
