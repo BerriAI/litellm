@@ -1703,6 +1703,7 @@ async def get_global_spend_report(
                 prisma_client, sql_query, start_date_obj, end_date_obj, internal_user_id, team_filter, customer_filter
             )
             return db_response
+        # Beside the other one, a blank team or customer has always selected the spend that has none.
         elif team_id is not None and customer_id is not None:
             return await get_spend_by_team_and_customer(
                 start_date_obj, end_date_obj, team_id, customer_id, prisma_client
