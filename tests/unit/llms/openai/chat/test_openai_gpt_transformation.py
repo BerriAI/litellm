@@ -3035,12 +3035,14 @@ def _local_chat_completion() -> Response:
     )
 
 
-def _assistant_message_sent_for(respx_mock: respx.MockRouter, assistant_message: dict[str, object]) -> object:
+def _assistant_message_sent_for(
+    respx_mock: respx.MockRouter, assistant_message: dict[str, object], model: str = "openai/qwen3"
+) -> object:
     route: Final = respx_mock.post("http://llama.invalid/v1/chat/completions").mock(
         return_value=_local_chat_completion()
     )
     litellm.completion(
-        model="openai/qwen3",
+        model=model,
         api_base="http://llama.invalid/v1",
         api_key="none",
         messages=[_REPLAY_QUESTION, assistant_message, _REPLAY_FOLLOW_UP],
@@ -3079,6 +3081,112 @@ def test_a_reasoning_only_assistant_turn_reaches_the_server_with_empty_content(
     assert isinstance(sent, dict)
     assert sent["content"] == ""
     assert sent[reasoning_field] == assistant_message[reasoning_field]
+
+
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    ("model", "api_base", "expected_url"),
+    [
+        pytest.param("openai/gpt-4o", None, "https://api.openai.com/v1/chat/completions", id="openai-default"),
+        pytest.param(
+            "openai/gpt-4o",
+            "https://api.openai.com/v1",
+            "https://api.openai.com/v1/chat/completions",
+            id="openai-explicit-host",
+        ),
+        pytest.param(
+            "publicai/qwen3",
+            "http://llama.invalid/v1",
+            "http://llama.invalid/v1/chat/completions",
+            id="openai-like-provider",
+        ),
+        pytest.param(
+            "streamlake/qwen3",
+            "http://llama.invalid/v1",
+            "http://llama.invalid/v1/chat/completions",
+            id="openai-like-provider-that-keeps-cache-control",
+        ),
+    ],
+)
+def test_litellm_reply_fields_are_stripped_from_openai_chat_messages_while_preserving_reasoning_content(
+    respx_mock: respx.MockRouter,
+    model: str,
+    api_base: str | None,
+    expected_url: str,
+) -> None:
+    tool_calls: Final = [
+        {"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "a.py"}'}}
+    ]
+    route: Final = respx_mock.post(expected_url).mock(return_value=_local_chat_completion())
+    litellm.completion(
+        model=model,
+        api_base=api_base,
+        api_key="none",
+        messages=[
+            _REPLAY_QUESTION,
+            {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": _REPLAYED_REASONING,
+                "thinking_blocks": [{"type": "thinking", "thinking": _REPLAYED_REASONING, "signature": "sig-one"}],
+                "reasoning_items": [{"type": "reasoning", "id": "rs_1", "summary": []}],
+                "provider_specific_fields": {"citations": None, "thinking_blocks": None},
+                "tool_calls": [
+                    {
+                        **tool_calls[0],
+                        "index": 2,
+                        "caller": {"type": "direct"},
+                        "provider_specific_fields": {"thought_signature": "sig-two"},
+                    }
+                ],
+            },
+            _REPLAY_FOLLOW_UP,
+        ],
+    )
+    sent: Final = json.loads(route.calls[0].request.content)["messages"][1]
+
+    assert sent == {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": _REPLAYED_REASONING,
+        "tool_calls": tool_calls,
+    }
+
+
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize("model", ["openai/qwen3", "custom_openai/qwen3", "litellm_proxy/claude-sonnet-4-6"])
+def test_custom_api_base_preserves_litellm_reply_fields_for_proxy_forwarding(
+    respx_mock: respx.MockRouter, model: str
+) -> None:
+    blocks: Final = [{"type": "thinking", "thinking": _REPLAYED_REASONING, "signature": "sig-one"}]
+    tool_calls: Final = [
+        {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "read_file", "arguments": '{"path": "a.py"}'},
+            "index": 2,
+            "caller": {"type": "direct"},
+        }
+    ]
+    sent: Final = _assistant_message_sent_for(
+        respx_mock,
+        {
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": _REPLAYED_REASONING,
+            "thinking_blocks": blocks,
+            "tool_calls": tool_calls,
+        },
+        model,
+    )
+
+    assert sent == {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": _REPLAYED_REASONING,
+        "thinking_blocks": blocks,
+        "tool_calls": tool_calls,
+    }
 
 
 @pytest.mark.respx(assert_all_called=True)
