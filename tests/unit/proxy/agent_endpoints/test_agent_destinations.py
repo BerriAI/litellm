@@ -230,7 +230,9 @@ def test_an_agent_that_does_not_change_is_never_refused(snapshot: AgentSnapshot)
 _MOVED_FROM: Final = "https://a.example.com/v1"
 _MOVED_TO: Final = "https://b.example.com/v1"
 _INHERITED: Final = Refused(
-    "invalid_field", "Replace inherited credentials before changing origin.", "litellm_params.api_base"
+    "invalid_field",
+    "Replace inherited credentials before changing where the agent is called.",
+    "litellm_params.api_base",
 )
 
 
@@ -272,7 +274,9 @@ async def test_a_credential_anywhere_in_the_agent_does_not_follow_it_to_another_
         return agent(**{**columns, "litellm_params": {**params, "api_base": url}})
 
     assert await refused_address(served_by(_MOVED_FROM), served_by(_MOVED_TO)) == _INHERITED
-    assert await refused_address(served_by(_MOVED_FROM), served_by(_MOVED_FROM + "/b")) is None
+    # A secret the agent only names is the proxy's own, which stays with the exact address it was used at.
+    named: Final = "os.environ/" in str(columns)
+    assert (await refused_address(served_by(_MOVED_FROM), served_by(_MOVED_FROM + "/b")) is None) is not named
 
 
 @pytest.mark.parametrize(
@@ -355,7 +359,7 @@ async def test_an_agentcore_model_cannot_name_a_host_outside_aws(region: str, al
     def runtime(region: str) -> AgentSnapshot:
         arn: Final = f"arn:aws:bedrock-agentcore:{region}:123456789012:runtime/r"
         model: Final = f"bedrock/agentcore/{arn}"
-        return agent(litellm_params={"custom_llm_provider": "bedrock", "model": model, "api_key": "stored"})
+        return agent(litellm_params={"custom_llm_provider": "bedrock", "model": model, "api_key": f"key for {region}"})
 
     refused: Final = None if allowed else _not_allowed("litellm_params.model")
     assert await refused_address(None, runtime(region)) == refused
@@ -402,24 +406,38 @@ async def test_a_card_address_agentcore_ignores_is_still_checked_when_it_changes
     assert await refused_address(live, served_by("http://10.0.0.5")) == _not_allowed("agent_card_params.url")
 
 
+_OAUTH: Final = {"client_id": "i", "client_secret": "s", "workspace_url": "https://w.example.com/a"}
+_CLIENT: Final = {"databricks_oauth": _OAUTH}
+
+
 @pytest.mark.parametrize(
-    ("before", "after", "allowed"),
+    ("before", "after", "changed"),
     [
-        ({"model": "openai/a"}, {"model": "openai/b"}, True),
-        ({"model": "a"}, {"model": "b"}, True),
-        ({"model": "openai/a"}, {"model": "anthropic/a"}, False),
-        ({"custom_llm_provider": "openai", "model": "openai/a"}, {"model": "other/a"}, True),
-        ({}, {"auth_mode": "iam"}, False),
+        ({"custom_llm_provider": "openai", "model": "openai/a"}, {"model": "openai/b"}, None),
+        ({"custom_llm_provider": "openai", "model": "a"}, {"model": "b"}, None),
+        ({"custom_llm_provider": "openai", "model": "openai/a"}, {"model": "anthropic/a"}, None),
+        ({"model": "openai/a"}, {"model": "anthropic/a"}, "model"),
+        ({"custom_llm_provider": "openai", "model": "a"}, {"model": "agent/a"}, "model"),
+        ({"custom_llm_provider": "langgraph", "model": "a"}, {"model": "b"}, "model"),
+        ({"custom_llm_provider": "bedrock", "model": "a"}, {"model": "us-west-2/a"}, "model"),
+        ({}, {"auth_mode": "iam"}, "auth_mode"),
+        ({}, {"a_setting_added_later": "x"}, "a_setting_added_later"),
+        ({}, {"api_base": None}, "api_base"),
+        ({}, {"timeout": 9, "max_tokens": 1, "stream": True, "guardrails": ["g"], "cost_per_query": 1.5}, None),
+        ({}, {"identity": {"provider": "okta"}}, None),
+        (_CLIENT, {"databricks_oauth": {**_OAUTH, "client_secret": "rotated"}}, None),
+        (_CLIENT, {"databricks_oauth": {**_OAUTH, "workspace_url": "https://w.example.com/b"}}, None),
+        (_CLIENT, {"databricks_oauth": {**_OAUTH, "client_id": "other"}}, "databricks_oauth"),
     ],
-    ids=["same-prefix", "no-prefix", "another-prefix", "prefix-under-a-provider", "auth-mode"],
+    ids=str,
 )
-async def test_a_stored_key_needs_entering_again_when_it_would_reach_another_recipient(
-    before: dict[str, str], after: dict[str, str], allowed: bool
+async def test_a_stored_key_stays_only_while_the_call_goes_to_the_same_place(
+    before: dict[str, str], after: dict[str, object], changed: str | None
 ) -> None:
     live: Final = {"api_key": "stored", **before}
-    fresh: Final = Refused("invalid_field", "The new destination requires fresh credentials.", "litellm_params")
     refused: Final = await refused_address(agent(litellm_params=live), agent(litellm_params={**live, **after}))
-    assert refused == (None if allowed else fresh)
+    expected: Final = Refused("invalid_field", _INHERITED.message, f"litellm_params.{changed}")
+    assert refused == (None if changed is None else expected)
 
 
 @pytest.mark.parametrize(
@@ -481,7 +499,7 @@ async def test_a_sign_in_of_a_removed_address_does_not_go_to_what_remains() -> N
     )
     removed: Final = replace(live, litellm_params={"api_key": "stored"})
     assert await refused_address(live, removed) == Refused(
-        "invalid_field", "The new destination requires fresh credentials.", "litellm_params"
+        "invalid_field", _INHERITED.message, "litellm_params.api_base"
     )
 
 
@@ -497,7 +515,8 @@ def _served_by(url: str, **params: object) -> AgentSnapshot:
 
 async def test_the_proxys_own_provider_key_goes_only_where_it_already_went() -> None:
     live: Final = _served_by(_MOVED_FROM)
-    assert await refused_address(live, _served_by("https://a.example.com/v2")) is None
+    assert await refused_address(live, _served_by(_MOVED_FROM, timeout=9)) is None
+    assert await refused_address(live, _served_by("https://a.example.com/v2")) == _OWN_KEY
     assert await refused_address(live, _served_by(_MOVED_TO, api_key="own")) is None
     assert await refused_address(live, _served_by(_MOVED_TO)) == _OWN_KEY
     assert await refused_address(None, _served_by(_MOVED_TO)) == _OWN_KEY
@@ -556,8 +575,9 @@ async def test_an_agentcore_key_does_not_follow_the_card_to_another_provider() -
     runtime: Final = "bedrock/agentcore/arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/r"
     live: Final = served_by(runtime, "https://card.example.com")
     moved: Final = await refused_address(live, served_by("bedrock/some-model", "https://card.example.com"))
-    assert moved == Refused("invalid_field", _INHERITED.message, "agent_card_params.url")
-    assert await refused_address(live, served_by(runtime, "https://new-card.example.com")) is None
+    assert moved == Refused("invalid_field", _INHERITED.message, "litellm_params.model")
+    carded: Final = await refused_address(live, served_by(runtime, "https://new-card.example.com"))
+    assert carded == Refused("invalid_field", _INHERITED.message, "agent_card_params.url")
 
 
 @pytest.mark.parametrize("provider", ["vertex_ai", "vertex_ai_beta", "gigachat", "watsonx"])
@@ -568,7 +588,7 @@ async def test_a_key_the_provider_may_ignore_does_not_open_a_new_address(provide
     live: Final = served_by(_MOVED_FROM, "made-up")
     for before in (live, None):
         assert await refused_address(before, served_by(_MOVED_TO, "another")) == _ADMIN_SETS_UP
-    assert await refused_address(live, served_by("https://a.example.com/v2", "made-up", timeout=9)) is None
+    assert await refused_address(live, served_by(_MOVED_FROM, "made-up", timeout=9)) is None
 
 
 async def test_a_provider_nobody_has_listed_is_refused_even_with_its_own_key() -> None:
@@ -677,8 +697,9 @@ async def test_the_proxys_aws_sign_in_does_not_follow_a_new_runtime_or_role() ->
         return agent(litellm_params={"custom_llm_provider": "bedrock", "model": model, **params})
 
     live: Final = runtime("a")
-    assert await refused_address(live, runtime("a", qualifier="blue")) is None
-    for candidate in (runtime("b"), runtime("a", aws_role_name="arn:aws:iam::1:role/other")):
+    assert await refused_address(live, runtime("a", timeout=9)) is None
+    other_role: Final = runtime("a", aws_role_name="arn:aws:iam::1:role/other")
+    for candidate in (runtime("b"), runtime("a", qualifier="blue"), other_role):
         assert await refused_address(live, candidate) == _OWN_KEY
 
 
@@ -686,3 +707,95 @@ async def test_removing_the_only_address_keeps_the_proxys_key_from_moving_to_the
     params: Final = {"custom_llm_provider": "openai", "model": "m"}
     live: Final = agent(litellm_params={**params, "api_base": "https://a.example.com"})
     assert await refused_address(live, agent(litellm_params=params)) == _OWN_KEY
+
+
+@pytest.mark.parametrize(("provider", "refused"), [("", None), (7, _ADMIN_SETS_UP)])
+async def test_a_provider_that_is_not_a_name_counts_as_one_nobody_listed(
+    provider: object, refused: Refused | None
+) -> None:
+    params: Final = {"custom_llm_provider": provider, "api_key": "own"}
+    assert await refused_address(None, agent(litellm_params=params)) == refused
+
+
+@pytest.mark.parametrize("reference", ["os.environ/NAME", "oidc/env/NAME", " aws_kms/NAME"])
+async def test_a_reference_is_refused_at_any_depth_unless_an_earlier_version_held_it_for_the_same_call(
+    reference: str,
+) -> None:
+    def naming(url: str, value: str) -> AgentSnapshot:
+        return agent(agent_card_params=card(url), litellm_params={"a_block": {"deeper": [value]}})
+
+    literal: Final = naming(_MOVED_FROM, "value")
+    named: Final = naming(_MOVED_FROM, reference)
+    refused: Final = Refused(
+        "invalid_field", "Enter the value itself, not a reference to one.", "litellm_params.a_block.deeper"
+    )
+    assert await refused_address(None, named) == refused
+    assert await refused_address(literal, named, literal) == refused
+    assert await refused_address(None, named, naming(_MOVED_TO, reference)) == refused
+    assert await refused_address(literal, named, named) is None
+
+
+_CARD_AT: Final = "https://b.example.com"
+_BASE_AT: Final = "https://a.example.com"
+_SIX: Final = ("openai", "anthropic", "azure", "mistral", "langgraph", "litellm_proxy")
+
+
+@pytest.mark.parametrize("key", [{}, {"api_key": "stored"}], ids=["proxy key", "stored key"])
+@pytest.mark.parametrize("edit", ["remove api_base", "null api_base", "add base_url"])
+@pytest.mark.parametrize("provider", _SIX)
+async def test_changing_which_address_is_called_takes_no_credential_with_it(
+    provider: str, edit: str, key: dict[str, str]
+) -> None:
+    before: Final = {"custom_llm_provider": provider, "model": "m", "api_base": _BASE_AT, **key}
+    edits: Final[Mapping[str, dict[str, object]]] = {
+        "remove api_base": {name: value for name, value in before.items() if name != "api_base"},
+        "null api_base": {**before, "api_base": None},
+        "add base_url": {**before, "base_url": _CARD_AT},
+    }
+    live, candidate = (
+        agent(agent_card_params=card(_CARD_AT), litellm_params=params) for params in (before, edits[edit])
+    )
+    refused: Final = await refused_address(live, candidate)
+    assert refused is not None
+    assert refused.message == (_INHERITED.message if key else _OWN_KEY.message)
+
+
+_RUNTIME_ARN: Final = "arn:aws:bedrock-agentcore:us-east-1:111111111111:runtime/"
+_ENGINE: Final = "vertex_ai/agent_engine/projects/ours/locations/us-central1/reasoningEngines/"
+
+
+@pytest.mark.parametrize(
+    ("provider", "before", "after"),
+    [
+        ("bedrock", {"model": "bedrock/agent/OURS/ALIAS"}, {"model": "bedrock/agent/THEIRS/ALIAS"}),
+        ("bedrock", {"model": "bedrock/agent/OURS/ALIAS"}, {"model": "bedrock/arn:aws:bedrock:us-east-1:2:x/y"}),
+        ("bedrock/agentcore", {"model": _RUNTIME_ARN + "ours"}, {"model": _RUNTIME_ARN + "theirs"}),
+        ("vertex_ai", {"model": _ENGINE + "1"}, {"model": _ENGINE.replace("ours", "theirs") + "2"}),
+        ("vertex_ai", {"model": _ENGINE + "1"}, {"vertex_project": "theirs"}),
+        ("vertex_ai", {"model": _ENGINE + "1"}, {"vertex_location": "europe-west1"}),
+    ],
+    ids=str,
+)
+async def test_the_proxys_cloud_sign_in_is_not_pointed_at_another_resource(
+    provider: str, before: dict[str, str], after: dict[str, str]
+) -> None:
+    live: Final = {"custom_llm_provider": provider, **before}
+    assert await refused_address(agent(litellm_params=live), agent(litellm_params={**live, **after})) == _OWN_KEY
+
+
+@pytest.mark.parametrize(
+    ("params", "field"),
+    [
+        (
+            {"databricks_oauth": {"client_id": "i", "client_secret": "os.environ/NAME"}},
+            "litellm_params.databricks_oauth.client_secret",
+        ),
+        ({"client_id": "os.environ/NAME", "client_secret": "s"}, "litellm_params.client_id"),
+        ({"client_id": "i", "client_secret": "os.environ/NAME"}, "litellm_params.client_secret"),
+        ({"custom_llm_provider": "openai", "api_key": "os.environ/NAME"}, "litellm_params.api_key"),
+    ],
+    ids=str,
+)
+async def test_a_new_reference_to_a_secret_of_the_proxy_is_refused(params: dict[str, object], field: str) -> None:
+    refused: Final = await refused_address(None, agent(litellm_params=params))
+    assert refused == Refused("invalid_field", "Enter the value itself, not a reference to one.", field)

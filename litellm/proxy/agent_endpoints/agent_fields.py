@@ -53,6 +53,8 @@ CARD_FIELDS: Final = frozenset(AgentCard.__annotations__) | {"supportedInterface
 PROXY_CARD_FIELDS: Final = frozenset(("supportedInterfaces", "securitySchemes", "security"))
 _HIDDEN_KINDS: Final = frozenset(("secret", "headers", "values"))
 ADMIN_PARAMS: Final = frozenset(("is_public", "make_public"))
+# The proxy resolves these against its own environment and secret store.
+SECRET_REFERENCES: Final = ("os.environ/", "oidc/", "aws_kms/")
 # The two objects are listed because one that is empty is shown as itself. What is inside them has its own rules.
 _PUBLIC_COLUMNS: Final = frozenset(
     "agent_name agent_card_params litellm_params extra_headers enabled execution_mode tpm_limit rpm_limit "
