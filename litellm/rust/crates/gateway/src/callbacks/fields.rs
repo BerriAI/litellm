@@ -348,6 +348,7 @@ fn spend_log_input(entries: &CallState) -> Option<Value> {
         start: entries.start(),
         end: entries.end()?,
         provider: provider.as_deref(),
+        requester_ip_address: &entries.request_facts.requester_ip_address,
         user_agent: entries.user_agent.as_deref(),
         deployment_tags: &deployment_tags,
         call: entries.served_call()?,
@@ -518,6 +519,8 @@ pub fn write(entries: &mut CallState, op: PatchOp) -> Result<(), Unwritable> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use futures_util::FutureExt;
     use litellm_callbacks::{RenderOptions, typed};
     use litellm_config::LitellmRole;
@@ -529,6 +532,8 @@ mod tests {
         Charge, ServedCall,
         record::{self, CallFailure, CallRecord},
     };
+    use litellm_redaction::TokenRedactor;
+    use litellm_spend_log_row::{RowConfig, RowInput, SpendLogRowBuilder};
     use rstest::rstest;
     use serde_json::json;
 
@@ -767,6 +772,34 @@ mod tests {
         });
         let read = input.fields.raw(Field::SpendLogInput).unwrap();
         assert_eq!(read.and_then(|input| input["kind"].as_str()), kind);
+    }
+
+    #[rstest]
+    fn a_served_calls_row_names_the_address_its_request_came_from() {
+        let input = on_a_call(|entries| {
+            entries.release();
+            entries.request_facts.requester_ip_address = "203.0.113.9".to_owned();
+            entries.serve(served(Some("msg_1")));
+            input(
+                entries,
+                Hook::AttemptEnded,
+                FieldSet::of(&[Field::SpendLogInput]),
+                None,
+            )
+        });
+        let mut document =
+            input.fields.raw(Field::SpendLogInput).unwrap().unwrap()["row"]["row"].clone();
+        document["request_id"] = json!("msg_1");
+        let row = SpendLogRowBuilder::new(
+            RowConfig::default(),
+            Arc::new(TokenRedactor::new(0, vec![])),
+        )
+        .build_row(
+            &RowInput::from_value(&litellm_python_compat::json::from_json(document)).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(row.requester_ip_address.as_deref(), Some("203.0.113.9"));
     }
 
     #[rstest]
