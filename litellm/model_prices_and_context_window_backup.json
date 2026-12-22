@@ -153106,6 +153106,7 @@
         "supported_output_modalities": [
             "text"
         ],
+        "supports_audio_input": false,
         "supports_computer_use": true,
         "supports_function_calling": true,
         "supports_max_reasoning_effort": false,
@@ -153119,6 +153120,7 @@
         "supports_response_schema": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
+        "supports_video_input": false,
         "supports_vision": true,
         "supports_web_search": true,
         "supports_xhigh_reasoning_effort": true
@@ -153153,6 +153155,7 @@
         "supported_output_modalities": [
             "text"
         ],
+        "supports_audio_input": false,
         "supports_computer_use": true,
         "supports_function_calling": true,
         "supports_max_reasoning_effort": false,
@@ -153166,6 +153169,7 @@
         "supports_response_schema": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
+        "supports_video_input": false,
         "supports_vision": true,
         "supports_web_search": true,
         "supports_xhigh_reasoning_effort": true
@@ -153200,6 +153204,7 @@
         "supported_output_modalities": [
             "text"
         ],
+        "supports_audio_input": false,
         "supports_computer_use": true,
         "supports_function_calling": true,
         "supports_max_reasoning_effort": false,
@@ -153213,6 +153218,7 @@
         "supports_response_schema": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
+        "supports_video_input": false,
         "supports_vision": true,
         "supports_web_search": true,
         "supports_xhigh_reasoning_effort": true
@@ -153247,6 +153253,7 @@
         "supported_output_modalities": [
             "text"
         ],
+        "supports_audio_input": false,
         "supports_computer_use": true,
         "supports_function_calling": true,
         "supports_max_reasoning_effort": false,
@@ -153260,6 +153267,7 @@
         "supports_response_schema": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
+        "supports_video_input": false,
         "supports_vision": true,
         "supports_web_search": true,
         "supports_xhigh_reasoning_effort": true
