@@ -14,7 +14,6 @@ from typing import Final, cast  # noqa: TID251  # narrows untyped credential val
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.clientside_credential_handler import clientside_credential_keys
-from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.models.credentials import ResolvedCredentialItem
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
 from litellm.proxy.utils import PrismaClient
@@ -109,18 +108,11 @@ def _read_secret(credential_name: str, reference: str) -> str | None:
     return secret
 
 
-def _last_read_secret(credential_name: str, key: str, reference: str) -> object:
-    """The secret the last load read for ``reference``, or the reference itself when none did."""
-    loaded: Final = CredentialAccessor.find_credential(credential_name)
-    if isinstance(loaded, ResolvedCredentialItem) and loaded.references.get(key) == reference:
-        return loaded.credential_values.get(key, reference)
-    return reference
-
-
 def resolved_credential(credential: CredentialItem) -> CredentialItem:
     """``credential`` with each ``os.environ/`` reference in its values read through ``get_secret``.
 
-    A reference that cannot be read keeps the secret the last load read for it, else stays as written.
+    A reference that cannot be read stays as written, so a secret removed from the manager stops being sent once the
+    manager's cache drops it.
     """
     written: Final = credential.written_values
     references: Final = MappingProxyType(
@@ -136,10 +128,7 @@ def resolved_credential(credential: CredentialItem) -> CredentialItem:
         credential_values=MappingProxyType(  # pyright: ignore[reportArgumentType]  # pydantic copies it into a dict
             {
                 **written,
-                **{
-                    key: _read_secret(name, reference) or _last_read_secret(name, key, reference)
-                    for key, reference in references.items()
-                },
+                **{key: _read_secret(name, reference) or reference for key, reference in references.items()},
             }
         ),
         source=credential.source,

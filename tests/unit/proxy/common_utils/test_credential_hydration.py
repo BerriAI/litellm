@@ -102,13 +102,9 @@ def test_a_reference_is_read_while_a_secret_pointer_and_plain_values_stay_as_wri
     )
 
 
-@pytest.mark.parametrize(
-    "last_reference, expected",
-    [(None, _REFERENCE), (_REFERENCE, "secret-last-read"), ("os.environ/ANOTHER_KEY", _REFERENCE)],
-    ids=["never-read", "read-before", "another-reference-read-before"],
-)
-def test_an_unreadable_reference_keeps_the_secret_last_read_for_it_else_the_reference(
-    monkeypatch: pytest.MonkeyPatch, last_reference: str | None, expected: str
+@pytest.mark.parametrize("last_reference", [None, _REFERENCE], ids=["never-read", "read-before"])
+def test_an_unreadable_reference_stays_as_written_even_when_an_earlier_load_read_it(
+    monkeypatch: pytest.MonkeyPatch, last_reference: str | None
 ) -> None:
     monkeypatch.delenv(_REFERENCE_ENV, raising=False)
     loaded: Final = (
@@ -125,7 +121,7 @@ def test_an_unreadable_reference_keeps_the_secret_last_read_for_it_else_the_refe
     )
     monkeypatch.setattr(litellm, "credential_list", loaded)
 
-    assert resolved_credential(_stored({"api_key": _REFERENCE})).credential_values == {"api_key": expected}
+    assert resolved_credential(_stored({"api_key": _REFERENCE})).credential_values == {"api_key": _REFERENCE}
 
 
 @pytest.mark.asyncio

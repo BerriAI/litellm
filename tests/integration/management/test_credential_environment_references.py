@@ -24,7 +24,6 @@ from integration._support.client import (
     JSON_OBJECT,
     Gateway,
     Scenario,
-    eventually,
     gateway_from_environment,
     held,
     list_value,
@@ -47,7 +46,8 @@ _SECRET_KEY: Final = "CREDENTIAL_REF_AWS_SECRET_ACCESS_KEY"
 _REGION: Final = "CREDENTIAL_REF_AWS_REGION"
 _BEARER: Final = "CREDENTIAL_REF_PROVIDER_KEY"
 _UNHOSTED: Final = "CREDENTIAL_REF_UNHOSTED_KEY"
-_HOSTED: Final = (_ACCESS_KEY, _SECRET_KEY, _REGION, _BEARER)
+_REMOVABLE: Final = "CREDENTIAL_REF_REMOVABLE_KEY"
+_HOSTED: Final = (_ACCESS_KEY, _SECRET_KEY, _REGION, _BEARER, _REMOVABLE)
 _BEDROCK_MODEL: Final = "us.anthropic.claude-sonnet-5-5"
 
 
@@ -367,17 +367,35 @@ def test_editing_a_credential_keeps_the_stored_reference_following_vault(rig: _R
         assert rig.settles_on(model, (200, f"{rig.vault.secrets[_ACCESS_KEY]} ap-south-1"))
 
 
-def test_a_vault_outage_keeps_the_last_secret_in_use_until_vault_is_back(rig: _Rig) -> None:
+def _removable_model(rig: _Rig, scenario: Scenario) -> str:
+    rig.vault.secrets[_REMOVABLE] = rig.vault.secrets[_BEARER]
+    model: Final = _openai_model(
+        rig, scenario, _credential(rig, scenario, {"api_key": _reference(_REMOVABLE)}, "openai")
+    )
+    assert rig.settles_on(model, (200, rig.vault.secrets[_BEARER]))
+    return model
+
+
+def test_a_secret_removed_from_vault_stops_being_sent_until_vault_holds_one_again(rig: _Rig) -> None:
     with rig.proxy.scenario() as scenario:
-        model: Final = _bedrock_model(rig, scenario, _aws_credential(rig, scenario))
-        assert rig.settles_on(model, (200, rig.aws_credential()))
+        model: Final = _removable_model(rig, scenario)
+
+        rig.vault.secrets.pop(_REMOVABLE)
+        assert rig.settles_on(model, (401, _reference(_REMOVABLE)))
+
+        rig.vault.secrets[_REMOVABLE] = rig.vault.secrets[_BEARER]
+        assert rig.settles_on(model, (200, rig.vault.secrets[_BEARER]))
+
+
+def test_a_vault_outage_stops_the_secret_being_sent_until_vault_is_back(rig: _Rig) -> None:
+    with rig.proxy.scenario() as scenario:
+        model: Final = _removable_model(rig, scenario)
 
         with rig.vault.sealed():
-            eventually(lambda: rig.vault.unanswered.count(_SECRET_KEY), lambda reads: reads >= 4, seconds=30)
-            assert rig.settles_on(model, (200, rig.aws_credential()))
+            assert rig.settles_on(model, (401, _reference(_REMOVABLE)))
+            assert _REMOVABLE in rig.vault.unanswered
 
-        rig.vault.rotate_aws_keys()
-        assert rig.settles_on(model, (200, rig.aws_credential()))
+        assert rig.settles_on(model, (200, rig.vault.secrets[_BEARER]))
 
 
 def test_only_a_proxy_admin_can_write_a_reference(rig: _Rig) -> None:
