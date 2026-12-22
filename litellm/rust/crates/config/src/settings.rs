@@ -452,8 +452,7 @@ pub struct LiteLlmSettings {
     pub drop_params: Option<bool>,
     #[serde_as(as = "LaxBool")]
     pub include_cost_in_streaming_usage: Option<bool>,
-    #[serde_as(as = "LaxBool")]
-    pub modify_params: Option<bool>,
+    pub modify_params: Option<IsTrueFlag>,
     #[serde_as(as = "LaxBool")]
     pub enable_anthropic_prompt_caching: Option<bool>,
     /// `bool(value)`, as Python's `litellm.reasoning_auto_summary or ...` reads the setting.
@@ -851,9 +850,9 @@ mod tests {
         #[case] expected: Option<bool>,
     ) {
         let settings: LiteLlmSettings =
-            serde_json::from_value(serde_json::json!({"modify_params": written})).unwrap();
+            serde_json::from_value(serde_json::json!({"drop_params": written})).unwrap();
 
-        assert_eq!(settings.modify_params, expected);
+        assert_eq!(settings.drop_params, expected);
     }
 
     #[test]
