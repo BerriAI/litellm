@@ -27,7 +27,6 @@ pub(in crate::admit) fn fields(_: &Admit, fields: &Map<String, Value>) -> Option
             !fields.get("model").is_some_and(Value::is_string),
         ),
         ("unread_key", fields.keys().any(|key| !is_read(key))),
-        ("cache_control", sent("cache_control").is_some()),
         ("thread", sent("thread").is_some()),
         (
             "skills",
@@ -95,6 +94,7 @@ mod tests {
     #[case::a_tool_the_provider_runs(
         r#","tools":[{"name":"get_weather","input_schema":{"type":"object"}},{"type":"web_search_20250305","name":"web_search"}]"#
     )]
+    #[case::automatic_caching(r#","cache_control":{"type":"ephemeral","ttl":"1h"}"#)]
     #[case::a_container_by_id(r#","container":"container_1""#)]
     #[case::safeguards_the_provider_answers(
         r#","safeguards":[{"type":"dangerous_tool_use","classifier_context":{"v":1}}]"#
@@ -109,7 +109,6 @@ mod tests {
 
     #[rstest]
     #[case::an_unknown_param(r#","not_a_param":1"#, "unread_key")]
-    #[case::cache_control(r#","cache_control":{"type":"ephemeral"}"#, "cache_control")]
     #[case::thread(r#","thread":{"type":"create"}"#, "thread")]
     #[case::skills(
         r#","container":{"skills":[{"skill_id":"litellm_skill_1"}]}"#,

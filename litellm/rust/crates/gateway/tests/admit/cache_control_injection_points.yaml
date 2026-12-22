@@ -121,9 +121,12 @@ requests:
     reason: body
     over: unread_key
 
-  - name: automatic caching the request asks for
+  - name: automatic caching the request asks for, beside points
     headers: {authorization: Bearer gateway-key}
     body: {model: system-and-last-message, max_tokens: 16, messages: [], cache_control: {type: ephemeral}}
-    expect: python
-    reason: body
-    over: cache_control
+    expect: rust
+
+  - name: automatic caching the request asks for alone
+    headers: {authorization: Bearer gateway-key}
+    body: {model: no-points, max_tokens: 16, messages: [], cache_control: {type: ephemeral, ttl: 1h}}
+    expect: rust
