@@ -1311,12 +1311,14 @@ class _UploadTargetRecorder(CustomLogger):
         ({}, {"target_model_names": "my-vllm"}),
         ({}, {"model": "my-vllm"}),
         ({"x-litellm-model": "my-vllm"}, {}),
+        ({}, {"model": "gemini-2.0-flash", "target_model_names": "my-vllm", "target_storage": "azure_storage"}),
     ],
-    ids=["target_model_names form field", "model form field", "x-litellm-model header"],
+    ids=["target_model_names form field", "model form field", "x-litellm-model header", "explicit target_storage"],
 )
 def test_upload_pre_call_hook_sees_the_model_the_upload_targets(
     batch_upload_seams, monkeypatch: pytest.MonkeyPatch, headers: dict[str, str], form: dict[str, str]
 ):
+    stored, _, _ = batch_upload_seams
     recorder = _UploadTargetRecorder()
     monkeypatch.setattr(litellm, "callbacks", [recorder])
 
@@ -1324,6 +1326,7 @@ def test_upload_pre_call_hook_sees_the_model_the_upload_targets(
 
     assert response.status_code == 200, response.text
     assert recorder.seen == [(None, ("my-vllm",))]
+    assert tuple(stored.call_args.kwargs["target_model_names"]) == ("my-vllm",)
 
 
 def test_upload_pre_call_hook_target_models_stay_out_of_the_provider_upload(

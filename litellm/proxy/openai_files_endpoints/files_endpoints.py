@@ -919,7 +919,11 @@ async def create_file(
         data["litellm_call_id"] = litellm_call_id
         data["purpose"] = purpose
         data["file"] = uploaded_file_info
-        data["target_model_names"] = (model_param,) if model_param is not None else tuple(target_model_names_list)
+        data["target_model_names"] = (
+            (model_param,)
+            if model_param is not None and target_storage == "default"
+            else tuple(target_model_names_list)
+        )
         hooked_data: Final = await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict,
             data=data,
