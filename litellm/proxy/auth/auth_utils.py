@@ -7,7 +7,7 @@ from collections.abc import Callable, Collection, Generator, Iterator, Mapping, 
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cache, lru_cache, partial
-from ipaddress import IPv4Network, IPv6Address, IPv6Network, ip_address, ip_network
+from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address, ip_network
 from itertools import accumulate, chain, repeat
 from logging import Logger
 from types import MappingProxyType
@@ -232,6 +232,21 @@ def parse_key_ip_network(entry: str) -> IPv4Network | IPv6Network:
     return network
 
 
+def _parse_client_address(client_ip: str | None) -> IPv4Address | IPv6Address:
+    address: Final = ip_address(client_ip or "")
+    mapped: Final = address.ipv4_mapped if isinstance(address, IPv6Address) else None
+    return mapped if mapped is not None else address
+
+
+def _is_address_in_entry(client_address: IPv4Address | IPv6Address, entry: object) -> bool:
+    if not isinstance(entry, str) or "%" in entry:
+        return False
+    try:
+        return client_address in parse_key_ip_network(entry)
+    except ValueError:
+        return False
+
+
 def enforce_key_ip_allowlist(
     allowed_ips: Sequence[str] | None,
     request: Request,
@@ -242,9 +257,7 @@ def enforce_key_ip_allowlist(
 
     client_ip: Final = get_request_ip_address(request, use_x_forwarded_for)
     try:
-        address: Final = ip_address(client_ip or "")
-        mapped: Final = address.ipv4_mapped if isinstance(address, IPv6Address) else None
-        client_address: Final = mapped if mapped is not None else address
+        client_address: Final = _parse_client_address(client_ip)
         networks: Final = tuple(parse_key_ip_network(entry) for entry in allowed_ips)
         if any(client_address in network for network in networks):
             return
@@ -276,11 +289,15 @@ def _check_valid_ip(
     # if general_settings.get("use_x_forwarded_for") is True then use x-forwarded-for
     client_ip: Final = get_request_ip_address(request=request, use_x_forwarded_for=use_x_forwarded_for)
 
-    # Check if IP address is allowed
-    if client_ip not in allowed_ips:
+    if client_ip in allowed_ips:
+        return True, client_ip
+    try:
+        client_address: Final = _parse_client_address(client_ip)
+    except ValueError:
         return False, client_ip
-
-    return True, client_ip
+    if isinstance(client_address, IPv6Address) and client_address.scope_id is not None:
+        return False, client_ip
+    return any(_is_address_in_entry(client_address, entry) for entry in allowed_ips), client_ip
 
 
 def check_complete_credentials(request_body: dict) -> bool:
