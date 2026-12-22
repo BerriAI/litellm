@@ -69,12 +69,12 @@ _LONG_SCAN_CHARS: Final = 50_000
 _REQUEST_TEXT_FIELDS: Final = ("messages", "input", "prompt", "system", "instructions")
 
 
-def _text_chars(value: object) -> int:
+def _text_chars(value: JsonValue) -> int:
     if isinstance(value, str):
         return len(value)
-    if isinstance(value, Mapping):
+    if isinstance(value, dict):
         return sum(map(_text_chars, value.values()))
-    if isinstance(value, (list, tuple)):
+    if isinstance(value, list):
         return sum(map(_text_chars, value))
     return 0
 
@@ -860,7 +860,9 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
         inspected: Final = (
             redact()
             if self.run_in_parallel
-            else await _run_scan(redact, text_chars=sum(_text_chars(data.get(field)) for field in _REQUEST_TEXT_FIELDS))
+            else await _run_scan(
+                redact, text_chars=sum(_text_chars(data[field]) for field in _REQUEST_TEXT_FIELDS if field in data)
+            )
         )
 
         if inspected == 0:
