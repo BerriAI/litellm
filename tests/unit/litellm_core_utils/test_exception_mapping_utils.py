@@ -292,6 +292,48 @@ def test_azure_image_rejection_with_content_filter_details_keeps_them_when_it_is
     assert (caught.value.provider_specific_fields or {}).get("inner_error") == upstream_error["inner_error"]
 
 
+# Event shape from a live Azure OpenAI gpt-image-1-mini streamed edit (api-version 2025-04-01-preview) on 2026-12-22
+_AZURE_STREAMED_MODERATION_BLOCKED: Final = {
+    "type": "error",
+    "error": {
+        "type": "image_generation_user_error",
+        "code": "moderation_blocked",
+        "message": "Your request was rejected by the safety system. If you believe this is an error, contact us "
+        "at Azure support ticket and include the request ID 00000000-0000-4000-8000-000000000000. "
+        "safety_violations=[sexual].",
+        "param": None,
+    },
+    "sequence_number": 0,
+}
+
+
+def test_azure_streamed_image_edit_blocked_by_moderation_is_a_content_policy_violation(
+    provider_upstream: respx.MockRouter,
+) -> None:
+    upstream: Final = provider_upstream.route().mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=f"event: error\ndata: {json.dumps(_AZURE_STREAMED_MODERATION_BLOCKED)}\n\n".encode(),
+        )
+    )
+    with pytest.raises(litellm.ContentPolicyViolationError) as caught:
+        list(
+            litellm.image_edit(
+                model="azure/gpt-image-2",
+                prompt="a cat",
+                image=io.BytesIO(_REFERENCE_PNG),
+                api_base=_AZURE_API_BASE,
+                api_key="azure-test-key",
+                api_version=_AZURE_API_VERSION,
+                stream=True,
+            )
+        )
+    assert upstream.called
+    assert caught.value.status_code == 400
+    assert caught.value.llm_provider == "azure"
+
+
 @pytest.mark.parametrize(
     ("upstream_message", "expected"),
     [
