@@ -28,6 +28,7 @@ from litellm.proxy._types import ProxyException
 from litellm.proxy.common_utils.http_parsing_utils import (
     _safe_get_request_parsed_body,
     coerce_numeric_form_fields,
+    decode_form_fallbacks,
     convert_upload_files_to_file_data,
     get_form_data,
     get_request_body,
@@ -1573,6 +1574,35 @@ class TestCoerceNumericFormFields:
             numeric_fields=self.numeric_fields,
         )
         assert result == {"n": 3, "temperature": None, "image": buffer}
+
+
+class TestFormRoutingNumericFields:
+    def test_numeric_routing_fields_are_parsed_as_numbers(self):
+        assert decode_form_fallbacks(
+            {
+                "model": "sample",
+                "num_retries": "1",
+                "max_fallbacks": "2",
+                "cooldown_time": "0",
+                "timeout": "30.5",
+                "prompt": "1",
+            }
+        ) == {
+            "model": "sample",
+            "num_retries": 1,
+            "max_fallbacks": 2,
+            "cooldown_time": 0.0,
+            "timeout": 30.5,
+            "prompt": "1",
+        }
+
+    @pytest.mark.parametrize("field", ["num_retries", "max_fallbacks", "cooldown_time", "timeout"])
+    def test_a_non_numeric_routing_field_is_a_field_specific_400(self, field: str):
+        with pytest.raises(ProxyException) as raised:
+            decode_form_fallbacks({field: "soon"})
+
+        assert raised.value.code == "400"
+        assert raised.value.param == field
 
 
 @pytest.mark.parametrize(

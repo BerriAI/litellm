@@ -65,6 +65,9 @@ _FORM_FALLBACK_FIELDS: Final[frozenset[str]] = frozenset(
     {"fallbacks", "context_window_fallbacks", "content_policy_fallbacks"}
 )
 _FORM_FALLBACK_LIST: Final = TypeAdapter(list[object])
+_FORM_ROUTING_NUMERIC_FIELDS: Final[Mapping[str, type[int] | type[float]]] = MappingProxyType(
+    {"num_retries": int, "max_fallbacks": int, "cooldown_time": float, "timeout": float}
+)
 _URL_MODEL_DISPATCH_MARKER: Final = "__litellm_url_model_dispatch__"
 
 
@@ -618,9 +621,34 @@ def parse_form_fallbacks(raw_fallbacks: str) -> Sequence[object] | str:
         return raw_fallbacks
 
 
+def parse_form_routing_number(field: str, raw_value: str) -> int | float:
+    """A numeric routing field from a form body, parsed as the number it names.
+
+    Form fields always arrive as strings, and the router reads these fields as
+    numbers, so a string left in place fails inside routing instead of at the
+    request boundary. A value that is not a number is a field-specific 400.
+    """
+    scalar: Final = _FORM_ROUTING_NUMERIC_FIELDS[field]
+    try:
+        return scalar(raw_value)
+    except ValueError:
+        raise ProxyException(
+            message=f"Invalid form payload: {field} must be a number",
+            type="invalid_request_error",
+            param=field,
+            code=status.HTTP_400_BAD_REQUEST,
+        ) from None
+
+
 def decode_form_fallbacks(form: Mapping[str, object]) -> Mapping[str, object]:
     return {
-        field: parse_form_fallbacks(value) if field in _FORM_FALLBACK_FIELDS and isinstance(value, str) else value
+        field: (
+            parse_form_fallbacks(value)
+            if field in _FORM_FALLBACK_FIELDS and isinstance(value, str)
+            else parse_form_routing_number(field, value)
+            if field in _FORM_ROUTING_NUMERIC_FIELDS and isinstance(value, str)
+            else value
+        )
         for field, value in form.items()
     }
 
@@ -632,6 +660,8 @@ def _parse_form_field(field: str, value: object) -> object:
         return parse_form_metadata(value)
     if field in _FORM_FALLBACK_FIELDS:
         return parse_form_fallbacks(value)
+    if field in _FORM_ROUTING_NUMERIC_FIELDS:
+        return parse_form_routing_number(field, value)
     return value
 
 
