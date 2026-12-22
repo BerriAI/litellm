@@ -1080,7 +1080,16 @@ _REDACTED_RERANK_REQUEST_FIELDS: Final = (
 )
 _NESTED_REQUEST_FIELDS: Final = ("extra_body", "additional_args", "complete_input_dict")
 _PROVIDER_REQUEST_FIELDS_KEPT_FOR_NO_LOG: Final = ("model", "tools", "toolConfig", "tool_choice")
-_HIDDEN_PARAMS_KEPT_FOR_NO_LOG: Final = frozenset(StandardLoggingHiddenParams.__annotations__)
+_HIDDEN_PARAMS_KEPT_FOR_NO_LOG: Final = frozenset(
+    (
+        *StandardLoggingHiddenParams.__annotations__,
+        "custom_llm_provider",
+        "provider_response_model",
+        "litellm_call_id",
+        "_response_ms",
+        "callback_duration_ms",
+    )
+)
 _RAW_PROVIDER_PAYLOAD_HIDDEN_PARAMS: Final = ("original_response", "scaledown_response", "provider_native_response")
 _REQUEST_BODY_FIELDS_REDACTED_FOR_NO_LOG: Final = ("document", "contents", "systemInstruction", "system_instruction")
 

@@ -2097,6 +2097,11 @@ _HIDDEN_PARAMS: Final = MappingProxyType(
     {
         "model_id": "deployment",
         "response_cost": 0.25,
+        "custom_llm_provider": "openai",
+        "provider_response_model": "gpt-4o-2024-08-06",
+        "litellm_call_id": "call-1",
+        "_response_ms": 812.5,
+        "callback_duration_ms": 0.0,
         "region_name": None,
         "original_response": _RAW_RESPONSE,
         "scaledown_response": {"summary": "secret answer"},

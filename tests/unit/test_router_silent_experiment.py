@@ -1733,6 +1733,66 @@ async def test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("respx_provider_transport")
+@pytest.mark.parametrize("surface", ["responses", "messages"])
+async def test_the_shadow_of_a_no_log_request_that_redact_mode_logs_keeps_the_callback_disable_header(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    recording_logger: _RecordingLogger,
+    surface: str,
+) -> None:
+    from litellm.litellm_core_utils.llm_request_utils import get_proxy_server_request_headers
+
+    monkeypatch.setattr(litellm, "no_log_mode", "redact")
+    path: Final = "/v1/responses" if surface == "responses" else "/v1/messages"
+    model: Final = "openai/gpt-4o-mini" if surface == "responses" else "anthropic/claude-3-5-haiku-latest"
+    suffix: Final = "/v1" if surface == "responses" else ""
+    for name in ("primary", "shadow"):
+        _ = respx_mock.post(f"https://{name}.example.test{path}").mock(
+            return_value=httpx.Response(200, json=_generic_shadow_reply(surface, name))
+        )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": model,
+                    "api_base": f"https://{name}.example.test{suffix}",
+                    "api_key": "fake-key",
+                    **({"silent_model": "shadow"} if name == "primary" else {}),
+                },
+            }
+            for name in ("primary", "shadow")
+        ],
+        num_retries=0,
+        disable_cooldowns=True,
+    )
+    proxy_fields: Final = {
+        "proxy_server_request": {
+            "url": f"http://proxy.test{path}",
+            "headers": {"x-litellm-disable-callbacks": "langfuse", "authorization": "Bearer sk-client"},
+            "body": {"model": "primary", "no-log": True},
+        },
+        "no-log": False,
+        "turn_off_message_logging": True,
+    }
+    if surface == "responses":
+        _ = await router.aresponses(model="primary", input="hello", **proxy_fields)
+    else:
+        _ = await router.aanthropic_messages(
+            model="primary", messages=[{"role": "user", "content": "hello"}], max_tokens=8, **proxy_fields
+        )
+    await _wait_for_all_successes(recording_logger, expected=2)
+
+    shadow_headers: Final = [
+        dict(get_proxy_server_request_headers(call["litellm_params"]))
+        for call in recording_logger.success_kwargs
+        if call["standard_logging_object"]["model_group"] == "shadow"
+    ]
+    assert shadow_headers == [{"x-litellm-disable-callbacks": "langfuse"}]
+
+
+@pytest.mark.asyncio
 async def test_streaming_responses_are_mirrored_as_non_streaming_requests(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:

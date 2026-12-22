@@ -25,7 +25,7 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm._internal_context import service_target
 from litellm._logging import verbose_router_logger
-from litellm.constants import SILENT_MODEL_MIRROR_ALLOWED_CALL_TYPES
+from litellm.constants import SILENT_MODEL_MIRROR_ALLOWED_CALL_TYPES, X_LITELLM_DISABLE_CALLBACKS
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_fallback_headers_to_response,
     add_retry_headers_to_response,
@@ -1675,12 +1675,31 @@ def _generic_silent_snapshot(
     }
 
 
+_OBJECT_MAPPING: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+
+
+def _object_mapping(value: object) -> Mapping[str, object]:
+    try:
+        return _OBJECT_MAPPING.validate_python(value)
+    except ValidationError:
+        return {}
+
+
 def _redacted_no_log_marker(kwargs: Mapping[str, object]) -> Mapping[str, object]:
-    """The client's ``no-log`` for the shadow of a request that ``no_log_mode: redact`` logs, which the shadow
-    otherwise loses with the primary's ``proxy_server_request``."""
+    """The client's ``no-log`` and ``x-litellm-disable-callbacks`` for the shadow of a request that
+    ``no_log_mode: redact`` logs, which the shadow otherwise loses with the primary's ``proxy_server_request``."""
     from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call
 
-    return {"proxy_server_request": {"body": {"no-log": True}}} if is_redacted_no_log_call(kwargs) else {}
+    if not is_redacted_no_log_call(kwargs):
+        return {}
+    headers: Final = _object_mapping(_object_mapping(kwargs.get("proxy_server_request")).get("headers"))
+    disabled: Final = headers.get(X_LITELLM_DISABLE_CALLBACKS)
+    return {
+        "proxy_server_request": {
+            "body": {"no-log": True},
+            **({"headers": {X_LITELLM_DISABLE_CALLBACKS: disabled}} if isinstance(disabled, str) else {}),
+        }
+    }
 
 
 async def _shadow_admitted(core: EndpointCore, plan: Plan, target: str, kwargs: Mapping[str, object]) -> bool:
