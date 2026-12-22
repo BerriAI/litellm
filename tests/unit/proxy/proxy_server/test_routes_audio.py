@@ -524,6 +524,24 @@ def test_audio_transcription_keeps_the_retry_after_of_a_proxy_rejection(
     assert relayed == {"retry-after": "17", "x-test-reason": "capacity_limit", "authorization": None}, response.headers
 
 
+def test_audio_transcription_keeps_the_retry_after_of_a_callbacks_service_unavailable_error(
+    client, auth_as, patched_transcription, monkeypatch
+):
+    refusal = litellm.ServiceUnavailableError(message="budget reached", llm_provider="", model="")
+    refusal.headers = {"Retry-After": "17", "X-Check": "kept", "Authorization": "<CALLBACK_CREDENTIAL>"}
+
+    async def _reject(data, **kwargs):
+        raise refusal
+
+    monkeypatch.setattr(proxy_server, "add_litellm_data_to_request", _reject)
+    files = {"file": ("audio.mp3", b"\x00\x01\x02", "audio/mpeg")}
+    with auth_as():
+        response = client.post("/v1/audio/transcriptions", files=files, data={"model": "whisper-1"})
+    assert response.status_code == 503, response.text
+    relayed = {name: response.headers.get(name) for name in ("retry-after", "x-check", "authorization")}
+    assert relayed == {"retry-after": "17", "x-check": "kept", "authorization": None}, response.headers
+
+
 @pytest.mark.parametrize("path", ["/v1/audio/transcriptions", "/audio/transcriptions"])
 def test_audio_transcription_error(client, auth_as, patched_transcription_error, path):
     """Pins ``POST /v1/audio/transcriptions`` / ``POST /audio/transcriptions`` (error)."""

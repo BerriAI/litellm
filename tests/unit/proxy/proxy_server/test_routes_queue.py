@@ -362,6 +362,45 @@ def test_a_provider_bad_request_on_the_queue_route_keeps_its_own_message(
     assert "Authentication Error" not in error["message"]
 
 
+class _RefusingGate(CustomLogger):
+    def __init__(self, refusal: Exception) -> None:
+        super().__init__()
+        self.refusal: Final = refusal
+
+    async def async_pre_call_deployment_hook(self, kwargs: dict[str, object], call_type: object) -> None:
+        raise self.refusal
+
+
+@pytest.mark.parametrize(
+    ("error_type", "answered_status"), [(litellm.ServiceUnavailableError, 503), (litellm.BadRequestError, 400)]
+)
+def test_a_queued_call_a_callback_refuses_keeps_the_callbacks_retry_after(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    monkeypatch: pytest.MonkeyPatch,
+    error_type: type[Exception],
+    answered_status: int,
+) -> None:
+    refusal: Final = error_type(message="budget reached", llm_provider="", model="")
+    refusal.headers = {
+        "Retry-After": "17",
+        "X-Check": "kept",
+        "Authorization": "<CALLBACK_CREDENTIAL>",
+        "X-Litellm-Call-Id": "raised-call-id",
+    }
+    _queue_router(monkeypatch, default_priority=3)
+    monkeypatch.setattr(litellm, "callbacks", [_RefusingGate(refusal)])
+    payload: Final = {"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}]}
+    with auth_as():
+        response: Final = client.post(
+            "/queue/chat/completions", json=payload, headers={"x-litellm-call-id": "queue-call-1"}
+        )
+    assert response.status_code == answered_status, response.text
+    relayed: Final = {name: response.headers.get(name) for name in ("retry-after", "x-check", "authorization")}
+    assert relayed == {"retry-after": "17", "x-check": "kept", "authorization": None}, response.headers
+    assert response.headers.get_list("x-litellm-call-id") == ["queue-call-1"]
+
+
 @pytest.mark.parametrize(
     "body_tags,caller_tag", [(None, "header-tag"), (["body-tag"], "body-tag")], ids=["header_tags", "body_tags"]
 )

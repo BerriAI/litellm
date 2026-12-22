@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi import HTTPException
 
+from litellm.exceptions import ServiceUnavailableError
 from litellm.proxy import common_request_processing, proxy_server
 from litellm.types.router import RouterErrors
 
@@ -175,3 +176,20 @@ def test_completion_failure_body_types_the_status_it_answers_with(
     assert response.status_code == expected_status
     error = response.json()["error"]
     assert (error["type"], error["param"], error["code"]) == (expected_type, None, str(expected_status))
+
+
+def test_completion_keeps_the_retry_after_of_a_callbacks_service_unavailable_error(client, auth_as, monkeypatch):
+    refusal = ServiceUnavailableError(message="budget reached", llm_provider="", model="")
+    refusal.headers = {"Retry-After": "17", "X-Check": "kept", "Authorization": "<CALLBACK_CREDENTIAL>"}
+    monkeypatch.setattr(proxy_server, "llm_router", MagicMock())
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", MagicMock(post_call_failure_hook=AsyncMock()))
+
+    async def _raise(self, *args, **kwargs):
+        raise refusal
+
+    monkeypatch.setattr(common_request_processing.ProxyBaseLLMRequestProcessing, "base_process_llm_request", _raise)
+    with auth_as():
+        response = client.post("/v1/completions", json={"model": "gpt-4o", "prompt": "hi"})
+    assert response.status_code == 503, response.text
+    relayed = {name: response.headers.get(name) for name in ("retry-after", "x-check", "authorization")}
+    assert relayed == {"retry-after": "17", "x-check": "kept", "authorization": None}, response.headers

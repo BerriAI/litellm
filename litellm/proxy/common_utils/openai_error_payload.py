@@ -6,7 +6,7 @@ import re
 import sys
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Final, Literal
+from typing import Final, Literal, Protocol
 
 from fastapi import HTTPException, status
 from pydantic import TypeAdapter
@@ -17,6 +17,8 @@ from litellm.constants import (
     STRINGIFIED_NONE,
     UNSAFE_PROXY_RESPONSE_HEADERS,
 )
+from litellm.exceptions import LITELLM_EXCEPTION_TYPES
+from litellm.litellm_core_utils.attribute_shapes import has_attributes
 from litellm.litellm_core_utils.core_helpers import error_status_code
 from litellm.litellm_core_utils.provider_error_fields import (
     redacted_provider_specific_fields as _redacted_provider_specific_fields,
@@ -54,6 +56,8 @@ _HTTP_FIELD_NAME: Final = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 _HTTP_FIELD_VALUE: Final = re.compile(r"[\t\x20-\x7e\x80-\xff]*")
 
 _UNRELAYABLE_HEADER_NAMES: Final = UNSAFE_PROXY_RESPONSE_HEADERS | CREDENTIAL_HEADER_NAMES
+
+_EXCEPTIONS_WITH_PROXY_SET_HEADERS: Final = (HTTPException, ProxyException, *LITELLM_EXCEPTION_TYPES)
 
 _FAILOVER_SQLSTATES: Final = frozenset({"25006", "57P01", "57P02", "57P03"})
 
@@ -259,10 +263,15 @@ class ProxyHeadersHTTPException(HTTPException):
     pass
 
 
+class _CarriesRaisedHeaders(Protocol):
+    @property
+    def headers(self) -> Mapping[str, object] | None: ...
+
+
 def relayable_raised_headers(exc: Exception) -> dict[str, str]:  # mutable-ok: ProxyException.headers
-    if not isinstance(exc, (HTTPException, ProxyException)) or not exc.headers:
+    if not isinstance(exc, _EXCEPTIONS_WITH_PROXY_SET_HEADERS):
         return {}
-    return relayable_headers(exc.headers)
+    return relayable_headers(exc.headers or {}) if has_attributes(exc, _CarriesRaisedHeaders, "headers") else {}
 
 
 def relayable_headers(headers: Mapping[str, object]) -> dict[str, str]:  # mutable-ok: ProxyException.headers

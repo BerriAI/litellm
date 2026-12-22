@@ -835,6 +835,52 @@ class TestErrorLogCarriesCallId:
         assert response.headers["x-litellm-call-id"] == call_id
 
     @pytest.mark.asyncio
+    async def test_messages_keeps_the_retry_after_of_a_callbacks_service_unavailable_error(self):
+        import litellm.proxy.anthropic_endpoints.endpoints as ep
+        import litellm.proxy.proxy_server as proxy_server
+        from litellm.exceptions import ServiceUnavailableError
+        from litellm.proxy._types import UserAPIKeyAuth
+
+        call_id: Final = "messages-call-60455"
+        refusal: Final = ServiceUnavailableError(message="budget reached", llm_provider="", model="")
+        refusal.headers = {
+            "Retry-After": "17",
+            "X-Check": "kept",
+            "Authorization": "<CALLBACK_CREDENTIAL>",
+            "X-Litellm-Call-Id": "raised-call-id",
+        }
+
+        async def fake_process(self, **kwargs):
+            self.data = {**self.data, "litellm_call_id": call_id}
+            raise refusal
+
+        request = MagicMock()
+        request.headers = {}
+
+        with (
+            patch.object(
+                ep, "read_request_body", new=AsyncMock(return_value={"model": "claude-sonnet"})
+            ),  # test-quality-ok: endpoint reads the body via a module function; no injection seam
+            patch.object(
+                ep.ProxyBaseLLMRequestProcessing, "base_process_llm_request", new=fake_process
+            ),  # test-quality-ok: the callback refusal happens inside this call; the test targets the endpoint's except block
+            patch.object(
+                proxy_server, "proxy_logging_obj"
+            ) as mock_logging,  # test-quality-ok: module global imported at call time; no injection seam
+        ):
+            mock_logging.post_call_failure_hook = AsyncMock()
+            response = await ep.anthropic_response(
+                fastapi_response=MagicMock(),
+                request=request,
+                user_api_key_dict=UserAPIKeyAuth(),
+            )
+
+        assert response.status_code == 503
+        relayed: Final = {name: response.headers.get(name) for name in ("retry-after", "x-check", "authorization")}
+        assert relayed == {"retry-after": "17", "x-check": "kept", "authorization": None}, response.headers
+        assert response.headers.getlist("x-litellm-call-id") == [call_id]
+
+    @pytest.mark.asyncio
     async def test_count_tokens_failure_log_carries_callers_call_id(self, caplog: pytest.LogCaptureFixture):
         import litellm.proxy.anthropic_endpoints.endpoints as ep
         import litellm.proxy.proxy_server as proxy_server

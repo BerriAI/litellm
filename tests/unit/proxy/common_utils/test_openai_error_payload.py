@@ -13,6 +13,7 @@ from prisma.engine.utils import handle_response_errors
 
 import litellm
 from litellm.litellm_core_utils.routing_common_utils import format_fallback_outcome_message
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.proxy._types import ProxyErrorTypes, ProxyException
 from litellm.proxy.common_utils.openai_error_payload import (
     error_status_code,
@@ -346,6 +347,56 @@ def test_an_http_exceptions_safe_headers_survive_the_wrapping_without_touching_t
         "x-litellm-call-id": "call-1",
     }, answered.headers
     assert raised.headers == raised_headers, raised.headers
+
+
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        functools.partial(proxy_exception_for, default_status_code=500),
+        functools.partial(route_failure_proxy_exception, message="budget reached", default_status_code=500),
+    ],
+)
+@pytest.mark.parametrize(
+    "error_type", [litellm.ServiceUnavailableError, litellm.RateLimitError, litellm.BadRequestError]
+)
+def test_only_the_safe_headers_set_on_a_litellm_exception_survive_the_wrapping(
+    wrap: Callable[[Exception], ProxyException], error_type: type[Exception]
+) -> None:
+    raised: Final = error_type(message="budget reached", llm_provider="", model="")
+    raised.headers = {
+        "Retry-After": "17",
+        "X-Check": "kept",
+        "Content-Length": "1",
+        "Access-Control-Allow-Origin": "*",
+        "Set-Cookie": "session=stolen",
+        "Authorization": "<CALLBACK_CREDENTIAL>",
+        "X-Split": "1\r\nSet-Cookie: session=stolen",
+    }
+
+    assert wrap(raised).headers == {"Retry-After": "17", "X-Check": "kept"}
+
+
+@pytest.mark.parametrize("unset", [None, {}])
+def test_a_litellm_exception_whose_headers_are_unset_answers_with_none(unset: dict[str, str] | None) -> None:
+    raised: Final = litellm.Timeout(message="too slow", llm_provider="", model="", headers=unset)
+
+    assert proxy_exception_for(raised, default_status_code=500).headers == {}
+
+
+def test_headers_a_provider_answered_with_do_not_become_the_proxys_own() -> None:
+    vendor_headers: Final = {"Retry-After": "99", "X-Vendor-Internal": "host-7"}
+    unmapped: Final = BaseLLMException(status_code=503, message="overloaded", headers=dict(vendor_headers))
+    mapped: Final = litellm.ServiceUnavailableError(
+        message="overloaded",
+        llm_provider="openai",
+        model="",
+        response=httpx.Response(503, headers=vendor_headers, request=httpx.Request("POST", "https://example.com")),
+    )
+    mapped.litellm_response_headers = httpx.Headers(vendor_headers)
+
+    relayed: Final = [proxy_exception_for(raised, default_status_code=500).headers for raised in (unmapped, mapped)]
+
+    assert relayed == [{}, {}]
 
 
 def test_a_header_the_route_sets_replaces_a_raised_one_spelled_in_another_case() -> None:
