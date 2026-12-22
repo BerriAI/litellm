@@ -5,6 +5,7 @@ from typing import Final, Literal
 
 import litellm
 from litellm.exceptions import UnsupportedParamsError
+from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, drops_unsupported_params
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import ChatCallTarget
 from litellm.secret_managers.main import get_secret_str
@@ -30,15 +31,13 @@ def _agent_endpoint(api_base: object) -> str | None:
 def _params_for_endpoint(
     model: str, api_base: str | None, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
 ) -> Mapping[str, object]:
-    allowed: Final = litellm_params.get("allowed_openai_params")
+    allowed: Final = allowed_openai_param_names(litellm_params.get("allowed_openai_params"))
     unsupported: Final = [
-        param
-        for param in SERVERLESS_ONLY_PARAMS
-        if param in optional_params and not (isinstance(allowed, list) and param in allowed)
+        param for param in SERVERLESS_ONLY_PARAMS if param in optional_params and param not in allowed
     ]
     if not unsupported or _agent_endpoint(api_base) is None:
         return optional_params
-    if litellm.drop_params is not True and litellm_params.get("drop_params") is not True:
+    if not drops_unsupported_params(litellm_params.get("drop_params")):
         raise UnsupportedParamsError(
             status_code=500,
             message=(

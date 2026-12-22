@@ -1,4 +1,5 @@
 import json
+from collections.abc import Sequence
 from typing import Final
 
 import httpx
@@ -293,3 +294,36 @@ def test_completion_to_an_agent_endpoint_rejects_tools_and_seed_without_drop_par
         )
 
     assert not route.called
+
+
+@pytest.mark.parametrize("allowed_openai_params", [["seed"], ("seed",)])
+@respx.mock
+def test_completion_to_an_agent_endpoint_forwards_a_param_the_caller_explicitly_allows(
+    monkeypatch: pytest.MonkeyPatch, allowed_openai_params: Sequence[str]
+) -> None:
+    monkeypatch.delenv("GRADIENT_AI_AGENT_ENDPOINT", raising=False)
+    route: Final = respx.post(f"{AGENT_ENDPOINT}/api/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-agent",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "agent",
+                "choices": [
+                    {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "Sunny"}}
+                ],
+            },
+        )
+    )
+
+    litellm.completion(
+        model="gradient_ai/agent",
+        messages=AGENT_MESSAGES,
+        api_key="test-key",
+        api_base=AGENT_ENDPOINT,
+        seed=7,
+        allowed_openai_params=allowed_openai_params,
+    )
+
+    assert json.loads(route.calls.last.request.content) == {"model": "agent", "messages": AGENT_MESSAGES, "seed": 7}
