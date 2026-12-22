@@ -3,7 +3,7 @@ End-to-end tests for key rotation feature.
 
 Covers the critical gaps:
 1. Multi-pod simulation: two KeyRotationManagers sharing one PodLockManager
-2. Error resilience: partial failures, regenerate_key_fn failures, hook failures
+2. Error resilience: partial failures, regenerate_key_fn failures
 3. Full process_rotations flow with actual key finding + rotation + lock
 4. Initialization wiring: PodLockManager is correctly passed
 5. Multiple keys: some succeed, some fail, all are attempted
@@ -246,48 +246,6 @@ class TestKeyRotationErrorResilience:
             await manager.process_rotations()
 
     @pytest.mark.asyncio
-    async def test_hook_failure_does_not_prevent_db_update(self):
-        """
-        If the rotation hook (async_key_rotated_hook) fails, the database
-        update for rotation_count should still have succeeded (it runs before the hook).
-        """
-        mock_prisma = AsyncMock()
-        manager = KeyRotationManager(mock_prisma)
-
-        key = LiteLLM_VerificationToken(
-            token="test-token",
-            auto_rotate=True,
-            rotation_interval="30s",
-            key_rotation_at=None,
-            rotation_count=0,
-        )
-
-        mock_response = GenerateKeyResponse(
-            key="new-key", token_id="new-token-id", user_id="test-user"
-        )
-
-        with patch(
-            "litellm.proxy.common_utils.key_rotation_manager.regenerate_key_fn",
-            new_callable=AsyncMock,
-            return_value=mock_response,
-        ):
-            with patch(
-                "litellm.proxy.common_utils.key_rotation_manager.KeyManagementEventHooks.async_key_rotated_hook",
-                new_callable=AsyncMock,
-                side_effect=Exception("Hook failed: secret manager down"),
-            ):
-                # This will raise because the hook fails
-                with pytest.raises(Exception, match="Hook failed"):
-                    await manager._rotate_key(key)
-
-        # The DB update should have been called BEFORE the hook
-        mock_prisma.db.litellm_verificationtoken.update.assert_called_once()
-        update_data = mock_prisma.db.litellm_verificationtoken.update.call_args[1][
-            "data"
-        ]
-        assert update_data["rotation_count"] == 1
-
-    @pytest.mark.asyncio
     async def test_cleanup_failure_does_not_prevent_rotation(self):
         """
         If deprecated key cleanup fails, the rotation should still proceed.
@@ -359,11 +317,7 @@ class TestKeyRotationFullFlow:
             new_callable=AsyncMock,
             return_value=mock_response,
         ):
-            with patch(
-                "litellm.proxy.common_utils.key_rotation_manager.KeyManagementEventHooks.async_key_rotated_hook",
-                new_callable=AsyncMock,
-            ):
-                await manager.process_rotations()
+            await manager.process_rotations()
 
         # Verify full flow executed:
         # 1. Lock acquired
@@ -417,11 +371,7 @@ class TestKeyRotationFullFlow:
                 new_callable=AsyncMock,
                 return_value=mock_response,
             ):
-                with patch(
-                    "litellm.proxy.common_utils.key_rotation_manager.KeyManagementEventHooks.async_key_rotated_hook",
-                    new_callable=AsyncMock,
-                ):
-                    await manager._rotate_key(key)
+                await manager._rotate_key(key)
 
             update_data = mock_prisma.db.litellm_verificationtoken.update.call_args[1][
                 "data"
@@ -482,11 +432,7 @@ class TestKeyRotationFullFlow:
             new_callable=AsyncMock,
             return_value=mock_response,
         ):
-            with patch(
-                "litellm.proxy.common_utils.key_rotation_manager.KeyManagementEventHooks.async_key_rotated_hook",
-                new_callable=AsyncMock,
-            ):
-                await manager._rotate_key(key)
+            await manager._rotate_key(key)
 
         # DB update should NOT have been called (no token_id)
         mock_prisma.db.litellm_verificationtoken.update.assert_not_called()
