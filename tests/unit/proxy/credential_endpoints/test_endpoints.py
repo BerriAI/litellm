@@ -683,6 +683,31 @@ def test_update_credential_drops_a_masked_leaf_the_stored_object_no_longer_has(
     assert _written_values(update_by_name) == _service_account()
 
 
+def test_update_credential_keeps_a_masked_secret_nested_under_a_plain_key(
+    credential_store: _InstallCredentialStore,
+):
+    header_secret = "-".join(("bearer", "nested", "header", "secret"))
+    served = CredentialItem(
+        credential_name="existing",
+        credential_values={"extra_headers": {"Authorization": header_secret, "x-team": "platform"}},
+        credential_info={},
+    )
+    update_by_name = _serve_credential(credential_store, served)
+    read_back = _call_as("GET", "/credentials/by_name/existing").json()["credential_values"]
+    assert read_back["extra_headers"]["Authorization"] != header_secret
+
+    response = _patch_credential(
+        "existing",
+        {
+            "credential_values": {"extra_headers": {**read_back["extra_headers"], "x-team": "edited"}},
+            "credential_info": {},
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert _written_values(update_by_name) == {"extra_headers": {"Authorization": header_secret, "x-team": "edited"}}
+
+
 @pytest.mark.parametrize(
     "in_memory",
     (

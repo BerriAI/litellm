@@ -27,6 +27,7 @@ from litellm.integrations.custom_guardrail import (
     _sync_guardrail_info_to_logging_obj,  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]  # share the guardrail logging bridge, which takes a bare dict
 )
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.litellm_logging import get_masked_values
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.url_utils import SSRFError, async_validate_outbound_url
 from litellm.proxy._types import AUDIT_ACTIONS, LitellmTableNames, LitellmUserRoles, UserAPIKeyAuth
@@ -122,6 +123,27 @@ _DECODED_YAML: Final = TypeAdapter(object)
 
 def _as_str_object_mapping(mapping: Mapping[str, object]) -> Mapping[str, object]:
     return mapping
+
+
+def _stored_unless_changed(requested: object, stored: object, shown: object, depth: int = 0) -> object:
+    if requested == shown != stored:
+        return stored
+    if depth >= DEFAULT_MAX_RECURSE_DEPTH:
+        return requested
+    requested_fields: Final = as_str_mapping(requested)
+    stored_fields: Final = as_str_mapping(stored)
+    shown_fields: Final = as_str_mapping(shown)
+    if requested_fields is None or stored_fields is None or shown_fields is None:
+        return requested
+    return {
+        key: _stored_unless_changed(value, stored_fields.get(key), shown_fields.get(key), depth + 1)
+        for key, value in requested_fields.items()
+    }
+
+
+def _with_stored_masked_values(requested: Mapping[str, object], stored: Mapping[str, object]) -> Mapping[str, object]:
+    shown: Final = get_masked_values(stored, unmasked_length=4, number_of_asterisks=4)
+    return {key: _stored_unless_changed(value, stored.get(key), shown.get(key)) for key, value in requested.items()}
 
 
 def _reject_encrypted_litellm_params(litellm_params: object) -> None:
@@ -716,10 +738,19 @@ async def update_guardrail(
         if existing_guardrail is None:
             raise HTTPException(status_code=404, detail=f"Guardrail with ID {guardrail_id} not found")
 
+        requested_guardrail: Final[Guardrail] = {
+            **request.guardrail,
+            "litellm_params": LitellmParams(
+                **_with_stored_masked_values(
+                    request.guardrail["litellm_params"].model_dump(exclude_unset=True),
+                    as_str_mapping(_as_str_object_mapping(existing_guardrail).get("litellm_params")) or {},
+                )
+            ),
+        }
         result: Final = _as_str_object_mapping(
             await _save_admin_guardrail(
                 guardrail_id=guardrail_id,
-                guardrail=request.guardrail,
+                guardrail=requested_guardrail,
                 prisma_client=prisma_client,
             )
         )
@@ -1475,7 +1506,11 @@ async def patch_guardrail(
             existing_guardrail.get("guardrail_name") or "Unknown",
         )
         requested_litellm_params: Final[Mapping[str, object]] = (
-            MappingProxyType(request.litellm_params.model_dump(exclude_unset=True))
+            MappingProxyType(
+                _with_stored_masked_values(
+                    request.litellm_params.model_dump(exclude_unset=True), existing_litellm_params
+                )
+            )
             if request.litellm_params is not None
             else MappingProxyType({})
         )

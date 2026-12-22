@@ -6979,6 +6979,30 @@ def test_get_masked_values():
     assert masked_values["vertex_credentials"] == "{s****y}"
 
 
+def test_get_masked_values_masks_credentials_nested_under_non_sensitive_keys():
+    from litellm.litellm_core_utils.litellm_logging import get_masked_values
+
+    authorization = "-".join(("bearer", "header", "value", "one"))
+    api_key = "-".join(("api", "key", "header", "value"))
+    deep_secret = "-".join(("deeply", "nested", "secret", "value"))
+    params = {
+        "api_base": "https://guardrail.example.com",
+        "headers": {"Authorization": authorization, "X-API-Key": api_key, "X-Trace": "visible-trace"},
+        "optional_params": {"auth": {"client_secret": deep_secret, "region": "us"}},
+        "status_actions": {401: "block"},
+    }
+
+    masked = get_masked_values(params, unmasked_length=4, number_of_asterisks=4)
+
+    assert masked == {
+        "api_base": "https://guardrail.example.com",
+        "headers": {"Authorization": "be****ne", "X-API-Key": "ap****ue", "X-Trace": "visible-trace"},
+        "optional_params": {"auth": {"client_secret": "de****ue", "region": "us"}},
+        "status_actions": {401: "block"},
+    }
+    assert get_masked_values(params, ignore_sensitive_values=True) == params
+
+
 def test_get_masked_values_keeps_original_non_string_key_behavior():
     from typing import cast
 

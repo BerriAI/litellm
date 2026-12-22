@@ -992,12 +992,10 @@ def _as_fields(value: object) -> Mapping[str, object] | None:
 
 
 def _kept_value(key: str, value: object, stored: Mapping[str, object], depth: int) -> tuple[str, object] | None:
-    if not has_sensitive_keyword(key):
-        return key, value
     fields: Final = _as_fields(value)
     if fields is not None and depth < _MASKED_READ_BACK_DEPTH:
         return key, _without_masked_read_backs(fields, _as_fields(stored.get(key)) or _NO_FIELDS, depth + 1)
-    if not _is_masked_read_back(value):
+    if not has_sensitive_keyword(key) or not _is_masked_read_back(value):
         return key, value
     if key in stored:
         return key, stored[key]

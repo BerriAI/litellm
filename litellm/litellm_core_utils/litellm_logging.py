@@ -7715,6 +7715,13 @@ def has_sensitive_keyword(key: str) -> bool:
     return any(keyword in lowered for keyword in _SENSITIVE_KEYWORDS)
 
 
+def _is_text_keyed_dict(value: object) -> bool:
+    return isinstance(value, dict) and all(
+        isinstance(key, str)
+        for key in cast(dict[object, object], value)  # cast-ok: nested config can carry non-string keys
+    )
+
+
 def get_masked_values(
     sensitive_object: Mapping[str, object],
     ignore_sensitive_values: bool = False,
@@ -7759,7 +7766,7 @@ def get_masked_values(
         return v[: unmasked_length // 2] + "*" * (len(v) - unmasked_length) + v[-unmasked_length // 2 :]
 
     return {
-        k: (v if ignore_sensitive_values or not has_sensitive_keyword(k) else _mask_value(v))
+        k: _mask_value(v) if not ignore_sensitive_values and (has_sensitive_keyword(k) or _is_text_keyed_dict(v)) else v
         for k, v in sensitive_object.items()
     }
 

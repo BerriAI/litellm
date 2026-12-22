@@ -1807,6 +1807,65 @@ async def test_patch_guardrail_with_blank_value_clears_the_stored_value(mocker, 
         handler.delete_in_memory_guardrail(stored_guardrail["guardrail_id"])
 
 
+async def _patch_params(guardrail_id: str, params: dict[str, object]) -> None:
+    await patch_guardrail(
+        guardrail_id,
+        PatchGuardrailRequest.model_validate({"litellm_params": params}),
+        user_api_key_dict=MOCK_ADMIN_USER,
+    )
+
+
+async def _put_params(guardrail_id: str, params: dict[str, object]) -> None:
+    guardrail = {"guardrail_name": "Patch scope test", "litellm_params": {"guardrail": "masked_values_test", **params}}
+    await update_guardrail(
+        guardrail_id, UpdateGuardrailRequest.model_validate({"guardrail": guardrail}), user_api_key_dict=MOCK_ADMIN_USER
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("send", (_patch_params, _put_params), ids=("patch", "put"))
+async def test_guardrail_update_keeps_stored_values_the_reads_showed_masked(
+    mocker, monkeypatch, mock_guardrail_registry, send
+):
+    api_key = "-".join(("api", "key", "top", "level"))
+    authorization = "-".join(("bearer", "header", "value", "one"))
+    header_key = "-".join(("api", "key", "header", "value"))
+    client_secret = "-".join(("deep", "client", "secret", "value"))
+    handler, stored_guardrail = _setup_patch_scope_guardrail(
+        mocker,
+        monkeypatch,
+        mock_guardrail_registry,
+        _PatchScopeSupportedGuardrail,
+        "masked_values_test",
+        {
+            "mode": "pre_call",
+            "api_key": api_key,
+            "headers": {"Authorization": authorization, "X-API-Key": header_key, "X-Trace": "old"},
+            "config": {"auth": {"client_secret": client_secret, "region": "us"}},
+        },
+    )
+
+    try:
+        await send(
+            stored_guardrail["guardrail_id"],
+            {
+                "mode": "pre_call",
+                "api_key": "ap****el",
+                "headers": {"Authorization": "be****ne", "X-API-Key": "replaced-key", "X-Trace": "new", "X-Added": "x"},
+                "config": {"auth": {"client_secret": "de****ue", "region": "eu"}},
+            },
+        )
+
+        persisted = mock_guardrail_registry.update_guardrail_in_db.call_args.kwargs["guardrail"]["litellm_params"]
+        assert {name: persisted.model_dump()[name] for name in ("api_key", "headers", "config")} == {
+            "api_key": api_key,
+            "headers": {"Authorization": authorization, "X-API-Key": "replaced-key", "X-Trace": "new", "X-Added": "x"},
+            "config": {"auth": {"client_secret": client_secret, "region": "eu"}},
+        }
+    finally:
+        handler.delete_in_memory_guardrail(stored_guardrail["guardrail_id"])
+
+
 @pytest.mark.asyncio
 async def test_patch_guardrail_tolerates_stored_unsupported_scope_on_unrelated_update(
     mocker, monkeypatch, mock_guardrail_registry, caplog
