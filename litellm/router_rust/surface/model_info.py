@@ -24,6 +24,7 @@ response headers.
 import builtins
 import dataclasses
 import math
+from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from types import MappingProxyType
@@ -35,7 +36,7 @@ from typing_extensions import overload
 import litellm
 from litellm._logging import verbose_router_logger
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
-from litellm.cost.shared.model_resolution import provider_base_model_key, unpriced_bedrock_arn
+from litellm.cost.shared.model_resolution import provider_base_model_key, raw_cost_map_entry, unpriced_bedrock_arn
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     apply_quality_router_decision_headers,
     apply_remaining_usage_headers,
@@ -72,7 +73,12 @@ from litellm.types.router import (
 )
 from litellm.types.utils import COST_MAP_LOOKUP_KEY, ModelInfo, echoed_cost_map_fields
 from litellm.types.utils import ModelInfo as ModelMapInfo
-from litellm.utils import catalog_with_runtime_registrations, get_utc_datetime, is_generalized_model_info
+from litellm.utils import (
+    catalog_with_runtime_registrations,
+    cost_map_entry_foreign_provider,
+    get_utc_datetime,
+    is_generalized_model_info,
+)
 
 if TYPE_CHECKING:
     from litellm.router_rust.surface.registry import GroupCounters
@@ -174,21 +180,38 @@ def _declared_provider(deployment: Mapping[str, object]) -> str | None:
 
 
 def _bare_model(deployment: Mapping[str, object]) -> str | None:
-    """The unprefixed cost map row a deployment names: its `base_model`, else its model without the provider"""
-    base_model: Final = _configured_model_info(deployment).get("base_model")
-    if isinstance(base_model, str) and base_model:
+    """The unprefixed cost map row a deployment reads: its `base_model`, else its model without the provider
+    when that bare row is its provider's own"""
+    params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
+    base_model: Final = _configured_model_info(deployment).get("base_model") or params.get("base_model")
+    if isinstance(base_model, str):
         return base_model
-    model: Final = (as_str_mapping(deployment.get("litellm_params")) or {}).get("model")
-    return model.partition("/")[2] or model if isinstance(model, str) else None
+    model: Final = params.get("model")
+    if not isinstance(model, str):
+        return None
+    bare: Final = model.partition("/")[2] or model
+    entry: Final = raw_cost_map_entry(bare)
+    own_row: Final = (
+        entry is not None and cost_map_entry_foreign_provider(entry, _declared_provider(deployment)) is None
+    )
+    return bare if own_row else None
 
 
 def _provider_base_model_rows(deployments: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, str], ...]:
     """Each deployment's provider row, dropped where another provider's deployment in the group names the
     same bare model: the group reports one answer for both, and only the bare row describes them both"""
-    named: Final = [(_declared_provider(deployment), _bare_model(deployment)) for deployment in deployments]
+    rows: Final = tuple(_provider_base_model_row(deployment) for deployment in deployments)
+    if not any(rows):
+        return rows
+    providers: Final = [_declared_provider(deployment) for deployment in deployments]
+    naming: Final = defaultdict[str, set[str | None]](set)
+    for deployment, provider in zip(deployments, providers, strict=True):
+        bare_model = _bare_model(deployment)
+        if bare_model is not None:
+            naming[bare_model].add(provider)
     return tuple(
-        {} if any(other != provider and model in row for other, model in named) else row
-        for row, (provider, _) in zip(map(_provider_base_model_row, deployments), named, strict=True)
+        {} if any(naming[model] - {provider} for model in row) else row
+        for row, provider in zip(rows, providers, strict=True)
     )
 
 
