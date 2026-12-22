@@ -5902,10 +5902,10 @@ def test_body_aws_credentials_and_region_pass_under_proxy_wide_opt_in() -> None:
 
 
 @pytest.mark.parametrize("route", ["/v1/rag/ingest", "/rag/ingest"])
-def test_rag_ingest_vector_store_keeps_accepting_the_callers_aws_credentials_and_region(route: str) -> None:
+def test_rag_ingest_vector_store_keeps_accepting_the_callers_aws_region(route: str) -> None:
     assert (
         is_request_body_safe(
-            request_body={"custom_llm_provider": "bedrock", **dict.fromkeys(_AWS_CREDENTIAL_AND_REGION_PARAMS, "mine")},
+            request_body={"custom_llm_provider": "bedrock", "aws_region_name": "us-west-2"},
             general_settings={},
             llm_router=None,
             model="",
@@ -5915,11 +5915,12 @@ def test_rag_ingest_vector_store_keeps_accepting_the_callers_aws_credentials_and
     )
 
 
+@pytest.mark.parametrize("param", ["aws_role_name", "aws_access_key_id", "aws_secret_access_key", "aws_session_token"])
 @pytest.mark.parametrize("route", ["/v1/rag/ingest", "/rag/ingest"])
-def test_rag_ingest_vector_store_still_rejects_other_banned_params(route: str) -> None:
-    with pytest.raises(ValueError, match="Rejected Request: aws_role_name is not allowed in request body"):
+def test_rag_ingest_vector_store_still_rejects_aws_credentials(route: str, param: str) -> None:
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
         is_request_body_safe(
-            request_body={"custom_llm_provider": "bedrock", "aws_region_name": "mine", "aws_role_name": "theirs"},
+            request_body={"custom_llm_provider": "bedrock", "aws_region_name": "us-west-2", param: "theirs"},
             general_settings={},
             llm_router=None,
             model="",
