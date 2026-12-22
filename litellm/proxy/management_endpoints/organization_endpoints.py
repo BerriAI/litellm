@@ -1813,6 +1813,9 @@ async def add_member_to_organization(
     - Add user to organization in LiteLLM_OrganizationMembership
     """
 
+    if not member.user_id and not member.user_email:
+        raise HTTPException(status_code=400, detail={"error": "Either user_id or user_email must be provided"})
+
     try:
         user_object: LiteLLM_UserTable | None = None
         existing_user_id_row = None

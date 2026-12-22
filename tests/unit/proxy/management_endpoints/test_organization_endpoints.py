@@ -2509,6 +2509,17 @@ async def test_organization_member_add_by_unknown_email_creates_the_user(monkeyp
     assert [m.user_id for m in response.updated_organization_memberships] == [tables.users[0].user_id]
 
 
+@pytest.mark.asyncio
+async def test_organization_member_add_refuses_a_blank_member(monkeypatch: pytest.MonkeyPatch) -> None:
+    tables: Final = _OrgMemberTables(users=())
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _add_org_members(monkeypatch, tables, member={"role": "internal_user", "user_email": ""})
+
+    assert str(exc_info.value.code) == "400"
+    assert tables.users == ()
+
+
 _TWO_USERS_ONE_EMAIL: Final = (
     LiteLLM_UserTable(user_id="u1", user_email="shared@example.com"),
     LiteLLM_UserTable(user_id="u2", user_email="shared@example.com"),
