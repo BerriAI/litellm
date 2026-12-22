@@ -110,8 +110,6 @@ class HuggingFaceRerankConfig(BaseRerankConfig):
                     optional_rerank_params["truncate"] = v
                 elif k == "truncation_direction" and v is not None:
                     optional_rerank_params["truncation_direction"] = v
-                elif k == "documents" and v is not None:
-                    optional_rerank_params["texts"] = v
                 elif k == "query" and v is not None:
                     optional_rerank_params["query"] = v
 

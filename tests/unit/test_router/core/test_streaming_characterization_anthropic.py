@@ -40,14 +40,14 @@ from tests.unit.test_router.core.streaming_helpers import (
     collect_bytes,
     drain_into,
     error_frame,
-    install_orjson_stub_if_missing,
+    install_meteorjson_stub_if_missing,
     refusal_delta,
     request_logging,
     sse,
     text_delta,
 )
 
-install_orjson_stub_if_missing()
+install_meteorjson_stub_if_missing()
 
 MakeCore = Callable[..., RouterCore]
 GROUPS_AB: Final = [deployment("a", "a"), deployment("b", "b")]
@@ -777,6 +777,105 @@ async def test_a_context_window_fallback_answers_with_its_own_message_start(
     assert host.deployments_called() == ["a", "b"]
 
 
+CONTEXT_WINDOW_FRAME: Final = error_frame("invalid_request_error", "too long")
+
+
+async def test_a_bridged_context_window_error_frame_before_content_falls_back_through_the_context_window_chain(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, CONTEXT_WINDOW_FRAME, stream_failure=context_window("a")))
+    host.answer("openai/b", anthropic_stream(RETRY_MESSAGE_START, text_delta("B"), MESSAGE_STOP))
+    core = make_core(model_list=GROUPS_AB, context_window_fallbacks=[{"a": ["b"]}], num_retries=0)
+    frames = await collect_bytes(await open_stream(core))
+    assert frames == [RETRY_MESSAGE_START, text_delta("B"), MESSAGE_STOP]
+    assert host.deployments_called() == ["a", "b"]
+
+
+async def test_a_bridged_context_window_error_frame_before_content_falls_back_through_the_regular_chain(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer(
+        "openai/a", anthropic_stream(MESSAGE_START, CONTEXT_WINDOW_FRAME, stream_failure=context_window("a"))
+    )
+    host.answer("openai/b", anthropic_stream(RETRY_MESSAGE_START, text_delta("B"), MESSAGE_STOP))
+    core = make_core(model_list=GROUPS_AB, fallbacks=[{"a": ["b"]}], num_retries=0)
+    frames = await collect_bytes(await open_stream(core))
+    assert frames == [RETRY_MESSAGE_START, text_delta("B"), MESSAGE_STOP]
+    assert host.deployments_called() == ["a", "b"]
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        pytest.param({"context_window_fallbacks": [{"a": ["a"]}]}, id="a chain naming only the group itself"),
+        pytest.param({"context_window_fallbacks": [{"a": []}], "fallbacks": [{"a": ["b"]}]}, id="an empty chain"),
+        pytest.param({"context_window_fallbacks": [{"a": ["b"]}], "max_fallbacks": 0}, id="max_fallbacks of zero"),
+    ],
+)
+async def test_a_bridged_context_window_error_frame_is_forwarded_when_its_chain_has_no_target_to_run(
+    settings: dict[str, object], make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer(
+        "openai/a", anthropic_stream(MESSAGE_START, CONTEXT_WINDOW_FRAME, stream_failure=context_window("a"))
+    )
+    host.answer("openai/b", fallback_ok())
+    core = make_core(model_list=GROUPS_AB, num_retries=0, **settings)
+    frames = await collect_bytes(await open_stream(core))
+    assert frames == [MESSAGE_START, CONTEXT_WINDOW_FRAME]
+    assert host.deployments_called() == ["a"]
+
+
+async def test_a_raised_error_before_content_keeps_its_message_start_when_only_a_context_window_chain_is_set(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, error=litellm.InternalServerError("boom", "openai", "a")))
+    host.answer("openai/b", fallback_ok())
+    core = make_core(model_list=GROUPS_AB, context_window_fallbacks=[{"a": ["b"]}], num_retries=0)
+    seen: list[object] = []
+    stream: Final = await open_stream(core)
+    with pytest.raises(litellm.InternalServerError):
+        await drain_into(stream, seen)
+    assert seen == [MESSAGE_START]
+    assert host.deployments_called() == ["a"]
+
+
+async def test_a_bridged_context_window_error_frame_is_forwarded_when_only_a_content_policy_chain_is_set(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer(
+        "openai/a", anthropic_stream(MESSAGE_START, CONTEXT_WINDOW_FRAME, stream_failure=context_window("a"))
+    )
+    host.answer("openai/b", fallback_ok())
+    core = make_core(model_list=GROUPS_AB, content_policy_fallbacks=[{"a": ["b"]}], num_retries=0)
+    frames = await collect_bytes(await open_stream(core))
+    assert frames == [MESSAGE_START, CONTEXT_WINDOW_FRAME]
+    assert host.deployments_called() == ["a"]
+
+
+async def test_a_bridged_context_window_error_frame_after_content_is_forwarded_without_fallback(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer(
+        "openai/a",
+        anthropic_stream(MESSAGE_START, text_delta("x"), CONTEXT_WINDOW_FRAME, stream_failure=context_window("a")),
+    )
+    host.answer("openai/b", fallback_ok())
+    core = make_core(model_list=GROUPS_AB, context_window_fallbacks=[{"a": ["b"]}], num_retries=0)
+    frames = await collect_bytes(await open_stream(core))
+    assert frames == [MESSAGE_START, text_delta("x"), CONTEXT_WINDOW_FRAME]
+    assert host.deployments_called() == ["a"]
+
+
+async def test_a_bridged_context_window_error_frame_without_a_context_window_chain_is_forwarded(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, CONTEXT_WINDOW_FRAME, stream_failure=context_window("a")))
+    core = make_core(model_list=GROUPS_AB, num_retries=0)
+    frames = await collect_bytes(await open_stream(core))
+    assert frames == [MESSAGE_START, CONTEXT_WINDOW_FRAME]
+    assert host.deployments_called() == ["a"]
+
+
 @pytest.mark.parametrize(
     ("first_attempt", "expected"),
     [
@@ -799,7 +898,9 @@ async def test_an_unrecognized_frame_before_content_is_held_and_leaves_the_retry
     assert host.deployments_called() == ["a", "a"]
 
 
-async def test_a_split_error_frame_after_a_live_message_start_is_retried(make_core: MakeCore, host: ScriptedHost) -> None:
+async def test_a_split_error_frame_after_a_live_message_start_is_retried(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
     frame = error_frame()
     host.answer("openai/a", anthropic_stream(MESSAGE_START, frame[:30], frame[30:]), answered_ok())
     core = make_core(model_list=[deployment("a", "a")], num_retries=2)

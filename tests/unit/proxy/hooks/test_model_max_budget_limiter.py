@@ -12,6 +12,7 @@ import pytest
 
 import litellm
 from litellm.caching.caching import DualCache
+from litellm.batches.batch_utils import RecordedBatchCost
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.litellm_core_utils.model_latest_aliases import get_model_latest_aliases
 from litellm.proxy._types import Litellm_EntityType, UserAPIKeyAuth
@@ -33,6 +34,7 @@ from litellm.types.videos.main import VideoObject
 from litellm.types.videos.utils import POLLED_VIDEO_STATUS_KWARG
 
 KEY_HASH: Final = "key-hash-batch"
+SECOND_KEY_HASH: Final = "key-hash-second"
 USER_ID: Final = "user-batch"
 TEAM_ID: Final = "team-batch"
 MODEL_GROUP: Final = "batch-qa-primary"
@@ -452,6 +454,55 @@ async def test_polls_of_a_finished_batch_charge_each_per_model_budget_once():
     assert await _spend(limiter, USER_SPEND_KEY) == pytest.approx(BATCH_COST)
 
 
+def _event_of_a_request_holding_a_recorded_batch_cost(
+    call_type: str, response_cost: float, key_hash: str = KEY_HASH
+) -> dict[str, object]:
+    event: Final = _event(call_type, response_cost)
+    logged: Final = event["standard_logging_object"]
+    logging_obj: Final = LitellmLogging(
+        model="openai/gpt-5.4-mini",
+        messages=[],
+        stream=False,
+        call_type=call_type,
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="call-holding-a-recorded-batch-cost",
+        function_id="function-holding-a-recorded-batch-cost",
+    )
+    logging_obj.recorded_batch_cost = RecordedBatchCost(
+        cost=response_cost, model="openai/gpt-5.4-mini", prompt_tokens=10, completion_tokens=5, total_tokens=15
+    )
+    return {
+        **event,
+        "standard_logging_object": {**logged, "metadata": {**logged["metadata"], "user_api_key_hash": key_hash}},
+        "litellm_logging_obj": logging_obj,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_key_retrieving_a_batch_whose_cost_is_already_recorded_is_not_charged_for_it():
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    finished: Final = _batch("batch_first", "completed")
+    second_key_event: Final = _event_of_a_request_holding_a_recorded_batch_cost(
+        "aretrieve_batch", BATCH_COST, key_hash=SECOND_KEY_HASH
+    )
+
+    await _poll(limiter, finished, response_cost=BATCH_COST)
+    await _log_success(limiter, second_key_event, response_obj=finished)
+
+    assert await _spend(limiter, KEY_SPEND_KEY) == pytest.approx(BATCH_COST)
+    assert await _spend(limiter, f"virtual_key_spend:{SECOND_KEY_HASH}:{MODEL_GROUP}:1d") == 0
+
+
+@pytest.mark.asyncio
+async def test_a_chat_request_holding_an_already_recorded_batch_cost_is_still_charged():
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    chat_event: Final = _event_of_a_request_holding_a_recorded_batch_cost("acompletion", CHAT_COST)
+
+    await _log_success(limiter, chat_event, response_obj=None)
+
+    assert await _spend(limiter, KEY_SPEND_KEY) == pytest.approx(CHAT_COST)
+
+
 @pytest.mark.asyncio
 async def test_a_second_batch_and_chat_requests_still_charge_the_budget():
     limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
@@ -669,8 +720,9 @@ async def test_latest_alias_is_blocked_by_either_model_budget(scope: str, prefix
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", ("anthropic/claude-opus-5-5", "anthropic/unknown-model"))
-async def test_latest_alias_budget_does_not_govern_other_requests(model: str) -> None:
+@pytest.mark.parametrize("model_template", ("anthropic/{target}", "anthropic/unknown-model"))
+async def test_latest_alias_budget_does_not_govern_other_requests(model_template: str) -> None:
+    model: Final = model_template.format(target=get_model_latest_aliases()["anthropic"]["claude-opus-latest"])
     limiter: Final = _family_limiter()
     budget: Final = {"anthropic/claude-opus-latest": {"max_budget": 0, "budget_duration": "1d"}}
     assert await limiter.is_key_within_model_budget(_key(budget), model)
@@ -680,18 +732,21 @@ async def test_latest_alias_budget_does_not_govern_other_requests(model: str) ->
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scope", (Litellm_EntityType.KEY, Litellm_EntityType.TEAM))
 @pytest.mark.parametrize(
-    "entries",
+    "entry_templates",
     (
-        ("anthropic/claude-opus-latest", "claude-opus-5-5"),
+        ("anthropic/claude-opus-latest", "{target}"),
         ("claude-opus*",),
-        ("anthropic/claude-opus-5-5",),
-        ("claude-opus-5-5",),
+        ("anthropic/{target}",),
+        ("{target}",),
     ),
 )
-@pytest.mark.parametrize("requested", ("anthropic/claude-opus-latest", "anthropic/claude-opus-5-5"))
+@pytest.mark.parametrize("requested_template", ("anthropic/claude-opus-latest", "anthropic/{target}"))
 async def test_latest_alias_spend_charges_each_governing_counter_once(
-    scope: Litellm_EntityType, entries: tuple[str, ...], requested: str
+    scope: Litellm_EntityType, entry_templates: tuple[str, ...], requested_template: str
 ) -> None:
+    target: Final = get_model_latest_aliases()["anthropic"]["claude-opus-latest"]
+    entries: Final = tuple(template.format(target=target) for template in entry_templates)
+    requested: Final = requested_template.format(target=target)
     budget: Final = {entry: FAMILY_CAP for entry in entries}
     cache: Final = DualCache()
     limiter: Final = _family_limiter(dual_cache=cache)
@@ -700,7 +755,7 @@ async def test_latest_alias_spend_charges_each_governing_counter_once(
         {
             "call_type": "acompletion",
             "standard_logging_object": {
-                "model": "claude-opus-5-5",
+                "model": target,
                 "model_group": requested,
                 "response_cost": CHAT_COST,
                 "metadata": {"user_api_key_hash": KEY_HASH, "user_api_key_team_id": TEAM_ID},

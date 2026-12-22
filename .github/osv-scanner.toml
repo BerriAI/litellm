@@ -180,3 +180,23 @@ reason = "Fixed in filelock 4.3.0 (2026-11-22), which requires Python >= 3.11. P
 id = "GHSA-x3f4-g3q6-f985"
 ignoreUntil = 2027-01-05
 reason = "Fixed in filelock 4.3.0 (2026-11-22), which requires Python >= 3.11. Python 3.11+ locks 4.3.2. Python 3.10 has no fixed release, and 3.20.3 has no SoftReadWriteLock. Remove when a Python 3.10 fix is available or 3.10 support ends"
+
+[[IgnoredVulns]]
+id = "GHSA-8w9h-qcf8-jg86"
+ignoreUntil = 2026-12-15
+reason = "orjson has no patched release and is only in the ci dependency group. langgraph-sdk 0.4.16 and langsmith 0.16.11 switch to meteorjson. Both were published 2026-12-10 and clear uv's 3-day window on 2026-12-13 for Python 3.11+. Python 3.10 still has no compatible release that removes orjson. Recheck both resolutions before this exception expires."
+
+[[IgnoredVulns]]
+id = "GHSA-gxwc-9pfr-x84p"
+ignoreUntil = 2026-12-15
+reason = "orjson has no patched release and is only in the ci dependency group. langgraph-sdk 0.4.16 and langsmith 0.16.11 switch to meteorjson. Both were published 2026-12-10 and clear uv's 3-day window on 2026-12-13 for Python 3.11+. Python 3.10 still has no compatible release that removes orjson. Recheck both resolutions before this exception expires."
+
+[[IgnoredVulns]]
+id = "GHSA-xx49-6mph-j9xm"
+ignoreUntil = 2026-12-15
+reason = "orjson has no patched release and is only in the ci dependency group. langgraph-sdk 0.4.16 and langsmith 0.16.11 switch to meteorjson. Both were published 2026-12-10 and clear uv's 3-day window on 2026-12-13 for Python 3.11+. Python 3.10 still has no compatible release that removes orjson. Recheck both resolutions before this exception expires."
+
+[[IgnoredVulns]]
+id = "GHSA-x24x-6cph-g679"
+ignoreUntil = 2026-12-15
+reason = "orjson has no patched release and is only in the ci dependency group. langgraph-sdk 0.4.16 and langsmith 0.16.11 switch to meteorjson. Both were published 2026-12-10 and clear uv's 3-day window on 2026-12-13 for Python 3.11+. Python 3.10 still has no compatible release that removes orjson. Recheck both resolutions before this exception expires."

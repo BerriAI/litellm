@@ -1,6 +1,6 @@
 from typing import Literal
 
-from litellm.cost.shared.utils import generic_cost_per_token
+from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.types.utils import CallTypes, Usage
 
 
@@ -15,6 +15,7 @@ def cost_per_token(
     usage: Usage,
     service_tier: str | None = None,
     data_residency: str | None = None,
+    completion_window: str | None = None,
 ) -> tuple[float, float]:
     return generic_cost_per_token(
         model=model,
@@ -22,4 +23,5 @@ def cost_per_token(
         custom_llm_provider="openai",
         service_tier=service_tier,
         data_residency=data_residency,
+        completion_window=completion_window,
     )

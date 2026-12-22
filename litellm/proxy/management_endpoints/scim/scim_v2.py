@@ -68,6 +68,7 @@ from litellm.proxy.management_endpoints.internal_user_endpoints import new_user
 from litellm.proxy.management_endpoints.scim.scim_errors import ScimError, ScimRoute, scim_detail_of
 from litellm.proxy.management_endpoints.scim.scim_transformations import (
     ScimTransformations,
+    uses_user_id_as_username,
 )
 from litellm.proxy.management_endpoints.team_endpoints import (
     delete_validated_team_rows,
@@ -243,6 +244,8 @@ class UserProvisionerHelpers:
         )
 
         if new_user_request.user_id != existing_user.user_id:
+            if uses_user_id_as_username():
+                raise HTTPException(status_code=409, detail="Email already belongs to a different user ID.")
             verbose_proxy_logger.info(
                 "SCIM: email %s already provisioned as user_id=%s, keeping that id instead of re-keying to %s",
                 new_user_request.user_email,
@@ -1313,14 +1316,6 @@ async def _get_team_member_user_ids_from_team(team: LiteLLM_TeamTable) -> list[s
     return member_user_ids
 
 
-# Dependency to set the correct SCIM Content-Type
-async def set_scim_content_type(response: Response):
-    """Sets the Content-Type header to application/scim+json"""
-    # Check if content type is already application/json, only override in that case
-    # Avoids overriding for non-JSON responses or already correct types if they were set manually
-    response.headers["Content-Type"] = "application/scim+json"
-
-
 def _get_resource_types(base_url: str = "/scim/v2") -> Sequence[SCIMResourceType]:
     """Return the list of SCIM ResourceType definitions per RFC 7643 Section 6."""
     return [
@@ -1363,7 +1358,7 @@ def _get_schemas() -> Sequence[SCIMSchema]:
                     multiValued=False,
                     description="Unique identifier for the User.",
                     required=True,
-                    mutability="readWrite",
+                    mutability="immutable" if uses_user_id_as_username() else "readWrite",
                     returned="default",
                     uniqueness="server",
                 ),
@@ -1560,13 +1555,13 @@ def _get_schemas() -> Sequence[SCIMSchema]:
 @scim_router.get(
     "",
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 @scim_router.get(
     "/",
     status_code=200,
     include_in_schema=False,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def get_scim_base(request: Request):
     """
@@ -1592,7 +1587,7 @@ async def get_scim_base(request: Request):
 @scim_router.get(
     "/ResourceTypes",
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def get_resource_types(request: Request):
     """
@@ -1617,7 +1612,7 @@ async def get_resource_types(request: Request):
 @scim_router.get(
     "/ResourceTypes/{resource_type_id}",
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def get_resource_type(
     request: Request,
@@ -1641,7 +1636,7 @@ async def get_resource_type(
 @scim_router.get(
     "/Schemas",
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def get_schemas(request: Request):
     """
@@ -1665,7 +1660,7 @@ async def get_schemas(request: Request):
 @scim_router.get(
     "/Schemas/{schema_id:path}",
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def get_schema(
     request: Request,
@@ -1689,7 +1684,7 @@ async def get_schema(
     "/ServiceProviderConfig",
     response_model=SCIMServiceProviderConfig,
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def get_service_provider_config(request: Request):
     """Return SCIM Service Provider Configuration."""
@@ -1723,6 +1718,8 @@ def _user_filter_conditions(scim_filter: str | None) -> tuple[Mapping[str, objec
         return {}, None
     match _parse_scim_eq_filter(scim_filter):
         case ("username", value):
+            if uses_user_id_as_username():
+                return {"user_id": value}, None
             return {"OR": [{"user_email": value}, {"user_id": value}]}, value
         case ("emails.value", value):
             return {"user_email": value}, None
@@ -1739,7 +1736,7 @@ def _user_filter_conditions(scim_filter: str | None) -> tuple[Mapping[str, objec
     "/Users",
     response_model=SCIMListResponse,
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def get_users(
     startIndex: int = Query(1, ge=1),
@@ -1795,7 +1792,7 @@ async def get_users(
     "/Users/{user_id}",
     response_model=SCIMUser,
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def get_user(
     user_id: str = Path(..., title="User ID"),
@@ -1819,7 +1816,7 @@ async def get_user(
     "/Users",
     response_model=SCIMUser,
     status_code=201,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def create_user(
     user: SCIMUser = Body(...),
@@ -1833,6 +1830,9 @@ async def create_user(
 
         # Extract data from SCIM user
         user_data: Final = _extract_scim_user_data(user)
+
+        if uses_user_id_as_username() and not (user.userName and user.userName.strip()):
+            raise HTTPException(status_code=400, detail="userName is required when mapped to user_id.")
 
         # Check if user already exists
         if user.userName:
@@ -1894,7 +1894,7 @@ async def create_user(
     "/Users/{user_id}",
     response_model=SCIMUser,
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def update_user(
     user_id: str = Path(..., title="User ID"),
@@ -1915,6 +1915,8 @@ async def update_user(
 
         prev_active: Final = _user_scim_active(existing_user)
 
+        if uses_user_id_as_username() and "userName" in user.model_fields_set:
+            _validate_mapped_username(user_id, user.userName)
         user_data: Final = _extract_scim_user_data(user)
 
         # SCIM PUT may legally omit `active` (full-replace with the field absent).
@@ -1979,6 +1981,8 @@ async def update_user(
 
         return scim_user
 
+    except ScimError:
+        raise
     except Exception as e:
         raise handle_exception_on_proxy(e)
 
@@ -2528,6 +2532,14 @@ def _handle_generic_metadata(path: str, op_type: str, value: object, metadata: d
         metadata[path] = value
 
 
+_USERNAME_PATHS: Final = frozenset({"username", "urn:ietf:params:scim:schemas:core:2.0:user:username"})
+
+
+def _validate_mapped_username(user_id: str, value: object) -> None:
+    if value != user_id:
+        raise ScimError(status_code=400, detail="userName must match the immutable user ID.", scim_type="mutability")
+
+
 def _apply_patch_ops(
     existing_user: LiteLLM_UserTable,
     patch_ops: SCIMPatchOp,
@@ -2552,6 +2564,7 @@ def _apply_patch_ops(
     if isinstance(enterprise, _InvalidEnterpriseValue):
         _raise_invalid_enterprise_value(enterprise)
 
+    mapped: Final = uses_user_id_as_username()
     for op in patch_ops.Operations:
         path = op.path.lower() if isinstance(op.path, str) else ""
         value = op.value
@@ -2563,7 +2576,9 @@ def _apply_patch_ops(
                 if _enterprise_extension_sub_path(key) is not None:
                     continue
                 key_lower = key.lower()
-                if key_lower == "active":
+                if mapped and key_lower in _USERNAME_PATHS:
+                    _validate_mapped_username(existing_user.user_id, None if op_type == "remove" else val)
+                elif key_lower == "active":
                     _handle_active_update(op_type, val, metadata)
                 elif key_lower == "displayname":
                     _handle_displayname_update(op_type, val, update_data)
@@ -2583,7 +2598,9 @@ def _apply_patch_ops(
                             )
             continue
 
-        if path == "displayname":
+        if mapped and path in _USERNAME_PATHS:
+            _validate_mapped_username(existing_user.user_id, None if op_type == "remove" else value)
+        elif path == "displayname":
             _handle_displayname_update(op_type, value, update_data)
         elif path == "externalid":
             _handle_externalid_update(op_type, value, update_data)
@@ -2763,7 +2780,7 @@ async def patch_team_membership(
     "/Users/{user_id}",
     response_model=SCIMUser,
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def patch_user(
     user_id: str = Path(..., title="User ID"),
@@ -2828,6 +2845,8 @@ async def patch_user(
 
         return scim_user
 
+    except ScimError:
+        raise
     except Exception as e:
         raise handle_exception_on_proxy(e)
 
@@ -2843,7 +2862,7 @@ class _TeamWhereConditions(TypedDict, total=False):
     "/Groups",
     response_model=SCIMListResponse,
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def get_groups(
     startIndex: int = Query(1, ge=1),
@@ -2923,7 +2942,7 @@ async def get_groups(
     "/Groups/{group_id}",
     response_model=SCIMGroup,
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def get_group(
     group_id: str = Path(..., title="Group ID"),
@@ -2959,7 +2978,7 @@ def _new_team_request_with_defaults(
     "/Groups",
     response_model=SCIMGroup,
     status_code=201,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def create_group(
     group: SCIMGroup = Body(...),
@@ -3013,7 +3032,7 @@ async def create_group(
     "/Groups/{group_id}",
     response_model=SCIMGroup,
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def update_group(
     group_id: str = Path(..., title="Group ID"),
@@ -3433,7 +3452,7 @@ async def _fill_new_group(group_id: str, member_ids: frozenset[str], prisma_clie
     "/Groups/{group_id}",
     response_model=SCIMGroup,
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def patch_group(
     group_id: str = Path(..., title="Group ID"),

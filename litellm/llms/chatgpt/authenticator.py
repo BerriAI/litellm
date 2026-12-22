@@ -10,7 +10,7 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger
 from litellm.constants import HTTP_HANDLER_CONNECT_TIMEOUT_SECONDS
-from litellm.litellm_core_utils.asyncify import can_block_current_thread
+from litellm.litellm_core_utils.asyncify import can_block_current_thread, wait_for_a_human
 from litellm.litellm_core_utils.request_timeout_resolver import get_configured_request_timeout
 from litellm.llms.custom_httpx.http_handler import get_httpx_client
 
@@ -121,11 +121,11 @@ class Authenticator:
 
         cooldown_remaining: Final = self._get_device_code_cooldown_remaining(auth_data)
         if cooldown_remaining > 0:
-            token: Final = self._wait_for_access_token(cooldown_remaining)
+            token: Final = wait_for_a_human(lambda: self._wait_for_access_token(cooldown_remaining))
             if token:
                 return token
 
-        tokens: Final = self._login_device_code()
+        tokens: Final = wait_for_a_human(self._login_device_code)
         return tokens["access_token"]
 
     def get_account_id(self, access_token: str | None = None) -> str | None:

@@ -19,7 +19,6 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final, Protocol
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from fastapi.responses import ORJSONResponse
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
@@ -32,6 +31,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     read_request_body,
     safe_get_request_query_params,
 )
+from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 
 if TYPE_CHECKING:
     from litellm.proxy.proxy_server import ProxyConfig
@@ -186,7 +186,7 @@ def _proxy_server_imports() -> _ProxyServerImports:
 @router.post(
     "/v1beta/agents",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
 )
 async def create_gemini_agent(
     request: Request,
@@ -260,7 +260,7 @@ async def create_gemini_agent(
 @router.get(
     "/v1beta/agents",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
 )
 async def list_gemini_agents(
     request: Request,
@@ -318,7 +318,7 @@ async def list_gemini_agents(
 @router.get(
     "/v1beta/agents/{name}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
 )
 async def get_gemini_agent(
     request: Request,
@@ -377,7 +377,7 @@ async def get_gemini_agent(
 @router.delete(
     "/v1beta/agents/{name}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
 )
 async def delete_gemini_agent(
     request: Request,
@@ -436,7 +436,7 @@ async def delete_gemini_agent(
 @router.get(
     "/v1beta/agents/{name}/versions",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
 )
 async def list_gemini_agent_versions(
     request: Request,

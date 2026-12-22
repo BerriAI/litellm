@@ -53,7 +53,7 @@ import litellm.proxy.proxy_server as proxy_server
 from litellm.constants import (
     UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY,
 )
-from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.openai_files_endpoints.common_utils import (
     encode_file_id_with_model,
@@ -67,6 +67,7 @@ from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
 from litellm.types.utils import CredentialItem, LiteLLMBatch, SpecialEnums
 
 from fastapi import HTTPException, Request, Response
+from fastapi.testclient import TestClient
 from starlette.datastructures import Headers, QueryParams
 
 # --------------------------------------------------------------------------- #
@@ -1647,6 +1648,44 @@ async def test_create__tells_the_caller_not_to_resend_only_a_create_the_provider
         answer_without_the_notice.message + notice,
         answer_without_the_notice.type,
     )
+
+
+@pytest.mark.parametrize(
+    ("caller", "notice"),
+    [
+        (
+            UserAPIKeyAuth(api_key="<API_KEY>", user_role=LitellmUserRoles.INTERNAL_USER),
+            "The provider may already have created this batch, but LiteLLM has no record of it, "
+            "so it will not show in your batch list and you cannot cancel it here. "
+            "Ask your LiteLLM admin to look for it at the provider before you send it again, "
+            "since a second send may run it twice",
+        ),
+        (
+            UserAPIKeyAuth(api_key="<API_KEY>", user_role=LitellmUserRoles.PROXY_ADMIN),
+            "The provider may already have created this batch, but LiteLLM has no record of it, "
+            "so it will not show in your batch list. Look for it at the provider before you send it again, "
+            "since a second send may run it twice",
+        ),
+    ],
+    ids=["internal_user", "proxy_admin"],
+)
+async def test_create__tells_a_caller_whose_batch_list_comes_from_litellm_that_the_batch_will_not_show_there(
+    harness, openai_env_creds, caller: UserAPIKeyAuth, notice: str
+):
+    set_body(harness, {"input_file_id": "file-plain", "endpoint": "/v1/chat/completions", "completion_window": "24h"})
+    harness.logging.get_proxy_hook = MagicMock(
+        return_value=PROXY_LiteLLMManagedFiles(MagicMock(async_set_cache=AsyncMock()), prisma_client=AsyncMock())
+    )
+    error: Final = _raised_from(
+        openai.APITimeoutError(request=_UPSTREAM_BATCH_CREATE), httpx.ReadTimeout("no answer in time")
+    )
+    harness.litellm_acreate.side_effect = error
+
+    with pytest.raises(ProxyException) as raised:
+        await call_create(harness, user=caller)
+
+    assert raised.value.headers.get("x-should-retry") == "false"
+    assert raised.value.message == handle_exception_on_proxy(error).message + "\n\n" + notice
 
 
 async def test_create__tells_the_caller_not_to_resend_a_mistral_batch_whose_post_timed_out_after_it_was_sent(
@@ -3634,6 +3673,32 @@ async def test_retrieve__managed_batch_defers_cost_to_the_poller_when_it_is_runn
 
 
 @pytest.mark.asyncio
+async def test_cancel__managed_batch_defers_status_retirement_to_the_poller_when_active(cancel_harness):
+    with patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=True)):
+        await call_cancel(cancel_harness, _unified_batch_id())
+
+    assert cancel_harness.update_batch_in_db.await_count == 1
+    assert cancel_harness.update_batch_in_db.await_args.kwargs["poller_owns_accounting"] is True
+    hook_data = cancel_harness.logging.post_call_success_hook.await_args.kwargs["data"]
+    assert (hook_data.get("litellm_metadata") or {}).get("batch_ignore_default_logging") is True
+
+
+@pytest.mark.asyncio
+async def test_retrieve__stored_terminal_managed_batch_still_defers_status_retirement_to_the_poller(retrieve_harness):
+    retrieve_harness.get_batch_from_db.return_value = (
+        MagicMock(),
+        make_batch(id="batch-from-db", status="cancelled"),
+    )
+
+    with patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=True)):
+        await call_retrieve(retrieve_harness, _unified_batch_id())
+
+    retrieve_harness.router.aretrieve_batch.assert_not_called()
+    hook_data = retrieve_harness.logging.post_call_success_hook.await_args.kwargs["data"]
+    assert (hook_data.get("litellm_metadata") or {}).get("batch_ignore_default_logging") is True
+
+
+@pytest.mark.asyncio
 async def test_retrieve__managed_batch_still_accounts_inline_without_a_poller(retrieve_harness):
     with patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=False)):
         await call_retrieve(retrieve_harness, _unified_batch_id())
@@ -3963,3 +4028,37 @@ async def test_cancel__executed_batch_rejects_key_without_model_grant(cancel_har
     factory.assert_not_called()
     runner.cancel.assert_not_called()
     cancel_harness.router_acancel.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "request_kwargs", "call_type"),
+    [
+        (
+            "POST",
+            "/v1/batches",
+            {
+                "json": {"input_file_id": "file-1", "endpoint": "/v1/chat/completions", "completion_window": "24h"},
+                "headers": [("x-litellm-model", "model-a"), ("x-litellm-model", "model-b")],
+            },
+            "acreate_batch",
+        ),
+        ("GET", "/v1/batches", {"json": {"model": 123}}, "alist_batches"),
+        ("GET", "/v1/batches/batch-raw", {}, "aretrieve_batch"),
+        ("POST", "/v1/batches/batch-raw/cancel", {}, "acancel_batch"),
+    ],
+)
+def test_a_rejected_batches_request_logs_the_batches_call_type(
+    monkeypatch: pytest.MonkeyPatch,
+    admin_proxy_client: TestClient,
+    failed_spend_row: Callable[[], tuple[str, str]],
+    method: str,
+    path: str,
+    request_kwargs: dict[str, object],
+    call_type: str,
+) -> None:
+    monkeypatch.setattr(litellm, "require_managed_files", True)
+
+    response: Final = admin_proxy_client.request(method, path, **request_kwargs)
+
+    assert response.status_code == 400, response.text
+    assert failed_spend_row() == ("failure", call_type)

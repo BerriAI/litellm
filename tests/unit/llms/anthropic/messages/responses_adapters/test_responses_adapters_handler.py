@@ -4,6 +4,7 @@ import os
 import sys
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator, Mapping
 from contextlib import nullcontext
+from functools import partial
 from itertools import chain
 from typing import Final, Literal, Protocol, cast, runtime_checkable
 from unittest.mock import AsyncMock, patch
@@ -11,6 +12,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 import respx
+import time_machine
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../../../..")))
 
@@ -30,11 +32,17 @@ from litellm.llms.anthropic.messages.responses_adapters.handler import (
     LiteLLMMessagesToResponsesAPIHandler,
     _build_responses_kwargs,
 )
-from litellm.llms.anthropic.messages.utils import model_reasoning_efforts
+from litellm.llms.anthropic.messages.utils import (
+    MessagesKeyHashStamp,
+    messages_key_hash_stamp,
+    model_reasoning_efforts,
+)
 from litellm.llms.openai.responses.count_tokens.token_counter import OpenAITokenCounter
+from litellm.responses.instructions_length import RESPONSES_INSTRUCTIONS_MAX_LENGTH
 from litellm.router import Router
 from litellm.utils import is_generalized_model_info
 from litellm.litellm_core_utils.reasoning_effort_capability import resolve_supported_reasoning_efforts
+from litellm.litellm_core_utils.reasoning_effort_utils import PERSISTENT_REASONING_ITEM_TYPES
 from litellm.types.integrations.custom_logger import CONVERTED_STREAM_KEYS, converted_stream_requested
 from litellm.types.llms.anthropic import AnthropicOutputConfig
 
@@ -123,6 +131,62 @@ def test_explicit_caller_instructions_are_combined_with_preserved_system_text(
         ),
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
     ]
+
+
+OK_RESPONSE: Final = {
+    "id": "resp_ok",
+    "object": "response",
+    "created_at": 1,
+    "status": "completed",
+    "model": "gpt-6.2-sol",
+    "output": [
+        {
+            "type": "message",
+            "id": "msg_ok",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "OK", "annotations": []}],
+        }
+    ],
+    "usage": {"input_tokens": 10, "output_tokens": 1, "total_tokens": 11},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller", "moved"),
+    [("r" * RESPONSES_INSTRUCTIONS_MAX_LENGTH, True), ("Caller rule: answer in plain words.", False)],
+    ids=["joined_over_the_length_cap", "joined_under_the_length_cap"],
+)
+async def test_dropping_instructions_removes_only_the_joined_text_the_length_cap_left_in_instructions(
+    caller: str, moved: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post("https://api.openai.com/v1/responses").mock(
+            return_value=httpx.Response(200, json=OK_RESPONSE)
+        )
+        await litellm.anthropic.messages.acreate(
+            model="openai/responses/gpt-6.2-sol",
+            max_tokens=16,
+            system="Reply exactly OK.",
+            messages=[{"role": "user", "content": "hi"}],
+            api_key="<API_KEY>",
+            cache={"no-cache": True},
+            instructions=caller,
+            truncation="auto",
+            additional_drop_params=["instructions"],
+        )
+    sent: Final = json.loads(upstream.calls.last.request.content)
+    joined: Final = {
+        "type": "message",
+        "role": "system",
+        "content": [{"type": "input_text", "text": f"Reply exactly OK.\n{caller}"}],
+    }
+    user_turn: Final = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+
+    assert "instructions" not in sent
+    assert sent["input"] == ([joined, user_turn] if moved else [user_turn])
 
 
 def _messages_history(history: tuple[tuple[str, str], ...]) -> tuple[dict[str, str], ...]:
@@ -311,6 +375,75 @@ async def test_messages_rejects_previous_response_id_before_calling_the_provider
     assert "/v1/responses" in rejected.value.message
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "url", "provider_params"),
+    (
+        ("openai/responses/gpt-6.2-sol", "https://api.openai.com/v1/responses", {}),
+        (
+            "azure/responses/gpt-6.2-sol",
+            "https://example.openai.azure.com/openai/",
+            {"api_base": "https://example.openai.azure.com", "api_version": "2025-03-01-preview"},
+        ),
+        (
+            "azure/gpt-5.2-codex",
+            "https://example.openai.azure.com/openai/",
+            {"api_base": "https://example.openai.azure.com", "api_version": "2025-03-01-preview"},
+        ),
+    ),
+)
+@pytest.mark.parametrize(
+    "caller_override",
+    (
+        {"extra_body": {"user": "request-id", "store": False}},
+        {"drop_params": True, "additional_drop_params": ["user"], "extra_body": {"store": False}},
+    ),
+    ids=("extra-body-user", "drop-user"),
+)
+async def test_stamped_messages_keep_authenticated_user_in_responses_body(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    url: str,
+    provider_params: Mapping[str, str],
+    caller_override: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    stamp: Final = MessagesKeyHashStamp("authenticated-id", None)
+    with respx.mock(assert_all_called=True) as router, messages_key_hash_stamp(stamp):
+        upstream: Final = router.post(url__startswith=url).respond(
+            200,
+            json={
+                "id": "resp_wire",
+                "object": "response",
+                "created_at": 1789788253,
+                "status": "completed",
+                "model": "gpt-6.2-sol",
+                "output": [
+                    {
+                        "id": "msg_wire",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+                    }
+                ],
+                "usage": {"input_tokens": 10, "output_tokens": 0, "total_tokens": 10},
+            },
+        )
+        await litellm.anthropic.messages.acreate(
+            model=model,
+            max_tokens=16,
+            messages=[{"role": "user", "content": "hi"}],
+            **provider_params,
+            metadata={"user_id": stamp.key_hash},
+            api_key="<API_KEY>",
+            **caller_override,
+        )
+
+    body: Final = json.loads(upstream.calls.last.request.content)
+    assert (body["user"], body["store"]) == (stamp.key_hash, False)
+
+
 def test_build_responses_kwargs_never_asks_the_nested_call_to_replay_a_stream():
     responses_kwargs: Final = _build_responses_kwargs(
         max_tokens=1024,
@@ -368,6 +501,30 @@ def test_build_responses_kwargs_asks_openai_for_encrypted_reasoning_without_thin
     )
     assert responses_kwargs["include"] == ["reasoning.encrypted_content"]
     assert "reasoning" not in responses_kwargs
+
+
+@pytest.mark.parametrize(
+    "model, deployment_kwargs, asks_for_encrypted_reasoning",
+    [
+        ("openai/gpt-4o-mini", {"custom_llm_provider": "openai"}, False),
+        ("azure/gpt-4o-mini", {"custom_llm_provider": "azure"}, False),
+        ("azure/my-mini", {"custom_llm_provider": "azure", "model_info": {"base_model": "azure/gpt-4o-mini"}}, False),
+        ("azure/my-mini", {"custom_llm_provider": "azure", "base_model": "azure/gpt-4o-mini"}, False),
+        ("azure/my-luna", {"custom_llm_provider": "azure", "model_info": {"base_model": "azure/gpt-5.6-luna"}}, True),
+        ("openai/gpt-5.6-luna", {"custom_llm_provider": "openai"}, True),
+        ("openai/my-unlisted-deployment", {"custom_llm_provider": "openai"}, True),
+    ],
+)
+def test_build_responses_kwargs_asks_for_encrypted_reasoning_unless_the_model_is_known_not_to_reason(
+    model: str, deployment_kwargs: dict[str, object], asks_for_encrypted_reasoning: bool
+) -> None:
+    responses_kwargs: Final = _build_responses_kwargs(
+        max_tokens=1024,
+        messages=MESSAGES,
+        model=model,
+        extra_kwargs=deployment_kwargs,
+    )
+    assert ("reasoning.encrypted_content" in responses_kwargs.get("include", [])) == asks_for_encrypted_reasoning
 
 
 def test_build_responses_kwargs_skips_include_for_a_responses_provider_that_rejects_it():
@@ -1204,7 +1361,10 @@ def test_client_cache_control_reaches_gpt_5_6_as_a_prompt_cache_breakpoint_on_th
     [
         pytest.param(
             {"role": "user", "content": [{"type": "text", "text": "look"}, {"type": "text", "text": "now"}]},
-            [{"type": "input_text", "text": "look"}, {"type": "input_text", "text": "now", "prompt_cache_breakpoint": {"mode": "explicit", "ttl": "12h"}}],
+            [
+                {"type": "input_text", "text": "look"},
+                {"type": "input_text", "text": "now", "prompt_cache_breakpoint": {"mode": "explicit", "ttl": "12h"}},
+            ],
             id="block-list",
         ),
         pytest.param(
@@ -1659,6 +1819,9 @@ DOCS_SERVER: Final = {"type": "url", "name": "docs", "url": "https://mcp.example
         pytest.param("fast", {**OPENAI_API, "service_tier": "auto"}, "priority", id="fast-wins-over-auto"),
         pytest.param(None, {**OPENAI_API, "service_tier": "flex"}, "flex", id="forwarded-tier"),
         pytest.param(None, {**OPENAI_API, "service_tier": "auto"}, "auto", id="forwarded-auto"),
+        pytest.param(
+            None, {**OPENAI_API, "service_tier": "standard_only"}, "default", id="anthropic-standard-only-as-default"
+        ),
     ],
 )
 def test_speed_fast_asks_for_the_priority_tier_unless_a_specific_service_tier_is_forwarded(
@@ -2200,6 +2363,7 @@ async def _body_sent_upstream(
     *,
     model: str = MODE_REFUSING_MODEL,
     upstream_url: str = "https://api.openai.com/v1/responses",
+    messages: list[dict[str, object]] = MESSAGES,
     **request_fields: object,
 ) -> Mapping[str, object]:
     monkeypatch.setenv("OPENAI_API_KEY", "sk-reasoning-test")
@@ -2228,12 +2392,510 @@ async def _body_sent_upstream(
     upstream: Final = respx_mock.post(upstream_url).respond(status_code=200, json=TEXT_RESPONSE)
     await LiteLLMMessagesToResponsesAPIHandler.async_anthropic_messages_handler(
         max_tokens=64,
-        messages=MESSAGES,
+        messages=messages,
         model=f"openai/{model}",
         custom_llm_provider="openai",
         **request_fields,
     )
     return json.loads(upstream.calls[0].request.content)
+
+
+PERSISTENT_REASONING: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
+
+
+def _register_persistence(monkeypatch: pytest.MonkeyPatch, model: str, *, persistent: bool) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "litellm_provider": "openai",
+            "mode": "responses",
+            "supports_reasoning": True,
+            "supports_persistent_reasoning": persistent,
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0,
+        },
+    )
+    monkeypatch.setattr(litellm, "open_ai_chat_completion_models", {*litellm.open_ai_chat_completion_models, model})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize(
+    "thinking_fields",
+    [
+        {},
+        {"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}},
+        {"thinking": {"type": "adaptive"}, "output_config": {"effort": "turbo"}},
+        {"thinking": {"type": "enabled", "budget_tokens": 2048}},
+    ],
+)
+@pytest.mark.parametrize(
+    "persistent_fields",
+    [{"reasoning_effort": PERSISTENT_REASONING}, {"extra_body": {"reasoning": PERSISTENT_REASONING}}],
+)
+async def test_messages_sends_persistent_reasoning_over_the_thinking_effort_with_one_clock_tool(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    drop_params: bool,
+    thinking_fields: dict[str, object],
+    persistent_fields: dict[str, object],
+) -> None:
+    _register_persistence(monkeypatch, "gpt-6.3-persistent", persistent=True)
+
+    body: Final = await _body_sent_upstream(
+        respx_mock,
+        monkeypatch,
+        model="gpt-6.3-persistent",
+        drop_params=drop_params,
+        **thinking_fields,
+        **persistent_fields,
+    )
+
+    assert body["reasoning"] == PERSISTENT_REASONING
+    assert body["tools"] == [{"type": "clock"}]
+
+
+@pytest.mark.asyncio
+async def test_messages_sends_an_anthropic_clock_tool_as_the_hosted_clock(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _register_persistence(monkeypatch, "gpt-6.3-persistent", persistent=True)
+
+    body: Final = await _body_sent_upstream(
+        respx_mock,
+        monkeypatch,
+        model="gpt-6.3-persistent",
+        reasoning_effort=PERSISTENT_REASONING,
+        tools=[{"type": "clock"}, {"name": "lookup", "input_schema": {"type": "object", "properties": {}}}],
+    )
+
+    assert body["tools"] == [
+        {"type": "clock"},
+        {"type": "function", "name": "lookup", "strict": False, "parameters": {"type": "object", "properties": {}}},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("persistent", "request_fields"),
+    [
+        (True, {"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}}),
+        (False, {"reasoning_effort": PERSISTENT_REASONING, "drop_params": True}),
+        (False, {"reasoning_effort": PERSISTENT_REASONING, "thinking": {"type": "adaptive"}, "drop_params": True}),
+        (True, {"reasoning_effort": PERSISTENT_REASONING, "extra_body": {"reasoning": None}}),
+    ],
+)
+async def test_messages_adds_no_clock_tool_unless_persistent_reasoning_is_sent(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    persistent: bool,
+    request_fields: dict[str, object],
+) -> None:
+    _register_persistence(monkeypatch, "gpt-6.3-model", persistent=persistent)
+
+    body: Final = await _body_sent_upstream(respx_mock, monkeypatch, model="gpt-6.3-model", **request_fields)
+
+    assert "experimental" not in cast(Mapping[str, object], body.get("reasoning") or {})
+    assert "tools" not in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "dropped",
+    [
+        ["reasoning_effort"],
+        ["reasoning"],
+        ["reasoning_effort.experimental"],
+        ["reasoning.experimental"],
+        ["reasoning_effort.experimental.persistent"],
+        ["reasoning.experimental.persistent"],
+    ],
+)
+@pytest.mark.parametrize(
+    "request_fields",
+    [
+        pytest.param({"reasoning_effort": PERSISTENT_REASONING}, id="deployment-effort"),
+        pytest.param(
+            {
+                "reasoning_effort": PERSISTENT_REASONING,
+                "thinking": {"type": "adaptive"},
+                "output_config": {"effort": "high"},
+            },
+            id="deployment-effort-under-client-thinking",
+        ),
+    ],
+)
+async def test_messages_sends_no_persistent_setup_when_the_client_drops_the_persistent_reasoning(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    dropped: list[str],
+    request_fields: dict[str, object],
+) -> None:
+    _register_persistence(monkeypatch, "gpt-6.3-persistent", persistent=True)
+
+    body: Final = await _body_sent_upstream(
+        respx_mock,
+        monkeypatch,
+        model="gpt-6.3-persistent",
+        messages=[
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": [{"type": "text", "text": "hi"}]},
+            {"role": "user", "content": "and again"},
+        ],
+        additional_drop_params=dropped,
+        **request_fields,
+    )
+
+    sent_types: Final = [item.get("type") for item in cast(list[dict[str, object]], body["input"])]
+    sent_experimental: Final = cast(Mapping[str, object], body.get("reasoning") or {}).get("experimental") or {}
+    assert "persistent" not in cast(Mapping[str, object], sent_experimental)
+    assert "tools" not in body
+    assert PERSISTENT_REASONING_ITEM_TYPES.isdisjoint(sent_types)
+
+
+@pytest.mark.parametrize(
+    ("thinking_fields", "sent_effort"),
+    [({}, None), ({"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}}, "high")],
+)
+def test_build_responses_kwargs_adds_no_clock_or_deadline_for_a_backend_that_ignores_persistence(
+    thinking_fields: dict[str, object], sent_effort: str | None
+) -> None:
+    responses_kwargs: Final = _build_responses_kwargs(
+        max_tokens=1024,
+        messages=[
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": [{"type": "text", "text": "hi"}]},
+            {"role": "user", "content": "and again"},
+        ],
+        model="xai/grok-4.7-latest",
+        extra_kwargs={"custom_llm_provider": "xai", "reasoning_effort": PERSISTENT_REASONING},
+        **thinking_fields,
+    )
+
+    sent_reasoning: Final = cast(Mapping[str, object], responses_kwargs.get("reasoning") or {})
+    sent_input: Final = cast(list[Mapping[str, object]], responses_kwargs["input"])
+    assert "tools" not in responses_kwargs
+    assert sent_reasoning.get("effort") == sent_effort
+    assert "experimental" not in sent_reasoning
+    assert not [item for item in sent_input if item.get("type") in ("reasoning_deadline", "current_time_reminder")]
+
+
+LOOKUP_TOOL: Final = {"name": "lookup", "input_schema": {"type": "object", "properties": {}}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("messages", "first_answer"),
+    [
+        (
+            [
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": [{"type": "text", "text": "hi"}]},
+                {"role": "user", "content": "and again"},
+            ],
+            {"role": "assistant"},
+        ),
+        (
+            [
+                {"role": "user", "content": "look it up"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "redacted_thinking", "data": encrypted_reasoning_signature("enc-1")},
+                        {"type": "tool_use", "id": "call_1", "name": "lookup", "input": {}},
+                    ],
+                },
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "found it"}]},
+            ],
+            {"type": "reasoning", "encrypted_content": "enc-1"},
+        ),
+    ],
+)
+async def test_messages_continues_persistent_reasoning_with_a_fresh_deadline_before_the_first_answer(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    messages: list[dict[str, object]],
+    first_answer: dict[str, object],
+) -> None:
+    _register_persistence(monkeypatch, "gpt-6.3-persistent", persistent=True)
+
+    with time_machine.travel(datetime.datetime(2026, 12, 16, 10, 7, 30, tzinfo=datetime.timezone.utc), tick=False):
+        body: Final = await _body_sent_upstream(
+            respx_mock,
+            monkeypatch,
+            model="gpt-6.3-persistent",
+            messages=messages,
+            tools=[LOOKUP_TOOL],
+            thinking={"type": "adaptive"},
+            reasoning_effort=PERSISTENT_REASONING,
+        )
+
+    items: Final = cast(list[dict[str, object]], body["input"])
+    timing: Final = [item for item in items if item.get("type") in ("reasoning_deadline", "current_time_reminder")]
+    deadline, reminder = timing
+    assert items[0]["role"] == "user"
+    assert items[1:3] == timing
+    assert first_answer.items() <= items[3].items()
+    assert (deadline["type"], deadline["reason"]) == ("reasoning_deadline", "activated")
+    assert (reminder["current_time"], deadline["deadline"]) == ("2026-12-16T10:05:00Z", "2026-12-17T10:05:00Z")
+
+
+OPENAI_DEADLINE: Final = {
+    "type": "reasoning_deadline",
+    "id": "rd_openai",
+    "deadline": "2026-12-16T00:00:00Z",
+    "reason": "activated",
+}
+OPENAI_REMINDER: Final = {"type": "current_time_reminder", "id": "ctr_openai", "current_time": "2026-12-15T00:00:00Z"}
+OPENAI_REASONING: Final = {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "enc-1"}
+REPLAYED_REASONING: Final = {"type": "reasoning", "summary": [], "encrypted_content": "enc-1"}
+OPENAI_CLOCK_CALL: Final = {"type": "clock_call", "id": "cc_openai", "call_id": "call_clock"}
+OPENAI_CLOCK_OUTPUT: Final = {
+    "type": "clock_call_output",
+    "id": "cco_openai",
+    "call_id": "call_clock",
+    "output": "2026-12-15T00:00:05Z",
+}
+OPENAI_TEXT: Final = {
+    "type": "message",
+    "id": "msg_1",
+    "status": "completed",
+    "role": "assistant",
+    "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+}
+OPENAI_LOOKUP_CALL: Final = {
+    "type": "function_call",
+    "id": "fc_1",
+    "call_id": "call_lookup",
+    "name": "lookup",
+    "arguments": "{}",
+    "status": "completed",
+}
+PERSISTENT_ANSWER: Final = (OPENAI_DEADLINE, OPENAI_REMINDER, OPENAI_REASONING, OPENAI_TEXT)
+
+
+def _persistent_response(output: tuple[Mapping[str, object], ...]) -> dict[str, object]:
+    return {
+        "id": "resp_persistent",
+        "object": "response",
+        "created_at": 1797299625,
+        "status": "completed",
+        "model": "gpt-6.3-persistent",
+        "output": list(output),
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+    }
+
+
+def _persistent_sse(output: tuple[Mapping[str, object], ...]) -> bytes:
+    def item_events(index: int, item: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+        added: Final = {**item, "content": []} if item["type"] == "message" else item
+        text: Final = (
+            ({"type": "response.output_text.delta", "item_id": item["id"], "output_index": index, "delta": "hi"},)
+            if item["type"] == "message"
+            else ()
+        )
+        return (
+            {"type": "response.output_item.added", "output_index": index, "item": added},
+            *text,
+            {"type": "response.output_item.done", "output_index": index, "item": item},
+        )
+
+    events: Final = (
+        {"type": "response.created", "response": {**_persistent_response(()), "status": "in_progress"}},
+        *chain.from_iterable(item_events(index, item) for index, item in enumerate(output)),
+        {"type": "response.completed", "response": _persistent_response(output)},
+    )
+    return "".join(f"data: {json.dumps(event)}\n\n" for event in events).encode()
+
+
+def _streamed_content(chunks: Iterator[bytes]) -> list[dict[str, object]]:
+    events: Final = [json.loads(chunk.decode().split("data: ", 1)[1]) for chunk in chunks]
+    starts: Final = [dict(event["content_block"]) for event in events if event["type"] == "content_block_start"]
+    for event in events:
+        if event["type"] != "content_block_delta":
+            continue
+        block, delta = starts[event["index"]], event["delta"]
+        match delta["type"]:
+            case "text_delta":
+                block["text"] = f"{block.get('text', '')}{delta['text']}"
+            case "thinking_delta":
+                block["thinking"] = f"{block.get('thinking', '')}{delta['thinking']}"
+            case "signature_delta":
+                block["signature"] = delta["signature"]
+    return starts
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
+@pytest.mark.parametrize(
+    ("answer", "replayed"),
+    [
+        (PERSISTENT_ANSWER, [OPENAI_DEADLINE, OPENAI_REMINDER, REPLAYED_REASONING]),
+        (
+            (OPENAI_DEADLINE, OPENAI_REMINDER, OPENAI_REASONING, OPENAI_CLOCK_CALL, OPENAI_CLOCK_OUTPUT, OPENAI_TEXT),
+            [OPENAI_DEADLINE, OPENAI_REMINDER, REPLAYED_REASONING, OPENAI_CLOCK_CALL, OPENAI_CLOCK_OUTPUT],
+        ),
+        ((OPENAI_DEADLINE, OPENAI_REMINDER, OPENAI_LOOKUP_CALL), [OPENAI_DEADLINE, OPENAI_REMINDER]),
+    ],
+    ids=["timing-before-reasoning", "clock-after-reasoning", "tool-call-without-reasoning"],
+)
+def test_messages_replays_the_deadline_openai_sent_instead_of_minting_a_new_one(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+    answer: tuple[Mapping[str, object], ...],
+    replayed: list[Mapping[str, object]],
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "<API_KEY>")
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.delenv("LITELLM_REASONING_AUTO_SUMMARY", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    _register_persistence(monkeypatch, "gpt-6.3-persistent", persistent=True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    first_reply: Final = (
+        httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=_persistent_sse(answer))
+        if stream
+        else httpx.Response(200, json=_persistent_response(answer))
+    )
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/responses")
+    upstream.side_effect = [first_reply, httpx.Response(200, json=TEXT_RESPONSE)]
+    first_user: Final = {"role": "user", "content": "hello"}
+    request: Final = partial(
+        LiteLLMMessagesToResponsesAPIHandler.anthropic_messages_handler,
+        max_tokens=64,
+        model="openai/gpt-6.3-persistent",
+        custom_llm_provider="openai",
+        thinking={"type": "adaptive"},
+        reasoning_effort=PERSISTENT_REASONING,
+    )
+
+    first: Final = request(messages=[first_user], stream=stream)
+    content: Final = (
+        _streamed_content(cast(Iterator[bytes], first)) if stream else cast(Mapping[str, object], first)["content"]
+    )
+    request(messages=[first_user, {"role": "assistant", "content": content}, {"role": "user", "content": "again"}])
+
+    items: Final = cast(list[dict[str, object]], json.loads(upstream.calls[1].request.content)["input"])
+    assert items[1 : 1 + len(replayed)] == replayed
+    assert [item for item in items if item.get("type") in PERSISTENT_REASONING_ITEM_TYPES] == [
+        item for item in replayed if item["type"] in PERSISTENT_REASONING_ITEM_TYPES
+    ]
+
+
+def test_messages_leaves_the_timing_items_out_when_the_next_turn_is_not_persistent(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "<API_KEY>")
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.delenv("LITELLM_REASONING_AUTO_SUMMARY", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    _register_persistence(monkeypatch, "gpt-6.3-persistent", persistent=True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    answer: Final = (
+        OPENAI_DEADLINE,
+        OPENAI_REMINDER,
+        OPENAI_REASONING,
+        OPENAI_CLOCK_CALL,
+        OPENAI_CLOCK_OUTPUT,
+        OPENAI_TEXT,
+    )
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/responses")
+    upstream.side_effect = [
+        httpx.Response(200, json=_persistent_response(answer)),
+        httpx.Response(200, json=TEXT_RESPONSE),
+    ]
+    first_user: Final = {"role": "user", "content": "hello"}
+    request: Final = partial(
+        LiteLLMMessagesToResponsesAPIHandler.anthropic_messages_handler,
+        max_tokens=64,
+        model="openai/gpt-6.3-persistent",
+        custom_llm_provider="openai",
+        thinking={"type": "adaptive"},
+    )
+
+    first: Final = cast(Mapping[str, object], request(messages=[first_user], reasoning_effort=PERSISTENT_REASONING))
+    request(
+        messages=[first_user, {"role": "assistant", "content": first["content"]}, {"role": "user", "content": "again"}]
+    )
+
+    request_body: Final = json.loads(upstream.calls[1].request.content)
+    items: Final = cast(list[dict[str, object]], request_body["input"])
+    assert [item for item in items if item.get("type") in PERSISTENT_REASONING_ITEM_TYPES] == []
+    assert REPLAYED_REASONING in items
+    assert {"type": "clock"} not in request_body.get("tools", [])
+
+
+
+@pytest.mark.parametrize("deployment_effort", [{}, {"reasoning_effort": PERSISTENT_REASONING}], ids=["plain", "persistent"])
+def test_messages_leaves_openai_timing_items_out_of_a_backend_that_ignores_persistence(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, deployment_effort: dict[str, object]
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "<API_KEY>")
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.delenv("LITELLM_REASONING_AUTO_SUMMARY", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    _register_persistence(monkeypatch, "gpt-6.3-persistent", persistent=True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    answer: Final = (
+        OPENAI_DEADLINE,
+        OPENAI_REMINDER,
+        OPENAI_REASONING,
+        OPENAI_CLOCK_CALL,
+        OPENAI_CLOCK_OUTPUT,
+        OPENAI_TEXT,
+    )
+    respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(200, json=_persistent_response(answer))
+    )
+    first_user: Final = {"role": "user", "content": "hello"}
+    first: Final = cast(
+        Mapping[str, object],
+        LiteLLMMessagesToResponsesAPIHandler.anthropic_messages_handler(
+            max_tokens=64,
+            messages=[first_user],
+            model="openai/gpt-6.3-persistent",
+            custom_llm_provider="openai",
+            thinking={"type": "adaptive"},
+            reasoning_effort=PERSISTENT_REASONING,
+        ),
+    )
+
+    responses_kwargs: Final = _build_responses_kwargs(
+        max_tokens=64,
+        messages=[first_user, {"role": "assistant", "content": first["content"]}, {"role": "user", "content": "again"}],
+        model="perplexity/perplexity/sonar",
+        extra_kwargs={"custom_llm_provider": "perplexity", **deployment_effort},
+    )
+
+    sent_input: Final = cast(list[Mapping[str, object]], responses_kwargs["input"])
+    assert [item for item in sent_input if item.get("type") in PERSISTENT_REASONING_ITEM_TYPES] == []
+    assert "tools" not in responses_kwargs
+
+
+@pytest.mark.asyncio
+async def test_messages_keeps_tool_choice_any_on_the_callers_tools_when_it_adds_the_clock(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _register_persistence(monkeypatch, "gpt-6.3-persistent", persistent=True)
+
+    body: Final = await _body_sent_upstream(
+        respx_mock,
+        monkeypatch,
+        model="gpt-6.3-persistent",
+        reasoning_effort=PERSISTENT_REASONING,
+        tools=[LOOKUP_TOOL],
+        tool_choice={"type": "any"},
+    )
+
+    assert body["tool_choice"] == {
+        "type": "allowed_tools",
+        "mode": "required",
+        "tools": [{"type": "function", "name": "lookup"}],
+    }
+    assert {"type": "clock"} in cast(list[object], body["tools"])
 
 
 @pytest.mark.asyncio
@@ -2390,7 +3052,9 @@ async def test_messages_prefers_extra_body_reasoning_over_a_reasoning_effort_obj
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", [MODE_REFUSING_MODEL, f"responses/{MODE_REFUSING_MODEL}"], ids=["bare", "responses-prefix"])
+@pytest.mark.parametrize(
+    "model", [MODE_REFUSING_MODEL, f"responses/{MODE_REFUSING_MODEL}"], ids=["bare", "responses-prefix"]
+)
 @pytest.mark.parametrize(
     "effort, expected_reasoning",
     [("minimal", {"summary": "detailed"}), ("xhigh", {"effort": "xhigh", "summary": "detailed"})],
@@ -3013,8 +3677,7 @@ async def _reply_types(served: object, *, stream: bool) -> list[object]:
     if not stream:
         return [cast(Mapping[str, object], served)["type"]]
     return [
-        json.loads(chunk.decode().split("data: ", 1)[1])["type"]
-        async for chunk in cast(AsyncIterator[bytes], served)
+        json.loads(chunk.decode().split("data: ", 1)[1])["type"] async for chunk in cast(AsyncIterator[bytes], served)
     ]
 
 
@@ -3298,3 +3961,207 @@ async def test_under_drop_params_a_turn_refused_for_its_summary_then_its_web_sea
         (False, True),
         (False, False),
     ]
+
+
+def _make_messages_logging_obj(model: str, messages: list[dict[str, object]]) -> object:
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+
+    return LiteLLMLoggingObj(
+        model=model,
+        messages=messages,
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="call-recovered-test",
+        function_id="fn-recovered-test",
+        log_raw_request_response=True,
+    )
+
+
+def _standard_payload(logging_obj: object) -> Mapping[str, object]:
+    from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
+
+    payload: Final = get_standard_logging_object_payload(
+        kwargs=getattr(logging_obj, "model_call_details"),
+        init_response_obj={"id": "msg_1", "type": "message", "content": []},
+        start_time=datetime.datetime(2026, 1, 1),
+        end_time=datetime.datetime(2026, 1, 1),
+        logging_obj=logging_obj,  # pyright: ignore[reportArgumentType]
+        status="success",
+    )
+    assert payload is not None
+    return payload
+
+
+def _recovered_header(logging_obj: object) -> str | None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+
+    headers: Final = ProxyBaseLLMRequestProcessing.get_custom_headers(
+        user_api_key_dict=UserAPIKeyAuth(),
+        call_id="call-recovered-test",
+        model_id="model-recovered-test",
+        version="1.0.0",
+        litellm_logging_obj=logging_obj,  # pyright: ignore[reportArgumentType]
+    )
+    return headers.get("x-litellm-recovered-provider-errors")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_responses_adapter_reports_recovered_refused_fields_and_preserves_original_request(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    sync: bool,
+) -> None:
+    logging_obj: Final = _make_messages_logging_obj("openai/gpt-5.6-luna", list(MESSAGES))
+    upstream: Final = _upstream_after(
+        respx_mock,
+        monkeypatch,
+        (httpx.Response(400, json=SUMMARY_REFUSAL), httpx.Response(400, json=WEB_SEARCH_FILTERS_REFUSAL)),
+        False,
+    )
+
+    with caplog.at_level("WARNING", logger="LiteLLM"):
+        if sync:
+            litellm.anthropic.messages.create(
+                max_tokens=1024,
+                messages=MESSAGES,
+                model="openai/gpt-5.6-luna",
+                thinking={"type": "adaptive", "display": "summarized"},
+                output_config={"effort": "high"},
+                tools=[dict(FILTERED_WEB_SEARCH)],
+                drop_params=True,
+                litellm_logging_obj=logging_obj,
+            )
+        else:
+            await litellm.anthropic.messages.acreate(
+                max_tokens=1024,
+                messages=MESSAGES,
+                model="openai/gpt-5.6-luna",
+                thinking={"type": "adaptive", "display": "summarized"},
+                output_config={"effort": "high"},
+                tools=[dict(FILTERED_WEB_SEARCH)],
+                drop_params=True,
+                litellm_logging_obj=logging_obj,
+            )
+
+    first_wire, _, final_wire = (json.loads(call.request.content) for call in upstream.calls)
+    recorded: Final = getattr(logging_obj, "recovered_provider_errors", None)
+    assert recorded is not None
+    assert [(entry["attempt"], entry["status_code"], entry["trigger"]) for entry in recorded] == [
+        (1, 400, "reasoning_summary_drop"),
+        (2, 400, "web_search_filters_drop"),
+    ]
+    assert _standard_payload(logging_obj)["recovered_provider_errors"] == recorded
+    model_call_details: Final = getattr(logging_obj, "model_call_details")
+    assert model_call_details["raw_request_typed_dict"]["raw_request_body"] == first_wire
+    assert model_call_details["optional_params"]["reasoning"] == first_wire["reasoning"]
+    assert model_call_details["retried_request_body"] == final_wire
+    assert model_call_details["retried_request_body"] != first_wire
+    assert _recovered_header(logging_obj) == "2"
+    warning_messages: Final = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]
+    assert any(
+        "status=400" in msg and "trigger=reasoning_summary_drop" in msg and "attempt=1" in msg
+        for msg in warning_messages
+    )
+    assert any(
+        "status=400" in msg and "trigger=web_search_filters_drop" in msg and "attempt=2" in msg
+        for msg in warning_messages
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_responses_adapter_reports_recovered_rejected_reasoning_and_preserves_original_request(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    sync: bool,
+) -> None:
+    history: Final = _history(replayed_reasoning=True)
+    logging_obj: Final = _make_messages_logging_obj("openai/gpt-5.6-luna", history)
+    upstream: Final = _upstream_after(
+        respx_mock,
+        monkeypatch,
+        (httpx.Response(400, json=REJECTED_REPLAYED_REASONING),),
+        False,
+    )
+
+    with caplog.at_level("WARNING", logger="LiteLLM"):
+        if sync:
+            litellm.anthropic.messages.create(
+                max_tokens=64,
+                messages=history,
+                model="openai/gpt-5.6-luna",
+                tools=[dict(BASH_TOOL)],
+                litellm_logging_obj=logging_obj,
+            )
+        else:
+            await litellm.anthropic.messages.acreate(
+                max_tokens=64,
+                messages=history,
+                model="openai/gpt-5.6-luna",
+                tools=[dict(BASH_TOOL)],
+                litellm_logging_obj=logging_obj,
+            )
+
+    first_wire, final_wire = (json.loads(call.request.content) for call in upstream.calls)
+    recorded: Final = getattr(logging_obj, "recovered_provider_errors", None)
+    assert recorded is not None
+    assert [(entry["attempt"], entry["status_code"], entry["trigger"]) for entry in recorded] == [
+        (1, 400, "rejected_encrypted_reasoning_strip"),
+    ]
+    assert _standard_payload(logging_obj)["recovered_provider_errors"] == recorded
+    model_call_details: Final = getattr(logging_obj, "model_call_details")
+    assert model_call_details["raw_request_typed_dict"]["raw_request_body"] == first_wire
+    assert model_call_details["retried_request_body"] == final_wire
+    assert model_call_details["retried_request_body"] != first_wire
+    assert model_call_details["api_key"] is None
+    assert "headers" not in model_call_details["additional_args"]
+    assert model_call_details["additional_args"]["complete_input_dict"] == {}
+    assert _recovered_header(logging_obj) == "1"
+    warning_messages: Final = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]
+    assert any(
+        "status=400" in msg and "trigger=rejected_encrypted_reasoning_strip" in msg and "attempt=1" in msg
+        for msg in warning_messages
+    )
+
+
+def test_recovered_replay_snapshot_and_logging_tolerate_uncopyable_pydantic_message() -> None:
+    import threading
+    from pydantic import BaseModel, PrivateAttr
+    from litellm.llms.anthropic.messages.utils import _retried_request_body_snapshot
+
+    class _UncopyableMessage(BaseModel):
+        role: str = "user"
+        content: str = "hello"
+        _lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+
+    uncopyable: Final = _UncopyableMessage()
+    snapshot: Final = _retried_request_body_snapshot({"model": "openai/gpt-5.6-luna", "messages": [uncopyable]})
+    assert snapshot["model"] == "openai/gpt-5.6-luna"
+    assert snapshot["messages"] == [uncopyable]
+
+    logging_obj: Final = _make_messages_logging_obj("openai/gpt-5.6-luna", [{"role": "user", "content": "hi"}])
+    original_body: Final = {"model": "gpt-5.6-luna", "input": [uncopyable]}
+    retried_body: Final = {"model": "gpt-5.6-luna", "input": [uncopyable], "retried": True}
+    logging_obj.pre_call(
+        input=[uncopyable],
+        api_key="placeholder-key",
+        additional_args={"complete_input_dict": original_body, "headers": {"Authorization": "placeholder"}},
+    )
+    with logging_obj.preserving_original_request_for_replay():
+        logging_obj.pre_call(
+            input=[uncopyable],
+            api_key="placeholder-key",
+            additional_args={"complete_input_dict": retried_body},
+        )
+        logging_obj.post_call(original_response="ok", additional_args={"complete_input_dict": retried_body})
+
+    model_call_details: Final = getattr(logging_obj, "model_call_details")
+    assert model_call_details["retried_request_body"] == retried_body
+    assert model_call_details["additional_args"]["complete_input_dict"] == original_body
+    assert "headers" not in model_call_details["additional_args"]
+    assert model_call_details["api_key"] is None

@@ -2,13 +2,17 @@
 Unit tests for Prometheus user and team count metrics
 """
 
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
+from typing import Final, TypeAlias
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from prometheus_client import REGISTRY
 
+from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
 from litellm.integrations.prometheus import PrometheusLogger
+from litellm.proxy._types import UserAPIKeyAuth
 
 
 @pytest.fixture(autouse=True)
@@ -31,6 +35,40 @@ def cleanup_prometheus_registry():
             pass
 
 
+_Row: TypeAlias = Mapping[str, str | float | None]
+
+
+def _condition_matches(field: str, condition: object, row: _Row) -> bool:
+    if field == "OR" and isinstance(condition, list):
+        return any(_sql_matches(branch, row) for branch in condition)
+    if field == "AND" and isinstance(condition, list):
+        return all(_sql_matches(branch, row) for branch in condition)
+    if isinstance(condition, dict):
+        assert list(condition) == ["not"], f"unsupported operator {condition} on {field}"
+        return row[field] is not None and row[field] != condition["not"]
+    return row[field] == condition
+
+
+def _sql_matches(where: Mapping[str, object], row: _Row) -> bool:
+    """Evaluate a Prisma `where` the way PostgreSQL does, where `team_id <> 'x'` is not true for a NULL team_id.
+
+    Prisma documents that `not` leaves out NULL rows unless NULL is matched separately
+    (https://www.prisma.io/docs/orm/reference/prisma-client-reference#not, read 2026-12-14).
+    """
+    return all(_condition_matches(field, condition, row) for field, condition in where.items())
+
+
+class _KeyTable:
+    def __init__(self, rows: Sequence[_Row]) -> None:
+        self._rows: Final = rows
+
+    async def find_many(self, where: Mapping[str, object], **_: object) -> list[UserAPIKeyAuth]:
+        return [UserAPIKeyAuth(**row) for row in self._rows if _sql_matches(where, row)]
+
+    async def count(self, where: Mapping[str, object]) -> int:
+        return len(await self.find_many(where))
+
+
 @pytest.fixture
 def prometheus_logger():
     """Create a fresh PrometheusLogger instance for each test"""
@@ -49,79 +87,6 @@ class TestPrometheusUserTeamCountMetrics:
         # Verify the metrics are not None
         assert prometheus_logger.litellm_total_users_metric is not None
         assert prometheus_logger.litellm_teams_count_metric is not None
-
-    def test_user_count_metric_has_no_labels(self, prometheus_logger):
-        """Test that litellm_total_users metric has no labels (as specified)"""
-        metric = prometheus_logger.litellm_total_users_metric
-
-        # The metric should be callable without labels
-        # Try to set a value directly
-        try:
-            metric.set(10)
-            # If we get here, the metric accepts direct set() calls (no labels)
-            assert True
-        except Exception as e:
-            pytest.fail(f"litellm_total_users_metric should not require labels: {e}")
-
-    def test_teams_count_metric_has_no_labels(self, prometheus_logger):
-        """Test that litellm_teams_count metric has no labels (as specified)"""
-        metric = prometheus_logger.litellm_teams_count_metric
-
-        # The metric should be callable without labels
-        try:
-            metric.set(5)
-            assert True
-        except Exception as e:
-            pytest.fail(f"litellm_teams_count_metric should not require labels: {e}")
-
-    def test_user_count_metric_accepts_various_values(self, prometheus_logger):
-        """Test that user count metric accepts various realistic values"""
-        metric = prometheus_logger.litellm_total_users_metric
-
-        test_values = [0, 1, 10, 100, 1000, 10000]
-
-        for value in test_values:
-            try:
-                metric.set(value)
-            except Exception as e:
-                pytest.fail(
-                    f"litellm_total_users_metric should accept value {value}: {e}"
-                )
-
-    def test_team_count_metric_accepts_various_values(self, prometheus_logger):
-        """Test that team count metric accepts various realistic values"""
-        metric = prometheus_logger.litellm_teams_count_metric
-
-        test_values = [0, 1, 5, 20, 50, 100]
-
-        for value in test_values:
-            try:
-                metric.set(value)
-            except Exception as e:
-                pytest.fail(
-                    f"litellm_teams_count_metric should accept value {value}: {e}"
-                )
-
-
-    def test_metrics_can_be_updated_multiple_times(self, prometheus_logger):
-        """Test that metrics can be updated multiple times (simulating refresh cycle)"""
-        user_metric = prometheus_logger.litellm_total_users_metric
-        team_metric = prometheus_logger.litellm_teams_count_metric
-
-        # First update
-        user_metric.set(10)
-        team_metric.set(5)
-
-        # Second update (simulating refresh)
-        user_metric.set(15)
-        team_metric.set(8)
-
-        # Third update
-        user_metric.set(20)
-        team_metric.set(10)
-
-        # Should handle multiple updates without errors
-        assert True
 
     def test_metrics_can_be_collected_by_prometheus(self, prometheus_logger):
         """Test that the metrics can be collected by Prometheus registry"""
@@ -170,6 +135,38 @@ class TestPrometheusUserTeamCountMetrics:
         prometheus_logger._initialize_api_key_budget_metrics.assert_called_once()
         prometheus_logger._initialize_user_and_team_count_metrics.assert_called_once()
 
+    @pytest.mark.asyncio
+    async def test_initialize_api_key_budget_metrics_emits_keys_without_a_team(
+        self, prometheus_logger: PrometheusLogger
+    ) -> None:
+        from litellm.proxy import proxy_server
+
+        rows: Final[tuple[_Row, ...]] = (
+            {"token": "hash-no-team", "key_alias": "no-team", "team_id": None, "spend": 25.0, "max_budget": 100.0},
+            {"token": "hash-team", "key_alias": "team", "team_id": "team-a", "spend": 10.0, "max_budget": 50.0},
+            {
+                "token": "hash-ui-session",
+                "key_alias": "ui-session",
+                "team_id": UI_SESSION_TOKEN_TEAM_ID,
+                "spend": 0.0,
+                "max_budget": 5.0,
+            },
+        )
+        prisma: Final = MagicMock()
+        prisma.db.litellm_verificationtoken = _KeyTable(rows)
+
+        with patch.object(proxy_server, "prisma_client", prisma):
+            await prometheus_logger._initialize_api_key_budget_metrics()
+
+        remaining_budget_by_alias: Final = {
+            row["key_alias"]: REGISTRY.get_sample_value(
+                "litellm_remaining_api_key_budget_metric",
+                {"hashed_api_key": row["token"], "api_key_alias": row["key_alias"]},
+            )
+            for row in rows
+        }
+        assert remaining_budget_by_alias == {"no-team": 75.0, "team": 40.0, "ui-session": None}
+
     def test_active_users_metric_initialized(self, prometheus_logger):
         """litellm_active_users gauge must exist alongside litellm_total_users."""
         assert hasattr(prometheus_logger, "litellm_active_users_metric")
@@ -215,67 +212,6 @@ class TestPrometheusUserTeamCountMetrics:
         # Gauges have set() method, Counters only have inc()
         assert callable(prometheus_logger.litellm_total_users_metric.set)
         assert callable(prometheus_logger.litellm_teams_count_metric.set)
-
-    def test_user_count_metric_realistic_scenario(self, prometheus_logger):
-        """Test realistic scenario: system starts with users, more are added"""
-        metric = prometheus_logger.litellm_total_users_metric
-
-        # System starts with existing users
-        metric.set(1000)
-
-        # More users are added over time
-        metric.set(1050)
-        metric.set(1100)
-        metric.set(1200)
-
-        # System should handle growing user counts
-        assert True
-
-    def test_team_count_metric_realistic_scenario(self, prometheus_logger):
-        """Test realistic scenario: teams are created and possibly removed"""
-        metric = prometheus_logger.litellm_teams_count_metric
-
-        # Start with some teams
-        metric.set(50)
-
-        # Teams grow
-        metric.set(55)
-        metric.set(60)
-
-        # Teams might shrink (if some are deleted)
-        metric.set(58)
-
-        # System should handle team count changes
-        assert True
-
-    def test_concurrent_metric_updates(self, prometheus_logger):
-        """Test that both metrics can be updated concurrently without interference"""
-        user_metric = prometheus_logger.litellm_total_users_metric
-        team_metric = prometheus_logger.litellm_teams_count_metric
-
-        # Update both metrics in quick succession
-        user_metric.set(500)
-        team_metric.set(25)
-        user_metric.set(501)
-        team_metric.set(26)
-        user_metric.set(502)
-        team_metric.set(27)
-
-        # Both should work independently
-        assert True
-
-    def test_metrics_handle_large_values(self, prometheus_logger):
-        """Test that metrics can handle large enterprise-scale values"""
-        user_metric = prometheus_logger.litellm_total_users_metric
-        team_metric = prometheus_logger.litellm_teams_count_metric
-
-        # Large enterprise scale
-        try:
-            user_metric.set(1000000)  # 1 million users
-            team_metric.set(10000)  # 10k teams
-            assert True
-        except Exception as e:
-            pytest.fail(f"Metrics should handle large values: {e}")
 
 
 # ---------------------------------------------------------------------------
