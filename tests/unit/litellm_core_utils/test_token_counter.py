@@ -3720,10 +3720,44 @@ def test_openai_fine_tunes_count_like_their_base_model(fine_tune: str, base_mode
     ],
 )
 def test_non_openai_models_keep_pricing_pdf_pages_as_claude_renders_them(model: str):
-    """Only known OpenAI and Azure OpenAI models switch to OpenAI's PDF billing, so an empty or unknown model keeps
-    Claude's text plus rendered page image, 1534 tokens for a blank Letter page."""
+    """Only known OpenAI, Azure OpenAI and Gemini models switch to their provider's PDF billing, so an empty or unknown
+    model keeps Claude's text plus rendered page image, 1534 tokens for a blank Letter page."""
     assert _pdf_cost(model, _pdf_base64(("",))) == 1534
     assert _pdf_cost(model, _pdf_base64((_REVENUE_LINE,))) == _text_cost(model, _REVENUE_LINE) + 1534
+
+
+@pytest.mark.parametrize(
+    "wrap", [_as_pdf_document, _as_pdf_file, _as_pdf_tool_result], ids=["document", "file", "tool_result"]
+)
+@pytest.mark.parametrize(
+    ("model", "page_tokens"),
+    [
+        ("gemini/gemini-3.8-flash", 560),
+        ("vertex_ai/gemini-3-flash-preview", 560),
+        ("gemini/gemini-4-argon", 560),
+        ("gemini/gemini-flash-latest", 560),
+        ("vertex_ai/gemini-2.5-flash", 258),
+        ("gemini/gemini-2.5-pro", 258),
+    ],
+)
+def test_gemini_prices_every_pdf_page_at_one_flat_rate(
+    model: str, page_tokens: int, wrap: Callable[[str], Mapping[str, object]]
+):
+    """Gemini bills a PDF page the same whatever it holds: on 2026-12-22 countTokens billed 560 tokens a page on
+    gemini-3.8-flash, gemini-3-flash-preview, gemini-3.1-flash-lite, gemini-4-argon and gemini-flash-latest, and 258
+    a page on Vertex gemini-2.5-flash and gemini-2.5-pro, for 2 to 110 pages of a text ledger
+    (https://ai.google.dev/gemini-api/docs/media-resolution gives 560 for Gemini 3's default PDF resolution).
+
+    Before the fix Gemini got Claude's text plus rendered page image, 228484 tokens for that 110-page ledger against
+    Gemini's 61600, so /v1/messages compaction fired on the first turn and looped.
+    """
+    text_pages: Final = _pdf_base64((_REVENUE_LINE, _HEADCOUNT_LINE))
+    blank_posters: Final = _pdf_base64(("", ""), 2448, 3168)
+    scanned_pages: Final = _pdf_base64(("", ""), xobjects=(_ONE_PIXEL_IMAGE,), drawing=_DRAW_X0)
+
+    assert _pdf_cost(model, text_pages, wrap) == 2 * page_tokens
+    assert _pdf_cost(model, blank_posters, wrap) == 2 * page_tokens
+    assert _pdf_cost(model, scanned_pages, wrap) == 2 * page_tokens
 
 
 _BEDROCK_DEEPSEEK_R1_MODELS: Final = ("bedrock/us.deepseek.r1-v1:0", "bedrock/converse/deepseek.r1-v1:0")
@@ -4000,6 +4034,15 @@ def test_repricing_inline_pdfs_as_text_drops_each_page_image_and_adds_the_docume
     assert inline_pdf_token_delta("", once, "text") == 46 - 2 * 1534
     assert inline_pdf_token_delta("", twice, "text") == 2 * (46 - 2 * 1534)
     assert inline_pdf_token_delta(_BEDROCK_DEEPSEEK_R1_MODELS[0], once, "claude") == 2 * 1534 - 46
+
+
+@pytest.mark.parametrize(("model", "page_tokens"), [("gemini/gemini-3.8-flash", 560), ("vertex_ai/gemini-2.5-flash", 258)])
+def test_repricing_a_pdf_counted_for_gemini_moves_each_page_from_its_flat_rate(model: str, page_tokens: int):
+    once: Final = [{"role": "user", "content": [_document(_pdf_base64((_REVENUE_LINE, "")))]}]
+
+    assert inline_pdf_token_delta(model, once, "claude") == _text_cost(model, _REVENUE_LINE) + 2 * (1534 - page_tokens)
+    assert inline_pdf_token_delta("", once, "gemini") == 2 * 560 - 2 * 1534 - _text_cost("", _REVENUE_LINE)
+    assert inline_pdf_token_delta("", once, "gemini_2") == 2 * 258 - 2 * 1534 - _text_cost("", _REVENUE_LINE)
 
 
 def _web_fetch_of(document: Mapping[str, object]) -> dict[str, object]:
