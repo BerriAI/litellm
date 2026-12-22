@@ -1445,3 +1445,22 @@ def test_a_sync_fallback_serving_a_refused_image_counts_only_its_own_tokens_towa
             router.image_generation(model="backup", prompt="a single small red dot")
 
     assert serving.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_v2_routes_to_a_deployment_whose_id_contains_a_colon() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "group",
+                "litellm_params": {"model": "openai/m", "api_key": "<API_KEY>", "mock_response": "served"},
+                "model_info": {"id": "azure:eu"},
+            }
+        ],
+        routing_strategy="usage-based-routing-v2",
+        num_retries=0,
+    )
+
+    response: Final = await router.acompletion(model="group", messages=[{"role": "user", "content": "hi"}])
+
+    assert response.choices[0].message.content == "served"

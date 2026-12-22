@@ -591,6 +591,21 @@
     "numericDateTime": "{{val, numericdatetime}}"
   },
   "agents": {
+    "changes": {
+      "differences": "What would change",
+      "previous": "Before",
+      "notSet": "Not set",
+      "proposedValue": "Proposed",
+      "destination": "Destination",
+      "headers": "Header names",
+      "protected": "Protected values",
+      "unchanged": "No protected values changed.",
+      "protection": {
+        "added": "Added",
+        "removed": "Removed",
+        "modified": "Changed"
+      }
+    },
     "killSwitchConfig": {
       "authTypes": {
         "none": "None",
@@ -7825,6 +7840,8 @@
       },
       "labels": {
         "llmExceptions": "LLM Exceptions",
+        "agentChangeProposed": "Agent change proposed",
+        "agentChangeDecided": "Agent change decided",
         "llmTooSlow": "LLM Responses Too Slow",
         "llmRequestsHanging": "LLM Requests Hanging",
         "budgetAlerts": "Budget Alerts (API Keys, Users)",
@@ -11941,6 +11958,7 @@
         "percentYes": "{{percentage}}% yes",
         "yes": "Yes",
         "selectedChoice": "Selected choice",
+        "selectedChoices": "Selected choices",
         "confidence": "{{percentage}}% confidence",
         "score": "Score",
         "refused": "Model refused to answer",
@@ -13741,7 +13759,7 @@
         "blockedCount": "{{value}} blocked",
         "avgLatency": "Avg. latency added",
         "latencyValue": "{{value}}ms",
-        "perRequest": "Per request (avg)",
+        "perRequest": "Per run (avg)",
         "noData": "No data"
       }
     },
@@ -20294,6 +20312,7 @@
       "teamSelectionRequiredDescription": "As a team admin, you need to select your team first before adding models.",
       "provider": "Provider",
       "providerHint": "E.g. OpenAI, Azure OpenAI, Anthropic, Bedrock, etc.",
+      "browseProviderPlugins": "Browse community plugins in the Provider Directory",
       "required": "Required",
       "noProvidersFound": "No providers found",
       "loadingProviders": "Loading providers...",
@@ -22140,6 +22159,8 @@
         "maxBudgetDescription": "Default maximum budget for new users",
         "resetBudget": "Reset Budget",
         "resetBudgetDescription": "How often the default budget resets",
+        "tpmLimitDescription": "Default tokens per minute limit for new users",
+        "rpmLimitDescription": "Default requests per minute limit for new users",
         "maxParallelRequestsDescription": "Default maximum parallel requests for new users",
         "models": "Default Models",
         "modelsDescription": "Models new users can access",

@@ -3009,6 +3009,104 @@ def _incomplete_openai_chat_chunk() -> ModelResponseStream:
     )
 
 
+@pytest.mark.parametrize("custom_llm_provider", ["openai", "custom_openai"])
+@pytest.mark.parametrize(
+    ("upstream_finish_reason", "expected"),
+    [("repetition", "stop"), ("eos", "stop"), ("max_tokens", "length"), ("length", "length")],
+)
+def test_finish_reason_sent_with_the_last_content_delta_reaches_the_caller_as_an_openai_value(
+    logging_obj: Logging, custom_llm_provider: str, upstream_finish_reason: str, expected: str
+) -> None:
+    logging_obj.model_call_details["custom_llm_provider"] = custom_llm_provider
+    last_content_chunk: Final = ModelResponseStream(
+        id="chatcmpl-finish-with-content",
+        created=1742056047,
+        model="qwen",
+        object="chat.completion.chunk",
+        choices=[
+            StreamingChoices.model_construct(
+                index=0, delta=Delta(content=" loop", role="assistant"), finish_reason=upstream_finish_reason
+            )
+        ],
+    )
+    response: Final = CustomStreamWrapper(
+        completion_stream=iter([last_content_chunk]),
+        model="qwen",
+        logging_obj=logging_obj,
+        custom_llm_provider=custom_llm_provider,
+    )
+
+    streamed: Final = [(chunk.choices[0].delta.content, chunk.choices[0].finish_reason) for chunk in response]
+
+    assert streamed == [(" loop", None), (None, expected)]
+
+
+@pytest.mark.parametrize(
+    ("upstream_finish_reason", "expected"),
+    [("stop", "tool_calls"), ("eos", "tool_calls"), ("repetition", "tool_calls"), ("max_tokens", "length")],
+)
+def test_finish_reason_sent_with_the_last_tool_call_delta_reaches_the_caller_as_an_openai_value(
+    logging_obj: Logging, upstream_finish_reason: str, expected: str
+) -> None:
+    logging_obj.model_call_details["custom_llm_provider"] = "openai"
+    last_tool_call_chunk: Final = ModelResponseStream(
+        id="chatcmpl-finish-with-tool-arguments",
+        created=1742056047,
+        model="qwen",
+        object="chat.completion.chunk",
+        choices=[
+            StreamingChoices.model_construct(
+                index=0,
+                delta=Delta(
+                    role="assistant",
+                    tool_calls=[
+                        {
+                            "index": 0,
+                            "id": "call_echo",
+                            "type": "function",
+                            "function": {"name": "echo", "arguments": '{"text": "ha ha'},
+                        }
+                    ],
+                ),
+                finish_reason=upstream_finish_reason,
+            )
+        ],
+    )
+    response: Final = CustomStreamWrapper(
+        completion_stream=iter([last_tool_call_chunk]),
+        model="qwen",
+        logging_obj=logging_obj,
+        custom_llm_provider="openai",
+    )
+
+    assert [chunk.choices[0].finish_reason for chunk in response] == [None, expected]
+
+
+@pytest.mark.parametrize(
+    ("registered_custom_providers", "expected"),
+    [
+        pytest.param(["my-custom-llm"], "my_reason", id="registered-custom-provider-keeps-its-own-reason"),
+        pytest.param([], "stop", id="built-in-provider-reason-is-mapped"),
+    ],
+)
+def test_finish_reason_sent_with_the_last_generic_text_chunk_is_mapped_unless_a_custom_provider_sent_it(
+    monkeypatch: pytest.MonkeyPatch, registered_custom_providers: list[str], expected: str
+) -> None:
+    monkeypatch.setattr(litellm, "_custom_providers", registered_custom_providers)
+    response: Final = CustomStreamWrapper(
+        completion_stream=iter(
+            [GenericStreamingChunk(text=" loop", is_finished=True, finish_reason="my_reason", usage=None, index=0)]
+        ),
+        model="custom-model",
+        logging_obj=MagicMock(),
+        custom_llm_provider="my-custom-llm",
+    )
+
+    streamed: Final = [(chunk.choices[0].delta.content, chunk.choices[0].finish_reason) for chunk in response]
+
+    assert streamed == [(" loop", None), (None, expected)]
+
+
 @pytest.mark.parametrize("custom_llm_provider", ["openai", "azure", "hosted_vllm"])
 @pytest.mark.asyncio
 async def test_async_openai_compatible_chat_clean_eof_without_finish_reason_raises_midstream_fallback(
@@ -9868,6 +9966,37 @@ def test_openai_chunk_creator_dumps_special_delta_attributes_like_other_deltas(
             **special_delta,
         }
     ]
+
+
+@pytest.mark.parametrize(
+    "special_delta",
+    [
+        pytest.param({"audio": {"id": "audio_1", "data": "AAAA", "transcript": "hi"}}, id="audio"),
+        pytest.param({"images": [{"type": "image_url", "image_url": {"url": "data:,"}, "index": 0}]}, id="images"),
+    ],
+)
+def test_chunk_creator_keeps_provider_specific_fields_on_special_delta_chunks(
+    logging_obj: Logging, special_delta: dict[str, object]
+) -> None:
+    provider_specific_fields: Final = {"thought_signatures": ["image-thought-signature"]}
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=iter(()),
+        model="gemini-3.1-flash-image-preview",
+        custom_llm_provider="gemini",
+        logging_obj=logging_obj,
+    )
+    chunk: Final = ModelResponseStream(
+        choices=[
+            StreamingChoices(index=0, delta=Delta(provider_specific_fields=provider_specific_fields, **special_delta))
+        ]
+    )
+
+    output: Final = wrapper.chunk_creator(chunk=chunk)
+
+    assert output is not None
+    delta: Final = output.choices[0].delta.model_dump()
+    assert {key: delta[key] for key in special_delta} == special_delta
+    assert delta["provider_specific_fields"] == provider_specific_fields
 
 
 def test_openai_chunk_creator_keeps_custom_tool_name_key_on_later_chunks(

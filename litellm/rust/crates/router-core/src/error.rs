@@ -562,14 +562,17 @@ impl AttemptError {
         self.is_a("UnsupportedEndpointError") || self.is_a("DocumentFetchError")
     }
 
-    /// No retry can clear the failure: a failed agentic follow-up reruns every paid round, a
+    /// No retry can clear the failure: a guardrail block is the guardrail's answer to the caller,
+    /// a failed agentic follow-up reruns every paid round, a
     /// request alone over every deployment's tpm limit (`RequestOverDeploymentTpmError`) stays
     /// over it, a follow-up whose earlier turns cannot be found stays unanswerable, a request
     /// invalid as sent stays invalid, a queue rejection ends the request, and an image request the
     /// provider answered without an image is not sent again, since the provider bills each answer.
-    /// Its fallbacks still run, except a queue rejection's and those of a request invalid as sent.
+    /// Its fallbacks still run, except a guardrail block's, a queue rejection's and those of a
+    /// request invalid as sent.
     pub fn ends_retries(&self) -> bool {
-        self.agentic_followup
+        self.kind == FailureKind::GuardrailIntervention
+            || self.agentic_followup
             || self.is_a("RequestOverDeploymentTpmError")
             || self.is_a("UnresolvablePreviousResponseError")
             || self.is_a("ImageRefusalError")

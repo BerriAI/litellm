@@ -8,6 +8,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
+import litellm
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.fal_ai.image_edit import FalAIImageEditConfig
 from litellm.types.images.main import ImageEditOptionalRequestParams
@@ -148,16 +149,12 @@ def test_transform_response_maps_fal_images():
 
 
 @pytest.mark.parametrize("image", [None, []])
-def test_transform_request_requires_an_image(image):
-    with pytest.raises(ValueError, match="input image"):
-        FalAIImageEditConfig().transform_image_edit_request(
-            model="openai/gpt-image-2.5/flare/edit",
-            prompt="make it blue",
-            image=image,
-            image_edit_optional_request_params={},
-            litellm_params=GenericLiteLLMParams(),
-            headers={},
-        )
+def test_image_edit_without_an_image_is_a_bad_request(image, monkeypatch):
+    monkeypatch.setenv("FAL_AI_API_KEY", "unused")
+    with pytest.raises(litellm.BadRequestError, match="input image") as exc_info:
+        litellm.image_edit(model="fal_ai/openai/gpt-image-2.5/flare/edit", prompt="make it blue", image=image)
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.llm_provider == "fal_ai"
 
 
 def _transform_response(payload: object) -> ImageResponse:
