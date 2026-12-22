@@ -506,12 +506,11 @@ class GatedStream:
         await self._chunks.aclose()
 
 
-async def _pausing_stream(before: List[bytes], pause_seconds: float, after: List[bytes]) -> AsyncGenerator[bytes, None]:
-    for chunk in before:
-        yield chunk
-    await asyncio.sleep(pause_seconds)
-    for chunk in after:
-        yield chunk
+async def _paced_stream(*segments: Tuple[float, List[bytes]]) -> AsyncGenerator[bytes, None]:
+    for pause_seconds, chunks in segments:
+        await asyncio.sleep(pause_seconds)
+        for chunk in chunks:
+            yield chunk
 
 
 def _first_output_expired() -> MidStreamFallbackError:
@@ -1288,8 +1287,15 @@ class TestAgenticStreamingIteratorHoldBack:
         ]
         assert [data["index"] for event, data in events if event == "content_block_stop"] == [0, 1, 2]
 
+    @pytest.mark.parametrize(
+        ("thinking_after_seconds", "deadline_seconds"),
+        [(0.0, 5.0), (PING_INTERVAL_SECONDS + 1.0, PING_INTERVAL_SECONDS + 4.0)],
+        ids=["before-any-keepalive-ping", "after-a-keepalive-ping"],
+    )
     @_on_virtual_clock
-    async def test_a_dropped_follow_up_thinking_delta_meets_the_routers_first_output_deadline(self):
+    async def test_a_dropped_follow_up_thinking_delta_meets_the_routers_first_output_deadline(
+        self, thinking_after_seconds: float, deadline_seconds: float
+    ):
         """The router retries a stream that shows no output by its deadline, and the dropped thinking is output."""
         tool_use_first: Final = _text_then_tool_use_stream()
         follow_up: Final = _follow_up_stream_thinking_first(_thinking_block(0, "Follow-up thinking."))
@@ -1297,12 +1303,13 @@ class TestAgenticStreamingIteratorHoldBack:
         iterator: Final = _build_hold_back_iterator(
             MockAsyncStream([tool_use_first[0], *tool_use_first[LIVE_TEXT_FRAMES:]]),
             _hooks_returning(
-                _pausing_stream(
-                    follow_up[:message_start_and_thinking], 10.0, follow_up[message_start_and_thinking:]
+                _paced_stream(
+                    (thinking_after_seconds, follow_up[:message_start_and_thinking]),
+                    (10.0, follow_up[message_start_and_thinking:]),
                 )
             ),
         )
-        deadline: Final = anyio.current_time() + 5.0
+        deadline: Final = anyio.current_time() + deadline_seconds
 
         received: Final = [
             chunk
