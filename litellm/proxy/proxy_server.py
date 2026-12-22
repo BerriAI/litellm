@@ -676,6 +676,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     openai_error_type,
     proxy_exception_for,
     relayable_headers,
+    relayable_raised_headers,
     route_failure_proxy_exception,
     sendable_headers,
     under_caller_headers,
@@ -20106,7 +20107,11 @@ async def async_queue_request(
 def _queued_call_failure(e: Exception) -> ProxyException:
     if isinstance(e, litellm.BadRequestError):
         return ProxyException(
-            message=e.message, type="invalid_request_error", param=getattr(e, "param", None), code=e.status_code
+            message=e.message,
+            type="invalid_request_error",
+            param=getattr(e, "param", None),
+            code=e.status_code,
+            headers=relayable_raised_headers(e),
         )
     return proxy_exception_for(e, default_status_code=status.HTTP_400_BAD_REQUEST)
 
