@@ -69,10 +69,11 @@ from litellm.litellm_core_utils.provider_affinity import (
 )
 from litellm.litellm_core_utils.reasoning_effort_capability import deployment_reasoning_effort_levels
 from litellm.litellm_core_utils.request_timeout_resolver import get_configured_request_timeout
-from litellm.litellm_core_utils.url_utils import ensure_api_route, join_api_base
+from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.anthropic.common_utils import (
     AnthropicError,
     AnthropicModelInfo,
+    anthropic_messages_url,
     anthropic_pass_through_api_base,
     drop_clear_thinking_edits_for_dropped_thinking,
     strip_provider_specific_fields_from_anthropic_messages,
@@ -1521,7 +1522,7 @@ def _scope_provider_specific_header(request: Mapping[str, object]) -> None:
 def _python_messages_url(api_base: str | None) -> str:
     """`AnthropicMessagesConfig.get_complete_url`, untrimmed, whose `urlsplit` raises a bare
     ValueError for a base it cannot split (``Invalid IPv6 URL``)."""
-    return ensure_api_route(AnthropicModelInfo.get_api_base(api_base) or "https://api.anthropic.com", "v1/messages")
+    return anthropic_messages_url(AnthropicModelInfo.get_api_base(api_base) or "https://api.anthropic.com")
 
 
 def _raise_as_python_does(request: Mapping[str, object], asynchronous: bool) -> None:

@@ -6823,6 +6823,33 @@ def test_anthropic_disable_url_suffix_env_var(monkeypatch: pytest.MonkeyPatch, r
     assert str(disabled_route.calls.last.request.url) == "https://api.example.com/custom/path"
 
 
+def test_anthropic_chat_does_not_double_the_version_an_api_base_ends_in(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post("https://api.example.com/v1/messages").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "msg_test",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "test response"}],
+                "model": "claude-sonnet-5",
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 1, "output_tokens": 2},
+            },
+        )
+    )
+    response: Final = litellm.completion(
+        model="anthropic/claude-sonnet-5",
+        messages=[{"role": "user", "content": "test"}],
+        api_base="https://api.example.com/v1",
+        api_key="test-key",
+    )
+
+    assert response.choices[0].message.content == "test response"
+    assert route.call_count == 1
+
+
 def test_anthropic_text_disable_url_suffix_env_var(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:

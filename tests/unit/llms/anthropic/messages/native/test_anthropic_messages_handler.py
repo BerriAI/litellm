@@ -644,6 +644,23 @@ async def test_a_gateway_that_rejects_the_callers_tool_use_ids_gets_one_retry_wi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("api_base", ["http://gateway.test/v1", "http://gateway.test/v1/"])
+async def test_an_api_base_that_ends_in_the_version_is_not_given_a_second_one(
+    monkeypatch: pytest.MonkeyPatch, api_base: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock(assert_all_called=True) as upstream:
+        upstream.post("http://gateway.test/v1/messages").mock(return_value=httpx.Response(200, json=_ANTHROPIC_MESSAGE))
+        await python_messages.anthropic_messages(
+            max_tokens=16,
+            messages=[{"role": "user", "content": "hi"}],
+            model="anthropic/sonnet-prod",
+            api_base=api_base,
+            api_key="<API_KEY>",
+        )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("rejection", "tool_use_id"),
     [

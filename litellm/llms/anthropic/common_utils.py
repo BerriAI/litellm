@@ -55,7 +55,7 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     native_redacted_thinking_data,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import DroppedThinkingBudget, non_numeric_thinking_budget_error
-from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.litellm_core_utils.url_utils import ensure_api_route, join_api_base
 from litellm.llms.anthropic.wif import (
     aget_anthropic_wif_token,
     anthropic_base_without_chat_suffix,
@@ -345,6 +345,11 @@ def _has_email_shape(token: str) -> bool:
 
 def anthropic_accepts_user_id(user_id: str, max_length: int) -> bool:
     return len(user_id) <= max_length and user_id.isprintable() and not any(map(_has_email_shape, user_id.split()))
+
+
+def anthropic_messages_url(api_base: str) -> str:
+    has_version: Final = urlparse(api_base.rstrip("/")).path.rstrip("/").endswith("/v1")
+    return ensure_api_route(api_base, "messages" if has_version else "v1/messages")
 
 
 def is_anthropic_messages_url(url: str) -> bool:

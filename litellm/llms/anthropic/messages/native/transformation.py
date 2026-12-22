@@ -23,7 +23,6 @@ from litellm.exceptions import AuthenticationError, UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params, keyword_arguments
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.reasoning_effort_utils import OPAQUE_VALUE, warn_non_string_reasoning_effort
-from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.anthropic.messages.api_versions import (
     requested_api_version,
     sampling_params_to_drop,
@@ -52,6 +51,7 @@ from ...common_utils import (
     OBJECT_LIST_ADAPTER,
     AnthropicError,
     AnthropicModelInfo,
+    anthropic_messages_url,
     context_management_betas,
     disables_thinking,
     drop_clear_thinking_edits_for_model,
@@ -435,7 +435,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         litellm_params: dict,
         stream: bool | None = None,
     ) -> str:
-        return ensure_api_route(AnthropicModelInfo.get_api_base(api_base) or "https://api.anthropic.com", "v1/messages")
+        return anthropic_messages_url(AnthropicModelInfo.get_api_base(api_base) or "https://api.anthropic.com")
 
     def validate_anthropic_messages_environment(
         self,

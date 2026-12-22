@@ -189,6 +189,9 @@ pub fn complete_anthropic_url(
 ) -> String {
     let api_base = resolve_anthropic_api_base(api_base, env_lookup);
 
+    if url_path(&strip_trailing_slashes(&api_base)).ends_with("/v1") {
+        return ensure_api_route(&api_base, "messages");
+    }
     ensure_api_route(&api_base, MESSAGES_PATH)
 }
 
@@ -3720,6 +3723,12 @@ mod tests {
     #[rstest]
     #[case::bare_host("https://api.example.com", "https://api.example.com/v1/messages")]
     #[case::trailing_slash("https://api.example.com/", "https://api.example.com/v1/messages")]
+    #[case::version_present("https://api.example.com/v1", "https://api.example.com/v1/messages")]
+    #[case::version_and_trailing_slash(
+        "https://api.example.com/anthropic/v1/",
+        "https://api.example.com/anthropic/v1/messages"
+    )]
+    #[case::host_named_like_the_version("http://v1", "http://v1/v1/messages")]
     #[case::route_present(
         "https://api.example.com/v1/messages/",
         "https://api.example.com/v1/messages"
