@@ -71,8 +71,8 @@ pub(in crate::admit) fn model(
             let group = &reached.group;
             match (reached.served, hop) {
                 (false, _) => Some(format!("router_settings fallback to {group}").into()),
-                (true, 0) => unserved_in_group(admit, api, reached),
-                (true, _) => unserved_in_group(admit, api, reached)
+                (true, 0) => unserved_in_group(admit, api, fields, reached),
+                (true, _) => unserved_in_group(admit, api, fields, reached)
                     .map(|over| format!("router_settings fallback to {group}: {over}").into()),
             }
         })
@@ -81,7 +81,12 @@ pub(in crate::admit) fn model(
 
 /// What a router setting the Rust host does not serve for the group `reached`, or the first of
 /// its deployments the Rust app does not serve as Python does, is over.
-fn unserved_in_group(admit: &Admit, api: Api, reached: &Reached) -> Option<Box<str>> {
+fn unserved_in_group(
+    admit: &Admit,
+    api: Api,
+    fields: &Map<String, Value>,
+    reached: &Reached,
+) -> Option<Box<str>> {
     let group = reached.group.as_str();
     super::router::group(&admit.config.router_settings, group)
         .or_else(|| admit.host.unhandled_step(reached))
@@ -95,7 +100,7 @@ fn unserved_in_group(admit: &Admit, api: Api, reached: &Reached) -> Option<Box<s
         })
         .or_else(|| match api {
             Api::Messages => unserved_by_messages(admit, group),
-            Api::Decisions | Api::SystemOne => unserved_by_decisions(admit, reached),
+            Api::Decisions | Api::SystemOne => unserved_by_decisions(admit, fields, reached),
         })
         .or_else(|| {
             let cost_map = admit.inference.as_ref()?.cost_map();
@@ -155,29 +160,32 @@ fn unserved_by_messages(admit: &Admit, group: &str) -> Option<Box<str>> {
         })
 }
 
-/// The pre-call checks of the group `reached`, which Python runs over a Decisions call's `input`
-/// and the Rust route hands no prompt to, or else the first of its deployments whose provider the
-/// Rust Decisions route declines, which Python serves, so the call goes to Python before it is
-/// made rather than failing in Rust.
-fn unserved_by_decisions(admit: &Admit, reached: &Reached) -> Option<Box<str>> {
+/// What of a Decisions call to the group `reached` only Python serves: the pre-call checks it runs
+/// over the call's `input`, a deployment whose provider the Rust route declines, or audio, videos
+/// or JSON input in a group of several deployments, where Python's router skips the ones that
+/// refuse them.
+fn unserved_by_decisions(
+    admit: &Admit,
+    fields: &Map<String, Value>,
+    reached: &Reached,
+) -> Option<Box<str>> {
     if reached.steps.contains(&HostStep::PreCallFacts) {
         return Some("router_settings.enable_pre_call_checks".into());
     }
-    admit
-        .router
-        .registry()
-        .deployments(&DeploymentFilter {
-            model_name: Some(&reached.group),
-            ..DeploymentFilter::default()
-        })
-        .iter()
-        .find(|deployment| {
-            !litellm_inference_decisions::serves(
-                &deployment.params.model,
-                deployment.params.custom_llm_provider.as_deref(),
-            )
-        })
-        .map(|deployment| of_provider(deployment.provider()))
+    let deployments = admit.router.registry().deployments(&DeploymentFilter {
+        model_name: Some(&reached.group),
+        ..DeploymentFilter::default()
+    });
+    if let Some(declined) = deployments.iter().find(|deployment| {
+        !litellm_inference_decisions::serves(
+            &deployment.params.model,
+            deployment.params.custom_llm_provider.as_deref(),
+        )
+    }) {
+        return Some(of_provider(declined.provider()));
+    }
+    (deployments.len() > 1 && decisions::carries_media(fields))
+        .then(|| "media in a group of several deployments".into())
 }
 
 /// The name `catalog` holds `model` of `provider` under as another model's alias, as it holds
