@@ -192,6 +192,10 @@ from ..common_utils import (
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
 
+_LITELLM_ONLY_REQUEST_PARAMS: Final = frozenset(
+    (*AWS_AUTH_PARAM_KEYS, "aws_region_name", "aws_bedrock_runtime_endpoint", "stream")
+)
+
 UNRESOLVED_ARN_BASE_MODEL_EXAMPLE: Final = "us.anthropic.claude-fable-5-2"
 UNRESOLVED_ARN_BASE_MODEL_TARGET: Final = (
     "the model the profile points at, either as its Bedrock model ID "
@@ -2807,7 +2811,9 @@ class AmazonConverseConfig(BaseConfig):
 
         # keep supported params in 'inference_params', and set all model-specific params in 'additional_request_params'
         additional_request_params = {
-            k: v for k, v in inference_params.items() if k not in total_supported_params and k != "stream"
+            k: v
+            for k, v in inference_params.items()
+            if k not in total_supported_params and k not in _LITELLM_ONLY_REQUEST_PARAMS
         }
         inference_params = {k: v for k, v in inference_params.items() if k in total_supported_params}
 

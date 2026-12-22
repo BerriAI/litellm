@@ -1,41 +1,38 @@
-from unittest.mock import patch
+import json
+from typing import Final
+
+import httpx
+import pytest
+import respx
 
 import litellm
 
 
-def mock_embedding_response(*args, **kwargs):
-    """Mock response mimicking litellm.embedding output."""
-
-    class MockResponse:
-        def __init__(self):
-            self.data = [{"embedding": [0.1, 0.2, 0.3]}]  # Example embedding vector
-            self.usage = litellm.Usage()  # Mock Usage object
-            self.model = kwargs.get("model", "nebius/BAAI/bge-en-icl")
-            self.object = "embedding"
-
-        def __getitem__(self, key):
-            return getattr(self, key)
-
-    return MockResponse()
-
-
-def test_nebius_embeddings():
-    """Mocked test for Nebius embeddings using MagicMock."""
-    with patch("litellm.embedding", side_effect=mock_embedding_response) as mock_embed:
-        response = litellm.embedding(
-            model="nebius/BAAI/bge-en-icl",
-            input=["good morning from litellm"],
+@respx.mock
+def test_nebius_embedding_request_and_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx.post("https://api.studio.nebius.ai/v1/embeddings").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "model": "BAAI/bge-en-icl",
+                "data": [
+                    {"object": "embedding", "index": 0, "embedding": [0.1, 0.2]},
+                    {"object": "embedding", "index": 1, "embedding": [0.3, 0.4]},
+                ],
+                "usage": {"prompt_tokens": 7, "total_tokens": 7},
+            },
         )
+    )
 
-        # Assertions to verify that the mock was called correctly
-        mock_embed.assert_called_once_with(
-            model="nebius/BAAI/bge-en-icl",
-            input=["good morning from litellm"],
-        )
+    response: Final = litellm.embedding(
+        model="nebius/BAAI/bge-en-icl", input=["first", "second"], api_key="test-key"
+    )
 
-        # Assertions to check the structure of the mocked response
-        assert isinstance(response.data, list)
-        assert "embedding" in response.data[0]
-        assert isinstance(response.data[0]["embedding"], list)
-        assert response.model == "nebius/BAAI/bge-en-icl"
-        assert response.object == "embedding"
+    assert json.loads(route.calls.last.request.content) == {
+        "model": "BAAI/bge-en-icl",
+        "input": ["first", "second"],
+    }
+    assert [row["embedding"] for row in response.data] == [[0.1, 0.2], [0.3, 0.4]]
+    assert response.usage.prompt_tokens == 7

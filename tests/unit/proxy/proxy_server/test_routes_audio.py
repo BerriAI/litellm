@@ -45,6 +45,7 @@ from litellm.proxy import proxy_server
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_utils.http_parsing_utils import get_form_data
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
 from litellm.proxy.route_llm_request import route_request
 from litellm.proxy.utils import _failure_fields_to_lift
 from litellm.types.guardrails import GuardrailEventHooks, GuardrailStreamScope
@@ -502,6 +503,27 @@ def test_audio_transcription_keeps_the_status_of_a_proxy_rejection(
     assert response.json()["error"] == rejection.to_dict()
 
 
+def test_audio_transcription_keeps_the_retry_after_of_a_proxy_rejection(
+    client, auth_as, patched_transcription, monkeypatch
+):
+    async def _reject(data, **kwargs):
+        raise ProxyException(
+            message="capacity_limit",
+            type="throttling_error",
+            param=None,
+            code=429,
+            headers={"Retry-After": "17", "X-Test-Reason": "capacity_limit", "Authorization": "<CALLBACK_CREDENTIAL>"},
+        )
+
+    monkeypatch.setattr(proxy_server, "add_litellm_data_to_request", _reject)
+    files = {"file": ("audio.mp3", b"\x00\x01\x02", "audio/mpeg")}
+    with auth_as():
+        response = client.post("/v1/audio/transcriptions", files=files, data={"model": "whisper-1"})
+    assert response.status_code == 429, response.text
+    relayed = {name: response.headers.get(name) for name in ("retry-after", "x-test-reason", "authorization")}
+    assert relayed == {"retry-after": "17", "x-test-reason": "capacity_limit", "authorization": None}, response.headers
+
+
 @pytest.mark.parametrize("path", ["/v1/audio/transcriptions", "/audio/transcriptions"])
 def test_audio_transcription_error(client, auth_as, patched_transcription_error, path):
     """Pins ``POST /v1/audio/transcriptions`` / ``POST /audio/transcriptions`` (error)."""
@@ -629,6 +651,48 @@ def test_audio_transcription_text_format_failure_stays_a_json_error(
     assert response.status_code == 500
     assert response.headers["content-type"] == "application/json"
     assert response.json()["error"]["message"] == "transcription boom"
+
+
+@pytest.mark.parametrize("path", ["/v1/audio/transcriptions", "/audio/transcriptions"], ids=["v1", "alias"])
+def test_audio_transcription_provider_failure_names_the_deployment_that_failed(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_transcription_formats: None,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    path: str,
+) -> None:
+    monkeypatch.setattr(proxy_server, "add_litellm_data_to_request", add_litellm_data_to_request)
+    respx_mock.post(url__startswith=_PROVIDER_API_BASE).mock(
+        return_value=httpx.Response(500, json={"error": {"type": "api_error", "message": "boom"}})
+    )
+    with auth_as():
+        response: Final = client.post(
+            path,
+            files={"file": ("audio.mp3", b"\x00\x01\x02", "audio/mpeg")},
+            data={"model": "whisper-1"},
+        )
+
+    assert response.status_code == 500, response.text
+    assert response.headers["x-litellm-call-id"]
+    assert response.headers["x-litellm-model-id"] == "transcription-model-id"
+
+
+def test_audio_transcription_failure_before_a_deployment_is_picked_names_no_deployment(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_transcription_formats: None,
+) -> None:
+    with auth_as():
+        response: Final = client.post(
+            "/v1/audio/transcriptions",
+            files={"file": ("audio.mp3", b"\x00\x01\x02", "audio/mpeg")},
+            data={"model": "not-a-configured-model"},
+        )
+
+    assert response.status_code == 400, response.text
+    assert response.headers["x-litellm-call-id"]
+    assert "x-litellm-model-id" not in response.headers
 
 
 class _RecordingAudioStream(httpx.AsyncByteStream):

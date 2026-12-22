@@ -1448,3 +1448,39 @@ describe("team member add error messages", () => {
     await expect(addMember()).rejects.toThrow(fallback);
   });
 });
+
+describe("credential calls address a credential by its exact name", () => {
+  const originalFetch = global.fetch;
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+  });
+
+  const requestedPath = async (call: () => Promise<unknown>) => {
+    const mockFetch = vi.fn().mockImplementation(async () => new Response(JSON.stringify({}), { status: 200 }));
+    global.fetch = mockFetch as unknown as typeof global.fetch;
+    await call();
+    const sent = mockFetch.mock.calls[0][0] as string | Request;
+    return new URL(typeof sent === "string" ? sent : sent.url, "http://example.com").pathname;
+  };
+
+  it.each([
+    ["credentialDeleteCall", () => Networking.credentialDeleteCall("token", "Openrouter 11/08 "), "/credentials/"],
+    [
+      "credentialUpdateCall",
+      () => Networking.credentialUpdateCall("token", "Openrouter 11/08 ", { credential_info: {} }),
+      "/credentials/",
+    ],
+    [
+      "credentialGetCall",
+      () => Networking.credentialGetCall("token", "Openrouter 11/08 ", null),
+      "/credentials/by_name/",
+    ],
+  ])("%s keeps the trailing space and the slash of a legacy name", async (_name, call, prefix) => {
+    expect(await requestedPath(call)).toBe(`${prefix}Openrouter%2011/08%20`);
+  });
+
+  it("escapes characters that would otherwise end the path", async () => {
+    expect(await requestedPath(() => Networking.credentialDeleteCall("token", "a?b#c"))).toBe("/credentials/a%3Fb%23c");
+  });
+});
