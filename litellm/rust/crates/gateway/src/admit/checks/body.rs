@@ -14,7 +14,9 @@ const HOSTED_TOOLS: [&str; 2] = ["mcp", "advisor_20260301"];
 /// and the proxy reads its own (`user`, `tags`, `fallbacks`). The Rust route reads the request's
 /// messages settings (`drop_params`, `additional_drop_params`) and its call controls (`timeout`,
 /// `num_retries`) as the proxy does.
-/// The rest are Messages params the proxy acts on before the provider sees them.
+/// The rest are Messages params the proxy acts on before the provider sees them. `thread` and
+/// `diagnostics` can each name an earlier message, and the proxy keeps which key each message was
+/// answered to (`MessageThreadOwnership`).
 pub(in crate::admit) fn fields(_: &Admit, fields: &Map<String, Value>) -> Option<Reason> {
     let sent = |key: &str| fields.get(key).filter(|value| !value.is_null());
     let is_read = |key: &str| {
@@ -31,6 +33,7 @@ pub(in crate::admit) fn fields(_: &Admit, fields: &Map<String, Value>) -> Option
         ("unread_key", fields.keys().any(|key| !is_read(key))),
         ("call_controls", call_controls::unread_key(fields).is_some()),
         ("thread", sent("thread").is_some()),
+        ("diagnostics", sent("diagnostics").is_some()),
         (
             "skills",
             sent("container").is_some_and(|container| container.get("skills").is_some()),
@@ -95,7 +98,7 @@ mod tests {
     #[case::safeguards_the_provider_answers(
         r#","safeguards":[{"type":"dangerous_tool_use","classifier_context":{"v":1}}]"#
     )]
-    #[case::a_param_sent_as_null(r#","thread":null,"metadata":null"#)]
+    #[case::a_param_sent_as_null(r#","thread":null,"diagnostics":null,"metadata":null"#)]
     #[case::the_requests_messages_settings(
         r#","drop_params":"yes","additional_drop_params":["metadata.user_id"]"#
     )]
@@ -107,6 +110,14 @@ mod tests {
     #[case::an_unknown_param(r#","not_a_param":1"#, "unread_key")]
     #[case::a_timeout_that_is_no_number(r#","timeout":"30""#, "call_controls")]
     #[case::thread(r#","thread":{"type":"create"}"#, "thread")]
+    #[case::diagnostics_of_an_earlier_message(
+        r#","diagnostics":{"previous_message_id":"msg_1"}"#,
+        "diagnostics"
+    )]
+    #[case::the_first_of_the_compared_messages(
+        r#","diagnostics":{"previous_message_id":null}"#,
+        "diagnostics"
+    )]
     #[case::skills(
         r#","container":{"skills":[{"skill_id":"litellm_skill_1"}]}"#,
         "skills"
