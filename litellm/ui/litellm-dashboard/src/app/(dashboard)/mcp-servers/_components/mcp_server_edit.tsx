@@ -763,6 +763,10 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
         toast.error(t("mcpServers.serverEdit.toasts.conflict"));
         return;
       }
+      if (built.kind === "hidden_value") {
+        toast.error(t("mcpServers.serverEdit.toasts.hiddenValue", { names: built.names }));
+        return;
+      }
       const nothingToSave = built.kind === "unchanged";
       if (!nothingToSave && built.kind !== "ok") {
         toast.fromError(editPayloadErrorMessage(built, t));

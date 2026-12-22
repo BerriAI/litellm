@@ -170,6 +170,21 @@ describe("MCPServerEdit that shows part of the server", () => {
     expect(screen.getByLabelText("Description")).toHaveValue("mine");
   });
 
+  it("asks for a hidden value again when its header was renamed", async () => {
+    const error = vi.spyOn(toast, "error");
+    render(editor(SERVER, true));
+    fireEvent.change(screen.getByPlaceholderText(/^Header name/), { target: { value: "X-Renamed" } });
+    clickSave();
+    await waitFor(() =>
+      expect(error).toHaveBeenCalledWith(expect.stringContaining("The value of X-Renamed is hidden")),
+    );
+    expect(networking.updateMCPServer).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByPlaceholderText("Header value"), { target: { value: "typed" } });
+    const static_headers = { "X-Renamed": "typed", "X-Key": null };
+    expect(await saveAndReadBody()).toEqual({ server_id: "srv_1", static_headers });
+  });
+
   it("compares a draft restored after sign-in with the server it was opened from", async () => {
     const formValues = { ...SERVER, description: "mine", static_headers: [{ header: "X-Key", value: "[hidden]" }] };
     setSecureItem(EDIT_OAUTH_UI_STATE_KEY, JSON.stringify({ serverId: "srv_1", formValues, opened: SERVER }));

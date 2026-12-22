@@ -20,7 +20,11 @@ export type PartialViewResult =
   | Exclude<BuildEditPayloadResult, { kind: "ok" }>
   | { readonly kind: "ok"; readonly payload: EditServerChanges }
   | { readonly kind: "unchanged" }
-  | { readonly kind: "conflict" };
+  | { readonly kind: "conflict" }
+  | { readonly kind: "hidden_value"; readonly names: string };
+
+// The server shows this in place of a value it hides.
+const HIDDEN = "[hidden]";
 
 // The server derives or clears the second field because of the first. Addresses are left out: the view may show only
 // their host, and saving that would cut the stored one.
@@ -101,11 +105,17 @@ export const buildPartialViewPayload = (
   if (newer.some((key) => compared.includes(key)) || newerInfo.some((key) => key in info)) return { kind: "conflict" };
 
   const { static_headers, env_vars } = next.payload;
-  const partly: Readonly<Record<string, unknown>> = {
-    mcp_info: info,
-    static_headers: editedEntries(static_headers, saved.payload.static_headers),
-    env_vars: editedEnvVars(env_vars, saved.payload.env_vars),
-  };
+  const headers = editedEntries(static_headers, saved.payload.static_headers);
+  const variables = editedEnvVars(env_vars, saved.payload.env_vars);
+  const entriesSent = [
+    ...Object.entries(info),
+    ...Object.entries(headers),
+    ...variables.map(({ name, value }) => [name, value]),
+  ];
+  const hidden = entriesSent.filter(([, value]) => value === HIDDEN).map(([name]) => name);
+  if (hidden.length > 0) return { kind: "hidden_value", names: hidden.join(", ") };
+
+  const partly: Readonly<Record<string, unknown>> = { mcp_info: info, static_headers: headers, env_vars: variables };
   const fields = sent.filter((key) => key in next.payload).map((key) => [key, partly[key] ?? next.payload[key]]);
   return { kind: "ok", payload: { ...Object.fromEntries(fields), server_id: opened.server_id } };
 };

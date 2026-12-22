@@ -122,6 +122,32 @@ describe("buildPartialViewPayload", () => {
     });
   });
 
+  it.each([
+    ["a header", { static_headers: [header("X-Renamed", "[hidden]"), header("X-Team", "[hidden]")] }, "X-Renamed"],
+    ["a variable", { env_vars: [variable("RENAMED", "[hidden]"), variable("REGION", "[hidden]")] }, "RENAMED"],
+    [
+      "both",
+      { static_headers: [header("X-Renamed", "[hidden]")], env_vars: [variable("RENAMED", "[hidden]")] },
+      "X-Renamed, RENAMED",
+    ],
+  ])("asks for the value again when %s was renamed over a hidden one", (_name, edit, names) => {
+    expect(save(edit)).toEqual({ kind: "hidden_value", names });
+  });
+
+  it("asks for the value again when an info entry would be sent as the placeholder", () => {
+    expect(save({}, { ui: { logoUrl: "[hidden]" } })).toEqual({ kind: "hidden_value", names: "logo_url" });
+  });
+
+  it("sends a renamed header and variable once their values are typed", () => {
+    const static_headers = [header("X-Renamed", "s"), header("X-Team", "[hidden]")];
+    const env_vars = [variable("RENAMED", "v"), variable("REGION", "[hidden]")];
+    expect(sent({ static_headers, env_vars })).toEqual({
+      server_id: "srv",
+      static_headers: { "X-Renamed": "s", "X-Key": null },
+      env_vars: [variable("RENAMED", "v"), { ...variable("TOKEN", "[hidden]"), value: null }],
+    });
+  });
+
   it("clears a removed logo with a null, since the server keeps the info it is not sent", () => {
     expect(sent({}, { ui: { logoUrl: undefined } })).toEqual({ server_id: "srv", mcp_info: { logo_url: null } });
   });
