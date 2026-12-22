@@ -509,9 +509,7 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             self.flush_lock = asyncio.Lock()
             self.log_queue: list[LLMObsPayload] = []
             self._periodic_flush_task: asyncio.Task[None] | None = None
-            self._async_queued_sync_call_ids: Final[
-                dict[str, None]
-            ] = {}  # mutable-ok: bounded memory of calls the async hook already queued
+            self._async_queued_sync_call_ids: Final[dict[str, None]] = {}  # mutable-ok: bounded dedupe memory
 
             #########################################################
             # Handle datadog_llm_observability_params set as litellm.datadog_llm_observability_params
