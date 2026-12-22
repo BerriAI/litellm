@@ -6,7 +6,11 @@ use axum::http::{
     request::Parts,
 };
 use litellm_config::{LiteLlmSettings, PassThroughEndpoint};
-use litellm_gateway_inference::{client_headers, messages::INCLUDE_COST_HEADER};
+use litellm_gateway_inference::{
+    call_controls::{self, NUM_RETRIES_HEADER, STREAM_TIMEOUT_HEADER, TIMEOUT_HEADER},
+    client_headers,
+    messages::INCLUDE_COST_HEADER,
+};
 
 use super::{Admit, Reason, Refused, config::messages_only};
 use crate::callbacks::{
@@ -20,7 +24,14 @@ const CALL_ID: &str = "x-litellm-call-id";
 /// The one proxy header the auth core reads, so the caller check decides on it.
 pub(super) const TEAM_HEADER: &str = "x-litellm-team-id";
 /// The proxy headers the Rust call reads as Python does.
-const SERVED_PROXY_HEADERS: [&str; 3] = [CALL_ID, TEAM_HEADER, INCLUDE_COST_HEADER];
+const SERVED_PROXY_HEADERS: [&str; 6] = [
+    CALL_ID,
+    TEAM_HEADER,
+    INCLUDE_COST_HEADER,
+    TIMEOUT_HEADER,
+    STREAM_TIMEOUT_HEADER,
+    NUM_RETRIES_HEADER,
+];
 const FORWARDED_FOR: &str = "x-forwarded-for";
 const CLAUDE_CODE: [&str; 2] = ["claude-cli/", "claude-code/"];
 
@@ -125,6 +136,10 @@ pub(super) fn headers(admit: &Admit, request: &Parts) -> Option<Reason> {
             headers
                 .get(TEAM_HEADER)
                 .is_some_and(|team| team.to_str().is_err()),
+        ),
+        (
+            "call_controls",
+            call_controls::unread_header(headers).is_some(),
         ),
         ("content_encoding", headers.contains_key(CONTENT_ENCODING)),
         (
