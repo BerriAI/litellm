@@ -3131,12 +3131,16 @@ class BaseLLMHTTPHandler:
                 if rebuild_body is not None:
                     request_body.clear()
                     request_body.update(rebuild_body())
-                    for recovered_error in recovered_errors:
+                    for recovered_index, recovered_error in enumerate(recovered_errors):
                         provider_config.transform_anthropic_messages_request_on_http_error(
-                            e=recovered_error, request_data=request_body
+                            e=recovered_error,
+                            request_data=request_body,
+                            final_retry=recovered_index + 2 == max_attempts,
                         )
                 else:
-                    provider_config.transform_anthropic_messages_request_on_http_error(e=e, request_data=request_body)
+                    provider_config.transform_anthropic_messages_request_on_http_error(
+                        e=e, request_data=request_body, final_retry=len(recovered_errors) + 2 == max_attempts
+                    )
                     recovered_errors = (*recovered_errors, e)
                 headers, signed_json_body = await run_off_loop_if_aws(
                     provider_config,

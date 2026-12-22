@@ -864,6 +864,79 @@ async def test_a_final_turn_that_did_not_open_with_unsigned_thinking_gets_the_pr
     assert route.call_count == 1
 
 
+def _answered_turn(turn: int, signature: str | None) -> tuple[dict[str, object], ...]:
+    plan: Final = {"type": "thinking", "thinking": f"Plan {turn}", "signature": signature}
+    thinking: Final = [] if signature is None else [plan]
+    return (
+        {"role": "user", "content": f"Question {turn}"},
+        {"role": "assistant", "content": [*thinking, {"type": "text", "text": f"Answer {turn}"}]},
+    )
+
+
+def _signed_history(*signatures: str | None) -> list[dict[str, object]]:
+    return [
+        *chain.from_iterable(_answered_turn(turn, signature) for turn, signature in enumerate(signatures)),
+        {"role": "user", "content": "One more question"},
+    ]
+
+
+def _anthropic_rejecting_the_first_bad_signature(request: httpx.Request) -> httpx.Response:
+    messages: Final = json.loads(request.content)["messages"]
+    bad: Final = next(
+        (
+            index
+            for index, message in enumerate(messages)
+            if message["role"] == "assistant" and message["content"][0].get("signature") == "bad"
+        ),
+        None,
+    )
+    if bad is None:
+        return httpx.Response(200, json=_ANTHROPIC_MESSAGE)
+    return _anthropic_rejection(f"messages.{bad}.content.0: Invalid `signature` in `thinking` block")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sent_histories",
+    [
+        pytest.param(
+            [("bad", "good", "bad", "good"), (None, "good", "bad", "good"), (None, "good", None, "good")],
+            id="valid-blocks-between-rejected-ones-survive",
+        ),
+        pytest.param(
+            [
+                ("bad", "bad", "bad", "bad"),
+                (None, "bad", "bad", "bad"),
+                (None, None, "bad", "bad"),
+                (None, None, None, None),
+            ],
+            id="more-rejected-blocks-than-retries-clears-every-block-on-the-last-one",
+        ),
+    ],
+)
+async def test_each_rejected_thinking_block_costs_only_itself_and_thinking_stays_on(
+    monkeypatch: pytest.MonkeyPatch, sent_histories: list[tuple[str | None, ...]]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.post("http://gateway.test/v1/messages").mock(
+            side_effect=_anthropic_rejecting_the_first_bad_signature
+        )
+        await python_messages.anthropic_messages(
+            max_tokens=4096,
+            messages=_signed_history(*sent_histories[0]),
+            model="anthropic/sonnet-prod",
+            api_base="http://gateway.test",
+            api_key="sk-test",
+            thinking=_THINKING_ON,
+        )
+
+    sent: Final = [json.loads(call.request.content) for call in route.calls]
+    assert [(body["messages"], body.get("thinking")) for body in sent] == [
+        (_signed_history(*signatures), _THINKING_ON) for signatures in sent_histories
+    ]
+
+
 _CHAT_COMPLETION: Final = {
     "id": "chatcmpl-1",
     "object": "chat.completion",

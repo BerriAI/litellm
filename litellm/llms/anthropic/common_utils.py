@@ -166,7 +166,7 @@ _DATED_RELEASE_SUFFIX_RE: Final = re.compile(r"-\d{8}$")
 _DOTTED_VERSION_RE: Final = re.compile(r"(\d)\.(\d)")
 _CLAUDE_CODE_BILLING_HEADER_PREFIX: Final = "x-anthropic-billing-header:"
 _CLAUDE_CODE_BILLING_REQUIRED_KEYS: Final = frozenset({"cc_version", "cc_entrypoint"})
-_CLAUDE_CODE_COUNTER_RE: Final = re.compile(r"\d+")
+_CLAUDE_CODE_COUNTER_RE: Final = re.compile(r"\d{1,6}")
 _CLAUDE_CODE_ENTRYPOINTS: Final = (
     "unknown",
     "local_projects",
@@ -2810,58 +2810,66 @@ def strip_thinking_blocks_from_anthropic_messages_request_dict(
 _THINKING_BLOCK_LOCATION: Final = re.compile(r"messages\.(\d+)\.content\.(\d+)")
 
 
-def _messages_without_named_thinking_blocks(messages: Sequence[object], error_text: str) -> list[object] | None:
-    locations: Final = frozenset(
+def _named_thinking_block_locations(error_text: str) -> frozenset[tuple[int, int]]:
+    return frozenset(
         (int(message_index), int(block_index))
-        for message_index, block_index in _THINKING_BLOCK_LOCATION.findall(error_text)
+        for message_index, block_index in (match.groups("") for match in _THINKING_BLOCK_LOCATION.finditer(error_text))
     )
+
+
+def _is_thinking_block(block: object) -> bool:
+    fields: Final = as_str_mapping(block)
+    return fields is not None and fields.get("type") in ("thinking", "redacted_thinking")
+
+
+def _message_without_named_thinking_blocks(
+    message_index: int, message: object, locations: frozenset[tuple[int, int]]
+) -> object:
+    fields: Final = as_str_mapping(message)
+    content: Final = as_object_list(fields.get("content")) if fields is not None else None
+    if fields is None or content is None:
+        return message
+    kept: Final = tuple(
+        block
+        for block_index, block in enumerate(content)
+        if (message_index, block_index) not in locations or not _is_thinking_block(block)
+    )
+    if len(kept) == len(content):
+        return message
+    return {**fields, "content": list(kept)} if kept else _DROP_ANTHROPIC_MESSAGE
+
+
+def _messages_without_named_thinking_blocks(messages: Sequence[object], error_text: str) -> Sequence[object] | None:
+    locations: Final = _named_thinking_block_locations(error_text)
     if not locations:
         return None
-
-    def without_named_blocks(indexed_message: tuple[int, object]) -> object:
-        message_index, message = indexed_message
-        if not isinstance(message, dict) or not isinstance(message.get("content"), list):
-            return message
-        content: Final = message["content"]
-        kept: Final = tuple(
-            block
-            for block_index, block in enumerate(content)
-            if not (
-                (message_index, block_index) in locations
-                and isinstance(block, dict)
-                and block.get("type") in ("thinking", "redacted_thinking")
-            )
-        )
-        if len(kept) == len(content):
-            return message
-        return {**message, "content": list(kept)} if kept else _DROP_ANTHROPIC_MESSAGE
-
     stripped: Final = tuple(
-        kept for kept in map(without_named_blocks, enumerate(messages)) if kept is not _DROP_ANTHROPIC_MESSAGE
+        kept
+        for kept in (
+            _message_without_named_thinking_blocks(message_index, message, locations)
+            for message_index, message in enumerate(messages)
+        )
+        if kept is not _DROP_ANTHROPIC_MESSAGE
     )
-    return list(stripped) if list(stripped) != list(messages) else None
+    return stripped if stripped != tuple(messages) else None
 
 
-def strip_invalid_thinking_blocks_from_anthropic_messages_request_dict(
-    data: dict[str, object], error_text: str
-) -> None:
+def messages_without_invalid_thinking_blocks(
+    messages: object, error_text: str, *, every_block: bool = False
+) -> Sequence[object] | None:
     """
-    Mutate an Anthropic Messages-style request dict after the provider rejected a
-    thinking block, removing only the block the error names so valid thinking in
-    other turns survives. The top-level ``thinking`` parameter stays, since the
-    caller asked for thinking on the retried turn too. An error that names no
-    block at all falls back to removing every thinking block, which is the only
-    recovery when the provider does not say which block it rejected. An error
-    that names a block this request does not hold changes nothing, so the
-    caller sees the provider error instead of a silently rewritten request.
+    Remove only the thinking block the error names. An error naming no block, or ``every_block``, removes every
+    thinking block, and one naming a block the request does not hold gives None so the provider error stands.
     """
-    msgs: Final = data.get("messages")
-    if isinstance(msgs, list):
-        named: Final = _messages_without_named_thinking_blocks(msgs, error_text)
-        if named is not None:
-            data["messages"] = named
-        elif not _THINKING_BLOCK_LOCATION.search(error_text):
-            data["messages"] = strip_thinking_blocks_from_anthropic_messages(msgs)
+    listed: Final = as_object_list(messages)
+    if listed is None:
+        return None
+    named: Final = None if every_block else _messages_without_named_thinking_blocks(listed, error_text)
+    if named is not None:
+        return named
+    if every_block or not _THINKING_BLOCK_LOCATION.search(error_text):
+        return tuple(strip_thinking_blocks_from_anthropic_messages(listed))
+    return None
 
 
 def strips_invalid_thinking_block_from_anthropic_messages_request(
@@ -2870,11 +2878,8 @@ def strips_invalid_thinking_block_from_anthropic_messages_request(
     messages: Final = as_object_list(request_body.get("messages"))
     if messages is None:
         return False
-    if _messages_without_named_thinking_blocks(messages, error_text) is not None:
-        return True
-    if _THINKING_BLOCK_LOCATION.search(error_text):
-        return False
-    return strip_thinking_blocks_from_anthropic_messages(messages) != messages
+    stripped: Final = messages_without_invalid_thinking_blocks(messages, error_text)
+    return stripped is not None and stripped != tuple(messages)
 
 
 _DROP_ANTHROPIC_MESSAGE: Final = object()

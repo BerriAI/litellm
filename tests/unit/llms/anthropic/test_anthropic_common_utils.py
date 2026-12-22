@@ -73,9 +73,7 @@ def test_is_anthropic_messages_url(url: str, expected: bool) -> None:
         pytest.param(None, "https://api.anthropic.com/v1/messages", 512, id="default-upstream"),
         pytest.param(None, "https://api.anthropic.com:443/v1/messages/", 512, id="default-upstream-explicit-port"),
         pytest.param("http://relay.test:8080", "https://api.anthropic.com/v1/messages", 512, id="direct-target"),
-        pytest.param(
-            "https://api.anthropic.com", "https://api.anthropic.com/v1/messages", 512, id="configured-default"
-        ),
+        pytest.param("https://api.anthropic.com", "https://api.anthropic.com/v1/messages", 512, id="configured-default"),
         pytest.param("http://relay.test:8080", "http://relay.test:8080/v1/messages", 255, id="configured-upstream"),
         pytest.param("http://relay.test:8080/a", "http://relay.test:8080/a/v1/messages", 255, id="configured-prefix"),
         pytest.param("https://Relay.Test", "https://relay.test/v1/messages", 255, id="configured-upper-case-host"),
@@ -1774,63 +1772,56 @@ class TestAnthropicThinkingSignatureSelfHeal:
             ),
         ],
     )
-    def test_strip_invalid_thinking_blocks_keeps_thinking_and_other_turns(
+    def test_an_invalid_thinking_rejection_removes_only_the_named_block(
         self, error_text: str, expected_messages: list[dict[str, object]]
     ) -> None:
         from litellm.llms.anthropic.common_utils import (
-            strip_invalid_thinking_blocks_from_anthropic_messages_request_dict,
+            messages_without_invalid_thinking_blocks,
             strips_invalid_thinking_block_from_anthropic_messages_request,
         )
 
-        data: Final[dict[str, object]] = {
-            "messages": [
-                {"role": "user", "content": "hi"},
-                {
-                    "role": "assistant",
-                    "content": [
-                        {"type": "thinking", "thinking": "bad", "signature": "x"},
-                        {"type": "text", "text": "one"},
-                    ],
-                },
-                {"role": "user", "content": "again"},
-                {
-                    "role": "assistant",
-                    "content": [
-                        {"type": "thinking", "thinking": "good", "signature": "y"},
-                        {"type": "text", "text": "two"},
-                    ],
-                },
-            ],
-            "thinking": {"type": "adaptive"},
-        }
-        assert strips_invalid_thinking_block_from_anthropic_messages_request(data, error_text) is True
-        strip_invalid_thinking_blocks_from_anthropic_messages_request_dict(data, error_text)
-        assert data == {"messages": expected_messages, "thinking": {"type": "adaptive"}}
+        messages: Final = [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "bad", "signature": "x"},
+                    {"type": "text", "text": "one"},
+                ],
+            },
+            {"role": "user", "content": "again"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "good", "signature": "y"},
+                    {"type": "text", "text": "two"},
+                ],
+            },
+        ]
+        assert strips_invalid_thinking_block_from_anthropic_messages_request({"messages": messages}, error_text) is True
+        assert list(messages_without_invalid_thinking_blocks(messages, error_text) or ()) == expected_messages
 
-    def test_strip_invalid_thinking_blocks_leaves_a_request_without_the_named_block_alone(self) -> None:
+    def test_a_rejection_naming_a_block_the_request_does_not_hold_changes_nothing(self) -> None:
         from litellm.llms.anthropic.common_utils import (
-            strip_invalid_thinking_blocks_from_anthropic_messages_request_dict,
+            messages_without_invalid_thinking_blocks,
             strips_invalid_thinking_block_from_anthropic_messages_request,
         )
 
-        data: Final[dict[str, object]] = {
-            "messages": [
-                {"role": "user", "content": "hi"},
-                {
-                    "role": "assistant",
-                    "content": [
-                        {"type": "thinking", "thinking": "good", "signature": "y"},
-                        {"type": "text", "text": "one"},
-                    ],
-                },
-            ],
-            "thinking": {"type": "adaptive"},
-        }
+        messages: Final = [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "good", "signature": "y"},
+                    {"type": "text", "text": "one"},
+                ],
+            },
+        ]
         error_text: Final = "messages.3.content.3: Invalid `signature` in `thinking` block"
-        assert strips_invalid_thinking_block_from_anthropic_messages_request(data, error_text) is False
-        strip_invalid_thinking_blocks_from_anthropic_messages_request_dict(data, error_text)
-        assert data["thinking"] == {"type": "adaptive"}
-        assert data["messages"][1]["content"][0]["type"] == "thinking"
+        assert (
+            strips_invalid_thinking_block_from_anthropic_messages_request({"messages": messages}, error_text) is False
+        )
+        assert messages_without_invalid_thinking_blocks(messages, error_text) is None
 
     def test_strip_thinking_request_dict_drops_thinking_without_a_clear_thinking_edit(self) -> None:
         from litellm.llms.anthropic.common_utils import (
@@ -2418,8 +2409,19 @@ class TestAnthropicThinkingSignatureSelfHeal:
         )
         err: Final = httpx.HTTPStatusError("bad", request=req, response=resp)
 
+        replayed: Final = [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "plan", "signature": "sig"},
+                    {"type": "text", "text": "hello"},
+                ],
+            },
+        ]
+
         should_retry = AnthropicMessagesConfig().should_retry_anthropic_messages_on_http_error(
-            err, {}, request_body={"model": "claude-opus-5-5", "thinking": thinking}
+            err, {}, request_body={"model": "claude-opus-5-5", "thinking": thinking, "messages": replayed}
         )
 
         assert should_retry is expected
@@ -4925,12 +4927,7 @@ def test_a_replayed_tool_search_keeps_the_tools_it_found_that_the_follow_up_stil
             },
         }
 
-    weather_call: Final = {
-        "type": "tool_use",
-        "id": "toolu_01Weather",
-        "name": "get_weather",
-        "input": {"city": "Paris"},
-    }
+    weather_call: Final = {"type": "tool_use", "id": "toolu_01Weather", "name": "get_weather", "input": {"city": "Paris"}}
     messages: Final = [
         {"role": "user", "content": "What is the weather and the time in Paris?"},
         {"role": "assistant", "content": [search_use, search_result("get_weather", "get_local_time"), weather_call]},
@@ -4994,9 +4991,7 @@ def test_auto_injection_reads_a_deployments_own_prompt_caching_flag_not_a_siblin
         ]
     )
 
-    assert {
-        name: supports_anthropic_cache_control(model, "bedrock", model_infos[name]) for name in registration_order
-    } == {
+    assert {name: supports_anthropic_cache_control(model, "bedrock", model_infos[name]) for name in registration_order} == {
         "caching-off": False,
         "unflagged": True,
     }
@@ -5023,9 +5018,7 @@ def test_auto_injection_honors_a_register_model_opt_out_made_under_the_provider_
 
 
 @pytest.mark.parametrize("route_prefix", ["bedrock/", "bedrock/converse/"])
-def test_auto_injection_honors_a_register_model_opt_out_made_under_a_bedrock_route_prefixed_name(
-    route_prefix: str,
-) -> None:
+def test_auto_injection_honors_a_register_model_opt_out_made_under_a_bedrock_route_prefixed_name(route_prefix: str) -> None:
     from litellm.llms.anthropic.common_utils import supports_anthropic_cache_control
     from litellm.utils import catalog_with_runtime_registrations
 

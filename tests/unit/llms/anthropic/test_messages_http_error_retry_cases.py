@@ -42,6 +42,7 @@ class _RetryCase(TypedDict):
     status: ReadOnly[int]
     error_text: ReadOnly[str]
     thinking: ReadOnly[Mapping[str, object]]
+    final_retry: NotRequired[ReadOnly[bool]]
     retried: ReadOnly[bool]
     stripped: ReadOnly[bool]
 
@@ -217,7 +218,7 @@ def test_the_http_error_retry_matches_the_shared_cases(config: BaseAnthropicMess
         e=_rejection(case), litellm_params={}, request_body=body
     )
     transformed: Final = config.transform_anthropic_messages_request_on_http_error(
-        e=_rejection(case), request_data=copy.deepcopy(body)
+        e=_rejection(case), request_data=copy.deepcopy(body), final_retry=case.get("final_retry", False)
     )
 
     assert retried is case["retried"]
@@ -225,6 +226,8 @@ def test_the_http_error_retry_matches_the_shared_cases(config: BaseAnthropicMess
         assert transformed == body
     elif is_anthropic_missing_leading_thinking_error(case["error_text"]):
         assert transformed == RETRY["fully_stripped_request"]
+    elif case.get("final_retry", False):
+        assert transformed == {**RETRY["fully_stripped_request"], "thinking": case["thinking"]}
     else:
         assert transformed == {**RETRY["stripped_request"], "thinking": case["thinking"]}
 

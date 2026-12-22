@@ -49,9 +49,14 @@ fn every_messages_provider_retries_like_the_python_base_config(
             let mut body = table["request"].clone();
             body["thinking"] = case["thinking"].clone();
             let status = u16::try_from(case["status"].as_u64().unwrap()).unwrap();
+            let final_retry = case["final_retry"].as_bool().unwrap_or(false);
             let expected = case["retried"].as_bool().unwrap().then(|| {
                 if case["stripped"].as_bool().unwrap() {
-                    let mut stripped = table["stripped_request"].clone();
+                    let mut stripped = if final_retry {
+                        table["fully_stripped_request"].clone()
+                    } else {
+                        table["stripped_request"].clone()
+                    };
                     stripped["thinking"] = case["thinking"].clone();
                     RetriedRequest {
                         reasons: vec![RetryReason::ThinkingSignature],
@@ -70,7 +75,10 @@ fn every_messages_provider_retries_like_the_python_base_config(
                 status,
                 case["error_text"].as_str().unwrap(),
                 &body,
-                &MessagesTransformContext::default(),
+                &MessagesTransformContext {
+                    final_http_error_retry: final_retry,
+                    ..MessagesTransformContext::default()
+                },
             ) != expected
         })
         .map(|case| case["name"].as_str().unwrap())

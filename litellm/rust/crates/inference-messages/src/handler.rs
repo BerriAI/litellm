@@ -14,6 +14,7 @@ use litellm_http::Phases;
 use litellm_llms::base_llm::{
     auth::Authenticated,
     messages::{
+        context::MessagesTransformContext,
         streaming::{ByteStream, StreamDecoder},
         transformation::BaseMessagesConfig,
     },
@@ -619,7 +620,7 @@ async fn send_recovering<'a>(
                 failure.status,
                 &failure.text,
                 &body,
-                &request.transform_context,
+                &retry_context(request.transform_context, attempt + 1),
             )
         };
         let Some(mut retried) = retried else {
@@ -714,23 +715,33 @@ fn build_recovered_provider_error(
     }
 }
 
+fn retry_context(
+    context: MessagesTransformContext,
+    retried_attempt: usize,
+) -> MessagesTransformContext {
+    MessagesTransformContext {
+        final_http_error_retry: retried_attempt == MESSAGES_HTTP_ERROR_ATTEMPTS,
+        ..context
+    }
+}
+
 fn replayed_recoveries(
     config: &dyn BaseMessagesConfig,
     rebuilt: Value,
     recovered: &[(u16, String)],
     request: &ProviderCall,
 ) -> litellm_host::interceptors::RetriedRequest {
-    recovered.iter().fold(
+    recovered.iter().zip(2..).fold(
         litellm_host::interceptors::RetriedRequest {
             reasons: Vec::new(),
             body: rebuilt,
             recovered_error: None,
         },
-        |replayed, (status, text)| match config.retry_after_http_error(
+        |replayed, ((status, text), retried_attempt)| match config.retry_after_http_error(
             *status,
             text,
             &replayed.body,
-            &request.transform_context,
+            &retry_context(request.transform_context, retried_attempt),
         ) {
             Some(retried) => litellm_host::interceptors::RetriedRequest {
                 reasons: replayed

@@ -1523,15 +1523,19 @@ fn named_thinking_block_locations(error_text: &str) -> HashSet<(usize, usize)> {
         .collect()
 }
 
-/// The request with only the thinking block the provider error names removed, so
-/// valid thinking in other turns and the top-level `thinking` parameter survive
-/// the retry. An error naming no block removes every thinking block, and an
-/// error naming a block this request does not hold changes nothing.
+/// Removes only the thinking block the error names and keeps `thinking`. An error naming no block, or
+/// `every_block`, removes every thinking block, and one naming a block the request does not hold
+/// changes nothing.
 pub fn strip_invalid_thinking_blocks_from_anthropic_messages_request(
     request_body: Value,
     error_text: &str,
+    every_block: bool,
 ) -> Value {
-    let locations = named_thinking_block_locations(error_text);
+    let locations = if every_block {
+        HashSet::new()
+    } else {
+        named_thinking_block_locations(error_text)
+    };
     let Value::Object(mut body) = request_body else {
         return request_body;
     };

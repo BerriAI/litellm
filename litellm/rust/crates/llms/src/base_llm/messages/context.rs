@@ -206,6 +206,8 @@ pub struct MessagesTransformContext {
     pub claude_base_model: bool,
     pub keeps_unsigned_thinking: bool,
     pub caller_final_turn_opens_with_unsigned_thinking: bool,
+    /// The retry being built is the last one the HTTP-error loop allows.
+    pub final_http_error_retry: bool,
 }
 impl MessagesTransformContext {
     pub fn new(capabilities: MessagesModelCapabilities, drop_params: bool) -> Self {
@@ -232,6 +234,7 @@ impl MessagesTransformContext {
             claude_base_model: false,
             keeps_unsigned_thinking: false,
             caller_final_turn_opens_with_unsigned_thinking: false,
+            final_http_error_retry: false,
         }
     }
 

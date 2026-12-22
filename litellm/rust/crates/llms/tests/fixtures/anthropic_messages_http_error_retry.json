@@ -203,6 +203,18 @@
         "stripped": true
       },
       {
+        "name": "invalid_signature_on_the_final_retry",
+        "status": 400,
+        "error_text": "messages.1.content.0: Invalid `signature` in `thinking` block",
+        "thinking": {
+          "type": "enabled",
+          "budget_tokens": 2048
+        },
+        "final_retry": true,
+        "retried": true,
+        "stripped": true
+      },
+      {
         "name": "missing_signature",
         "status": 400,
         "error_text": "messages.1.content.0.thinking.signature.str: Input should be a valid string",
