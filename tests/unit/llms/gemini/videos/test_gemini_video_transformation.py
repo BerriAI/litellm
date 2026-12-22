@@ -11,11 +11,14 @@ from unittest.mock import MagicMock, Mock, patch
 import httpx
 import pytest
 
+import litellm
 from litellm.cost.video.pricing import video_generation_cost
 from litellm.exceptions import UnsupportedParamsError
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.gemini.videos.transformation import GeminiVideoConfig
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.videos.main import VideoObject
+from litellm.types.videos.utils import encode_video_id_with_provider
 
 
 class TestGeminiVideoConfig:
@@ -578,6 +581,55 @@ class TestGeminiVideoConfig:
 
         assert isinstance(result, VideoObject)
         assert result.status == "completed"
+        assert result.error is None
+
+    @pytest.mark.parametrize(
+        ("outcome", "reason"),
+        [
+            pytest.param(
+                {"error": {"code": 13, "message": "Internal error while rendering."}},
+                "Internal error while rendering.",
+                id="operation_error",
+            ),
+            pytest.param(
+                {
+                    "response": {
+                        "generateVideoResponse": {
+                            "raiMediaFilteredCount": 1,
+                            "raiMediaFilteredReasons": ["The prompt was blocked."],
+                        }
+                    }
+                },
+                "The prompt was blocked.",
+                id="safety_filtered",
+            ),
+        ],
+    )
+    def test_finished_operation_without_a_video_is_reported_as_failed(self, outcome, reason):
+        operation = {"name": "models/veo-3.0/operations/op1", "done": True, **outcome}
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json=operation, request=request)
+
+        client = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond)))
+        status = litellm.video_status(
+            video_id=encode_video_id_with_provider("models/veo-3.0/operations/op1", "gemini", None),
+            custom_llm_provider="gemini",
+            api_key="unused",
+            client=client,
+        )
+
+        assert status.status == "failed"
+        assert status.error is not None
+        assert status.error["message"] == reason
+
+        with patch("litellm.module_level_client", client), pytest.raises(ValueError, match=reason):
+            self.config.transform_video_content_request(
+                video_id="models/veo-3.0/operations/op1",
+                api_base="https://generativelanguage.googleapis.com",
+                litellm_params=GenericLiteLLMParams(),
+                headers={},
+            )
 
     @patch("litellm.module_level_client")
     def test_transform_video_content_request(self, mock_client):

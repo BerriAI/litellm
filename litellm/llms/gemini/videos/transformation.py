@@ -76,6 +76,18 @@ def _json_payload(raw_response: httpx.Response) -> object:
     return _DECODED_JSON.validate_python(raw_response.json())
 
 
+def _veo_operation_error(operation: GeminiLongRunningOperationResponse) -> dict[str, object] | None:
+    if operation.error:
+        return operation.error
+    if operation.response is None or operation.response.generateVideoResponse.generatedSamples:
+        return None
+    reasons: Final = operation.response.generateVideoResponse.raiMediaFilteredReasons
+    return {
+        "code": "content_policy_violation",
+        "message": " ".join(reasons) or "Veo finished without returning a video.",
+    }
+
+
 def _usage_video_resolution_from_parameters(
     parameters: Mapping[str, object],
 ) -> str | None:
@@ -448,10 +460,13 @@ class GeminiVideoConfig(BaseVideoConfig):
         else:
             video_id = operation_name
 
+        error: Final = _veo_operation_error(operation_response) if is_done else None
+
         video_obj: Final = VideoObject(
             id=video_id,
             object="video",
-            status="processing" if not is_done else "completed",
+            status="processing" if not is_done else "failed" if error else "completed",
+            error=error,
         )
         return video_obj
 
@@ -484,6 +499,10 @@ class GeminiVideoConfig(BaseVideoConfig):
             raise ValueError(
                 "Video generation is not complete yet. Please check status with video_status() before downloading."
             )
+
+        error: Final = _veo_operation_error(operation_response)
+        if error:
+            raise ValueError(f"Video generation failed: {error.get('message') or error}")
 
         if not operation_response.response:
             raise ValueError("No response data in completed operation")
