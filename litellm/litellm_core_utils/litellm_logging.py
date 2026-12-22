@@ -9,7 +9,6 @@ import itertools
 import json
 import math
 import os
-import pickle
 import re
 import subprocess
 import sys
@@ -212,6 +211,7 @@ from litellm.litellm_core_utils.per_call_pricing import without_request_price_ma
 from litellm.litellm_core_utils.provider_error_fields import relayed_provider_specific_fields
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
+    DEEPCOPY_REFUSALS,
     fully_redacted_response_obj_for_custom_logger,
     is_redacted_no_log_call,
     logged_content_fingerprint,
@@ -1056,14 +1056,7 @@ def _isolated_copy(value: _Isolated) -> _Isolated:
 def try_deepcopy_for_retry(value: _Isolated) -> _Isolated | None:
     try:
         return copy.deepcopy(value)
-    except (
-        TypeError,
-        copy.Error,
-        pickle.PickleError,
-        AttributeError,
-        RecursionError,
-        NotImplementedError,
-    ) as exc:
+    except DEEPCOPY_REFUSALS as exc:
         verbose_logger.debug("Skipping deep copy before retry for uncopyable request value: %s", exc)
         return None
 
