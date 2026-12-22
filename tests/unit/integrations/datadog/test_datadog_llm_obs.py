@@ -1330,3 +1330,36 @@ async def test_logger_built_without_event_loop_still_flushes_async_spans_on_the_
     await asyncio.wait_for(sent.wait(), timeout=5)
 
     assert len(json.loads(intake.calls[0].request.content)["data"]["attributes"]["spans"]) == 1
+
+
+def test_sync_sdk_call_gives_up_on_a_stalled_intake_within_seconds(
+    logger_built_without_event_loop: DataDogLLMObsLogger, respx_mock: respx.MockRouter
+) -> None:
+    intake: Final = respx_mock.post(INTAKE_URL).respond(202)
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+
+    logger_built_without_event_loop.log_success_event(build_payload(), None, start, start + timedelta(seconds=2))
+
+    timeouts: Final = intake.calls[0].request.extensions["timeout"]
+    assert all(0 < seconds <= 10 for seconds in timeouts.values())
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_mock_mode_keeps_sync_sdk_spans_off_the_network(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+
+    for owner in (HTTPHandler, AsyncHTTPHandler, httpx.Client):
+        monkeypatch.setattr(owner, "post", owner.post)
+    monkeypatch.setenv("DATADOG_MOCK", "true")
+    monkeypatch.setenv("DD_API_KEY", "k")
+    monkeypatch.setenv("DD_SITE", "us5.datadoghq.com")
+    monkeypatch.delenv("LITELLM_DD_AGENT_HOST", raising=False)
+    monkeypatch.delenv("DD_BASE_URL", raising=False)
+    intake: Final = respx_mock.post(INTAKE_URL).respond(202)
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+
+    DataDogLLMObsLogger().log_success_event(build_payload(), None, start, start + timedelta(seconds=2))
+
+    assert intake.call_count == 0

@@ -467,6 +467,9 @@ def _to_dd_tool_definitions(model_parameters: object) -> tuple[ToolDefinition, .
     )
 
 
+_SYNC_INTAKE_TIMEOUT_SECONDS: Final = 5.0
+
+
 class DataDogLLMObsLogger(CustomBatchLogger):
     def __init__(self, **kwargs):
         try:
@@ -602,7 +605,7 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             )
             body, headers = self._intake_request((span,))
             response: Final = self.sync_client.post(  # pyright: ignore[reportUnknownMemberType]  # bare dict params
-                url=self.intake_url, content=body, headers=dict(headers)
+                url=self.intake_url, content=body, headers=dict(headers), timeout=_SYNC_INTAKE_TIMEOUT_SECONDS
             )
             if response.status_code != 202:
                 verbose_logger.error(
