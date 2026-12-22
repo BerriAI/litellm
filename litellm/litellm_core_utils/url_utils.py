@@ -213,7 +213,7 @@ def _embedded_ipv4_or_self(ip: IPv6Address) -> IPv4Address | IPv6Address:
     return ip
 
 
-def _is_blocked_ip(addr: str) -> bool:
+def is_blocked_ip(addr: str) -> bool:
     """Return True for any IP not safe to reach from a user-supplied URL.
 
     Policy: default-deny via ``ip.is_global`` (RFC 6890), plus an explicit
@@ -376,7 +376,7 @@ def _resolve_host(hostname: str, port: int) -> Sequence[tuple[int, int, int, str
 
 def _checked_ip(sockaddr: _SockAddr, *, invalid_host: type[SSRFError], blocked_ip: type[SSRFError] = SSRFError) -> str:
     ip: Final = _sockaddr_host(sockaddr, invalid_host=invalid_host)
-    if _is_blocked_ip(ip):
+    if is_blocked_ip(ip):
         raise blocked_ip(
             f"URL targets a blocked address ({ip}). "
             "If this is a legitimate internal service, add the host "
