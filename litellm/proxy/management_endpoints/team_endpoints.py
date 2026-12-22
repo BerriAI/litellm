@@ -36,7 +36,7 @@ from typing import (
 
 import fastapi
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, PrivateAttr, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict, assert_never
 
 import litellm
@@ -266,6 +266,7 @@ from litellm.repositories.budget_limits_repository import BudgetLimitsTransactio
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.chunked_in import delete_many_in, find_many_in, update_many_in
 from litellm.repositories.daily_activity_buckets import api_key_from_bucket
+from litellm.repositories.metadata_rebase import rebase_metadata_update, without_unchanged_metadata
 from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.prisma_protocols import DatabaseClient, TableActions, TransactionDatabase
 from litellm.repositories.table_repositories import (
@@ -1643,15 +1644,18 @@ async def _write_team_update(
     team_update_data: Mapping[str, object],
     max_budget_guard: _MaxBudgetGuard | None,
     original_windows: Sequence[BudgetLimitEntry] | None,
+    original_metadata: object,
 ) -> "prisma_models.LiteLLM_TeamTable | None":
-    if ("budget_limits" in team_update_data or "budget_duration" in team_update_data) and prisma_client is not None:
+    changed_data: Final = without_unchanged_metadata(original_metadata, team_update_data)
+    if changed_data.keys() & {"budget_limits", "budget_duration", "metadata"} and prisma_client is not None:
         async with prisma_client.tx() as tx_ctx:
             tx: Final = cast("_TeamUpdateTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
             rebased: Final = await rebase_budget_limits_update(
-                tx, "LiteLLM_TeamTable", team_id, original_windows, team_update_data
+                tx, "LiteLLM_TeamTable", team_id, original_windows, changed_data
             )
-            return await _write_team_update_on_table(tx.litellm_teamtable, team_id, rebased, max_budget_guard)
-    return await _write_team_update_on_table(_team_db(prisma_client), team_id, team_update_data, max_budget_guard)
+            merged: Final = await rebase_metadata_update(tx, "LiteLLM_TeamTable", team_id, original_metadata, rebased)
+            return await _write_team_update_on_table(tx.litellm_teamtable, team_id, merged, max_budget_guard)
+    return await _write_team_update_on_table(_team_db(prisma_client), team_id, changed_data, max_budget_guard)
 
 
 async def _write_team_update_on_table(
@@ -2678,6 +2682,33 @@ async def evict_created_membership_caches(
 _evict_created_membership_caches: Final = evict_created_membership_caches
 
 
+class _PatchedTeamUpdate(UpdateTeamRequest):
+    _patched_metadata: Mapping[str, object] | None = PrivateAttr(default=None)
+
+    @property
+    def patched_metadata(self) -> Mapping[str, object] | None:
+        return self._patched_metadata
+
+    @classmethod
+    def of(cls, values: Mapping[str, object], patched_metadata: Mapping[str, object] | None) -> "_PatchedTeamUpdate":
+        request: Final = cls.model_validate(values)
+        request._patched_metadata = patched_metadata
+        return request
+
+
+def _metadata_this_update_started_from(data: UpdateTeamRequest, stored: object) -> object:
+    if isinstance(data, _PatchedTeamUpdate) and data.patched_metadata is not None:
+        return data.patched_metadata
+    return stored
+
+
+async def _stored_team_metadata(prisma_client: PrismaClient, team_id: str) -> Mapping[str, object]:
+    team_row: Final = await _team_db(prisma_client).find_unique(where={"team_id": team_id})
+    if team_row is None:
+        raise HTTPException(status_code=404, detail={"error": f"Team not found, passed team_id={team_id}"})
+    return team_row.metadata if isinstance(team_row.metadata, dict) else {}
+
+
 @router.post("/team/update", tags=["team management"], dependencies=[Depends(user_api_key_auth)])
 @management_endpoint_wrapper
 async def update_team(
@@ -3251,7 +3282,12 @@ async def update_team(
         updated_kv = prisma_client.jsonify_team_object(db_data=updated_kv)
         team_update_data: Final[Mapping[str, object]] = updated_kv
         team_row: Final = await _write_team_update(
-            prisma_client, data.team_id, team_update_data, max_budget_guard, existing_team.budget_limits
+            prisma_client,
+            data.team_id,
+            team_update_data,
+            max_budget_guard,
+            existing_team.budget_limits,
+            _metadata_this_update_started_from(data, existing_team.metadata),
         )
 
         if team_row is None or team_row.team_id is None:
@@ -3345,18 +3381,13 @@ async def patch_team(
             )
 
         patch_fields: Final = data.model_dump(exclude_unset=True, exclude={"team_id"})
-
-        if "metadata" in patch_fields:
-            existing_team_row: Final = await _team_db(prisma_client).find_unique(where={"team_id": team_id})
-            if existing_team_row is None:
-                raise HTTPException(
-                    status_code=404,
-                    detail={"error": f"Team not found, passed team_id={team_id}"},
-                )
-            existing_metadata = existing_team_row.metadata if isinstance(existing_team_row.metadata, dict) else {}
+        existing_metadata: Final = (
+            await _stored_team_metadata(prisma_client, team_id) if "metadata" in patch_fields else None
+        )
+        if existing_metadata is not None:
             patch_fields["metadata"] = apply_json_merge_patch(existing_metadata, subscript(patch_fields, "metadata"))
 
-        update_request: Final = UpdateTeamRequest.model_validate({"team_id": team_id, **patch_fields})
+        update_request: Final = _PatchedTeamUpdate.of({"team_id": team_id, **patch_fields}, existing_metadata)
 
         result: Final = await update_team(
             data=update_request,
