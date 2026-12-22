@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Final
@@ -757,3 +758,24 @@ def _sync_event(name: str) -> dict[str, object]:
             "request_tags": [],
         },
     }
+
+
+def test_threads_logging_together_send_each_event_once() -> None:
+    sent: Final[list[str]] = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        sent.extend(run["name"] for run in json.loads(request.content)["post"])
+        return httpx.Response(200, json={})
+
+    logger: Final = LangsmithLogger(langsmith_api_key="key", langsmith_base_url="https://langsmith.example")
+    logger.batch_size = 3
+    logger.async_httpx_client = AsyncHTTPHandler()
+    logger.async_httpx_client.client = httpx.AsyncClient(transport=httpx.MockTransport(record))
+    names: Final = [f"run-{number}" for number in range(300)]
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(lambda name: logger.log_success_event(_sync_event(name), None, None, None), names))
+    logger._send_batch()
+
+    assert sorted(sent) == sorted(names)
+    assert logger.log_queue == []

@@ -4,6 +4,8 @@ import asyncio
 import json
 import os
 import random
+import threading
+import time
 import traceback
 import types
 from collections.abc import Mapping, Sequence
@@ -79,6 +81,7 @@ class LangsmithLogger(CustomBatchLogger):
         **kwargs,
     ):
         self.flush_lock = asyncio.Lock()
+        self._queue_lock = threading.Lock()
         super().__init__(**kwargs, flush_lock=self.flush_lock)
         self.is_mock_mode = should_use_langsmith_mock()
 
@@ -411,7 +414,7 @@ class LangsmithLogger(CustomBatchLogger):
 
         This was added to support key/team based logging on langsmith
         """
-        await self._send_queue_objects(tuple(self.log_queue))
+        await self._send_queue_objects(self._take_queue_objects())
 
     async def _send_queue_objects(self, queue_objects: Sequence[LangsmithQueueObject]) -> None:
         batch_groups: Final = self._group_batches_by_credentials(queue_objects)
@@ -554,24 +557,22 @@ class LangsmithLogger(CustomBatchLogger):
 
     def _send_batch(self):
         """Sends the queued events and removes them from the queue"""
-        if not self.log_queue or self.flush_lock.locked():
-            return
-
         try:
-            loop: Final = asyncio.get_event_loop()
+            asyncio.get_running_loop().create_task(self.flush_queue())
         except RuntimeError:
-            asyncio.run(self._send_queue_objects(self._take_queue_objects()))
-            return
+            asyncio.run(self.async_send_batch())
 
-        if loop.is_running():
-            asyncio.create_task(self.flush_queue())
-        else:
-            loop.run_until_complete(self._send_queue_objects(self._take_queue_objects()))
+    async def flush_queue(self) -> None:
+        async with self.flush_lock:
+            if self.log_queue:
+                await self.async_send_batch()
+            self.last_flush_time = time.time()
 
     def _take_queue_objects(self) -> tuple[LangsmithQueueObject, ...]:
-        taken: Final = tuple(self.log_queue)
-        del self.log_queue[: len(taken)]
-        return taken
+        with self._queue_lock:
+            taken: Final = tuple(self.log_queue)
+            del self.log_queue[: len(taken)]
+            return taken
 
     def get_run_by_id(self, run_id: object) -> object:
         langsmith_api_key: Final = self.default_credentials["LANGSMITH_API_KEY"]
