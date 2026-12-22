@@ -21,6 +21,13 @@ def _key_was_scim_blocked(metadata: object) -> bool:
     return mapping is not None and mapping.get(SCIM_BLOCKED_METADATA_KEY) is True
 
 
+def _with_scim_blocked_mark(metadata: object, blocked: bool) -> Mapping[str, object]:
+    current: Final[Mapping[str, object]] = as_str_mapping(metadata) or {}
+    if blocked:
+        return {**current, SCIM_BLOCKED_METADATA_KEY: True}
+    return {k: v for k, v in current.items() if k != SCIM_BLOCKED_METADATA_KEY}
+
+
 async def set_user_keys_blocked(user_id: str, blocked: bool) -> int:
     """Unblocks only keys carrying the scim_blocked marker, so keys an admin blocked by hand stay blocked."""
     from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
@@ -41,15 +48,9 @@ async def set_user_keys_blocked(user_id: str, blocked: bool) -> int:
     affected_keys: Final = candidates if blocked else [key for key in candidates if _key_was_scim_blocked(key.metadata)]
 
     for key_row in affected_keys:
-        current_metadata: Mapping[str, object] = as_str_mapping(key_row.metadata) or {}
-        new_metadata: Mapping[str, object] = (
-            {**current_metadata, SCIM_BLOCKED_METADATA_KEY: True}
-            if blocked
-            else {k: v for k, v in current_metadata.items() if k != SCIM_BLOCKED_METADATA_KEY}
-        )
         await tokens.update(
             where={"token": key_row.token},
-            data={"blocked": blocked, "metadata": safe_dumps(new_metadata)},
+            data={"blocked": blocked, "metadata": safe_dumps(_with_scim_blocked_mark(key_row.metadata, blocked))},
         )
 
     for key_row in affected_keys:

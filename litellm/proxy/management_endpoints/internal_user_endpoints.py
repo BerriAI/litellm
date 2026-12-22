@@ -2266,6 +2266,8 @@ async def bulk_user_update(
     - users: Optional[List[UpdateUserRequest]] - List of specific user update requests
     - all_users: Optional[bool] - Set to true to update all users in the system
     - user_updates: Optional[UpdateUserRequest] - Updates to apply when all_users=True
+
+    `blocked` is proxy admin only. Set it on each entry in `users` to disable or re-enable that user with the same behavior as SCIM deactivation. It is refused inside `user_updates`.
     
     Returns:
     - results: List of individual update results

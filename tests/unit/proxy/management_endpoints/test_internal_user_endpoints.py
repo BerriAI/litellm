@@ -7,7 +7,7 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import datetime, timezone
 from itertools import chain
 from types import MappingProxyType, SimpleNamespace
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Final, Literal, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -2977,30 +2977,32 @@ async def test_user_update_blocked_maps_to_scim_active_and_flips_only_its_own_ke
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("stored_metadata", "max_users", "total_users", "deactivated_users", "refused"),
+    ("stored_metadata", "blocked", "max_users", "total_users", "deactivated_users", "written_scim_active"),
     [
-        ({"scim_active": False}, 2, 3, 1, True),
-        ({"scim_active": False}, 2, 3, 2, False),
-        ({"scim_active": False}, None, 500, 0, False),
-        ({}, 1, 5, 0, False),
+        ({"scim_active": False}, False, 2, 3, 1, "refused"),
+        ({"scim_active": False}, False, 2, 3, 2, True),
+        ({"scim_active": False}, False, None, 500, 0, True),
+        ({}, False, 1, 5, 0, None),
+        ({"scim_active": False}, None, 2, 3, 1, False),
     ],
 )
 async def test_reenabling_a_user_counts_them_against_the_license_seat_limit(
     mocker: MockerFixture,
     stored_metadata: dict[str, object],
+    blocked: bool | None,
     max_users: int | None,
     total_users: int,
     deactivated_users: int,
-    refused: bool,
+    written_scim_active: bool | None | Literal["refused"],
 ) -> None:
     _license_with_seats(mocker, max_users=max_users)
     prisma_client: Final = _blocked_update_rig(
         mocker, stored_metadata, total_users=total_users, deactivated_users=deactivated_users
     )
 
-    if refused:
+    if written_scim_active == "refused":
         with pytest.raises(HTTPException) as over_limit:
-            await _set_blocked(False)
+            await _set_blocked(blocked)
         assert over_limit.value.status_code == 403
         assert over_limit.value.detail == (
             "License is over limit. Please contact support@berri.ai to upgrade your license."
@@ -3009,10 +3011,8 @@ async def test_reenabling_a_user_counts_them_against_the_license_seat_limit(
         prisma_client.db.litellm_verificationtoken.update.assert_not_called()
         return
 
-    await _set_blocked(False)
-    assert prisma_client.update_data.call_args.kwargs["data"]["metadata"].get("scim_active") is (
-        True if stored_metadata else None
-    )
+    await _set_blocked(blocked)
+    assert prisma_client.update_data.call_args.kwargs["data"]["metadata"].get("scim_active") is written_scim_active
 
 
 @pytest.mark.asyncio
@@ -3071,7 +3071,8 @@ async def test_retrying_a_disable_after_a_partial_key_failure_blocks_the_remaini
 
 
 @pytest.mark.asyncio
-async def test_user_update_blocked_requires_proxy_admin(mocker: MockerFixture) -> None:
+@pytest.mark.parametrize("blocked", [True, False])
+async def test_user_update_blocked_requires_proxy_admin(mocker: MockerFixture, blocked: bool) -> None:
     from litellm.proxy._types import LiteLLM_UserTable
     from litellm.proxy.management_endpoints.internal_user_endpoints import _update_single_user_helper
 
@@ -3086,12 +3087,40 @@ async def test_user_update_blocked_requires_proxy_admin(mocker: MockerFixture) -
 
     with pytest.raises(HTTPException) as refused:
         await _update_single_user_helper(
-            user_request=UpdateUserRequest(user_id="user-fir", blocked=True),
+            user_request=UpdateUserRequest(user_id="user-fir", blocked=blocked),
             user_api_key_dict=UserAPIKeyAuth(user_id="user-fir", user_role=LitellmUserRoles.INTERNAL_USER),
         )
 
     assert refused.value.status_code == 403
     prisma_client.update_data.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"users": [{"user_id": "user-fir", "blocked": True}]},
+        {"users": [{"user_id": "user-fir", "blocked": False}]},
+        {"users": [{"user_id": "user-fir"}], "user_updates": {"blocked": True}},
+        {"users": [{"user_id": "user-fir"}], "user_updates": {"blocked": False}},
+    ],
+)
+async def test_bulk_update_blocked_requires_proxy_admin(mocker: MockerFixture, body: dict[str, object]) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import bulk_user_update
+    from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkUpdateUserRequest
+
+    prisma_client: Final = _blocked_update_rig(mocker, {"scim_active": False})
+
+    with pytest.raises(HTTPException) as refused:
+        await bulk_user_update(
+            data=BulkUpdateUserRequest.model_validate(body),
+            user_api_key_dict=UserAPIKeyAuth(user_id="user-fir", user_role=LitellmUserRoles.INTERNAL_USER),
+            litellm_changed_by=None,
+        )
+
+    assert refused.value.status_code == 403
+    prisma_client.update_data.assert_not_called()
+    prisma_client.db.litellm_verificationtoken.update.assert_not_called()
 
 
 @pytest.mark.asyncio
