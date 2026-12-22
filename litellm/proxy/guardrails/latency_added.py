@@ -4,11 +4,12 @@ it counts in full."""
 
 import asyncio
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Coroutine, Iterator, Mapping, Sequence
 from itertools import chain
 from typing import Final, TypeVar
 
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
+from litellm.integrations.custom_guardrail import during_records
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.proxy.policy_engine.pipeline_executor import recorded_guardrail_information
 from litellm.types.guardrails import GuardrailEventHooks
@@ -39,10 +40,6 @@ def _runs_during(mode: object) -> bool:
     return any(hook in _DURING_MODES for hook in hooks)
 
 
-def runs_recorded(request_data: Mapping[str, object]) -> int:
-    return len(recorded_guardrail_information(request_data))
-
-
 class LoopTurn:
     """Started just before a guardrail runs: if the event loop never ran its queued callback by the time the run
     ended, the run held the loop throughout."""
@@ -67,11 +64,21 @@ class LoopTurn:
 class CallBeside:
     """The model or MCP tool call that during guardrails run beside, and when it ended."""
 
-    __slots__ = ("ended_at", "opened_at")
+    __slots__ = ("_during_runs", "ended_at", "opened_at")
 
     def __init__(self) -> None:
         self.opened_at: Final = time.time()
         self.ended_at: float | None = None
+        self._during_runs: Final[list[object]] = []  # mutable-ok: the during hook task appends its records here
+
+    def start_during(self, during: Coroutine[object, object, _T]) -> "asyncio.Task[_T]":
+        """Start the during hook in a task whose guardrail runs report their records here; the call itself is
+        started outside it, so records its own hooks log are never counted as during runs."""
+        collecting: Final = during_records.set(self._during_runs)
+        try:
+            return asyncio.create_task(during)
+        finally:
+            during_records.reset(collecting)
 
     def watch(self, call: "asyncio.Task[_T]") -> "asyncio.Task[_T]":
         call.add_done_callback(self._end)
@@ -86,11 +93,11 @@ class CallBeside:
         counted_from: Final = max(start, self.ended_at) if isinstance(start, float) else self.ended_at
         return max(0.0, end - counted_from)
 
-    def record_latency_added(self, request_data: Mapping[str, object], recorded_before: int) -> None:
-        """Stamp the during runs recorded on ``request_data`` after its first ``recorded_before`` runs. A list or
-        tag mode is logged as is, so it counts as during when it names a during hook. A run whose end_time is not a
-        wall-clock time after this call was set up, such as a monotonic clock reading, is left to count in full."""
-        for run in _records(recorded_guardrail_information(request_data)[recorded_before:]):
+    def record_latency_added(self) -> None:
+        """Stamp the during runs the hook task started by ``start_during`` logged. A list or tag mode is logged as
+        is, so it counts as during when it names a during hook. A run whose end_time is not a wall-clock time after
+        this call was set up, such as a monotonic clock reading, is left to count in full."""
+        for run in _records(self._during_runs):
             if "latency_added" in run or not _runs_during(run.get("guardrail_mode")):
                 continue
             if isinstance(end := run.get("end_time"), float) and end >= self.opened_at:

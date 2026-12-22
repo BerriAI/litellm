@@ -100,7 +100,7 @@ from litellm.proxy.agent_endpoints.auth.managed_authorization import managed_age
 from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
 from litellm.proxy.common_utils.user_api_key_cache import get_management_object_ttl
-from litellm.proxy.guardrails.latency_added import CallBeside, runs_recorded
+from litellm.proxy.guardrails.latency_added import CallBeside
 from litellm.proxy.management_endpoints.sso.id_jag_assertion_capture import (
     id_jag_assertion_capture_gap_at_startup,
 )
@@ -7322,7 +7322,6 @@ class MCPServerManager:
         synthetic_llm_data: Final = proxy_logging_obj.convert_mcp_to_llm_format(request_obj, during_hook_kwargs)
         synthetic_llm_data["litellm_logging_obj"] = litellm_logging_obj
         synthetic_llm_data[MCP_SERVER_GUARDRAILS_KEY] = list(server_guardrails)
-        during_runs_from: Final = runs_recorded(synthetic_llm_data)
 
         # Wrapped so the bridge runs inside the task: the caller only holds the task and
         # gathers it later, so there is no other point that still sees a block here.
@@ -7335,10 +7334,12 @@ class MCPServerManager:
                 )
             finally:
                 if call_beside is not None:
-                    call_beside.record_latency_added(synthetic_llm_data, during_runs_from)
+                    call_beside.record_latency_added()
                 _record_mcp_guardrail_evaluations(synthetic_llm_data, litellm_logging_obj)
 
-        return asyncio.create_task(_run_during_call_hook())
+        if call_beside is None:
+            return asyncio.create_task(_run_during_call_hook())
+        return call_beside.start_during(_run_during_call_hook())
 
     def _get_call_semaphore(self, mcp_server: MCPServer) -> asyncio.Semaphore | None:
         limit: Final = mcp_server.max_concurrent_requests

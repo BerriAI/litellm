@@ -38,6 +38,8 @@ pytestmark: Final = pytest.mark.timeout(2 * graceful_stop_seconds() + 420)
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 _MODEL: Final = "guardrail-during-latency-model"
+_DEPLOYED_MODEL: Final = "guardrail-during-latency-guarded-model"
+_DEPLOYED: Final = "deployed"
 _CALL_SECONDS: Final = 1.0
 _TOOL: Final = "note"
 _IN_PROCESS: Final = "filter"
@@ -61,6 +63,7 @@ _VENDORS: Final[Mapping[str, _Vendor]] = {
     "mcp-slow": _Vendor("during_mcp_call", 1.6),
     "listed": _Vendor(["during_call", "during_mcp_call"], 0.3),
     "openapi": _Vendor("during_mcp_call", 0.3),
+    _DEPLOYED: _Vendor(["during_call", "post_call"], 0.3),
     "pre": _Vendor("pre_call", 0.2),
     "pre-mcp": _Vendor("pre_mcp_call", 0.25),
 }
@@ -113,7 +116,16 @@ def _config(path: Path, urls: tuple[str, str], servers: Mapping[str, JsonValue],
                     "api_base": f"{provider_url}/v1",
                     "api_key": "synthetic-openai-key",
                 },
-            }
+            },
+            {
+                "model_name": _DEPLOYED_MODEL,
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_base": f"{provider_url}/v1",
+                    "api_key": "synthetic-openai-key",
+                    "guardrails": [names[_DEPLOYED]],
+                },
+            },
         ],
         "mcp_servers": dict(servers),
         "guardrails": [
@@ -199,7 +211,10 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
             server_id: Final = _server_id(owned.gateway, alias)
             pets_server_id: Final = _server_id(owned.gateway, pets_alias)
             keys: Final = {
-                cell: scenario.key(guardrails=[name], object_permission={"mcp_servers": [server_id, pets_server_id]})
+                cell: scenario.key(
+                    guardrails=[] if cell == _DEPLOYED else [name],
+                    object_permission={"mcp_servers": [server_id, pets_server_id]},
+                )
                 for cell, name in names.items()
             }
             yield _Rig(owned, database_url, alias, server_id, pets_alias, pets_server_id, names, keys, _window())
@@ -344,6 +359,24 @@ def test_a_during_mcp_call_guardrail_outlasting_an_openapi_tool_counts_the_wait_
     assert len(stored) == 2, stored
     assert all(0 < _seconds(run, "latency_added") <= _seconds(run, "duration") for run in stored), stored
     assert detail["avgLatency"] == pytest.approx(_mean_ms(stored, "latency_added"), abs=0.1), (detail, stored)
+
+
+def test_a_model_level_guardrail_run_inside_the_model_call_keeps_counting_its_whole_run(rig: _Rig) -> None:
+    body: Final[Mapping[str, JsonValue]] = {
+        "model": _DEPLOYED_MODEL,
+        "messages": [{"role": "user", "content": f"hello {uuid.uuid4().hex}"}],
+    }
+    statuses: Final = tuple(
+        rig.owned.gateway.request("POST", "/v1/chat/completions", body, key=rig.keys[_DEPLOYED]).status_code
+        for _ in range(2)
+    )
+    assert statuses == (200, 200), statuses
+    detail: Final = _settled(rig, _DEPLOYED, 2)
+    stored: Final = _stored_runs(rig, _DEPLOYED)
+    assert len(stored) == 2, stored
+    assert all("latency_added" not in run for run in stored), stored
+    assert all(_seconds(run, "duration") >= _VENDORS[_DEPLOYED].seconds for run in stored), stored
+    assert detail["avgLatency"] == pytest.approx(_mean_ms(stored, "duration"), abs=0.1), (detail, stored)
 
 
 def test_a_guardrail_saved_with_a_list_of_during_modes_adds_no_latency_when_it_finishes_first(rig: _Rig) -> None:
