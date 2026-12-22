@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 import wave
-from collections.abc import Callable, Collection, Iterator, Mapping, Set
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence, Set
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from itertools import chain
@@ -2639,6 +2639,45 @@ def test_refusal_part_stays_uncountable_for_a_model_whose_provider_is_not_sent_t
         token_counter_new(model=model, messages=history)
     with pytest.raises(UnsupportedContentTypeError, match="refusal"):
         messages_reach_token_count(model=model, messages=history, threshold=1_000)
+
+
+def _history_with_assistant_parts(*parts: Mapping[str, object]) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "Which option is cheaper?"},
+        {"role": "assistant", "content": [*parts, {"type": "text", "text": "The second one."}]},
+        {"role": "user", "content": "Why?"},
+    ]
+
+
+@pytest.mark.parametrize("model", ["gpt-4o", "anthropic/claude-sonnet-4-5", "databricks/databricks-claude-sonnet-4", ""])
+@pytest.mark.parametrize(
+    ("reasoning_fields", "readable_texts"),
+    [
+        ({"summary": [{"type": "summary_text", "text": "Compare both prices first."}]}, ["Compare both prices first."]),
+        (
+            {
+                "summary": [{"type": "summary_text", "text": "Compare both prices first."}],
+                "content": [{"type": "reasoning_text", "text": "The second option costs less per unit."}],
+                "encrypted_content": "opaque " * 400,
+            },
+            ["Compare both prices first.", "The second option costs less per unit."],
+        ),
+        ({"summary": [], "encrypted_content": "opaque " * 400}, []),
+        ({"summary": [{"type": "summary_text", "text": ""}]}, []),
+        ({}, []),
+    ],
+)
+def test_reasoning_item_counts_its_readable_text_and_never_its_encrypted_content(
+    reasoning_fields: Mapping[str, object], readable_texts: Sequence[str], model: str
+) -> None:
+    with_reasoning: Final = _history_with_assistant_parts({"type": "reasoning", "id": "rs_1", **reasoning_fields})
+    as_text: Final = token_counter_new(
+        model=model, messages=_history_with_assistant_parts(*({"type": "text", "text": text} for text in readable_texts))
+    )
+
+    assert token_counter_new(model=model, messages=with_reasoning) == as_text
+    assert messages_reach_token_count(model=model, messages=with_reasoning, threshold=as_text)
+    assert not messages_reach_token_count(model=model, messages=with_reasoning, threshold=as_text + 1)
 
 
 def test_count_content_list_rejects_unknown_type():

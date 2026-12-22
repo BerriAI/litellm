@@ -2590,6 +2590,24 @@ def _count_tool_reference_block(c: Mapping[str, object], count_function: TokenCo
     return count_function(tool_name) if tool_name else 0
 
 
+def _reasoning_item_texts(item: Mapping[str, object]) -> Iterator[str]:
+    for field in ("summary", "content"):
+        for part in as_object_list(item.get(field)) or ():
+            text = (as_str_mapping(part) or {}).get("text")
+            if isinstance(text, str) and text:
+                yield text
+
+
+def _count_reasoning_item(item: Mapping[str, object], count_function: TokenCounterFunction) -> int:
+    """Responses API reasoning item in chat history, whose ``encrypted_content`` is opaque and never tokenized."""
+    return sum(count_function(text) for text in _reasoning_item_texts(item))
+
+
+_TEXT_ONLY_BLOCK_COUNTERS: Final[Mapping[str, Callable[[Mapping[str, object], TokenCounterFunction], int]]] = (
+    MappingProxyType({"tool_reference": _count_tool_reference_block, "reasoning": _count_reasoning_item})
+)
+
+
 def messages_contain_input_audio_content_blocks(messages: object) -> bool:
     return next(_input_audio_blocks(messages), None) is not None
 
@@ -2693,8 +2711,8 @@ def _count_content_list(
                     pdf_pricing,
                     media_models=media_models,
                 )
-            elif c["type"] == "tool_reference":
-                num_tokens += _count_tool_reference_block(c, count_function)
+            elif (count_block := _TEXT_ONLY_BLOCK_COUNTERS.get(c["type"])) is not None:
+                num_tokens += count_block(c, count_function)
             elif (change := as_str_mapping(c)) is not None and change.get("type") in ("tool_addition", "tool_removal"):
                 num_tokens += _tool_change_tokens(count_function, as_str_mapping(change.get("tool")))
             elif c["type"] == "input_audio":

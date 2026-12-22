@@ -5633,6 +5633,21 @@ def test_is_prompt_caching_valid_prompt_explicit_min_token_count_overrides_model
     )
 
 
+def test_is_prompt_caching_valid_prompt_accepts_a_reasoning_item_ahead_of_the_long_prompt(
+    local_model_cost_map: None,
+) -> None:
+    reasoning_turn: Final = {
+        "role": "assistant",
+        "content": [
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Compare both prices first."}]},
+            {"type": "text", "text": "The second one."},
+        ],
+    }
+
+    assert is_prompt_caching_valid_prompt(model="gpt-4o", messages=[reasoning_turn, *PROMPT_CACHE_MESSAGES]) is True
+    assert is_prompt_caching_valid_prompt(model="gpt-4o", messages=[reasoning_turn]) is False
+
+
 def test_is_prompt_caching_valid_prompt_stops_counting_once_the_minimum_is_reached(
     local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
