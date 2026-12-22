@@ -1,5 +1,5 @@
 import json
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Final, Literal
@@ -8,6 +8,7 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+from litellm.proxy.agent_endpoints.agent_snapshot import opens, resealed
 from litellm.proxy.auth.master_key_boot_check import (
     MIGRATE_FROM_MASTER_KEY_ENV_VAR,
     MIGRATE_FROM_SALT_KEY_ENV_VAR,
@@ -105,6 +106,11 @@ async def count_values_encrypted_with(database: SupportsRawQueries, signing_key:
             )
             for secret_column in await _secret_columns_in(database)
         ]
+    ) + sum(
+        [
+            sum(opens(_CIPHERTEXT.validate_python(row["config"]), signing_key) for row in page)
+            async for page in _history_pages(database)
+        ]
     )
 
 
@@ -142,6 +148,12 @@ async def reencrypt_stored_values(
             count = await _reencrypt_row(
                 database, secret_column, row, reencrypted, to_key if upgrade_legacy_mcp else None
             )
+            if count is None and require_unchanged:
+                return None
+            migrated += count or 0
+    async for page in _history_pages(database):
+        for row in page:
+            count = await _reseal_history_row(database, row, from_key=from_key, to_key=to_key)
             if count is None and require_unchanged:
                 return None
             migrated += count or 0
@@ -185,15 +197,19 @@ async def reencrypt_auth_profile_secrets(
 
 
 async def _secret_columns_in(database: SupportsRawQueries) -> tuple[_SecretColumn, ...]:
-    existing: Final = frozenset(
+    existing: Final = await _columns_in(database)
+    return tuple(
+        secret_column for secret_column in _SECRET_COLUMNS if (secret_column.table, secret_column.column) in existing
+    )
+
+
+async def _columns_in(database: SupportsRawQueries) -> frozenset[tuple[object, object]]:
+    return frozenset(
         (row["table_name"], row["column_name"])
         for row in await database.query_raw(
             "SELECT table_name, column_name FROM information_schema.columns "
             "WHERE table_schema = ANY (current_schemas(false))"
         )
-    )
-    return tuple(
-        secret_column for secret_column in _SECRET_COLUMNS if (secret_column.table, secret_column.column) in existing
     )
 
 
@@ -232,6 +248,36 @@ async def _reencrypt_row(
         _as_sql_parameter(stored, secret_column),
     )
     return count if rows_updated else None
+
+
+async def _history_pages(database: SupportsRawQueries) -> AsyncIterator[Sequence[Mapping[str, object]]]:
+    """Agent history a page at a time, since a row can be 256 KiB and the table only grows."""
+    if ("LiteLLM_AgentRevision", "config") not in await _columns_in(database):
+        return
+    after = ""  # rebind-ok: the id the next page starts after
+    while page := await database.query_raw(
+        'SELECT "id", "config" FROM "LiteLLM_AgentRevision" '
+        'WHERE "config" IS NOT NULL AND "id" > $1 ORDER BY "id" LIMIT 100',
+        after,
+    ):
+        yield page
+        after = _PRIMARY_KEY.validate_python(page[-1]["id"])
+
+
+async def _reseal_history_row(
+    database: SupportsRawQueries, row: Mapping[str, object], *, from_key: str, to_key: str
+) -> int | None:
+    stored: Final = _CIPHERTEXT.validate_python(row["config"])
+    moved: Final = resealed(stored, from_key=from_key, to_key=to_key)
+    if moved is None:
+        return 0
+    rows_updated: Final = await database.execute_raw(
+        'UPDATE "LiteLLM_AgentRevision" SET "config" = $1 WHERE "id" = $2 AND "config" = $3',
+        moved,
+        _PRIMARY_KEY.validate_python(row["id"]),
+        stored,
+    )
+    return 1 if rows_updated else None
 
 
 def _encrypt_legacy_mcp_map(stored: JsonValue, to_key: str) -> str | None:
