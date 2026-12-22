@@ -819,6 +819,29 @@ async def test_no_daily_rollup_row_is_deleted_when_the_day_they_are_pruned_befor
 
 
 @pytest.mark.asyncio
+async def test_the_size_pass_still_runs_when_the_day_the_daily_rollups_are_pruned_before_cannot_be_recorded():
+    db = MagicMock()
+    _wire_tx(db)
+
+    async def _execute_raw(sql: str, *args: object) -> int:
+        if args[:1] == (DAILY_SPEND_ROLLUPS_PRUNED_BEFORE_PARAM,):
+            raise RuntimeError("config table is locked")
+        return 0
+
+    db.execute_raw = AsyncMock(side_effect=_execute_raw)
+    _wire_size_probes(db, [_storage(allocated=10 * 1024**3, live=100, dead=0)], cutoff=datetime.now(timezone.utc))
+    cleaner = _size_cleaner(
+        {"maximum_daily_spend_retention_period": "90d", "maximum_spend_logs_cleanup_cron": "0 3 * * *"}
+    )
+
+    await cleaner.cleanup_old_spend_logs(MagicMock(db=db))
+
+    tables = {call[0][0].split('"')[1] for call in db.deletes.call_args_list}
+    assert tables.isdisjoint(_DAILY_SPEND_ROLLUPS)
+    assert "LiteLLM_SpendLogs" in tables, "a day that could not be recorded skipped the size pass"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "budget_runs_out",
     ["before the day is recorded", "while the day is being recorded"],
