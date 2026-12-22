@@ -6,6 +6,7 @@ import json
 import sys
 import urllib.error
 from email.message import Message
+from http.client import IncompleteRead
 from pathlib import Path
 from typing import Any, Final
 
@@ -392,7 +393,9 @@ def test_a_new_template_row_keeps_the_other_labels_and_null_fields_are_fine(serv
     [
         pytest.param(_http_error("url", 403), "HTTP 403", id="refused"),
         pytest.param(TimeoutError("private detail"), "could not be reached", id="timeout"),
-        pytest.param(ValueError("private detail"), "Unexpected ValueError", id="bug"),
+        pytest.param(IncompleteRead(b"private detail"), "cut short", id="cut short"),
+        pytest.param(json.JSONDecodeError("bad", "private detail", 0), "cut short", id="not json"),
+        pytest.param(RuntimeError("private detail"), "Unexpected RuntimeError", id="bug"),
     ],
 )
 @pytest.mark.parametrize("service", ["linear", "github"])
