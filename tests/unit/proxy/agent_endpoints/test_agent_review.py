@@ -1,5 +1,4 @@
 import json
-from collections.abc import Mapping
 from typing import Final
 
 import pytest
@@ -7,7 +6,7 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from litellm.constants import REDACTED_BY_LITELM_STRING
-from litellm.proxy.agent_endpoints.agent_fields import is_public, leaves, name_of
+from litellm.proxy.agent_endpoints.agent_fields import leaves, name_of
 from litellm.proxy.agent_endpoints.agent_review import (
     displayed,
     displayed_to_author,
@@ -15,7 +14,6 @@ from litellm.proxy.agent_endpoints.agent_review import (
     suggested_change,
 )
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, canonical_json_bytes
-from litellm.proxy.agent_endpoints.change_refusal import Refused
 from tests.unit.proxy.agent_endpoints.agent_examples import SECRET, agent, agents, card, strings
 
 MARKER: Final = REDACTED_BY_LITELM_STRING
@@ -250,14 +248,14 @@ def test_an_author_sees_their_own_changes_but_not_what_the_agents_api_keeps_from
 def test_empty_headers_and_absent_ones_are_no_change() -> None:
     empty, absent = agent(static_headers={}, extra_headers=()), agent(static_headers=None, extra_headers=None)
     for base, proposed in ((empty, absent), (absent, empty)):
-        diff = review_diff(base, proposed)
+        diff: Final = review_diff(base, proposed)
         assert (diff["changed_public_fields"], diff["protected_changes"]) == ({}, ())
         assert suggested_change(base, proposed) == {}
 
 
 def test_a_new_agent_reports_only_what_it_sets() -> None:
-    new = agent(litellm_params={"model": "m"}, static_headers=None, extra_headers=None, kill_switch=None)
-    diff = review_diff(None, new)
+    new: Final = agent(litellm_params={"model": "m"}, static_headers=None, extra_headers=None, kill_switch=None)
+    diff: Final = review_diff(None, new)
     assert diff["protected_changes"] == ()
     assert "rpm_limit" not in diff["changed_public_fields"]
     assert "litellm_params.model" in diff["changed_public_fields"]
