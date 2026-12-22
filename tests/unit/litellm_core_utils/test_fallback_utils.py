@@ -239,14 +239,14 @@ async def test_async_completion_with_fallbacks_raises_the_primary_error_when_the
     with pytest.raises(Exception, match=r"forced failure\. All fallback attempts failed") as raised:
         await async_completion_with_fallbacks(**_failing_primary_request(), fallbacks="openai/backup-llm")
 
-    assert "valid tuple" in str(raised.value.__cause__)
+    assert isinstance(raised.value.__cause__, litellm.InternalServerError)
 
 
 def test_completion_with_fallbacks_raises_the_primary_error_when_the_top_level_fallbacks_value_is_malformed():
     with pytest.raises(Exception, match=r"forced failure\. All fallback attempts failed") as raised:
         completion_with_fallbacks(**_failing_primary_request(), fallbacks="openai/backup-llm")
 
-    assert "valid tuple" in str(raised.value.__cause__)
+    assert isinstance(raised.value.__cause__, litellm.InternalServerError)
 
 
 def test_process_response_headers_preserves_x_litellm_headers_when_internal():
