@@ -427,7 +427,7 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
             case {"close_socket": True} if len(event) == 1:
                 return self._close()
             case {"keep_alive": True} if len(event) == 1:
-                return (*self._setup(), DIALOGUE_KEEP_ALIVE)
+                return (DIALOGUE_KEEP_ALIVE,) if self._registered else ()
             case {"type": event_type} if self._drop_params:
                 verbose_logger.warning("ElevenLabs dialogue: dropping unsupported client event %s", event_type)
                 return ()

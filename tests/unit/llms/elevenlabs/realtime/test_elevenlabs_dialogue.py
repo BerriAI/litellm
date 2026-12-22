@@ -196,6 +196,25 @@ def test_the_session_reports_its_output_format_by_a_name_session_update_accepts(
     assert [json.loads(frame) for frame in config.transform_realtime_request(update, MODEL)] == [{"voices": ["one"]}]
 
 
+async def test_an_early_keep_alive_does_not_lock_in_the_default_voice() -> None:
+    upstream: Final = FakeUpstream()
+    config: Final = ElevenLabsDialogueConfig(
+        ElevenLabsDialogueOptions(voice="default"), connect=RecordingConnect(upstream)
+    )
+    backend: Final = await config.open_backend("wss://example.test", {})
+    async with backend:
+        await _send(config, backend, '{"keep_alive":true}')
+        await _send(config, backend, '{"type":"session.update","session":{"audio":{"output":{"voice":"chosen"}}}}')
+        await _send(config, backend, '{"keep_alive":true}')
+        await _send(config, backend, _append("Hello"))
+
+    assert [json.loads(frame) for frame in upstream.sent] == [
+        {"voices": ["chosen"]},
+        {"keep_alive": True},
+        {"inputs": [{"voice_id": "chosen", "text": "Hello"}]},
+    ]
+
+
 async def test_every_session_update_is_answered_while_the_voice_is_registered_once(logger: Logging) -> None:
     upstream: Final = FakeUpstream()
     config: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(upstream))
