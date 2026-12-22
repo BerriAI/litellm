@@ -15,14 +15,22 @@ from prometheus_client import REGISTRY
 
 import litellm
 from litellm.integrations.prometheus import PrometheusLogger
+from litellm.integrations.prometheus_helpers import deployment_state_series
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.router_api import RoutingContext
 from litellm.router_utils.cooldown_cache import CooldownCacheValue
 from litellm.router_utils.cooldown_callbacks import router_cooldown_event_callback
 
 FIRST_COOLDOWN_SECONDS: Final = 1.0
-WRITTEN_AGAIN_AFTER_SECONDS: Final = 0.4
-LATER_COOLDOWN_SECONDS: Final = 3.0
+LATER_COOLDOWN_SECONDS: Final = 300.0
+
+
+class ManualClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
 
 
 @pytest.fixture
@@ -68,16 +76,6 @@ def deployment_states(model_id: str) -> dict[str, float]:
     }
 
 
-async def request_line_written(model_id: str) -> dict[str, float]:
-    """The deployment's lines once the logging worker wrote the request line of its last success."""
-    for _ in range(500):
-        await asyncio.sleep(0.01)
-        await GLOBAL_LOGGING_WORKER.flush()
-        if "gpt-5.4-mini" in deployment_states(model_id):
-            break
-    return deployment_states(model_id)
-
-
 async def report_cooldown(router: litellm.Router, model_id: str, cooldown_time: float) -> None:
     """Stores the router cooldown and fires its event, as ``set_cooldown_deployments`` does"""
     RoutingContext(router).health().cooldowns.cooldown_store.put(
@@ -98,6 +96,8 @@ async def test_a_cooldown_written_again_to_redis_with_a_later_end_holds_the_grou
     upstream: Wire, cleanup: AsyncExitStack, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     model_id: Final = f"deployment-state-{uuid.uuid4()}"
+    clock: Final = ManualClock()
+    monkeypatch.setattr(deployment_state_series, "monotonic_seconds", clock)
     monkeypatch.setattr(litellm, "callbacks", [PrometheusLogger()])
     router: Final = litellm.Router(
         model_list=[
@@ -122,13 +122,14 @@ async def test_a_cooldown_written_again_to_redis_with_a_later_end_holds_the_grou
     cleanup.push_async_callback(cache.disconnect)
     cleanup.callback(router.retire)
     await report_cooldown(router, model_id, FIRST_COOLDOWN_SECONDS)
-    await asyncio.sleep(WRITTEN_AGAIN_AFTER_SECONDS)
     await report_cooldown(router, model_id, LATER_COOLDOWN_SECONDS)
 
-    await asyncio.sleep(FIRST_COOLDOWN_SECONDS + 0.1 - WRITTEN_AGAIN_AFTER_SECONDS)
+    clock.now = FIRST_COOLDOWN_SECONDS + 0.5
     RoutingContext(router).health().cooldowns.cooldown_store.evict_local(model_id)
     with pytest.raises(litellm.RouterRateLimitError):
         await router.acompletion(model="prod-chat", messages=[{"role": "user", "content": "hi"}])
     await router.acompletion(model=model_id, messages=[{"role": "user", "content": "hi"}])
+    await asyncio.sleep(0)
+    await GLOBAL_LOGGING_WORKER.flush()
 
-    assert await request_line_written(model_id) == {"gpt-5.4-mini": 0.0, "prod-chat": 2.0}
+    assert deployment_states(model_id) == {"gpt-5.4-mini": 0.0, "prod-chat": 2.0}
