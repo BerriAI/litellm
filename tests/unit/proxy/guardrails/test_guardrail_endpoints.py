@@ -687,6 +687,27 @@ async def test_get_guardrail_info_tolerates_invalid_stored_stream_scope(mocker, 
     assert response.litellm_params.stream_scope is None
 
 
+@pytest.mark.asyncio
+async def test_get_guardrail_info_masks_header_secrets_but_not_pii_entity_actions(mocker, mock_prisma_client):
+    authorization = "-".join(("bearer", "header", "value", "one"))
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
+    mock_prisma_client.db.litellm_guardrailstable.find_unique = AsyncMock(
+        return_value={
+            **MOCK_DB_GUARDRAIL,
+            "litellm_params": {
+                **MOCK_DB_GUARDRAIL["litellm_params"],
+                "headers": {"Authorization": authorization, "X-Trace": "visible"},
+                "pii_entities_config": {"API_KEY": "BLOCK", "EMAIL_ADDRESS": "MASK"},
+            },
+        }
+    )
+
+    params = (await get_guardrail_info("test-db-guardrail")).litellm_params.model_dump(mode="json")
+
+    assert params["headers"] == {"Authorization": "be****ne", "X-Trace": "visible"}
+    assert params["pii_entities_config"] == {"API_KEY": "BLOCK", "EMAIL_ADDRESS": "MASK"}
+
+
 async def test_get_guardrail_info_normalizes_invalid_scope_from_db(
     mocker, mock_guardrail_registry, mock_in_memory_handler
 ):
@@ -1831,6 +1852,7 @@ async def test_guardrail_update_keeps_stored_values_the_reads_showed_masked(
     authorization = "-".join(("bearer", "header", "value", "one"))
     header_key = "-".join(("api", "key", "header", "value"))
     client_secret = "-".join(("deep", "client", "secret", "value"))
+    rotated_token = "-".join(("rotated", "token", "value"))
     handler, stored_guardrail = _setup_patch_scope_guardrail(
         mocker,
         monkeypatch,
@@ -1840,7 +1862,12 @@ async def test_guardrail_update_keeps_stored_values_the_reads_showed_masked(
         {
             "mode": "pre_call",
             "api_key": api_key,
-            "headers": {"Authorization": authorization, "X-API-Key": header_key, "X-Trace": "old"},
+            "headers": {
+                "Authorization": authorization,
+                "X-API-Key": header_key,
+                "X-Upstream-Token": rotated_token,
+                "X-Trace": "old",
+            },
             "config": {"auth": {"client_secret": client_secret, "region": "us"}},
         },
     )
@@ -1851,7 +1878,13 @@ async def test_guardrail_update_keeps_stored_values_the_reads_showed_masked(
             {
                 "mode": "pre_call",
                 "api_key": "ap****el",
-                "headers": {"Authorization": "be****ne", "X-API-Key": "replaced-key", "X-Trace": "new", "X-Added": "x"},
+                "headers": {
+                    "Authorization": "be****ne",
+                    "X-API-Key": "replaced-key",
+                    "X-Upstream-Token": "or****en",
+                    "X-Trace": "tr****ce",
+                    "X-Added": "x",
+                },
                 "config": {"auth": {"client_secret": "de****ue", "region": "eu"}},
             },
         )
@@ -1859,7 +1892,13 @@ async def test_guardrail_update_keeps_stored_values_the_reads_showed_masked(
         persisted = mock_guardrail_registry.update_guardrail_in_db.call_args.kwargs["guardrail"]["litellm_params"]
         assert {name: persisted.model_dump()[name] for name in ("api_key", "headers", "config")} == {
             "api_key": api_key,
-            "headers": {"Authorization": authorization, "X-API-Key": "replaced-key", "X-Trace": "new", "X-Added": "x"},
+            "headers": {
+                "Authorization": authorization,
+                "X-API-Key": "replaced-key",
+                "X-Upstream-Token": rotated_token,
+                "X-Trace": "tr****ce",
+                "X-Added": "x",
+            },
             "config": {"auth": {"client_secret": client_secret, "region": "eu"}},
         }
     finally:
