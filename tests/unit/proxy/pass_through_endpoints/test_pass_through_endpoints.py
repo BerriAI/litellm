@@ -2090,6 +2090,61 @@ async def test_pass_through_request_strips_client_guardrail_information(allow_cl
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("metadata_slot", ["metadata", "litellm_metadata"])
+async def test_pass_through_logs_only_proxy_written_status_error_and_guardrail_metadata(metadata_slot: str) -> None:
+    forged: Final = {
+        "status": "failure",
+        "error_information": {"error_class": "ForgedError", "error_message": "caller wrote this"},
+        "applied_guardrails": ["forged"],
+        "internal_call_origin": "autorouter_classifier",
+        "user_api_key_metadata": {"disable_global_guardrails": True},
+        "disable_global_guardrails": True,
+    }
+    mock_request: Final = MagicMock(spec=Request)
+    mock_request.method = "POST"
+    mock_request.headers = Headers({})
+    mock_request.query_params = QueryParams({})
+    hook_saw: Final[list[dict[str, object]]] = []
+    logging_objs: Final[list[LiteLLMLoggingObj]] = []
+
+    def pre_call_hook(**kwargs: object) -> object:
+        data: Final = cast(dict[str, dict[str, object]], kwargs["data"])
+        hook_saw.append(dict(data[metadata_slot]))
+        logging_objs.append(cast(LiteLLMLoggingObj, data["litellm_logging_obj"]))
+        data.setdefault("metadata", {})["applied_guardrails"] = ["proxy-ran"]
+        return data
+
+    with (
+        patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_proxy_logging,
+        patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints.get_async_httpx_client") as mock_get_client,
+    ):
+        mock_proxy_logging.pre_call_hook = AsyncMock(side_effect=pre_call_hook)
+        mock_proxy_logging.post_call_response_headers_hook = AsyncMock(return_value={})
+        mock_proxy_logging.get_proxy_hook = MagicMock(return_value=None)
+        mock_get_client.return_value.client = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, json={"ok": True}))
+        )
+        response: Final = await pass_through_request(
+            request=mock_request,
+            target="https://upstream.example.test/v1/generate",
+            custom_headers={},
+            user_api_key_dict=UserAPIKeyAuth(),
+            custom_body={"model": "gemini-2.0-flash", metadata_slot: {**forged, "trace_id": "keep-me"}},
+        )
+
+    logged: Final = logging_objs[0].model_call_details["litellm_params"]["metadata"]
+    assert response.status_code == 200
+    assert hook_saw[0]["trace_id"] == "keep-me"
+    assert forged.keys().isdisjoint(hook_saw[0])
+    assert logged["trace_id"] == "keep-me"
+    assert logged["applied_guardrails"] == ["proxy-ran"]
+    assert "status" not in logged
+    assert "error_information" not in logged
+    assert "internal_call_origin" not in logged
+    assert "disable_global_guardrails" not in logged
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("currency", ["EUR", "USD"])
 async def test_pass_through_request_rejects_pricing_currency_before_any_hook_or_upstream(currency: str) -> None:
     mock_request: Final = MagicMock(spec=Request)

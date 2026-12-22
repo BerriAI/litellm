@@ -1644,6 +1644,8 @@ async def test_add_litellm_data_to_request_strips_user_control_fields():
         "_pipeline_managed_guardrails": ["evaded"],
         "_failover_excluded_ids": ["pinned-deployment"],
         "litellm_previous_response_ids": ["forged-turn"],
+        "status": "failure",
+        "error_information": {"error_class": "ForgedError", "error_message": "caller wrote this"},
         "safe_user_metadata": "kept",
     }
     data = {
@@ -1708,6 +1710,8 @@ async def test_add_litellm_data_to_request_strips_user_control_fields():
         "_pipeline_managed_guardrails",
         "_failover_excluded_ids",
         "litellm_previous_response_ids",
+        "status",
+        "error_information",
     }
     assert "litellm_metadata" not in updated
     for stripped_key in stripped_keys:
