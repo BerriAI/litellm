@@ -1,0 +1,46 @@
+name: "Claude Code Docker E2E"
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "tests/e2e/claude_code/docker/**"
+      - ".github/workflows/claude-code-docker-e2e.yml"
+      - "litellm/deploy/docker/Dockerfile"
+
+permissions:
+  contents: read
+
+jobs:
+  claude-code-docker-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Build the LiteLLM proxy image
+        run: |
+          docker build \
+            -t litellm-docker-database:ci \
+            -f litellm/deploy/docker/Dockerfile \
+            --target runtime \
+            .
+
+      - name: Build the Claude Code client image
+        run: |
+          docker build \
+            -t claude-code-client:ci \
+            -f tests/e2e/claude_code/docker/Dockerfile.claude-code \
+            tests/e2e/claude_code/docker
+
+      - name: Run Dockerized Claude Code E2E tests
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          LITELLM_MASTER_KEY: ${{ secrets.LITELLM_MASTER_KEY }}
+          LITELLM_IMAGE: litellm-docker-database:ci
+          CLAUDE_CODE_IMAGE: claude-code-client:ci
+          LITELLM_SKIP_BUILD: "true"
+          CLAUDE_CODE_SKIP_BUILD: "true"
+          UPSTREAM_PROVIDER: anthropic
+        run: tests/e2e/claude_code/docker/run_claude_code_docker_test.sh

@@ -1,20 +1,32 @@
-from typing import Literal, Optional
+from dataclasses import dataclass
+from typing import Final, Literal, TypeAlias
 
 from pydantic import BaseModel, Field
 
 from .base import GuardrailConfigModel
 
+HEADROOM_REQUEST_CONTEXT_KEY: Final = "_headroom_request_context"
+
+HeadroomCompressionMode: TypeAlias = Literal["lossless", "lossy_inline"]
+
+
+@dataclass(frozen=True, slots=True)
+class HeadroomRequestContext:
+    issued_hashes: frozenset[str]
+    affinity: str | None
+    expires_at: float
+
 
 class HeadroomGuardrailConfigModel(GuardrailConfigModel[BaseModel]):
-    api_base: Optional[str] = Field(
+    api_base: str | None = Field(
         default=None,
         description="Base URL for the headroom compression service (e.g. https://api.headroom.ai). Falls back to HEADROOM_API_BASE env var.",
     )
-    api_key: Optional[str] = Field(
+    api_key: str | None = Field(
         default=None,
         description="API key for the headroom compression service. Falls back to HEADROOM_API_KEY env var.",
     )
-    model: Optional[str] = Field(
+    model: str | None = Field(
         default=None,
         description="Model name forwarded to the headroom /v1/compress endpoint.",
     )
@@ -24,6 +36,34 @@ class HeadroomGuardrailConfigModel(GuardrailConfigModel[BaseModel]):
             "Behavior when the headroom compression service is unreachable or errors. "
             "'fail_closed' raises an error (default). 'fail_open' logs a critical error and "
             "forwards the request uncompressed instead of blocking it."
+        ),
+    )
+    ccr_retrieval: bool = Field(
+        default=True,
+        description="Inject the Headroom retrieval tool for hashes declared by the compression service.",
+    )
+    gateway_turn: bool = Field(
+        default=False,
+        description=(
+            "Off by default. Send Headroom the whole provider request and forward the request it returns, so the "
+            "provider's prompt cache stays warm from turn to turn within a session. Headroom rewrites tool "
+            "definitions, so a session's first request cannot reuse a prompt cache written without this option, "
+            "which can make short sessions cost more. Requests with tools or history call Headroom, so a hung "
+            "Headroom delays them by `timeout` until the call is paused. Needs headroom-ai 0.44.0 or later; an "
+            "older Headroom is detected and served by per-message compression instead."
+        ),
+    )
+    compression_mode: HeadroomCompressionMode = Field(
+        default="lossless",
+        description=(
+            "How Headroom compresses the gateway turn. 'lossless' keeps messages and tool output as sent and only "
+            "shrinks tool definitions by removing annotations such as examples, titles and deprecation flags, so it "
+            "saves little and, unlike per-message compression, leaves tool output at full size. In either mode "
+            "Headroom also cuts tool descriptions when its `HEADROOM_TOOL_DESC_MAX_CHARS` is set, and turn hooks "
+            "installed on Headroom can defer tools or rewrite messages. 'lossy_inline' also summarizes tool output, "
+            "saving far more but able to change answers, with no way for the model to get the original back. With "
+            "'lossy_inline' and several Headroom replicas, route each session to one replica by the "
+            "`x-headroom-affinity` header LiteLLM sends."
         ),
     )
 

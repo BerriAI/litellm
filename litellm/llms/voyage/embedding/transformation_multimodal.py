@@ -6,16 +6,24 @@ containing content blocks, unlike standard Voyage embeddings which use
 /v1/embeddings and a string/list `input` field.
 """
 
-from typing import Any, Dict, List, Optional, Union
+from collections.abc import Mapping
+from typing import Final
 
 import httpx
+from pydantic import ConfigDict, TypeAdapter
 
+from litellm.litellm_core_utils.core_helpers import require_get
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.embedding.transformation import BaseEmbeddingConfig
-from litellm.secret_managers.main import get_secret_str
+from litellm.llms.voyage.common_utils import get_voyage_api_base, get_voyage_api_key
 from litellm.types.llms.openai import AllEmbeddingInputValues, AllMessageValues
 from litellm.types.utils import EmbeddingResponse, Usage
+
+_JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
+_INT: Final = TypeAdapter(int)
+_DECODED_JSON: Final = TypeAdapter(object)
 
 
 class VoyageMultimodalEmbeddingError(BaseLLMException):
@@ -23,7 +31,7 @@ class VoyageMultimodalEmbeddingError(BaseLLMException):
         self,
         status_code: int,
         message: str,
-        headers: Union[dict, httpx.Headers] = {},
+        headers: dict | httpx.Headers = {},
     ):
         self.status_code = status_code
         self.message = message
@@ -47,26 +55,22 @@ class VoyageMultimodalEmbeddingConfig(BaseEmbeddingConfig):
 
     def get_complete_url(
         self,
-        api_base: Optional[str],
-        api_key: Optional[str],
+        api_base: str | None,
+        api_key: str | None,
         model: str,
-        optional_params: dict,
-        litellm_params: dict,
-        stream: Optional[bool] = None,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        stream: bool | None = None,
     ) -> str:
-        if api_base:
-            if not api_base.endswith("/multimodalembeddings"):
-                api_base = f"{api_base}/multimodalembeddings"
-            return api_base
-        return "https://api.voyageai.com/v1/multimodalembeddings"
+        return ensure_api_route(get_voyage_api_base(api_base, api_key), "multimodalembeddings")
 
-    def get_supported_openai_params(self, model: str) -> list:
+    def get_supported_openai_params(self, model: str) -> list[str]:
         return ["dimensions"]
 
     def map_openai_params(
         self,
-        non_default_params: dict,
-        optional_params: dict,
+        non_default_params: Mapping[str, object],
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
     ) -> dict:
@@ -76,30 +80,25 @@ class VoyageMultimodalEmbeddingConfig(BaseEmbeddingConfig):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: Mapping[str, object],
         model: str,
-        messages: List[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
-        api_key: Optional[str] = None,
-        api_base: Optional[str] = None,
-    ) -> dict:
-        if api_key is None:
-            api_key = (
-                get_secret_str("VOYAGE_API_KEY")
-                or get_secret_str("VOYAGE_AI_API_KEY")
-                or get_secret_str("VOYAGE_AI_TOKEN")
-            )
-        if not api_key:
+        messages: list[AllMessageValues],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        api_key: str | None = None,
+        api_base: str | None = None,
+    ) -> dict[str, str]:
+        resolved_api_key: Final = get_voyage_api_key(api_key)
+        if not resolved_api_key:
             raise ValueError(
                 "Voyage API key is required for multimodal embeddings. "
                 "Set VOYAGE_API_KEY / VOYAGE_AI_API_KEY / VOYAGE_AI_TOKEN "
                 "or pass `api_key` explicitly."
             )
-        return {"Authorization": f"Bearer {api_key}"}
+        return {"Authorization": f"Bearer {resolved_api_key}"}
 
-    def _normalize_content_item(self, item: Dict[str, Any]) -> Dict[str, Any]:
-        item_type = item.get("type")
+    def _normalize_content_item(self, item: dict[str, object]) -> dict[str, object]:
+        item_type: Final = item.get("type")
         if item_type == "image_url":
             image_url = item.get("image_url")
             if isinstance(image_url, dict):
@@ -110,16 +109,15 @@ class VoyageMultimodalEmbeddingConfig(BaseEmbeddingConfig):
                     "Got an image content block without a `url`."
                 )
             if isinstance(image_url, str) and image_url.startswith("data:image/"):
-                _, _, encoded = image_url.partition(",")
-                return {"type": "image_base64", "image_base64": encoded}
+                return {"type": "image_base64", "image_base64": image_url}
             return {"type": "image_url", "image_url": image_url}
         return item
 
-    def _normalize_input_item(self, item: Any) -> Dict[str, Any]:
+    def _normalize_input_item(self, item: object) -> object:
         if isinstance(item, str):
             return {"content": [{"type": "text", "text": item}]}
         if isinstance(item, dict) and "content" in item:
-            content = item.get("content") or []
+            content: Final = item.get("content") or []
             return {
                 **item,
                 "content": [self._normalize_content_item(content_item) for content_item in content],
@@ -130,10 +128,10 @@ class VoyageMultimodalEmbeddingConfig(BaseEmbeddingConfig):
         self,
         model: str,
         input: AllEmbeddingInputValues,
-        optional_params: dict,
-        headers: dict,
-    ) -> dict:
-        inputs = input if isinstance(input, list) else [input]
+        optional_params: Mapping[str, object],
+        headers: Mapping[str, object],
+    ) -> dict[str, object]:
+        inputs: Final = input if isinstance(input, list) else [input]
         return {
             "inputs": [self._normalize_input_item(item) for item in inputs],
             "model": model,
@@ -146,13 +144,13 @@ class VoyageMultimodalEmbeddingConfig(BaseEmbeddingConfig):
         raw_response: httpx.Response,
         model_response: EmbeddingResponse,
         logging_obj: LiteLLMLoggingObj,
-        api_key: Optional[str] = None,
-        request_data: dict = {},
-        optional_params: dict = {},
-        litellm_params: dict = {},
+        api_key: str | None = None,
+        request_data: Mapping[str, object] = {},
+        optional_params: Mapping[str, object] = {},
+        litellm_params: Mapping[str, object] = {},
     ) -> EmbeddingResponse:
         try:
-            raw_response_json = raw_response.json()
+            raw_response_json: Final = raw_response.json()
         except Exception:
             raise VoyageMultimodalEmbeddingError(message=raw_response.text, status_code=raw_response.status_code)
 
@@ -160,15 +158,14 @@ class VoyageMultimodalEmbeddingConfig(BaseEmbeddingConfig):
         model_response.data = raw_response_json.get("data")
         model_response.object = raw_response_json.get("object")
 
-        usage_payload = raw_response_json.get("usage", {})
-        total_tokens = usage_payload.get("total_tokens", 0)
+        response_body: Final = require_get(_DECODED_JSON.validate_python(raw_response_json))
+        usage_payload: Final = _JSON_OBJECT.validate_python(response_body.get("usage", {}))
+        total_tokens: Final = _INT.validate_python(usage_payload.get("total_tokens", 0) or 0)
         model_response.usage = Usage(
             prompt_tokens=total_tokens,
             total_tokens=total_tokens,
         )
         return model_response
 
-    def get_error_class(
-        self, error_message: str, status_code: int, headers: Union[dict, httpx.Headers]
-    ) -> BaseLLMException:
+    def get_error_class(self, error_message: str, status_code: int, headers: dict | httpx.Headers) -> BaseLLMException:
         return VoyageMultimodalEmbeddingError(message=error_message, status_code=status_code, headers=headers)
