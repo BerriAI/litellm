@@ -1,5 +1,6 @@
 mod agentic;
 mod host;
+mod host_login;
 mod model_catalog;
 mod modify_params;
 mod plan;
@@ -66,10 +67,13 @@ fn run_messages(py: Python<'_>, call: RustCall<'_>, asynchronous: bool) -> PyRes
                         },
                     ),
                     host: Some(workload_identity::host_azure_ad_token(
-                        context,
+                        context.clone(),
                         arguments.clone().unbind(),
                     )),
                 });
+            let route = route.with_host_logins(std::sync::Arc::new(
+                host_login::PythonHostLogins::new(context),
+            ));
             let route = route.with_host_services(plan.host_services());
             secrets.seed(plan.transport.read);
             Ok(route.machine(

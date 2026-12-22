@@ -1,5 +1,6 @@
 #[derive(Default)]
 pub struct AuthServices {
+    pub client_credentials: crate::client_credentials::ClientCredentialsService,
     #[cfg(feature = "aws")]
     pub aws: litellm_auth_aws::AwsAuthService,
     #[cfg(feature = "azure")]

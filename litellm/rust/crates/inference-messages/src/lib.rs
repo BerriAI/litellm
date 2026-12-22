@@ -60,7 +60,7 @@ pub struct MessagesRoute {
     secrets: Arc<dyn SecretSource>,
     cache: Option<litellm_cache_response::ScopedCache>,
     workload_identity: Option<Arc<dyn WorkloadIdentity>>,
-    azure_ad_token_hosts: litellm_llms::base_llm::auth::AzureAdTokenHosts,
+    auth_hosts: litellm_llms::base_llm::auth::AuthHosts,
     transport: Option<Arc<dyn Transport>>,
     pre_request_hooks: Option<Arc<dyn PreRequestHooks>>,
     safeguards: Option<Arc<dyn Safeguards>>,
@@ -82,7 +82,7 @@ impl MessagesRoute {
             secrets,
             cache: None,
             workload_identity: None,
-            azure_ad_token_hosts: Default::default(),
+            auth_hosts: Default::default(),
             transport: None,
             pre_request_hooks: None,
             safeguards: None,
@@ -107,7 +107,24 @@ impl MessagesRoute {
         hosts: litellm_llms::base_llm::auth::AzureAdTokenHosts,
     ) -> Self {
         Self {
-            azure_ad_token_hosts: hosts,
+            auth_hosts: litellm_llms::base_llm::auth::AuthHosts {
+                azure_ad_tokens: hosts,
+                ..self.auth_hosts
+            },
+            ..self
+        }
+    }
+
+    #[must_use]
+    pub fn with_host_logins(
+        self,
+        logins: Arc<dyn litellm_llms::base_llm::auth::HostLogins>,
+    ) -> Self {
+        Self {
+            auth_hosts: litellm_llms::base_llm::auth::AuthHosts {
+                logins: Some(logins),
+                ..self.auth_hosts
+            },
             ..self
         }
     }
@@ -415,6 +432,7 @@ mod tests {
     #[case::anthropic_google_cloud("anthropic_google_cloud/claude-opus-5-5", None, false)]
     #[case::bigmodel("bigmodel/glm-5", None, false)]
     #[case::dashscope("dashscope/qwen-flash", None, true)]
+    #[case::databricks("databricks/databricks-claude-sonnet-4-5", None, true)]
     #[case::opencode_go("opencode_go/minimax-m3", None, false)]
     #[case::registry_host("aiand/any-model", None, false)]
     #[case::edenai("edenai/anthropic/claude-opus-5-5", None, false)]
@@ -439,6 +457,7 @@ mod tests {
     #[case::dashscope("dashscope", "qwen-flash", true)]
     #[case::opencode_go("opencode_go", "minimax-m3", false)]
     #[case::deepseek("deepseek", "deepseek-chat", true)]
+    #[case::databricks("databricks", "databricks-claude-sonnet-4-5", false)]
     #[case::anthropic("anthropic", "claude-opus-5-5", false)]
     #[case::unknown_provider("nowhere", "claude-opus-5-5", false)]
     fn only_configs_that_fall_back_to_the_module_key_read_it(

@@ -37,6 +37,8 @@ pub enum LlmProviders {
     Cysuo,
     #[strum(serialize = "dashscope")]
     Dashscope,
+    #[strum(serialize = "databricks")]
+    Databricks,
     #[strum(serialize = "deepseek")]
     Deepseek,
     #[strum(serialize = "edenai")]

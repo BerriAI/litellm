@@ -13,9 +13,20 @@ gcp = ["dep:litellm-auth-gcp"]
 
 [dependencies]
 litellm-auth-types.workspace = true
+litellm-env.workspace = true
+litellm-error.workspace = true
+litellm-http.workspace = true
+litellm-secret-value.workspace = true
+reqwest = { workspace = true, features = ["form"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+url.workspace = true
 litellm-auth-aws = { workspace = true, optional = true }
 litellm-auth-azure = { workspace = true, optional = true }
 litellm-auth-gcp = { workspace = true, optional = true }
 
 [dev-dependencies]
-litellm-secret-value.workspace = true
+rstest.workspace = true
+tokio.workspace = true
+wiremock.workspace = true
