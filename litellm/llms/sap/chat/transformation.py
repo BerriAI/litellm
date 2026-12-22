@@ -215,7 +215,10 @@ class GenAIHubOrchestrationConfig(OpenAIGPTConfig):
 
     @cached_property
     def deployment_url(self) -> str:
-        deployments: Final[AICoreDeploymentList] = self._get_from_ai_core("lm/deployments").json()
+        response: Final = self._get_from_ai_core("lm/deployments")
+        if response.is_error:
+            raise GenAIHubOrchestrationError(status_code=response.status_code, message=response.text)
+        deployments: Final[AICoreDeploymentList] = response.json()
         orchestration_deployments: Final = tuple(
             (dep["deploymentUrl"], dep["createdAt"])
             for dep in deployments.get("resources", [])

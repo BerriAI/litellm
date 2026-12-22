@@ -121,9 +121,10 @@ class GenAIHubEmbeddingConfig(BaseEmbeddingConfig):
     def deployment_url(self) -> str:
         with httpx.Client(timeout=30) as client:
             valid_deployments: Final = []
-            deployments: Final = require_get(
-                _DECODED_JSON.validate_python(self._get_from_ai_core(client, "lm/deployments").json())
-            )
+            response: Final = self._get_from_ai_core(client, "lm/deployments")
+            if response.is_error:
+                raise GenAIHubOrchestrationError(status_code=response.status_code, message=response.text)
+            deployments: Final = require_get(_DECODED_JSON.validate_python(response.json()))
             for deployment in iter_items(deployments.get("resources", [])):
                 if subscript(deployment, "scenarioId") == "orchestration":
                     config_details = _DECODED_JSON.validate_python(

@@ -278,3 +278,13 @@ def test_sap_chat_without_an_orchestration_deployment_names_the_missing_deployme
 
     with pytest.raises(litellm.NotFoundError, match="No orchestration deployment was found"):
         litellm.completion(model="sap/gpt-4o", messages=[{"role": "user", "content": "Hello"}])
+
+
+def test_sap_chat_reports_a_failed_deployment_lookup_as_the_ai_core_error(aicore: MockAICore) -> None:
+    import litellm
+
+    aicore.token.respond(json={"access_token": "mock-token", "expires_in": 43200})
+    aicore.deployments.respond(503, json={"error": {"message": "AI Core is unavailable"}})
+
+    with pytest.raises(litellm.ServiceUnavailableError, match="AI Core is unavailable"):
+        litellm.completion(model="sap/gpt-4o", messages=[{"role": "user", "content": "Hello"}])
