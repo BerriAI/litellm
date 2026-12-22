@@ -144,7 +144,6 @@ async def _window_spend_by(
 
 
 async def _personal_user_window_spend(prisma_client: "PrismaClient", user_id: str, window_start: datetime) -> float:
-    """Prisma's JSON filter cannot match one metadata key, so the personal sum is raw SQL."""
     from litellm.proxy.utils import query_raw_rows
 
     rows: Final = await query_raw_rows(

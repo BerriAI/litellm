@@ -37,7 +37,7 @@ from litellm.proxy.spend_tracking.carried_budget_state import (
     carry_team_and_user_budget_state,
 )
 from litellm.proxy.spend_tracking.committed_spend import read_admission_committed_spend
-from litellm.proxy.spend_tracking.spend_counter_batch import PendingSpendIncrement
+from litellm.proxy.spend_tracking.spend_counter_batch import PendingSpendIncrement, mcp_header_team_marker
 from litellm.types.proxy.carried_budget_state import (
     CommittedBudgetSpend,
     EntitySpendCounterKeys,
@@ -163,6 +163,7 @@ def _request_metadata(token: UserAPIKeyAuth) -> dict:
     """What add_user_api_key_auth_to_request_metadata leaves in litellm_params["metadata"]."""
     return {
         **LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(token),
+        **mcp_header_team_marker(token),
         **carried_budget_metadata(token),
         "user_api_key_auth": token,
     }

@@ -15034,9 +15034,21 @@ async def test_cursor_route_writes_proxy_fields_only_to_the_field_its_body_shape
     assert data["metadata"]["client"] == "cursor"
 
 
+_HEADER_TEAM_AUTH: Final = ProxyUserAPIKeyAuth(api_key="hash", user_id="member").model_copy(
+    update={"mcp_passthrough_team_id": "mcp-team"}
+)
+
+
 @pytest.mark.asyncio
-async def test_logging_auth_metadata_drops_the_request_auths_mcp_header_team_stamp(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("logging_auth", "logged_team", "stamp"),
+    [
+        (ProxyUserAPIKeyAuth(api_key="logging-hash", user_id="member", team_id="key-team"), "key-team", "absent"),
+        (_HEADER_TEAM_AUTH, "mcp-team", True),
+    ],
+)
+async def test_logging_auth_metadata_carries_only_the_logging_auths_mcp_header_team_stamp(
+    monkeypatch: pytest.MonkeyPatch, logging_auth: ProxyUserAPIKeyAuth, logged_team: str, stamp: bool | str
 ) -> None:
     from litellm.proxy import proxy_server
 
@@ -15049,16 +15061,14 @@ async def test_logging_auth_metadata_drops_the_request_auths_mcp_header_team_sta
     data, _ = await processor.common_processing_pre_call_logic(
         request=Request({"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []}),
         general_settings={},
-        user_api_key_dict=ProxyUserAPIKeyAuth(api_key="hash", user_id="member").model_copy(
-            update={"mcp_passthrough_team_id": "mcp-team"}
-        ),
+        user_api_key_dict=_HEADER_TEAM_AUTH,
         proxy_logging_obj=logging,
         proxy_config=proxy_server.ProxyConfig(),
         route_type="acompletion",
-        logging_auth=ProxyUserAPIKeyAuth(api_key="logging-hash", user_id="member", team_id="key-team"),
+        logging_auth=logging_auth,
     )
-    assert data["metadata"]["user_api_key_team_id"] == "key-team"
-    assert "user_api_key_team_from_mcp_header" not in data["metadata"]
+    assert data["metadata"]["user_api_key_team_id"] == logged_team
+    assert data["metadata"].get("user_api_key_team_from_mcp_header", "absent") == stamp
 
 
 class TestPerRequestModelGroupAlias:

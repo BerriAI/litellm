@@ -74,6 +74,7 @@ from litellm.proxy._types import (
 from litellm.proxy.db.column_types import conform_spend_log_columns
 from litellm.proxy.route_llm_request import GENERATE_CONTENT_SPEND_ENDPOINTS, ProxyModelNotFoundError
 from litellm.proxy.spend_tracking.rust_spend_log_rows import spendlogs_payload_rust, uses_spend_logs_ledger
+from litellm.proxy.spend_tracking.spend_counter_batch import McpHeaderTeamMarker
 from litellm.proxy.utils import PrismaClient, hash_token, query_raw_within_statement_timeout
 from litellm.responses.litellm_completion_transformation.compaction_items import (
     compaction_summary,
@@ -212,10 +213,6 @@ class _UpstreamProviderMetadata(TypedDict, total=False):
 
 class _RouteCallTypeMetadata(TypedDict, total=False):
     route_call_type: ReadOnly[str]
-
-
-class _McpHeaderTeamMetadata(TypedDict, total=False):
-    user_api_key_team_from_mcp_header: ReadOnly[bool]
 
 
 def _adapter_route_call_type(  # pyright: ignore[reportUnusedFunction]  # shared with legacy_spend_log_rows and rust_spend_log_rows
@@ -385,9 +382,9 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
         litellm_roi_estimator=metadata.get("litellm_roi_estimator") is True,
         **(SilentExperimentFlag(is_silent_experiment=True) if is_silent_experiment else SilentExperimentFlag()),
         **(
-            _McpHeaderTeamMetadata(user_api_key_team_from_mcp_header=True)
+            McpHeaderTeamMarker(user_api_key_team_from_mcp_header=True)
             if customer_metadata.get("user_api_key_team_from_mcp_header") is True
-            else _McpHeaderTeamMetadata()
+            else McpHeaderTeamMarker()
         ),
         billed_retry_attempt=billed_retry_attempt,
         user_api_key_user_email=_stored_user_email(metadata),

@@ -13894,7 +13894,9 @@ async def test_passthrough_team_header_plumbs_to_spend_metadata_when_flag_enable
     assert auth.mcp_passthrough_team_id == "network-team"
     if is_all_passthrough:
         assert oauth_headers == {"Authorization": upstream_auth}
-    metadata: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(auth)
+    metadata: Final = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
+        data={"metadata": {}}, user_api_key_dict=auth, _metadata_variable_name="metadata"
+    )["metadata"]
     assert metadata["user_api_key_team_id"] == "network-team"
     assert metadata.get("user_api_key_team_from_mcp_header") is True
 

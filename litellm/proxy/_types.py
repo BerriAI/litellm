@@ -3192,7 +3192,13 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     )
     spend_logs_metadata_fields: SpendLogsMetadataFields | None = Field(
         None,
-        description="Which keys of LiteLLM_SpendLogs.metadata are written to the database. Set exactly one of 'include' (write only these keys) or 'exclude' (drop these keys). 'status' and 'cold_storage_object_key' are always written. Daily spend tables, budgets and logging callbacks still see every key. Unset writes every key",
+        description=(
+            "Which keys of LiteLLM_SpendLogs.metadata are written to the database. Set exactly one of 'include' "
+            "(write only these keys) or 'exclude' (drop these keys). "
+            + ", ".join(f"'{field}'" for field in sorted(SPEND_LOGS_METADATA_ALWAYS_KEPT_FIELDS))
+            + " are always written. Daily spend tables, budgets and logging callbacks still see every key. "
+            "Unset writes every key"
+        ),
     )
     disable_auto_add_proxy_admin_to_teams: bool | None = Field(
         None,

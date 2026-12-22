@@ -4129,13 +4129,26 @@ async def test_track_cost_callback_keeps_only_the_keys_own_team_spend_out_of_the
         assert mock_update_cache.call_args.kwargs["exclude_user_spend"] is user_spend_excluded
 
 
-def test_billed_failure_row_of_a_trusted_mcp_header_team_is_marked_as_personal_spend(
-    monkeypatch: pytest.MonkeyPatch,
+async def _failure_row_kwargs(path: str, auth: UserAPIKeyAuth, failure: Exception) -> Mapping[str, object]:
+    from litellm.proxy.hooks.proxy_track_cost_callback import failure_spend_rows
+
+    request: Final = {"model": "MCP: echo", "metadata": {}, "response_cost": 2.0}
+    if path != "ledger_off_hook":
+        return failure_spend_rows(request, failure, auth, None)[0]
+    writer: Final = MagicMock(spec=DBSpendUpdateWriter, update_database=AsyncMock())
+    await ProxyDBLogger(spend_writer=lambda: writer).async_post_call_failure_hook(
+        request_data=dict(request), original_exception=failure, user_api_key_dict=auth
+    )
+    return writer.update_database.call_args.kwargs["kwargs"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["legacy", "rust", "ledger_off_hook"])
+async def test_billed_failure_row_of_a_trusted_mcp_header_team_is_marked_as_personal_spend(
+    monkeypatch: pytest.MonkeyPatch, path: str
 ) -> None:
     from litellm.proxy import proxy_server
-    from litellm.proxy._types import UserAPIKeyAuth
-    from litellm.proxy.hooks.proxy_track_cost_callback import failure_spend_rows
-    from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+    from litellm.proxy.spend_tracking.rust_spend_log_rows import spendlogs_payload_rust
 
     monkeypatch.setitem(proxy_server.general_settings, "exclude_team_spend_from_user_spend", True)
     auth: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="member").model_copy(
@@ -4143,11 +4156,14 @@ def test_billed_failure_row_of_a_trusted_mcp_header_team_is_marked_as_personal_s
     )
     failure: Final = Exception("tool failed")
 
-    rows: Final = failure_spend_rows({"model": "MCP: echo", "metadata": {}}, failure, auth, None)
+    row: Final = dict(await _failure_row_kwargs(path, auth, failure))
     now: Final = datetime.now(timezone.utc)
-    stored: Final = json.loads(
-        get_logging_payload(kwargs=dict(rows[0]), response_obj=failure, start_time=now, end_time=now)["metadata"]
+    payload: Final = (
+        spendlogs_payload_rust(row, failure, now, now, None)
+        if path == "rust"
+        else get_logging_payload(kwargs=row, response_obj=failure, start_time=now, end_time=now)
     )
+    stored: Final = json.loads(payload["metadata"])
 
     assert stored["user_api_key_team_id"] == "mcp-team"
     assert stored["user_api_key_team_from_mcp_header"] is True

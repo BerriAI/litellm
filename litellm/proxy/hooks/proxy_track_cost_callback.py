@@ -74,6 +74,7 @@ from litellm.proxy.spend_tracking.customer_cost_margin import (
 from litellm.proxy.spend_tracking.spend_counter_batch import (
     excludes_logged_team_spend_from_user,
     excludes_team_spend_from_user,
+    mcp_header_team_marker,
     post_call_counter_keys,
     spend_counter_batch_scope,
 )
@@ -635,6 +636,7 @@ def _failure_metadata(
     )
     return {
         **LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(user_api_key_dict=user_api_key_dict),
+        **mcp_header_team_marker(user_api_key_dict),
         "user_api_key": LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict),
         **LiteLLMProxyRequestSetup.get_tenant_logging_metadata(user_api_key_dict),
         **LiteLLMProxyRequestSetup.proxy_stamped_agent_fields(user_api_key_dict),
@@ -923,6 +925,7 @@ class _ProxyDBLogger(CustomLogger):
         _metadata = dict(
             LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(user_api_key_dict=user_api_key_dict)
         )
+        _metadata.update(mcp_header_team_marker(user_api_key_dict))
         _metadata["user_api_key"] = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
         _metadata.update(LiteLLMProxyRequestSetup.get_tenant_logging_metadata(user_api_key_dict))
         _metadata.update(LiteLLMProxyRequestSetup.proxy_stamped_agent_fields(user_api_key_dict))

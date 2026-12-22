@@ -255,6 +255,7 @@ from litellm.proxy.route_llm_request import (
 )
 from litellm.proxy.spend_tracking.budget_reservation import release_budget_reservation_on_cancel
 from litellm.proxy.spend_tracking.cost_finalization import finalize_proxy_response_cost, prepare_response_cost
+from litellm.proxy.spend_tracking.spend_counter_batch import mcp_header_team_marker
 from litellm.proxy.telemetry.request_context import bind_call_id as bind_telemetry_call_id
 from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     HookRun,
@@ -3960,6 +3961,7 @@ class ProxyBaseLLMRequestProcessing:
                         if key != "user_api_key_team_from_mcp_header"
                     },
                     **LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(logging_auth),
+                    **mcp_header_team_marker(logging_auth),
                 }
         if not general_settings.get("expose_fallback_errors_to_caller"):
             self.data.pop("include_fallback_errors", None)

@@ -561,6 +561,28 @@ async def test_a_billed_failure_row_raises_the_spend_counters_through_the_proxy(
 
 
 @pytest.mark.asyncio
+async def test_a_billed_failure_row_of_a_trusted_mcp_header_team_is_marked_and_charges_the_user(
+    proxy: Proxy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(ps.general_settings, "exclude_team_spend_from_user_spend", True)
+    auth: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="user-1").model_copy(
+        update={"mcp_passthrough_team_id": "mcp-team"}
+    )
+
+    await bill_failure_in_rust(
+        auth,
+        ValueError("tool failed"),
+        {"model": "MCP: echo", "metadata": {}, "response_cost": 2.0, "combined_usage_object": litellm.Usage()},
+    )
+
+    rows: Final = await proxy.rows()
+    assert len(rows) == 1
+    assert rows[0]["team_id"] == "mcp-team"
+    assert _metadata(rows[0])["user_api_key_team_from_mcp_header"] is True
+    assert ps.spend_counter_store.handle.get_local("spend:user:user-1") == 2.0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failed", [False, True], ids=["success", "failure"])
 @pytest.mark.parametrize(
     ("team_id", "exclude", "user_charged"),

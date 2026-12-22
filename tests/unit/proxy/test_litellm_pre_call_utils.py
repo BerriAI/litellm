@@ -14808,7 +14808,7 @@ def test_exact_cache_partition_isolates_distinct_mcp_passthrough_teams(monkeypat
         (None, None, True, None, "absent"),
     ],
 )
-def test_logged_key_metadata_marks_a_team_named_only_by_the_trusted_mcp_team_header(
+def test_request_metadata_marks_a_team_named_only_by_the_trusted_mcp_team_header(
     team_id: str | None,
     header_team: str | None,
     excluded: bool,
@@ -14825,7 +14825,9 @@ def test_logged_key_metadata_marks_a_team_named_only_by_the_trusted_mcp_team_hea
         update={"mcp_passthrough_team_id": header_team}
     )
 
-    logged: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(auth)
+    logged: Final = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
+        data={"metadata": {}}, user_api_key_dict=auth, _metadata_variable_name="metadata"
+    )["metadata"]
 
     assert logged["user_api_key_team_id"] == logged_team
     assert logged.get("user_api_key_team_from_mcp_header", "absent") == stamp

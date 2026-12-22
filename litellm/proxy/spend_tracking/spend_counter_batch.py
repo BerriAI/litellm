@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from types import MappingProxyType, TracebackType
 from typing import Final
 
+from typing_extensions import ReadOnly, TypedDict
+
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.redis_batch import Batch, RequestRedisBatches, active_request_redis_batches
 from litellm.proxy._types import UI_TEAM_ID, UserAPIKeyAuth
@@ -195,6 +197,16 @@ def excludes_team_spend_from_user(team_id: object) -> bool:
 
 def excludes_logged_team_spend_from_user(team_id: object, team_from_mcp_header: object) -> bool:
     return team_from_mcp_header is not True and excludes_team_spend_from_user(team_id)
+
+
+class McpHeaderTeamMarker(TypedDict, total=False):
+    user_api_key_team_from_mcp_header: ReadOnly[bool]
+
+
+def mcp_header_team_marker(auth: UserAPIKeyAuth) -> McpHeaderTeamMarker:
+    if auth.team_id or not auth.mcp_passthrough_team_id or not team_spend_excluded_from_user_spend():
+        return McpHeaderTeamMarker()
+    return McpHeaderTeamMarker(user_api_key_team_from_mcp_header=True)
 
 
 PERSONAL_SPEND_LOG_FILTER: Final = (
