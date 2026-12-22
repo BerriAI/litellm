@@ -11,11 +11,21 @@ use std::{
 };
 
 use futures_util::{Stream, StreamExt};
-use tokio::runtime::Handle;
+use tokio::{
+    runtime::Handle,
+    sync::{Notify, futures::Notified},
+};
 
 use crate::protocol::DetachedDrain;
 
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
+static STOP: Notify = Notify::const_new();
+
+/// Closes every stream read on now, so each call ends with what was read of it. A shutdown runs
+/// this while it can still wait for those calls to be logged.
+pub fn stop_all() {
+    STOP.notify_waiters();
+}
 
 /// One of the streams read on at once, from when it is claimed until it is dropped.
 struct Running;
@@ -30,6 +40,8 @@ impl Drop for Running {
 pub struct DrainSlot {
     timeout: Duration,
     running: Running,
+    /// Hears [`stop_all`] from when the slot is claimed, polled or not.
+    stopped: Notified<'static>,
 }
 
 impl DetachedDrain {
@@ -50,26 +62,33 @@ impl DetachedDrain {
             .map(|_| DrainSlot {
                 timeout: self.timeout,
                 running: Running,
+                stopped: STOP.notified(),
             })
     }
 }
 
 impl DrainSlot {
-    /// What `read` ends with, or `None` when the drain's timeout passes and `read` is dropped.
+    /// What `read` ends with, or `None` when the drain's timeout passes or [`stop_all`] runs first
+    /// and `read` is dropped.
     pub async fn run<F: Future>(self, read: F) -> Option<F::Output> {
         let Self {
             timeout,
             running: _running,
+            stopped,
         } = self;
-        tokio::time::timeout(timeout, read)
-            .await
-            .inspect_err(|_| {
-                tracing::warn!(
-                    ?timeout,
-                    "a stream whose client left was still open at the drain timeout, so it is closed"
-                );
-            })
-            .ok()
+        let read = tokio::time::timeout(timeout, read);
+        tokio::select! {
+            biased;
+            read = read => read
+                .inspect_err(|_| {
+                    tracing::warn!(
+                        ?timeout,
+                        "a stream whose client left was still open at the drain timeout, so it is closed"
+                    );
+                })
+                .ok(),
+            () = stopped => None,
+        }
     }
 }
 
@@ -201,6 +220,24 @@ mod tests {
         drop(reader);
 
         assert_eq!(read_when_dropped.await.unwrap(), expected);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_shutdown_closes_the_streams_read_on() {
+        let drain = DetachedDrain {
+            timeout: FOREVER,
+            limit: usize::MAX,
+        };
+        let (stream, read_when_dropped) = upstream(&[1, 2, 3], true);
+        let mut reader = ReadOn::new(stream, Some(drain));
+        assert_eq!(reader.next().await, Some(1));
+        drop(reader);
+        tokio::task::yield_now().await;
+
+        stop_all();
+
+        assert_eq!(read_when_dropped.await.unwrap(), vec![1, 2, 3]);
     }
 
     #[rstest]
