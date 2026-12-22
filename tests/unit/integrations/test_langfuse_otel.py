@@ -1286,6 +1286,45 @@ class TestDerivedTraceFields:
             }
         ]
 
+    @pytest.mark.parametrize(
+        ("content", "expected"),
+        [
+            pytest.param(
+                [
+                    {"type": "output_text", "text": "Part one. ", "annotations": []},
+                    {"type": "output_text", "text": "Part two.", "annotations": []},
+                ],
+                {"role": "assistant", "content": "Part one. Part two."},
+                id="every_output_text_part_is_joined",
+            ),
+            pytest.param(
+                [{"type": "refusal", "refusal": "I can't help with that."}],
+                {"role": "assistant", "content": "", "refusal": "I can't help with that."},
+                id="refusal_only_message_keeps_its_refusal",
+            ),
+            pytest.param(
+                [
+                    {"type": "output_text", "text": "Partial answer. ", "annotations": []},
+                    {"type": "refusal", "refusal": "I can't continue."},
+                ],
+                {"role": "assistant", "content": "Partial answer. ", "refusal": "I can't continue."},
+                id="refusal_after_text_keeps_both",
+            ),
+            pytest.param([], {"role": "assistant", "content": ""}, id="empty_content_logs_an_empty_message"),
+        ],
+    )
+    def test_responses_api_message_output_keeps_every_content_part(
+        self, content: list[dict[str, object]], expected: dict[str, str]
+    ) -> None:
+        response_obj: Final = ResponsesAPIResponse(
+            id="response-parts",
+            created_at=1625247700,
+            output=[{"type": "message", "id": "msg-1", "status": "completed", "role": "assistant", "content": content}],
+        )
+        attributes: Final = _emitted({"call_type": "aresponses", "litellm_params": {"metadata": {}}}, response_obj)
+
+        assert json.loads(str(attributes["langfuse.observation.output"])) == [expected]
+
     def test_tags_merge_caller_request_and_default_tags_in_order(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(litellm, "langfuse_default_tags", ["cache_hit", "user_api_key_alias"])
         attributes: Final = _emitted(
