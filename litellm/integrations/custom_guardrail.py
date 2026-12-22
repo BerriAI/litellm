@@ -113,8 +113,13 @@ _guardrail_self_recorded: Final[contextvars.ContextVar[bool]] = contextvars.Cont
     "litellm_guardrail_self_recorded", default=False
 )
 
+
+class DuringRunCollector(Protocol):
+    def add(self, record: object) -> None: ...
+
+
 # Set while a during_call or during_mcp_call hook task starts, so the records its guardrail runs log are collected
-during_records: Final[contextvars.ContextVar[list[object] | None]] = contextvars.ContextVar(  # mutable-ok: collector
+during_records: Final[contextvars.ContextVar[DuringRunCollector | None]] = contextvars.ContextVar(
     "litellm_during_records", default=None
 )
 
@@ -1967,8 +1972,8 @@ class CustomGuardrail(CustomLogger):
 
         _, metadata_bucket = get_or_create_metadata_bucket(request_data)
         _append_guardrail_info(metadata_bucket)
-        if (during_runs := during_records.get()) is not None:
-            during_runs.append(slg)
+        if (collector := during_records.get()) is not None:
+            collector.add(slg)
         _sync_guardrail_info_to_logging_obj(request_data, request_data.get("litellm_logging_obj"))
 
         _guardrail_self_recorded.set(True)

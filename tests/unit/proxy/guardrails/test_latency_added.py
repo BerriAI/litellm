@@ -154,6 +154,26 @@ async def test_runs_logged_outside_the_during_hook_task_are_left_unstamped() -> 
 
 
 @pytest.mark.asyncio
+async def test_a_task_the_during_hook_left_running_adds_nothing_once_the_runs_are_stamped() -> None:
+    request: Final[dict[str, object]] = {}
+    beside: Final = _ended_call()
+    stamped: Final = asyncio.Event()
+
+    async def left_running() -> None:
+        await stamped.wait()
+        _log(request, GuardrailEventHooks.during_call, _CALL_END + 0.5)
+
+    tasks: Final[list[asyncio.Task[None]]] = []
+    await _during(beside, lambda: tasks.append(asyncio.create_task(left_running())))
+    beside.record_latency_added()
+    stamped.set()
+    await asyncio.gather(*tasks)
+    beside.record_latency_added()
+
+    assert _runs(request)[0].get("latency_added") is None
+
+
+@pytest.mark.asyncio
 async def test_a_run_that_never_lets_the_event_loop_turn_counts_in_full() -> None:
     request: Final[dict[str, object]] = {}
     beside: Final = _ended_call()

@@ -64,17 +64,24 @@ class LoopTurn:
 class CallBeside:
     """The model or MCP tool call that during guardrails run beside, and when it ended."""
 
-    __slots__ = ("_during_runs", "ended_at", "opened_at")
+    __slots__ = ("_collecting", "_during_runs", "ended_at", "opened_at")
 
     def __init__(self) -> None:
         self.opened_at: Final = time.time()
         self.ended_at: float | None = None
+        self._collecting: bool = True
         self._during_runs: Final[list[object]] = []  # mutable-ok: the during hook task appends its records here
+
+    def add(self, record: object) -> None:
+        """Keep a record the during hook task logged, until its runs are stamped; a task it left running that logs
+        later adds nothing."""
+        if self._collecting:
+            self._during_runs.append(record)
 
     def start_during(self, during: Coroutine[object, object, _T]) -> "asyncio.Task[_T]":
         """Start the during hook in a task whose guardrail runs report their records here; the call itself is
         started outside it, so records its own hooks log are never counted as during runs."""
-        collecting: Final = during_records.set(self._during_runs)
+        collecting: Final = during_records.set(self)
         try:
             return asyncio.create_task(during)
         finally:
@@ -97,8 +104,10 @@ class CallBeside:
         """Stamp the during runs the hook task started by ``start_during`` logged. A list or tag mode is logged as
         is, so it counts as during when it names a during hook. A run whose end_time is not a wall-clock time after
         this call was set up, such as a monotonic clock reading, is left to count in full."""
+        self._collecting = False
         for run in _records(self._during_runs):
             if "latency_added" in run or not _runs_during(run.get("guardrail_mode")):
                 continue
             if isinstance(end := run.get("end_time"), float) and end >= self.opened_at:
                 run["latency_added"] = self._wait_past_call(run.get("start_time"), end)
+        self._during_runs.clear()
