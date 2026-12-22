@@ -115,8 +115,8 @@ class GitHub:
             return self.http(f"{GITHUB_URL}/repos/{self.repository}/{path}", headers, None)
         except urllib.error.HTTPError as error:
             return None if error.code == 404 else Failure(f"GitHub refused a lookup with HTTP {error.code}")
-        except OSError:
-            return Failure("GitHub could not be reached")
+        except NO_REPLY:
+            return Failure("GitHub could not be reached or its reply was cut short")
 
     def has_branch(self, branch: str) -> bool | Failure:
         found: Final = self._get(f"git/ref/heads/{branch}")

@@ -317,18 +317,22 @@ def test_a_missing_key_is_named(services: FakeServices, capsys: pytest.CaptureFi
     assert capsys.readouterr().err == f"::error::{name} not set\n"
 
 
+@pytest.mark.parametrize("error", [_http_error("url", 502), IncompleteRead(b"")])
 @pytest.mark.parametrize("lookup", ["/git/ref/", "/pulls/", "/compare/"])
-def test_a_github_outage_is_reported_instead_of_guessing(services: FakeServices, lookup: str) -> None:
+def test_a_github_outage_is_reported_instead_of_guessing(
+    services: FakeServices, capsys: pytest.CaptureFixture[str], lookup: str, error: Exception
+) -> None:
     services.ticket("bug", {"main": "completed"}, (1,))
     services.pulls = {"1": (True, "main", "ahead")}
 
     def broken(url: str, headers: dict[str, str], body: dict[str, Any] | None) -> dict[str, Any]:
         if lookup in url:
-            raise _http_error(url, 502)
+            raise error
         return services(url, headers, body)
 
     assert versions_script.main(_ENV, broken) == 1
     assert "1.117" not in services.states_of("bug")
+    assert "Unexpected" not in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("state", ["triage", "backlog", "unstarted"])
@@ -362,14 +366,17 @@ def test_a_ticket_without_an_owner_or_cycle_is_updated(services: FakeServices) -
     assert (services.issues[-1]["assignee"], services.issues[-1]["cycle"]) == (None, None)
 
 
+@pytest.mark.parametrize("cut_short", [False, True])
 def test_one_ticket_linear_rejects_does_not_hold_up_the_others(
-    services: FakeServices, capsys: pytest.CaptureFixture[str]
+    services: FakeServices, capsys: pytest.CaptureFixture[str], cut_short: bool
 ) -> None:
     for name in ("bad", "good"):
         services.ticket(name, {"main": "started", "1.113": "unstarted"})
 
     def rejects_one(url: str, headers: dict[str, str], body: dict[str, Any] | None) -> dict[str, Any]:
         if body is not None and (body["variables"].get("input") or {}).get("parentId") == "bad":
+            if cut_short:
+                raise IncompleteRead(b"")
             return {"data": {"issueCreate": {"success": False}}}
         return services(url, headers, body)
 
