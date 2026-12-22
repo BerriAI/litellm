@@ -24,6 +24,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm.litellm_core_utils.batch_utils import is_batch_retrieve_call_type
+from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.db.spend_log_tool_index import logged_full_tool_names, response_tool_call_names
 from litellm.types.interactions import InteractionsAPIResponse
@@ -289,7 +290,7 @@ def _litellm_params_for_event(
         "litellm_metadata": _metadata_for_event(litellm_metadata, budget_reservation),
         "proxy_server_request": litellm_params.get("proxy_server_request") if store_bodies else None,
         "preset_cache_key": cache_key,
-        "no-log": litellm_params.get("no-log"),
+        "no-log": True if is_redacted_no_log_call(litellm_params) else litellm_params.get("no-log"),
     }
     return projected
 

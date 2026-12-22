@@ -126,6 +126,34 @@ def test_event_carries_bodies_when_spend_logs_store_them():
     assert decoded["litellm_params"]["proxy_server_request"]["body"]["messages"][0]["content"] == _BIG_PROMPT
 
 
+@pytest.mark.parametrize(
+    ("no_log_mode", "params_no_log", "client_body", "no_log"),
+    [
+        ("redact", False, {"no-log": True}, True),
+        ("skip", True, {"no-log": True}, True),
+        ("redact", False, {}, False),
+    ],
+    ids=["no-log-in-redact-mode", "no-log", "plain-in-redact-mode"],
+)
+def test_the_collector_row_of_a_no_log_request_is_built_as_no_log_without_its_request_body(
+    monkeypatch: pytest.MonkeyPatch, no_log_mode: str, params_no_log: bool, client_body: dict, no_log: bool
+):
+    from litellm.proxy.spend_tracking.spend_tracking_utils import is_no_log_call
+
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
+    kwargs: Final = _success_kwargs()
+    kwargs["litellm_params"] = {
+        **kwargs["litellm_params"],
+        "no-log": params_no_log,
+        "proxy_server_request": {"body": client_body},
+    }
+
+    event: Final = decode_spend_event(_build(kwargs, _response()))
+
+    assert not isinstance(event, SpendEventDecodeError)
+    assert is_no_log_call({"litellm_params": event.litellm_params}) is no_log
+
+
 def test_round_trip_preserves_identity_usage_reservation_and_tools():
     line: Final = _build(_success_kwargs(), _response(tool_name="get_weather"))
     event: Final = decode_spend_event(line)
