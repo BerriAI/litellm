@@ -9690,11 +9690,12 @@ async def test_stream_keeps_provider_fields_of_the_upstream_usage_chunk_on_the_f
     wrapper: Final = CustomStreamWrapper(
         completion_stream=iter(
             (
-                chunk([{"index": 0, "delta": {"role": "assistant", "content": "Red"}}]),
-                chunk([{"index": 0, "delta": {}, "finish_reason": "stop"}]),
+                chunk([{"index": 0, "delta": {"role": "assistant", "content": "Red"}}], service_tier="priority"),
+                chunk([{"index": 0, "delta": {}, "finish_reason": "stop"}], service_tier="priority"),
                 chunk(
                     [],
                     usage={"prompt_tokens": 31, "completion_tokens": 5, "total_tokens": 36},
+                    service_tier="default",
                     impact=_GREENPT_IMPACT,
                     model_dump="shadows a method",
                     _hidden_params={"response_cost": 0},
@@ -9718,6 +9719,7 @@ async def test_stream_keeps_provider_fields_of_the_upstream_usage_chunk_on_the_f
             "id": "c1",
             "object": "chat.completion.chunk",
             "choices": [],
+            "service_tier": "priority",
             "impact": _GREENPT_IMPACT,
             "provider_note": "sent after the usage chunk",
         }

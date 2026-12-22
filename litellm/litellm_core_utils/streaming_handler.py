@@ -213,6 +213,12 @@ def _provider_attributes(original_chunk: BaseModel) -> Mapping[str, object]:
     )
 
 
+def _apply_provider_fields_litellm_left_unset(response: ModelResponseStream, fields: Mapping[str, object]) -> None:
+    _apply_provider_fields(
+        response, {key: value for key, value in fields.items() if getattr(response, key, None) is None}
+    )
+
+
 def _entry_len(entries: Mapping[str, object], key: str) -> int:
     value: Final = entries[key]
     if isinstance(value, Sized):
@@ -3109,7 +3115,7 @@ class CustomStreamWrapper:
 
                 if self.sent_stream_usage is False and self.send_stream_usage is True:
                     self.sent_stream_usage = True
-                    _apply_provider_fields(response, self._usage_chunk_attributes)
+                    _apply_provider_fields_litellm_left_unset(response, self._usage_chunk_attributes)
                     return response
                 self.close()
                 raise  # Re-raise StopIteration
@@ -3334,7 +3340,7 @@ class CustomStreamWrapper:
 
             if self.sent_stream_usage is False and self.send_stream_usage is True:
                 self.sent_stream_usage = True
-                _apply_provider_fields(response, self._usage_chunk_attributes)
+                _apply_provider_fields_litellm_left_unset(response, self._usage_chunk_attributes)
                 return response
 
             _deferred_cb: Final = getattr(
