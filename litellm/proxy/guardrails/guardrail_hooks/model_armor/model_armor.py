@@ -25,6 +25,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
+from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import (
     get_metadata_variable_name_from_kwargs,
     get_or_create_metadata_bucket,
@@ -34,6 +35,11 @@ from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     get_async_httpx_client,
     httpxSpecialProvider,
+)
+from litellm.llms.gemini.google_genai.guardrail_translation.handler import (
+    generate_content_request_text_slots,
+    generate_content_stream_text,
+    rewrite_generate_content_text,
 )
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.proxy._types import UserAPIKeyAuth
@@ -68,7 +74,6 @@ from litellm.types.utils import (
     GuardrailStatus,
     LLMResponseTypes,
     ModelResponse,
-    ModelResponseStream,
     StandardLoggingGuardrailInformation,
     TextCompletionResponse,
 )
@@ -178,6 +183,7 @@ class _StreamSurface(Enum):
     CHAT_COMPLETIONS = auto()
     ANTHROPIC_MESSAGES = auto()
     RESPONSES = auto()
+    GEMINI = auto()
     OPAQUE_SSE = auto()
 
 
@@ -188,6 +194,10 @@ class ModelArmorAPIError(Exception):
     def __init__(self, detail: str):
         super().__init__(detail)
         self.detail = detail
+
+
+class ModelArmorGeminiBlock(HTTPException):
+    pass
 
 
 _SCANNED_CONTENT_KEYS: Final = frozenset({"text", "sanitizedText", "findings", "maliciousUriMatchedItems"})
@@ -328,9 +338,47 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             return _redact_scanned_content(armor_response)
         return armor_response
 
-    def _raise_if_fail_closed(self, e: ModelArmorAPIError) -> None:
+    def _gemini_block(self, message: str, armor_response: _ModelArmorResponse) -> HTTPException:
+        return ModelArmorGeminiBlock(status_code=400, detail=self._build_block_error_detail(message, armor_response))
+
+    def _gemini_text_rewrite(
+        self,
+        texts: Sequence[str],
+        content: str,
+        armor_response: _ModelArmorResponse,
+    ) -> tuple[str, ...] | None:
+        message: Final = "Content blocked by Model Armor"
+        if self._should_block_content(armor_response, allow_sanitization=self.mask_request_content):
+            raise self._gemini_block(message, armor_response)
+        if not self.mask_request_content:
+            return None
+        sanitized: Final = self._get_sanitized_content(armor_response)
+        if not sanitized or sanitized == content:
+            if self._has_deidentify_match(armor_response):
+                raise self._gemini_block(message, armor_response)
+            return None
+        if len(texts) == 1:
+            return (sanitized,)
+        rewrites: Final = _redaction_by_text(texts, sanitized)
+        if rewrites is None or "\n".join(rewrites[text] for text in texts) != sanitized:
+            raise self._gemini_block(message, armor_response)
+        return tuple(rewrites[text] for text in texts)
+
+    def _raise_if_fail_closed(self, e: Exception) -> None:
         if self.optional_params.get("fail_on_error", True):
             raise e from None
+
+    async def _scan_gemini_prompt_text(self, content: str, data: Mapping[str, object]) -> _ModelArmorResponse | None:
+        try:
+            return await self.make_model_armor_request(content=content, source="user_prompt", request_data=data)
+        except ModelArmorAPIError as error:
+            self._raise_if_fail_closed(error)
+        except HTTPException:
+            raise
+        except Exception as error:  # noqa: BLE001  # Match pre-call fail policy for authentication, transport, and decoding errors without logging secrets.
+            verbose_proxy_logger.error("Model Armor Gemini scan error: %s", type(error).__name__)
+            self._raise_if_fail_closed(error)
+        return None
 
     def update_in_memory_litellm_params(self, litellm_params: LitellmParams) -> None:
         super().update_in_memory_litellm_params(litellm_params)
@@ -794,6 +842,10 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         if self.should_run_guardrail(data=data, event_type=event_type) is not True:
             return data
 
+        if call_type == CallTypes.agenerate_content_stream.value:
+            await self._scan_gemini_prompt(data)  # pyright: ignore[reportUnknownArgumentType]  # legacy pre-call request dict
+            return data  # pyright: ignore[reportUnknownVariableType]  # preserve the legacy request object
+
         messages: Final = data.get("messages")
         if not messages:
             verbose_proxy_logger.warning("Model Armor: not running guardrail. No messages in data")
@@ -872,6 +924,32 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 raise
 
         return data
+
+    async def _scan_gemini_prompt(
+        self,
+        data: dict[str, object],  # mutable-ok: rewrite the native request and its guardrail metadata in place
+    ) -> None:
+        from litellm.proxy.common_utils.callback_utils import add_guardrail_to_applied_guardrails_header
+
+        slots: Final = generate_content_request_text_slots(data)
+        texts: Final = tuple(slot.text for slot in slots)
+        content: Final = "\n".join(texts)
+        if not content.strip():
+            return
+        armor_response: Final = await self._scan_gemini_prompt_text(content, data)
+        if armor_response is None:
+            return
+        _, metadata = get_or_create_metadata_bucket(data)  # pyright: ignore[reportUnknownVariableType]  # legacy metadata bucket
+        metadata["_model_armor_response"] = self._build_logging_response(armor_response)
+        add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
+        try:
+            rewrites: Final = self._gemini_text_rewrite(texts, content, armor_response)
+            if rewrites is not None:
+                rewrite_generate_content_text(slots, rewrites, self.guardrail_name)
+        except HTTPException:
+            metadata["_model_armor_status"] = "blocked"
+            raise
+        metadata["_model_armor_status"] = "success"
 
     @log_guardrail_information
     async def async_moderation_hook(
@@ -1261,7 +1339,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
     @staticmethod
     def _unsanitized_stream(
         all_chunks: Sequence[object],
-        assembled_response: ModelResponse | TextCompletionResponse | ResponsesAPIResponse,
+        assembled_response: ModelResponse | TextCompletionResponse | ResponsesAPIResponse | str,
         surface: _StreamSurface,
     ) -> Sequence[object]:
         if surface is _StreamSurface.ANTHROPIC_MESSAGES and isinstance(assembled_response, ModelResponse):
@@ -1290,6 +1368,10 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
     def _stream_error_items(self, exc: HTTPException, *, surface: _StreamSurface) -> Sequence[object]:
         """Frame a guardrail failure as terminal stream items in this endpoint's wire format."""
         payload: Final = self._error_payload(exc)
+        if surface is _StreamSurface.GEMINI:
+            status: Final = "INVALID_ARGUMENT" if exc.status_code == 400 else "INTERNAL"
+            gemini_error: Final = {"message": payload["message"], "code": exc.status_code, "status": status}
+            return (f"data: {json.dumps({'error': gemini_error})}\n\n",)
         if surface is _StreamSurface.ANTHROPIC_MESSAGES:
             return anthropic_sse_error_frames(str(payload.get("message", "")))
         if surface is _StreamSurface.RESPONSES and (responses_items := self._build_responses_error_items(exc)):
@@ -1303,14 +1385,18 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         user_api_key_dict: UserAPIKeyAuth,
         response: AsyncIterable[object],
         request_data: dict[str, object],
-    ) -> AsyncGenerator[ModelResponseStream, None]:
+    ) -> AsyncGenerator[object, None]:
         """Process streaming response chunks."""
-        async with contextlib.aclosing(self._moderated_stream(response, request_data)) as moderated:
+        route: Final = user_api_key_dict.request_route
+        is_gemini: Final = bool(route and CallTypes.agenerate_content_stream in (get_call_types_for_route(route) or ()))
+        async with contextlib.aclosing(
+            self._moderated_stream(response, request_data, is_gemini=is_gemini)
+        ) as moderated:
             async for moderated_item in moderated:
                 yield moderated_item
 
     async def _moderated_stream(
-        self, response: AsyncIterable[object], request_data: dict[str, object]
+        self, response: AsyncIterable[object], request_data: dict[str, object], *, is_gemini: bool = False
     ) -> AsyncGenerator[object, None]:
         from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
         from litellm.proxy.common_utils.callback_utils import (
@@ -1329,10 +1415,16 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 yield chunk
             return
 
-        surface: Final = self._classify_stream(all_chunks)
+        surface: Final = (
+            _StreamSurface.GEMINI if is_gemini and is_raw_sse_stream(all_chunks) else self._classify_stream(all_chunks)
+        )
 
         # Build complete response
-        assembled_response: Final = self._assemble_stream(all_chunks, surface)
+        assembled_response: Final = (
+            generate_content_stream_text(all_chunks)
+            if surface is _StreamSurface.GEMINI
+            else self._assemble_stream(all_chunks, surface)
+        )
 
         if assembled_response is None:
             if not self.optional_params.get("fail_on_error", True):
@@ -1357,11 +1449,15 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             return
 
         # Extract content
-        content: Final = self._streaming_content_to_scan(
-            assembled_response=assembled_response, all_chunks=all_chunks, surface=surface
+        content: Final = (
+            assembled_response
+            if isinstance(assembled_response, str)
+            else self._streaming_content_to_scan(
+                assembled_response=assembled_response, all_chunks=all_chunks, surface=surface
+            )
         )
 
-        if not content:
+        if not content or (surface is _StreamSurface.GEMINI and not content.strip()):
             verbose_proxy_logger.debug("Model Armor: No text content in streaming response, skipping guardrail")
             for chunk in self._unsanitized_stream(all_chunks, assembled_response, surface):
                 yield chunk
