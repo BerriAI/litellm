@@ -13,7 +13,7 @@ use litellm_router_core::{Reached, registry::DeploymentFilter};
 use serde_json::{Map, Value};
 
 use super::{
-    Admit, Reason, Refused,
+    Admit, Reason, Refused, elsewhere,
     fields::{IsSet, other, unknown},
 };
 
@@ -42,7 +42,8 @@ const HONORED_EXTRA_PARAMS: [&str; 4] = [
 /// models a caller other than the master key may call, and `max_input_tokens` is the context
 /// window the pre-call checks hold a prompt to. `db_model` only marks a model the database stores,
 /// and `blocked`, which boot copies from its row, is honored while it is `false`. `base_model`
-/// names the model whose prices and context window the deployment takes.
+/// names the model whose prices and context window the deployment takes. The keys no call reads
+/// are [`elsewhere::model_info`].
 const HONORED_MODEL_INFO: [&str; 6] = [
     "id",
     "access_groups",
@@ -337,7 +338,7 @@ fn deployment(model: &Model) -> Vec<Box<str>> {
                     && value
                         .as_str()
                         .is_some_and(|mode| SERVED_MODES.contains(&mode));
-                (!off && !served_mode).then_some(key)
+                (!off && !served_mode && !elsewhere::model_info(key)).then_some(key)
             }),
             &HONORED_MODEL_INFO,
         ))

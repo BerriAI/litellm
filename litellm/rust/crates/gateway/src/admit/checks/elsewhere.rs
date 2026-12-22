@@ -190,3 +190,32 @@ pub(super) fn litellm(key: &str) -> bool {
         .iter()
         .any(|keys| keys.contains(&key))
 }
+
+/// What the model list, the model hub and the admin UI show of a deployment, who wrote it and
+/// when, and how `/health` probes it.
+const MODEL_INFO: &[&str] = &[
+    "access_via_team_ids",
+    "created_at",
+    "created_by",
+    "description",
+    "direct_access",
+    "disable_background_health_check",
+    "discoverable",
+    "display_name",
+    "health_check_max_tokens",
+    "health_check_max_tokens_non_reasoning",
+    "health_check_max_tokens_reasoning",
+    "health_check_model",
+    "health_check_params",
+    "health_check_reasoning_effort",
+    "health_check_supports_max_tokens",
+    "health_check_timeout",
+    "health_check_voice",
+    "updated_at",
+    "updated_by",
+];
+
+/// Whether `model_list.model_info.<key>` is read only where no Rust route goes.
+pub(super) fn model_info(key: &str) -> bool {
+    MODEL_INFO.contains(&key)
+}
