@@ -1162,6 +1162,22 @@ class TestContentFilterGuardrail:
         assert max(scanned_lengths) <= window_bound
 
     @pytest.mark.asyncio
+    async def test_streaming_hook_remembers_an_exception_that_starts_at_the_cut(self):
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-streaming-exception-at-cut",
+            categories=[{"category": "harmful_self_harm", "enabled": True, "action": "BLOCK"}],
+            event_hook=GuardrailEventHooks.post_call,
+        )
+        context: Final = CONTENT_FILTER_STREAMING_SCAN_CONTEXT_CHARS
+        lead: Final = "x" * context + " "
+        first: Final = (lead + "mental health. ").ljust(2 * context + 1, "y")
+        chunks: Final = [first, "z" * (context + 1), " Someone said they want to die."]
+
+        streamed: Final = await self._collect_streamed_text(guardrail, chunks, {})
+
+        assert streamed == "".join(chunks)
+
+    @pytest.mark.asyncio
     async def test_streaming_hook_retries_refused_cut_once_per_context_length(self):
         """
         A single URL that keeps growing crosses every proposed cut, so no cut is

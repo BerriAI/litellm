@@ -343,7 +343,7 @@ def _contains_exception_phrase(phrase: str, text: str) -> bool:
 
 def _exception_starts_before(phrase: str, text: str, cut: int, from_stream_start: bool) -> bool:
     return phrase in text and any(
-        found.start() < cut and (found.start() > 0 or from_stream_start)
+        found.start() <= cut and (found.start() > 0 or from_stream_start)
         for found in re.finditer(_exception_pattern(phrase), text)
     )
 
