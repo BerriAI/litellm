@@ -9691,6 +9691,7 @@ async def test_stream_keeps_provider_fields_of_the_upstream_usage_chunk_on_the_f
         completion_stream=iter(
             (
                 chunk([{"index": 0, "delta": {"role": "assistant", "content": "Red"}}], service_tier="priority"),
+                chunk([], heartbeat="sent between the choices"),
                 chunk([{"index": 0, "delta": {}, "finish_reason": "stop"}], service_tier="priority"),
                 chunk(
                     [],
@@ -9721,7 +9722,6 @@ async def test_stream_keeps_provider_fields_of_the_upstream_usage_chunk_on_the_f
             "choices": [],
             "service_tier": "priority",
             "impact": _GREENPT_IMPACT,
-            "provider_note": "sent after the usage chunk",
         }
     ], usage_frames
     assert chunks[-1].hidden_params.get("response_cost") != 0

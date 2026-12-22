@@ -2375,7 +2375,11 @@ class CustomStreamWrapper:
                     if isinstance(original_chunk, BaseModel):
                         if not self.sent_first_chunk:
                             self._hold_attributes_before_first_choice(original_chunk)
-                        elif self.send_stream_usage is True:
+                        elif (
+                            self.send_stream_usage is True
+                            and isinstance(original_chunk, ChatCompletionChunk)
+                            and original_chunk.usage is not None
+                        ):
                             self._usage_chunk_attributes = MappingProxyType(
                                 {**self._usage_chunk_attributes, **_provider_attributes(original_chunk)}
                             )
