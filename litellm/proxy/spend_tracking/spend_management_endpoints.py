@@ -59,6 +59,10 @@ from litellm.proxy.common_utils.client_disconnect import stops_when_client_disco
 from litellm.proxy.common_utils.openai_error_payload import error_status_code, openai_error_param, openai_error_type
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
+from litellm.proxy.spend_tracking.experimental_cost_features import (
+    SPEND_RECONCILIATION_DISABLED_DETAIL,
+    spend_reconciliation_flag_enabled,
+)
 from litellm.proxy.spend_tracking.session_page import (
     AGENT_CALL_TYPE_SQL,
     MCP_CALL_TYPES_SQL,
@@ -67,9 +71,7 @@ from litellm.proxy.spend_tracking.session_page import (
     read_session_page,
 )
 from litellm.proxy.spend_tracking.spend_capture_rate import (
-    AzureBillingScope,
     BedrockBillingScope,
-    GcpBillingScope,
     ProviderBillingCredentialMissing,
     ProviderBillingRequestFailed,
     capture_rate_report,
@@ -1304,9 +1306,8 @@ async def get_spend_capture_rate(
                 "Provider whose bill to compare against. openai needs OPENAI_ADMIN_KEY and anthropic needs "
                 "ANTHROPIC_ADMIN_KEY set on the proxy, anthropic scoped by "
                 "spend_capture_rate_check.anthropic_workspace_ids; bedrock reads "
-                "AWS Cost Explorer with the proxy's AWS credentials and azure reads Azure Cost Management with the "
-                "proxy's Azure identity and vertex_ai reads the Cloud Billing BigQuery export with the proxy's Google "
-                "credentials, all three scoped by general_settings.spend_capture_rate_check"
+                "AWS Cost Explorer with the proxy's AWS credentials, scoped by "
+                "general_settings.spend_capture_rate_check"
             )
         ),
     ] = "openai",
@@ -1343,6 +1344,8 @@ async def get_spend_capture_rate(
 
     if not is_admin_view_safe(user_api_key_dict):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only proxy admins can read the capture rate")
+    if not spend_reconciliation_flag_enabled():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=SPEND_RECONCILIATION_DISABLED_DETAIL)
     if prisma_client is None:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=CommonProxyErrors.db_not_connected_error.value
@@ -1368,12 +1371,6 @@ async def get_spend_capture_rate(
         anthropic_workspace_ids=configured.anthropic_workspace_ids,
         bedrock_scope=BedrockBillingScope(
             configured.bedrock_cost_explorer_services, configured.bedrock_linked_account_ids
-        ),
-        azure_scope=AzureBillingScope(configured.azure_cost_management_scopes, configured.azure_cost_service_names),
-        gcp_scope=GcpBillingScope(
-            configured.gcp_billing_export_table,
-            configured.gcp_billing_service_names,
-            configured.gcp_billing_project_ids,
         ),
         use_stored_bill=True,
     )

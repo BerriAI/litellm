@@ -17,8 +17,9 @@ from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
 from fastapi.testclient import TestClient
 
+import litellm
 from litellm._uuid import uuid
-from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.models.credentials import CredentialItem
 from litellm.models.organization import LiteLLM_OrganizationTable
 from litellm.models.project import LiteLLM_ProjectTable
@@ -4176,6 +4177,129 @@ async def test_saving_the_model_info_page_does_not_pin_the_limits_discovered_fro
         "tpm": 5,
         "max_output_tokens": 4096,
         "max_input_tokens": None,
+    }
+
+
+_CONTEXT_LENGTH_BY_HOST: Final = MappingProxyType({"own.test": 32768, "default.test": 2048, "huggingface.co": 4096})
+
+
+@pytest.fixture
+def provider_lookups(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[httpx.Request]]:
+    received: Final[list[httpx.Request]] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        received.append(request)
+        limit: Final = _CONTEXT_LENGTH_BY_HOST[request.url.host]
+        return httpx.Response(200, json={"max_input_tokens": limit, "max_position_embeddings": limit, "model_info": {}})
+
+    monkeypatch.setenv("OLLAMA_API_BASE", "http://default.test")
+    monkeypatch.setenv("LEMONADE_API_BASE", "http://default.test")
+    with httpx.Client(transport=httpx.MockTransport(answer)) as client:
+        monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=client))
+        yield received
+
+
+@pytest.mark.parametrize("provider", ["ollama", "ollama_chat", "lemonade", "huggingface"])
+def test_storing_a_model_info_price_never_asks_a_provider_server_about_the_model(
+    provider: str, provider_lookups: list[httpx.Request]
+):
+    model: Final = f"{provider}/unlisted-{uuid.uuid4().hex}"
+    db_model: Final = Deployment(
+        model_name="mine",
+        litellm_params=LiteLLM_Params(model=model, api_base="http://own.test"),
+        model_info=ModelInfo(id="m1"),
+    )
+
+    result: Final = update_db_model(
+        db_model=db_model,
+        updated_patch=updateDeployment(
+            model_info=ModelInfo.model_validate({"id": "m1", "input_cost_per_token": 0.0, "output_cost_per_token": 0.5})
+        ),
+    )
+
+    assert [str(request.url) for request in provider_lookups] == []
+    stored: Final = json.loads(result["model_info"])
+    assert (stored.get("input_cost_per_token"), stored.get("output_cost_per_token")) == (0.0, 0.5)
+    litellm.get_model_info(model)
+    assert provider_lookups, "the recorder must see a lookup that does reach the provider"
+
+
+@pytest.mark.parametrize("routed", [True, False], ids=["live-router", "stored-row"])
+@pytest.mark.parametrize(
+    ("provider", "limit", "host", "authorization"),
+    [
+        ("lemonade", "max_input_tokens", "own.test", "Bearer own-server-key"),
+        ("huggingface", "max_tokens", "huggingface.co", None),
+    ],
+)
+def test_model_info_page_shows_and_does_not_pin_limits_read_from_the_provider(
+    provider: str,
+    limit: str,
+    host: str,
+    authorization: str | None,
+    routed: bool,
+    provider_lookups: list[httpx.Request],
+):
+    from litellm.proxy.proxy_server import _enrich_model_info_with_litellm_data
+
+    deployment: Final = MappingProxyType(
+        {
+            "model_name": "local",
+            "litellm_params": {
+                "model": f"{provider}/unlisted-{uuid.uuid4().hex}",
+                "api_base": "http://own.test",
+                "api_key": "own-server-key",
+            },
+            "model_info": {"id": "m1"},
+        }
+    )
+    router: Final = Router(model_list=[json.loads(json.dumps(dict(deployment)))])
+    shown: Final = _enrich_model_info_with_litellm_data(json.loads(json.dumps(dict(deployment))), llm_router=router)[
+        "model_info"
+    ]
+    assert isinstance(shown, dict) and shown[limit] == _CONTEXT_LENGTH_BY_HOST[host], shown
+
+    result: Final = update_db_model(
+        db_model=Deployment.model_validate(dict(deployment)),
+        updated_patch=updateDeployment(model_info=ModelInfo.model_validate({**shown, "tpm": 5})),
+        llm_router=router if routed else None,
+    )
+
+    stored: Final = json.loads(result["model_info"])
+    assert (stored.get("tpm"), stored.get(limit)) == (5, None)
+    assert {(request.url.host, request.headers.get("authorization")) for request in provider_lookups} == {
+        (host, authorization)
+    }
+
+
+def test_model_info_page_reads_lemonade_limits_from_the_server_a_named_credential_holds(
+    provider_lookups: list[httpx.Request], monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy.proxy_server import _enrich_model_info_with_litellm_data
+    from litellm.types.utils import CredentialItem
+
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="own-server",
+                credential_values={"api_base": "http://own.test", "api_key": "own-server-key"},
+                credential_info={},
+            )
+        ],
+    )
+    deployment: Final = {
+        "model_name": "local",
+        "litellm_params": {"model": f"lemonade/unlisted-{uuid.uuid4().hex}", "litellm_credential_name": "own-server"},
+        "model_info": {"id": "m1"},
+    }
+
+    shown: Final = _enrich_model_info_with_litellm_data(deployment)["model_info"]
+
+    assert isinstance(shown, dict) and shown["max_input_tokens"] == _CONTEXT_LENGTH_BY_HOST["own.test"], shown
+    assert {(request.url.host, request.headers.get("authorization")) for request in provider_lookups} == {
+        ("own.test", "Bearer own-server-key")
     }
 
 
