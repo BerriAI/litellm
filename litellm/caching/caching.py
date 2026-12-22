@@ -46,6 +46,7 @@ from litellm.litellm_core_utils.model_param_helper import (
     embeds_thought_signature_in_tool_call_id,
     peek_reasoning_summary_aliases,
 )
+from litellm.litellm_core_utils.per_call_pricing import unmarked_model_info
 from litellm.llms.base_llm.embedding.transformation import extra_body_for_inputs, has_request_items
 from litellm.types.caching import *
 from litellm.types.caching import CallerMessageCount
@@ -65,6 +66,7 @@ from .redis_semantic_cache import RedisSemanticCache
 from .s3_cache import S3Cache
 
 RESPONSE_CACHE_TARGET: Final = "llm_response"
+_SHARED_DEFAULT_CALL_TYPES: Final = list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES)
 _IN_MEMORY_TIER_CACHE_TYPES: Final = (LiteLLMCacheType.LOCAL, LiteLLMCacheType.REDIS)
 _REQUEST_TTL_TYPES: Final = (int, float, str)
 _ALWAYS_KEYED_PROVIDER_PARAMS: Final = frozenset(
@@ -511,7 +513,7 @@ class Cache:
         default_in_memory_ttl: float | None = None,
         default_in_redis_ttl: float | None = None,
         similarity_threshold: float | None = None,
-        supported_call_types: list[CachingSupportedCallTypes] | None = list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES),
+        supported_call_types: list[CachingSupportedCallTypes] | None = _SHARED_DEFAULT_CALL_TYPES,
         # s3 Bucket, boto3 configuration
         azure_account_url: str | None = None,
         azure_blob_container: str | None = None,
@@ -721,10 +723,15 @@ class Cache:
             litellm.logging_callback_manager.add_litellm_success_callback("cache")
         if "cache" not in litellm._async_success_callback:
             litellm.logging_callback_manager.add_litellm_async_success_callback("cache")
+        own_call_types: Final = (
+            list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES)
+            if supported_call_types is _SHARED_DEFAULT_CALL_TYPES
+            else supported_call_types
+        )
         self.supported_call_types = (
-            supported_call_types
-            if supported_call_types is None or not excluded_call_types
-            else [call_type for call_type in supported_call_types if call_type not in excluded_call_types]
+            own_call_types
+            if own_call_types is None or not excluded_call_types
+            else [call_type for call_type in own_call_types if call_type not in excluded_call_types]
         )
         self.type = type
         self.namespace = namespace
@@ -940,7 +947,7 @@ class Cache:
             ),
         )
         metadata, litellm_metadata, params_metadata, params_litellm_metadata = metadata_sources
-        call_model_info: Final[object] = kwargs.get("model_info")
+        call_model_info: Final[object] = unmarked_model_info(kwargs.get("model_info"))
         routed_source: Final = next(
             (
                 source
@@ -1564,7 +1571,7 @@ def enable_cache(
     host: str | None = None,
     port: str | None = None,
     password: str | None = None,
-    supported_call_types: list[CachingSupportedCallTypes] | None = list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES),
+    supported_call_types: list[CachingSupportedCallTypes] | None = _SHARED_DEFAULT_CALL_TYPES,
     excluded_call_types: Sequence[CachingSupportedCallTypes] | None = None,
     **kwargs,
 ):
@@ -1614,7 +1621,7 @@ def update_cache(
     host: str | None = None,
     port: str | None = None,
     password: str | None = None,
-    supported_call_types: list[CachingSupportedCallTypes] | None = list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES),
+    supported_call_types: list[CachingSupportedCallTypes] | None = _SHARED_DEFAULT_CALL_TYPES,
     excluded_call_types: Sequence[CachingSupportedCallTypes] | None = None,
     **kwargs,
 ):

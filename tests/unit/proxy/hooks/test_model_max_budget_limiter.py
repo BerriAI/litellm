@@ -720,8 +720,9 @@ async def test_latest_alias_is_blocked_by_either_model_budget(scope: str, prefix
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", ("anthropic/claude-opus-5-5", "anthropic/unknown-model"))
-async def test_latest_alias_budget_does_not_govern_other_requests(model: str) -> None:
+@pytest.mark.parametrize("model_template", ("anthropic/{target}", "anthropic/unknown-model"))
+async def test_latest_alias_budget_does_not_govern_other_requests(model_template: str) -> None:
+    model: Final = model_template.format(target=get_model_latest_aliases()["anthropic"]["claude-opus-latest"])
     limiter: Final = _family_limiter()
     budget: Final = {"anthropic/claude-opus-latest": {"max_budget": 0, "budget_duration": "1d"}}
     assert await limiter.is_key_within_model_budget(_key(budget), model)
@@ -731,18 +732,21 @@ async def test_latest_alias_budget_does_not_govern_other_requests(model: str) ->
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scope", (Litellm_EntityType.KEY, Litellm_EntityType.TEAM))
 @pytest.mark.parametrize(
-    "entries",
+    "entry_templates",
     (
-        ("anthropic/claude-opus-latest", "claude-opus-5-5"),
+        ("anthropic/claude-opus-latest", "{target}"),
         ("claude-opus*",),
-        ("anthropic/claude-opus-5-5",),
-        ("claude-opus-5-5",),
+        ("anthropic/{target}",),
+        ("{target}",),
     ),
 )
-@pytest.mark.parametrize("requested", ("anthropic/claude-opus-latest", "anthropic/claude-opus-5-5"))
+@pytest.mark.parametrize("requested_template", ("anthropic/claude-opus-latest", "anthropic/{target}"))
 async def test_latest_alias_spend_charges_each_governing_counter_once(
-    scope: Litellm_EntityType, entries: tuple[str, ...], requested: str
+    scope: Litellm_EntityType, entry_templates: tuple[str, ...], requested_template: str
 ) -> None:
+    target: Final = get_model_latest_aliases()["anthropic"]["claude-opus-latest"]
+    entries: Final = tuple(template.format(target=target) for template in entry_templates)
+    requested: Final = requested_template.format(target=target)
     budget: Final = {entry: FAMILY_CAP for entry in entries}
     cache: Final = DualCache()
     limiter: Final = _family_limiter(dual_cache=cache)
@@ -751,7 +755,7 @@ async def test_latest_alias_spend_charges_each_governing_counter_once(
         {
             "call_type": "acompletion",
             "standard_logging_object": {
-                "model": "claude-opus-5-5",
+                "model": target,
                 "model_group": requested,
                 "response_cost": CHAT_COST,
                 "metadata": {"user_api_key_hash": KEY_HASH, "user_api_key_team_id": TEAM_ID},
