@@ -874,6 +874,37 @@ async def test_disabled_users_past_the_per_run_limit_are_deactivated_on_the_next
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("rust_auth_stores")
+async def test_user_skipped_for_a_shared_identity_does_not_keep_later_users_from_being_deactivated(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from litellm.proxy.common_utils import ldap_sync
+
+    monkeypatch.setattr(ldap_sync, "DEACTIVATIONS_PER_RUN", 1)
+    prisma: Final = _disabled_alice_prisma(monkeypatch)
+    bob_dn: Final = "uid=bob,ou=people,dc=example,dc=org"
+    alice: Final = entry(ALICE, mail=["alice@example.com"], objectClass=["person"])
+    bob: Final = entry(bob_dn, mail=["bob@example.com"], objectClass=["person"])
+    rehired: Final = entry("uid=alice2,ou=people,dc=example,dc=org", mail=["alice@example.com"], objectClass=["person"])
+    connection: Final = Connection(
+        [group(TEAM, member=[ALICE, bob_dn])],
+        {ALICE: [alice], bob_dn: [bob]},
+        disabled=[alice, bob],
+        enabled=[rehired],
+    )
+    job: Final = job_for(prisma, connection, DEPROVISIONING)
+    users: Final = prisma.writer_db.litellm_usertable.rows
+    disabled: Final = frozenset({"alice@example.com", "bob@example.com"})
+    await job.deprovision_disabled(disabled, DEPROVISIONING, asyncio.get_running_loop().time() + 60)
+    assert [users[user_id].model_dump().get("metadata") for user_id in ("alice", "bob")] == [None, None]
+    await job.deprovision_disabled(disabled, DEPROVISIONING, asyncio.get_running_loop().time() + 60)
+    assert [users[user_id].model_dump().get("metadata") for user_id in ("alice", "bob")] == [
+        None,
+        {"scim_active": False},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("rust_auth_stores")
 async def test_failed_disabled_user_search_still_syncs_team_rosters(monkeypatch: pytest.MonkeyPatch):
     prisma: Final = _disabled_alice_prisma(monkeypatch, _user("carol", TEAM))
     prisma.writer_db.litellm_teamtable.rows[TEAM].members_with_roles.append(_member("carol"))

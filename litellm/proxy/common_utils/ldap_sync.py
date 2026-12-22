@@ -153,6 +153,9 @@ class LDAPSync:
         self.proxy_logging_obj = proxy_logging_obj
         self.teams = TeamRepository(prisma_client, use_writer=True)
         self.users = UserRepository(prisma_client, use_writer=True)
+        # The run in which each still-active user last shared its identity with an enabled directory account.
+        self.shared_last_seen: Mapping[str, int] = {}
+        self.deprovision_runs = 0
 
     async def sync_group(self, group: DirectoryGroup, deadline: float) -> None:
         member_ids: Final = await resolve_user_ids(self.users, group, self.settings)
@@ -267,7 +270,10 @@ class LDAPSync:
                 len(unambiguous),
                 DEACTIVATIONS_PER_RUN,
             )
-        candidates: Final = unambiguous[:DEACTIVATIONS_PER_RUN]
+        # Users skipped for a shared identity go to the back, so they cannot keep later users out of every run.
+        candidates: Final = sorted(unambiguous, key=lambda pair: self.shared_last_seen.get(pair[1].user_id, 0))[
+            :DEACTIVATIONS_PER_RUN
+        ]
         if not candidates:
             return
         shared: Final = await self._read(
@@ -277,6 +283,12 @@ class LDAPSync:
         )
         if shared is None:
             return
+        self.deprovision_runs += 1
+        still_pending: Final = frozenset(user.user_id for _, user in unambiguous)
+        self.shared_last_seen = {
+            **{user_id: run for user_id, run in self.shared_last_seen.items() if user_id in still_pending},
+            **{user.user_id: self.deprovision_runs for identity, user in candidates if identity in shared},
+        }
         for identity, user in candidates:
             if identity in shared:
                 verbose_proxy_logger.warning(
