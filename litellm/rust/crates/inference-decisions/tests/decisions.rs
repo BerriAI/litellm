@@ -809,6 +809,7 @@ fn request_from_kwargs(route: &str, kwargs: &Value, base: &str) -> DecisionsRequ
         drop_params,
         catalog: CatalogFacts {
             supports_box_questions: true,
+            supports_audio_input: true,
             ..CatalogFacts::default()
         },
         ..call()
@@ -867,6 +868,11 @@ fn without_nulls(value: Value) -> Value {
 #[case::azure_full_route_base("azure_v1_base")]
 #[case::azure_ai_foundry_project_base("azure_ai_foundry")]
 #[case::azure_ai_models_base("azure_ai_models_base")]
+#[case::bivia_shapes_and_abstained_answers("bivia_systemone")]
+#[case::bivia_openai("bivia_openai")]
+#[case::provider_options_stay_from_a_provider_without_them("bivia_options_ignored_by_typesafe")]
+#[case::provider_options_through_a_system_one_hop("bivia_options_through_a_proxy_systemone")]
+#[case::provider_options_through_an_openai_hop("bivia_options_through_a_proxy_openai")]
 #[case::strands_decider_with_a_key("strands_plain")]
 #[case::strands_decider_without_a_key("strands_keyless")]
 #[tokio::test]

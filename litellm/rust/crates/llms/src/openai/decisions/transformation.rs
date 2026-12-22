@@ -119,6 +119,7 @@ pub fn openai_request_to_ir(request: OpenAIDecisionRequest) -> DecisionsIRReques
         audio: request.audio,
         videos: request.videos,
         drop_params: false,
+        provider_fields: request.extra,
     }
 }
 

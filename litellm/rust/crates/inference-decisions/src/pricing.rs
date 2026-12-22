@@ -175,7 +175,7 @@ mod tests {
 
     use super::*;
 
-    /// Prices over a catalog with one hosted vLLM row
+    /// Prices over a catalog, whose rows' providers are the known ones
     struct CatalogPricing(Catalog);
 
     impl TokenPricing for CatalogPricing {
@@ -183,7 +183,12 @@ mod tests {
             let context = PricingContext {
                 rules: self.0.capability_rules().clone(),
                 names: KnownNames {
-                    providers: ["hosted_vllm".to_owned()].into(),
+                    providers: self
+                        .0
+                        .served_entries()
+                        .filter_map(|(_, row)| row.get("litellm_provider")?.as_str())
+                        .map(str::to_owned)
+                        .collect(),
                     renamed_models: Default::default(),
                 },
                 config: Default::default(),
@@ -224,6 +229,44 @@ mod tests {
             ),
             priced
         );
+    }
+
+    #[rstest]
+    #[case::bivia(
+        DecisionsProvider::Bivia,
+        "dec-1",
+        json!({"input_cost_per_token": 4.2e-8, "output_cost_per_token": 0.0}),
+        DecisionsIRUsage { input_tokens: 1000, output_tokens: 20, cached_tokens: 300, ..DecisionsIRUsage::default() },
+        4.2e-5
+    )]
+    fn a_row_without_decisions_rates_prices_the_call_as_python_does(
+        #[case] provider: DecisionsProvider,
+        #[case] model: &str,
+        #[case] mut row: serde_json::Value,
+        #[case] usage: DecisionsIRUsage,
+        #[case] expected: f64,
+    ) {
+        let name: &str = provider.into();
+        row["litellm_provider"] = name.into();
+        row["mode"] = "decisions".into();
+        let rows = json!({format!("{name}/{model}"): row});
+        let pricing = CatalogPricing(Catalog::parse(rows.to_string().as_bytes()).unwrap().value);
+
+        let cost = PricedDecision {
+            provider,
+            request_model: model,
+            response_model: Some(model),
+            identity: &PricingIdentity::default(),
+            usage: Some(&usage),
+            format: CallerFormat::OpenAi,
+        }
+        .cost(&pricing, jiff::Timestamp::now());
+
+        let Cost::Priced(priced) = cost else {
+            panic!("the call is not priced: {cost:?}");
+        };
+        let total = priced.receipt.total;
+        assert!((total - expected).abs() < 1e-12, "{total} vs {expected}");
     }
 
     fn usage() -> DecisionsIRUsage {

@@ -13,6 +13,7 @@ use crate::base_llm::decisions::transformation::{
     BaseDecisionsConfig, DecisionsResponseError, SentRequest, UnsupportedDecisionsRequest,
     ir_to_systemone_request, read_decisions_response,
 };
+use crate::bivia::decisions::transformation::BIVIA_DECISIONS_CONFIG;
 use crate::openai::decisions::transformation::{
     ir_to_openai_request, openai_request_json, openai_response_to_ir,
 };
@@ -73,6 +74,10 @@ impl BaseDecisionsConfig for LiteLlmProxyDecisionsConfig {
         EVIDENCE_FIELDS
     }
 
+    fn provider_request_fields(&self) -> &'static [&'static str] {
+        BIVIA_DECISIONS_CONFIG.provider_request_fields()
+    }
+
     fn confidence_optional(&self) -> bool {
         true
     }
@@ -119,7 +124,7 @@ impl BaseDecisionsConfig for LiteLlmProxyDecisionsConfig {
         Ok(openai_request_json(OpenAIDecisionRequest {
             audio: request.audio.clone(),
             videos: request.videos.clone(),
-            extra: drop_params_field(request),
+            extra: hop_fields(request),
             ..ir_to_openai_request(self.request_model(model), &without_media)?
         }))
     }
@@ -167,6 +172,10 @@ impl BaseDecisionsConfig for LiteLlmProxySystemOneConfig {
 
     fn supports_images(&self) -> bool {
         true
+    }
+
+    fn provider_request_fields(&self) -> &'static [&'static str] {
+        BIVIA_DECISIONS_CONFIG.provider_request_fields()
     }
 
     fn confidence_optional(&self) -> bool {
@@ -217,7 +226,7 @@ impl BaseDecisionsConfig for LiteLlmProxySystemOneConfig {
                 .extra
                 .into_iter()
                 .chain(safety_identifier)
-                .chain(drop_params_field(request))
+                .chain(hop_fields(request))
                 .collect(),
             ..body
         })
@@ -239,11 +248,15 @@ fn allowed_unless_turned_off(deployment_flag: Option<bool>) -> bool {
     deployment_flag != Some(false)
 }
 
-fn drop_params_field(request: &DecisionsIRRequest) -> Map<String, Value> {
-    request
+fn hop_fields(request: &DecisionsIRRequest) -> Map<String, Value> {
+    let drop_params = request
         .drop_params
-        .then(|| ("drop_params".to_owned(), Value::Bool(true)))
+        .then(|| ("drop_params".to_owned(), Value::Bool(true)));
+    request
+        .provider_fields
+        .clone()
         .into_iter()
+        .chain(drop_params)
         .collect()
 }
 

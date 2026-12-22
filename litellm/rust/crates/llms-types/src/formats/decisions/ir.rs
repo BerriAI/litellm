@@ -95,6 +95,7 @@ pub struct DecisionsIRRequest {
     pub audio: Vec<DecisionsMedia>,
     pub videos: Vec<DecisionsMedia>,
     pub drop_params: bool,
+    pub provider_fields: Map<String, Value>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -115,6 +115,10 @@ pub trait BaseDecisionsConfig: Send + Sync {
         &[]
     }
 
+    fn provider_request_fields(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     fn confidence_optional(&self) -> bool {
         false
     }
@@ -389,6 +393,7 @@ pub fn systemone_request_to_ir(request: SystemOneRequest) -> DecisionsIRRequest 
         audio: request.audio,
         videos: request.videos,
         drop_params: false,
+        provider_fields: request.extra,
     }
 }
 
