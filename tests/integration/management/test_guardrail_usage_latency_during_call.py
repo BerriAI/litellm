@@ -40,8 +40,10 @@ _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 _MODEL: Final = "guardrail-during-latency-model"
 _DEPLOYED_MODEL: Final = "guardrail-during-latency-guarded-model"
 _DEPLOYED: Final = "deployed"
+_GATE: Final = "gate"
 _CALL_SECONDS: Final = 1.0
 _TOOL: Final = "note"
+_PET_TOOL: Final = "-getpet"
 _IN_PROCESS: Final = "filter"
 _HOLDING: Final = "holding"
 _ALLOW: Final = Reply(body=json.dumps({"action": "NONE"}).encode())
@@ -64,6 +66,7 @@ _VENDORS: Final[Mapping[str, _Vendor]] = {
     "listed": _Vendor(["during_call", "during_mcp_call"], 0.3),
     "openapi": _Vendor("during_mcp_call", 0.3),
     _DEPLOYED: _Vendor(["during_call", "post_call"], 0.3),
+    _GATE: _Vendor("pre_call", 0.1),
     "pre": _Vendor("pre_call", 0.2),
     "pre-mcp": _Vendor("pre_mcp_call", 0.25),
 }
@@ -82,11 +85,49 @@ class _Rig:
     window: Mapping[str, str]
 
 
+def _pet_tool_to_call(body: Mapping[str, JsonValue]) -> str | None:
+    """The OpenAPI tool the model calls on its first round, before the tool's output is in its input."""
+    inputs: Final = body.get("input")
+    tools: Final = body.get("tools")
+    answered: Final = isinstance(inputs, list) and any(
+        isinstance(item, dict) and item.get("type") == "function_call_output" for item in inputs
+    )
+    names: Final = (
+        tuple(str(tool.get("name")) for tool in tools if isinstance(tool, dict)) if isinstance(tools, list) else ()
+    )
+    return None if answered else next((name for name in names if name.endswith(_PET_TOOL)), None)
+
+
+def _pet_tool_call(identity: str, tool: str) -> Reply:
+    call: Final[dict[str, JsonValue]] = {
+        "type": "function_call",
+        "id": f"fc_{identity}",
+        "call_id": f"call_{identity}",
+        "name": tool,
+        "arguments": json.dumps({"petId": "7"}),
+        "status": "completed",
+    }
+    response: Final[dict[str, JsonValue]] = {
+        "id": f"resp_{identity}",
+        "object": "response",
+        "created_at": 1,
+        "status": "completed",
+        "model": "gpt-4o-mini",
+        "output": [call],
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+    }
+    return Reply(body=json.dumps(response).encode())
+
+
 def _provider(request: Request) -> Reply:
     time.sleep(_CALL_SECONDS)
     path: Final = request.target.partition("?")[0]
-    stream: Final = bool(request.body) and _JSON_OBJECT.validate_json(request.body).get("stream") is True
+    body: Final = _JSON_OBJECT.validate_json(request.body) if request.body else {}
+    stream: Final = body.get("stream") is True
     identity: Final = uuid.uuid4().hex
+    pet_tool: Final = _pet_tool_to_call(body) if path.endswith("/responses") else None
+    if pet_tool is not None:
+        return _pet_tool_call(identity, pet_tool)
     if path.endswith("/responses"):
         return responses_reply(f"resp_{identity}", "gpt-4o-mini", "ok", stream=stream)
     return chat_reply(f"chatcmpl-{identity}", "gpt-4o-mini", "ok", stream=stream)
@@ -212,7 +253,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
             pets_server_id: Final = _server_id(owned.gateway, pets_alias)
             keys: Final = {
                 cell: scenario.key(
-                    guardrails=[] if cell == _DEPLOYED else [name],
+                    guardrails=[names[_GATE]] if cell == _DEPLOYED else [name],
                     object_permission={"mcp_servers": [server_id, pets_server_id]},
                 )
                 for cell, name in names.items()
@@ -346,14 +387,22 @@ def test_a_during_mcp_call_guardrail_that_outlasts_the_tool_call_counts_only_the
 
 
 def test_a_during_mcp_call_guardrail_outlasting_an_openapi_tool_counts_the_wait_past_it(rig: _Rig) -> None:
-    entries: Final[tuple[EntryPoint, ...]] = ("mcp", "rest")
-    outcomes: Final = tuple(
-        McpCaller(rig.owned.gateway, rig.keys["openapi"], entry, rig.pets_alias).call(
-            f"{rig.pets_alias}-getpet", {"petId": "7"}, server_id=rig.pets_server_id
+    gateway_tool: Final[dict[str, JsonValue]] = {
+        "type": "mcp",
+        "server_label": "litellm",
+        "server_url": f"litellm_proxy/mcp/{rig.pets_alias}",
+        "require_approval": "never",
+    }
+    replies: Final = tuple(
+        rig.owned.gateway.request(
+            "POST",
+            "/v1/responses",
+            {"model": _MODEL, "input": f"fetch pet 7 {uuid.uuid4().hex}", "tools": [gateway_tool]},
+            key=rig.keys["openapi"],
         )
-        for entry in entries
+        for _ in range(2)
     )
-    assert all(outcome.ok for outcome in outcomes), [outcome.raw for outcome in outcomes]
+    assert [reply.status_code for reply in replies] == [200, 200], [reply.text for reply in replies]
     detail: Final = _settled(rig, "openapi", 2)
     stored: Final = _stored_runs(rig, "openapi")
     assert len(stored) == 2, stored
@@ -371,12 +420,17 @@ def test_a_model_level_guardrail_run_inside_the_model_call_keeps_counting_its_wh
         for _ in range(2)
     )
     assert statuses == (200, 200), statuses
-    detail: Final = _settled(rig, _DEPLOYED, 2)
+    detail: Final = _settled(rig, _DEPLOYED, 4)
     stored: Final = _stored_runs(rig, _DEPLOYED)
-    assert len(stored) == 2, stored
-    assert all("latency_added" not in run for run in stored), stored
-    assert all(_seconds(run, "duration") >= _VENDORS[_DEPLOYED].seconds for run in stored), stored
-    assert detail["avgLatency"] == pytest.approx(_mean_ms(stored, "duration"), abs=0.1), (detail, stored)
+    during: Final = tuple(run for run in stored if "latency_added" in run)
+    post: Final = tuple(run for run in stored if "latency_added" not in run)
+    assert (len(during), len(post)) == (2, 2), stored
+    assert all(0 <= _seconds(run, "latency_added") <= _seconds(run, "duration") for run in during), stored
+    assert all(_seconds(run, "duration") >= _VENDORS[_DEPLOYED].seconds for run in post), stored
+    counted: Final = 1000 * (
+        sum(_seconds(run, "latency_added") for run in during) + sum(_seconds(run, "duration") for run in post)
+    )
+    assert detail["avgLatency"] == pytest.approx(counted / 4, abs=0.1), (detail, stored)
 
 
 def test_a_guardrail_saved_with_a_list_of_during_modes_adds_no_latency_when_it_finishes_first(rig: _Rig) -> None:
