@@ -20,7 +20,11 @@ from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import AllEmbeddingInputValues
 from litellm.types.utils import EmbeddingResponse
 
-from ..chat.handler import GenAIHubOrchestrationError, newest_orchestration_deployment_url
+from ..chat.handler import (
+    GenAIHubOrchestrationError,
+    newest_orchestration_deployment_url,
+    raise_for_failed_deployment_lookup,
+)
 from ..credentials import get_token_creator
 
 _DECODED_JSON: Final = TypeAdapter(object)
@@ -122,8 +126,7 @@ class GenAIHubEmbeddingConfig(BaseEmbeddingConfig):
         with httpx.Client(timeout=30) as client:
             valid_deployments: Final = []
             response: Final = self._get_from_ai_core(client, "lm/deployments")
-            if response.is_error:
-                raise GenAIHubOrchestrationError(status_code=response.status_code, message=response.text)
+            raise_for_failed_deployment_lookup(response)
             deployments: Final = require_get(_DECODED_JSON.validate_python(response.json()))
             for deployment in iter_items(deployments.get("resources", [])):
                 if subscript(deployment, "scenarioId") == "orchestration":

@@ -1747,5 +1747,5 @@ def test_sap_embedding_reports_a_failed_deployment_lookup_as_the_ai_core_error(a
     aicore.token.respond(json={"access_token": "mock-token", "expires_in": 43200})
     aicore.deployments.respond(503, json={"error": {"message": "AI Core is unavailable"}})
 
-    with pytest.raises(litellm.ServiceUnavailableError, match="AI Core is unavailable"):
+    with pytest.raises(litellm.APIConnectionError, match=r"status 503.*AI Core is unavailable"):
         litellm.embedding(model="sap/text-embedding-3-small", input=["Hello"])

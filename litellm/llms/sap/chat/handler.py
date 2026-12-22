@@ -26,6 +26,11 @@ class GenAIHubOrchestrationError(BaseLLMException):
         self.message = message
 
 
+def raise_for_failed_deployment_lookup(response: httpx.Response) -> None:
+    if response.is_error:
+        raise ValueError(f"SAP AI Core deployment lookup failed with status {response.status_code}: {response.text}")
+
+
 def newest_orchestration_deployment_url(deployments: Sequence[tuple[str, str]]) -> str:
     if not deployments:
         raise ValueError(

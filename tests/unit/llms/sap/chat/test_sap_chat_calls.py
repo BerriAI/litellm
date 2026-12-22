@@ -286,5 +286,5 @@ def test_sap_chat_reports_a_failed_deployment_lookup_as_the_ai_core_error(aicore
     aicore.token.respond(json={"access_token": "mock-token", "expires_in": 43200})
     aicore.deployments.respond(503, json={"error": {"message": "AI Core is unavailable"}})
 
-    with pytest.raises(litellm.ServiceUnavailableError, match="AI Core is unavailable"):
+    with pytest.raises(litellm.APIConnectionError, match=r"status 503.*AI Core is unavailable"):
         litellm.completion(model="sap/gpt-4o", messages=[{"role": "user", "content": "Hello"}])

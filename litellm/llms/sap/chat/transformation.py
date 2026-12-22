@@ -34,6 +34,7 @@ from .handler import (
     GenAIHubOrchestrationError,
     SAPStreamIterator,
     newest_orchestration_deployment_url,
+    raise_for_failed_deployment_lookup,
 )
 from .models import (
     ChatCompletionTool,
@@ -216,8 +217,7 @@ class GenAIHubOrchestrationConfig(OpenAIGPTConfig):
     @cached_property
     def deployment_url(self) -> str:
         response: Final = self._get_from_ai_core("lm/deployments")
-        if response.is_error:
-            raise GenAIHubOrchestrationError(status_code=response.status_code, message=response.text)
+        raise_for_failed_deployment_lookup(response)
         deployments: Final[AICoreDeploymentList] = response.json()
         orchestration_deployments: Final = tuple(
             (dep["deploymentUrl"], dep["createdAt"])
