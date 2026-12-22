@@ -1558,7 +1558,11 @@ class MCPRequestHandler:
         match result:
             case SessionBearerAdmitted():
                 try:
-                    admitted: Final = await MCPRequestHandler.reload_admitted_user(result.principal.user_id)
+                    admitted: Final = await MCPRequestHandler.reload_admitted_user(
+                        result.principal.user_id,
+                        token_iat=result.iat,
+                        token_user_created_at=result.principal.user_created_at,
+                    )
                     admitted.mcp_session_resource_server_ids = result.principal.resource_server_ids
                     await MCPRequestHandler._enforce_admitted_live_policy(
                         admitted=admitted, request=request, route=route
@@ -1621,7 +1625,13 @@ class MCPRequestHandler:
                 assert_never(identity.subject_type)
 
     @staticmethod
-    async def reload_admitted_user(user_id: str, *, requires_fresh_policy: bool = False) -> UserAPIKeyAuth:
+    async def reload_admitted_user(
+        user_id: str,
+        *,
+        requires_fresh_policy: bool = False,
+        token_iat: int | None = None,
+        token_user_created_at: int | None = None,
+    ) -> UserAPIKeyAuth:
         """Reload the live user an interactively-minted envelope references and admit them as themselves.
 
         The user's own object permission and ``org_id`` ride on the returned ``UserAPIKeyAuth``, and the
@@ -1668,6 +1678,16 @@ class MCPRequestHandler:
             raise HTTPException(status_code=401, detail="Invalid or expired credential")
         if isinstance(user_object.metadata, dict) and user_object.metadata.get("scim_active") is False:
             raise HTTPException(status_code=401, detail="Invalid or expired credential")
+        if token_iat is not None:
+            from litellm.proxy.mcp_server.outbound_credentials.session_token import token_predates_user
+
+            created_at: Final = user_object.created_at if isinstance(user_object.created_at, datetime) else None
+            if token_predates_user(
+                created_at,
+                token_user_created_at=token_user_created_at,
+                token_iat=token_iat,
+            ):
+                raise HTTPException(status_code=401, detail="Invalid or expired credential")
         admitted: Final = UserAPIKeyAuth(
             user_id=user_object.user_id,
             user_role=user_object.user_role,

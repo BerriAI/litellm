@@ -1805,6 +1805,7 @@ class _Minter:
         self.allowed_routes: Final[list[Sequence[str] | None]] = []
         self.server_held: Final[list[tuple[int | None, str | None]]] = []
         self.agents: Final[list[AgentStamp | None]] = []
+        self.token_epochs: Final[list[tuple[int | None, int | None]]] = []
         self.result: Final = result
 
     async def __call__(
@@ -1815,11 +1816,14 @@ class _Minter:
         expires_in: int | None = None,
         dpop_jkt: str | None = None,
         agent: AgentStamp | None = None,
+        token_iat: int | None = None,
+        token_user_created_at: int | None = None,
     ) -> "MintedProxyCredential | ProxyCredentialMintFailure":
         self.calls.append((user_id, team_id))
         self.allowed_routes.append(allowed_routes)
         self.server_held.append((expires_in, dpop_jkt))
         self.agents.append(agent)
+        self.token_epochs.append((token_iat, token_user_created_at))
         if self.result is not None:
             return self.result
         return MintedProxyCredential(
@@ -4473,3 +4477,151 @@ async def test_gateway_auth_code_rejects_generic_and_reprefixed_ciphertexts() ->
         )
         assert response.status_code == 400
         assert json.loads(response.body)["error"] == "invalid_grant"
+
+
+@pytest.mark.asyncio
+async def test_refresh_and_introspect_reject_tokens_predating_recreated_user() -> None:
+    from litellm.proxy.mcp_server.outbound_credentials.session_token import (
+        OpenedSessionToken,
+        open_session_token,
+        utc_timestamp_us,
+    )
+
+    original_created = datetime(2026, 6, 1, 12, 0, 0, 100_000, tzinfo=timezone.utc)
+    recreated_same_second = datetime(2026, 6, 1, 12, 0, 0, 900_000, tzinfo=timezone.utc)
+    current_created = original_created
+
+    async def reload_user(_user_id: str) -> datetime:
+        return current_created
+
+    async def _issue_code_for(cache: DualCache) -> tuple[str, str]:
+        registered = await register_aggregate_client(
+            _request("/register", method="POST"),
+            {"redirect_uris": [REDIRECT_URI], "client_name": "test-client"},
+            token_exchange_available=False,
+        )
+        assert registered.status_code == 201
+        cid = json.loads(registered.body)["client_id"]
+        auth_resp = _scoped_authorize(cid, None, session_user_id="u1")
+        assert auth_resp.status_code == 303
+        handle = parse_qs(urlparse(auth_resp.headers["location"]).query)["connect_flow"][0]
+        cookie = SimpleCookie()
+        cookie.load(auth_resp.headers["set-cookie"])
+        cookie_name = f"{CONNECT_FLOW_COOKIE_PREFIX}{handle}"
+        completed = await complete_connect_flow(
+            request=_request("/authorize/complete", cookies={cookie_name: cookie[cookie_name].value}, method="POST"),
+            flow_handle=handle,
+            session_user_id="u1",
+            cache=cache,
+        )
+        assert completed.status_code == 303
+        return cid, _code_from(completed)
+
+    cache: Final = DualCache()
+    client_id, code = await _issue_code_for(cache)
+    issued: Final = await _redeem(code, client_id, reload_user=reload_user, cache=cache)
+    assert issued.status_code == 200
+    body: Final = json.loads(issued.body)
+    access_token: Final = body["access_token"]
+    refresh_token: Final = body["refresh_token"]
+
+    status_before, body_before = await _introspect(access_token, reload_user=reload_user, cache=cache)
+    assert status_before == 200
+    assert body_before["active"] is True
+
+    current_created = recreated_same_second
+    refused_refresh: Final = await aggregate_token(
+        request=_request("/token", method="POST"),
+        grant_type="refresh_token",
+        code=None,
+        redirect_uri=None,
+        client_id=client_id,
+        code_verifier=None,
+        refresh_token=refresh_token,
+        master_key=MASTER_KEY,
+        reload_user=reload_user,
+        cache=cache,
+    )
+    assert refused_refresh.status_code == 400
+    assert json.loads(refused_refresh.body)["error"] == "invalid_grant"
+
+    for token in (access_token, refresh_token):
+        introspect_status, introspect_body = await _introspect(token, reload_user=reload_user, cache=cache)
+        assert introspect_status == 200
+        assert introspect_body == {"active": False}
+
+    # A legacy token minted before user_created_at existed falls back to comparing iat vs created_at.
+    keys: Final = session_keys_from_master_key(MASTER_KEY)
+    legacy_now: Final = datetime.now(timezone.utc)
+    legacy_principal: Final = SessionPrincipal(user_id="u1", client_id=client_id)
+    legacy_refresh: Final = mint_session_refresh_token(
+        legacy_principal, keys, legacy_now, family="legacy-fam"
+    ).token.get_secret_value()
+
+    async def reload_user_recreated_after_legacy(_user_id: str) -> datetime:
+        return legacy_now + timedelta(seconds=5)
+
+    legacy_refused: Final = await aggregate_token(
+        request=_request("/token", method="POST"),
+        grant_type="refresh_token",
+        code=None,
+        redirect_uri=None,
+        client_id=client_id,
+        code_verifier=None,
+        refresh_token=legacy_refresh,
+        master_key=MASTER_KEY,
+        reload_user=reload_user_recreated_after_legacy,
+        cache=cache,
+    )
+    assert legacy_refused.status_code == 400
+    assert json.loads(legacy_refused.body)["error"] == "invalid_grant"
+
+    # A fresh sign-in after recreation stamps the new user_created_at and rotates normally.
+    new_client_id, new_code = await _issue_code_for(cache)
+    reissued: Final = await _redeem(new_code, new_client_id, reload_user=reload_user, cache=cache)
+    assert reissued.status_code == 200
+    reissued_body: Final = json.loads(reissued.body)
+    opened_fresh: Final = open_session_token(reissued_body["access_token"], keys, datetime.now(timezone.utc))
+    assert isinstance(opened_fresh, OpenedSessionToken)
+    assert opened_fresh.principal.user_created_at == utc_timestamp_us(recreated_same_second)
+    rotated: Final = await aggregate_token(
+        request=_request("/token", method="POST"),
+        grant_type="refresh_token",
+        code=None,
+        redirect_uri=None,
+        client_id=new_client_id,
+        code_verifier=None,
+        refresh_token=reissued_body["refresh_token"],
+        master_key=MASTER_KEY,
+        reload_user=reload_user,
+        cache=cache,
+    )
+    assert rotated.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_refresh_proxy_credential_forwards_token_epoch_to_minter() -> None:
+    from litellm.proxy.mcp_server.gateway_dcr_flow import refresh_proxy_credential
+
+    keys: Final = session_keys_from_master_key(MASTER_KEY)
+    now: Final = datetime.now(timezone.utc)
+    principal: Final = SessionPrincipal(
+        user_id="u1",
+        client_id="claude-code-cli",
+        audience="proxy_api",
+        team_id="team-a",
+        user_created_at=1_700_000_000_123_456,
+    )
+    refresh: Final = mint_session_refresh_token(principal, keys, now, family="cli-fam").token.get_secret_value()
+    minter: Final = _Minter(result="no_active_key")
+
+    response: Final = await refresh_proxy_credential(
+        refresh_token=refresh,
+        client_id="claude-code-cli",
+        master_key=MASTER_KEY,
+        cache=DualCache(),
+        mint_proxy_credential=minter,
+    )
+    assert response.status_code == 400
+    assert json.loads(response.body)["error"] == "invalid_grant"
+    assert minter.token_epochs == [(int(now.timestamp()), 1_700_000_000_123_456)]

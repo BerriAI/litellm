@@ -74,7 +74,7 @@ from litellm.proxy.mcp_server.bridge_token_flow import (  # noqa: F401  # legacy
     oauth_authorization_uses_gateway_credential,
     prepare_bridge_mint,
     prepare_bridge_refresh,
-    reload_active_user_by_id,
+    reload_active_user_created_at,
 )
 from litellm.proxy.mcp_server.catalog import public_catalog_operation
 from litellm.proxy.mcp_server.faults import (
@@ -2929,7 +2929,7 @@ async def token_endpoint(
             code_verifier=code_verifier,
             refresh_token=refresh_token,
             master_key=master_key,
-            reload_user=reload_active_user_by_id,
+            reload_user=reload_active_user_created_at,
             cache=mcp_state_cache,
             resource=resource,
             mint_proxy_credential=mint_proxy_credential,
@@ -3069,7 +3069,7 @@ async def introspect_endpoint(token: str = Form(...)) -> Response:
     return await introspect_gateway_token(
         token=token,
         master_key=master_key,
-        reload_user=reload_active_user_by_id,
+        reload_user=reload_active_user_created_at,
         cache=mcp_state_cache,
     )
 

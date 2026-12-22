@@ -38,7 +38,7 @@ from __future__ import annotations
 import secrets
 from collections import Counter
 from collections.abc import Sequence
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from typing import Final, Literal, TypeAlias
 
@@ -102,6 +102,30 @@ is read only from the signed claims, never from the request, so a token of one a
 never be redeemed as the other."""
 
 
+_EPOCH: Final = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def utc_timestamp_us(dt: datetime) -> int:
+    utc: Final = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    delta: Final = utc - _EPOCH
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+
+def token_predates_user(
+    user_created_at: datetime | None,
+    *,
+    token_user_created_at: int | None,
+    token_iat: int,
+) -> bool:
+    if token_user_created_at is not None:
+        if user_created_at is None:
+            return True
+        return utc_timestamp_us(user_created_at) != token_user_created_at
+    if user_created_at is None:
+        return False
+    return token_iat < (utc_timestamp_us(user_created_at) // 1_000_000)
+
+
 class SessionPrincipal(LiteLLMBaseModel):
     """The litellm user a session token identifies and the DCR client it was issued to.
 
@@ -127,6 +151,7 @@ class SessionPrincipal(LiteLLMBaseModel):
     audience: SessionAudience | None = None
     team_id: str | None = None
     dpop_jkt: str | None = None
+    user_created_at: int | None = None
 
     @field_validator("resource_server_ids")
     @classmethod
@@ -323,6 +348,7 @@ class _SessionClaims(LiteLLMBaseModel):
     team_id: str | None = None
     dpop_jkt: str | None = None
     family: str | None = Field(default=None, min_length=1)
+    user_created_at: int | None = None
 
 
 def is_session_token(candidate: str) -> bool:
@@ -441,6 +467,7 @@ def _mint(
         team_id=principal.team_id,
         dpop_jkt=principal.dpop_jkt,
         family=family,
+        user_created_at=principal.user_created_at,
     )
     token: Final = prefix + _sign_claims(claims, keys)
     size_bytes: Final = len(token.encode("utf-8"))
@@ -506,6 +533,7 @@ def _open(
             audience=claims.audience,
             team_id=claims.team_id,
             dpop_jkt=claims.dpop_jkt,
+            user_created_at=claims.user_created_at,
         ),
         jti=claims.jti,
         family=claims.family or claims.jti,

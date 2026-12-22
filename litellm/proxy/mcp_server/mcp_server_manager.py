@@ -66,6 +66,7 @@ from typing_extensions import ReadOnly, Self, assert_never
 import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger
+from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import (
     MCP_CLIENT_TIMEOUT,
     MCP_HEALTH_CHECK_TIMEOUT,
@@ -330,12 +331,18 @@ _AZURE_ENTRA_HOSTS: Final = {
 }
 
 # Short-lived in-memory cache for per-user MCP env var values, mirroring the
-# BYOK credential cache. Keyed by (user_id, server_id); value is
-# (values_dict, monotonic_timestamp). Keeps the tool-call and tool-listing
-# paths off the DB on every request within the TTL window.
-_user_env_vars_cache: Final[dict[tuple[str, str], tuple[dict[str, str], float]]] = {}
-_USER_ENV_VARS_CACHE_TTL: Final = 60  # seconds
-_USER_ENV_VARS_CACHE_MAX_SIZE: Final = 4096  # cap to prevent unbounded growth
+_USER_ENV_VARS_CACHE_TTL: Final = 60
+_USER_ENV_VARS_CACHE_MAX_SIZE: Final = 4096
+_USER_ENV_VARS_CACHE_PREFIX: Final = "mcp_user_env_vars"
+user_env_vars_cache: Final = InMemoryCache(
+    max_size_in_memory=_USER_ENV_VARS_CACHE_MAX_SIZE,
+    default_ttl=_USER_ENV_VARS_CACHE_TTL,
+)
+
+
+def user_env_vars_cache_key(user_id: str, server_id: str) -> str:
+    return f"{_USER_ENV_VARS_CACHE_PREFIX}:{user_id}:{server_id}"
+
 
 _ListedToolsByCaller: TypeAlias = Mapping[str | None, Mapping[str, MCPTool]]
 _LISTED_TOOLS_CALLERS_PER_SERVER: Final = 256
@@ -1320,18 +1327,14 @@ def _warn_oauth_endpoints_unresolved(
 def invalidate_user_env_vars_cache(user_id: str, server_id: str) -> None:
     """Drop a cached entry after the user stores or clears their env var values
     so the next request reads the fresh value instead of a stale one."""
-    _user_env_vars_cache.pop((user_id, server_id), None)
+    user_env_vars_cache.delete_cache(user_env_vars_cache_key(user_id, server_id))
 
 
 def _write_user_env_vars_cache(user_id: str, server_id: str, values: dict[str, str]) -> None:
-    cache_key: Final = (user_id, server_id)
-    # Re-insert at the tail so eviction drops the oldest-written entry, not a
-    # freshly refreshed one, and only sheds a single entry instead of wiping the
-    # whole cache (which would stampede the DB).
-    _user_env_vars_cache.pop(cache_key, None)
-    if len(_user_env_vars_cache) >= _USER_ENV_VARS_CACHE_MAX_SIZE:
-        _user_env_vars_cache.pop(next(iter(_user_env_vars_cache)), None)
-    _user_env_vars_cache[cache_key] = (values, time.monotonic())
+    user_env_vars_cache.set_cache(  # pyright: ignore[reportUnknownMemberType]  # InMemoryCache is untyped
+        user_env_vars_cache_key(user_id, server_id),
+        values,
+    )
 
 
 def should_strip_caller_authorization(
@@ -4982,13 +4985,13 @@ class MCPServerManager:
         if not user_id:
             return {}
 
-        cache_key: Final = (user_id, server.server_id)
+        cache_key: Final = user_env_vars_cache_key(user_id, server.server_id)
         if not force_refresh:
-            cached: Final = _user_env_vars_cache.get(cache_key)
-            if cached is not None:
-                values, ts = cached
-                if time.monotonic() - ts < _USER_ENV_VARS_CACHE_TTL:
-                    return values
+            cached: Final = user_env_vars_cache.get_cache(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # InMemoryCache is untyped
+                cache_key
+            )
+            if isinstance(cached, dict):
+                return cached  # pyright: ignore[reportUnknownVariableType]  # InMemoryCache is untyped
 
         from litellm.proxy.proxy_server import prisma_client  # noqa: PLC0415
 

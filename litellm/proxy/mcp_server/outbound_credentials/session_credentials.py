@@ -187,6 +187,7 @@ class SessionBearerAdmitted(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
     tag: Literal["admitted"] = "admitted"
     principal: SessionPrincipal
+    iat: int = 0
 
 
 class SessionBearerInvalid(LiteLLMBaseModel):
@@ -244,7 +245,7 @@ def resolve_session_bearer(
         return NotSessionBearer()
     opened: Final = open_session_token(candidate, keys, now)
     if isinstance(opened, OpenedSessionToken):
-        return SessionBearerAdmitted(principal=opened.principal)
+        return SessionBearerAdmitted(principal=opened.principal, iat=opened.iat)
     return SessionBearerInvalid(expired=isinstance(opened, SessionExpired))
 
 
@@ -257,6 +258,7 @@ class SessionRefreshOpened(LiteLLMBaseModel):
     principal: SessionPrincipal
     jti: str
     family: str
+    iat: int = 0
 
 
 class SessionRefreshInvalid(LiteLLMBaseModel):
@@ -295,4 +297,4 @@ def open_session_refresh_bearer(
         return SessionRefreshInvalid()
     if opened.principal.client_id != expected_client_id:
         return SessionRefreshInvalid()
-    return SessionRefreshOpened(principal=opened.principal, jti=opened.jti, family=opened.family)
+    return SessionRefreshOpened(principal=opened.principal, jti=opened.jti, family=opened.family, iat=opened.iat)

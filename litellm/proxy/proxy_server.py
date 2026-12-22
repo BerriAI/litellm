@@ -968,6 +968,7 @@ from litellm.proxy.management_helpers.team_metadata_validation import (
 )
 from litellm.proxy.mcp_server.byok_credential_cache import byok_credential_cache
 from litellm.proxy.mcp_server.catalog import public_catalog_operation
+from litellm.proxy.mcp_server.mcp_server_manager import user_env_vars_cache
 from litellm.proxy.mcp_server.stdio_gate import MCP_STDIO_ENABLED_ENV_VAR, is_mcp_stdio_flag_key
 from litellm.proxy.memory.memory_endpoints import router as memory_router
 from litellm.proxy.memory.memory_endpoints import settings_router as memory_settings_router
@@ -9054,7 +9055,7 @@ class ProxyConfig:
             user_api_key_cache.store,
             spend_counter_store,
             PythonCaches(
-                copies=(spend_counter_cache.in_memory_cache, byok_credential_cache),
+                copies=(spend_counter_cache.in_memory_cache, byok_credential_cache, user_env_vars_cache),
                 evicted=(
                     budget_windows_absent_cache.in_memory_cache,
                     hook_cache.in_memory_cache,

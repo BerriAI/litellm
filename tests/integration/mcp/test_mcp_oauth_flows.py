@@ -931,8 +931,12 @@ def test_dcr_bridge_relays_client_registration_and_advertises_gateway_endpoints(
         assert "S256" in issuer.json()["code_challenge_methods_supported"]
 
 
-def _ui_session_cookie(scenario: Scenario, user_id: str) -> dict[str, str]:
-    session_key: Final = scenario.key(user_id=user_id, duration="10m")
+def _ui_session_cookie(scenario: Scenario, user_id: str, *, register_cleanup: bool = True) -> dict[str, str]:
+    if register_cleanup:
+        session_key = scenario.key(user_id=user_id, duration="10m")
+    else:
+        generated: Final = scenario.gateway.post("/key/generate", {"user_id": user_id, "duration": "10m"})
+        session_key = str(generated["key"])
     claims: Final = {
         "user_id": user_id,
         "key": session_key,
@@ -1104,6 +1108,7 @@ def _gateway_session_sign_in(
     registration_endpoint: str = "/register",
     authorization_endpoint: str = "/authorize",
     token_endpoint: str = "/token",
+    register_cleanup: bool = True,
 ) -> tuple[dict[str, object], str]:
     registered: Final = gateway.client.post(
         registration_endpoint, json={"redirect_uris": [CLIENT_REDIRECT], "client_name": "integration"}
@@ -1111,7 +1116,7 @@ def _gateway_session_sign_in(
     assert registered.status_code in (200, 201), registered.text
     client_id: Final = str(_response_object(registered)["client_id"])
     pkce: Final = _Pkce(secrets.token_urlsafe(48))
-    cookies: Final = _ui_session_cookie(scenario, user_id)
+    cookies: Final = _ui_session_cookie(scenario, user_id, register_cleanup=register_cleanup)
     started: Final = gateway.client.get(
         authorization_endpoint,
         params={
@@ -3490,3 +3495,121 @@ def test_transient_refresh_failure_preserves_the_grant_and_is_retryable(gateway:
 
         recovered: Final = call_tool(gateway, key, identity, f"{alias}-add", ADD)
         assert recovered.status_code == 200, recovered.text
+
+
+def _delete_user_via(gateway: Gateway, user_id: str, delete_mode: str) -> None:
+    if delete_mode == "user_delete":
+        response = gateway.request("POST", "/user/delete", {"user_ids": [user_id]})
+        assert response.status_code == 200, response.text
+        return
+    if delete_mode == "bulk_delete":
+        response = gateway.request("POST", "/management/v1/users/bulk_delete", {"user_ids": [user_id]})
+        assert response.status_code == 200, response.text
+        return
+    if delete_mode == "scim_delete":
+        response = gateway.request("DELETE", f"/scim/v2/Users/{user_id}")
+        assert response.status_code == 204, response.text
+        return
+    raise AssertionError(f"unexpected delete_mode: {delete_mode}")
+
+
+@pytest.mark.parametrize("delete_mode", ["user_delete", "bulk_delete", "scim_delete"])
+def test_pre_deletion_gateway_session_and_refresh_tokens_fail_after_user_recreation(
+    gateway: Gateway, delete_mode: str
+) -> None:
+    with mcp_peer() as peer, gateway.scenario() as scenario:
+        alias: Final = "udel" + uuid.uuid4().hex[:8]
+        identity: Final = register_mcp(scenario, peer, alias)
+        team_id: Final = scenario.team(object_permission={"mcp_servers": [identity]})
+        user_id: Final = f"lit12289-{delete_mode}-{uuid.uuid4().hex[:8]}"
+        created: Final = gateway.request("POST", "/user/new", {"user_id": user_id, "teams": [team_id]})
+        assert created.status_code == 200, created.text
+
+        issued, client_id = _gateway_session_sign_in(gateway, scenario, user_id, register_cleanup=False)
+        access_token: Final = str(issued["access_token"])
+        refresh_token: Final = str(issued["refresh_token"])
+        assert access_token.startswith("llm_session_"), issued
+        assert refresh_token.startswith("llm_srefresh_"), issued
+
+        before_mcp: Final = gateway.client.post(
+            f"/{alias}/mcp",
+            headers={"Authorization": f"Bearer {access_token}", **ACCEPT},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+        )
+        assert before_mcp.status_code == 200, before_mcp.text
+        before_introspect: Final = gateway.client.post(
+            "/introspect",
+            headers={"Authorization": f"Bearer {gateway.key}"},
+            data={"token": access_token},
+        )
+        assert before_introspect.status_code == 200, before_introspect.text
+        assert _response_object(before_introspect)["active"] is True, before_introspect.text
+
+        _delete_user_via(gateway, user_id, delete_mode)
+
+        while_deleted: Final = gateway.client.post(
+            f"/{alias}/mcp",
+            headers={"Authorization": f"Bearer {access_token}", **ACCEPT},
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        )
+        assert while_deleted.status_code == 401, while_deleted.text
+
+        recreated: Final = gateway.request("POST", "/user/new", {"user_id": user_id, "teams": [team_id]})
+        assert recreated.status_code == 200, recreated.text
+
+        try:
+            refresh_after: Final = gateway.client.post(
+                "/token",
+                data={"grant_type": "refresh_token", "refresh_token": refresh_token, "client_id": client_id},
+            )
+            assert refresh_after.status_code == 400, (
+                f"expected pre-deletion refresh token rejected after {delete_mode}+recreate, got {refresh_after.status_code}: {refresh_after.text}"
+            )
+            assert _response_object(refresh_after)["error"] == "invalid_grant", refresh_after.text
+
+            server_mcp_after: Final = gateway.client.post(
+                f"/{alias}/mcp",
+                headers={"Authorization": f"Bearer {access_token}", **ACCEPT},
+                json={"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
+            )
+            assert server_mcp_after.status_code == 401, (
+                f"expected pre-deletion access token rejected on /{alias}/mcp after {delete_mode}+recreate, got {server_mcp_after.status_code}: {server_mcp_after.text}"
+            )
+
+            aggregate_mcp_after: Final = gateway.client.post(
+                "/mcp",
+                headers={"Authorization": f"Bearer {access_token}", **ACCEPT},
+                json={"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}},
+            )
+            assert aggregate_mcp_after.status_code == 401, (
+                f"expected pre-deletion access token rejected on /mcp after {delete_mode}+recreate, got {aggregate_mcp_after.status_code}: {aggregate_mcp_after.text}"
+            )
+
+            for label, tok in (("access", access_token), ("refresh", refresh_token)):
+                introspect_after = gateway.client.post(
+                    "/introspect",
+                    headers={"Authorization": f"Bearer {gateway.key}"},
+                    data={"token": tok},
+                )
+                assert introspect_after.status_code == 200, introspect_after.text
+                assert _response_object(introspect_after) == {"active": False}, (
+                    f"expected pre-deletion {label} token inactive after {delete_mode}+recreate: {introspect_after.text}"
+                )
+
+            reauthed, new_client_id = _gateway_session_sign_in(gateway, scenario, user_id, register_cleanup=False)
+            fresh_access: Final = str(reauthed["access_token"])
+            fresh_refresh: Final = str(reauthed["refresh_token"])
+            fresh_mcp: Final = gateway.client.post(
+                f"/{alias}/mcp",
+                headers={"Authorization": f"Bearer {fresh_access}", **ACCEPT},
+                json={"jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {}},
+            )
+            assert fresh_mcp.status_code == 200, fresh_mcp.text
+            fresh_rotated: Final = gateway.client.post(
+                "/token",
+                data={"grant_type": "refresh_token", "refresh_token": fresh_refresh, "client_id": new_client_id},
+            )
+            assert fresh_rotated.status_code == 200, fresh_rotated.text
+        finally:
+            gateway.request("POST", "/user/delete", {"user_ids": [user_id]})
+

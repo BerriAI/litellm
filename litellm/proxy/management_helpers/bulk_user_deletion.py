@@ -32,7 +32,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_checks import delete_cache_key_objects, get_jwt_key_mapping_cache_keys_for_tokens
 from litellm.proxy.chat_store import PrismaChatStore
-from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
+from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast, publish_cache_invalidation
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.hooks.key_management_event_hooks import KeyManagementEventHooks
 from litellm.proxy.hooks.user_management_event_hooks import UserManagementEventHooks
@@ -113,6 +113,7 @@ class _UserBatchDeletion:
     removals: Mapping[str, _TeamRemoval]
     deleted_keys: tuple["prisma_models.LiteLLM_VerificationToken", ...]
     jwt_mapping_cache_keys: tuple[str, ...]
+    mcp_user_env_var_cache_keys: tuple[str, ...]
     deleted_users: int
 
     @property
@@ -137,6 +138,7 @@ _NO_DELETED_KEYS: Final = _DeletedKeys(keys=(), jwt_mapping_cache_keys=())
 @dataclass(frozen=True, slots=True)
 class _DeletedUserRows:
     keys: _DeletedKeys
+    mcp_user_env_var_cache_keys: tuple[str, ...]
     users: int
 
 
@@ -188,6 +190,9 @@ def _membership_tx_db(tx: "Prisma") -> "TableActions[prisma_models.LiteLLM_TeamM
 # Keys are selected by their owner when the delete runs, so the deleted set is exactly the returned rows: a key moved
 # away after any earlier read survives, and a key moved in is deleted with the rest.
 _DELETE_USER_KEYS_SQL: Final = 'DELETE FROM "LiteLLM_VerificationToken" WHERE user_id = ANY($1::text[]) RETURNING *'
+_DELETE_USER_MCP_ENV_VARS_SQL: Final = (
+    'DELETE FROM "LiteLLM_MCPUserEnvVars" WHERE user_id = ANY($1::text[]) RETURNING *'
+)
 _DELETE_TEAM_USER_KEYS_SQL: Final = (
     'DELETE FROM "LiteLLM_VerificationToken" WHERE team_id = $1 AND user_id = ANY($2::text[]) RETURNING *'
 )
@@ -462,6 +467,19 @@ async def _delete_user_keys(
     return deleted
 
 
+async def _delete_user_mcp_env_vars(tx: "Prisma", user_ids: frozenset[str]) -> tuple[str, ...]:
+    from prisma.models import (  # noqa: PLC0415  # local import: prisma may be ungenerated at module load in some tools
+        LiteLLM_MCPUserEnvVars as PrismaMCPUserEnvVars,
+    )
+
+    from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # avoid import cycle on startup
+        user_env_vars_cache_key,
+    )
+
+    rows: Final = await tx.query_raw(_DELETE_USER_MCP_ENV_VARS_SQL, sorted(user_ids), model=PrismaMCPUserEnvVars)
+    return tuple(user_env_vars_cache_key(row.user_id, row.server_id) for row in rows)
+
+
 async def _delete_user_rows(
     prisma_client: PrismaClient,
     tx: "Prisma",
@@ -475,6 +493,7 @@ async def _delete_user_rows(
         if user_keys == "delete"
         else _NO_DELETED_KEYS
     )
+    mcp_user_env_var_cache_keys: Final = await _delete_user_mcp_env_vars(tx, user_ids)
     await _invitation_tx_db(tx).delete_many(
         where=_any_filter(
             _in_filter("user_id", user_ids),
@@ -485,7 +504,11 @@ async def _delete_user_rows(
     await _org_membership_tx_db(tx).delete_many(where=_in_filter("user_id", user_ids))
     await _membership_tx_db(tx).delete_many(where=_in_filter("user_id", user_ids))
     deleted_users: Final = await _user_tx_db(tx).delete_many(where=_in_filter("user_id", user_ids))
-    return _DeletedUserRows(keys=deleted_keys, users=deleted_users)
+    return _DeletedUserRows(
+        keys=deleted_keys,
+        mcp_user_env_var_cache_keys=mcp_user_env_var_cache_keys,
+        users=deleted_users,
+    )
 
 
 def _teams_of(
@@ -575,6 +598,7 @@ async def _delete_users_tx(
         deleted_keys=deleted_rows.keys.keys + tuple(k for r in removals.values() for k in r.deleted_keys),
         jwt_mapping_cache_keys=deleted_rows.keys.jwt_mapping_cache_keys
         + tuple(k for r in removals.values() for k in r.jwt_mapping_cache_keys),
+        mcp_user_env_var_cache_keys=deleted_rows.mcp_user_env_var_cache_keys,
         deleted_users=deleted_rows.users,
     )
 
@@ -627,6 +651,14 @@ async def _after_users_deleted(
     )
     await evict_and_broadcast(cache_keys=deletion.jwt_mapping_cache_keys, user_api_key_cache=user_api_key_cache)
     await evict_and_broadcast(cache_keys=sorted(user_ids), user_api_key_cache=user_api_key_cache)
+    if deletion.mcp_user_env_var_cache_keys:
+        from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # avoid import cycle on startup
+            user_env_vars_cache,
+        )
+
+        for cache_key in deletion.mcp_user_env_var_cache_keys:
+            user_env_vars_cache.delete_cache(cache_key)
+            await publish_cache_invalidation(cache_key=cache_key)
     from litellm.proxy.proxy_server import spend_counter_store
 
     await drop_committed_spend(spend_counter_store, tuple(user_counter(user_id) for user_id in sorted(user_ids)))
@@ -768,7 +800,11 @@ async def bulk_delete_users(
         )
         if candidates
         else _UserBatchDeletion(
-            removals=MappingProxyType({}), deleted_keys=(), jwt_mapping_cache_keys=(), deleted_users=0
+            removals=MappingProxyType({}),
+            deleted_keys=(),
+            jwt_mapping_cache_keys=(),
+            mcp_user_env_var_cache_keys=(),
+            deleted_users=0,
         )
     )
 
