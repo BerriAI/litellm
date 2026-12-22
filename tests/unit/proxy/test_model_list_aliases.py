@@ -726,6 +726,37 @@ async def test_v1_models_lists_an_id_once_when_two_other_teams_of_the_token_shar
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("claims", "database_teams", "routed_display_name"),
+    [
+        pytest.param({"groups": ["team-a", "team-b", "team-c"]}, (), "GPT 4.1", id="claim_in_team_id_order"),
+        pytest.param({"groups": ["team-a", "team-c", "team-b"]}, (), "GPT 4.1", id="claim_out_of_team_id_order"),
+        pytest.param({}, ("team-a", "team-c", "team-b"), "shared-fast", id="database_teams_in_stored_order"),
+    ],
+)
+async def test_a_name_two_other_teams_share_is_listed_as_the_team_auth_routes_it_to(
+    team_rows: UserApiKeyCache,
+    claims: Mapping[str, object],
+    database_teams: Sequence[str],
+    routed_display_name: str,
+) -> None:
+    await _store_teams(
+        team_rows,
+        _team_a(),
+        _team("team-b", ["gpt-4.1"], {"shared-fast": "gpt-4.1"}),
+        _team("team-c", ["gpt-4.1-mini"], {"shared-fast": "gpt-4.1-mini"}),
+    )
+    await _store_user_teams(team_rows, *database_teams)
+
+    listing: Final = await proxy_server.model_list(
+        user_api_key_dict=_jwt_user_in_team_a(claims), request=_anthropic_request()
+    )
+
+    display_names: Final = {row["id"]: row["display_name"] for row in listing["data"]}
+    assert display_names["shared-fast"] == routed_display_name, display_names
+
+
+@pytest.mark.asyncio
 async def test_v1_models_lists_every_database_team_of_a_jwt_user_whose_token_names_no_team(
     team_rows: UserApiKeyCache,
 ) -> None:

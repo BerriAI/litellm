@@ -76,12 +76,9 @@ async def model_selected_teams(
     litellm_jwtauth: LiteLLM_JWTAuth,
     user_teams: Callable[[], Awaitable[Sequence[str]]],
 ) -> tuple[str, ...]:
-    """The teams `authorize_jwt` chose `auth.team_id` from by the request's model when no team header was
-    sent, as `claimed_team` and `db_team_fallback` in gateway-auth-core do: the token's plural team claim, or
-    under `fallback_to_db_teams` the user's own teams for a token that names no team. Empty when the token
-    names its team whatever the model: a singular team claim, `team_id_default`, a team alias, or an object
-    id that RBAC does not read as the user's. Empty too for a JWT that maps to a virtual key, which acts as
-    that key."""
+    """The teams `authorize_jwt` picks `auth.team_id` from by the request's model, in the order it tries them,
+    as `claimed_team` and `db_team_fallback` in gateway-auth-core do. Empty when the token names one team
+    whatever the model, or maps to a virtual key."""
     if not auth.jwt_claims or auth.token is not None or auth.agent_id is not None:
         return ()
     mapped: Final = claims(auth.jwt_claims, litellm_jwtauth)
@@ -91,7 +88,7 @@ async def model_selected_teams(
     if mapped.team_alias or names_rbac_team:
         return ()
     if mapped.team_ids and mapped.team_id is None:
-        return tuple(mapped.team_ids) if auth.team_id in mapped.team_ids else ()
+        return tuple(sorted(mapped.team_ids)) if auth.team_id in mapped.team_ids else ()
     if not litellm_jwtauth.fallback_to_db_teams or mapped.all_team_ids:
         return ()
     own_teams: Final = await user_teams()

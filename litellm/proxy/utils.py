@@ -11173,8 +11173,6 @@ async def listing_auth_for_team(
     user_api_key_cache: Optional["UserApiKeyCache"],
     proxy_logging_obj: Optional["ProxyLogging"],
 ) -> Optional["UserAPIKeyAuth"]:
-    """`user_api_key_dict` as a caller of `team_id` holding that team's grants, to list what the team adds.
-    None when the team cannot be read or is blocked."""
     team: Final = await _get_team_object_for_access_groups(
         team_id, prisma_client, user_api_key_cache, proxy_logging_obj
     )
