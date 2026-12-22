@@ -109,7 +109,6 @@ litellm/scripts/test_vertex_ai_search.py
 LAZY_LOADING_IMPROVEMENTS.md
 STABILIZATION_TODO.md
 **/test-results
-tests/integration/**/test_scratch_*.py
 **/playwright-report
 **/*.storageState.json
 **/coverage

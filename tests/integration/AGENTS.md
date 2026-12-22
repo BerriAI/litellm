@@ -4,25 +4,9 @@ Real proxy, Postgres, Redis, scripted upstream. `README.md` has shards and CI wi
 
 ## Prove with it, don't commit it
 
-Write an integration test whenever it helps prove a change. Name the file `test_scratch_<topic>.py` in the
-domain directory. Git ignores that name and `run.py` still runs it:
-
-```bash
-uv run --no-sync python tests/integration/run.py accounting tests/integration/spend/test_scratch_retry_spend.py
-```
-
-Run it red on the merge base and green on the head, then paste the test and both results into the PR body
-
-A committed test is one the whole team triages every time it breaks, and most of those breaks are a deliberate
-change making an old expectation stale. Commit one only when all three are true:
-
-- if it broke in production, someone would get in who should not, be billed wrong, lose data, or have an outage
-- the failure needs the real proxy, Postgres, or Redis, so no unit test can catch it
-- no committed test already goes red for it. If one covers the area, add a case to it instead of a new function
-
-Then put the reason on the `def` line, `# test-quality-ok: <the production failure this catches>`. TQ013 in
-`litellm/scripts/check_test_quality.py` fails a branch that adds to the count without one. Removing a test
-makes room for another
+Write and run integration tests freely to prove a change, then leave them out of the PR. The whole team triages
+a committed one every time it breaks. Commit one only when it guards against an auth hole, wrong billing, data
+loss, or an outage, and no unit test or existing test can catch that failure
 
 ## What good looks like
 

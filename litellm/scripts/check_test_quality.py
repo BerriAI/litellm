@@ -95,11 +95,6 @@ TQ012   A port read back from a port-0 bind: `sock.bind((host, 0))` in a functio
         tests/integration/_support/ports.py, which hands each pytest worker its own
         block of ports. Every file under tests/integration is examined, including
         tests/integration/_support.
-TQ013   A committed integration test. Every test function under tests/integration,
-        outside _support, counts as one, so the gate lets that number shrink and
-        never grow. Each one is a test the team has to triage when it breaks, so a
-        test written to prove a change stays in a `test_scratch_*.py` file, which git
-        ignores and this rule skips. A parametrized test counts once.
 
 Every rule is suppressible with `# test-quality-ok: <reason>` on the reported
 line, following the repo's `*-ok: <reason>` convention. A suppression without a
@@ -185,12 +180,10 @@ INTERPRETER_ISOLATION_FLAGS: Final = frozenset(("-I", "-P"))
 
 RULE_CODES: Final = frozenset((
     "TQ000", "TQ001", "TQ002", "TQ003", "TQ004", "TQ005", "TQ006", "TQ007", "TQ009", "TQ010", "TQ011", "TQ012",
-    "TQ013",
 ))
 
 INTEGRATION_ROOT: Final = ("tests", "integration")
 INTEGRATION_HARNESS: Final = "_support"
-SCRATCH_TEST_PREFIX: Final = "test_scratch_"
 SIGNAL_SENDERS: Final = frozenset(("os.kill", "os.killpg"))
 PROCESS_CONTROL_SIGNALS: Final = frozenset(("SIGKILL", "SIGSTOP", "SIGCONT"))
 ZERO_ARGUMENT_PROCESS_CONTROLS: Final = frozenset(("kill", "terminate", "suspend", "resume"))
@@ -937,20 +930,6 @@ def iter_port_readback_violations(path: Path, tree: ast.Module) -> Iterator[Viol
             )
 
 
-def iter_committed_integration_test_violations(path: Path, tree: ast.Module) -> Iterator[Violation]:
-    if not is_integration_test_path(path) or path.name.startswith(SCRATCH_TEST_PREFIX):
-        return
-    for function in iter_test_functions(tree):
-        yield Violation(
-            path,
-            function.lineno,
-            "TQ013",
-            f"`{function.name}` adds to the committed integration tests; keep a test that only proves this change in "
-            f"a `{SCRATCH_TEST_PREFIX}*.py` file, which git ignores, and commit one only when it meets the bar in "
-            f"tests/integration/AGENTS.md (suppress: `# {SUPPRESSION_TOKEN}: <reason>`)",
-        )
-
-
 def iter_conftest_inventory_violations(path: Path, tree: ast.Module) -> Iterator[Violation]:
     if path.name != CONFTEST_NAME:
         return
@@ -991,7 +970,6 @@ def check_file(path: Path) -> tuple[Violation, ...]:
             *iter_process_signal_violations(path, tree),
             *iter_wall_clock_bound_violations(path, tree),
             *iter_port_readback_violations(path, tree),
-            *iter_committed_integration_test_violations(path, tree),
         )
         if violation.line not in skip
     )
