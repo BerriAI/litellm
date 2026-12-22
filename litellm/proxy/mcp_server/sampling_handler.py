@@ -10,6 +10,7 @@ MCP Spec Reference:
     https://modelcontextprotocol.io/specification/2025-11-25/client/sampling
 """
 
+import asyncio
 import typing
 from collections.abc import Mapping, Sequence
 from itertools import chain
@@ -32,8 +33,10 @@ if typing.TYPE_CHECKING:
 
     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
     from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import RequestRateLimiterStash
     from litellm.types.utils import ModelResponse
 
+import anyio
 from fastapi import HTTPException
 from pydantic import TypeAdapter
 
@@ -1129,6 +1132,35 @@ async def _run_guardrails_and_call_llm(
         return await _AcompletionCall(fn=litellm.acompletion).fn(**completion_kwargs)
 
 
+async def _release_holds(
+    request_data: Mapping[str, object], failure: Exception, user_api_key_auth: "UserAPIKeyAuth"
+) -> None:
+    from litellm.proxy.common_request_processing import release_pre_call_hold
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    with anyio.CancelScope(shield=True):
+        await release_pre_call_hold(proxy_logging_obj, request_data, failure, user_api_key_auth)
+
+
+async def _releasing_holds_on_failure(
+    sampling: "Awaitable[ModelResponse | CustomStreamWrapper]",
+    request_data: Mapping[str, object],
+    user_api_key_auth: "UserAPIKeyAuth",
+) -> "ModelResponse | CustomStreamWrapper":
+    try:
+        return await sampling
+    except asyncio.CancelledError:
+        await _release_holds(
+            request_data,
+            HTTPException(status_code=499, detail="MCP sampling was cancelled before it finished"),
+            user_api_key_auth,
+        )
+        raise
+    except Exception as failure:
+        await _release_holds(request_data, failure, user_api_key_auth)
+        raise
+
+
 async def handle_sampling_create_message(
     context: "ClientRequestContext",
     params: "CreateMessageRequestParams",
@@ -1136,6 +1168,7 @@ async def handle_sampling_create_message(
     user_api_key_auth: "UserAPIKeyAuth | None" = None,
     raw_headers: dict[str, str] | None = None,
     client_ip: str | None = None,
+    slot_lender: "RequestRateLimiterStash | None" = None,
 ) -> Union["CreateMessageResult", "CreateMessageResultWithTools", "ErrorData"]:
     """
     Handle an MCP sampling/createMessage request by routing through LiteLLM.
@@ -1152,6 +1185,7 @@ async def handle_sampling_create_message(
             correlation, and forward_llm_provider_auth_headers
             work correctly for sampling sub-calls.
         client_ip: Original client IP address for IP-based guardrails.
+        slot_lender: Limiter stash of the tool call that triggered sampling, whose parallel slot it runs on.
     Returns:
         CreateMessageResult with the LLM's response, or ErrorData on failure.
     """
@@ -1212,14 +1246,20 @@ async def handle_sampling_create_message(
             bool(openai_tools),
         )
 
-        response: Final = require_attributes(
-            await _run_guardrails_and_call_llm(
-                completion_kwargs=completion_kwargs,
-                user_api_key_auth=user_api_key_auth,
-            ),
-            _SamplingCompletionResponse,
-            "choices",
-        )
+        from litellm.proxy.hooks.parallel_request_limiter_v3 import borrowing_request_slot
+
+        with borrowing_request_slot(slot_lender):
+            response: Final = require_attributes(
+                await _releasing_holds_on_failure(
+                    _run_guardrails_and_call_llm(
+                        completion_kwargs=completion_kwargs, user_api_key_auth=user_api_key_auth
+                    ),
+                    completion_kwargs,
+                    user_api_key_auth,
+                ),
+                _SamplingCompletionResponse,
+                "choices",
+            )
 
         result: Final = _convert_openai_response_to_mcp_result(response=response, model_name=model)
         verbose_logger.info(

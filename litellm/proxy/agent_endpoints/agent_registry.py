@@ -1,10 +1,12 @@
 import asyncio
+import contextlib
 import hashlib
 import json
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypedDict, runtime_checkable
+from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypeAlias, TypedDict, runtime_checkable
 
 from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
@@ -23,6 +25,7 @@ from litellm.proxy.agent_endpoints.managed_identity import (
     raise_identity_failure,
 )
 from litellm.proxy.agent_endpoints.okta_identity import okta_issuers
+from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
 from litellm.proxy.management_helpers.access_group_member_sync import drop_agent_from_access_groups
 from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
 from litellm.proxy.management_helpers.object_permission_utils import (
@@ -259,7 +262,37 @@ async def _evict_cached_bindings(*identities: _BoundIdentity | None) -> None:
     keys: Final = tuple(
         chain.from_iterable(_binding_cache_keys(identity) for identity in identities if identity is not None)
     )
-    await evict_cached_bindings(user_api_key_cache, keys)
+    await _once_committed(lambda: evict_cached_bindings(user_api_key_cache, keys))
+
+
+_CacheClear: TypeAlias = Callable[[], Awaitable[None]]
+_hold_until_committed: Final[ContextVar[Callable[[_CacheClear], None] | None]] = ContextVar(
+    "hold_until_committed", default=None
+)
+
+
+async def _once_committed(clear: _CacheClear) -> None:
+    hold: Final = _hold_until_committed.get()
+    if hold is None:
+        await clear()
+    else:
+        hold(clear)
+
+
+@contextlib.asynccontextmanager
+async def announced_when_committed() -> AsyncGenerator[None]:
+    """Around a transaction that this module's saves run in: other servers hear of a save, and caches drop what it
+    changed, after the transaction and not inside it. A refused one is announced too, since a commit whose answer was
+    lost may have been stored."""
+    held: Final[list[_CacheClear]] = []  # mutable-ok: the saves inside add to it
+    token: Final = _hold_until_committed.set(held.append)
+    try:
+        yield
+    finally:
+        _hold_until_committed.reset(token)
+    await publish_config_change_for_object_type(AgentsRepository.table_name)
+    for clear in held:
+        await clear()
 
 
 def _registration_conflict(agent: Mapping[str, object], existing_identity: object = None) -> HTTPException:
@@ -561,6 +594,9 @@ class AgentRegistry:
     def stable_agent_id(self, agent_id: str) -> str:
         return self.config_agent_legacy_ids.get(agent_id, agent_id)
 
+    def is_config_agent(self, agent_id: str) -> bool:
+        return agent_id in self.config_agent_legacy_ids.values()
+
     def load_agents_from_config(self, agent_config: Sequence[AgentConfig] | None = None):
         """
         Register the agents declared in config.yaml and remember them for later rebuilds.
@@ -799,7 +835,7 @@ class AgentRegistry:
                 tx,  # pyright: ignore[reportArgumentType]  # untyped Prisma client behind the pin
                 agent_id,
             )
-        await invalidate_access_group_caches(touched_access_group_ids)
+        await _once_committed(lambda: invalidate_access_group_caches(touched_access_group_ids))
         await _evict_cached_bindings(existing.identity)
         return deleted_agent.model_dump()
 

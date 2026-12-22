@@ -3812,6 +3812,72 @@ def test_gemini_stream_that_names_its_finish_after_earlier_chunks_completes(
     assert finish_reasons == [expected]
 
 
+async def _gemini_stream_text_and_finish_reasons(
+    respx_mock: respx.MockRouter, body: str, sync_stream: bool
+) -> tuple[str, list[str]]:
+    respx_mock.post(f"{GEMINI_MODELS_URL}/gemini-2.5-flash:streamGenerateContent?alt=sse").mock(
+        return_value=httpx.Response(200, content=body.encode(), headers={"content-type": "text/event-stream"})
+    )
+    request: Final = {
+        "model": "gemini/gemini-2.5-flash",
+        "messages": [{"role": "user", "content": "What is the capital of France?"}],
+        "stream": True,
+        "api_key": "test-api-key",
+    }
+    chunks: Final = (
+        list(litellm.completion(**request))
+        if sync_stream
+        else [chunk async for chunk in await litellm.acompletion(**request)]
+    )
+    choices: Final = [chunk.choices[0] for chunk in chunks if chunk.choices]
+    return (
+        "".join(choice.delta.content or "" for choice in choices),
+        [choice.finish_reason for choice in choices if choice.finish_reason],
+    )
+
+
+@pytest.mark.usefixtures("_gemini_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize("comment_index", [0, 1, 2], ids=["before_first_event", "between_events", "after_last_event"])
+@pytest.mark.parametrize("line_break", ["\n", "\r\n"], ids=["lf", "crlf"])
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+async def test_gemini_stream_ignores_sse_comment_lines(
+    respx_mock: respx.MockRouter, comment_index: int, line_break: str, sync_stream: bool
+) -> None:
+    events: Final = tuple(
+        f"data: {json.dumps(event)}"
+        for event in (
+            _gemini_stream_chunk({"text": "The capital of France "}),
+            _gemini_stream_chunk({"text": "is Paris."}, finish_reason="STOP"),
+        )
+    )
+    blocks: Final = (*events[:comment_index], ": keep-alive", *events[comment_index:])
+
+    text, finish_reasons = await _gemini_stream_text_and_finish_reasons(
+        respx_mock, "".join(f"{block}{line_break}{line_break}" for block in blocks), sync_stream
+    )
+
+    assert text == "The capital of France is Paris."
+    assert finish_reasons == ["stop"]
+
+
+@pytest.mark.usefixtures("_gemini_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+async def test_gemini_stream_keeps_a_json_line_that_starts_with_a_colon(
+    respx_mock: respx.MockRouter, sync_stream: bool
+) -> None:
+    event: Final = json.dumps(_gemini_stream_chunk({"text": "Paris."}, finish_reason="STOP"))
+    key, separator, rest = event.partition(":")
+
+    text, finish_reasons = await _gemini_stream_text_and_finish_reasons(
+        respx_mock, f"{key}\n{separator}{rest}\n", sync_stream
+    )
+
+    assert text == "Paris."
+    assert finish_reasons == ["stop"]
+
+
 @pytest.mark.respx(assert_all_called=True)
 def test_system_message_with_no_user_message(respx_mock: respx.MockRouter) -> None:
     route: Final = respx_mock.post(f"{GEMINI_MODELS_URL}/gemini-2.5-flash:generateContent").mock(
@@ -9281,6 +9347,104 @@ def test_vertex_stream_reports_the_served_tier_from_traffic_type(
     )
 
     assert getattr(chunks[-1], "service_tier", None) == served_tier
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_vertex_stream_chunk_with_only_traffic_type_reports_no_usage(
+    respx_mock: respx.MockRouter, _cached_vertex_credentials: str
+) -> None:
+    messages: Final = [{"role": "user", "content": "Write a story about a lighthouse keeper."}]
+    respx_mock.post(url__regex=r"https://aiplatform\.googleapis\.com/.*:streamGenerateContent.*").mock(
+        return_value=_gemini_sse(
+            {
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "The keeper climbed the stairs"}]}}],
+                "usageMetadata": {"trafficType": "ON_DEMAND"},
+            },
+            {
+                "candidates": [{"content": {"role": "model", "parts": [{"text": " and lit the lamp."}]}}],
+                "usageMetadata": {"trafficType": "ON_DEMAND"},
+            },
+        )
+    )
+
+    stream: Final = completion(
+        model="vertex_ai/gemini-2.5-flash",
+        messages=messages,
+        stream=True,
+        vertex_credentials=_cached_vertex_credentials,
+        vertex_project="test-project",
+        vertex_location="global",
+        client=HTTPHandler(),
+    )
+    relayed: Final = [next(stream), next(stream)]
+    cut: Final = stream.partial_response()
+
+    relayed_text: Final = "The keeper climbed the stairs and lit the lamp."
+    assert cut is not None
+    assert cut.choices[0].message.content == relayed_text
+    assert (cut.usage.prompt_tokens, cut.usage.completion_tokens) == (
+        litellm.token_counter(model="vertex_ai/gemini-2.5-flash", messages=messages),
+        litellm.token_counter(model="vertex_ai/gemini-2.5-flash", text=relayed_text, count_response_tokens=True),
+    ), "a usageMetadata without token counts must fall back to the local estimate of what was relayed"
+    assert [getattr(chunk, "service_tier", None) for chunk in relayed] == ["default", "default"]
+
+
+def _cut_tool_call_completion_tokens(respx_mock: respx.MockRouter, credentials: str, thought_signature: str) -> int:
+    respx_mock.post(url__regex=r"https://aiplatform\.googleapis\.com/.*:streamGenerateContent.*").mock(
+        return_value=_gemini_sse(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {
+                                    "functionCall": {"id": "call_weather", "name": "get_weather", "args": {"city": "Paris"}},
+                                    "thoughtSignature": thought_signature,
+                                }
+                            ],
+                        }
+                    }
+                ],
+                "usageMetadata": {"trafficType": "ON_DEMAND"},
+            },
+        )
+    )
+    stream: Final = completion(
+        model="vertex_ai/gemini-2.5-flash",
+        messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+                },
+            }
+        ],
+        stream=True,
+        vertex_credentials=credentials,
+        vertex_project="test-project",
+        vertex_location="global",
+        client=HTTPHandler(),
+    )
+    next(stream)
+    cut: Final = stream.partial_response()
+    assert cut is not None
+    return cut.usage.completion_tokens
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_cut_vertex_tool_call_stream_does_not_bill_the_thought_signature(
+    respx_mock: respx.MockRouter, _cached_vertex_credentials: str
+) -> None:
+    short_signature: Final = _cut_tool_call_completion_tokens(respx_mock, _cached_vertex_credentials, "sig")
+    long_signature: Final = _cut_tool_call_completion_tokens(respx_mock, _cached_vertex_credentials, "sig" * 300)
+
+    assert short_signature > 0
+    assert long_signature == short_signature, (
+        "the local estimate of a cut tool call must count the call, not the thought signature Gemini attaches to it"
+    )
 
 
 @pytest.mark.respx(assert_all_called=True)

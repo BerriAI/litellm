@@ -451,6 +451,21 @@ _EXTRA_HEADERS_ADAPTER: Final = TypeAdapter[dict[str, str | InstanceOf[Omit]] | 
 _EXTRA_QUERY_ADAPTER: Final = TypeAdapter[dict[str, object] | None](dict[str, object] | None)
 _NO_EXTRA_HEADERS: Final[Mapping[str, str | Omit]] = types.MappingProxyType({})
 _SDK_OPTION_KEYS: Final = frozenset(("extra_headers", "extra_query", "extra_body"))
+
+
+def _non_ascii_api_key_error(error: UnicodeEncodeError, api_key: str | None) -> OpenAIError | None:
+    if not api_key or api_key.isascii() or api_key not in error.object:
+        return None
+    position: Final = next(index for index, char in enumerate(api_key) if not char.isascii())
+    return OpenAIError(
+        status_code=401,
+        message=(
+            f"api_key contains a non-ASCII character at position {position}, so it cannot be sent in the "
+            "Authorization header. Check the configured key for text that is not part of it."
+        ),
+    )
+
+
 _CLIENT_API_KEY_ONLY_AUTH: Final[Mapping[str, Mapping[str, bool]]] = (
     types.MappingProxyType({"security": types.MappingProxyType({"bearer_auth": True})})
     if "security" in inspect.signature(make_request_options).parameters
@@ -727,6 +742,11 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 is_async=True,
                 base_model=get_base_model_from_metadata(logging_obj.model_call_details),
             )
+        except UnicodeEncodeError as e:
+            api_key_error: Final = _non_ascii_api_key_error(e, openai_aclient.api_key)
+            if api_key_error is None:
+                raise
+            raise api_key_error from e
         except Exception as e:
             raise e
 
@@ -779,6 +799,11 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 is_async=False,
                 base_model=get_base_model_from_metadata(logging_obj.model_call_details),
             )
+        except UnicodeEncodeError as e:
+            api_key_error: Final = _non_ascii_api_key_error(e, openai_client.api_key)
+            if api_key_error is None:
+                raise
+            raise api_key_error from e
         except Exception as e:
             if raw_response is not None:
                 raise Exception(
