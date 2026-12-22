@@ -2,12 +2,22 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Sequence
+from datetime import datetime
+from types import SimpleNamespace
 from typing import Final
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 import litellm
-from litellm.proxy.common_utils.semantic_text_index import EmbeddingFailed, SemanticTextIndex, Vector
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_utils.semantic_text_index import (
+    EmbeddingFailed,
+    SemanticTextIndex,
+    Vector,
+    router_embedder,
+)
+from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 
 QUERY: Final = "weather query"
 TEXTS: Final = (
@@ -208,3 +218,58 @@ class TestSemanticTextIndex:
         assert scores[1] is None
         assert (QUERY, "cached text", "OVERSIZED text") in embedder.calls
         assert ("OVERSIZED text",) in embedder.calls
+
+
+@pytest.mark.parametrize(
+    ("team_id", "header_team", "charged"),
+    [
+        (None, "mcp-team", ("member", "mcp-team", False)),
+        ("own-team", None, ("member", "own-team", True)),
+    ],
+)
+async def test_an_mcp_tool_search_embedding_charges_personal_spend_only_for_a_trusted_header_team(
+    team_id: str | None,
+    header_team: str | None,
+    charged: tuple[str, str, bool],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"exclude_team_spend_from_user_spend": True})
+    auth: Final = UserAPIKeyAuth(api_key="key-hash", user_id="member", team_id=team_id).model_copy(
+        update={"mcp_passthrough_team_id": header_team}
+    )
+    routed: Final[list[dict[str, object]]] = []  # mutable-ok: test spy recording the routed embedding metadata
+
+    async def aembedding(model: str, input: list[str], metadata: dict[str, object]) -> SimpleNamespace:
+        routed.append(metadata)
+        return SimpleNamespace(model_dump=lambda: {"data": [{"embedding": [1.0]} for _ in input]})
+
+    hooks: Final = SimpleNamespace(pre_call_hook=AsyncMock(side_effect=lambda user_api_key_dict, data, call_type: data))
+    await router_embedder(SimpleNamespace(aembedding=aembedding), "emb", auth, hooks)(("weather",))
+
+    counters: Final[list[tuple[str, str, bool]]] = []  # mutable-ok: test spy recording spend counter charges
+
+    async def increment_spend_counters(user_id: str, team_id: str, exclude_user_spend: bool, **_: object) -> None:
+        counters.append((user_id, team_id, exclude_user_spend))
+
+    proxy_logging: Final = MagicMock()
+    proxy_logging.db_spend_update_writer.update_database = AsyncMock(return_value=True)
+    proxy_logging.slack_alerting_instance.customer_spend_alert = AsyncMock()
+    monkeypatch.setattr(proxy_server, "increment_spend_counters", increment_spend_counters)
+    monkeypatch.setattr(proxy_server, "update_cache", AsyncMock())
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging)
+
+    await ProxyDBLogger()._PROXY_track_cost_callback(
+        kwargs={
+            "call_type": "aembedding",
+            "model": "emb",
+            "litellm_params": {"metadata": routed[0]},
+            "standard_logging_object": {"response_cost": 1.0, "request_tags": [], "metadata": {}},
+        },
+        completion_response={"id": "embedding-1"},
+        start_time=datetime.now(),
+        end_time=datetime.now(),
+    )
+
+    assert counters == [charged]

@@ -362,6 +362,36 @@ def _perplexity_router() -> MagicMock:
     return router
 
 
+async def test_execute_search_for_a_trusted_mcp_header_team_charges_the_users_personal_spend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm.proxy import proxy_server
+    from litellm.proxy.spend_tracking.spend_counter_batch import excludes_logged_team_spend_from_user
+
+    mock_asearch: Final = AsyncMock(return_value=SearchResponse(object="search", results=[]))
+    monkeypatch.setattr(proxy_server, "llm_router", _perplexity_router())
+    monkeypatch.setattr(proxy_server, "general_settings", {"exclude_team_spend_from_user_spend": True})
+    monkeypatch.setattr(litellm, "asearch", mock_asearch)
+    auth: Final = UserAPIKeyAuth(api_key="hashed-sk-9876", user_id="user-alice").model_copy(
+        update={"mcp_passthrough_team_id": "mcp-team"}
+    )
+
+    await WebSearchInterceptionLogger(
+        enabled_providers=["bedrock"], search_tool_name="perplexity-sonar-pro"
+    )._execute_search("what is litellm", kwargs={"litellm_params": {"metadata": {"user_api_key_auth": auth}}})
+
+    forwarded: Final = mock_asearch.await_args.kwargs["litellm_metadata"]
+    assert forwarded["user_api_key_user_id"] == "user-alice"
+    assert forwarded["user_api_key_team_id"] == "mcp-team"
+    assert (
+        excludes_logged_team_spend_from_user(
+            forwarded["user_api_key_team_id"], forwarded.get("user_api_key_team_from_mcp_header")
+        )
+        is False
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "parent_kwargs",

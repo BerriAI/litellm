@@ -2172,12 +2172,14 @@ class WebSearchInterceptionLogger(CustomLogger):
         of being dropped by the proxy's spend hook for lack of an owner.
         """
         from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+        from litellm.proxy.spend_tracking.spend_counter_batch import mcp_header_team_marker
 
         user_api_key_metadata: Final[StandardLoggingUserAPIKeyMetadata] = (
             LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(user_api_key_dict=user_api_key_auth)
         )
         return {
             **user_api_key_metadata,
+            **mcp_header_team_marker(user_api_key_auth),
             **LiteLLMProxyRequestSetup.get_tenant_logging_metadata(user_api_key_auth),
             **parent_correlation.as_search_metadata(),
             "model_group": search_tool_name,
