@@ -1518,6 +1518,13 @@ class CustomStreamWrapper:
             or getattr(model_response.choices[0].delta, "thinking_blocks", None)
             or getattr(model_response.choices[0].delta, "reasoning_details", None)
             or getattr(model_response.choices[0].delta, "refusal", None)
+            or (
+                (self.received_finish_reason is not None or bool(response_obj.get("is_finished")))
+                and (
+                    getattr(model_response.choices[0].delta, "images", None)
+                    or getattr(model_response.choices[0].delta, "audio", None)
+                )
+            )
             or _later_upstream_choice_carries_payload_its_finish_does_not_relay(response_obj.get("original_chunk"))
         ):
             return True

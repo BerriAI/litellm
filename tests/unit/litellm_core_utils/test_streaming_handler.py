@@ -8058,6 +8058,57 @@ async def test_transport_read_error_before_finish_reason_raises(logging_obj: Log
     assert fabricated_finish_reasons == []
 
 
+@pytest.mark.parametrize("choice_index", [0, 1])
+@pytest.mark.parametrize(
+    ("field", "payload"),
+    [
+        pytest.param(
+            "images",
+            [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}, "index": 0}],
+            id="images",
+        ),
+        pytest.param("audio", {"id": "audio_1", "data": "AAAA", "transcript": "hi"}, id="audio"),
+    ],
+)
+def test_stream_keeps_an_image_or_audio_delta_that_arrives_with_the_finish_reason(
+    field: str, payload: object, choice_index: int
+) -> None:
+    deltas: Final = (
+        ({"role": "assistant", "content": "Here"}, None),
+        ({"content": "", field: payload}, "stop"),
+    )
+    body: Final = b"".join(
+        b"data: "
+        + json.dumps(
+            {
+                "id": "chatcmpl-media",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "gpt-4o",
+                "choices": [{"index": choice_index, "delta": delta, "finish_reason": finish_reason}],
+            }
+        ).encode()
+        + b"\n\n"
+        for delta, finish_reason in deltas
+    )
+    transport: Final = httpx.MockTransport(
+        lambda _: httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+    )
+
+    stream: Final = litellm.completion(
+        model="openai/gpt-4o",
+        messages=[{"role": "user", "content": "draw"}],
+        stream=True,
+        client=OpenAI(api_key="<API_KEY>", http_client=httpx.Client(transport=transport), max_retries=0),
+    )
+    choices: Final = tuple(
+        choice for choice in chain.from_iterable(chunk.choices for chunk in stream) if choice.index == choice_index
+    )
+
+    assert [choice.delta[field] for choice in choices if choice.delta.get(field)] == [payload]
+    assert [choice.finish_reason for choice in choices if choice.finish_reason] == ["stop"]
+
+
 def test_openai_custom_tool_call_stream_deltas_survive_conversion(logging_obj: Logging):
     """
     Regression test: OpenAI chat completions custom tool calls stream as
