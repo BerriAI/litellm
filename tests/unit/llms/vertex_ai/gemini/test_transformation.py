@@ -1,12 +1,14 @@
+import asyncio
 import gzip
 import itertools
 import json
 import logging
+import time
 import traceback
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Coroutine, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import chain
+from itertools import chain, pairwise
 from typing import Final, Literal, cast
 from unittest.mock import Mock
 
@@ -28,7 +30,7 @@ from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
 from litellm.types.llms import openai
 from litellm.types import completion
 from litellm.types.llms.vertex_ai import ContentType, RequestBody
-from tests.unit.conftest import AsyncOnlyImageFetch
+from tests.unit.conftest import AsyncOnlyImageFetch, event_loop_beats_until_done_with_gc_paused
 
 
 @pytest.mark.asyncio
@@ -1239,6 +1241,66 @@ def test_a_forced_bare_root_union_tool_whose_defs_inline_past_the_budget_gets_a_
         )
 
     assert raised.value.llm_provider == "gemini"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["gemini", "vertex_ai"])
+async def test_async_builder_refuses_a_forced_union_tool_past_the_defs_budget_without_blocking_the_event_loop(
+    provider: Literal["gemini", "vertex_ai"],
+) -> None:
+    note_bytes: Final = 500
+    notes: Final = {f"note_{index}": {"$ref": "#/$defs/Note"} for index in range(DEFS_MAX_INLINED_BYTES // note_bytes + 1)}
+    union_tool: Final = {
+        "type": "function",
+        "function": {
+            "name": "lookup",
+            "parameters": {
+                "anyOf": [
+                    {"type": "object", "properties": notes},
+                    {"type": "object", "properties": {"b": {"type": "string"}}},
+                ],
+                "$defs": {"Note": {"type": "string", "description": "x" * note_bytes}},
+            },
+        },
+    }
+    optional_params: Final = VertexGeminiConfig().map_openai_params(
+        non_default_params={"tools": [union_tool], "tool_choice": "auto"},
+        optional_params={},
+        model="gemini-2.5-flash",
+        drop_params=False,
+    )
+
+    def build_request() -> Coroutine[object, object, RequestBody]:
+        return transformation.async_transform_request_body(
+            gemini_api_key=None,
+            messages=[{"role": "user", "content": "Find the record named Atlas"}],
+            api_base=None,
+            model="gemini-2.5-flash",
+            client=None,
+            timeout=None,
+            extra_headers=None,
+            optional_params={
+                **optional_params,
+                "extra_body": {"toolConfig": {"functionCallingConfig": {"mode": "ANY"}}},
+            },
+            logging_obj=Mock(),
+            custom_llm_provider=provider,
+            litellm_params={},
+            vertex_project="qa-project",
+            vertex_location="us-central1",
+            vertex_auth_header=None,
+        )
+
+    with pytest.raises(litellm.ContextWindowExceededError):
+        await build_request()
+    started: Final = time.perf_counter()
+    build: Final = asyncio.create_task(build_request())
+    beats: Final = tuple([beat async for beat in event_loop_beats_until_done_with_gc_paused(build)])
+    finished: Final = time.perf_counter()
+
+    with pytest.raises(litellm.ContextWindowExceededError, match="tool 'lookup'"):
+        await build
+    assert max(later - earlier for earlier, later in pairwise((started, *beats, finished))) < (finished - started) / 2
 
 
 @pytest.mark.parametrize("provider", ["gemini", "vertex_ai"])

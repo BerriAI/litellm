@@ -2,7 +2,7 @@ import asyncio
 import contextlib
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import Coroutine
 from itertools import pairwise
 from typing import Final
 from unittest.mock import AsyncMock, patch
@@ -23,7 +23,7 @@ from litellm.llms.gemini.common_utils import (
 from litellm.llms.gemini.count_tokens import handler as gemini_count_tokens_handler
 from litellm.llms.gemini.count_tokens.handler import GoogleAIStudioTokenCounter as GeminiCountTokensHandler
 from litellm.types.utils import TokenCountResponse
-from tests.unit.conftest import in_operator_error
+from tests.unit.conftest import event_loop_beats_until_done_with_gc_paused, in_operator_error
 
 _JSON_BODY: Final = TypeAdapter(dict[str, JsonValue])
 
@@ -255,20 +255,14 @@ def _tool_inlining_past_the_defs_budget() -> JsonValue:
     }
 
 
-async def _beats_until_done(task: asyncio.Task[TokenCountResponse | None]) -> AsyncIterator[float]:
-    while not task.done():
-        yield time.perf_counter()
-        await asyncio.sleep(0.005)
-
-
 @pytest.mark.asyncio
 async def test_google_ai_studio_count_tokens_refuses_a_tool_past_the_defs_budget_without_blocking_the_event_loop(
     respx_mock: respx.MockRouter,
 ) -> None:
     count_route: Final = respx_mock.post(_COUNT_TOKENS_URL).respond(200, json={"totalTokens": 11})
-    started: Final = time.perf_counter()
-    count: Final = asyncio.create_task(
-        GoogleAIStudioTokenCounter().count_tokens(
+
+    def count_tool() -> Coroutine[object, object, TokenCountResponse | None]:
+        return GoogleAIStudioTokenCounter().count_tokens(
             model_to_use="gemini-2.5-flash",
             messages=[{"role": "user", "content": "Count this"}],
             contents=None,
@@ -277,9 +271,11 @@ async def test_google_ai_studio_count_tokens_refuses_a_tool_past_the_defs_budget
             tools=[_tool_inlining_past_the_defs_budget()],
             messages_format="anthropic",
         )
-    )
 
-    beats: Final = tuple([beat async for beat in _beats_until_done(count)])
+    await count_tool()
+    started: Final = time.perf_counter()
+    count: Final = asyncio.create_task(count_tool())
+    beats: Final = tuple([beat async for beat in event_loop_beats_until_done_with_gc_paused(count)])
     result: Final = await count
     finished: Final = time.perf_counter()
 

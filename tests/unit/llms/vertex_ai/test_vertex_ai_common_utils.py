@@ -4,7 +4,7 @@ import json
 import threading
 import time
 import tracemalloc
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import Callable, Coroutine, Iterator, Mapping
 from contextlib import contextmanager
 from enum import Enum
 from functools import reduce
@@ -50,6 +50,7 @@ from litellm.llms.vertex_ai.common_utils import (
 from litellm.llms.vertex_ai.count_tokens import handler as vertex_count_tokens_handler
 from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.transformation import VertexAIAnthropicConfig
 from litellm.types.utils import CountContextManagement, TokenCountMessagesFormat, TokenCountResponse
+from tests.unit.conftest import event_loop_beats_until_done_with_gc_paused
 
 
 @pytest.mark.asyncio
@@ -118,17 +119,10 @@ def _tool_inlining_past_the_defs_budget() -> JsonValue:
     }
 
 
-async def _beats_until_done(task: asyncio.Task[TokenCountResponse | None]) -> AsyncIterator[float]:
-    while not task.done():
-        yield time.perf_counter()
-        await asyncio.sleep(0.005)
-
-
 @pytest.mark.asyncio
 async def test_vertex_gemini_count_tokens_refuses_a_tool_past_the_defs_budget_without_blocking_the_event_loop() -> None:
-    started: Final = time.perf_counter()
-    count: Final = asyncio.create_task(
-        VertexAITokenCounter().count_tokens(
+    def count_tool() -> Coroutine[object, object, TokenCountResponse | None]:
+        return VertexAITokenCounter().count_tokens(
             model_to_use="gemini-4-argon",
             messages=[{"role": "user", "content": "Count this"}],
             contents=None,
@@ -136,9 +130,11 @@ async def test_vertex_gemini_count_tokens_refuses_a_tool_past_the_defs_budget_wi
             tools=[_tool_inlining_past_the_defs_budget()],
             messages_format="anthropic",
         )
-    )
 
-    beats: Final = tuple([beat async for beat in _beats_until_done(count)])
+    await count_tool()
+    started: Final = time.perf_counter()
+    count: Final = asyncio.create_task(count_tool())
+    beats: Final = tuple([beat async for beat in event_loop_beats_until_done_with_gc_paused(count)])
     result: Final = await count
     finished: Final = time.perf_counter()
 

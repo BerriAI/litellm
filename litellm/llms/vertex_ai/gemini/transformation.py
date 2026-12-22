@@ -100,6 +100,7 @@ from ..common_utils import (
     gemini_video_metadata_from_openai,
     get_supports_response_schema,
     get_supports_system_message,
+    has_ref,
     normalize_youtube_url,
     raise_speech_metadata_rejected,
     with_forced_bare_root_unions_on_parameters,
@@ -1726,6 +1727,12 @@ def _tools_fit_for_caller_tool_config(
     return cast(Tools, fitted)  # cast-ok: same shape back
 
 
+def _forced_tool_pass_inlines_defs(optional_params: Mapping[str, object]) -> bool:
+    return _caller_tool_config(optional_params.get("extra_body")) is not None and has_ref(
+        cast(JsonValue, optional_params.get("tools"))  # cast-ok: LiteLLM built these tools as JSON request data
+    )
+
+
 def _has_google_maps_tool(tools: object) -> bool:
     """Return True if any tool object in the list has a 'googleMaps' key."""
     if not isinstance(tools, list):
@@ -2127,6 +2134,7 @@ async def async_transform_request_body(
     request_body: Final[RequestBody] = (
         await asyncify(transform)()
         if openai_messages_may_need_sync_media_fetch(inlined_messages, custom_llm_provider, model)
+        or _forced_tool_pass_inlines_defs(optional_params)
         else transform()
     )
     return _with_default_output_budget(
