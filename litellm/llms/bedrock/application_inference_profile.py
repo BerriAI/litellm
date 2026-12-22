@@ -156,6 +156,7 @@ class ApplicationInferenceProfileLookup(BaseAWSLLM):
         self._aws_params: Final = aws_params
         self._bearer_token: Final = bearer_token
         self._base_url: Final = base_url
+        self.asks_aws_control_plane: Final = base_url == bedrock_control_plane_base_url(None, aws_region_name)
         self._client: Final = client
         self.cache_key: Final = (
             f"{profile_arn}#{_credential_fingerprint(aws_params, self._bearer_token, self._base_url)}"
@@ -530,7 +531,8 @@ def _store(
 ) -> _CachedLookup:
     match looked_up:
         case FoundationModelFound():
-            found_models.set_cache(lookup.profile_arn, looked_up, ttl=math.inf)
+            if lookup.asks_aws_control_plane:
+                found_models.set_cache(lookup.profile_arn, looked_up, ttl=math.inf)
             lookups.set_cache(lookup.cache_key, looked_up, ttl=math.inf)
             return looked_up
         case ProfileLookupFailed(reason=reason):

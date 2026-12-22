@@ -499,6 +499,31 @@ def test_profile_fronting_a_model_other_than_claude_gives_none_and_is_never_look
     assert (first, later, worker.control_plane.call_count) == (None, None, 1)
 
 
+def _control_plane_with_a_gateway_naming(model_id: str) -> Callable[[httpx.Request], httpx.Response]:
+    aws: Final = _control_plane()
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.host != VPC_ENDPOINT_HOST:
+            return aws(request)
+        return httpx.Response(200, json=_get_inference_profile_answer("gateway", "a5md7k8bk571", model_id))
+
+    return answer
+
+
+def test_a_control_plane_endpoint_answer_is_not_shared_with_callers_of_the_regional_control_plane() -> None:
+    worker: Final = _worker(_control_plane_with_a_gateway_naming(SONNET_4_6))
+    through_the_gateway: Final = {**STATIC_KEYS, "aws_bedrock_control_plane_endpoint": f"https://{VPC_ENDPOINT_HOST}"}
+
+    gateway_answers: Final = (worker.resolve(through_the_gateway), worker.resolve(through_the_gateway))
+    shared_after_the_gateway: Final = found_claude_profile_model(HAIKU_PROFILE_ARN, worker.found_models)
+    regional_answer: Final = worker.resolve(STATIC_KEYS)
+
+    assert gateway_answers == (SONNET_4_6, SONNET_4_6)
+    assert (shared_after_the_gateway, regional_answer) == (None, HAIKU_5_5)
+    assert found_claude_profile_model(HAIKU_PROFILE_ARN, worker.found_models) == HAIKU_5_5
+    assert worker.control_plane.call_count == 2
+
+
 @pytest.mark.parametrize("route", ["", "converse/", "bedrock/", "bedrock/converse/"])
 def test_found_claude_profile_model_names_only_a_claude_model_a_lookup_found(route: str) -> None:
     worker: Final = _worker(_control_plane())
