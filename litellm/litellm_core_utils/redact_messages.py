@@ -14,6 +14,7 @@ import json
 from collections import deque
 from collections.abc import Awaitable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar
 
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
@@ -336,6 +337,7 @@ def _redact_tool_calls(tool_calls: Iterable[object] | None) -> None:
         function = attribute_or_none(tool_call, "function")
         if function is not None and has_attributes(function, _HasArguments, "arguments"):
             function.arguments = REDACTED_BY_LITELLM
+        _redact_field_when_present(attribute_or_none(tool_call, "custom"), "input")
 
 
 def _redact_function_call(function_call: object) -> None:
@@ -876,6 +878,36 @@ def _redact_prompt_derived_fields(response: object) -> None:
     redact_vertex_ai_metadata_from_logged_object(response)
 
 
+_HOSTED_TOOL_CONTENT_FIELDS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
+    {
+        "mcp_call": ("arguments", "output", "error"),
+        "mcp_approval_request": ("arguments",),
+        "code_interpreter_call": ("code", "outputs"),
+        "file_search_call": ("queries", "results"),
+        "computer_call": ("action", "actions"),
+        "computer_call_output": ("output",),
+        "local_shell_call": ("action",),
+        "local_shell_call_output": ("output",),
+        "shell_call": ("action",),
+        "shell_call_output": ("output",),
+        "apply_patch_call": ("operation",),
+        "apply_patch_call_output": ("output",),
+        "function_call_output": ("output",),
+        "custom_tool_call_output": ("output",),
+    }
+)
+
+
+def _hosted_tool_redactions(item: object) -> Mapping[str, object]:
+    item_type: Final = stream_item_field(item, "type")
+    fields: Final = _HOSTED_TOOL_CONTENT_FIELDS.get(item_type, ()) if isinstance(item_type, str) else ()
+    return {
+        field: REDACTED_BY_LITELLM if isinstance(value, str) else None
+        for field in fields
+        if (value := stream_item_field(item, field)) is not None
+    }
+
+
 def _redact_responses_api_output(output_items: Iterable[object]) -> None:
     """Helper to redact ResponsesAPIResponse output items."""
     for output_item in output_items:
@@ -905,6 +937,8 @@ def _redact_responses_api_output(output_items: Iterable[object]) -> None:
             and output_item.action is not None
         ):
             output_item.action = _redacted_web_search_action(output_item.action)
+        for field, redaction in _hosted_tool_redactions(output_item).items():
+            setattr(output_item, field, redaction)
 
 
 _RESPONSE_ITEMS: Final = TypeAdapter(tuple[object, ...])
@@ -981,6 +1015,7 @@ def _redacted_responses_api_output_item(item: object, redacted_str: str) -> obje
             if item_mapping.get("type") == "web_search_call" and item_mapping.get("action") is not None
             else {}
         ),
+        **_hosted_tool_redactions(item_mapping),
     }
 
 
@@ -1169,6 +1204,8 @@ def _redact_tool_calls_dict(message: Mapping[str, object]) -> None:
         for tool_call in tool_calls:
             if isinstance(tool_call, dict) and isinstance(tool_call.get("function"), dict):
                 tool_call["function"]["arguments"] = REDACTED_BY_LITELLM
+            if isinstance(tool_call, dict) and isinstance(tool_call.get("custom"), dict):
+                tool_call["custom"]["input"] = REDACTED_BY_LITELLM
 
     function_call: Final = message.get("function_call")
     if isinstance(function_call, dict) and "arguments" in function_call:

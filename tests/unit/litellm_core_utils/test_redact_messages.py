@@ -4977,3 +4977,129 @@ def test_retried_request_body_is_redacted_when_message_logging_is_off(mode: str)
         slo_in_place: Final = details["standard_logging_object"]
         assert isinstance(slo_in_place, Mapping)
         assert slo_in_place["recovered_provider_errors"] == expected_recovered
+
+
+_HOSTED_TOOL_ITEMS: Final[tuple[Mapping[str, JsonValue], ...]] = (
+    {"type": "mcp_call", "name": "n", "server_label": "s", "arguments": SECRET, "output": SECRET, "error": SECRET},
+    {"type": "mcp_approval_request", "name": "n", "server_label": "s", "arguments": SECRET},
+    {
+        "type": "code_interpreter_call",
+        "container_id": "c",
+        "status": "completed",
+        "code": SECRET,
+        "outputs": [{"type": "logs", "logs": SECRET}],
+    },
+    {
+        "type": "file_search_call",
+        "status": "completed",
+        "queries": [SECRET],
+        "results": [{"file_id": "f", "filename": "a", "score": 0.5, "text": SECRET}],
+    },
+    {
+        "type": "computer_call",
+        "call_id": "c",
+        "status": "completed",
+        "pending_safety_checks": [],
+        "action": {"type": "type", "text": SECRET},
+    },
+    {
+        "type": "local_shell_call",
+        "call_id": "c",
+        "status": "completed",
+        "action": {"type": "exec", "command": [SECRET], "env": {}},
+    },
+    {"type": "shell_call", "call_id": "c", "status": "completed", "action": {"commands": [SECRET]}},
+    {
+        "type": "shell_call_output",
+        "call_id": "c",
+        "status": "completed",
+        "output": [{"stdout": SECRET, "stderr": "", "outcome": {"type": "exit", "exit_code": 0}}],
+    },
+    {
+        "type": "apply_patch_call",
+        "call_id": "c",
+        "status": "completed",
+        "operation": {"type": "create_file", "path": "a", "diff": SECRET},
+    },
+    {"type": "apply_patch_call_output", "call_id": "c", "status": "completed", "output": SECRET},
+)
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redaction", ["global", "custom_logger"])
+@pytest.mark.parametrize("item", _HOSTED_TOOL_ITEMS, ids=lambda item: str(item["type"]))
+async def test_redaction_hides_hosted_tool_content_from_loggers_but_not_from_the_caller(
+    item: Mapping[str, JsonValue], redaction: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logger: Final = TestCustomLogger(message_logging=redaction == "global")
+    monkeypatch.setattr(litellm, "turn_off_message_logging", redaction == "global")
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+    provider_reply: Final = {
+        **mock_responses_api_response("private answer").model_dump(),
+        "output": [{"id": "item_1", **item}],
+    }
+
+    response: Final = await litellm.aresponses(
+        model="openai/gpt-5-mini",
+        input="hi",
+        api_key="fake-key",
+        client=AsyncHTTPHandler(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, json=provider_reply, request=request))
+        ),
+    )
+
+    await asyncio.wait_for(logger.logged.wait(), timeout=LOGGING_WORKER_DRAIN_TIMEOUT_SECONDS)
+    assert isinstance(response, ResponsesAPIResponse)
+    assert SECRET in response.model_dump_json()
+    logged: Final = logger.logged_standard_logging_payload
+    assert logged is not None
+    assert logged["response"]["output"][0]["type"] == item["type"]
+    assert SECRET not in json.dumps(logged["response"], default=str)
+    assert isinstance(logger.response_obj, ResponsesAPIResponse)
+    assert SECRET not in logger.response_obj.model_dump_json()
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redaction", ["global", "custom_logger"])
+async def test_redaction_hides_a_chat_custom_tool_input_from_loggers_but_not_from_the_caller(
+    redaction: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logger: Final = TestCustomLogger(message_logging=redaction == "global")
+    monkeypatch.setattr(litellm, "turn_off_message_logging", redaction == "global")
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+    tool_call: Final = {"id": "call_1", "type": "custom", "custom": {"name": "run_python", "input": SECRET}}
+    provider_reply: Final = {
+        "id": "chatcmpl-custom",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "gpt-5",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+                "finish_reason": "tool_calls",
+            }
+        ],
+    }
+    client: Final = AsyncOpenAI(
+        api_key="fake-key",
+        http_client=httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, json=provider_reply, request=request))
+        ),
+    )
+
+    response: Final = await litellm.acompletion(
+        model="openai/gpt-5", messages=[{"role": "user", "content": "hi"}], client=client
+    )
+
+    await asyncio.wait_for(logger.logged.wait(), timeout=LOGGING_WORKER_DRAIN_TIMEOUT_SECONDS)
+    assert isinstance(response, ModelResponse)
+    assert SECRET in response.model_dump_json()
+    logged: Final = logger.logged_standard_logging_payload
+    assert logged is not None
+    logged_call: Final = logged["response"]["choices"][0]["message"]["tool_calls"][0]
+    assert logged_call["custom"] == {"name": "run_python", "input": "redacted-by-litellm"}
+    assert isinstance(logger.response_obj, ModelResponse)
+    assert SECRET not in logger.response_obj.model_dump_json()
