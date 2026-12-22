@@ -59,12 +59,12 @@ class _Vendor:
 
 _VENDORS: Final[Mapping[str, _Vendor]] = {
     "quick": _Vendor("during_call", 0.3),
-    "slow": _Vendor("during_call", 1.6),
+    "slow": _Vendor("during_call", 2.6),
     "blocking": _Vendor("during_call", 0.3, _BLOCK),
     "mcp-quick": _Vendor("during_mcp_call", 0.3),
-    "mcp-slow": _Vendor("during_mcp_call", 1.6),
+    "mcp-slow": _Vendor("during_mcp_call", 2.6),
     "listed": _Vendor(["during_call", "during_mcp_call"], 0.3),
-    "openapi": _Vendor("during_mcp_call", 0.3),
+    "openapi": _Vendor("during_mcp_call", 1.0),
     _DEPLOYED: _Vendor(["during_call", "post_call"], 0.3),
     _GATE: _Vendor("pre_call", 0.1),
     "pre": _Vendor("pre_call", 0.2),
