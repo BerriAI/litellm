@@ -150,9 +150,25 @@ pub fn app_and_gateway_with_callbacks(
     api_base: &str,
     callbacks: Vec<Arc<dyn ErasedCallback>>,
 ) -> (Router, Arc<Gateway>) {
+    app_with_settings_and_callbacks(model, api_base, json!({}), json!({}), callbacks)
+}
+
+/// The app with `callbacks` run around each call, under the `litellm_settings` read as `settings`.
+pub fn app_with_settings_and_callbacks(
+    model: &str,
+    api_base: &str,
+    litellm_params: Value,
+    settings: Value,
+    callbacks: Vec<Arc<dyn ErasedCallback>>,
+) -> (Router, Arc<Gateway>) {
     let gateway = Arc::new(hosted_gateway(
-        public_model(test_params(model, api_base)),
-        MessagesSettings::default(),
+        public_model(
+            test_params(model, api_base)
+                .into_iter()
+                .chain(litellm_params.as_object().cloned().unwrap_or_default())
+                .collect(),
+        ),
+        serde_json::from_value(settings).unwrap(),
         None,
         RustHost::new(
             Arc::new(Callbacks::new(callbacks.into_iter().map(Into::into).collect()).unwrap()),

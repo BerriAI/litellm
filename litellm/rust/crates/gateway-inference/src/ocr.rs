@@ -39,7 +39,7 @@ pub(crate) async fn create<H: Host>(Checked { call, body }: Checked<H, Inference
     .await
 }
 
-struct OcrAttempt<'a> {
+pub(crate) struct OcrAttempt<'a> {
     route: &'a OcrRoute,
     upload: Option<Upload>,
     document: Value,

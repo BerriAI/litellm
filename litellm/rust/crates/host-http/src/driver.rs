@@ -7,16 +7,16 @@ use futures_util::{Stream, StreamExt, stream};
 
 use litellm_host::{
     call::{CallOutput, HostedCompletion, HostedMachine},
+    detached::ReadOn,
     interceptors::Interceptors,
     lifecycle::{observe_call, observe_unary},
     machine::MachineFault,
-    protocol::{ChunkStream, Protocol},
+    protocol::{ChunkStream, DetachedDrain, Protocol},
 };
 use litellm_host_rust::{Boundary, Driver, services::HostCallHandler};
 
 use crate::{Error, ResponseEncoder, StreamEncoder};
 
-type Output<E> = CallOutput<Response, http::Response<()>, Bytes, E>;
 type HostedDriver<P, S, H> = Driver<HostedMachine<P>, S, H>;
 
 pub async fn serve_unary<P, A, H, S>(
@@ -131,7 +131,8 @@ where
     .await
 }
 
-/// Render what [`run`] returned as the HTTP response [`serve`] would have sent.
+/// Render what [`run`] returned as the HTTP response [`serve`] would have sent. A body its client
+/// drops is read on as the protocol's [`detached_drain`](Protocol::detached_drain) says.
 pub fn render<A: StreamEncoder>(
     encoder: A,
     ran: Ran<A::Protocol>,
@@ -141,7 +142,12 @@ pub fn render<A: StreamEncoder>(
     Ok(body(encoded, encoder))
 }
 
-type Encoded<P> = Output<Error<<P as Protocol>::Error>>;
+type Encoded<P> = CallOutput<
+    Response,
+    (http::Response<()>, Option<DetachedDrain>),
+    Bytes,
+    Error<<P as Protocol>::Error>,
+>;
 
 fn encode<A: StreamEncoder>(
     encoder: &Arc<A>,
@@ -153,6 +159,7 @@ fn encode<A: StreamEncoder>(
             .map(CallOutput::Complete)
             .map_err(Error::Call),
         CallOutput::Stream { head, chunks } => {
+            let drain = A::Protocol::detached_drain(&head);
             let head = encoder.encode_stream_head(head).map_err(Error::Call)?;
             let encoder = encoder.clone();
             let chunks = chunks
@@ -160,7 +167,10 @@ fn encode<A: StreamEncoder>(
                     chunk.and_then(|chunk| encoder.encode_chunk(chunk).map_err(Error::Call))
                 })
                 .boxed();
-            Ok(CallOutput::Stream { head, chunks })
+            Ok(CallOutput::Stream {
+                head: (head, drain),
+                chunks,
+            })
         }
     }
 }
@@ -168,8 +178,11 @@ fn encode<A: StreamEncoder>(
 fn body<A: StreamEncoder>(encoded: Encoded<A::Protocol>, encoder: Arc<A>) -> Response {
     match encoded {
         CallOutput::Complete(response) => response,
-        CallOutput::Stream { head, chunks } => {
-            let body = chunks.map(move |chunk| {
+        CallOutput::Stream {
+            head: (head, drain),
+            chunks,
+        } => {
+            let body = ReadOn::new(chunks, drain).map(move |chunk| {
                 Ok::<_, Infallible>(
                     chunk.unwrap_or_else(|error| encoder.encode_stream_error(error)),
                 )

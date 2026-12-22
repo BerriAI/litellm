@@ -4424,7 +4424,10 @@ name = "litellm-gateway-inference"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "aws-smithy-eventstream",
+ "aws-smithy-types",
  "axum",
+ "base64 0.22.1",
  "bytes",
  "futures-util",
  "http-body 1.1.0",
@@ -4485,14 +4488,17 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
+ "litellm-call-scope",
  "litellm-coroutine",
  "litellm-cost",
  "litellm-secret-value",
+ "parking_lot",
  "rstest",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

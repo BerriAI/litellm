@@ -144,7 +144,8 @@ pub enum Ending {
     Raised(CallFailure),
     /// Its stream broke or carried the provider's error part way.
     StreamBroke { charge: Charge, cause: CallFailure },
-    /// The client dropped its stream after some of it was read, which is charged as served.
+    /// The client dropped its stream after some of it was read, which is charged as served, with
+    /// all the provider sent when the stream was read on to its end.
     Disconnected(ServedCall),
     /// The client dropped its stream before anything of it was read.
     Abandoned,
@@ -508,6 +509,7 @@ fn watch_stream<E: Endpoint, K: CallHooks>(
             }
         },
         move |outcome: Outcome<CallFailure>| {
+            let client_left = record::read(|entries| entries.client_left).unwrap_or(false);
             let (hooks, model_group, deployment, seen) = (
                 hooks.clone(),
                 model_group.clone(),
@@ -526,6 +528,9 @@ fn watch_stream<E: Endpoint, K: CallHooks>(
                         .or_else(|| seen.first_event.get().copied()),
                 };
                 let ending = match outcome {
+                    Outcome::Ended(counts) if client_left => {
+                        Ending::Disconnected(served(charged(counts)))
+                    }
                     Outcome::Ended(counts) => Ending::Served(served(charged(counts))),
                     Outcome::Dropped(counts) => Ending::Disconnected(served(charged(counts))),
                     Outcome::Failed { counted, cause, .. } => Ending::StreamBroke {
@@ -551,6 +556,88 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::{
+        messages::read_event,
+        observed_stream::{ObservedStream, Report, Stage},
+        ocr::OcrAttempt,
+        record::{CallRecord, test_deployment},
+        stream_event::Reading,
+    };
+
+    /// Hooks that change nothing.
+    struct Silent;
+
+    impl CallHooks for Silent {
+        async fn pre_call(
+            &self,
+            body: Map<String, Value>,
+        ) -> Result<Map<String, Value>, HookError> {
+            Ok(body)
+        }
+
+        async fn post_call_success(&self) -> Result<(), HookError> {
+            Ok(())
+        }
+
+        async fn response_headers(&self) {}
+
+        async fn log_success(&self) {}
+
+        async fn log_failure(&self) {}
+    }
+
+    /// A stage before the hooks' own that reports the end of the stream until it is released, as
+    /// the router's does while its cache answers.
+    struct Reporting(Option<oneshot::Receiver<()>>);
+
+    impl<E> Stage<E> for Reporting {
+        fn reads(&self) -> bool {
+            false
+        }
+
+        fn block(&mut self, _: &mut SseBlock, _: Option<&Reading>) -> Option<Report> {
+            None
+        }
+
+        fn on_end(&mut self) -> Option<Report> {
+            let released = self.0.take()?;
+            Some(Box::pin(async move {
+                let _ = released.await;
+            }))
+        }
+    }
+
+    #[rstest]
+    #[case::while_the_provider_still_sends(true, Some(CallFailure::ClientDisconnected))]
+    #[case::while_the_end_is_reported(false, None)]
+    #[tokio::test]
+    async fn a_stream_read_to_its_end_is_a_disconnect_only_when_its_client_left_before_the_end(
+        #[case] left_before_the_end: bool,
+        #[case] failure: Option<CallFailure>,
+    ) {
+        let leave = || record::write(|entries| entries.client_left = true).unwrap();
+        let ended = record::scope(CallRecord::new(), async {
+            let (release, released) = oneshot::channel();
+            let mut chunks = ObservedStream::new(futures_util::stream::empty().boxed(), read_event)
+                .with(Reporting(Some(released)));
+            let served = ServedBy {
+                model_group: "primary".to_owned(),
+                deployment: test_deployment("a"),
+            };
+            watch_stream::<OcrAttempt<'static>, Silent>(&mut chunks, Arc::new(Silent), served);
+            if left_before_the_end {
+                leave();
+            }
+            assert!(futures_util::poll!(chunks.next()).is_pending());
+            leave();
+            release.send(()).unwrap();
+            assert!(chunks.next().await.is_none());
+            record::read(|entries| (entries.ended(), entries.failure.clone())).unwrap()
+        })
+        .await;
+
+        assert_eq!(ended, (Some(record::Ended::Served), failure));
+    }
 
     fn usage(counts: Counts) -> Option<ChatCompletionsUsage> {
         Some(counts.messages_usage())

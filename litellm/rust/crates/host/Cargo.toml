@@ -7,6 +7,7 @@ repository.workspace = true
 
 [dependencies]
 bytes.workspace = true
+litellm-call-scope.workspace = true
 litellm-cost.workspace = true
 litellm-secret-value.workspace = true
 futures-util.workspace = true
@@ -14,8 +15,11 @@ litellm-coroutine.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync", "time"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tracing.workspace = true
 
 [dev-dependencies]
 litellm-cost = { workspace = true, features = ["test-support"] }
+parking_lot.workspace = true
 rstest.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

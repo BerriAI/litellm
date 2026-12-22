@@ -166,6 +166,7 @@ pub(crate) async fn scope_call_record(
         Body::new(Scoped {
             record,
             body: Some(body),
+            ended: false,
         })
     })
 }
@@ -175,6 +176,8 @@ pub(crate) async fn scope_call_record(
 struct Scoped {
     record: Arc<CallRecord>,
     body: Option<Body>,
+    /// The body was read to its end.
+    ended: bool,
 }
 
 impl HttpBody for Scoped {
@@ -189,7 +192,11 @@ impl HttpBody for Scoped {
         let Some(body) = this.body.as_mut() else {
             return Poll::Ready(None);
         };
-        litellm_call_scope::sync_scope(this.record.clone(), || Pin::new(body).poll_frame(context))
+        let polled = std::task::ready!(litellm_call_scope::sync_scope(this.record.clone(), || {
+            Pin::new(body).poll_frame(context)
+        }));
+        this.ended |= polled.is_none();
+        Poll::Ready(polled)
     }
 
     fn is_end_stream(&self) -> bool {
@@ -206,6 +213,9 @@ impl HttpBody for Scoped {
 impl Drop for Scoped {
     fn drop(&mut self) {
         let body = self.body.take();
+        if !self.ended {
+            self.record.0.lock().client_left = true;
+        }
         litellm_call_scope::sync_scope(self.record.clone(), || drop(body));
     }
 }
@@ -320,6 +330,7 @@ mod tests {
         drop(Scoped {
             record: record.clone(),
             body: Some(Body::from_stream(stream)),
+            ended: false,
         });
         assert_eq!(
             scope(record, async { added() }).await,
