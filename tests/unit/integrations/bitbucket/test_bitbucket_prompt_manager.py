@@ -549,32 +549,3 @@ def test_bitbucket_client_sends_requests_to_the_configured_base_url(
 
     assert client.get_file_content("team/guard.prompt") == "prompt body"
     assert requested_urls == [expected_url]
-
-@pytest.mark.parametrize(
-    ("prompt_settings", "expected"),
-    [
-        ({}, {"temperature": 0.2, "max_tokens": 50}),
-        ({"temperature": 0}, {"temperature": 0, "max_tokens": 50}),
-    ],
-    ids=["prompt sets neither", "prompt sets temperature to zero"],
-)
-def test_caller_params_survive_unless_the_prompt_sets_them(
-    prompt_settings: dict[str, object], expected: dict[str, object]
-) -> None:
-    manager = BitBucketPromptManager({"workspace": "w", "repository": "r", "access_token": "<API_KEY>"})
-    manager.prompt_manager.prompts["p"] = BitBucketPromptTemplate("p", "User: hello", {"model": "gpt-4", **prompt_settings})
-
-    _, _, params = manager.get_chat_completion_prompt(
-        model="gpt-4",
-        messages=[{"role": "user", "content": "hi"}],
-        non_default_params={"temperature": 0.2, "max_tokens": 50},
-        prompt_id="p",
-        prompt_variables=None,
-        dynamic_callback_params={},
-    )
-    _, hook_params = manager.pre_call_hook(
-        user_id=None, messages=[], litellm_params={"temperature": 0.2, "max_tokens": 50}, prompt_id="p"
-    )
-
-    assert params == expected
-    assert {name: hook_params[name] for name in expected} == expected

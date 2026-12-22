@@ -375,7 +375,7 @@ class ArizePhoenixPromptManager(CustomPromptManagement):
                     "frequency_penalty",
                     "presence_penalty",
                 ]:
-                    if prompt_metadata.get(param) is not None:
+                    if param in prompt_metadata:
                         litellm_params[param] = prompt_metadata[param]
 
             return final_messages, litellm_params
@@ -452,7 +452,7 @@ class ArizePhoenixPromptManager(CustomPromptManagement):
                 "frequency_penalty",
                 "presence_penalty",
             ]:
-                if prompt_metadata.get(param) is not None:
+                if param in prompt_metadata:
                     optional_params[param] = prompt_metadata[param]
 
             return PromptManagementClient(

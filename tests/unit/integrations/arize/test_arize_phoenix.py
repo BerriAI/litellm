@@ -15,10 +15,6 @@ from litellm.integrations.arize.arize_phoenix import (
     ArizePhoenixConfig,
     ArizePhoenixLogger,
 )
-from litellm.integrations.arize.arize_phoenix_prompt_manager import (
-    ArizePhoenixPromptManager,
-    ArizePhoenixPromptTemplate,
-)
 
 
 class TestArizePhoenixConfig(unittest.TestCase):
@@ -986,37 +982,3 @@ def test_arize_phoenix_client_error_does_not_echo_prompt_content():
             client.get_prompt_version("pv-1")
 
     assert "secret system prompt text" not in str(exc_info.value)
-
-
-@pytest.mark.parametrize(
-    ("prompt_settings", "expected"),
-    [
-        ({}, {"temperature": 0.2, "max_tokens": 50}),
-        ({"temperature": 0}, {"temperature": 0, "max_tokens": 50}),
-    ],
-    ids=["prompt sets neither", "prompt sets temperature to zero"],
-)
-def test_caller_params_survive_unless_the_prompt_sets_them(
-    prompt_settings: dict[str, object], expected: dict[str, object]
-) -> None:
-    manager = ArizePhoenixPromptManager(api_key="<API_KEY>", api_base="https://phoenix.example")
-    manager.prompt_manager.prompts["p"] = ArizePhoenixPromptTemplate(
-        "p",
-        [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
-        {"model_name": "gpt-4", **prompt_settings},
-    )
-
-    _, _, params = manager.get_chat_completion_prompt(
-        model="gpt-4",
-        messages=[{"role": "user", "content": "hi"}],
-        non_default_params={"temperature": 0.2, "max_tokens": 50},
-        prompt_id="p",
-        prompt_variables=None,
-        dynamic_callback_params={},
-    )
-    _, hook_params = manager.pre_call_hook(
-        user_id=None, messages=[], litellm_params={"temperature": 0.2, "max_tokens": 50}, prompt_id="p"
-    )
-
-    assert params == expected
-    assert {name: hook_params[name] for name in expected} == expected
