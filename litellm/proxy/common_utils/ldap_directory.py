@@ -614,7 +614,9 @@ def _outcomes(members: _Members, resolved: Mapping[str, _Member]) -> _Outcomes:
 
 def _uid_member(settings: LDAPSyncSettings, matches: Sequence[_Entry]) -> _Member:
     accounts: Final = tuple(entry for entry in matches if not _is_computer_or_contact(entry))
-    candidates: Final = accounts or tuple(matches)
+    candidates: Final = accounts or tuple(
+        entry for entry in matches if _one(entry, settings.user_match_attribute) is not None
+    )
     if len(candidates) > 1:
         return _AMBIGUOUS
     return _user(settings, candidates[0]) if candidates else None
@@ -701,6 +703,8 @@ def _uid_batch(
     if isinstance(entries, DirectoryError):
         return MappingProxyType(dict.fromkeys(names, entries))
     values: Final = _lookup_values(client, settings, names, entries, stop)
+    if values == _FAILED_SEARCH:
+        return _uid_each(client, settings, names, stop)
     if isinstance(values, DirectoryError):
         return MappingProxyType(dict.fromkeys(names, values))
     keyed: Final = tuple((frozenset(_fold(value) for value in values.get(entry.dn, ())), entry) for entry in entries)
@@ -912,7 +916,9 @@ def _read_group(
         return header
     team_id, name = header
     members: Final = outcomes[entry.dn]
-    error: Final = next((member for member in members if isinstance(member, DirectoryError)), None)
+    errors: Final = tuple(member for member in members if isinstance(member, DirectoryError))
+    lost: Final = next((error for error in errors if error.reason == _CONNECTION_LOST.reason), None)
+    error: Final = lost if lost is not None else next(iter(errors), None)
     if error is not None:
         return DirectoryError(error.reason, entry.dn)
     users: Final = frozenset(member for member in members if isinstance(member, DirectoryUser))
