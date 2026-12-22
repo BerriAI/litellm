@@ -32,6 +32,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     CallType, Checked, Error, Gateway, JsonObject,
+    call_controls::{self, CallControls},
     error::ErrorFormat,
     model_restamp::{ReportedModel, Stamp},
     observed_stream::ObservedStream,
@@ -65,7 +66,9 @@ pub async fn create<H: Host>(Checked { call, body }: Checked<H, JsonObject>) -> 
             record::name_session(&call.headers, metadata);
         }
         let max_base64_length = call.gateway.max_base64_length_for_logging;
+        let controls = CallControls::of(&call.headers, &body);
         record::write(|entries| {
+            entries.controls = controls;
             entries
                 .logged_request
                 .record_request_body(&body, max_base64_length)
@@ -199,13 +202,14 @@ impl<H: Host> RouteAttempt for MessagesAttempt<'_, H> {
             self.gateway.secrets.as_ref(),
         )
         .await?;
+        let requested = record::read(|entries| entries.controls.timeouts).unwrap_or_default();
+        let streamed = <Self as Endpoint>::is_streaming(&self.body);
+        let configured = shaping.settings.request_timeout();
+        let named =
+            routing::named_timeout(deployment, requested, attempt.timeout, streamed, configured);
+        record::write(|entries| entries.timed_by_caller = named.is_some());
         let call = MessagesCall {
-            timeout: routing::timeout(
-                deployment,
-                attempt.timeout,
-                <Self as Endpoint>::is_streaming(&self.body),
-                shaping.settings.request_timeout(),
-            ),
+            timeout: routing::timeout(deployment, requested, attempt.timeout, streamed, configured),
             extra_headers: self.forwarded_headers.cloned(),
             ..project(
                 deployment,
@@ -329,7 +333,10 @@ fn project(
     let params = &deployment.params;
     let client_params = body
         .into_iter()
-        .filter(|(name, _)| !REQUEST_SETTINGS.contains(&name.as_str()))
+        .filter(|(name, _)| {
+            !REQUEST_SETTINGS.contains(&name.as_str())
+                && !call_controls::BODY_KEYS.contains(&name.as_str())
+        })
         .map(|(name, value)| match name.as_str() {
             "model" => (name, Value::from(params.model.as_str())),
             _ => (name, value),

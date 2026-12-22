@@ -1,6 +1,6 @@
 //! What a Messages request carries in its body.
 
-use litellm_gateway_inference::messages::REQUEST_SETTINGS;
+use litellm_gateway_inference::{call_controls, messages::REQUEST_SETTINGS};
 use litellm_llms_types::formats::messages::MessagesOptionalParams;
 use litellm_python_compat::unicode::isspace;
 use serde_json::{Map, Value};
@@ -11,8 +11,9 @@ const REQUIRED: [&str; 2] = ["model", "messages"];
 const HOSTED_TOOLS: [&str; 2] = ["mcp", "advisor_20260301"];
 
 /// A key the Messages request type does not name is sent on to the provider by the Rust route,
-/// and the proxy reads its own (`user`, `tags`, `timeout`, `fallbacks`). The Rust route reads
-/// the request's messages settings (`drop_params`, `additional_drop_params`) as the proxy does.
+/// and the proxy reads its own (`user`, `tags`, `fallbacks`). The Rust route reads the request's
+/// messages settings (`drop_params`, `additional_drop_params`) and its call controls (`timeout`,
+/// `num_retries`) as the proxy does.
 /// The rest are Messages params the proxy acts on before the provider sees them. `thread` and
 /// `diagnostics` can each name an earlier message, and the proxy keeps which key each message was
 /// answered to (`MessageThreadOwnership`).
@@ -21,6 +22,7 @@ pub(in crate::admit) fn fields(_: &Admit, fields: &Map<String, Value>) -> Option
     let is_read = |key: &str| {
         REQUIRED.contains(&key)
             || REQUEST_SETTINGS.contains(&key)
+            || call_controls::BODY_KEYS.contains(&key)
             || MessagesOptionalParams::fields().any(|name| name == key)
     };
     [
@@ -29,6 +31,7 @@ pub(in crate::admit) fn fields(_: &Admit, fields: &Map<String, Value>) -> Option
             !fields.get("model").is_some_and(Value::is_string),
         ),
         ("unread_key", fields.keys().any(|key| !is_read(key))),
+        ("call_controls", call_controls::unread_key(fields).is_some()),
         ("cache_control", sent("cache_control").is_some()),
         ("thread", sent("thread").is_some()),
         ("diagnostics", sent("diagnostics").is_some()),
@@ -90,6 +93,7 @@ mod tests {
     #[case::a_tool_the_provider_runs(
         r#","tools":[{"name":"get_weather","input_schema":{"type":"object"}},{"type":"web_search_20250305","name":"web_search"}]"#
     )]
+    #[case::the_calls_controls(r#","timeout":30,"num_retries":0,"disable_fallbacks":true"#)]
     #[case::a_container_by_id(r#","container":"container_1""#)]
     #[case::safeguards_the_provider_answers(
         r#","safeguards":[{"type":"dangerous_tool_use","classifier_context":{"v":1}}]"#
@@ -104,6 +108,7 @@ mod tests {
 
     #[rstest]
     #[case::an_unknown_param(r#","not_a_param":1"#, "unread_key")]
+    #[case::a_timeout_that_is_no_number(r#","timeout":"30""#, "call_controls")]
     #[case::cache_control(r#","cache_control":{"type":"ephemeral"}"#, "cache_control")]
     #[case::thread(r#","thread":{"type":"create"}"#, "thread")]
     #[case::diagnostics_of_an_earlier_message(

@@ -7,6 +7,7 @@ use axum::http::{
 };
 use litellm_config::{LiteLlmSettings, PassThroughEndpoint};
 use litellm_gateway_inference::{
+    call_controls::{self, NUM_RETRIES_HEADER, STREAM_TIMEOUT_HEADER, TIMEOUT_HEADER},
     client_headers,
     messages::INCLUDE_COST_HEADER,
     record::{self, SESSION_HEADER, SPEND_LOGS_METADATA_HEADER, SpendLogsMetadata, TRACE_HEADER},
@@ -24,10 +25,13 @@ const CALL_ID: &str = "x-litellm-call-id";
 /// The one proxy header the auth core reads, so the caller check decides on it.
 pub(super) const TEAM_HEADER: &str = "x-litellm-team-id";
 /// The proxy headers the Rust call reads as Python does.
-const SERVED_PROXY_HEADERS: [&str; 6] = [
+const SERVED_PROXY_HEADERS: [&str; 9] = [
     CALL_ID,
     TEAM_HEADER,
     INCLUDE_COST_HEADER,
+    TIMEOUT_HEADER,
+    STREAM_TIMEOUT_HEADER,
+    NUM_RETRIES_HEADER,
     TRACE_HEADER,
     SESSION_HEADER,
     SPEND_LOGS_METADATA_HEADER,
@@ -136,6 +140,10 @@ pub(super) fn headers(admit: &Admit, request: &Parts) -> Option<Reason> {
             headers
                 .get(TEAM_HEADER)
                 .is_some_and(|team| team.to_str().is_err()),
+        ),
+        (
+            "call_controls",
+            call_controls::unread_header(headers).is_some(),
         ),
         ("trace_id", record::holds_unread_trace(headers)),
         (

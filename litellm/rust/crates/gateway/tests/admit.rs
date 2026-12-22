@@ -369,6 +369,7 @@ impl Sent {
 #[case::deployment_pricing("deployment_pricing")]
 #[case::messages_settings("messages_settings")]
 #[case::request_metadata("request_metadata")]
+#[case::call_controls("call_controls")]
 #[case::logging_headers("logging_headers")]
 #[case::message_ownership("message_ownership")]
 #[case::request_timeout_float_refuses("request_timeout_float_refuses")]
