@@ -1599,6 +1599,22 @@ def test_unpack_defs_accepts_a_schema_whose_copies_come_to_exactly_the_budget() 
     }
 
 
+def test_unpack_defs_counts_numbers_by_the_bytes_they_take_in_json() -> None:
+    schema: Final = {
+        "type": "object",
+        "properties": {f"field{index}": {"$ref": "#/$defs/Code"} for index in range(10)},
+        "$defs": {"Code": {"type": "integer", "enum": list(range(100, 200))}},
+    }
+    expanded_bytes: Final = len(
+        json.dumps({f"field{index}": schema["$defs"]["Code"] for index in range(10)}, separators=(",", ":"))
+    )
+    unpacked: Final = copy.deepcopy(schema)
+
+    unpack_defs(unpacked, {}, max_inlined_bytes=3 * expanded_bytes)
+
+    assert unpacked["properties"]["field9"] == {"type": "integer", "enum": list(range(100, 200))}
+
+
 def _levels_doubling_down_to_a_string(depth: int) -> dict[str, object]:
     return {
         **{

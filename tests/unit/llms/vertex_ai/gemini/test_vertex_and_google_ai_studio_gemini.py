@@ -665,6 +665,62 @@ def _defs_doubling_at_every_level(depth: int) -> dict[str, object]:
 
 
 @pytest.mark.timeout(30)
+@pytest.mark.parametrize("unsent", ["examples", "$comment"])
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_a_tool_whose_shared_def_carries_annotations_gemini_drops_maps_under_the_limit(
+    config: VertexGeminiConfig, unsent: str
+) -> None:
+    annotation: Final = (
+        [f"product-code-{index:030d}" for index in range(200)] if unsent == "examples" else "x" * 9_000
+    )
+    codes: Final = {
+        "type": "object",
+        "properties": {
+            "examples": {"type": "array", "items": {"$ref": "#/$defs/Code"}},
+            **{f"code{index}": {"$ref": "#/$defs/Code"} for index in range(1200)},
+        },
+        "$defs": {"Code": {"type": "string", "description": "A product code.", unsent: annotation}},
+    }
+
+    mapped: Final = config.map_openai_params(
+        non_default_params={"tools": [_function_tool("codes", codes)]},
+        optional_params={},
+        model="gemini-2.5-flash",
+        drop_params=False,
+    )
+
+    properties: Final = mapped["tools"][0]["function_declarations"][0]["parameters"]["properties"]
+    assert properties["code1199"] == {"type": "string", "description": "A product code."}
+    assert properties["examples"] == {
+        "type": "array",
+        "items": {"type": "string", "description": "A product code."},
+    }
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_a_tool_sharing_one_integer_enum_def_across_many_fields_maps_under_the_limit(
+    config: VertexGeminiConfig,
+) -> None:
+    codes: Final = {
+        "type": "object",
+        "properties": {f"code{index}": {"$ref": "#/$defs/Code"} for index in range(600)},
+        "$defs": {"Code": {"type": "integer", "enum": list(range(1000))}},
+    }
+
+    mapped: Final = config.map_openai_params(
+        non_default_params={"tools": [_function_tool("codes", codes)]},
+        optional_params={},
+        model="gemini-2.5-flash",
+        drop_params=False,
+    )
+
+    assert mapped["tools"][0]["function_declarations"][0]["parameters"]["properties"]["code599"] == {
+        "type": "integer"
+    }
+
+
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize(
     ("config", "provider"), [(GoogleAIStudioGeminiConfig(), "gemini"), (VertexGeminiConfig(), "vertex_ai")]
 )

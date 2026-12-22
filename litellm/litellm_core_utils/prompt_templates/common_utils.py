@@ -4,6 +4,7 @@ Common utility functions used for translating messages across providers
 
 import importlib
 import json
+import math
 import sys
 import warnings
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
@@ -1038,6 +1039,14 @@ def get_completion_messages(
 # ---------------------------------------------------------------------------
 
 
+def _json_number_bytes(number: float) -> int:
+    if isinstance(number, float):
+        return len(repr(number))
+    if number == 0:
+        return 1
+    return int(math.log10(abs(number))) + 1 + (number < 0)
+
+
 def _estimate_json_bytes(obj: object) -> int:
     """Estimate the JSON-serialised byte size of ``obj`` without materialising
     JSON. Walks iteratively (no recursion stack risk).
@@ -1068,7 +1077,7 @@ def _estimate_json_bytes(obj: object) -> int:
         elif x is None:
             total += 4
         elif isinstance(x, (int, float)):
-            total += 24  # generous upper bound for stringified numbers
+            total += _json_number_bytes(x)
         else:
             total += 24
     return total

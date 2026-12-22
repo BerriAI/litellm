@@ -1191,6 +1191,27 @@ def _subschemas(keyword: str, value: JsonValue) -> Iterable[JsonValue]:
             return ()
 
 
+_ANNOTATIONS_GEMINI_SCHEMAS_LACK: Final = frozenset({"examples", "$comment"})
+
+
+def _drop_annotations_gemini_schemas_lack(schema: JsonValue, depth: int = 0) -> None:
+    if depth > DEFAULT_MAX_RECURSE_DEPTH or not isinstance(schema, dict):
+        return
+    for keyword in _ANNOTATIONS_GEMINI_SCHEMAS_LACK.intersection(schema):
+        del schema[keyword]  # rebind-ok: the schema builders edit their own copy in place
+    for subschema in chain.from_iterable(starmap(_subschemas, schema.items())):
+        _drop_annotations_gemini_schemas_lack(subschema, depth + 1)
+
+
+def drop_annotations_gemini_tools_lack(tools: Iterable[JsonValue]) -> None:
+    for tool in tools:
+        match tool:
+            case {"function": {"parameters": dict() as parameters}}:
+                _drop_annotations_gemini_schemas_lack(parameters)
+            case _:
+                pass
+
+
 def _const_as_declared(value: JsonValue, declared_type: JsonValue) -> JsonValue:
     match value:
         case float() if value.is_integer() and not _declared_type_holds(declared_type, "number"):
@@ -1350,6 +1371,9 @@ def build_vertex_schema_within(
     # Get valid fields from Schema TypedDict
     valid_schema_fields: Final = set(get_type_hints(Schema).keys())
 
+    _drop_annotations_gemini_schemas_lack(
+        cast(JsonValue, parameters),  # cast-ok: tool and response schemas are JSON request data
+    )
     defs: Final = parameters.pop("$defs", {})
     # Expand $ref references in parameters using the definitions
     # Note: We don't pre-flatten defs as that causes exponential memory growth
