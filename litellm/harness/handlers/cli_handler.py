@@ -21,6 +21,7 @@ from litellm.constants import (
     HARNESS_RESUME_COMMAND_TIMEOUT_SECONDS,
     HARNESS_STDERR_TAIL_LINES,
     HARNESS_STREAM_READ_CHUNK_BYTES,
+    HARNESS_VERSION_COMMAND_TIMEOUT_SECONDS,
 )
 from litellm.harness.context import SessionContext
 from litellm.harness.errors import HarnessError, HarnessInstallFailed, SandboxError
@@ -137,6 +138,20 @@ async def resumable_session_id(
     return await import_session_copy(sandbox, copy, setup_env)
 
 
+async def config_for_installed_version(
+    config: BaseCLIHarnessConfig[object, object], sandbox: Sandbox
+) -> BaseCLIHarnessConfig[object, object]:
+    command: Final = config.get_version_command()
+    if command is None:
+        return config
+    try:
+        run: Final = await sandbox.run(command, timeout=HARNESS_VERSION_COMMAND_TIMEOUT_SECONDS)
+    except SandboxError as exc:
+        verbose_logger.debug("harness: could not read the version of %s: %s", config.get_binary(), exc)
+        return config
+    return config.for_version(run.stdout) if run.exit_code == 0 else config
+
+
 async def copy_skills(sandbox: Sandbox, skills: Sequence[str], skills_root: str) -> None:
     for skill in skills:
         name = os.path.basename(os.path.realpath(os.fspath(skill)))
@@ -162,6 +177,7 @@ class CLIHarnessHandler(BaseHarnessHandler):
             raise HarnessInstallFailed(
                 f"`{binary}` was not found on PATH in the sandbox. Install it with: {self.config.get_install_hint()}"
             )
+        self.config = await config_for_installed_version(self.config, ctx.sandbox)
         private_dir = await private_dir_for(ctx.sandbox)
         setup = self.config.transform_session_setup(ctx, private_dir)
         for link, cache_subpath in setup.persisted_dirs:

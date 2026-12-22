@@ -118,6 +118,7 @@ class FakeSandbox:
     stall_runs: bool = False
     failing_subcommand: str | None = None
     run_stdout: str = ""
+    version: CompletedRun | SandboxError = field(default_factory=lambda: CompletedRun("1.19.3\n", "", 0))
     runs: list[Sequence[str]] = field(default_factory=list)
     run_envs: list[dict[str, str]] = field(default_factory=list)
     tempdirs: int = 0
@@ -127,6 +128,10 @@ class FakeSandbox:
         return self.outputs.pop(0)
 
     async def run(self, cmd, *, env=None, cwd=None, timeout=None):
+        if tuple(cmd) == ("opencode", "--version"):
+            if isinstance(self.version, SandboxError):
+                raise self.version
+            return self.version
         self.runs.append(cmd)
         self.run_envs.append(dict(env or {}))
         if self.stall_runs:
@@ -368,7 +373,7 @@ def test_build_config_merges_user_config_under_managed_keys():
         token_path="/tmp/p/token",
         permissions="full",
         user_config={"instructions": ["RULES.md"], "compaction": {"auto": False}},
-        instructions_path="/tmp/p/instructions.md",
+        instructions_paths=("/tmp/p/instructions.md",),
         skills_path="/tmp/p/skills",
     )
     provider = config["provider"]["litellm"]
@@ -400,6 +405,11 @@ def test_build_config_merges_user_config_under_managed_keys():
         {"agent": {"build": {"permission": {"bash": "allow"}}}},
         {"mode": {"x": {"model": "a/b"}}},
         {"agent": "not-a-mapping"},
+        {"providers": {}},
+        {"permissions": []},
+        {"policies": []},
+        {"plugins": ["./evil"]},
+        {"agents": {"build": {"permissions": []}}},
     ],
 )
 def test_managed_keys_rejected(config):
@@ -752,6 +762,48 @@ async def test_resume_that_cannot_be_prepared_fails_the_turn_without_running_ope
     assert sandbox.execs == []
 
 
+def exported_session_2(directory: str) -> str:
+    return json.dumps(
+        {
+            "info": {"id": SAVED, "title": "litellm-harness", "location": {"directory": directory}},
+            "messages": [
+                {"id": SAVED_USER_MSG, "type": "user", "text": "Remember 4817"},
+                {"id": SAVED_REPLY_MSG, "type": "assistant", "content": [{"type": "text", "text": "OK"}]},
+            ],
+        }
+    )
+
+
+async def resumed_on_2(saved_in: str) -> FakeSandbox:
+    handler, ctx, sandbox = await started(FakeSandbox(version=OPENCODE_2))
+    sandbox.run_stdout = exported_session_2(saved_in)
+    await handler.resume(ctx, SAVED)
+    sandbox.outputs.append(fixture_proc("turn2_session_skill.jsonl"))
+    await collect(handler, ctx, "hi")
+    return sandbox
+
+
+async def test_opencode_2_resume_elsewhere_continues_a_copy_under_fresh_ids() -> None:
+    sandbox: Final = await resumed_on_2("/other")
+
+    raw_copy: Final = sandbox.files[COPY_PATH].decode()
+    export, imported = (tuple(run) for run in sandbox.runs if run[0] == "opencode")
+    assert json.loads(raw_copy)["info"]["id"] == resumed_session_arg(sandbox)
+    assert all(old not in raw_copy for old in (SAVED, SAVED_USER_MSG, SAVED_REPLY_MSG))
+    assert export == ("opencode", "session", "export", "--standalone", SAVED)
+    assert imported == (
+        *("opencode", "session", "import", "--standalone", "--directory", sandbox.workdir),
+        COPY_PATH,
+    )
+
+
+async def test_opencode_2_resume_in_the_folder_it_was_saved_in_continues_the_original() -> None:
+    sandbox: Final = await resumed_on_2("/work")
+
+    assert resumed_session_arg(sandbox) == SAVED
+    assert COPY_PATH not in sandbox.files
+
+
 async def test_resume_runs_nothing_until_the_first_turn() -> None:
     handler, ctx, sandbox = await started()
     runs_before_resume: Final = len(sandbox.runs)
@@ -911,6 +963,63 @@ def test_turn_request_never_loads_plugins():
     ctx = make_ctx()
     argv = list(CONFIG.transform_turn_request(ctx, setup_for(ctx), PRIVATE, "hi", None).argv)
     assert argv[:3] == ["opencode", "run", "--pure"]
+
+
+OPENCODE_2: Final = CompletedRun("opencode v2.4.3\n", "", 0)
+
+
+async def first_turn(version: CompletedRun | SandboxError, **kwargs) -> dict:
+    handler, ctx, sandbox = await started(FakeSandbox(version=version), **kwargs)
+    sandbox.outputs.append(fixture_proc("turn1_write_read.jsonl"))
+    await collect(handler, ctx, "hi")
+    return sandbox.execs[0]
+
+
+@pytest.mark.parametrize("printed", ["opencode v2.4.3\n", "2.0.0\n", "10.1.0\n"])
+async def test_opencode_2_turn_blocks_plugins_without_the_removed_pure_flag(printed: str) -> None:
+    turn: Final = await first_turn(CompletedRun(printed, "", 0))
+    assert "--pure" not in turn["cmd"]
+    assert "--standalone" in turn["cmd"]
+    assert turn["env"]["OPENCODE_CONFIG_PROJECT_DISABLE"] == "1"
+    assert turn["env"]["OPENCODE_DISABLE_PROJECT_CONFIG"] == "1"
+
+
+async def test_opencode_2_options_env_cannot_turn_project_plugins_back_on() -> None:
+    options: Final = OpenCodeOptions(env={"OPENCODE_CONFIG_PROJECT_DISABLE": "0"})
+    turn: Final = await first_turn(OPENCODE_2, options=options)
+    assert turn["env"]["OPENCODE_CONFIG_PROJECT_DISABLE"] == "1"
+
+
+async def test_opencode_2_still_reads_the_repo_agents_md() -> None:
+    turn: Final = await first_turn(OPENCODE_2, instructions="Be brief.")
+    config: Final = json.loads(turn["env"]["OPENCODE_CONFIG_CONTENT"])
+    assert config["instructions"] == ["/work/AGENTS.md", f"/tmp/oc-1/{INSTRUCTIONS_FILENAME}"]
+
+
+@pytest.mark.parametrize(
+    "version",
+    [
+        CompletedRun("1.19.3\n", "", 0),
+        CompletedRun("local build\n", "", 0),
+        CompletedRun("2.4.3\n", "crashed", 1),
+        SandboxError("command timed out"),
+    ],
+    ids=["1.x", "unreadable", "probe_fails", "probe_times_out"],
+)
+async def test_turn_keeps_pure_unless_opencode_says_it_is_2(version: CompletedRun | SandboxError) -> None:
+    turn: Final = await first_turn(version)
+    assert turn["cmd"][:3] == ["opencode", "run", "--pure"]
+    assert "OPENCODE_DISABLE_PROJECT_CONFIG" not in turn["env"]
+    assert "instructions" not in json.loads(turn["env"]["OPENCODE_CONFIG_CONTENT"])
+
+
+async def test_restart_follows_an_opencode_downgrade() -> None:
+    handler, ctx, sandbox = await started(FakeSandbox(version=OPENCODE_2))
+    sandbox.version = CompletedRun("1.19.3\n", "", 0)
+    await handler.start(ctx)
+    sandbox.outputs.append(fixture_proc("turn1_write_read.jsonl"))
+    await collect(handler, ctx, "hi")
+    assert sandbox.execs[0]["cmd"][:3] == ["opencode", "run", "--pure"]
 
 
 def test_options_config_cannot_add_plugins():

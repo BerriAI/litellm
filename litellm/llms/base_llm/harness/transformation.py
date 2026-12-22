@@ -123,6 +123,14 @@ class BaseCLIHarnessConfig(BaseHarnessConfig[OptionsT], Generic[OptionsT, Stream
     def get_install_hint(self) -> str:
         """How to install the binary; shown in HarnessInstallFailed."""
 
+    def get_version_command(self) -> Sequence[str] | None:
+        """Command that prints the installed runtime's version, or None when every version is driven the same way."""
+        return None
+
+    def for_version(self, version_output: str) -> BaseCLIHarnessConfig[OptionsT, StreamStateT]:
+        """The config that drives the installed version, from the version command's stdout."""
+        return self
+
     @abstractmethod
     def transform_session_setup(self, ctx: SessionContext, private_dir: str) -> HarnessSessionSetup:
         """Config files, env and persisted dirs for the session."""
