@@ -1,5 +1,6 @@
 import asyncio
-from collections.abc import Awaitable, Callable
+import types
+from collections.abc import Awaitable, Callable, Generator, Iterator
 from typing import Final
 
 import pytest
@@ -330,6 +331,31 @@ async def test_a_timed_run_returns_what_the_guardrail_returns_and_raises_what_it
     await beside.start_during(hook())
 
     assert outcomes == ["checked"]
+
+
+@types.coroutine
+def _generator_hook() -> Generator[None, None, str]:
+    yield
+    return "checked"
+
+
+class _IteratorAwaitable:
+    def __await__(self) -> Iterator[None]:
+        return iter(())
+
+
+@pytest.mark.asyncio
+async def test_a_hook_that_is_not_a_native_coroutine_runs_untimed() -> None:
+    beside: Final = CallBeside()
+    outcomes: Final[list[object]] = []
+
+    async def hook() -> None:
+        outcomes.append(await GuardrailRun(beside).timed(_generator_hook()))
+        outcomes.append(await GuardrailRun(beside).timed(_IteratorAwaitable()))
+
+    await beside.start_during(hook())
+
+    assert outcomes == ["checked", None]
 
 
 @pytest.mark.asyncio

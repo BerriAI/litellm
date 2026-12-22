@@ -135,6 +135,9 @@ class GuardrailRun:
         self._beside.add(record)
 
     async def timed(self, run: Awaitable[_T]) -> _T:
+        """Await ``run``, timing its steps when it is a native coroutine; any other awaitable runs untimed."""
+        if not isinstance(run, types.CoroutineType):
+            return await run
         collecting: Final = during_records.set(self)
         try:
             return await self._timed_steps(run)
