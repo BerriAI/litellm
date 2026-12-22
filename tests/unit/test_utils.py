@@ -63,6 +63,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATUR
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.litellm_core_utils.model_retirement import is_hidden_as_retired
+from litellm.litellm_core_utils.thread_pool_executor import BoundedLoggingThreadPoolExecutor
 from litellm.litellm_core_utils.thread_pool_executor import executor as logging_executor
 from litellm.llms.base_llm.audio_transcription.transformation import BaseAudioTranscriptionConfig
 from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
@@ -14041,3 +14042,36 @@ def test_remove_strict_from_schema_keeps_a_schema_named_strict_and_drops_the_key
         name_map: {"strict": {"type": "object"}, "query": {"type": "string"}},
         "required": ["strict", "query"],
     }
+
+
+def test_a_call_that_finishes_after_the_logging_executor_stopped_still_logs_its_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Outcomes(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.seen: Final[list[str]] = []
+
+        def log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+            self.seen.append("success")
+
+        def log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+            self.seen.append("failure")
+
+    outcomes: Final = Outcomes()
+    stopped_executor: Final = BoundedLoggingThreadPoolExecutor(max_workers=1, max_pending_tasks=1)
+    stopped_executor.shutdown()
+    monkeypatch.setattr(litellm.utils, "executor", stopped_executor)
+    monkeypatch.setattr(litellm, "callbacks", [outcomes])
+
+    response: Final = cast(
+        ModelResponse,
+        litellm.completion(
+            model="openai/some-model",
+            messages=[{"role": "user", "content": "hi"}],
+            mock_response="hello",
+        ),
+    )
+
+    assert response.choices[0].message.content == "hello"
+    assert outcomes.seen == ["success"]

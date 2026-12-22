@@ -2034,7 +2034,12 @@ def _schedule_sync_success_logging(
 ) -> None:
     if not logging_obj.claim_sync_success_log():
         return
-    executor.submit(contextvars.copy_context().run, logging_obj.success_handler, result, start_time, end_time)
+    try:
+        executor.submit(contextvars.copy_context().run, logging_obj.success_handler, result, start_time, end_time)
+    except RuntimeError:
+        # The logging executor stops taking work once the interpreter is exiting, so a call that
+        # finishes in a background thread after that logs its success in its own thread.
+        logging_obj.success_handler(result, start_time, end_time)
 
 
 def _schedule_async_success_logging(
