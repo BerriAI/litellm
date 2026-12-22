@@ -104,6 +104,8 @@ attributes! {
     metadata: BTreeMap<String, Value>,
     /// Input tokens billed per request even when the prompt is shorter.
     min_billed_input_tokens: u64 as Count,
+    mistral_supports_expressiveness: bool,
+    mistral_supports_phoneme_hints: bool,
     /// Primary API surface / task type of the model.
     mode: Mode,
     /// What an OpenAI model does on every API that serves it.
