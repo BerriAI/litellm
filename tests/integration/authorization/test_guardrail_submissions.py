@@ -627,3 +627,94 @@ def test_guardrail_reads_mask_credentials_in_headers_and_header_edits_keep_the_s
             "x-trace": trace,
             "x-added": added,
         }
+
+
+class _ReadBackParams(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    api_key: str
+    headers: dict[str, str]
+    additional_provider_specific_params: dict[str, str]
+
+
+class _GuardrailReadBack(BaseModel):
+    guardrail_name: str
+    litellm_params: _ReadBackParams
+
+
+def test_guardrail_put_of_a_stale_masked_read_back_keeps_the_rotated_token_and_the_stored_secrets(
+    gateway: Gateway,
+) -> None:
+    api_key: Final = _header_secret()
+    original_authorization: Final = f"Bearer {_header_secret()}"
+    rotated_authorization: Final = f"Bearer {_header_secret()}"
+    vendor_secret: Final = _header_secret()
+    added: Final = f"added-{uuid.uuid4().hex}"
+    with (
+        wire_server(lambda _request: Reply(body=json.dumps(_PROVIDER_RESPONSE).encode())) as provider,
+        wire_server(lambda _request: Reply(body=b'{"action":"NONE"}')) as guardrail,
+        gateway.scenario() as scenario,
+    ):
+        model: Final = scenario.model(api_base=f"{provider.url}/v1", api_key="synthetic-provider-key")
+        team_id: Final = scenario.team(models=[model])
+        key: Final = scenario.key(user_id=scenario.member(team_id), team_id=team_id, models=[model])
+        name: Final = f"stale-put-{uuid.uuid4().hex}"
+        created: Final = gateway.post(
+            "/guardrails",
+            {
+                "guardrail": {
+                    "guardrail_name": name,
+                    "litellm_params": {
+                        "guardrail": "generic_guardrail_api",
+                        "mode": "pre_call",
+                        "default_on": False,
+                        "api_base": f"{guardrail.url}/beta/litellm_basic_guardrail_api",
+                        "api_key": api_key,
+                        "headers": {"Authorization": original_authorization, "X-Trace": "original"},
+                        "additional_provider_specific_params": {"vendor_secret": vendor_secret},
+                    },
+                }
+            },
+        )
+        guardrail_id: Final = str(created["guardrail_id"])
+        scenario.cleanups.callback(_delete_guardrail, gateway, guardrail_id)
+
+        read: Final = gateway.request("GET", f"/guardrails/{guardrail_id}/info")
+        assert read.status_code == 200, read.text
+        stale: Final = _GuardrailReadBack.model_validate_json(read.content).litellm_params
+        rotated: Final = gateway.request(
+            "PATCH",
+            f"/guardrails/{guardrail_id}",
+            {"litellm_params": {"headers": {"Authorization": rotated_authorization, "X-Trace": "rotated"}}},
+        )
+        assert rotated.status_code == 200, rotated.text
+        saved: Final = gateway.request(
+            "PUT",
+            f"/guardrails/{guardrail_id}",
+            {
+                "guardrail": {
+                    "guardrail_name": name,
+                    "litellm_params": {
+                        **_JSON_OBJECT.validate_python(stale.model_dump(mode="json", exclude_none=True)),
+                        "headers": {**stale.headers, "X-Added": added},
+                    },
+                }
+            },
+        )
+        assert saved.status_code == 200, saved.text
+
+        def edited_guardrail_calls() -> tuple[Request, ...]:
+            _chat(gateway, model, key, _PROMPT_APPROVED, name)
+            return tuple(request for request in guardrail.drain() if "x-added" in request.headers)
+
+        delivered: Final = eventually(edited_guardrail_calls, lambda calls: len(calls) > 0, seconds=90)[0]
+        assert {
+            header: delivered.headers.get(header) for header in ("authorization", "x-api-key", "x-trace", "x-added")
+        } == {
+            "authorization": rotated_authorization,
+            "x-api-key": api_key,
+            "x-trace": "original",
+            "x-added": added,
+        }
+        payload: Final = _JSON_OBJECT.validate_json(delivered.body)
+        assert payload["additional_provider_specific_params"] == {"vendor_secret": vendor_secret}, payload
