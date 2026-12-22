@@ -1447,18 +1447,27 @@ def native_messages_reported_cost(usage: object, custom_llm_provider: object) ->
 
 
 def record_native_messages_reported_cost(
-    response: _CarriesHiddenParams, cost: float | None, custom_llm_provider: object
+    response: _CarriesHiddenParams,
+    cost: float | None,
+    custom_llm_provider: object,
+    stamp_stated_cost: Callable[[_CarriesHiddenParams, float], None],
 ) -> None:
     """Bill a reported Messages cost the way chat bills ``usage.cost``, margins and discounts included, unless the
-    provider is billed from its own usage fields, which keeps the cost it states."""
+    provider is billed from its own usage fields, whose stated cost ``stamp_stated_cost`` records as it is. A cost an
+    earlier builder estimated into ``usage.cost`` is cleared, since the bill is priced from the reported cost later."""
+    from litellm.types.utils import Usage
+
     if cost is None:
         return
     if custom_llm_provider in PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS:
-        override_stamped_response_cost(response, cost)
+        stamp_stated_cost(response, cost)
         return
     hidden_params: Final = response.hidden_params
     hidden_params.pop("response_cost", None)
     hidden_params[UPSTREAM_USAGE_COST] = cost
+    usage: Final = _usage_field(response, "usage")
+    if isinstance(usage, Usage) and _usage_field(usage, "cost") is not None:
+        usage.cost = None
 
 
 def provider_reported_usage_cost(usage: object, custom_llm_provider: str | None) -> float | None:

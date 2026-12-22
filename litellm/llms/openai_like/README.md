@@ -75,6 +75,8 @@ That's it! The provider will be automatically loaded and available.
     // starts_background_runs marks a /v1/responses provider that answers a
     // background: true request with a queued run instead of the reply, so chat
     // completions bridged to it refuse background unless the call streams
+    // accepts_verbosity_on_gpt_reasoning_series forwards verbosity to the
+    // provider's GPT-5 and later models, the only ones OpenAI gives it to
     "special_handling": {
       "convert_content_list_to_string": true
     },

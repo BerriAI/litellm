@@ -51,6 +51,16 @@ _LONG_CONTEXT_THRESHOLDS: Final = (
 )
 BINERIC_MODELS: Final = tuple(sorted(name for name in litellm.model_cost if name.startswith("bineric/")))
 BINERIC_CHAT_MODELS: Final = tuple(name for name in BINERIC_MODELS if litellm.model_cost[name]["mode"] == "chat")
+BINERIC_REASONING_CHAT_MODELS: Final = tuple(
+    name for name in BINERIC_CHAT_MODELS if litellm.model_cost[name].get("supports_reasoning") is True
+)
+BINERIC_NON_REASONING_CHAT_MODELS: Final = tuple(
+    name for name in BINERIC_CHAT_MODELS if litellm.model_cost[name].get("supports_reasoning") is False
+)
+BINERIC_CLAUDE_MODELS: Final = tuple(name for name in BINERIC_CHAT_MODELS if name.startswith("bineric/claude-"))
+BINERIC_GPT_REASONING_SERIES_MODELS: Final = tuple(
+    name for name in BINERIC_CHAT_MODELS if name.removeprefix("bineric/").startswith(("gpt-5", "gpt-6"))
+)
 
 
 def test_bineric_provider_resolution(monkeypatch: pytest.MonkeyPatch):
@@ -144,20 +154,40 @@ def test_bineric_model_cost_and_capabilities(model: str):
     assert supports_vision(model) is entry.get("supports_vision", False)
 
 
-@pytest.mark.parametrize("model", (*BINERIC_CHAT_MODELS, "bineric/gpt-6.1-sol"))
-def test_bineric_forwards_reasoning_effort_and_verbosity_to_every_chat_model(model: str):
+def _sent_chat_body(model: str, **params: object) -> Mapping[str, object]:
     with respx.mock() as upstream:
         route: Final = upstream.post(_CHAT_COMPLETIONS_URL).respond(200, json=_CHAT_COMPLETION)
         litellm.completion(
             model=model,
             messages=[{"role": "user", "content": "Say hello"}],
-            reasoning_effort="low",
-            verbosity="low",
             api_key="bineric-test-key",
+            **params,
         )
+    return json.loads(route.calls.last.request.content)
 
-    body: Final = json.loads(route.calls.last.request.content)
-    assert (body["reasoning_effort"], body["verbosity"]) == ("low", "low")
+
+@pytest.mark.parametrize("model", (*BINERIC_REASONING_CHAT_MODELS, "bineric/gpt-6.1-sol"))
+def test_bineric_forwards_reasoning_effort_to_reasoning_models(model: str):
+    assert _sent_chat_body(model, reasoning_effort="low")["reasoning_effort"] == "low"
+
+
+@pytest.mark.parametrize("model", (*BINERIC_GPT_REASONING_SERIES_MODELS, "bineric/gpt-6.1-sol"))
+def test_bineric_forwards_verbosity_to_gpt_5_and_later(model: str):
+    assert _sent_chat_body(model, verbosity="low")["verbosity"] == "low"
+
+
+@pytest.mark.parametrize(
+    ("model", "param"),
+    (
+        *((model, "reasoning_effort") for model in BINERIC_NON_REASONING_CHAT_MODELS),
+        ("bineric/gpt-4o", "verbosity"),
+        ("bineric/claude-haiku-5.5", "verbosity"),
+    ),
+)
+def test_bineric_drops_a_param_the_model_cannot_use_under_drop_params_and_rejects_it_otherwise(model: str, param: str):
+    assert param not in _sent_chat_body(model, drop_params=True, **{param: "low"})
+    with pytest.raises(litellm.UnsupportedParamsError):
+        _sent_chat_body(model, **{param: "low"})
 
 
 def test_bineric_claude_opus_5_reasons_like_the_same_model_on_anthropic():
@@ -318,9 +348,12 @@ class _ResponseCostRecorder(CustomLogger):
         super().__init__()
         self.logged: Final = asyncio.Event()
         self.response_cost: float | None = None
+        self.logged_usage: Mapping[str, object] = {}
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
         self.response_cost = kwargs.get("response_cost")
+        logged_response: Final = kwargs["standard_logging_object"]["response"]
+        self.logged_usage = logged_response.get("usage") or {} if isinstance(logged_response, Mapping) else {}
         self.logged.set()
 
 
@@ -394,6 +427,10 @@ def _anthropic_message_stream(model: str, final_usage: Mapping[str, float]) -> b
 
 
 async def _logged_messages_cost(monkeypatch: pytest.MonkeyPatch, stream: bool) -> float | None:
+    return (await _logged_messages_call(monkeypatch, stream)).response_cost
+
+
+async def _logged_messages_call(monkeypatch: pytest.MonkeyPatch, stream: bool) -> _ResponseCostRecorder:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
     recorder: Final = _ResponseCostRecorder()
@@ -420,7 +457,7 @@ async def _logged_messages_cost(monkeypatch: pytest.MonkeyPatch, stream: bool) -
         if stream:
             _ = [chunk async for chunk in response]
         await asyncio.wait_for(recorder.logged.wait(), timeout=10)
-    return recorder.response_cost
+    return recorder
 
 
 @pytest.mark.asyncio
@@ -439,6 +476,19 @@ async def test_bineric_anthropic_messages_reported_cost_takes_the_configured_mar
     monkeypatch.setattr(litellm, setting, dict(adjustment))
 
     assert await _logged_messages_cost(monkeypatch, stream) == pytest.approx(0.0123 * factor)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", (False, True), ids=("sync", "stream"))
+async def test_bineric_anthropic_messages_logged_usage_never_shows_a_cost_other_than_the_bill(
+    monkeypatch: pytest.MonkeyPatch, stream: bool
+):
+    monkeypatch.setattr(litellm, "cost_margin_config", {"bineric": 1.0})
+
+    recorder: Final = await _logged_messages_call(monkeypatch, stream)
+
+    assert recorder.response_cost == pytest.approx(0.0246)
+    assert recorder.logged_usage.get("cost") in (None, pytest.approx(0.0246))
 
 
 def _prompt_cost(model: str, prompt_tokens: int, cached_tokens: int) -> float:
@@ -461,6 +511,29 @@ def test_bineric_cached_prompt_tokens_bill_below_the_uncached_price(model: str):
     assert _prompt_cost(model, prompt_tokens=4_638, cached_tokens=4_352) < _prompt_cost(
         model, prompt_tokens=4_638, cached_tokens=0
     )
+
+
+def _cache_write_prompt_cost(model: str, prompt_tokens: int, written_tokens: int) -> float:
+    from litellm.cost_calculator import cost_per_token
+
+    return cost_per_token(
+        model=model,
+        custom_llm_provider="bineric",
+        usage_object=Usage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=0,
+            total_tokens=prompt_tokens,
+            cache_creation_input_tokens=written_tokens,
+        ),
+    )[0]
+
+
+@pytest.mark.parametrize("model", BINERIC_CLAUDE_MODELS)
+def test_bineric_claude_prompt_cache_reads_bill_below_and_writes_above_the_uncached_price(model: str):
+    uncached: Final = _prompt_cost(model, prompt_tokens=4_638, cached_tokens=0)
+
+    assert _prompt_cost(model, prompt_tokens=4_638, cached_tokens=4_352) < uncached
+    assert _cache_write_prompt_cost(model, prompt_tokens=4_638, written_tokens=4_352) > uncached
 
 
 @pytest.mark.parametrize(("model", "threshold"), _LONG_CONTEXT_THRESHOLDS)

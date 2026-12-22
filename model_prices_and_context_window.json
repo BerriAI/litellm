@@ -19816,7 +19816,8 @@
         "mode": "chat",
         "output_cost_per_token": 1.8e-06,
         "source": "https://api.bineric.com/v1/models",
-        "supports_function_calling": true
+        "supports_function_calling": true,
+        "supports_reasoning": false
     },
     "bineric/lynx-30b": {
         "input_cost_per_token": 3e-06,
@@ -19826,7 +19827,8 @@
         "mode": "chat",
         "output_cost_per_token": 1.5e-05,
         "source": "https://api.bineric.com/v1/models",
-        "supports_function_calling": true
+        "supports_function_calling": true,
+        "supports_reasoning": false
     },
     "bineric/borealis-2": {
         "input_cost_per_token": 2e-06,
@@ -19836,9 +19838,12 @@
         "mode": "chat",
         "output_cost_per_token": 1e-05,
         "source": "https://api.bineric.com/v1/models",
-        "supports_function_calling": true
+        "supports_function_calling": true,
+        "supports_reasoning": false
     },
     "bineric/claude-haiku-4-5": {
+        "cache_creation_input_token_cost": 1.375e-06,
+        "cache_read_input_token_cost": 1.1e-07,
         "input_cost_per_token": 1.1e-06,
         "litellm_provider": "bineric",
         "max_input_tokens": 200000,
@@ -19851,6 +19856,8 @@
         "supports_vision": true
     },
     "bineric/claude-haiku-5.5": {
+        "cache_creation_input_token_cost": 1.375e-07,
+        "cache_read_input_token_cost": 1.1e-08,
         "input_cost_per_token": 1.1e-07,
         "input_cost_per_token_above_100k_tokens": 5.5e-07,
         "litellm_provider": "bineric",
@@ -19865,6 +19872,8 @@
         "supports_vision": true
     },
     "bineric/claude-opus-4-5": {
+        "cache_creation_input_token_cost": 6.875e-06,
+        "cache_read_input_token_cost": 5.5e-07,
         "input_cost_per_token": 5.5e-06,
         "litellm_provider": "bineric",
         "max_input_tokens": 200000,
@@ -19877,6 +19886,8 @@
         "supports_vision": true
     },
     "bineric/claude-opus-4-6": {
+        "cache_creation_input_token_cost": 6.875e-06,
+        "cache_read_input_token_cost": 5.5e-07,
         "input_cost_per_token": 5.5e-06,
         "litellm_provider": "bineric",
         "max_input_tokens": 1000000,
@@ -19889,6 +19900,8 @@
         "supports_vision": true
     },
     "bineric/claude-opus-4-7": {
+        "cache_creation_input_token_cost": 6.875e-06,
+        "cache_read_input_token_cost": 5.5e-07,
         "input_cost_per_token": 5.5e-06,
         "litellm_provider": "bineric",
         "max_input_tokens": 1000000,
@@ -19901,6 +19914,8 @@
         "supports_vision": true
     },
     "bineric/claude-opus-4.8": {
+        "cache_creation_input_token_cost": 6.875e-06,
+        "cache_read_input_token_cost": 5.5e-07,
         "input_cost_per_token": 5.5e-06,
         "litellm_provider": "bineric",
         "max_input_tokens": 1000000,
@@ -19913,6 +19928,8 @@
         "supports_vision": true
     },
     "bineric/claude-opus-5": {
+        "cache_creation_input_token_cost": 6.875e-06,
+        "cache_read_input_token_cost": 5.5e-07,
         "input_cost_per_token": 5.5e-06,
         "litellm_provider": "bineric",
         "max_input_tokens": 1000000,
@@ -19925,6 +19942,8 @@
         "supports_vision": true
     },
     "bineric/claude-opus-5.5": {
+        "cache_creation_input_token_cost": 5.5e-06,
+        "cache_read_input_token_cost": 4.4e-07,
         "input_cost_per_token": 4.4e-06,
         "litellm_provider": "bineric",
         "max_input_tokens": 1000000,
@@ -19937,6 +19956,8 @@
         "supports_vision": true
     },
     "bineric/claude-sonnet-4-6": {
+        "cache_creation_input_token_cost": 4.125e-06,
+        "cache_read_input_token_cost": 3.3e-07,
         "input_cost_per_token": 3.3e-06,
         "litellm_provider": "bineric",
         "max_input_tokens": 1000000,
@@ -19949,6 +19970,8 @@
         "supports_vision": true
     },
     "bineric/claude-sonnet-5": {
+        "cache_creation_input_token_cost": 2.75e-06,
+        "cache_read_input_token_cost": 2.2e-07,
         "input_cost_per_token": 2.2e-06,
         "litellm_provider": "bineric",
         "max_input_tokens": 1000000,
@@ -19961,6 +19984,8 @@
         "supports_vision": true
     },
     "bineric/claude-sonnet-5.5": {
+        "cache_creation_input_token_cost": 2.75e-06,
+        "cache_read_input_token_cost": 2.2e-07,
         "input_cost_per_token": 2.2e-06,
         "litellm_provider": "bineric",
         "max_input_tokens": 1000000,
@@ -20042,6 +20067,7 @@
         "output_cost_per_token": 1.1e-05,
         "source": "https://api.bineric.com/v1/models",
         "supports_function_calling": true,
+        "supports_reasoning": false,
         "supports_vision": true
     },
     "bineric/gpt-5.1": {
@@ -20176,7 +20202,8 @@
         "mode": "chat",
         "output_cost_per_token": 1.3e-05,
         "source": "https://api.bineric.com/v1/models",
-        "supports_function_calling": true
+        "supports_function_calling": true,
+        "supports_reasoning": false
     },
     "bineric/qwen-3-235b": {
         "input_cost_per_token": 2.2e-07,
@@ -20186,7 +20213,8 @@
         "mode": "chat",
         "output_cost_per_token": 8.8e-07,
         "source": "https://api.bineric.com/v1/models",
-        "supports_function_calling": true
+        "supports_function_calling": true,
+        "supports_reasoning": false
     },
     "bineric/gpt-5": {
         "cache_read_input_token_cost": 1.375e-07,
@@ -20233,7 +20261,8 @@
         "supported_endpoints": [
             "/v1/systemone"
         ],
-        "supports_function_calling": false
+        "supports_function_calling": false,
+        "supports_reasoning": false
     },
     "bineric/zuse-9b": {
         "input_cost_per_token": 1.2e-07,
@@ -20245,7 +20274,8 @@
         "supported_endpoints": [
             "/v1/systemone"
         ],
-        "supports_function_calling": false
+        "supports_function_calling": false,
+        "supports_reasoning": false
     },
     "black_forest_labs/flux-kontext-pro": {
         "litellm_provider": "black_forest_labs",
@@ -80075,8 +80105,8 @@
         "mode": "chat",
         "output_cost_per_token": 4e-06,
         "supports_function_calling": true,
-        "supports_vision": true,
         "supports_reasoning": false,
+        "supports_vision": true,
         "supports_prompt_caching": true,
         "source": "https://www.streamlake.ai/document/DOC/mgrnm4xm362hvp5wyce"
     },
@@ -80167,8 +80197,8 @@
         "mode": "chat",
         "output_cost_per_token": 3.6e-06,
         "supports_function_calling": true,
-        "supports_vision": true,
         "supports_reasoning": false,
+        "supports_vision": true,
         "source": "https://www.streamlake.ai/document/DOC/mgrnm4xm362hvp5wyce"
     },
     "streamlake/qwen3.6-35b-a3b": {
@@ -80179,8 +80209,8 @@
         "mode": "chat",
         "output_cost_per_token": 2.25e-06,
         "supports_function_calling": true,
-        "supports_vision": true,
         "supports_reasoning": false,
+        "supports_vision": true,
         "source": "https://www.streamlake.ai/document/DOC/mgrnm4xm362hvp5wyce"
     },
     "streamlake/qwen3.8-2.4t-a95b": {
