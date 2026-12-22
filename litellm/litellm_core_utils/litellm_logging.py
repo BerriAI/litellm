@@ -105,11 +105,11 @@ from litellm.cost.shared.usage import (
     InteractionsUsageObjectTransformation,
 )
 from litellm.cost.shared.zero_cost_diagnostic import (
+    declares_text_tokens_free,
     diagnose_unpriced_bedrock_arn,
     diagnose_zero_cost,
     is_explicitly_free_usage,
     is_priced_zero_token_usage,
-    prices_text_tokens,
     zero_cost_warning,
 )
 from litellm.exceptions import (
@@ -3647,7 +3647,9 @@ class Logging(LiteLLMLoggingBaseClass):
             litellm_logging_obj=self,
         )
 
-    def _prices_usage(self, result: object, litellm_model_name: str | None, router_model_id: str | None) -> bool:
+    def _tokens_are_declared_free(
+        self, result: object, litellm_model_name: str | None, router_model_id: str | None
+    ) -> bool:
         try:
             pricing: Final = self._pricing_entry(result, litellm_model_name or self.model, router_model_id)
         except Exception as e:  # noqa: BLE001  # the pricing helpers raise plain Exception
@@ -3656,7 +3658,7 @@ class Logging(LiteLLMLoggingBaseClass):
         entry: Final = self._per_call_pricing(self.custom_pricing_for(result)) or (
             {} if pricing is None else pricing[1]
         )
-        return prices_text_tokens(entry)
+        return declares_text_tokens_free(entry)
 
     def _zero_cost_finding(
         self,
@@ -4069,11 +4071,11 @@ class Logging(LiteLLMLoggingBaseClass):
         """The cost a stream was priced at before it reported any usage, less the fixed margin.
 
         The fixed margin is a per-request fee charged with the stream's final cost. Left in, the proxy would advertise
-        the fee alone as the cost of the whole request. A model whose tokens are free keeps it, since the fee is then
-        the whole bill."""
+        the fee alone as the cost of the whole request. A model whose tokens are priced at zero keeps it, since the
+        fee is then the whole bill."""
         if stream_start_cost is None or self.cost_breakdown is None or self.cost_breakdown.get("original_cost"):
             return stream_start_cost
-        if not self._prices_usage(result, litellm_model_name, router_model_id):
+        if self._tokens_are_declared_free(result, litellm_model_name, router_model_id):
             return stream_start_cost
         return stream_start_cost - min(_fixed_margin(self.cost_breakdown), stream_start_cost)
 
