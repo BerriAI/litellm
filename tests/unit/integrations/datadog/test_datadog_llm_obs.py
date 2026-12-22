@@ -1504,6 +1504,39 @@ async def test_sync_stream_read_with_async_for_is_sent_once_when_both_hooks_run(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("first", "second"), [("log", "async_log"), ("async_log", "log")])
+async def test_call_whose_first_hook_could_not_build_its_span_is_still_sent_by_the_second_hook(
+    logger_built_without_event_loop: DataDogLLMObsLogger,
+    respx_mock: respx.MockRouter,
+    first: str,
+    second: str,
+    sync_sends: ThreadPoolExecutor,
+) -> None:
+    intake: Final = respx_mock.post(INTAKE_URL).respond(202)
+    logger_built_without_event_loop.async_client = httpx.AsyncClient()
+    kwargs: Final = build_payload()
+    kwargs["litellm_call_id"] = "span-build-fails-once"
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+    end: Final = start + timedelta(seconds=2)
+
+    async def run_hook(name: str, hook_kwargs: dict[str, object]) -> None:
+        result: Final = getattr(logger_built_without_event_loop, f"{name}_failure_event")(hook_kwargs, None, start, end)
+        if name == "async_log":
+            await result
+
+    try:
+        await run_hook(first, {key: value for key, value in kwargs.items() if key != "standard_logging_object"})
+    except Exception:  # noqa: BLE001  # the sync hook raises to LiteLLM's logging, the async hook logs
+        pass
+    await run_hook(second, kwargs)
+    sync_sends.shutdown(wait=True)
+    await logger_built_without_event_loop.async_send_batch()
+
+    assert intake.call_count == 1
+    assert len(json.loads(intake.calls[0].request.content)["data"]["attributes"]["spans"]) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["success", "failure"])
 async def test_call_logged_through_the_sync_hook_first_is_not_sent_again_by_the_async_hook(
     logger_built_without_event_loop: DataDogLLMObsLogger,

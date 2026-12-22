@@ -617,13 +617,13 @@ class DataDogLLMObsLogger(CustomBatchLogger):
 
         if not Logging.is_sync_litellm_request(_mapping_field(kwargs, "litellm_params")):
             return
+        span: Final = self.create_llm_obs_payload(  # pyright: ignore[reportUnknownMemberType]  # bare dict param
+            self.redact_standard_logging_payload_from_model_call_details(kwargs), start_time, end_time
+        )
         call_id: Final = str(kwargs.get("litellm_call_id"))
         if self._async_queued_sync_calls.forget(call_id):
             return
         self._sync_sent_calls.remember(call_id)
-        span: Final = self.create_llm_obs_payload(  # pyright: ignore[reportUnknownMemberType]  # bare dict param
-            self.redact_standard_logging_payload_from_model_call_details(kwargs), start_time, end_time
-        )
         if not self._hand_off_sync_span(span):
             self._send_sync_span(span)
 
@@ -687,9 +687,9 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         try:
             self._ensure_periodic_flush()
             verbose_logger.debug("DataDogLLMObs: Logging success event for model %s", kwargs.get("model", "unknown"))
+            payload: Final = self.create_llm_obs_payload(kwargs, start_time, end_time)
             if not self._queues_async_span(kwargs):
                 return
-            payload: Final = self.create_llm_obs_payload(kwargs, start_time, end_time)
             verbose_logger.debug("DataDogLLMObs: Payload: %s", payload)
             self.log_queue.append(payload)
 
@@ -704,9 +704,9 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         try:
             self._ensure_periodic_flush()
             verbose_logger.debug("DataDogLLMObs: Logging failure event for model %s", kwargs.get("model", "unknown"))
+            payload: Final = self.create_llm_obs_payload(kwargs, start_time, end_time)
             if not self._queues_async_span(kwargs):
                 return
-            payload: Final = self.create_llm_obs_payload(kwargs, start_time, end_time)
             verbose_logger.debug("DataDogLLMObs: Payload: %s", payload)
             self.log_queue.append(payload)
 
