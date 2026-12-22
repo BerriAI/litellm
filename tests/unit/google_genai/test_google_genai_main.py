@@ -318,17 +318,21 @@ class _FailureAttributionRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         self.attributions: tuple[tuple[object, object], ...] = ()
+        self.logged_config_keys: tuple[frozenset[object], ...] = ()
 
     async def async_log_failure_event(
         self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
         payload: Final = kwargs["standard_logging_object"]
         assert isinstance(payload, dict)
+        logged_config: Final = kwargs["optional_params"]
+        assert isinstance(logged_config, dict)
         self.attributions = (*self.attributions, (payload["custom_llm_provider"], payload["model"]))
+        self.logged_config_keys = (*self.logged_config_keys, frozenset(logged_config))
 
 
 @pytest.mark.asyncio
-async def test_native_request_refused_for_its_response_schema_size_logs_its_failure_under_its_provider_and_model(
+async def test_native_request_refused_for_its_response_schema_size_logs_its_provider_and_model_but_no_unmapped_config(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from litellm.litellm_core_utils.prompt_templates.common_utils import DEFS_MAX_INLINED_BYTES
@@ -348,12 +352,13 @@ async def test_native_request_refused_for_its_response_schema_size_logs_its_fail
         _ = await litellm.agenerate_content(
             model="gemini/gemini-3.8-flash",
             contents=[{"role": "user", "parts": [{"text": "Describe the notes"}]}],
-            config={"responseMimeType": "application/json", "responseSchema": response_schema},
+            config={"responseMimeType": "application/json", "responseSchema": response_schema, "notAGoogleField": 1},
             api_key="test-key",
         )
     await drain_logging_tasks()
 
     assert recorder.attributions == (("gemini", "gemini-3.8-flash"),)
+    assert [keys for keys in recorder.logged_config_keys if "notAGoogleField" in keys] == []
 
 
 _UPLIFT_PROBE: Final = "gemini-regional-uplift-probe"

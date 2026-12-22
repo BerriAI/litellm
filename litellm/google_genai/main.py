@@ -263,7 +263,7 @@ class GenerateContentHelper:
                 custom_llm_provider=custom_llm_provider,
             )
 
-        log_pre_call(request_config or {})
+        log_pre_call({})
 
         #########################################################################################
         # Construct request body
