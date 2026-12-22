@@ -2045,7 +2045,8 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 self._time_per_output_token_histogram.record(time_per_output_token_seconds, attributes=common_attrs)
             return
 
-        if completion_start_time is not None:
+        is_streaming: Final = kwargs.get("stream") is True or bool((kwargs.get("optional_params") or {}).get("stream"))
+        if completion_start_time is not None and is_streaming:
             # Streaming: use completion_start_time (when first token arrived)
             # This measures time to generate all tokens after the first one
             completion_start_ts: Final = self._to_timestamp(completion_start_time)

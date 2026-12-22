@@ -339,6 +339,19 @@ def test_time_to_first_token_is_streaming_only():
     assert names == set(ALL_METRICS) - {TIME_TO_FIRST_TOKEN}
 
 
+@pytest.mark.parametrize(("stream", "generation_seconds"), [(False, 0.9), (True, 0.5)])
+def test_time_per_output_token_covers_the_whole_call_unless_it_streamed(stream: bool, generation_seconds: float):
+    """Success logging stamps completion_start_time with the end time on a call that did not stream."""
+    reader = InMemoryMetricReader()
+    kwargs, response_obj, start, end = _build_call(stream=stream)
+    if not stream:
+        kwargs["completion_start_time"] = end
+    asyncio.run(_logger(reader, enable_metrics=True).async_log_success_event(kwargs, response_obj, start, end))
+
+    points = _metrics_by_name(reader).get(TIME_PER_OUTPUT_TOKEN, [])
+    assert [point.sum for point in points] == [pytest.approx(generation_seconds / COMPLETION_TOKENS)]
+
+
 def test_response_read_does_not_replay_the_generation_usage():
     """A responses-management read returns the ORIGINAL generation's usage on the
     object it fetches. Recording it would add those tokens again on every poll, so

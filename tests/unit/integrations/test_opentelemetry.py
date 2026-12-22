@@ -7730,6 +7730,37 @@ def test_decision_usage_reaches_the_span_and_the_token_metrics() -> None:
     assert len(_histogram_points(metric_reader, "gen_ai.server.time_per_output_token")) == 1
 
 
+@patch.dict(os.environ, {"LITELLM_OTEL_INTEGRATION_ENABLE_METRICS": "true"})
+@pytest.mark.parametrize(("stream", "generation_seconds"), [(False, 0.9), (True, 0.5)])
+def test_time_per_output_token_covers_the_whole_call_unless_it_streamed(
+    stream: bool, generation_seconds: float
+) -> None:
+    metric_reader: Final = InMemoryMetricReader()
+    otel: Final = OpenTelemetry(
+        tracer_provider=TracerProvider(), meter_provider=MeterProvider(metric_readers=[metric_reader])
+    )
+    start: Final = datetime(2026, 6, 12, 12, 0, 0)
+    end: Final = start + timedelta(seconds=1)
+
+    otel._handle_success(
+        {
+            "model": "gpt-4o-mini",
+            "call_type": "acompletion",
+            "optional_params": {"stream": stream},
+            "litellm_params": {"custom_llm_provider": "openai", "metadata": {}},
+            "standard_logging_object": {"id": "call", "call_type": "acompletion", "metadata": {}},
+            "api_call_start_time": start + timedelta(seconds=0.1),
+            "completion_start_time": start + timedelta(seconds=0.5) if stream else end,
+        },
+        {"usage": {"prompt_tokens": 3, "completion_tokens": 10, "total_tokens": 13}},
+        start,
+        end,
+    )
+
+    points: Final = _histogram_points(metric_reader, "gen_ai.server.time_per_output_token")
+    assert [point.sum for point in points] == [pytest.approx(generation_seconds / 10)]
+
+
 def _raw_response_span_attributes(original_response: str) -> dict[str, object]:
     span_exporter = InMemorySpanExporter()
     tracer_provider = TracerProvider()

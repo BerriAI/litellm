@@ -457,6 +457,11 @@ def caller_session_id(kwargs: Mapping[str, object], trace: TraceControls) -> str
     return (None if echoes_trace_id else explicit) or trace.session_id or None
 
 
+def is_streamed_call(kwargs: Mapping[str, object]) -> bool:
+    optional_params: Final = cast(Mapping[str, object], kwargs.get("optional_params") or {})
+    return bool(optional_params.get("stream")) or kwargs.get("stream") is True
+
+
 def time_to_first_chunk_seconds(kwargs: Mapping[str, object]) -> float | None:
     """Seconds from the upstream request being issued (``api_call_start_time``)
     to the first streamed chunk (``completion_start_time``); ``None`` for

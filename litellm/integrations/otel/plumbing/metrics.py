@@ -30,6 +30,7 @@ from litellm.integrations.otel.model.baggage import promoted_metadata
 from litellm.integrations.otel.model.metadata import (
     REQUESTER_METADATA_KEY,
     flatten_metadata,
+    is_streamed_call,
     time_to_first_chunk_seconds,
 )
 from litellm.integrations.otel.model.semconv import (
@@ -511,7 +512,7 @@ class GenAIMetricRecorder:
         else:
             completion_start_time: Final = kwargs.get("completion_start_time")
             api_call_start_time: Final = kwargs.get("api_call_start_time")
-            if completion_start_time is not None:
+            if completion_start_time is not None and is_streamed_call(kwargs):
                 completion_start: Final = to_seconds(completion_start_time)
                 generation_time = duration_s if completion_start is None else end_ts - completion_start
             elif api_call_start_time is not None:
