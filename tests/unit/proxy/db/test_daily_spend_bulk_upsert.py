@@ -19,7 +19,7 @@ from litellm.proxy.db.daily_spend_bulk_upsert import (
 )
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import DailySpendUpdateQueue
-from litellm.proxy.db.rollup_lock_timeout import ROLLUP_LOCK_TIMEOUT_SQL
+from litellm.proxy.db.rollup_lock_timeout import rollup_lock_timeout_sql
 
 TAG_TABLE = DAILY_SPEND_TABLES["tag"]
 USER_TABLE = DAILY_SPEND_TABLES["user"]
@@ -174,7 +174,7 @@ class _RecordingDb:
         self.session_settings: list[tuple[str, tuple[object, ...]]] = []
 
     async def execute_raw(self, query: str, *args: object) -> int:
-        if query == ROLLUP_LOCK_TIMEOUT_SQL:
+        if query == rollup_lock_timeout_sql():
             self.session_settings.append((query, args))
             return 0
         self.statements.append((query, args))
