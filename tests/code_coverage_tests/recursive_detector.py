@@ -58,7 +58,9 @@ IGNORE_FUNCTIONS = [
     "_read_all_bytes",  # max depth set.
     "_fix_enum_types",  # max depth set.
     "_without_credential_fields",  # DEFAULT_MAX_RECURSE_DEPTH bound, drops the containers past it from the span.
+    "_without_nul",  # DEFAULT_MAX_RECURSE_DEPTH bound, deeper values reach CrowdStrike AIDR unchanged.
     "_pin_scalar_consts",  # max depth set (DEFAULT_MAX_RECURSE_DEPTH); leaves the subtree past the cap untouched.
+    "_replace_boolean_subschemas",  # max depth set (DEFAULT_MAX_RECURSE_DEPTH); leaves the subtree past the cap untouched.
     "_collect_argument_paths",  # max depth set.
     "_split_text",  # max depth set.
     "_mask_sequence",  # max depth set.
@@ -134,6 +136,7 @@ IGNORE_FUNCTIONS = [
     "_holds_schema_lists",  # vertex batch json_schema union check: max depth set (DEFAULT_MAX_RECURSE_DEPTH); returns True at the cap.
     "_filler_skeleton",  # vertex batch json_schema filler: copies part of a schema _nests_deeper_than already capped at DEFAULT_MAX_RECURSE_DEPTH.
     "_fits_schema",  # bedrock json_schema answer check: max depth set (DEFAULT_MAX_RECURSE_DEPTH calls), plus levels, a step budget and a seen-$ref cycle guard; fits at each cap.
+    "_frozen",  # agent_snapshot: max depth set (MAX_NESTING_DEPTH=128); fails closed by raising ValueError at the cap.
 ]
 
 

@@ -633,6 +633,77 @@ async def test_session_reuse_integration():
     await client2.close()
 
 
+@pytest.mark.asyncio
+async def test_get_async_httpx_client_keeps_each_caller_on_its_own_shared_session():
+    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+    from litellm.types.utils import LlmProviders
+
+    async with ClientSession() as first_session, ClientSession() as second_session:
+        first_client: Final = get_async_httpx_client(llm_provider=LlmProviders.GROQ, shared_session=first_session)
+        second_client: Final = get_async_httpx_client(llm_provider=LlmProviders.GROQ, shared_session=second_session)
+        first_client_again: Final = get_async_httpx_client(llm_provider=LlmProviders.GROQ, shared_session=first_session)
+
+        assert second_client.shared_session is second_session, "second caller was handed the first caller's session"
+        assert first_client.shared_session is first_session
+        assert first_client_again is first_client, "a repeat call with the same session must reuse its cached client"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setting", ["DISABLE_AIOHTTP_TRANSPORT", "LITELLM_HTTP2"])
+async def test_get_async_httpx_client_reuses_httpx_across_shared_sessions(
+    monkeypatch: pytest.MonkeyPatch, setting: str
+) -> None:
+    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+    from litellm.types.utils import LlmProviders
+
+    monkeypatch.setenv(setting, "True")
+    async with ClientSession() as first_session, ClientSession() as second_session:
+        first: Final = get_async_httpx_client(llm_provider=LlmProviders.MISTRAL, shared_session=first_session)
+        second: Final = get_async_httpx_client(llm_provider=LlmProviders.MISTRAL, shared_session=second_session)
+
+        assert second is first
+        assert get_async_httpx_client(llm_provider=LlmProviders.MISTRAL) is first
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("aiohttp_off_first", [True, False])
+async def test_get_async_httpx_client_follows_a_runtime_aiohttp_switch(
+    monkeypatch: pytest.MonkeyPatch, aiohttp_off_first: bool
+) -> None:
+    from litellm.llms.custom_httpx.aiohttp_transport import LiteLLMAiohttpTransport
+    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+    from litellm.types.utils import LlmProviders
+
+    monkeypatch.delenv("DISABLE_AIOHTTP_TRANSPORT", raising=False)
+    monkeypatch.delenv("LITELLM_HTTP2", raising=False)
+    async with ClientSession() as session:
+        for aiohttp_off in (aiohttp_off_first, not aiohttp_off_first):
+            monkeypatch.setattr(litellm, "disable_aiohttp_transport", aiohttp_off)
+            client: Final = get_async_httpx_client(
+                llm_provider=LlmProviders.MISTRAL,
+                shared_session=session if aiohttp_off else None,
+            )
+            uses_aiohttp: Final = isinstance(client.client._transport, LiteLLMAiohttpTransport)
+            assert uses_aiohttp is not aiohttp_off, "the client must use the transport that is set at lookup time"
+
+
+@pytest.mark.asyncio
+async def test_get_async_httpx_client_shares_one_client_across_sessions_it_cannot_use():
+    from litellm.constants import AIOHTTP_KEEPALIVE_TIMEOUT
+    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+    from litellm.types.utils import LlmProviders
+
+    other_keepalive: Final = float(AIOHTTP_KEEPALIVE_TIMEOUT) + 15
+    async with (
+        ClientSession(connector=TCPConnector(keepalive_timeout=other_keepalive)) as first_session,
+        ClientSession(connector=TCPConnector(keepalive_timeout=other_keepalive)) as second_session,
+    ):
+        first_client: Final = get_async_httpx_client(llm_provider=LlmProviders.GROQ, shared_session=first_session)
+        second_client: Final = get_async_httpx_client(llm_provider=LlmProviders.GROQ, shared_session=second_session)
+
+        assert second_client is first_client, "sessions litellm will not send on must not each build a new client"
+
+
 @pytest.mark.parametrize(
     "env_curve,litellm_curve,expected_curve,should_call",
     [

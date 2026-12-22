@@ -210,10 +210,15 @@ def route_failure_proxy_exception(
         type=_route_failure_error_type(exc, raised_status, answered_status),
         param=openai_error_param(exc),
         headers=under_caller_headers(relayable_raised_headers(exc), headers or {}),
-        openai_code=openai_code,
+        openai_code=openai_code if openai_code is not None else _carried_openai_code(exc),
         code=answered_status,
         provider_specific_fields=relayed_provider_specific_fields(exc),
     )
+
+
+def _carried_openai_code(exc: Exception) -> str | None:
+    carried: Final = getattr(exc, "code", None)
+    return carried if isinstance(carried, str) else None
 
 
 def _route_failure_error_type(exc: Exception, raised_status: int, answered_status: int) -> str:
@@ -254,7 +259,7 @@ class ProxyHeadersHTTPException(HTTPException):
 
 
 def relayable_raised_headers(exc: Exception) -> dict[str, str]:  # mutable-ok: ProxyException.headers
-    if not isinstance(exc, HTTPException) or not exc.headers:
+    if not isinstance(exc, (HTTPException, ProxyException)) or not exc.headers:
         return {}
     return relayable_headers(exc.headers)
 
