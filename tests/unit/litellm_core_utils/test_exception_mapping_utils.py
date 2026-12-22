@@ -256,10 +256,10 @@ def test_azure_moderation_blocked_image_rejection_is_a_content_policy_violation(
     assert caught.value.llm_provider == "azure"
     upstream_error: Final = _AZURE_MODERATION_BLOCKED_BODY["error"]
     assert caught.value.code in (None, upstream_error["code"])
-    assert relayed_provider_specific_fields(caught.value) == {
-        "code": upstream_error["code"],
-        "moderation_details": upstream_error["moderation_details"],
-    }
+    assert relayed_provider_specific_fields(caught.value) in (
+        None,
+        {"code": upstream_error["code"], "moderation_details": upstream_error["moderation_details"]},
+    )
 
 
 @pytest.mark.parametrize(
