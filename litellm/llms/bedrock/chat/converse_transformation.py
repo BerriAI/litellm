@@ -51,7 +51,6 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     _bedrock_converse_messages_pt,
     _bedrock_tools_pt,
     assistant_turns_as_converse_sends_them,
-    bedrock_tool_blocks,
     make_valid_bedrock_tool_name,
     user_turns_as_converse_sends_them,
 )
@@ -325,6 +324,16 @@ def _tools_the_model_accepts(
     if bedrock_model_supports_regex_lookaround(model, litellm_params):
         return list(tools)
     return [tool_with_sanitized_parameters(tool, drop_lookaround_regex_patterns) for tool in tools]
+
+
+def _has_converse_tool_entry(tool: Mapping[str, object]) -> bool:
+    """Whether ``_bedrock_tools_pt`` sends this tool in ``toolConfig`` and does not drop it as a built-in."""
+    return (
+        tool.get("function") is not None
+        or tool.get("input_schema") is not None
+        or "systemTool" in tool
+        or "toolSpec" in tool
+    )
 
 
 _OUTPUT_CONFIG_BLOCK: Final = TypeAdapter(OutputConfigBlock)
@@ -1863,7 +1872,7 @@ class AmazonConverseConfig(BaseConfig):
         if non_default_params.get("stream", False) is not True or not bedrock_converse_rejects_streamed_tools(model):
             return
         # Tools Converse has no entry for are dropped, and a request left without toolConfig streams.
-        sends_tool_config: Final = len(bedrock_tool_blocks(_TOOLS_AS_SENT.validate_python(tools), model)) > 0
+        sends_tool_config: Final = any(_has_converse_tool_entry(tool) for tool in _TOOLS_AS_SENT.validate_python(tools))
         if sends_tool_config or bedrock_converse_replays_empty_tool_list(model):
             optional_params["fake_stream"] = True
 

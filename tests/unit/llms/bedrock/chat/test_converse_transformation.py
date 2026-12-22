@@ -1852,6 +1852,41 @@ _WEATHER_TOOL: Final = {
 
 
 @pytest.mark.usefixtures("fake_provider_credentials", "local_model_cost_map")
+@pytest.mark.respx(assert_all_called=True)
+def test_streamed_tool_with_null_parameters_is_replayed_from_converse(respx_mock: respx.Router) -> None:
+    route: Final = respx_mock.post(
+        "https://bedrock-runtime.us-west-2.amazonaws.com/model/us.meta.llama3-3-70b-instruct-v1%3A0/converse"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "output": {
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"toolUse": {"toolUseId": "tooluse_1", "name": "get_time", "input": {}}}],
+                    }
+                },
+                "stopReason": "tool_use",
+                "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+            },
+        )
+    )
+
+    stream: Final = litellm.completion(
+        model="bedrock/us.meta.llama3-3-70b-instruct-v1:0",
+        messages=[{"role": "user", "content": "What time is it?"}],
+        tools=[{"type": "function", "function": {"name": "get_time", "parameters": None}}],
+        stream=True,
+        aws_region_name="us-west-2",
+        client=HTTPHandler(),
+    )
+    tool_calls: Final = list(chain.from_iterable(chunk.choices[0].delta.tool_calls or [] for chunk in stream))
+
+    assert [tool_call.function.name for tool_call in tool_calls] == ["get_time"]
+    assert json.loads(route.calls.last.request.content)["toolConfig"]["tools"][0]["toolSpec"]["name"] == "get_time"
+
+
+@pytest.mark.usefixtures("fake_provider_credentials", "local_model_cost_map")
 @pytest.mark.parametrize(
     ("model", "tools"),
     [
@@ -1861,6 +1896,11 @@ _WEATHER_TOOL: Final = {
             "us.meta.llama4-maverick-17b-instruct-v1:0",
             [{"type": "web_search"}],
             id="only_dropped_tools_on_model_without_tool_streaming",
+        ),
+        pytest.param(
+            "us.meta.llama4-maverick-17b-instruct-v1:0",
+            [{"type": "function", "function": None}],
+            id="only_null_function_tools_on_model_without_tool_streaming",
         ),
         pytest.param("us.amazon.nova-pro-v1:0", [_WEATHER_TOOL], id="tools_on_model_with_tool_streaming"),
     ],
