@@ -67,6 +67,22 @@ describe("Lens route", () => {
     await waitFor(() => expect(onUrlUpdate.mock.lastCall?.[0].searchParams.toString()).toBe("section=traces"));
   });
 
+  it("shows unlabeled spend so task rows add up to the headline total", () => {
+    insights.mockReturnValue({ data: { ...DATA, total_spend: 1250 }, isLoading: false, isError: false });
+    renderWithProviders(<LensPage />);
+    expect(screen.getByText("Unlabeled")).toBeVisible();
+    expect(screen.getByText("$250")).toBeVisible();
+  });
+
+  it("shows no merged PR count or cost per PR until GitHub is connected", () => {
+    const byMonth = [{ month: "2026-12", spend: 1000, merged_prs: null }];
+    insights.mockReturnValue({ data: { ...DATA, by_month: byMonth }, isLoading: false, isError: false });
+    renderWithProviders(<LensPage />);
+    expect(screen.getByRole("link", { name: "Connect GitHub to see merged PRs" })).toBeVisible();
+    expect(screen.queryByText("Cost per merged PR")).not.toBeInTheDocument();
+    expect(screen.queryByText("Merged PRs")).not.toBeInTheDocument();
+  });
+
   it("keeps Lens workspace deep links on Traces", () => {
     renderWithProviders(<LensPage />, { searchParams: "?tab=traces&team_id=team-1" });
     expect(screen.getByText("Lens workspace")).toBeVisible();

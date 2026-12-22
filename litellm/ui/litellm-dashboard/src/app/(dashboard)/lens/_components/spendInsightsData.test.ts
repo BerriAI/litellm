@@ -10,6 +10,7 @@ import {
   spendSummary,
   spendUsd,
   taskShares,
+  withUnlabeled,
 } from "./spendInsightsData";
 
 const insights = (overrides: Partial<SpendInsights> = {}): SpendInsights => ({
@@ -29,16 +30,38 @@ const insights = (overrides: Partial<SpendInsights> = {}): SpendInsights => ({
 });
 
 describe("taskShares", () => {
-  it("ranks tasks by spend with shares of labeled spend, dropping empty tasks", () => {
-    expect(taskShares(insights().by_task)).toEqual([
-      { task: "code_review", spend: 400, share: 50 },
-      { task: "debugging", spend: 200, share: 25 },
-      { task: "feature", spend: 200, share: 25 },
+  it("ranks tasks with shares of total spend and puts the unlabeled remainder last", () => {
+    expect(taskShares(insights())).toEqual([
+      { task: "code_review", spend: 400, share: 40 },
+      { task: "debugging", spend: 200, share: 20 },
+      { task: "feature", spend: 200, share: 20 },
+      { task: "unlabeled", spend: 200, share: 20 },
     ]);
   });
 
-  it("returns nothing when there is no labeled spend", () => {
-    expect(taskShares([{ task: "feature", spend: 0 }])).toEqual([]);
+  it("adds up to total spend", () => {
+    const rows = taskShares(insights({ total_spend: 21_616 }));
+    expect(rows.reduce((sum, row) => sum + row.spend, 0)).toBeCloseTo(21_616);
+    expect(rows.reduce((sum, row) => sum + row.share, 0)).toBeCloseTo(100);
+  });
+
+  it("has no unlabeled row when every dollar is labeled", () => {
+    expect(taskShares(insights({ total_spend: 800 })).map((row) => row.task)).not.toContain("unlabeled");
+  });
+
+  it("shows all spend as unlabeled before anything is labeled, and nothing without spend", () => {
+    expect(taskShares(insights({ by_task: [] }))).toEqual([{ task: "unlabeled", spend: 1000, share: 100 }]);
+    expect(taskShares(insights({ total_spend: 0, by_task: [] }))).toEqual([]);
+  });
+});
+
+describe("withUnlabeled", () => {
+  it("adds the remainder of a row's spend as an unlabeled cell", () => {
+    expect(withUnlabeled({ feature: 30, docs: 10 }, 100)).toEqual({ feature: 30, docs: 10, unlabeled: 60 });
+  });
+
+  it("leaves a fully labeled row unchanged", () => {
+    expect(withUnlabeled({ feature: 100 }, 100)).toEqual({ feature: 100 });
   });
 });
 
@@ -46,6 +69,12 @@ describe("spendKpis", () => {
   it("derives per-session and per-1M-token cost", () => {
     const expected = { spend: 1000, tokens: 4_000_000, costPerSession: 20, costPerMillionTokens: 250 };
     expect(spendKpis(insights())).toEqual(expected);
+  });
+
+  it("divides the headline spend by the displayed sessions and tokens", () => {
+    const kpis = spendKpis(insights({ total_spend: 21_616, sessions: 931, total_tokens: 13_510_000_000 }));
+    expect(kpis.costPerSession! * 931).toBeCloseTo(kpis.spend);
+    expect((kpis.costPerMillionTokens! * 13_510_000_000) / 1_000_000).toBeCloseTo(kpis.spend);
   });
 
   it("leaves ratios empty instead of dividing by zero", () => {
@@ -56,17 +85,15 @@ describe("spendKpis", () => {
 });
 
 describe("spendSummary", () => {
-  it("names the top two tasks, their combined share and the labeled spend", () => {
-    const expected = { kind: "top_two", first: "code_review", second: "debugging", share: 75, labeledSpend: 800 };
+  it("names the top two labeled tasks and their combined share of total spend", () => {
+    const expected = { kind: "top_two", first: "code_review", second: "debugging", share: 60, totalSpend: 1000 };
     expect(spendSummary(insights())).toEqual(expected);
   });
 
-  it("handles a single task", () => {
-    expect(spendSummary(insights({ by_task: [{ task: "testing", spend: 5 }], labeled_spend: 5 }))).toEqual({
-      kind: "single",
-      task: "testing",
-      labeledSpend: 5,
-    });
+  it("handles a single labeled task", () => {
+    const summary = spendSummary(insights({ by_task: [{ task: "testing", spend: 250 }] }));
+    const expected = { kind: "single", task: "testing", share: 25, totalSpend: 1000 };
+    expect(summary).toEqual(expected);
   });
 
   it("is empty without labeled spend", () => {

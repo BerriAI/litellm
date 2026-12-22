@@ -4,7 +4,11 @@ import { Fragment, useMemo, useState } from "react";
 import { ChevronRight } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Bar, CartesianGrid, ComposedChart, Line, XAxis, YAxis } from "recharts";
-import { formatCompact, formatCompactUsd } from "@/app/(dashboard)/usage/_components/components/overview/overviewData";
+import {
+  formatCompact,
+  formatCompactUsd,
+  OTHER_COLOR,
+} from "@/app/(dashboard)/usage/_components/components/overview/overviewData";
 import { ChartSkeleton, Panel, Stat } from "@/app/(dashboard)/usage/_components/components/overview/Primitives";
 import { CHART_COLOR_HEX } from "@/components/shared/charts";
 import { ChartContainer, ChartTooltip, ChartTooltipContent } from "@/components/ui/chart";
@@ -26,6 +30,8 @@ import {
   spendUsd,
   type TaskShare,
   taskShares,
+  UNLABELED,
+  withUnlabeled,
 } from "./spendInsightsData";
 import { lowerFirst, useTaskLabel } from "./useTaskLabel";
 
@@ -34,7 +40,7 @@ const PR_COLOR = CHART_COLOR_HEX.emerald;
 const usd = (value: number | null) => (value === null ? "—" : spendUsd(value));
 
 export function SpendInsights({ data, loading }: { data: Insights | undefined; loading: boolean }) {
-  const shares = useMemo(() => (data ? taskShares(data.by_task) : []), [data]);
+  const shares = useMemo(() => (data ? taskShares(data) : []), [data]);
   if (loading || !data) {
     return (
       <div className="grid gap-3">
@@ -58,11 +64,11 @@ function SummaryLine({ data }: { data: Insights }) {
   const taskLabel = useTaskLabel();
   const summary = spendSummary(data);
   if (!summary) return null;
-  const spend = spendUsd(summary.labeledSpend);
+  const spend = spendUsd(summary.totalSpend);
   if (summary.kind === "single") {
     return (
       <p className="mt-4 text-sm text-foreground">
-        {t("lensSpendInsights.spend.summarySingle", { task: taskLabel(summary.task), spend })}
+        {t("lensSpendInsights.spend.summarySingle", { task: taskLabel(summary.task), share: summary.share, spend })}
       </p>
     );
   }
@@ -103,7 +109,10 @@ function SpendCard({ data, shares }: { data: Insights; shares: TaskShare[] }) {
               <span className="h-2 rounded-full bg-muted">
                 <span
                   className="block h-2 rounded-full"
-                  style={{ width: `${row.share}%`, backgroundColor: SPEND_COLOR }}
+                  style={{
+                    width: `${row.share}%`,
+                    backgroundColor: row.task === UNLABELED ? OTHER_COLOR : SPEND_COLOR,
+                  }}
                 />
               </span>
               <span className="text-right tabular-nums">{spendUsd(row.spend)}</span>
@@ -144,8 +153,12 @@ function HeatCells({ byTask, tasks, max }: { byTask: TaskSpendMap; tasks: TaskSh
 function TeamPeopleRows({ teamId, tasks }: { teamId: string; tasks: TaskShare[] }) {
   const { t } = useTranslation();
   const { data: people, isLoading, isError } = useTeamPeople(teamId);
-  const max = useMemo(() => heatmapMax(people ?? []), [people]);
-  if (isLoading || isError || !people?.length) {
+  const rows = useMemo(
+    () => (people ?? []).map((person) => ({ ...person, by_task: withUnlabeled(person.by_task, person.spend) })),
+    [people],
+  );
+  const max = useMemo(() => heatmapMax(rows), [rows]);
+  if (isLoading || isError || rows.length === 0) {
     const emptyKey = isError ? "peopleError" : "noPeople";
     const message = t(`lensSpendInsights.teams.${isLoading ? "loadingPeople" : emptyKey}`);
     return (
@@ -156,7 +169,7 @@ function TeamPeopleRows({ teamId, tasks }: { teamId: string; tasks: TaskShare[] 
       </tr>
     );
   }
-  return people.map((person) => (
+  return rows.map((person) => (
     <tr key={person.user_id} className="bg-muted/30">
       <td className="truncate py-1 pr-3 pl-8 text-xs">{person.user_email ?? person.user_id}</td>
       <td className="pr-3 text-right text-xs tabular-nums">{spendUsd(person.spend)}</td>
@@ -169,7 +182,11 @@ function TeamCard({ data, shares }: { data: Insights; shares: TaskShare[] }) {
   const { t } = useTranslation();
   const taskLabel = useTaskLabel();
   const [expanded, setExpanded] = useState<string | null>(null);
-  const max = useMemo(() => heatmapMax(data.by_team), [data.by_team]);
+  const teams = useMemo(
+    () => data.by_team.map((team) => ({ ...team, by_task: withUnlabeled(team.by_task, team.spend) })),
+    [data.by_team],
+  );
+  const max = useMemo(() => heatmapMax(teams), [teams]);
   if (data.by_team.length === 0 || shares.length === 0) return null;
   return (
     <Panel title={t("lensSpendInsights.teams.title")} subtitle={t("lensSpendInsights.teams.subtitle")}>
@@ -187,7 +204,7 @@ function TeamCard({ data, shares }: { data: Insights; shares: TaskShare[] }) {
             </tr>
           </thead>
           <tbody>
-            {data.by_team.map((team) => {
+            {teams.map((team) => {
               const open = expanded === team.team_id;
               return (
                 <Fragment key={team.team_id}>
@@ -234,16 +251,28 @@ function RoiCard({ data }: { data: Insights }) {
   };
   return (
     <Panel title={t("lensSpendInsights.roi.title")}>
-      <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
-        <Stat label={t("lensSpendInsights.roi.mergedPrs")} value={tracked ? formatCompact(mergedPrs) : "—"} size="lg" />
-        <Stat label={t("lensSpendInsights.roi.costPerMergedPr")} value={usd(costPerMergedPr)} size="lg" />
-      </div>
+      {tracked && (
+        <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
+          <Stat label={t("lensSpendInsights.roi.mergedPrs")} value={formatCompact(mergedPrs)} size="lg" />
+          <Stat label={t("lensSpendInsights.roi.costPerMergedPr")} value={usd(costPerMergedPr)} size="lg" />
+        </div>
+      )}
       <ChartContainer config={chartConfig} className="mt-4 aspect-auto h-56 w-full">
         <ComposedChart data={months} margin={{ top: 8, right: 8, bottom: 0, left: 0 }}>
           <CartesianGrid vertical={false} />
           <XAxis dataKey="label" tickLine={false} axisLine={false} />
           <YAxis yAxisId="spend" tickLine={false} axisLine={false} width={56} tickFormatter={formatCompactUsd} />
-          {tracked && <YAxis yAxisId="prs" orientation="right" tickLine={false} axisLine={false} width={40} />}
+          {tracked && (
+            <YAxis
+              yAxisId="prs"
+              orientation="right"
+              domain={[0, (dataMax: number) => dataMax]}
+              allowDecimals={false}
+              tickLine={false}
+              axisLine={false}
+              width={40}
+            />
+          )}
           <ChartTooltip content={<ChartTooltipContent />} />
           <Bar yAxisId="spend" dataKey="spend" fill="var(--color-spend)" radius={4} maxBarSize={48} />
           {tracked && (

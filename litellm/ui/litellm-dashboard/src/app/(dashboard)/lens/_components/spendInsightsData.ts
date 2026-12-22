@@ -5,19 +5,35 @@ import type { SpendInsights, TaskSpendMap } from "./spendInsightsApi";
 export const spendUsd = (value: number): string =>
   value > 0 && value < 0.01 ? `$${value.toPrecision(3)}` : formatCompactUsd(value);
 
+export const UNLABELED = "unlabeled";
+
 export interface TaskShare {
   task: string;
   spend: number;
   share: number;
 }
 
-export const taskShares = (byTask: SpendInsights["by_task"]): TaskShare[] => {
-  const total = byTask.reduce((sum, row) => sum + row.spend, 0);
-  if (total <= 0) return [];
-  return byTask
-    .filter((row) => row.spend > 0)
-    .map((row) => ({ task: row.task, spend: row.spend, share: (row.spend / total) * 100 }))
-    .sort((a, b) => b.spend - a.spend);
+const sumSpend = (byTask: TaskSpendMap): number => Object.values(byTask).reduce((sum, spend) => sum + spend, 0);
+
+export const unlabeledSpend = (total: number, labeled: number): number => Math.max(0, total - labeled);
+
+export const taskShares = ({ total_spend, by_task }: Pick<SpendInsights, "total_spend" | "by_task">): TaskShare[] => {
+  if (total_spend <= 0) return [];
+  const labeled = by_task.filter((row) => row.spend > 0).sort((a, b) => b.spend - a.spend);
+  const remainder = unlabeledSpend(
+    total_spend,
+    labeled.reduce((sum, row) => sum + row.spend, 0),
+  );
+  const rows = remainder > 0 ? [...labeled, { task: UNLABELED, spend: remainder }] : labeled;
+  return rows.map((row) => ({ task: row.task, spend: row.spend, share: (row.spend / total_spend) * 100 }));
+};
+
+export const labeledShares = (shares: readonly TaskShare[]): TaskShare[] =>
+  shares.filter((row) => row.task !== UNLABELED);
+
+export const withUnlabeled = (byTask: TaskSpendMap, spend: number): TaskSpendMap => {
+  const remainder = unlabeledSpend(spend, sumSpend(byTask));
+  return remainder > 0 ? { ...byTask, [UNLABELED]: remainder } : byTask;
 };
 
 export interface SpendKpis {
@@ -35,20 +51,16 @@ export const spendKpis = ({ total_spend, total_tokens, sessions }: SpendInsights
 });
 
 export type SpendSummary =
-  | { kind: "single"; task: string; labeledSpend: number }
-  | { kind: "top_two"; first: string; second: string; share: number; labeledSpend: number };
+  | { kind: "single"; task: string; share: number; totalSpend: number }
+  | { kind: "top_two"; first: string; second: string; share: number; totalSpend: number };
 
 export const spendSummary = (insights: SpendInsights): SpendSummary | null => {
-  const [first, second] = taskShares(insights.by_task);
+  const [first, second] = labeledShares(taskShares(insights));
   if (!first) return null;
-  if (!second) return { kind: "single", task: first.task, labeledSpend: insights.labeled_spend };
-  return {
-    kind: "top_two",
-    first: first.task,
-    second: second.task,
-    share: Math.round(first.share + second.share),
-    labeledSpend: insights.labeled_spend,
-  };
+  const totalSpend = insights.total_spend;
+  if (!second) return { kind: "single", task: first.task, share: Math.round(first.share), totalSpend };
+  const share = Math.round(first.share + second.share);
+  return { kind: "top_two", first: first.task, second: second.task, share, totalSpend };
 };
 
 export interface Roi {

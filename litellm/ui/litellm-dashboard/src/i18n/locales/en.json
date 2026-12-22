@@ -23082,9 +23082,9 @@
       "costPerSession": "Cost per session",
       "costPerMillionTokens": "Cost per 1M tokens",
       "byTask": "Spend by task",
-      "empty": "No labeled spend in this range yet",
-      "summarySingle": "{{task}} drives all {{spend}} of labeled AI spend",
-      "summaryTopTwo": "{{first}} and {{second}} drive {{share}}% of {{spend}} in labeled AI spend",
+      "empty": "No AI spend in this range yet",
+      "summarySingle": "{{task}} drives {{share}}% of {{spend}} in AI spend",
+      "summaryTopTwo": "{{first}} and {{second}} drive {{share}}% of {{spend}} in AI spend",
       "footer": "Labeled automatically from gateway traffic · prompts are never stored"
     },
     "teams": {
@@ -23124,7 +23124,8 @@
       "infra": "Infra and DevOps",
       "research": "Research and Q&A",
       "data": "Data and analytics",
-      "docs": "Docs and communication"
+      "docs": "Docs and communication",
+      "unlabeled": "Unlabeled"
     }
   }
 }

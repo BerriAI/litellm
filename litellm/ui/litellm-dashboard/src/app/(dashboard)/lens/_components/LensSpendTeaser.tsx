@@ -3,7 +3,7 @@
 import { useTranslation } from "react-i18next";
 import { uiHref } from "@/utils/uiHref";
 import { useSpendInsights } from "./spendInsightsApi";
-import { spendUsd, taskShares } from "./spendInsightsData";
+import { labeledShares, spendUsd, taskShares } from "./spendInsightsData";
 import { lowerFirst, useTaskLabel } from "./useTaskLabel";
 
 const isoDay = (date: Date) => date.toISOString().slice(0, 10);
@@ -13,7 +13,7 @@ export function LensSpendTeaser({ startTime, endTime }: { startTime: Date | null
   const taskLabel = useTaskLabel();
   const range = startTime && endTime ? { start_date: isoDay(startTime), end_date: isoDay(endTime) } : null;
   const { data } = useSpendInsights(range);
-  const topTasks = data ? taskShares(data.by_task).slice(0, 3) : [];
+  const topTasks = data ? labeledShares(taskShares(data)).slice(0, 3) : [];
   if (!data || topTasks.length === 0) return null;
   const teaser = topTasks
     .map((row) =>
