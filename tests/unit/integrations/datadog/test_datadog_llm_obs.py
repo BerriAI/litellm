@@ -1363,3 +1363,22 @@ def test_mock_mode_keeps_sync_sdk_spans_off_the_network(
     DataDogLLMObsLogger().log_success_event(build_payload(), None, start, start + timedelta(seconds=2))
 
     assert intake.call_count == 0
+
+
+@pytest.mark.parametrize("hook", ["log_success_event", "log_failure_event"])
+def test_sync_sdk_span_leaves_out_fields_the_operator_excluded(
+    logger_built_without_event_loop: DataDogLLMObsLogger,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    hook: str,
+) -> None:
+    monkeypatch.setattr(litellm, "standard_logging_payload_excluded_fields", ["messages"])
+    intake: Final = respx_mock.post(INTAKE_URL).respond(202)
+    kwargs: Final = build_payload()
+    kwargs["standard_logging_object"]["messages"] = [{"role": "user", "content": "the excluded prompt"}]
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+
+    getattr(logger_built_without_event_loop, hook)(kwargs, None, start, start + timedelta(seconds=2))
+
+    assert intake.call_count == 1
+    assert "the excluded prompt" not in intake.calls[0].request.content.decode()

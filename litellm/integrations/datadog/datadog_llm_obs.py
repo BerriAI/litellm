@@ -601,7 +601,7 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             return
         try:
             span: Final = self.create_llm_obs_payload(  # pyright: ignore[reportUnknownMemberType]  # bare dict param
-                kwargs, start_time, end_time
+                self.redact_standard_logging_payload_from_model_call_details(kwargs), start_time, end_time
             )
             body, headers = self._intake_request((span,))
             response: Final = self.sync_client.post(  # pyright: ignore[reportUnknownMemberType]  # bare dict params
