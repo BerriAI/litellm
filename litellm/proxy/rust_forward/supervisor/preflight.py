@@ -43,7 +43,8 @@ def startup_check(platform: Platform, server: PythonServer, binary: str | None) 
 
 def _disables_the_master_key(config_path: str | None) -> bool:
     """Whether the config file, with its includes merged as the proxy merges them, sets
-    ``general_settings.disable_master_key``, which the gateway does not read."""
+    ``general_settings.disable_master_key``, which the gateway does not read. A config that cannot be read counts as
+    setting it, since the proxy refuses to start on it anyway."""
     if config_path is None:
         return False
     root: Final = os.path.abspath(config_path)
@@ -58,12 +59,12 @@ def _disables_the_master_key(config_path: str | None) -> bool:
         )
         general_settings: Final = _SECTION.validate_python(config.get("general_settings") or {})
     except (OSError, yaml.YAMLError, ValueError):
-        return False
+        return True
     return bool(general_settings.get(DISABLE_MASTER_KEY_SETTING))
 
 
 def _mapping(location: str) -> Mapping[str, object]:
-    return _SECTION.validate_python(yaml.safe_load(Path(location).read_text()))
+    return _SECTION.validate_python(yaml.safe_load(Path(location).read_text()) or {})
 
 
 async def _read_mapping(location: str) -> Mapping[str, object]:

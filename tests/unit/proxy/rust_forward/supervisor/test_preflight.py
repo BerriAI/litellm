@@ -62,12 +62,26 @@ def test_a_config_that_disables_the_master_key_is_served_without_rust(
     )
 
 
-def test_a_flag_set_in_an_included_config_is_served_without_rust(tmp_path: Path) -> None:
-    (tmp_path / "auth.yaml").write_text("general_settings:\n  disable_master_key: true\n")
+@pytest.mark.parametrize(
+    ("root_settings", "included", "forwarded"),
+    [
+        ("master_key: sk-old", "general_settings:\n  disable_master_key: true\n", False),
+        ("disable_master_key: true\n  master_key: sk-old", "", False),
+        ("master_key: sk-old", "", True),
+        ("master_key: sk-old", None, False),
+    ],
+    ids=["flag-only-in-the-include", "flag-beside-an-empty-include", "empty-include", "missing-include"],
+)
+def test_includes_are_merged_before_the_master_key_flag_is_read(
+    root_settings: str, included: str | None, forwarded: bool, tmp_path: Path
+) -> None:
+    if included is not None:
+        (tmp_path / "auth.yaml").write_text(included)
     config: Final = tmp_path / "config.yaml"
-    config.write_text("include:\n  - auth.yaml\ngeneral_settings:\n  master_key: sk-old\n")
-    assert startup_check(POSIX, python_server(config_path=str(config)), "gateway") == StartupError(
-        "LITELLM_RUST_FIRST does not support general_settings.disable_master_key"
+    config.write_text(f"include:\n  - auth.yaml\ngeneral_settings:\n  {root_settings}\n")
+    refusal: Final = StartupError("LITELLM_RUST_FIRST does not support general_settings.disable_master_key")
+    assert startup_check(POSIX, python_server(config_path=str(config)), "gateway") == (
+        "gateway" if forwarded else refusal
     )
 
 
