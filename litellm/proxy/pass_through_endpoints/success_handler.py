@@ -1432,3 +1432,16 @@ class PassThroughEndpointLogging:
             return kwargs
         logging_obj.model_call_details["response_cost"] = cost_per_request
         return {**kwargs, "response_cost": cost_per_request}
+
+    def set_stream_cost_per_request(
+        self, logging_obj: LiteLLMLoggingObj, kwargs: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        payload: Final = as_str_mapping(logging_obj.model_call_details.get("passthrough_logging_payload")) or {}
+        cost_per_request: Final = payload.get("cost_per_request")
+        if not isinstance(cost_per_request, (int, float)) or not cost_per_request:
+            return kwargs
+        return self._set_cost_per_request(
+            logging_obj=logging_obj,
+            passthrough_logging_payload=PassthroughStandardLoggingPayload(url="", cost_per_request=cost_per_request),
+            kwargs=kwargs,
+        )

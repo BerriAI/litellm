@@ -590,7 +590,7 @@ class PassThroughStreamingHandler:
                 await passthrough_success_handler_obj.settle_for_creator(settlement)
             (
                 standard_logging_response_object,
-                kwargs,
+                built_kwargs,
             ) = await asyncify(PassThroughStreamingHandler._build_passthrough_logging_result)(
                 litellm_logging_obj=litellm_logging_obj,
                 passthrough_success_handler_obj=passthrough_success_handler_obj,
@@ -602,6 +602,9 @@ class PassThroughStreamingHandler:
                 end_time=end_time,
                 model=model,
                 background_response_settled_before=leaves_the_caller_unbilled(settlement),
+            )
+            kwargs: Final = passthrough_success_handler_obj.set_stream_cost_per_request(
+                litellm_logging_obj, built_kwargs
             )
             agents_call: Final = (
                 openai_agents_sessions_call(

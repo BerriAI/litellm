@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.interactions.background_cost_polling import PollSchedule
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
@@ -33,7 +34,7 @@ from litellm.proxy.pass_through_endpoints.success_handler import (
 )
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.proxy._types import SpendLogsPayload
-from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
+from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType, PassthroughStandardLoggingPayload
 from litellm.types.utils import ClaudeSubscriptionUsage
 
 MODEL = "gemini-stream-pricing-probe"
@@ -687,3 +688,48 @@ def test_a_flat_priced_fal_submit_relayed_as_a_stream_is_billed_its_request_pric
     assert kwargs["response_cost"] == pytest.approx(2 * FAL_FLAT_PRICE)
     assert kwargs["model"] == FAL_FLAT_PRICED_MODEL
     assert kwargs["custom_llm_provider"] == "fal_ai"
+
+
+class _CostRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.costs: Final[asyncio.Queue[object]] = asyncio.Queue()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.costs.put_nowait(kwargs["standard_logging_object"]["response_cost"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("cost_per_request", "billed"), [(0.25, 0.25), (0.0, 0.0), (None, 0.0)])
+async def test_a_streamed_custom_endpoint_is_billed_its_configured_cost_per_request(
+    cost_per_request: float | None, billed: float
+) -> None:
+    recorder: Final = _CostRecorder()
+    now: Final = datetime(2025, 1, 1)
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="unknown",
+        messages=[],
+        stream=True,
+        call_type="pass_through_endpoint",
+        start_time=now,
+        litellm_call_id="stream-cost-per-request",
+        function_id="stream-cost-per-request",
+        dynamic_async_success_callbacks=[recorder],
+    )
+    logging_obj.update_environment_variables(model="unknown", optional_params={}, litellm_params={})
+    logging_obj.model_call_details["passthrough_logging_payload"] = PassthroughStandardLoggingPayload(
+        url="https://upstream.example.test/run", request_method="POST", cost_per_request=cost_per_request
+    )
+
+    await PassThroughStreamingHandler.route_streaming_logging_to_handler(
+        litellm_logging_obj=logging_obj,
+        passthrough_success_handler_obj=PassThroughEndpointLogging(),
+        url_route="https://upstream.example.test/run",
+        request_body={"stream": True},
+        endpoint_type=EndpointType.GENERIC,
+        start_time=now,
+        raw_bytes=[b'data: {"x": 1}\n\n'],
+        end_time=now,
+    )
+
+    assert await asyncio.wait_for(recorder.costs.get(), timeout=5) == billed
