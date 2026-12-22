@@ -1,7 +1,9 @@
 import contextlib
+import itertools
 import json
 import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
+from types import MappingProxyType
 from typing import Final
 
 import httpx
@@ -18,8 +20,8 @@ from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from tests.unit.proxy.rust_auth_stores import FakeKeyStore, RustAuthStores, install_rust_auth_stores
 
 _MASTER_KEY: Final = "master-key"
-# Auth only looks up virtual keys that carry this prefix.
-_CALLER_KEY: Final = "-".join(("sk", "caller"))
+_VIRTUAL_KEY_PREFIX: Final = "sk"
+_CALLER_KEY: Final = f"{_VIRTUAL_KEY_PREFIX}-caller"
 
 
 class _EmptyDatabase:
@@ -28,19 +30,26 @@ class _EmptyDatabase:
     def __getattr__(self, name: str) -> "_EmptyDatabase":
         return self
 
-    async def __call__(self, *args: object, **kwargs: object) -> None:
+    async def __call__(self, *args: object, **kwargs: object) -> None:  # kwargs-ok: stands in for any Prisma query
         return None
 
 
 class _FakeUpstream:
     """Upstream MCP servers at ``http://upstream/<name>/mcp``. A tool's description is its own name."""
 
-    def __init__(self, tools: Mapping[str, Sequence[str]], prompts: Mapping[str, Sequence[str]] | None = None) -> None:
+    def __init__(
+        self,
+        tools: Mapping[str, Sequence[str]],
+        prompts: Mapping[str, Sequence[str]] | None = None,
+        *,
+        asks_first: bool = False,
+        page_size: int = 100,
+    ) -> None:
         self.tools = tools
         self.prompts = prompts or {}
-        self.ran: list[tuple[str, str]] = []
-        self.asks_first = False
-        self.page_size = 100
+        self.ran: list[tuple[str, str]] = []  # mutable-ok: records each call the upstream runs
+        self.asks_first = asks_first
+        self.page_size = page_size
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         request: Final = Request(scope, receive)
@@ -51,7 +60,7 @@ class _FakeUpstream:
         reply: Final = self._reply(request.url.path.split("/")[1], message["method"], message.get("params") or {})
         await JSONResponse({"jsonrpc": "2.0", "id": message["id"], **reply})(scope, receive, send)
 
-    def _reply(self, server: str, method: str, params: dict[str, object]) -> dict[str, object]:
+    def _reply(self, server: str, method: str, params: Mapping[str, object]) -> Mapping[str, object]:
         if method == "initialize":
             capabilities: Final = {"tools": {}, "prompts": {}, "resources": {}}
             info: Final = {"name": server, "version": "1"}
@@ -100,8 +109,12 @@ class _GatewayClient:
         self.http = http
 
     async def rpc(
-        self, path: str, method: str, params: dict[str, object] | None = None, headers: dict[str, str] | None = None
-    ) -> dict[str, object]:
+        self,
+        path: str,
+        method: str,
+        params: Mapping[str, object] | None = None,
+        headers: Mapping[str, str] | None = None,
+    ) -> Mapping[str, object]:
         response: Final = await self.http.post(
             path,
             json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
@@ -118,22 +131,22 @@ class _GatewayClient:
     async def call(self, path: str, name: str) -> str:
         return json.dumps(await self.rpc(path, "tools/call", {"name": name, "arguments": {}}))
 
-    async def names(self, path: str, kind: str = "tools", headers: dict[str, str] | None = None) -> list[str]:
+    async def names(self, path: str, kind: str = "tools", headers: Mapping[str, str] | None = None) -> Sequence[str]:
         method: Final = "resources/templates/list" if kind == "resourceTemplates" else f"{kind}/list"
         listed: Final = (await self.rpc(path, method, headers=headers))["result"][kind]
         return sorted(item["name"] for item in listed)
 
 
-def _http_server(server_name: str, **fields: object) -> MCPServer:
-    return MCPServer(
-        **{
+def _http_server(server_name: str, overrides: Mapping[str, object] = MappingProxyType({})) -> MCPServer:
+    return MCPServer.model_validate(
+        {
             "server_id": uuid.uuid4().hex,
-            "name": fields.get("alias") or server_name,
+            "name": overrides.get("alias") or server_name,
             "server_name": server_name,
             "transport": MCPTransport.http,
             "url": f"http://upstream/{server_name.replace(' ', '_')}/mcp",
             "allow_all_keys": True,
-            **fields,
+            **overrides,
         }
     )
 
@@ -246,10 +259,10 @@ async def test_single_server_endpoint_keeps_prefixes_when_the_setting_is_off(
     ],
 )
 async def test_other_endpoints_keep_prefixes_when_the_setting_is_on(
-    path: str, headers: dict[str, str], monkeypatch: pytest.MonkeyPatch
+    path: str, headers: Mapping[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     upstream: Final = _FakeUpstream({"demo": ("free",)})
-    servers: Final = [_http_server("demo", access_groups=["dev_tools"]), _http_server("github")]
+    servers: Final = [_http_server("demo", {"access_groups": ["dev_tools"]}), _http_server("github")]
     async with _single_server_gateway(monkeypatch, upstream, servers) as client:
         assert await client.names(path, headers=headers) == ["demo-free"]
         await client.rpc(path, "tools/call", {"name": "demo-free", "arguments": {}}, headers)
@@ -276,7 +289,7 @@ async def test_single_server_endpoint_passes_display_names_and_virtual_tools_thr
     from litellm.proxy.mcp_server.tool_search import VIRTUAL_TOOL_NAMES
 
     upstream: Final = _FakeUpstream({"demo": ("free", "lookup", "other")}, {"demo": ("Find it",)})
-    server: Final = _http_server("demo", tool_name_to_display_name={"lookup": "Find it", "other": "demo-other"})
+    server: Final = _http_server("demo", {"tool_name_to_display_name": {"lookup": "Find it", "other": "demo-other"}})
     grant: Final = LiteLLM_ObjectPermissionTable(object_permission_id="p", mcp_tool_search_enabled=True)
     async with _single_server_gateway(monkeypatch, upstream, [server]) as client:
         assert await client.names("/mcp/demo") == ["Find it", "demo-other", "free"]
@@ -304,7 +317,7 @@ async def test_single_server_endpoint_passes_display_names_and_virtual_tools_thr
     ],
 )
 async def test_single_server_endpoint_keeps_the_prefix_on_a_tool_named_like_a_built_in(
-    listed: dict[str, str], monkeypatch: pytest.MonkeyPatch
+    listed: Mapping[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     upstream: Final = _FakeUpstream({"demo": tuple(listed.values())})
     async with _single_server_gateway(monkeypatch, upstream, [_http_server("demo")]) as client:
@@ -319,7 +332,7 @@ async def test_single_server_endpoint_keeps_the_prefix_on_a_tool_whose_name_anot
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     upstream: Final = _FakeUpstream({"demo": ("echo", "add")})
-    server: Final = _http_server("demo", tool_name_to_display_name={"echo": "add"})
+    server: Final = _http_server("demo", {"tool_name_to_display_name": {"echo": "add"}})
     async with _single_server_gateway(monkeypatch, upstream, [server]) as client:
         assert await client.names("/mcp/demo") == ["add", "demo-add"]
         for tool in ("add", "demo-add"):
@@ -329,9 +342,8 @@ async def test_single_server_endpoint_keeps_the_prefix_on_a_tool_whose_name_anot
 
 @pytest.mark.asyncio
 async def test_single_server_endpoint_applies_a_keys_tool_allow_list(monkeypatch: pytest.MonkeyPatch) -> None:
-
     upstream: Final = _FakeUpstream({"demo": ("free", "demo-free")})
-    server: Final = _http_server("demo", allow_all_keys=False)
+    server: Final = _http_server("demo", {"allow_all_keys": False})
     grant: Final = LiteLLM_ObjectPermissionTable(
         object_permission_id="p", mcp_servers=[server.server_id], mcp_tool_permissions={server.server_id: ["demo-free"]}
     )
@@ -348,7 +360,7 @@ async def test_single_server_endpoint_lets_an_over_budget_key_call_only_free_too
 ) -> None:
     upstream: Final = _FakeUpstream({"demo": ("free", "paid")})
     prices: Final = {"mcp_server_cost_info": {"tool_name_to_cost_per_query": {"paid": 1.0}}}
-    server: Final = _http_server("demo", mcp_info=prices)
+    server: Final = _http_server("demo", {"mcp_info": prices})
     async with _single_server_gateway(monkeypatch, upstream, [server], key={"max_budget": 1, "spend": 2}) as client:
         for tool in ("paid", "free"):
             await client.call("/mcp/demo", tool)
@@ -358,9 +370,8 @@ async def test_single_server_endpoint_lets_an_over_budget_key_call_only_free_too
 @pytest.mark.asyncio
 async def test_single_server_endpoint_continues_a_call_that_asked_for_input(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LITELLM_SALT_KEY", "continuation-test-salt")
-    upstream: Final = _FakeUpstream({"demo": ("free",)})
-    upstream.asks_first = True
-    server: Final = _http_server("demo", protocol_version="2026-07-28")
+    upstream: Final = _FakeUpstream({"demo": ("free",)}, asks_first=True)
+    server: Final = _http_server("demo", {"protocol_version": "2026-07-28"})
     headers: Final = {"mcp-protocol-version": "2026-07-28", "mcp-method": "tools/call", "mcp-name": "free"}
     meta: Final = {
         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
@@ -384,8 +395,7 @@ async def test_single_server_endpoint_continues_a_call_that_asked_for_input(monk
 @pytest.mark.asyncio
 async def test_single_server_endpoint_pages_through_a_listing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LITELLM_SALT_KEY", "pagination-test-salt")
-    upstream: Final = _FakeUpstream({"demo": ("one", "two", "three")})
-    upstream.page_size = 2
+    upstream: Final = _FakeUpstream({"demo": ("one", "two", "three")}, page_size=2)
     async with _single_server_gateway(monkeypatch, upstream, [_http_server("demo")]) as client:
         first: Final = (await client.rpc("/mcp/demo", "tools/list"))["result"]
         rest: Final = (await client.rpc("/mcp/demo", "tools/list", {"cursor": first["nextCursor"]}))["result"]
@@ -404,41 +414,36 @@ _TOOL_NAMES: Final = st.lists(_NAME_PARTS, min_size=1, max_size=3).map("-".join)
     alias=st.sampled_from([None, "slack-alias"]),
     short_prefix=st.booleans(),
     tools=st.lists(_TOOL_NAMES, min_size=1, max_size=5, unique=True),
-    display_names=st.dictionaries(st.integers(0, 4), st.one_of(st.integers(0, 4), _TOOL_NAMES), max_size=2),
+    display_name_or_tool_index=st.dictionaries(
+        st.integers(0, 4), st.one_of(st.integers(0, 4), _TOOL_NAMES), max_size=2
+    ),
 )
 async def test_every_listed_name_runs_the_tool_it_was_listed_for(
     server_name: str,
     alias: str | None,
     short_prefix: bool,
-    tools: list[str],
-    display_names: dict[int, int | str],
+    tools: Sequence[str],
+    display_name_or_tool_index: Mapping[int, int | str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from litellm.proxy.mcp_server.tool_search import VIRTUAL_TOOL_NAMES
     from litellm.proxy.mcp_server.utils import add_server_prefix_to_name, get_server_prefix
 
     monkeypatch.setenv("LITELLM_USE_SHORT_MCP_TOOL_PREFIX", str(short_prefix))
-    # a number stands for the name of one of the tools
     shown_as: Final = {
         tools[i]: shown if isinstance(shown, str) else tools[shown % len(tools)]
-        for i, shown in display_names.items()
+        for i, shown in display_name_or_tool_index.items()
         if i < len(tools)
     }
-    server: Final = _http_server(server_name, alias=alias, tool_name_to_display_name=shown_as)
+    server: Final = _http_server(server_name, {"alias": alias, "tool_name_to_display_name": shown_as})
     prefix: Final = add_server_prefix_to_name("", get_server_prefix(server))
     taken: Final = VIRTUAL_TOOL_NAMES.union(shown_as.values())
-    keeps_prefix: Final = {prefix * depth + name for depth in range(4) for name in taken}
+    stacked_prefixes: Final = tuple(prefix * depth for depth in range(4))
+    keeps_prefix: Final = frozenset(map("".join, itertools.product(stacked_prefixes, taken)))
     names: Final = [shown_as.get(tool, prefix + tool if tool in keeps_prefix else tool) for tool in tools]
-    # the cases where one name means two things
+    prefixed_undisplayed_tools: Final = frozenset(prefix + tool for tool in tools if tool not in shown_as)
     assume(len({*shown_as.values()}) == len(shown_as) and VIRTUAL_TOOL_NAMES.isdisjoint(shown_as.values()))
-    assume(
-        all(
-            shown != prefix + other
-            for tool, shown in shown_as.items()
-            for other in tools
-            if other != tool and other not in shown_as
-        )
-    )
+    assume(prefixed_undisplayed_tools.isdisjoint(shown_as.values()))
     upstream: Final = _FakeUpstream({server_name.replace(" ", "_"): tools, "slack": ("free",)})
     async with _single_server_gateway(monkeypatch, upstream, [server, _http_server("slack")]) as client:
         path: Final = f"/mcp/{alias or server_name}"
