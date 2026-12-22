@@ -7812,6 +7812,11 @@ _JWT_SESSION_LOGGED_KEY: Final = {"user_api_key": _JWT_SESSION_KEY, "user_api_ke
             hash_token(_JWT_SESSION_KEY),
             id="a_caller_supplied_key_the_proxy_did_not_log",
         ),
+        pytest.param(
+            {"user_api_key": "jwt-session-", "user_api_key_hash": "jwt-session-"},
+            hash_token("jwt-session-"),
+            id="the_bare_prefix_and_no_user",
+        ),
     ],
 )
 def test_get_logging_payload_keeps_a_jwt_session_key_readable_only_on_its_own_users_row(
