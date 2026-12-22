@@ -11,7 +11,7 @@
 //! forwards headers, and any `litellm_settings` or `general_settings` key the config types do not
 //! name (`request_correlation_in_logs`, cold storage, `extra_spend_tag_headers`, guardrails,
 //! prompt management, vector stores). So the keys those inputs fill (`session_id`, the team's and
-//! owner's spend, budget and email, the customer and app keys, `spend_logs_metadata`,
+//! owner's spend, budget and email, the customer and app keys,
 //! `cold_storage_object_key`, `guardrail_information`, the autorouter keys, `classifier_*`) keep
 //! the values Python logs without them.
 //!
@@ -421,6 +421,7 @@ pub fn standard_logging_payload(
         requester_ip_address: Some(facts.requester_ip_address.clone()),
         user_agent: Some(facts.user_agent.clone()),
         metadata: Metadata {
+            spend_logs_metadata: facts.spend_logs_metadata.clone(),
             requester_metadata: logged.requester_metadata.clone(),
             requester_custom_headers: facts.requester_custom_headers.clone(),
             usage_object: Some(usage.clone()),
@@ -594,6 +595,7 @@ mod tests {
             ],
             requester_custom_headers: Some(BTreeMap::new()),
             client_sent_oauth_token: false,
+            spend_logs_metadata: None,
         };
     }
 
@@ -1248,6 +1250,22 @@ mod tests {
         #[case] expected: (Value, Value, Value),
     ) {
         assert_eq!(logged_cost(scenario), expected);
+    }
+
+    fn named_spend_logs_metadata(entries: &mut CallState, deployment: &Arc<Deployment>) {
+        unary_success(entries, deployment);
+        entries.request_facts.spend_logs_metadata = Some(object(json!({"job": "nightly"})));
+    }
+
+    #[rstest]
+    #[case::that_named_some(named_spend_logs_metadata, json!({"job": "nightly"}))]
+    #[case::that_named_none(unary_success, Value::Null)]
+    fn a_call_logs_the_spend_log_metadata_of_its_request(
+        #[case] scenario: Scenario,
+        #[case] logged: Value,
+    ) {
+        let document = built(scenario, false).unwrap();
+        assert_eq!(document["metadata"]["spend_logs_metadata"], logged);
     }
 
     fn unended(entries: &mut CallState, _: &Arc<Deployment>) {

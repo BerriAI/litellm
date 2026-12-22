@@ -366,6 +366,7 @@ impl Sent {
 #[case::messages_settings("messages_settings")]
 #[case::request_metadata("request_metadata")]
 #[case::call_controls("call_controls")]
+#[case::logging_headers("logging_headers")]
 #[case::request_timeout_float_refuses("request_timeout_float_refuses")]
 #[case::request_timeout_beside_router_timeout("request_timeout_beside_router_timeout")]
 #[case::request_timeout_beside_router_request_timeout(

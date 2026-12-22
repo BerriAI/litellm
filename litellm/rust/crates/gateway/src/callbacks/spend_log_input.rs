@@ -16,6 +16,7 @@ use litellm_gateway_inference::{
 use litellm_host::interceptors::Cost;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
 use serde::Serialize;
+use serde_json::{Map, Value};
 
 /// `cache_key` of a call no cached answer served.
 const CACHE_OFF: &str = "Cache OFF";
@@ -123,6 +124,9 @@ struct Metadata<'a> {
     /// was attempted on, which Python adds as it picks each one, and then its user agent's.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tags: Vec<String>,
+    /// The object the request's `x-litellm-spend-logs-metadata` holds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spend_logs_metadata: Option<&'a Map<String, Value>>,
     status: &'static str,
 }
 
@@ -188,6 +192,7 @@ pub(super) struct Served<'a> {
     pub(super) user_agent: Option<&'a str>,
     pub(super) deployment_tags: &'a [String],
     pub(super) call: &'a ServedCall,
+    pub(super) spend_logs_metadata: Option<&'a Map<String, Value>>,
     /// The key of the cached answer the call was served from.
     pub(super) cache_key: Option<&'a str>,
     /// The deployment whose request the gateway put cache breakpoints on.
@@ -235,6 +240,7 @@ pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
                 .cloned()
                 .chain(served.user_agent.into_iter().flat_map(user_agent_tags))
                 .collect(),
+            spend_logs_metadata: served.spend_logs_metadata,
             status: "success",
         },
         litellm_params: LitellmParams {
@@ -278,7 +284,7 @@ mod tests {
     use litellm_router_core::{Deployment, DeploymentSpec};
     use litellm_spend_log_row::{RowConfig, RowInput, SpendLogRowBuilder, SpendLogStatus};
     use rstest::rstest;
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     use super::*;
     use litellm_gateway_inference::Charge;
@@ -372,22 +378,47 @@ mod tests {
         injected_cache: Option<&str>,
     ) -> Value {
         success(&Served {
+            deployment_tags,
+            user_agent,
+            cache_key,
+            injected_cache,
+            stream,
+            ..plain(charged, call)
+        })
+        .unwrap()
+    }
+
+    fn named_metadata(
+        spend_logs_metadata: Option<&Map<String, Value>>,
+        charged: &Charged,
+        call: &ServedCall,
+    ) -> Value {
+        success(&Served {
+            spend_logs_metadata,
+            ..plain(charged, call)
+        })
+        .unwrap()
+    }
+
+    /// A whole answer to a request that named nothing to log.
+    fn plain<'a>(charged: &'a Charged, call: &'a ServedCall) -> Served<'a> {
+        Served {
             call_type: CallType::AnthropicMessages,
             route: "/v1/messages",
             charged,
             call_id: Some("call-1"),
             trace_id: "trace-1",
-            stream,
+            stream: false,
             start: at(1_795_000_000, 250_000),
             end: at(1_795_000_002, 0),
             provider: Some("anthropic"),
-            user_agent,
-            deployment_tags,
+            user_agent: None,
+            deployment_tags: &[],
             call,
-            cache_key,
-            injected_cache,
-        })
-        .unwrap()
+            spend_logs_metadata: None,
+            cache_key: None,
+            injected_cache: None,
+        }
     }
 
     /// The row the spend log callback builds from `input`, under the id `spend_log_id` names.
@@ -433,6 +464,21 @@ mod tests {
         assert_eq!(
             (named, row.cache_hit.as_str(), row.cache_key.as_str()),
             (("msg_1", own_row), cache_hit, cache_key)
+        );
+    }
+
+    #[rstest]
+    #[case::that_named_some(Some(json!({"job": "nightly", "run": [1, null]})))]
+    #[case::that_named_none(None)]
+    fn a_served_calls_row_holds_the_spend_log_metadata_of_its_request(#[case] sent: Option<Value>) {
+        let named = sent.as_ref().and_then(Value::as_object);
+        let row = row(&named_metadata(named, &key(), &call(None)));
+        let metadata: Value = serde_json::from_str(&row.metadata).unwrap();
+        assert_eq!(
+            metadata
+                .get("spend_logs_metadata")
+                .filter(|logged| !logged.is_null()),
+            sent.as_ref()
         );
     }
 

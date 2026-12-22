@@ -40,6 +40,8 @@ use tokio::task::futures::TaskLocalFuture;
 pub use self::attempt::test_deployment;
 pub(crate) use self::failure::denied_type;
 pub(crate) use self::request_facts::as_sent;
+pub use self::request_facts::{SPEND_LOGS_METADATA_HEADER, SpendLogsMetadata};
+pub use self::trace::{SESSION_HEADER, TRACE_HEADER, holds_unread_trace};
 pub use self::{
     attempt::{AttemptRecord, Recorder, ServedDeployment},
     entries::{CallState, Charged, Ended, ErrorResponse, HeadSent, unix},

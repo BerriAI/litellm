@@ -9,9 +9,13 @@ use axum::{
 };
 use litellm_gateway_auth_core::client_address::{Origin, peer_address};
 use litellm_python_compat::unicode::decode_latin1;
+use serde_json::{Map, Value};
 
 const FORWARDED_FOR: &str = "x-forwarded-for";
 const CALL_ID: &str = "x-litellm-call-id";
+pub const SPEND_LOGS_METADATA_HEADER: &str = "x-litellm-spend-logs-metadata";
+/// The key of the header's object the proxy strips from what a caller sends.
+const PREFIX_BLOCK_HASHES: &str = "prefix_block_hashes";
 static CALL_ID_HEADER: HeaderName = HeaderName::from_static(CALL_ID);
 
 /// Every `x-litellm-call-id` value the client sent, in order, before the gateway kept, replaced or
@@ -41,6 +45,35 @@ pub struct RequestFacts {
     /// The `used_client_oauth_token` the proxy stamps from the headers, before
     /// `resolve_used_client_oauth_token` reads it against the served provider.
     pub client_sent_oauth_token: bool,
+    /// `spend_logs_metadata`, the object the caller logs its call with. `Debug` hides it, since a
+    /// caller can put anything in it.
+    #[redact(with = "[REDACTED]")]
+    pub spend_logs_metadata: Option<Map<String, Value>>,
+}
+
+/// What a request's `x-litellm-spend-logs-metadata` holds.
+#[derive(Clone, PartialEq, Eq, veil::Redact)]
+pub enum SpendLogsMetadata {
+    Unset,
+    Logged(#[redact(with = "[REDACTED]")] Map<String, Value>),
+    /// Anything but one JSON object, which the proxy reads its own way.
+    Unread,
+}
+
+impl SpendLogsMetadata {
+    pub fn of(headers: &HeaderMap) -> Self {
+        let mut values = headers.get_all(SPEND_LOGS_METADATA_HEADER).iter();
+        match (values.next(), values.next()) {
+            (None, _) => Self::Unset,
+            (Some(value), None) => value
+                .to_str()
+                .ok()
+                .and_then(|text| serde_json::from_str::<Map<String, Value>>(text).ok())
+                .filter(|metadata| !metadata.contains_key(PREFIX_BLOCK_HASHES))
+                .map_or(Self::Unread, Self::Logged),
+            (Some(_), Some(_)) => Self::Unread,
+        }
+    }
 }
 
 impl RequestFacts {
@@ -60,6 +93,10 @@ impl RequestFacts {
             user_agent_tags: litellm_standard_logging::user_agent_tags(&headers),
             requester_custom_headers: litellm_standard_logging::requester_custom_headers(&headers),
             client_sent_oauth_token: litellm_standard_logging::client_sent_oauth_token(&headers),
+            spend_logs_metadata: match SpendLogsMetadata::of(request.headers()) {
+                SpendLogsMetadata::Logged(metadata) => Some(metadata),
+                SpendLogsMetadata::Unset | SpendLogsMetadata::Unread => None,
+            },
         }
     }
 }
@@ -158,6 +195,29 @@ mod tests {
         assert_eq!(
             RequestFacts::of(&sent, use_x_forwarded_for).requester_ip_address,
             address
+        );
+    }
+
+    #[rstest]
+    #[case::an_object(&[r#"{"job": "nightly"}"#], Some(r#"{"job":"nightly"}"#))]
+    #[case::no_header(&[], None)]
+    #[case::no_object(&["[1]"], None)]
+    #[case::sent_twice(&["{}", "{}"], None)]
+    fn the_spend_log_metadata_is_the_one_object_the_header_holds(
+        #[case] values: &[&str],
+        #[case] held: Option<&str>,
+    ) {
+        let sent: Vec<_> = values
+            .iter()
+            .map(|value| (SPEND_LOGS_METADATA_HEADER, *value))
+            .collect();
+        let facts = RequestFacts::of(&request(None, &sent), false);
+        assert_eq!(
+            facts
+                .spend_logs_metadata
+                .map(|metadata| Value::Object(metadata).to_string())
+                .as_deref(),
+            held
         );
     }
 
