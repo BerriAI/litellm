@@ -41,20 +41,28 @@ if TYPE_CHECKING:
     from litellm.types.proxy.guardrails.guardrail_hooks.aporia_ai import AporiaGuardrailConfigModel
 
 
+_DOCUMENTED_ENV_NAMES: Final = ("APORIA_API_KEY", "APORIA_API_BASE")
+_LEGACY_ENV_NAMES: Final = ("APORIO_API_KEY", "APORIO_API_BASE")
+
+
+def _reads_legacy_env_names() -> bool:
+    legacy_values: Final = tuple(os.environ.get(name) for name in _LEGACY_ENV_NAMES)
+    if any(legacy_values):
+        return True
+    documented_name_has_value: Final = any(os.environ.get(name) for name in _DOCUMENTED_ENV_NAMES)
+    return not documented_name_has_value and any(value is not None for value in legacy_values)
+
+
 def _env_with_legacy_name(name: str, legacy_name: str) -> str:
-    legacy_value: Final = os.environ.get(legacy_name)
-    if legacy_value is not None:
-        verbose_proxy_logger.warning(
-            "%s is a deprecated misspelling of %s and is used instead of it while set. Rename it to %s.",
-            legacy_name,
-            name,
-            name,
-        )
-        return legacy_value
-    value: Final = os.environ.get(name)
-    if value is None:
-        raise KeyError(name)
-    return value
+    if not _reads_legacy_env_names():
+        return os.environ[name]
+    verbose_proxy_logger.warning(
+        "Reading %s instead of %s because an APORIO_* variable is set. "
+        "The APORIO_* names are deprecated misspellings, so rename them to APORIA_*.",
+        legacy_name,
+        name,
+    )
+    return os.environ[legacy_name]
 
 
 class AporiaGuardrail(CustomGuardrail):

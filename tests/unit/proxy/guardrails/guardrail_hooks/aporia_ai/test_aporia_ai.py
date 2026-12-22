@@ -126,6 +126,60 @@ async def test_guardrail_keeps_using_the_legacy_env_names_when_both_spellings_ar
     assert route.calls.last.request.headers["X-APORIA-API-KEY"] == "legacy-key"
 
 
+@pytest.mark.asyncio
+async def test_guardrail_reads_the_documented_env_names_when_the_legacy_ones_are_blank(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("APORIO_API_KEY", "")
+    monkeypatch.setenv("APORIO_API_BASE", "")
+    monkeypatch.setenv("APORIA_API_KEY", "documented-key")
+    monkeypatch.setenv("APORIA_API_BASE", _API_BASE)
+    route = respx_mock.post(f"{_API_BASE}/validate").respond(json={"action": "passthrough"})
+
+    guardrail = AporiaGuardrail(guardrail_name="aporia-guard", event_hook="during_call", default_on=True)
+    await guardrail.make_aporia_api_request(request_data={}, new_messages=[_USER_MESSAGE])
+
+    assert route.calls.last.request.headers["X-APORIA-API-KEY"] == "documented-key"
+
+
+@pytest.mark.parametrize(
+    ("env", "missing_name"),
+    [
+        pytest.param(
+            {"APORIO_API_KEY": "legacy-key", "APORIA_API_BASE": _API_BASE},
+            "APORIO_API_BASE",
+            id="legacy-key-documented-base",
+        ),
+        pytest.param(
+            {"APORIA_API_KEY": "documented-key", "APORIO_API_BASE": _API_BASE},
+            "APORIO_API_KEY",
+            id="documented-key-legacy-base",
+        ),
+    ],
+)
+def test_guardrail_refuses_a_key_and_base_from_different_spellings(
+    env: dict[str, str], missing_name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in _ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    with pytest.raises(KeyError, match=missing_name):
+        AporiaGuardrail(guardrail_name="aporia-guard", event_hook="during_call", default_on=True)
+
+
+def test_guardrail_still_starts_when_only_blank_legacy_env_names_are_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in _ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("APORIO_API_KEY", "")
+    monkeypatch.setenv("APORIO_API_BASE", "")
+
+    guardrail = AporiaGuardrail(guardrail_name="aporia-guard", event_hook="during_call", default_on=True)
+
+    assert guardrail.aporia_api_key == ""
+
+
 @pytest.mark.parametrize(
     ("prefix", "expected_renames"),
     [
