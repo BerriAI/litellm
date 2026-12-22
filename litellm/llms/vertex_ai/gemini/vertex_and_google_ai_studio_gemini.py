@@ -3994,7 +3994,9 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         if _candidates and len(_candidates) > 0:
             content_policy_violations: Final = VertexGeminiConfig().get_flagged_finish_reasons()
             flagged_fields: Final = _candidate_finish_fields(_candidates[0])
-            if flagged_fields is not None and flagged_fields["native_finish_reason"] in content_policy_violations:
+            if flagged_fields is not None and all(
+                candidate.get("finishReason") in content_policy_violations for candidate in _candidates
+            ):
                 return self._content_filter_response(
                     model_response=model_response,
                     completion_response=completion_response,

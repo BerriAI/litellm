@@ -15086,3 +15086,25 @@ async def test_async_gemini_503_carrying_a_429_is_a_rate_limit_streamed_and_unst
     assert (unstreamed.value.status_code, streamed.value.status_code) == (429, 429)
     assert isinstance(streamed.value.original_exception, litellm.RateLimitError)
     assert GEMINI_RATE_LIMIT_INSIDE_503 in str(streamed.value) and "b'" not in str(streamed.value)
+
+
+@pytest.mark.parametrize("blocked_index", [0, 1])
+def test_gemini_unary_keeps_the_served_candidate_whichever_one_is_blocked(blocked_index: int) -> None:
+    blocked: Final = {"finishReason": "SAFETY", "index": blocked_index}
+    served: Final = {
+        "content": {"role": "model", "parts": [{"text": "A kept answer"}]},
+        "finishReason": "STOP",
+        "index": 1 - blocked_index,
+    }
+    body: Final = {
+        "candidates": sorted((blocked, served), key=lambda candidate: cast(int, candidate["index"])),
+        "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5, "totalTokenCount": 15},
+    }
+    transport: Final = httpx.MockTransport(lambda _: httpx.Response(200, json=body))
+
+    response: Final = litellm.completion(
+        **_gemini_call(stream=False), n=2, client=HTTPHandler(client=httpx.Client(transport=transport))
+    )
+
+    choices: Final = {choice.index: (choice.finish_reason, choice.message.content) for choice in response.choices}
+    assert choices == {blocked_index: ("content_filter", None), 1 - blocked_index: ("stop", "A kept answer")}
