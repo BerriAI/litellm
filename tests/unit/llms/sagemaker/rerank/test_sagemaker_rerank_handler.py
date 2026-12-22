@@ -1,7 +1,9 @@
 import asyncio
+import itertools
 import json
 import logging
 import math
+import sys
 import time
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -188,6 +190,26 @@ def test_caller_headers_reach_the_endpoint_and_api_base_replaces_the_regional_ur
     (request,) = captured
     assert str(request.url) == api_base
     assert request.headers["x-request-tag"] == "nightly-eval"
+    assert _verified_sigv4_scope(request) == "eu-west-1/sagemaker"
+
+
+def test_a_null_caller_header_is_left_out_and_a_number_is_sent_as_text() -> None:
+    captured: Final[list[httpx.Request]] = []
+
+    litellm.rerank(
+        model="sagemaker/bge-reranker",
+        query=_QUERY,
+        documents=_DOCUMENTS,
+        extra_headers={"X-Trace-Id": None, "X-Retry-Count": 3},
+        aws_region_name="eu-west-1",
+        aws_access_key_id=_ACCESS_KEY,
+        aws_secret_access_key=_SECRET_KEY,
+        client=HTTPHandler(client=httpx.Client(transport=_endpoint(captured, _tei_reply))),
+    )
+
+    (request,) = captured
+    assert "x-trace-id" not in request.headers
+    assert request.headers["x-retry-count"] == "3"
     assert _verified_sigv4_scope(request) == "eu-west-1/sagemaker"
 
 
@@ -386,6 +408,163 @@ async def test_each_async_batch_is_signed_after_the_previous_reply_so_slow_batch
     first, second = captured
     assert _signed_at(second) >= math.floor(replied_at[0]) > _signed_at(first)
     assert _verified_sigv4_scope(second) == "eu-west-1/sagemaker"
+
+_TIMED_REPLY_SECONDS: Final = 0.3
+_TIMEOUT_FOR_BOTH_BATCHES: Final = _TIMED_REPLY_SECONDS * 4
+_TIMEOUT_FOR_ONE_BATCH: Final = _TIMED_REPLY_SECONDS / 2
+
+
+def _read_timeout(request: httpx.Request) -> float:
+    return request.extensions["timeout"]["read"]
+
+
+def _sync_rerank_of_33_slow_documents(timeout: float, captured: list[httpx.Request]) -> None:
+    documents: Final = _batched_documents()[:33]
+    score: Final = _scoring_endpoint(captured, documents)
+
+    def score_slowly(request: httpx.Request) -> httpx.Response:
+        time.sleep(_TIMED_REPLY_SECONDS)
+        return score(request)
+
+    litellm.rerank(
+        model="sagemaker/bge-reranker",
+        query=_QUERY,
+        documents=list(documents),
+        timeout=timeout,
+        aws_region_name="eu-west-1",
+        aws_access_key_id=_ACCESS_KEY,
+        aws_secret_access_key=_SECRET_KEY,
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(score_slowly))),
+    )
+
+
+async def _async_rerank_of_33_slow_documents(timeout: float, captured: list[httpx.Request]) -> None:
+    documents: Final = _batched_documents()[:33]
+    score: Final = _scoring_endpoint(captured, documents)
+
+    async def score_slowly(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(_TIMED_REPLY_SECONDS)
+        return score(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(score_slowly)) as async_client:
+        await litellm.arerank(
+            model="sagemaker/bge-reranker",
+            query=_QUERY,
+            documents=list(documents),
+            timeout=timeout,
+            aws_region_name="eu-west-1",
+            aws_access_key_id=_ACCESS_KEY,
+            aws_secret_access_key=_SECRET_KEY,
+            client=AsyncHTTPHandler(client=async_client),
+        )
+
+
+def test_each_sync_batch_gets_only_the_time_left_of_the_timeout() -> None:
+    captured: Final[list[httpx.Request]] = []
+
+    _sync_rerank_of_33_slow_documents(_TIMEOUT_FOR_BOTH_BATCHES, captured)
+
+    first, second = captured
+    assert _read_timeout(first) <= _TIMEOUT_FOR_BOTH_BATCHES
+    assert _read_timeout(second) <= _TIMEOUT_FOR_BOTH_BATCHES - _TIMED_REPLY_SECONDS
+
+
+def test_a_sync_rerank_whose_timeout_runs_out_between_batches_answers_timeout_without_sending_the_rest() -> None:
+    captured: Final[list[httpx.Request]] = []
+
+    with pytest.raises(litellm.Timeout):
+        _sync_rerank_of_33_slow_documents(_TIMEOUT_FOR_ONE_BATCH, captured)
+
+    assert len(captured) == 1
+
+
+@pytest.mark.asyncio
+async def test_each_async_batch_gets_only_the_time_left_of_the_timeout() -> None:
+    captured: Final[list[httpx.Request]] = []
+
+    await _async_rerank_of_33_slow_documents(_TIMEOUT_FOR_BOTH_BATCHES, captured)
+
+    first, second = captured
+    assert _read_timeout(first) <= _TIMEOUT_FOR_BOTH_BATCHES
+    assert _read_timeout(second) <= _TIMEOUT_FOR_BOTH_BATCHES - _TIMED_REPLY_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_an_async_rerank_whose_timeout_runs_out_between_batches_answers_timeout_without_sending_the_rest() -> None:
+    captured: Final[list[httpx.Request]] = []
+
+    with pytest.raises(litellm.Timeout):
+        await _async_rerank_of_33_slow_documents(_TIMEOUT_FOR_ONE_BATCH, captured)
+
+    assert len(captured) == 1
+
+
+_CREDENTIAL_REFRESH_SECONDS: Final = 0.4
+_SLOW_CREDENTIAL_PROCESS: Final = f"""
+import json
+import time
+from datetime import datetime, timedelta, timezone
+
+time.sleep({_CREDENTIAL_REFRESH_SECONDS})
+print(json.dumps({{
+    "Version": 1,
+    "AccessKeyId": "{_ACCESS_KEY}",
+    "SecretAccessKey": "{_SECRET_KEY}",
+    "SessionToken": "unit-test-session-token",
+    "Expiration": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
+}}))
+"""
+
+
+async def _event_loop_tick() -> float:
+    started: Final = time.monotonic()
+    await asyncio.sleep(0.01)
+    return time.monotonic() - started
+
+
+async def _longest_event_loop_stall(task: "asyncio.Future[object]") -> float:
+    return max([await _event_loop_tick() for _ in itertools.takewhile(lambda _: not task.done(), itertools.count())])
+
+
+@pytest.mark.asyncio
+async def test_async_rerank_signs_off_the_event_loop_so_a_slow_credential_refresh_does_not_stall_it(
+    tmp_path: Path,
+) -> None:
+    credential_process: Final = tmp_path / "slow_credentials.py"
+    credential_process.write_text(_SLOW_CREDENTIAL_PROCESS)
+    (tmp_path / "config").write_text(
+        f"[profile slow-refresh]\ncredential_process = {sys.executable} {credential_process}\n"
+    )
+    captured: Final[list[httpx.Request]] = []
+    async_client: Final = httpx.AsyncClient(transport=_endpoint(captured, _tei_reply))
+    await litellm.arerank(
+        model="sagemaker/bge-reranker",
+        query=_QUERY,
+        documents=_DOCUMENTS,
+        aws_region_name="eu-west-1",
+        aws_access_key_id=_ACCESS_KEY,
+        aws_secret_access_key=_SECRET_KEY,
+        client=AsyncHTTPHandler(client=async_client),
+    )
+
+    rerank: Final = asyncio.ensure_future(
+        litellm.arerank(
+            model="sagemaker/bge-reranker",
+            query=_QUERY,
+            documents=_DOCUMENTS,
+            aws_region_name="eu-west-1",
+            aws_profile_name="slow-refresh",
+            client=AsyncHTTPHandler(client=async_client),
+        )
+    )
+    longest_stall: Final = await _longest_event_loop_stall(rerank)
+    await rerank
+    await async_client.aclose()
+
+    _, request = captured
+    assert _verified_sigv4_scope(request) == "eu-west-1/sagemaker"
+    assert longest_stall < _CREDENTIAL_REFRESH_SECONDS / 2
+
 
 def test_tei_options_the_caller_sets_reach_every_batch() -> None:
     documents: Final = _batched_documents()[:40]
