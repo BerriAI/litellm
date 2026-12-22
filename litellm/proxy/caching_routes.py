@@ -6,18 +6,22 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import TypeAdapter
 
 import litellm
+from litellm._internal_context import service_target
 from litellm._logging import verbose_proxy_logger
-from litellm.caching.caching import RedisCache
+from litellm.caching.caching import RESPONSE_CACHE_TARGET, RedisCache
+from litellm.caching.caching_handler import in_memory_cache_obj
 from litellm.litellm_core_utils.core_helpers import decoded_json_object
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
 from litellm.proxy._types import ProxyErrorTypes, ProxyException
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.cache_invalidation_pubsub import broadcast_evictions
 from litellm.proxy.common_utils.http_parsing_utils import read_json_route_body
 from litellm.types.caching import CachePingResponse, HealthCheckCacheParams
 
 masker: Final = SensitiveDataMasker()
 _DECODED_JSON: Final = TypeAdapter(object)
+_CACHE_KEYS: Final = TypeAdapter(list[str])
 
 router: Final = APIRouter(
     prefix="/cache",
@@ -156,10 +160,14 @@ async def cache_delete(request: Request):
             raise HTTPException(status_code=503, detail="Cache not initialized. litellm.cache is None")
 
         request_data: Final = decoded_json_object(_DECODED_JSON.validate_python(json.loads(body)))
-        keys: Final = request_data.get("keys", None)
+        keys: Final = _CACHE_KEYS.validate_python(request_data.get("keys"))
 
         if litellm.cache.type == "redis":
-            await litellm.cache.delete_cache_keys(keys=keys)
+            with service_target(RESPONSE_CACHE_TARGET):
+                await litellm.cache.delete_cache_keys(keys=keys)
+                for key in keys:
+                    in_memory_cache_obj.delete_cache(key)
+            await broadcast_evictions(keys)
             return {
                 "status": "success",
             }
@@ -246,7 +254,9 @@ async def cache_flushall():
         if litellm.cache is None:
             raise HTTPException(status_code=503, detail="Cache not initialized. litellm.cache is None")
         if litellm.cache.type == "redis" and isinstance(litellm.cache.cache, RedisCache):
-            litellm.cache.cache.flushall()
+            with service_target(RESPONSE_CACHE_TARGET):
+                litellm.cache.cache.flushall()
+            in_memory_cache_obj.flush_cache()
             return {
                 "status": "success",
             }
