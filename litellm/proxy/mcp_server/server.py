@@ -108,6 +108,7 @@ from litellm.proxy.mcp_server.utils import (
     LITELLM_MCP_SERVER_VERSION,
     asgi_scope_fields,
     merge_mcp_headers,
+    split_server_prefix_from_name,
     string_field,
 )
 from litellm.types.mcp import (
@@ -2023,7 +2024,9 @@ if MCP_AVAILABLE:
         in_scope: Final = tuple(
             (name, server)
             for name, server in found
-            if server is not None and (allowed_server_ids is None or server.server_id in allowed_server_ids)
+            if server is not None
+            and not server.disabled
+            and (allowed_server_ids is None or server.server_id in allowed_server_ids)
         )
         is_authenticated: Final = user_api_key_auth is not None and bool(
             user_api_key_auth.api_key
@@ -2407,13 +2410,15 @@ if MCP_AVAILABLE:
 
         # Use the authorized server set, not the raw user-supplied names, so that
         # a caller cannot force a probe to a server their key is not allowed to use.
+        authorized_scope: Final = await operations._get_allowed_mcp_servers(
+            user_api_key_auth=user_api_key_auth,
+            mcp_servers=mcp_servers,
+            client_ip=client_ip,
+            include_disabled=True,
+        )
         allowed_servers: Final = (
             await resolve_effective_servers(
-                await operations._get_allowed_mcp_servers(
-                    user_api_key_auth=user_api_key_auth,
-                    mcp_servers=mcp_servers,
-                    client_ip=client_ip,
-                ),
+                operations.enabled_mcp_servers_from_scope(authorized_scope, mcp_servers),
                 user_api_key_auth,
                 preflight_token=False,
             )
@@ -2440,7 +2445,7 @@ if MCP_AVAILABLE:
                     oauth2_headers=dict(oauth2_headers) if oauth2_headers is not None else None,
                     raw_headers=dict(raw_headers) if raw_headers is not None else None,
                     user_api_key_auth=user_api_key_auth,
-                    scope_servers=allowed_servers,
+                    scope_servers=authorized_scope,
                 ),
             )
             for srv in allowed_servers
@@ -2540,12 +2545,17 @@ if MCP_AVAILABLE:
             if context.mcp_servers is not None
             else None
         )
-        allowed: Final = await operations._get_allowed_mcp_servers(
-            user_api_key_auth=context.user_api_key_auth, mcp_servers=targets, client_ip=context.client_ip
+        allowed_scope: Final = await operations._get_allowed_mcp_servers(
+            user_api_key_auth=context.user_api_key_auth,
+            mcp_servers=targets,
+            client_ip=context.client_ip,
+            include_disabled=True,
         )
+        allowed: Final = operations.enabled_mcp_servers_from_scope(allowed_scope, targets)
         if state is not None and not any(target.server_id == state.target_id for target in allowed):
             raise HTTPException(status_code=403, detail="MCP continuation target is no longer authorized")
         authorized_names: Final = [target.alias or target.name for target in allowed]
+        authorized_scope_names: Final = [target.alias or target.name for target in allowed_scope]
         await _raise_preemptive_401_for_unauthenticated_servers(
             scope=scope,
             mcp_servers=list(context.mcp_servers) if context.mcp_servers is not None else authorized_names,
@@ -2561,7 +2571,7 @@ if MCP_AVAILABLE:
         await _check_passthrough_upstream_auth(
             scope,
             context.user_api_key_auth,
-            authorized_names,
+            authorized_scope_names,
             context.client_ip,
             oauth2_headers=context.oauth2_headers,
             mcp_server_auth_headers={key: dict(value) for key, value in context.mcp_server_auth_headers.items()}
@@ -2584,6 +2594,8 @@ if MCP_AVAILABLE:
         allowed_server_ids: Set[str] | None,
         raw_headers: Mapping[str, str] | None,
     ) -> None:
+        if scope.get("method") == "DELETE":
+            return
         if not defer_upstream_probes and not targets_disabled_capability:
             await _raise_preemptive_401_for_unauthenticated_servers(
                 scope=scope,
@@ -2674,6 +2686,53 @@ if MCP_AVAILABLE:
         )
         return mcp_servers[0] if reauthorizes else None
 
+    async def _named_mcp_target(
+        body: bytes,
+        user_api_key_auth: UserAPIKeyAuth | None,
+        mcp_servers: Sequence[str] | None,
+        client_ip: str | None,
+    ) -> MCPServer | None:
+        try:
+            request: Final = JSONRPCRequest.model_validate_json(body)
+        except ValidationError:
+            return None
+        if request.method == "resources/read" and string_field(request.params, "uri") is not None:
+            return await operations.resolve_single_mcp_resource_target(user_api_key_auth, mcp_servers, client_ip)
+        name: Final = string_field(request.params, "name")
+        if name is None:
+            return None
+        manager: Final = operations.global_mcp_server_manager
+        if request.method == "tools/call":
+            return await operations.resolve_aggregate_mcp_tool_target(name, user_api_key_auth, mcp_servers, client_ip)
+        if request.method == "prompts/get":
+            _, prefix = split_server_prefix_from_name(name)
+            return manager.get_mcp_server_by_name(prefix) if prefix else None
+        return None
+
+    @catalog_operation(lambda: operations.global_mcp_server_manager)
+    async def _reject_disabled_streamable_target(
+        scope: Scope,
+        user_api_key_auth: UserAPIKeyAuth | None,
+        mcp_servers: Sequence[str] | None,
+        client_ip: str | None,
+        body: bytes,
+        peek: _LazyPeekedBody | None,
+    ) -> None:
+        if scope.get("method") == "DELETE":
+            return
+        manager: Final = operations.global_mcp_server_manager
+        if not any(server.disabled for server in manager.get_registry().values()):
+            return
+        target_body: Final = (
+            await peek.full_body() if peek is not None and len(body) >= _MCP_ROUTING_PEEK_MAX_BYTES else body
+        )
+        await operations.reject_disabled_mcp_target(
+            user_api_key_auth,
+            mcp_servers,
+            client_ip,
+            await _named_mcp_target(target_body, user_api_key_auth, mcp_servers, client_ip),
+        )
+
     async def handle_streamable_http_mcp(scope: Scope, receive: Receive, send: Send) -> None:
         """Handle MCP requests through StreamableHTTP."""
         try:
@@ -2756,6 +2815,8 @@ if MCP_AVAILABLE:
                     await apply_toolset_scope(user_api_key_auth, active_toolset_id)
                 )
                 toolset_allowed_server_ids = await _toolset_server_ids(active_toolset_id)
+
+            await _reject_disabled_streamable_target(scope, user_api_key_auth, mcp_servers, _client_ip, body, peek)
 
             # https://datatracker.ietf.org/doc/html/rfc9728#name-www-authenticate-response
             # Must run after toolset scoping so the challenge set is derived
@@ -3001,7 +3062,7 @@ if MCP_AVAILABLE:
 
                 async with (
                     contextlib.nullcontext()
-                    if defer_upstream_probes
+                    if defer_upstream_probes or request_method == "DELETE"
                     else _gateway_initialize_instructions_request_scope(
                         user_api_key_auth,
                         mcp_servers,
@@ -3140,6 +3201,8 @@ if MCP_AVAILABLE:
                     await apply_toolset_scope(user_api_key_auth, active_toolset_id)
                 )
                 toolset_allowed_server_ids = await _toolset_server_ids(active_toolset_id)
+
+            await operations.reject_disabled_mcp_target(user_api_key_auth, mcp_servers, _sse_client_ip)
 
             # https://datatracker.ietf.org/doc/html/rfc9728#name-www-authenticate-response
             # Must run after toolset scoping so the challenge set is derived

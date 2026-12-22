@@ -1610,6 +1610,7 @@ async def test_catalog_helpers_preserve_context_results_and_failure_policy(metho
         "user_api_key_auth": caller,
         "mcp_servers": ["catalog"],
         "client_ip": "192.0.2.41",
+        **({"include_disabled": True} if method != "prompts/get" else {}),
     }
     if state in ("denied", "scope_failure"):
         upstream.assert_not_awaited()
@@ -3618,6 +3619,189 @@ async def test_a_rate_limited_tool_listing_does_not_mint_an_oauth_profile_token(
     assert upstream.request_count() == 0
 
 
+def _delegate_pair_manager(monkeypatch: pytest.MonkeyPatch) -> tuple[MCPServerManager, MCPServer, MCPServer]:
+    disabled_server: Final = MCPServer(
+        server_id="delegate-a",
+        name="delegate-a",
+        alias="delegate_a",
+        url="https://delegate-a.example.com/mcp",
+        transport=MCPTransport.http,
+        auth_type=MCPAuth.oauth_delegate,
+        mcp_info={"disabled": True},
+    )
+    enabled_server: Final = MCPServer(
+        server_id="delegate-b",
+        name="delegate-b",
+        alias="delegate_b",
+        url="https://delegate-b.example.com/mcp",
+        transport=MCPTransport.http,
+        auth_type=MCPAuth.oauth_delegate,
+    )
+    manager: Final = MCPServerManager()
+    manager.config_mcp_servers = {
+        disabled_server.server_id: disabled_server,
+        enabled_server.server_id: enabled_server,
+    }
+    monkeypatch.setattr(
+        manager,
+        "get_allowed_mcp_servers",
+        AsyncMock(return_value=[disabled_server.server_id, enabled_server.server_id]),
+    )
+    install_profile_manager(monkeypatch, manager)
+    return manager, disabled_server, enabled_server
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("paginated", [False, True])
+async def test_disabled_oauth_delegate_server_preserves_credential_isolation_in_aggregate_tools_list(
+    monkeypatch: pytest.MonkeyPatch,
+    paginated: bool,
+) -> None:
+    from mcp.types import PaginatedRequestParams
+
+    manager, _disabled, enabled = _delegate_pair_manager(monkeypatch)
+    seen: Final[list[tuple[str, Mapping[str, str] | None]]] = []
+
+    async def fake_list_tools(
+        server: MCPServer,
+        *,
+        extra_headers: Mapping[str, str] | None = None,
+        **_: object,
+    ) -> list[MCPTool]:
+        seen.append((server.server_id, extra_headers))
+        return []
+
+    async def fake_list_tools_page(
+        server: MCPServer,
+        *,
+        extra_headers: Mapping[str, str] | None = None,
+        **_: object,
+    ) -> ListToolsResult:
+        seen.append((server.server_id, extra_headers))
+        return ListToolsResult(tools=[])
+
+    monkeypatch.setattr(manager, "get_tools_from_server", fake_list_tools)
+    monkeypatch.setattr(manager, "get_tools_page", fake_list_tools_page)
+    caller: Final = UserAPIKeyAuth(api_key="virtual-key", user_id="user-1")
+    raw_headers: Final = {
+        "x-litellm-api-key": "virtual-key",
+        "authorization": f"Bearer {CALLER_TOKEN}",
+    }
+
+    await operations._get_tools_from_mcp_servers(
+        user_api_key_auth=caller,
+        mcp_auth_header=None,
+        mcp_servers=None,
+        oauth2_headers={"Authorization": f"Bearer {CALLER_TOKEN}"},
+        raw_headers=raw_headers,
+        params=PaginatedRequestParams() if paginated else None,
+        use_tool_list_cache=False,
+    )
+
+    assert [server_id for server_id, _ in seen] == [enabled.server_id]
+    assert seen[0][1] is None or "authorization" not in {key.lower() for key in seen[0][1]}
+
+
+@pytest.mark.asyncio
+async def test_disabled_oauth_delegate_server_preserves_credential_isolation_in_optional_catalog(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp.types import ListPromptsResult
+
+    from litellm.proxy.mcp_server.catalog import list_gateway_catalog
+
+    manager, _disabled, enabled = _delegate_pair_manager(monkeypatch)
+    seen: Final[list[tuple[str, Mapping[str, str] | None]]] = []
+
+    async def fake_optional_page(
+        server: MCPServer,
+        request: object,
+        user_api_key_auth: object,
+        *,
+        extra_headers: Mapping[str, str] | None = None,
+        **_: object,
+    ) -> ListPromptsResult:
+        seen.append((server.server_id, extra_headers))
+        return ListPromptsResult(prompts=[])
+
+    monkeypatch.setattr(manager, "get_optional_catalog_page", fake_optional_page)
+    caller: Final = UserAPIKeyAuth(api_key="virtual-key", user_id="user-1")
+    context: Final = operations.OperationContext(
+        _caller=caller,
+        oauth2_headers={"Authorization": f"Bearer {CALLER_TOKEN}"},
+        raw_headers={"x-litellm-api-key": "virtual-key", "authorization": f"Bearer {CALLER_TOKEN}"},
+    )
+
+    await list_gateway_catalog(context, ListPromptsRequest())
+
+    assert [server_id for server_id, _ in seen] == [enabled.server_id]
+    assert seen[0][1] is None or "authorization" not in {key.lower() for key in seen[0][1]}
+
+
+@pytest.mark.asyncio
+async def test_disabled_oauth_delegate_server_preserves_credential_isolation_in_connect_probe_and_subscriptions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.mcp_server import server as mcp_server_module
+    from litellm.proxy.mcp_server import subscriptions
+
+    manager, _disabled, enabled = _delegate_pair_manager(monkeypatch)
+    passthrough_b: Final = enabled.model_copy(update={"auth_type": MCPAuth.true_passthrough})
+    manager.config_mcp_servers = {**manager.config_mcp_servers, enabled.server_id: passthrough_b}
+
+    probed: Final[list[tuple[str, str]]] = []
+
+    async def fake_probe(url: str, auth_header: str) -> tuple[int | None, str | None]:
+        probed.append((url, auth_header))
+        return 200, None
+
+    monkeypatch.setattr(mcp_server_module, "_probe_upstream_auth", fake_probe)
+    caller: Final = UserAPIKeyAuth(api_key="virtual-key", user_id="user-1")
+    raw_headers: Final = {
+        "x-litellm-api-key": "virtual-key",
+        "authorization": f"Bearer {CALLER_TOKEN}",
+    }
+
+    await mcp_server_module._check_passthrough_upstream_auth(
+        scope={"type": "http", "headers": [], "path": "/mcp", "scheme": "https", "server": ("gateway.test", 443)},
+        user_api_key_auth=caller,
+        mcp_servers=None,
+        client_ip=None,
+        oauth2_headers={"Authorization": f"Bearer {CALLER_TOKEN}"},
+        mcp_server_auth_headers=None,
+        raw_headers=raw_headers,
+    )
+    assert probed == []
+
+    created: Final[list[tuple[str, Mapping[str, str] | None]]] = []
+
+    class _FakeClient:
+        async def subscription_auth_fingerprint(self) -> str:
+            return "fp"
+
+    async def fake_create_client(
+        server: MCPServer,
+        *,
+        extra_headers: Mapping[str, str] | None = None,
+        **_: object,
+    ) -> _FakeClient:
+        created.append((server.server_id, extra_headers))
+        return _FakeClient()
+
+    monkeypatch.setattr(manager, "create_mcp_client", fake_create_client)
+    context: Final = operations.OperationContext(
+        _caller=caller,
+        oauth2_headers={"Authorization": f"Bearer {CALLER_TOKEN}"},
+        raw_headers=raw_headers,
+    )
+
+    targets: Final = await subscriptions._targets(context)
+
+    assert [target.server.server_id for target in targets] == [enabled.server_id]
+    assert [server_id for server_id, _ in created] == [enabled.server_id]
+    assert created[0][1] is None or "authorization" not in {key.lower() for key in created[0][1]}
+
+
 @pytest.mark.asyncio
 async def test_tool_call_raises_a_hanging_alert_only_until_the_upstream_answers_or_the_caller_gives_up(
     monkeypatch: pytest.MonkeyPatch,
@@ -3696,4 +3880,3 @@ async def test_tool_call_raises_a_hanging_alert_only_until_the_upstream_answers_
     await stuck
     slack.log_queue.clear()
     assert await alerted_after_the_threshold() == ()
-

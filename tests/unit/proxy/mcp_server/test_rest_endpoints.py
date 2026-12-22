@@ -1342,6 +1342,7 @@ class TestListToolsRestAPI:
             return ["server-1"]
 
         class StubServer:
+            disabled = False
             uses_auth_profile = False
             additional_auth = None
             auth_profiles_unreadable = False
@@ -1433,6 +1434,7 @@ class TestListToolsRestAPI:
             return ["server-1"]
 
         class StubServer:
+            disabled = False
             uses_auth_profile = False
             additional_auth = None
             auth_profiles_unreadable = False
@@ -1516,6 +1518,7 @@ class TestListToolsRestAPI:
             toolset_id = "toolset-1"
 
         class StubServer:
+            disabled = False
             uses_auth_profile = False
             additional_auth = None
             auth_profiles_unreadable = False
@@ -1728,6 +1731,7 @@ class TestListToolsRestAPI:
             return ["server-1"]
 
         class StubServer:
+            disabled = False
             uses_auth_profile = False
             additional_auth = None
             auth_profiles_unreadable = False
@@ -1798,6 +1802,7 @@ class TestListToolsRestAPI:
         )
 
         class StubServer:
+            disabled = False
             uses_auth_profile = False
             additional_auth = None
             auth_profiles_unreadable = False
@@ -1873,6 +1878,7 @@ class TestListToolsRestAPI:
         )
 
         class StubServer:
+            disabled = False
             uses_auth_profile = False
             additional_auth = None
             auth_profiles_unreadable = False
@@ -1935,6 +1941,7 @@ class TestListToolsRestAPI:
         )
 
         class StubServer:
+            disabled = False
             uses_auth_profile = False
             additional_auth = None
             auth_profiles_unreadable = False
@@ -2325,6 +2332,7 @@ class TestListToolsRestAPI:
             toolset_id = "toolset-1"
 
         class StubServer:
+            disabled = False
             uses_auth_profile = False
             additional_auth = None
             auth_profiles_unreadable = False
@@ -2551,7 +2559,7 @@ class TestCallToolRestAPI:
             raising=False,
         )
 
-        mock_server = MagicMock()
+        mock_server = MagicMock(disabled=False)
         mock_server.server_id = "server-1"
         mock_server.name = "Example server"
 
@@ -2628,6 +2636,7 @@ class TestCallToolRestAPI:
             return ["server-1"]
 
         class StubServer:
+            disabled = False
             server_id = "server-1"
             alias = "math_a"
             server_name = "math_a"
@@ -2891,6 +2900,7 @@ class TestCallToolRestAPI:
             return ["server-1"]
 
         class StubServer:
+            disabled = False
             server_id = "server-1"
             alias = "server-1"
             server_name = "server-1"
@@ -2969,6 +2979,7 @@ class TestCallToolRestAPI:
             return ["server-1"]
 
         class StubServer:
+            disabled = False
             server_id = "server-1"
             alias = "server-1"
             server_name = "server-1"
@@ -3033,6 +3044,7 @@ class TestCallToolRestAPI:
             return ["server-1"]
 
         class StubServer:
+            disabled = False
             server_id = "server-1"
             alias = "server-1"
             server_name = "server-1"
@@ -3101,6 +3113,7 @@ class TestCallToolRestAPI:
             return ["server-1"]
 
         class StubServer:
+            disabled = False
             server_id = "server-1"
             alias = "server-1"
             server_name = "server-1"
@@ -3195,6 +3208,7 @@ class TestCallToolRestAPI:
             return ["server-1"]
 
         class StubServer:
+            disabled = False
             server_id = "server-1"
             alias = "server-1"
             server_name = "server-1"
@@ -3283,6 +3297,7 @@ class TestCallToolRestAPI:
             return ["server-1"]
 
         class StubServer:
+            disabled = False
             server_id = "server-1"
             alias = "server-1"
             server_name = "server-1"
@@ -3353,6 +3368,7 @@ class TestCallToolRestAPI:
             return ["server-1"]
 
         class StubServer:
+            disabled = False
             server_id = "server-1"
             alias = "server-1"
             server_name = "server-1"
@@ -3456,7 +3472,7 @@ class TestCallToolRestAPI:
         from litellm.proxy import proxy_server
 
         guardrail_error = HTTPException(status_code=400, detail={"error": "Content blocked"})
-        server = MagicMock()
+        server = MagicMock(disabled=False)
         server.server_id = "server-1"
         server.alias = "server-1"
         server.server_name = "server-1"
@@ -5297,6 +5313,25 @@ async def test_every_rest_route_refuses_an_unusable_profile_before_reaching_the_
         )
         assert response.status_code == 500
         assert unusable_profile_detail(expected_unusable) in response.text
+    assert upstream.request_count() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+async def test_rest_list_rejects_a_disabled_server_even_with_an_unusable_profile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = ProfileUpstream()
+    server: Final = tickets_server(overrides={"mcp_info": {"disabled": True}})
+    install_profile_manager(monkeypatch, profile_manager(server, upstream))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+
+    response: Final = await _rest(
+        stored_caller_granted("ghost"), ("GET", "/mcp-rest/tools/list", {"server_id": server.server_id}, None)
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"]["error"] == "mcp_server_disabled"
     assert upstream.request_count() == 0
 
 

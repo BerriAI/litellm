@@ -524,12 +524,13 @@ class LiteLLM_Proxy_MCP_Handler:
             raise_generic_mcp_access_denial(denied_toolset_names)
 
         async def scope_servers(
-            auth: "UserAPIKeyAuth | None", server_filter: Sequence[str] | None
+            auth: "UserAPIKeyAuth | None", server_filter: Sequence[str] | None, *, include_disabled: bool = False
         ) -> Sequence[MCPServer]:
             server_ids: Final = await global_mcp_server_manager.get_allowed_mcp_servers(auth)
             servers: Final = await _get_allowed_mcp_servers_from_mcp_server_names(
                 mcp_servers=server_filter,
                 allowed_mcp_servers=global_mcp_server_manager.get_mcp_servers_from_ids(server_ids),
+                include_disabled=include_disabled,
             )
             return tuple(server for server in servers if server is not None)
 
@@ -562,10 +563,13 @@ class LiteLLM_Proxy_MCP_Handler:
                     for toolset_id in dict.fromkeys(resolved_toolset_ids)
                 ),
             )
-            servers: Final = tuple(
-                chain.from_iterable([await scope_servers(auth, server_filter) for auth, server_filter in scopes])
+            credential_scope: Final = tuple(
+                chain.from_iterable(
+                    [await scope_servers(auth, server_filter, include_disabled=True) for auth, server_filter in scopes]
+                )
             )
-            with shared_mcp_listing(servers):
+            servers: Final = tuple(server for server in credential_scope if not server.disabled)
+            with shared_mcp_listing(credential_scope):
                 listings: Final = [await list_scope(auth, server_filter) for auth, server_filter in scopes]
             return list(chain.from_iterable(tools for tools, _ in listings)), list(server_names(servers))
 

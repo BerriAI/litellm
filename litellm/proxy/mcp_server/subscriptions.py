@@ -270,7 +270,8 @@ async def _targets(context: OperationContext, *, allow_partial_refusal: bool = T
     manager: Final = operations.global_mcp_server_manager
     auth, token, servers, server_headers, oauth_headers, headers, ip = context.legacy_auth()
     async with manager.catalog.operation():
-        authorized: Final = await operations._get_allowed_mcp_servers(auth, servers, ip)
+        authorized_scope: Final = await operations._get_allowed_mcp_servers(auth, servers, ip, include_disabled=True)
+        authorized: Final = operations.enabled_mcp_servers_from_scope(authorized_scope, servers)
         resolutions: Final = await resolve_effective_servers(
             authorized,
             auth,
@@ -294,7 +295,7 @@ async def _targets(context: OperationContext, *, allow_partial_refusal: bool = T
                 oauth2_headers=oauth_headers,
                 raw_headers=headers,
                 user_api_key_auth=auth,
-                scope_servers=list(authorized),
+                scope_servers=list(authorized_scope),
             )
             try:
                 client: Final = await manager.create_mcp_client(
