@@ -25,16 +25,6 @@ pub enum Mode {
     ThreeDGeneration,
 }
 
-/// The computer use tool version a Claude model takes when it cannot take the computer toolset.
-#[macro_rules_attribute::apply(crate::wire_type)]
-#[derive(Copy, Eq, Hash)]
-pub enum ComputerUseToolType {
-    #[serde(rename = "computer_20251124")]
-    Computer20251124,
-    #[serde(rename = "computer_20250124")]
-    Computer20250124,
-}
-
 /// Gemini audio generation API the model is served through.
 #[macro_rules_attribute::apply(crate::wire_type)]
 #[derive(Copy, Eq, Hash)]

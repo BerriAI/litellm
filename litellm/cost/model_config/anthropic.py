@@ -1,6 +1,4 @@
-from typing import Literal
-
-from pydantic import StrictBool
+from pydantic import StrictBool, StrictStr
 
 from litellm.cost.model_config.base import ChatModelCostMapConfig
 from litellm.cost.price_fields import Price
@@ -13,7 +11,7 @@ class AnthropicChatModelCostMapConfig(ChatModelCostMapConfig):
     the row wrote, so a row that writes `null` stays unset and a reader can prefer the row's flat value.
     """
 
-    computer_use_tool_type: Literal["computer_20251124", "computer_20250124"] | None = None
+    computer_use_tool_type: StrictStr | None = None
     supports_adaptive_thinking: StrictBool | None = True
     supports_between_tools_thinking: StrictBool | None = None
     supports_forced_tool_use: StrictBool | None = None
