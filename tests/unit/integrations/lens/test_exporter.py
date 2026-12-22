@@ -30,6 +30,7 @@ from litellm.integrations.lens.proxy.privacy_endpoints import add_lens_exclusion
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import HttpPassThroughEndpointHelpers
+from tests.unit.proxy.rust_auth_stores import RustAuthStores
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 
@@ -294,13 +295,13 @@ def test_oversized_event_is_rejected_before_queueing(value: str) -> None:
 
 @pytest.mark.asyncio
 async def test_unavailable_privacy_drops_only_records_without_a_known_decision(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
 ) -> None:
-    query: Final = AsyncMock(side_effect=([], [{"user_id": "excluded"}], OSError("writer unavailable")))
-    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
-    monkeypatch.setattr(
-        "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=query))
+    rust_auth_stores.user.blocked_lens_owners_answer = AsyncMock(
+        side_effect=([], ["excluded"], OSError("writer unavailable"))
     )
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", SimpleNamespace())
     requests: Final = asyncio.Queue[bytes]()
 
     def receive(request: httpx.Request) -> httpx.Response:
@@ -322,13 +323,11 @@ async def test_unavailable_privacy_drops_only_records_without_a_known_decision(
 
 @pytest.mark.asyncio
 async def test_spend_retry_respects_an_opt_out_committed_after_the_first_attempt(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
 ) -> None:
-    query: Final = AsyncMock(side_effect=([], [{"opted_out": False, "excluded": True}], [{"user_id": "owner"}]))
+    rust_auth_stores.user.lens["owner"] = {"opted_out": False, "excluded": False}
     monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
-    monkeypatch.setattr(
-        "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=query))
-    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", SimpleNamespace())
     requests: Final = asyncio.Queue[bytes]()
 
     def receive(request: httpx.Request) -> httpx.Response:

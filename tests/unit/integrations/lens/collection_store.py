@@ -91,6 +91,13 @@ class CollectionStore:
         self.settings = self.settings.model_copy(update={"rules": rules})
         return [{"param_value": self.settings.model_dump(exclude_none=True)}]
 
+    async def lens_privacy(self, user_id: str) -> str | None:
+        """The Rust user repository's answer, for a gateway that serves this store as one."""
+        if not self.available:
+            raise OSError("database unavailable")
+        privacy: Final = {"opted_out": user_id in self.opted_out, "excluded": user_id in self.excluded}
+        return json.dumps(privacy) if user_id in self.users else None
+
     async def query_raw(self, query: str, *args: object) -> object:
         if not self.available:
             raise OSError("database unavailable")
@@ -107,10 +114,6 @@ class CollectionStore:
         elif "team_id IS DISTINCT FROM $2" in statement:
             own: Final = sorted(token for token, key in self.keys.items() if key.user_id == args[0])
             return [self._described("key", token) for token in own][int(str(args[3])) :][: int(str(args[2]))]
-        elif '"LiteLLM_Config"' not in statement:
-            owner: Final = str(args[0])
-            privacy: Final = {"opted_out": owner in self.opted_out, "excluded": owner in self.excluded}
-            return [privacy] if owner in self.users else []
         else:
             self.reads += 1
         return [{"param_value": self.settings.model_dump(exclude_none=True)}]

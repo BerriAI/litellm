@@ -474,7 +474,8 @@ class FakeUserStore:
     A sign-in resolves to the row of its own id only: the SSO id and email fallbacks and their linking are the Rust
     repository's, tested against Postgres there. A writer read sees ``writer`` when it is set, else ``rows``; a row
     that is an exception is raised. ``sign_ins`` logs each resolve as its arguments and whether it read the writer,
-    and ``inserts`` each insert as its arguments.
+    and ``inserts`` each insert as its arguments. ``lens`` holds the ``opted_out`` and ``excluded`` settings of the
+    users that have a row, and ``blocked_lens_owners_answer`` stands in for the lookup of blocked owners when set.
     """
 
     rows: MutableMapping[str, Mapping[str, object] | Exception] = field(default_factory=dict)
@@ -483,6 +484,8 @@ class FakeUserStore:
     sign_ins: list[tuple[Mapping[str, object], bool]] = field(default_factory=list)
     email_checks: list[tuple[str, str]] = field(default_factory=list)
     inserts: list[Mapping[str, object]] = field(default_factory=list)
+    lens: dict[str, Mapping[str, bool]] = field(default_factory=dict)
+    blocked_lens_owners_answer: Callable[[frozenset[str]], Awaitable[Sequence[str]]] | None = None
 
     def _source(self, writer: bool) -> MutableMapping[str, Mapping[str, object] | Exception]:
         return self.writer if writer and self.writer is not None else self.rows
@@ -517,6 +520,29 @@ class FakeUserStore:
         if isinstance(row, Exception):
             raise row
         return None if row is None else to_json({"organization_memberships": [], **row}).decode()
+
+    async def lens_privacy(self, user_id: str) -> str | None:
+        return None if user_id not in self.lens else json.dumps(self.lens[user_id])
+
+    async def set_lens_privacy(
+        self, user_id: str, *, opted_out: bool | None = None, excluded: bool | None = None
+    ) -> str | None:
+        if user_id in self.lens:
+            changes: Final = {"opted_out": opted_out, "excluded": excluded}
+            self.lens[user_id] = {
+                **self.lens[user_id],
+                **{setting: value for setting, value in changes.items() if value is not None},
+            }
+        return await self.lens_privacy(user_id)
+
+    async def lens_exclusions(self, cursor: str | None, limit: int) -> list[str]:
+        excluded: Final = sorted(user for user, privacy in self.lens.items() if privacy["excluded"])
+        return [user for user in excluded if cursor is None or user > cursor][:limit]
+
+    async def blocked_lens_owners(self, user_ids: Sequence[str]) -> Sequence[str]:
+        if self.blocked_lens_owners_answer is not None:
+            return await self.blocked_lens_owners_answer(frozenset(user_ids))
+        return [user for user in user_ids if user in self.lens and any(self.lens[user].values())]
 
     async def email_belongs_to_another_user(self, user_email: str, user_id: str) -> bool:
         self.email_checks.append((user_email, user_id))

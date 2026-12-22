@@ -40,6 +40,7 @@ from litellm.proxy.mcp_server.server import (
     set_auth_context,
 )
 from litellm.types.mcp import MCPPostCallResponseObject
+from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
 
 class SDKRejectionParams(RequestParams):
@@ -163,17 +164,16 @@ async def test_sdk_rejection_obeys_lens_policy_without_disabling_audit_logging(
     owner_allowed: bool,
     enabled: bool,
     monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
 ) -> None:
     auth: Final = UserAPIKeyAuth(
         user_id="lens-policy-user",
         metadata={"lens_enabled": key_value},
         team_metadata={"lens_enabled": team_value},
     )
-    query: Final = AsyncMock(return_value=[] if owner_allowed else [{"user_id": "lens-policy-user"}])
+    rust_auth_stores.user.lens["lens-policy-user"] = {"opted_out": False, "excluded": not owner_allowed}
     monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
-    monkeypatch.setattr(
-        "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=query))
-    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", SimpleNamespace())
     received: Final = SimpleQueue[httpx.Request]()
 
     def accept(request: httpx.Request) -> httpx.Response:
