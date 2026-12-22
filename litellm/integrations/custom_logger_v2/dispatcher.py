@@ -311,8 +311,13 @@ class RequestScope:
         done: Final = await self._run_stages(hook, parallel, joined, call, binding)
         if done.terminal is not None:
             return HookResult(fields=done.fields, patches=done.ordered_patches, outcome=done.terminal)
-        for entry in plan.inline:
-            _ = await _run_legacy(entry, binding, done.fields)
+        try:
+            for entry in plan.inline:
+                _ = await _run_legacy(entry, binding, done.fields)
+        except asyncio.CancelledError:
+            if not HOOK_SPECS[hook].request_path:
+                self._submit_off_path(hook, (*plan.awaited, *plan.off_path), done.fields, call)
+            raise
         await self._run_awaited(hook, plan.awaited, done.fields, call)
         self._submit_off_path(hook, plan.off_path, done.fields, call)
         if done.reroute is not None:

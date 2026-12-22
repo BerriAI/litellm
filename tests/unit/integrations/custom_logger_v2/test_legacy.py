@@ -450,6 +450,32 @@ def test_a_sync_line_that_runs_v2_callbacks_inline_keeps_the_threads_event_loop(
     )
 
 
+class DetachedEnd(CustomLoggerV2):
+    def __init__(self, journal: list[object]) -> None:
+        self.journal = journal
+
+    @on(Hook.attempt_ended)
+    async def ended(self, view: object, ctx: CallContext[object]) -> None:
+        self.journal.append("detached")
+
+
+async def test_a_legacy_logger_that_outlives_the_delivery_timeout_does_not_lose_the_v2_deliveries() -> None:
+    journal: Final[list[object]] = []
+    callbacks: Final = [AwaitedEnd(journal), DetachedEnd(journal), Exporter()]
+
+    async def hang(logger: object, data: object) -> None:
+        journal.append("hung")
+        await asyncio.Event().wait()
+
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(
+            run_subscribers(hook_subscribers(Hook.attempt_ended, callbacks), KwargsFields({}, {}), hang), timeout=0.05
+        )
+    await asyncio.sleep(0.05)
+
+    assert journal == ["hung", "awaited", "detached"]
+
+
 def test_every_entry_keeps_string_and_callable_callbacks_in_list_order() -> None:
     journal: Final[list[object]] = []
 
