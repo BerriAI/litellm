@@ -1538,11 +1538,12 @@ async def _create_member_budget(max_budget: float, user_api_key_dict: UserAPIKey
 async def _find_users_by_email(user_email: str, prisma_client: PrismaClient) -> "Sequence[PrismaUserTable]":
     """Users whose email matches in any letter case, or only the exact matches when there are some
 
-    Several users can have a blank email, so a blank one never identifies anybody"""
+    Several users can have a blank email, so a blank one never identifies anybody. A lagging read replica
+    would miss a user who was just created and get them a second account, so this reads the writer"""
     email: Final = user_email.strip()
     if not email:
         return ()
-    users: Final = await _table(UserRepository(prisma_client)).find_many(
+    users: Final = await _table(UserRepository(prisma_client, use_writer=True)).find_many(
         where={"user_email": {"equals": escape_ilike(email), "mode": "insensitive"}}
     )
     return [user for user in users if user.user_email == email] or users
@@ -1859,7 +1860,8 @@ async def add_member_to_organization(
 
         existing_user: Final = existing_user_id_row or next(iter(users_with_email), None)
         if existing_user is not None and create_budget is not None:
-            existing_membership: Final = await _table(OrganizationMembershipRepository(prisma_client)).find_unique(
+            memberships: Final = _table(OrganizationMembershipRepository(prisma_client, use_writer=True))
+            existing_membership: Final = await memberships.find_unique(
                 where={
                     "user_id_organization_id": {"user_id": existing_user.user_id, "organization_id": organization_id}
                 }

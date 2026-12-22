@@ -1368,7 +1368,7 @@ async def test_find_member_if_email_missing_row_raises_documented_400():
     )
 
     prisma_client = AsyncMock()
-    prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=[])
+    prisma_client.writer_db.litellm_usertable.find_many = AsyncMock(return_value=[])
 
     with pytest.raises(HTTPException) as exc_info:
         await find_member_if_email("missing@example.com", prisma_client)
@@ -2414,7 +2414,8 @@ async def test_new_organization_writes_tool_permissions_as_one_json_string() -> 
 class _OrgMemberTables:
     """Serves the tables behind the organization member endpoints from rows held in memory.
 
-    Email is not a unique column, so a find_unique by email is refused the way Prisma refuses it."""
+    Email is not a unique column, so a find_unique by email is refused the way Prisma refuses it. The read
+    replica lags, so it has none of the emails or memberships."""
 
     def __init__(self, users: tuple[LiteLLM_UserTable, ...]) -> None:
         self.users = users
@@ -2422,6 +2423,12 @@ class _OrgMemberTables:
         self.memberships: tuple[LiteLLM_OrganizationMembershipTable, ...] = ()
         self.db = SimpleNamespace(
             litellm_organizationtable=SimpleNamespace(find_unique=self._organization),
+            litellm_usertable=SimpleNamespace(find_unique=self._user_by_id, find_many=AsyncMock(return_value=[])),
+            litellm_organizationmembership=SimpleNamespace(
+                create=self._create_membership, find_unique=AsyncMock(return_value=None)
+            ),
+        )
+        self.writer_db = SimpleNamespace(
             litellm_usertable=SimpleNamespace(find_unique=self._user_by_id, find_many=self._users_by_email),
             litellm_organizationmembership=SimpleNamespace(
                 create=self._create_membership, find_unique=self._membership
@@ -2438,8 +2445,11 @@ class _OrgMemberTables:
     async def _users_by_email(self, where: dict[str, dict[str, str]]) -> list[LiteLLM_UserTable]:
         condition: Final = where["user_email"]
         assert condition["mode"] == "insensitive"
-        pattern: Final = re.sub(r"\\(.)", r"\1", condition["equals"]).lower()
-        return [user for user in self.users if (user.user_email or "").lower() == pattern]
+        pattern: Final = "".join(
+            {"_": ".", "%": ".*"}.get(token, re.escape(token[-1]))
+            for token in re.findall(r"\\.|.", condition["equals"])
+        )
+        return [user for user in self.users if re.fullmatch(pattern, user.user_email or "", re.IGNORECASE)]
 
     async def _create_membership(self, data: dict[str, str]) -> LiteLLM_OrganizationMembershipTable:
         now: Final = datetime(2024, 1, 1, tzinfo=timezone.utc)
@@ -2498,14 +2508,17 @@ async def test_organization_member_add_gives_each_member_their_own_budget(monkey
 async def test_organization_member_add_by_email_uses_the_existing_user(
     monkeypatch: pytest.MonkeyPatch, requested_email: str
 ) -> None:
-    tables: Final = _OrgMemberTables(users=(LiteLLM_UserTable(user_id="u1", user_email="known_user@example.com"),))
+    lookalike: Final = LiteLLM_UserTable(user_id="u2", user_email="knownXuser@example.com")
+    tables: Final = _OrgMemberTables(
+        users=(lookalike, LiteLLM_UserTable(user_id="u1", user_email="known_user@example.com"))
+    )
 
     response: Final = await _add_org_members(
         monkeypatch, tables, member={"role": "internal_user", "user_email": requested_email}
     )
 
     assert [membership.user_id for membership in response.updated_organization_memberships] == ["u1"]
-    assert len(tables.users) == 1
+    assert len(tables.users) == 2
 
 
 @pytest.mark.asyncio
