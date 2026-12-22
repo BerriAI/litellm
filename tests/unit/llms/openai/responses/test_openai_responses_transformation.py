@@ -1949,45 +1949,6 @@ class TestTransformListInputItemsRequest:
         assert url == "https://api.openai.com/v1/responses/resp_123/input_items"
         assert params == {"limit": 20, "order": "desc"}
 
-    @patch("litellm.list_input_items")
-    def test_mock_litellm_list_input_items_integration(self, mock_list_input_items):
-        """Test integration with litellm.list_input_items function"""
-        # Setup mock response
-        mock_response = {
-            "object": "list",
-            "data": [
-                {
-                    "id": "input_item_123",
-                    "object": "input_item",
-                    "type": "message",
-                    "role": "user",
-                    "content": "Test message",
-                }
-            ],
-            "has_more": False,
-            "first_id": "input_item_123",
-            "last_id": "input_item_123",
-        }
-        mock_list_input_items.return_value = mock_response
-
-        # Execute
-        result = mock_list_input_items(
-            response_id="resp_test123",
-            after="cursor_after",
-            limit=10,
-            custom_llm_provider="openai",
-        )
-
-        # Assert
-        mock_list_input_items.assert_called_once_with(
-            response_id="resp_test123",
-            after="cursor_after",
-            limit=10,
-            custom_llm_provider="openai",
-        )
-        assert result["object"] == "list"
-        assert len(result["data"]) == 1
-
     def test_parameter_validation_edge_cases(self):
         """Test edge cases for parameter validation"""
         # Test with limit=0

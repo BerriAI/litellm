@@ -64,6 +64,7 @@ attributes! {
     bedrock_output_config_effort_ceiling: EffortLevel,
     /// What depends on Amazon Bedrock serving the model.
     bedrock_provider_config: BedrockProviderCostMapConfig,
+    bedrock_supports_tool_call_streaming: bool,
     comment: String,
     /// Reasoning effort the provider applies when the request omits reasoning_effort. Gates whether a non-default temperature or the top_p/logprobs sampling params are accepted, which hold only when the effort resolves to 'none'.
     default_reasoning_effort: EffortLevel,
@@ -74,6 +75,8 @@ attributes! {
     gemini_audio_only_live: bool,
     /// What a Gemini model does on every API that serves it.
     gemini_chat_model_config: GeminiChatModelCostMapConfig,
+    /// Largest `imageSize` tier the model generates. A row without it tops out at 4K.
+    gemini_max_image_size: GeminiImageSize,
     gemini_native_audio: bool,
     /// What depends on Google AI Studio serving the model.
     gemini_provider_config: GeminiProviderCostMapConfig,
@@ -103,6 +106,8 @@ attributes! {
     metadata: BTreeMap<String, Value>,
     /// Input tokens billed per request even when the prompt is shorter.
     min_billed_input_tokens: u64 as Count,
+    mistral_supports_expressiveness: bool,
+    mistral_supports_phoneme_hints: bool,
     /// Primary API surface / task type of the model.
     mode: Mode,
     /// What an OpenAI model does on every API that serves it.
@@ -172,6 +177,7 @@ attributes! {
     vertex_ai_audio_api: VertexAiAudioApi,
     /// What depends on Vertex AI serving the model.
     vertex_ai_provider_config: VertexAiProviderCostMapConfig,
+    vertex_ai_supports_speaker_labels_with_custom_vocabulary: bool,
     /// Whether web search is billed per query or per prompt.
     web_search_billing_unit: WebSearchBillingUnit,
     /// USD cost per call of the GA web_search tool, keyed by search context size, where it differs from search_context_cost_per_query.
@@ -228,6 +234,7 @@ macro_rules! provider_config {
 chat_model_config! {
     /// A row's `gemini_chat_model_config`. An absent key leaves that behavior to the row's flat field or the model name.
     GeminiChatModelCostMapConfig {
+        max_image_size: GeminiImageSize,
         requires_thought_signature: bool,
         supports_continuation: bool,
         supports_function_call_id: bool,
@@ -299,6 +306,7 @@ provider_config! {
         supported_audio_formats: Vec<AudioFormat>,
         supports_logprobs: bool,
         supports_search_tools_with_functions: bool,
+        supports_speaker_labels_with_custom_vocabulary: bool,
         supports_speech_metadata: bool,
         supports_url_context: bool,
         uses_embed_content: bool,
@@ -368,6 +376,7 @@ provider_config! {
         supports_stop_sequences: bool,
         supports_thinking_cache_preservation: bool,
         supports_tool_cache_point: bool,
+        supports_tool_call_streaming: bool,
         supports_tool_schema_defs: bool,
         token_count_model: TokenCountModel,
         token_count_tokenizer: TokenCountTokenizer,
@@ -486,6 +495,22 @@ pub enum TokenCountToolTemplate {
     Grok41,
     #[serde(rename = "grok-4.3")]
     Grok43,
+}
+
+/// A Gemini `imageConfig.imageSize` tier.
+#[macro_rules_attribute::apply(crate::wire_type)]
+#[derive(Copy, Eq, Hash)]
+pub enum GeminiImageSize {
+    #[serde(rename = "512")]
+    Tier512,
+    #[serde(rename = "1K")]
+    Tier1K,
+    #[serde(rename = "2K")]
+    Tier2K,
+    #[serde(rename = "4K")]
+    Tier4K,
+    #[serde(rename = "8K")]
+    Tier8K,
 }
 
 /// Whether web search is billed per query or per prompt.
@@ -644,6 +669,10 @@ mod tests {
     #[case::invoke_chat_body_not_a_flag("bedrock_invoke_takes_openai_chat_body", json!("yes"), false)]
     #[case::gemini_thinking_level("gemini_uses_thinking_level", json!(false), true)]
     #[case::gemini_thinking_level_not_a_flag("gemini_uses_thinking_level", json!("yes"), false)]
+    #[case::mistral_expressiveness("mistral_supports_expressiveness", json!(false), true)]
+    #[case::mistral_phoneme_hints_not_a_flag("mistral_supports_phoneme_hints", json!("yes"), false)]
+    #[case::gemini_max_image_size("gemini_max_image_size", json!("8K"), true)]
+    #[case::gemini_max_image_size_unknown_tier("gemini_max_image_size", json!("16K"), false)]
     #[case::anthropic_chat_model_config("anthropic_chat_model_config", json!({"supports_adaptive_thinking": true, "thinking_always_on": false}), true)]
     #[case::anthropic_chat_model_config_empty("anthropic_chat_model_config", json!({}), true)]
     #[case::anthropic_chat_model_config_provider_key("anthropic_chat_model_config", json!({"supports_mid_conversation_system": true}), false)]
@@ -699,6 +728,8 @@ mod tests {
     #[case::bedrock_provider_config_guardrail_price_not_a_table("bedrock_provider_config", json!({"guardrail_cost_per_unit": 0.00015}), false)]
     #[case::openai_provider_config_bedrock_key("openai_provider_config", json!({"use_openai_responses_path": true}), false)]
     #[case::gemini_chat_model_config("gemini_chat_model_config", json!({"supports_image_size": true, "uses_thinking_level": false}), true)]
+    #[case::gemini_chat_model_config_max_image_size("gemini_chat_model_config", json!({"max_image_size": "8K"}), true)]
+    #[case::gemini_chat_model_config_max_image_size_unknown_tier("gemini_chat_model_config", json!({"max_image_size": "8k"}), false)]
     #[case::gemini_chat_model_config_realtime_key("gemini_chat_model_config", json!({"native_audio": true}), false)]
     #[case::gemini_chat_model_config_embedding_key("gemini_chat_model_config", json!({"supports_multimodal": true}), false)]
     #[case::gemini_chat_model_config_image_output_price("gemini_chat_model_config", json!({"output_cost_per_image_token": 3e-5}), false)]
@@ -737,6 +768,11 @@ mod tests {
     #[case::vertex_ai_provider_config_shared_key(
         "vertex_ai_provider_config",
         json!({"supports_speech_metadata": true, "supports_logprobs": true}),
+        true
+    )]
+    #[case::vertex_ai_provider_config_speaker_labels_with_custom_vocabulary(
+        "vertex_ai_provider_config",
+        json!({"supports_speaker_labels_with_custom_vocabulary": true}),
         true
     )]
     #[case::vertex_ai_provider_config_audio_formats(

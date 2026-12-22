@@ -9968,6 +9968,37 @@ def test_openai_chunk_creator_dumps_special_delta_attributes_like_other_deltas(
     ]
 
 
+@pytest.mark.parametrize(
+    "special_delta",
+    [
+        pytest.param({"audio": {"id": "audio_1", "data": "AAAA", "transcript": "hi"}}, id="audio"),
+        pytest.param({"images": [{"type": "image_url", "image_url": {"url": "data:,"}, "index": 0}]}, id="images"),
+    ],
+)
+def test_chunk_creator_keeps_provider_specific_fields_on_special_delta_chunks(
+    logging_obj: Logging, special_delta: dict[str, object]
+) -> None:
+    provider_specific_fields: Final = {"thought_signatures": ["image-thought-signature"]}
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=iter(()),
+        model="gemini-3.1-flash-image-preview",
+        custom_llm_provider="gemini",
+        logging_obj=logging_obj,
+    )
+    chunk: Final = ModelResponseStream(
+        choices=[
+            StreamingChoices(index=0, delta=Delta(provider_specific_fields=provider_specific_fields, **special_delta))
+        ]
+    )
+
+    output: Final = wrapper.chunk_creator(chunk=chunk)
+
+    assert output is not None
+    delta: Final = output.choices[0].delta.model_dump()
+    assert {key: delta[key] for key in special_delta} == special_delta
+    assert delta["provider_specific_fields"] == provider_specific_fields
+
+
 def test_openai_chunk_creator_keeps_custom_tool_name_key_on_later_chunks(
     logging_obj: Logging,
 ) -> None:

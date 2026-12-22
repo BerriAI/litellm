@@ -1057,6 +1057,7 @@ PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS: Final = frozenset({"ollama", "ollama_
 FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS: Final = 60
 
 SUBSCRIPTION_BACKED_PROVIDERS: Final = frozenset({"chatgpt"})
+PROVIDERS_WHOSE_ROW_DESCRIBES_AN_UNPREFIXED_BASE_MODEL: Final = frozenset({"github_copilot"})
 A2A_CHAT_COMPLETION_BRIDGE_PROVIDERS: Final = frozenset({"databricks_agent"})
 A2A_COMPLETION_BRIDGE_WORKING_MESSAGE: Final = "Processing request..."
 
@@ -2259,6 +2260,7 @@ LITELLM_SETTINGS_SAFE_DB_OVERRIDES: Final = [
     "max_ui_session_budget",
     "budget_rollover",
     "personal_key_model_access_from_teams",
+    "strip_base64_files_from_logs",
     "mcp_tool_search",
     "turn_off_message_logging",
     "datadog_params",
