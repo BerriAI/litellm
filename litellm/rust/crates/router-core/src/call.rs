@@ -106,6 +106,8 @@ struct FallbackChain {
     pending: Vec<Pending>,
     /// The pending targets a stream take-over starts with, which its level runs after its own.
     resumed: Vec<Pending>,
+    /// Each resumed target that names its chain's group, with the entry as that chain wrote it.
+    written: Vec<(FallbackTarget, FallbackTarget)>,
     scopes: u32,
     provider_refused_window: bool,
     reached_a_deployment: bool,
@@ -567,12 +569,10 @@ impl<H: RouterHost> Call<'_, H> {
         let targets = match resumed.is_empty() {
             true => targets,
             false => {
-                level.chain.attempted.extend(
-                    resumed
-                        .iter()
-                        .filter_map(|pending| pending.written.as_ref())
-                        .map(|written| Tried::Target(written.identity())),
-                );
+                level.chain.written = resumed
+                    .iter()
+                    .filter_map(|pending| Some((pending.target.clone(), pending.written.clone()?)))
+                    .collect();
                 Some(
                     targets
                         .into_iter()
@@ -798,7 +798,12 @@ impl<H: RouterHost> Call<'_, H> {
                             }
                         }
                         let group = fallback.model().unwrap_or(&target.group).to_owned();
-                        (Tried::Target(fallback.identity()), group, *order)
+                        let written = chain
+                            .written
+                            .iter()
+                            .find(|(bound, _)| bound == fallback)
+                            .map_or(fallback, |(_, written)| written);
+                        (Tried::Target(written.identity()), group, *order)
                     }
                 };
                 if chain.attempted.contains(&tried) {
