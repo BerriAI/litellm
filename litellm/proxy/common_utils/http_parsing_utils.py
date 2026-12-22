@@ -21,7 +21,7 @@ from typing import (
 
 import meteorjson
 from fastapi import HTTPException, Request, UploadFile, status
-from pydantic import TypeAdapter, ValidationError
+from pydantic import Field, TypeAdapter, ValidationError
 from python_multipart.multipart import parse_options_header
 from starlette._utils import get_route_path
 from starlette.datastructures import FormData
@@ -65,6 +65,13 @@ _FORM_FALLBACK_FIELDS: Final[frozenset[str]] = frozenset(
     {"fallbacks", "context_window_fallbacks", "content_policy_fallbacks"}
 )
 _FORM_FALLBACK_LIST: Final = TypeAdapter(list[object])
+_FORM_ROUTING_NUMBERS: Final[Mapping[str, TypeAdapter[int] | TypeAdapter[float]]] = MappingProxyType(
+    {
+        "num_retries": TypeAdapter(Annotated[int, Field(ge=0)]),
+        "max_retries": TypeAdapter(Annotated[int, Field(ge=0)]),
+        "cooldown_time": TypeAdapter(Annotated[float, Field(ge=0, allow_inf_nan=False)]),
+    }
+)
 _URL_MODEL_DISPATCH_MARKER: Final = "__litellm_url_model_dispatch__"
 
 
@@ -618,21 +625,38 @@ def parse_form_fallbacks(raw_fallbacks: str) -> Sequence[object] | str:
         return raw_fallbacks
 
 
-def decode_form_fallbacks(form: Mapping[str, object]) -> Mapping[str, object]:
-    return {
-        field: parse_form_fallbacks(value) if field in _FORM_FALLBACK_FIELDS and isinstance(value, str) else value
-        for field, value in form.items()
-    }
+def parse_form_routing_number(field: str, raw_value: str) -> int | float:
+    """A form field the router reads as a number. A form carries it as text, and text reaching the
+    router fails the request with a 500, so text that is not a non-negative number is a 400 naming the field."""
+    try:
+        return _FORM_ROUTING_NUMBERS[field].validate_python(raw_value)
+    except ValidationError:
+        raise ProxyException(
+            message=f"Invalid form payload: {field} must be a non-negative number",
+            type="invalid_request_error",
+            param=field,
+            code=status.HTTP_400_BAD_REQUEST,
+        ) from None
+
+
+def decode_form_routing_fields(form: Mapping[str, object]) -> Mapping[str, object]:
+    return {field: _parse_form_routing_field(field, value) for field, value in form.items()}
+
+
+def _parse_form_routing_field(field: str, value: object) -> object:
+    if not isinstance(value, str):
+        return value
+    if field in _FORM_FALLBACK_FIELDS:
+        return parse_form_fallbacks(value)
+    if field in _FORM_ROUTING_NUMBERS:
+        return parse_form_routing_number(field, value)
+    return value
 
 
 def _parse_form_field(field: str, value: object) -> object:
-    if not isinstance(value, str):
-        return value
-    if field == "metadata":
+    if field == "metadata" and isinstance(value, str):
         return parse_form_metadata(value)
-    if field in _FORM_FALLBACK_FIELDS:
-        return parse_form_fallbacks(value)
-    return value
+    return _parse_form_routing_field(field, value)
 
 
 def _reraise_request_size_error(error: Exception) -> None:
