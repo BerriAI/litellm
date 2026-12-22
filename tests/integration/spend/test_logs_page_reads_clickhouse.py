@@ -48,6 +48,7 @@ _TIME_COLUMNS: Final = frozenset({"start_time", "end_time", "completion_start_ti
 _ARRAY_ITEM: Final = re.compile(r"'((?:[^'\\]|\\.)*)'")
 _SELECT_LIST: Final = re.compile(r"^\s*SELECT\s+(.*?)\s+FROM\s", re.IGNORECASE | re.DOTALL)
 _ALIASED: Final = re.compile(r"^(.*)\s+AS\s+`?(\w+)`?$", re.IGNORECASE | re.DOTALL)
+_REPRESENTATIVE_COLUMNS: Final = re.compile(r"FROM \(SELECT (.*?), start_time FROM spend_logs", re.DOTALL)
 _DAY: Final = datetime(2026, 3, 10, tzinfo=UTC)
 _KEY_A: Final = sha256(b"lit10593-key-a").hexdigest()
 _KEY_B: Final = sha256(b"lit10593-key-b").hexdigest()
@@ -291,47 +292,6 @@ def _form(request: Request) -> dict[str, str]:
     }
 
 
-_PICKED_TIMES: Final = MappingProxyType(
-    {"start_ms": "start_time", "end_ms": "end_time", "completion_start_ms": "completion_start_time"}
-)
-_PICKED_COLUMNS: Final = frozenset(
-    {
-        *_PICKED_TIMES,
-        "request_id",
-        "litellm_call_id",
-        "call_type",
-        "api_key",
-        "spend",
-        "total_tokens",
-        "prompt_tokens",
-        "completion_tokens",
-        "model",
-        "model_id",
-        "model_group",
-        "custom_llm_provider",
-        "api_base",
-        "user",
-        "metadata",
-        "cache_hit",
-        "request_tags",
-        "team_id",
-        "organization_id",
-        "end_user",
-        "session_id",
-        "status",
-        "error_str",
-    }
-)
-
-
-def _picked_column(name: str, row: Mapping[str, JsonValue]) -> JsonValue:
-    """A column of the request that represents a session read by name, under the name the read gives it."""
-    if name not in _PICKED_TIMES:
-        return row[name]
-    value: Final = row[_PICKED_TIMES[name]]
-    return None if value is None else str(value)
-
-
 @dataclass(frozen=True, slots=True)
 class _Query:
     sql: str
@@ -421,10 +381,12 @@ class _FakeClickHouse:
         in_window: Final = tuple(
             row for row in stored if _matches(row, {_PARAM[name]: at for name, at in window.items()})
         )
-        names: Final = tuple(_name_and_expression(item)[0] for item in _select_items(sql))
+        columns: Final = _REPRESENTATIVE_COLUMNS.search(sql)
+        assert columns is not None, f"The fake ClickHouse cannot read the columns of {sql!r}"
+        items: Final = _select_items(f"SELECT {columns.group(1)} FROM spend_logs")
         return [
             {
-                **{name: _picked_column(name, row) for name in names if name in _PICKED_COLUMNS},
+                **dict(_cell(item, row) for item in items),
                 "last_activity_ms": str(_started(row)),
                 **_session_totals(tuple(member for member in matching if _session(member) == _session(row))),
                 "session_total_count": str(sum(_session(member) == _session(row) for member in in_window)),
