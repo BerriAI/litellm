@@ -504,6 +504,31 @@ def test_update_responses_input_with_model_file_ids_keeps_a_tool_output_without_
     assert updated == input_items
 
 
+@pytest.mark.parametrize(
+    "output",
+    [
+        [{"type": "input_file", "file_id": UNIFIED_FILE_ID_B64}],
+        {"type": "computer_screenshot", "file_id": UNIFIED_FILE_ID_B64},
+    ],
+    ids=["part-list", "screenshot-object"],
+)
+@pytest.mark.parametrize(
+    "mapping",
+    [None, {}, {"another-managed-id": {"model-A": "file-for-model-A"}}],
+    ids=["no-mapping", "empty-mapping", "mapping-without-this-id"],
+)
+def test_update_responses_input_with_model_file_ids_keeps_a_managed_id_in_a_tool_output_without_an_access_checked_mapping(
+    output: object, mapping: Mapping[str, Mapping[str, str]] | None
+) -> None:
+    from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
+        update_responses_input_with_model_file_ids,
+    )
+
+    input_items: Final = [{"type": "function_call_output", "call_id": "call_1", "output": output}]
+
+    assert update_responses_input_with_model_file_ids(input_items, "model-A", mapping) == input_items
+
+
 @pytest.mark.parametrize("unusable_file_id", [[1], {"a": 1}])
 def test_update_responses_input_with_model_file_ids_keeps_a_non_string_file_id_as_sent(unusable_file_id):
     from litellm.litellm_core_utils.prompt_templates.file_id_utils import (

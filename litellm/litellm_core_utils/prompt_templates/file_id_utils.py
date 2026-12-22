@@ -132,7 +132,9 @@ def update_messages_with_model_file_ids(
     return messages
 
 
-def _responses_part_with_model_file_id(part: object, model_id: object, model_file_id_mapping: object) -> object:
+def _responses_part_with_model_file_id(
+    part: object, model_id: object, model_file_id_mapping: object, *, decode_unmapped_managed_id: bool
+) -> object:
     fields: Final = as_str_mapping(part)
     file_id: Final = fields.get("file_id") if fields is not None else None
     if fields is None or not isinstance(file_id, str) or not file_id:
@@ -142,7 +144,7 @@ def _responses_part_with_model_file_id(part: object, model_id: object, model_fil
         return {**fields, "file_id": _mapped_provider_file_id(model_file_id_mapping, file_id, model_id) or file_id}
     if is_base64_encoded_unified_file_id(file_id):
         unified_file_id: Final = convert_b64_uid_to_unified_uid(file_id)
-        if "llm_output_file_id," in unified_file_id:
+        if decode_unmapped_managed_id and "llm_output_file_id," in unified_file_id:
             return {**fields, "file_id": unified_file_id.split("llm_output_file_id,")[1].split(";")[0]}
         return part
     if is_model_embedded_id(file_id):
@@ -155,15 +157,26 @@ def _responses_item_with_model_file_ids(item: object, model_id: object, model_fi
         return item
     fields: Final = _decode_vector_store_ids_in_configuration_update(as_str_mapping(item) or {})
     output: Final = fields.get("output")
+    # A managed ID in `output` is rewritten only through the mapping the proxy builds after its file access check.
+    # Callers that skip that check for tool results (chat tool messages, WebSocket frames) must not get it decoded.
     return {
         **fields,
         **{
-            parts_field: [_responses_part_with_model_file_id(part, model_id, model_file_id_mapping) for part in parts]
+            parts_field: [
+                _responses_part_with_model_file_id(
+                    part, model_id, model_file_id_mapping, decode_unmapped_managed_id=parts_field == "content"
+                )
+                for part in parts
+            ]
             for parts_field in ("content", "output")
             if (parts := as_object_list(fields.get(parts_field))) is not None
         },
         **(
-            {"output": _responses_part_with_model_file_id(output, model_id, model_file_id_mapping)}
+            {
+                "output": _responses_part_with_model_file_id(
+                    output, model_id, model_file_id_mapping, decode_unmapped_managed_id=False
+                )
+            }
             if isinstance(output, dict)
             else {}
         ),
@@ -182,7 +195,8 @@ def update_responses_input_with_model_file_ids(
     screenshot object.
 
     For managed files (unified file IDs), uses model_file_id_mapping if provided,
-    otherwise decodes the base64-encoded unified file ID and extracts the llm_output_file_id directly.
+    otherwise decodes the base64-encoded unified file ID and extracts the llm_output_file_id directly,
+    for `content` parts only.
 
     Args:
         input: The responses API input parameter
