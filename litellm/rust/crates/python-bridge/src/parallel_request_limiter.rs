@@ -1,12 +1,6 @@
-use std::{
-    sync::{Arc, Mutex, PoisonError},
-    task::Poll,
-};
+use std::{sync::Arc, task::Poll};
 
-use futures_util::future::BoxFuture;
-use litellm_callbacks::{
-    CallFacts, Callback, Field, FieldValues, Hook, HookInput, HookOutput, Host, Manifest, Verdict,
-};
+use litellm_callbacks::{Callback, Verdict};
 use litellm_callbacks_parallel_request_limiter::{
     Backend, CapSettings, Ctx, Descriptor, Engine, EnqueuedReservation, EnqueuedScope,
     EstimateRequest, IoReservation, LimiterState, LoggedCall, Op, Outcome, ParallelRequestLimiter,
@@ -14,10 +8,10 @@ use litellm_callbacks_parallel_request_limiter::{
     SlotAcquisition, SocketClose, Stash, TokenRateLimitType, Unverifiable, WindowIdentity,
     input_and_output_tokens, process_monotonic, tokens_for_request,
 };
-use litellm_callbacks_python::RustCallback;
+use litellm_callbacks_python::{RustCallback, hook_input, run_hosted_hook};
 use litellm_host_python::{
-    Pythonized, from_py, json_from_py, json_loads, poll_async_value, ready_future, run_async_value,
-    to_py,
+    Execution, Pythonized, json_from_py, json_loads, poll_async_value, ready_future,
+    run_async_value, to_py,
 };
 use litellm_redis_store::{Number, rate_limits::Scope};
 use pyo3::{
@@ -88,11 +82,6 @@ where
             Ok(failed)
         }
     }
-}
-
-fn named<T: serde::de::DeserializeOwned>(name: &str) -> PyResult<T> {
-    serde_json::from_value(Value::String(name.to_owned()))
-        .map_err(|_| PyValueError::new_err(format!("{name} is not a known name")))
 }
 
 fn decoded<T: serde::de::DeserializeOwned>(py: Python<'_>, text: &str) -> PyResult<T> {
@@ -200,60 +189,6 @@ fn reply(response: Result<Response, Unverifiable>) -> Value {
                 "windows": windows,
             })
         }
-    }
-}
-
-struct Hosted {
-    limiter: Arc<ParallelRequestLimiter>,
-    call: Mutex<Option<crate::redis::events::RedisCall>>,
-    state: Arc<LimiterState>,
-    run: Mutex<Option<(Value, Option<Value>)>>,
-    logger: litellm_tracing::Logger,
-}
-
-impl Callback for Hosted {
-    type State = LimiterState;
-
-    fn manifest(&self) -> &Manifest {
-        self.limiter.manifest()
-    }
-
-    fn handle<'a>(
-        &'a self,
-        input: &'a HookInput,
-        state: Option<&'a LimiterState>,
-    ) -> BoxFuture<'a, HookOutput> {
-        self.handle_hosted(input, state, Host::detached())
-    }
-
-    fn handle_hosted<'a>(
-        &'a self,
-        input: &'a HookInput,
-        state: Option<&'a LimiterState>,
-        host: Host,
-    ) -> BoxFuture<'a, HookOutput> {
-        let (inputs, body) = self
-            .run
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-            .unwrap_or_default();
-        let state = state.unwrap_or(&self.state);
-        let call = self
-            .call
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        let logger = self.logger.clone();
-        Box::pin(logger.instrument(async move {
-            let handled = self
-                .limiter
-                .handle_hosted_with(input, Some(state), inputs, body, host);
-            match call {
-                Some(call) => call.scope(handled).await,
-                None => handled.await,
-            }
-        }))
     }
 }
 
@@ -497,26 +432,11 @@ impl PyParallelRequestLimiter {
         inputs: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inputs: Value = inputs.map(json_from_py).transpose()?.unwrap_or(Value::Null);
-        let hook: Hook = named(hook)?;
-        let subscription = self
-            .limiter
-            .manifest()
-            .subscription(hook)
-            .ok_or_else(|| PyValueError::new_err(format!("{hook:?} has no subscription")))?;
-        let mut values = FieldValues::new(subscription.reads);
-        for (name, value) in fields {
-            let field: Field = named(&name.extract::<String>()?)?;
-            values.insert(field, json_from_py(&value)?);
-        }
+        let input = hook_input(self.limiter.manifest(), hook, fields, call)?;
         let state = state.map(|state| Arc::clone(&state.0));
         if let Some(state) = &state {
             state.bind_request(request.map(|request| request.0.clone()));
         }
-        let input = HookInput {
-            hook,
-            fields: values,
-            call: call.map(from_py::<CallFacts>).transpose()?,
-        };
         let limiter = Arc::clone(&self.limiter);
         limiter_async(py, async move {
             let verdict: Option<Verdict> = limiter
@@ -527,12 +447,17 @@ impl PyParallelRequestLimiter {
         })
     }
 
-    #[pyo3(signature = (hook, fields, call, state, host, /, request = None, inputs = None, body = None))]
+    fn post_call_changes_nothing(&self, state: PyRef<'_, ParallelRequestLimiterState>) -> bool {
+        self.limiter.post_call_changes_nothing(&state.0)
+    }
+
+    /// The pre-call as an execution the proxy drives, `host` answering its host calls, or `None`
+    /// when the request has no limit to check and its pre-call is done already.
+    #[pyo3(signature = (fields, call, state, host, /, request = None, inputs = None, body = None))]
     #[allow(clippy::too_many_arguments)]
-    fn start<'py>(
+    fn start_pre_call<'py>(
         &self,
         py: Python<'py>,
-        hook: &str,
         fields: &Bound<'py, PyDict>,
         call: Option<&Bound<'py, PyAny>>,
         state: PyRef<'py, ParallelRequestLimiterState>,
@@ -540,22 +465,37 @@ impl PyParallelRequestLimiter {
         request: Option<PyRef<'py, PyRequestRedis>>,
         inputs: Option<&Bound<'py, PyAny>>,
         body: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let inputs: Value = inputs.map(json_from_py).transpose()?.unwrap_or(Value::Null);
-        let body = body.map(estimable_body).transpose()?.flatten();
+    ) -> PyResult<Option<Execution>> {
+        let input = hook_input(self.limiter.manifest(), "pre_call", fields, call)?;
+        let inputs = inputs
+            .map(json_from_py)
+            .transpose()?
+            .unwrap_or_else(|| json!({}));
         let state = Arc::clone(&state.0);
         state.bind_request(request.map(|request| request.0.clone()));
+        let begun = self.limiter.begin_pre_call(&state, &input, inputs);
+        if let Ok(begun) = &begun
+            && self.limiter.finish_unlimited_pre_call(&state, begun)
+        {
+            return Ok(None);
+        }
+        let body = body.map(estimable_body).transpose()?.flatten();
         let target = py
             .import("litellm.redis.stores.rate_limits.types")?
             .getattr("RATE_LIMITS_TARGET")?;
-        let callback = RustCallback::new(Arc::new(Hosted {
-            limiter: Arc::clone(&self.limiter),
-            call: Mutex::new(Some(targeted_call(py, &target, "eval")?)),
-            state,
-            run: Mutex::new(Some((inputs, body))),
-            logger: crate::logger::capture(py),
-        }))?;
-        Bound::new(py, callback)?.call_method1("start", (hook, fields, call, py.None(), host))
+        let redis_call = targeted_call(py, &target, "eval")?;
+        let logger = crate::logger::capture(py);
+        let limiter = Arc::clone(&self.limiter);
+        Ok(Some(run_hosted_hook(
+            move |host| {
+                logger.instrument(redis_call.scope(Box::pin(async move {
+                    limiter
+                        .finish_pre_call(&state, &input, begun?, body, host)
+                        .await
+                })))
+            },
+            host,
+        )))
     }
 
     fn lock_memory(&self, py: Python<'_>) {
