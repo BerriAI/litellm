@@ -46,6 +46,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_get,
     subscript,
 )
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     defs_unpacked,
     invalid_type_message,
@@ -164,6 +165,7 @@ from ..common_utils import (
     disables_thinking,
     drop_clear_thinking_edits_for_model,
     eager_input_streaming_flag,
+    is_malformed_billing_header,
     process_anthropic_headers,
     refusal_params,
     requests_thinking,
@@ -173,6 +175,7 @@ from ..common_utils import (
     tool_search_result_renamed,
     tools_marked_for_a_tool_config_point,
     validated_object_mapping,
+    with_mcp_toolsets,
     without_stale_tool_search_results,
 )
 
@@ -1729,6 +1732,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             self._resolved_provider
         )
 
+    def sends_mcp_toolsets(self) -> bool:
+        return self.runs_hosted_mcp()
+
     def hosted_mcp_tool_handling(self, model: str) -> HostedMcpToolHandling:
         return "runs" if self.runs_hosted_mcp() else "drops"
 
@@ -2597,6 +2603,19 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         """
         return False
 
+    def should_strip_malformed_billing_metadata(self) -> bool:
+        """
+        Whether to drop system blocks that carry the billing prefix without Claude Code's fields.
+
+        Hosts that keep Claude Code's block and answer 400 to any other use of the prefix override this to True.
+        """
+        return False
+
+    def _strips_billing_metadata(self, text: str) -> bool:
+        if self.should_strip_billing_metadata():
+            return text.startswith(ANTHROPIC_BILLING_METADATA_PREFIX)
+        return self.should_strip_malformed_billing_metadata() and is_malformed_billing_header(text)
+
     def translate_system_message(self, messages: list[AllMessageValues]) -> list[AnthropicSystemMessageContent]:
         """
         Translate system message to anthropic format.
@@ -2613,9 +2632,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 if isinstance(system_message_block["content"], str):
                     if not system_message_block["content"].strip():
                         continue
-                    if self.should_strip_billing_metadata() and system_message_block["content"].startswith(
-                        ANTHROPIC_BILLING_METADATA_PREFIX
-                    ):
+                    if self._strips_billing_metadata(system_message_block["content"]):
                         continue
                     anthropic_system_message_content = AnthropicSystemMessageContent(
                         type="text",
@@ -2631,10 +2648,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                         if _content.get("type") == "text" and is_blank_text:
                             continue
                         if (
-                            self.should_strip_billing_metadata()
-                            and _content.get("type") == "text"
-                            and text_value
-                            and text_value.startswith(ANTHROPIC_BILLING_METADATA_PREFIX)
+                            _content.get("type") == "text"
+                            and isinstance(text_value, str)
+                            and self._strips_billing_metadata(text_value)
                         ):
                             continue
                         anthropic_system_message_content = AnthropicSystemMessageContent(
@@ -3003,7 +3019,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         extra_body: Final = request_extra_body(request_params.get("extra_body"))
         if isinstance(extra_body, AnthropicError):
             raise extra_body
-        self.update_headers_with_optional_anthropic_beta(
+        sent_headers: Final = self.update_headers_with_optional_anthropic_beta(
             headers=headers,
             optional_params=dict(with_extra_body_fields(request_params)),
             messages=anthropic_messages,
@@ -3108,12 +3124,15 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         if output_format is not None and not isinstance(output_format, Mapping) and drop_params:
             request_params.pop("output_format")
 
-        request_body: Final = {
+        translated_body: Final[Mapping[str, object]] = {
             "model": model,
             "messages": anthropic_messages,
             **{key: value for key, value in request_params.items() if key != "extra_body"},
             **({} if marked_tools is None else {"tools": list(marked_tools)}),
         }
+        request_body: Final = dict(
+            with_mcp_toolsets(translated_body, sent_headers) if self.sends_mcp_toolsets() else translated_body
+        )
         self._apply_output_config(data=request_body, model=model, optional_params=optional_params)
         admitted: Final = admitted_extra_body(extra_body, request_body, drop_params)
         if isinstance(admitted, AnthropicError):
@@ -3870,6 +3889,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             tool_name_reverse_map=tool_name_reverse_map,
             response_format_schema=response_format_schema,
         )
+        if litellm_params.get("anthropic_auth_type") == "claude_subscription":
+            set_hidden_param(model_response, "custom_llm_provider", "anthropic")
+            set_hidden_param(model_response, "anthropic_auth_type", "claude_subscription")
         return model_response
 
     @staticmethod

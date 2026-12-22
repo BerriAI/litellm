@@ -483,6 +483,8 @@ class CredentialLiteLLMParams(LiteLLMBaseModel):
     ## IBM WATSONX ##
     watsonx_region_name: str | None = None
 
+    anthropic_auth_type: Literal["api_key", "claude_subscription"] | None = None
+
     ## ANTHROPIC WORKLOAD IDENTITY FEDERATION ##
     # Without these, get_deployment_credentials_with_provider silently drops a
     # litellm_params-configured WIF setup before files/batches/passthrough callers see
@@ -1637,6 +1639,8 @@ def reject_server_owned_wif_fields(body: Mapping[str, object]) -> None:
 
 
 def server_owned_param_kind(param: str) -> str:
+    if param == "anthropic_auth_type":
+        return "Anthropic authentication"
     if param in _github_copilot_oauth_litellm_params:
         return "GitHub Copilot authentication"
     return "workload identity federation or OAuth token exchange"
