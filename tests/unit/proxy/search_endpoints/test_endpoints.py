@@ -1,4 +1,6 @@
+import json
 from collections.abc import Iterator
+from queue import SimpleQueue
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
@@ -10,6 +12,7 @@ from fastapi.testclient import TestClient
 
 import litellm
 from litellm import Router
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy import proxy_server
 from litellm.proxy._types import (
     LiteLLM_ObjectPermissionTable,
@@ -366,6 +369,85 @@ def test_direct_search_authorizes_the_requested_tool_over_completion_model(
 
     assert response.status_code == expected_status, response.text
     assert tavily.call_count == (1 if expected_status == 200 else 0)
+
+
+class _PreCallLogger(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.requests: Final = SimpleQueue[dict[str, object]]()
+
+    def log_pre_api_call(self, model: str, messages: object, kwargs: dict[str, object]) -> None:
+        self.requests.put(kwargs)
+
+
+SEARCH_REQUESTS: Final = (
+    pytest.param("/v1/search/search-a", {"query": "what is litellm"}, id="tool-in-path"),
+    pytest.param("/v1/search", {"model": "search-a", "query": "what is litellm"}, id="tool-from-model"),
+)
+INVALID_METADATA: Final = ("not json", "[1, 2]", "null", 42, [1], '{"tags": ["\\ud800"]}')
+
+
+@pytest.mark.parametrize(("path", "body"), SEARCH_REQUESTS)
+def test_a_json_string_metadata_reaches_the_search_call(
+    monkeypatch: pytest.MonkeyPatch, cache: UserApiKeyCache, tavily: respx.Route, path: str, body: dict[str, str]
+) -> None:
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    _cache_team(cache, [])
+    logger: Final = _PreCallLogger()
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+
+    response: Final = _client(_team_key([])).post(path, json={**body, "metadata": json.dumps({"tags": ["app"]})})
+
+    assert response.status_code == 200, response.text
+    assert tavily.call_count == 1
+    assert logger.requests.get_nowait()["litellm_params"]["metadata"]["tags"] == ["app"]
+
+
+@pytest.mark.parametrize("with_identity", [True, False], ids=["key-with-user", "key-without-identity"])
+@pytest.mark.parametrize("metadata", INVALID_METADATA, ids=repr)
+@pytest.mark.parametrize(("path", "body"), SEARCH_REQUESTS)
+def test_an_invalid_metadata_on_a_search_call_is_a_400_naming_the_field(
+    monkeypatch: pytest.MonkeyPatch,
+    cache: UserApiKeyCache,
+    tavily: respx.Route,
+    path: str,
+    body: dict[str, str],
+    metadata: object,
+    with_identity: bool,
+) -> None:
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    _cache_team(cache, [])
+    caller: Final = _team_key([]) if with_identity else UserAPIKeyAuth(api_key="<API_KEY>")
+
+    response: Final = _client(caller).post(path, json={**body, "metadata": metadata})
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == "metadata"
+    assert tavily.call_count == 0
+
+
+@pytest.mark.parametrize("with_identity", [True, False], ids=["key-with-user", "key-without-identity"])
+@pytest.mark.parametrize(("path", "body"), SEARCH_REQUESTS)
+def test_a_search_call_refused_before_request_setup_keeps_its_400_with_a_json_string_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    cache: UserApiKeyCache,
+    tavily: respx.Route,
+    path: str,
+    body: dict[str, str],
+    with_identity: bool,
+) -> None:
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    _cache_team(cache, [])
+    caller: Final = _team_key([]) if with_identity else UserAPIKeyAuth(api_key="<API_KEY>")
+
+    response: Final = _client(caller).post(
+        path,
+        json={**body, "metadata": json.dumps({"tags": ["app"]}), "file_id": "https://example.com/file"},
+    )
+
+    assert response.status_code == 400, response.text
+    assert "URL-valued 'file_id'" in response.json()["error"]["message"]
+    assert tavily.call_count == 0
 
 
 def test_list_search_tools_reads_the_router_search_tools(monkeypatch: pytest.MonkeyPatch) -> None:

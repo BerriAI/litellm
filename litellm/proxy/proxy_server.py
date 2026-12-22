@@ -13540,22 +13540,6 @@ async def chat_completion(
     global general_settings, user_debug, proxy_logging_obj, llm_model_list
     global user_temperature, user_request_timeout, user_max_tokens, user_api_base
     data: Final = await read_request_body(request=request)
-    if user_api_key_dict is not None:
-        if not isinstance(data.get("metadata"), dict):
-            # Covers both missing and JSON-string metadata (multipart /
-            # extra_body); otherwise `data["metadata"][k] = v` below raises
-            # TypeError on a string value and 500s the request.
-            data["metadata"] = {}
-        if hasattr(user_api_key_dict, "user_id") and user_api_key_dict.user_id is not None:
-            data["metadata"]["user_api_key_user_id"] = user_api_key_dict.user_id
-        if hasattr(user_api_key_dict, "team_id") and user_api_key_dict.team_id is not None:
-            data["metadata"]["user_api_key_team_id"] = user_api_key_dict.team_id
-        if hasattr(user_api_key_dict, "org_id") and user_api_key_dict.org_id is not None:
-            data["metadata"]["user_api_key_org_id"] = user_api_key_dict.org_id
-        if hasattr(user_api_key_dict, "organization_alias") and user_api_key_dict.organization_alias is not None:
-            data["metadata"]["user_api_key_org_alias"] = user_api_key_dict.organization_alias
-        if hasattr(user_api_key_dict, "agent_id") and user_api_key_dict.agent_id is not None:
-            data["metadata"]["agent_id"] = user_api_key_dict.agent_id
 
     base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
     try:
@@ -13671,19 +13655,6 @@ async def completion(
     try:
         data = await read_request_body(request=request)  # rebind-ok: pre-existing rebinding on a rename-only line
         base_llm_response_processor.data = data
-        if user_api_key_dict is not None:
-            if data.get("metadata") is None:
-                data["metadata"] = {}
-            if hasattr(user_api_key_dict, "user_id") and user_api_key_dict.user_id is not None:
-                data["metadata"]["user_api_key_user_id"] = user_api_key_dict.user_id
-            if hasattr(user_api_key_dict, "team_id") and user_api_key_dict.team_id is not None:
-                data["metadata"]["user_api_key_team_id"] = user_api_key_dict.team_id
-            if hasattr(user_api_key_dict, "org_id") and user_api_key_dict.org_id is not None:
-                data["metadata"]["user_api_key_org_id"] = user_api_key_dict.org_id
-            if hasattr(user_api_key_dict, "organization_alias") and user_api_key_dict.organization_alias is not None:
-                data["metadata"]["user_api_key_org_alias"] = user_api_key_dict.organization_alias
-            if hasattr(user_api_key_dict, "agent_id") and user_api_key_dict.agent_id is not None:
-                data["metadata"]["agent_id"] = user_api_key_dict.agent_id
         return await base_llm_response_processor.base_process_llm_request(
             request=request,
             fastapi_response=fastapi_response,
@@ -13861,20 +13832,6 @@ async def embeddings(
                         for i in data["input"]:
                             input_list.append(litellm.decode(model="gpt-3.5-turbo", tokens=i))
                         data["input"] = input_list
-
-        if user_api_key_dict is not None:
-            if data.get("metadata") is None:
-                data["metadata"] = {}
-            if hasattr(user_api_key_dict, "user_id") and user_api_key_dict.user_id is not None:
-                data["metadata"]["user_api_key_user_id"] = user_api_key_dict.user_id
-            if hasattr(user_api_key_dict, "team_id") and user_api_key_dict.team_id is not None:
-                data["metadata"]["user_api_key_team_id"] = user_api_key_dict.team_id
-            if hasattr(user_api_key_dict, "org_id") and user_api_key_dict.org_id is not None:
-                data["metadata"]["user_api_key_org_id"] = user_api_key_dict.org_id
-            if hasattr(user_api_key_dict, "organization_alias") and user_api_key_dict.organization_alias is not None:
-                data["metadata"]["user_api_key_org_alias"] = user_api_key_dict.organization_alias
-            if hasattr(user_api_key_dict, "agent_id") and user_api_key_dict.agent_id is not None:
-                data["metadata"]["agent_id"] = user_api_key_dict.agent_id
 
         response: Final = await base_llm_response_processor.base_process_llm_request(
             request=request,

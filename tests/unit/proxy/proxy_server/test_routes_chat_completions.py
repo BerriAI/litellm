@@ -10,11 +10,17 @@ Pins (PR2):
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from fastapi.testclient import TestClient
 
+from litellm import Router
 from litellm.proxy import common_request_processing, proxy_server
+from litellm.proxy._types import UserAPIKeyAuth
 
 from .conftest import normalize  # type: ignore[import-not-found]
 
@@ -139,3 +145,73 @@ def test_chat_completion_pipeline_error(client, auth_as, patched_chat_error, pat
         response = client.post(path, json=payload)
     assert response.status_code == 400
     assert "error" in response.json() or response.text != ""
+
+
+INVALID_METADATA: Final = ("not json", "[1, 2]", "null", 42, [1], '{"tags": ["\\ud800"]}')
+
+
+@pytest.fixture
+def tag_routed_chat(monkeypatch: pytest.MonkeyPatch) -> None:
+    deployments: Final = [
+        {
+            "model_name": "gpt-5.6",
+            "litellm_params": {"model": "openai/gpt-5.6", "mock_response": "hi", "tags": [tag]},
+            "model_info": {"id": tag},
+        }
+        for tag in ("caller-tag", "default")
+    ]
+    monkeypatch.setattr(proxy_server, "llm_router", Router(model_list=deployments, enable_tag_filtering=True))
+
+
+@pytest.mark.usefixtures("tag_routed_chat")
+def test_a_json_string_metadata_routes_a_chat_call_by_its_tags(
+    client: TestClient, auth_as: Callable[..., AbstractContextManager[UserAPIKeyAuth]]
+) -> None:
+    with auth_as():
+        response: Final = client.post(
+            "/chat/completions",
+            json={
+                "model": "gpt-5.6",
+                "messages": [{"role": "user", "content": "hi"}],
+                "metadata": json.dumps({"tags": ["caller-tag"]}),
+            },
+        )
+    assert response.status_code == 200, response.text
+    assert response.headers["x-litellm-model-id"] == "caller-tag"
+
+
+@pytest.mark.usefixtures("tag_routed_chat")
+@pytest.mark.parametrize("user_id", ["test-user-id", None], ids=["key-with-user", "key-without-identity"])
+@pytest.mark.parametrize("metadata", INVALID_METADATA, ids=repr)
+def test_an_invalid_metadata_on_a_chat_call_is_a_400_naming_the_field(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[UserAPIKeyAuth]],
+    user_id: str | None,
+    metadata: object,
+) -> None:
+    with auth_as(user_id=user_id):
+        response: Final = client.post(
+            "/chat/completions",
+            json={"model": "gpt-5.6", "messages": [{"role": "user", "content": "hi"}], "metadata": metadata},
+        )
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == "metadata"
+
+
+@pytest.mark.usefixtures("tag_routed_chat")
+@pytest.mark.parametrize("user_id", ["test-user-id", None], ids=["key-with-user", "key-without-identity"])
+def test_a_chat_call_refused_before_request_setup_keeps_its_400_with_a_json_string_metadata(
+    client: TestClient, auth_as: Callable[..., AbstractContextManager[UserAPIKeyAuth]], user_id: str | None
+) -> None:
+    with auth_as(user_id=user_id):
+        response: Final = client.post(
+            "/chat/completions",
+            json={
+                "model": "gpt-5.6",
+                "messages": [{"role": "user", "content": "hi"}],
+                "metadata": json.dumps({"tags": ["caller-tag"]}),
+                "file_id": "https://example.com/file",
+            },
+        )
+    assert response.status_code == 400, response.text
+    assert "URL-valued 'file_id'" in response.json()["error"]["message"]

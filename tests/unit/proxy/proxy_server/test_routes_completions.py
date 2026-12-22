@@ -10,12 +10,18 @@ Pins (PR2):
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 
+from litellm import Router
 from litellm.proxy import common_request_processing, proxy_server
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.router import RouterErrors
 
 from .conftest import normalize  # type: ignore[import-not-found]
@@ -175,3 +181,66 @@ def test_completion_failure_body_types_the_status_it_answers_with(
     assert response.status_code == expected_status
     error = response.json()["error"]
     assert (error["type"], error["param"], error["code"]) == (expected_type, None, str(expected_status))
+
+
+INVALID_METADATA: Final = ("not json", "[1, 2]", "null", 42, [1], '{"tags": ["\\ud800"]}')
+
+
+@pytest.fixture
+def tag_routed_completion(monkeypatch: pytest.MonkeyPatch) -> None:
+    deployments: Final = [
+        {
+            "model_name": "gpt-5.6",
+            "litellm_params": {"model": "openai/gpt-5.6", "mock_response": "hi", "tags": [tag]},
+            "model_info": {"id": tag},
+        }
+        for tag in ("caller-tag", "default")
+    ]
+    monkeypatch.setattr(proxy_server, "llm_router", Router(model_list=deployments, enable_tag_filtering=True))
+
+
+@pytest.mark.usefixtures("tag_routed_completion")
+def test_a_json_string_metadata_routes_a_text_completion_by_its_tags(
+    client: TestClient, auth_as: Callable[..., AbstractContextManager[UserAPIKeyAuth]]
+) -> None:
+    with auth_as():
+        response: Final = client.post(
+            "/completions",
+            json={"model": "gpt-5.6", "prompt": "hi", "metadata": json.dumps({"tags": ["caller-tag"]})},
+        )
+    assert response.status_code == 200, response.text
+    assert response.headers["x-litellm-model-id"] == "caller-tag"
+
+
+@pytest.mark.usefixtures("tag_routed_completion")
+@pytest.mark.parametrize("user_id", ["test-user-id", None], ids=["key-with-user", "key-without-identity"])
+@pytest.mark.parametrize("metadata", INVALID_METADATA, ids=repr)
+def test_an_invalid_metadata_on_a_text_completion_is_a_400_naming_the_field(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[UserAPIKeyAuth]],
+    user_id: str | None,
+    metadata: object,
+) -> None:
+    with auth_as(user_id=user_id):
+        response: Final = client.post("/completions", json={"model": "gpt-5.6", "prompt": "hi", "metadata": metadata})
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == "metadata"
+
+
+@pytest.mark.usefixtures("tag_routed_completion")
+@pytest.mark.parametrize("user_id", ["test-user-id", None], ids=["key-with-user", "key-without-identity"])
+def test_a_text_completion_refused_before_request_setup_keeps_its_400_with_a_json_string_metadata(
+    client: TestClient, auth_as: Callable[..., AbstractContextManager[UserAPIKeyAuth]], user_id: str | None
+) -> None:
+    with auth_as(user_id=user_id):
+        response: Final = client.post(
+            "/completions",
+            json={
+                "model": "gpt-5.6",
+                "prompt": "hi",
+                "metadata": json.dumps({"tags": ["caller-tag"]}),
+                "file_id": "https://example.com/file",
+            },
+        )
+    assert response.status_code == 400, response.text
+    assert "URL-valued 'file_id'" in response.json()["error"]["message"]

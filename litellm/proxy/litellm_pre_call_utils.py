@@ -829,6 +829,20 @@ def _invalid_metadata_type_error(field: str, value: object) -> ProxyException:
     )
 
 
+def _json_metadata_object(value: str) -> Mapping[str, object] | None:
+    """The object a metadata JSON string holds, if any. ``json.loads`` accepts a lone surrogate escape
+    (``"\\ud800"``) that no provider or database can encode, and the JSON body path answers one with a 400,
+    so a string holding one holds no object."""
+    parsed: Final = _DECODED_JSON.validate_python(safe_json_loads(value))
+    if not isinstance(parsed, dict):
+        return None
+    try:
+        json.dumps(parsed, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return parsed
+
+
 def _normalized_metadata_object(field: str, value: object) -> Mapping[str, object]:
     """Return ``value`` as a metadata object or raise a 400 like OpenAI does.
 
@@ -839,7 +853,7 @@ def _normalized_metadata_object(field: str, value: object) -> Mapping[str, objec
     """
     if isinstance(value, dict):
         return value
-    if isinstance(value, str) and isinstance((parsed := _DECODED_JSON.validate_python(safe_json_loads(value))), dict):
+    if isinstance(value, str) and (parsed := _json_metadata_object(value)) is not None:
         return parsed
     raise _invalid_metadata_type_error(field=field, value=value)
 
@@ -888,16 +902,16 @@ def normalized_metadata_slot(
     raw: Final = request_data.get(metadata_variable_name)
     if isinstance(raw, dict):
         return raw
-    parsed: Final = safe_json_loads(raw) if isinstance(raw, str) else None
-    normalized: Final[dict[str, object]] = parsed if isinstance(parsed, dict) else {}
+    parsed: Final = _json_metadata_object(raw) if isinstance(raw, str) else None
+    normalized: Final[dict[str, object]] = dict(parsed) if parsed is not None else {}
     request_data[metadata_variable_name] = normalized
     return normalized
 
 
-def _holds_metadata_object(value: object) -> bool:
+def holds_metadata_object(value: object) -> bool:
     if value is None or isinstance(value, dict):
         return True
-    return isinstance(value, str) and isinstance(_DECODED_JSON.validate_python(safe_json_loads(value)), dict)
+    return isinstance(value, str) and _json_metadata_object(value) is not None
 
 
 def _metadata_object_or_error(field: str, value: object) -> Mapping[str, object] | ProxyException:
@@ -949,7 +963,7 @@ def _strip_system_tags(fields: MutableMapping[str, object]) -> None:  # mutable-
 def strip_caller_system_tags(data: MutableMapping[str, object]) -> None:  # mutable-ok: sanitize the shared request
     _strip_system_tags(data)
     for slot in ("metadata", "litellm_metadata"):
-        if (raw := data.get(slot)) is not None and _holds_metadata_object(raw):
+        if (raw := data.get(slot)) is not None and holds_metadata_object(raw):
             _strip_system_tags(normalized_metadata_slot(data, slot))
 
 
@@ -3438,7 +3452,7 @@ class LiteLLMProxyRequestSetup:
             if metadata_variable_name is not None
             else get_metadata_variable_name_from_kwargs(request_data)
         )
-        if slot == "metadata" or not _holds_metadata_object(request_data.get(slot)):
+        if slot == "metadata" or not holds_metadata_object(request_data.get(slot)):
             return
         raw_caller_metadata: Final = request_data.get("metadata")
         caller_metadata: Final = (
