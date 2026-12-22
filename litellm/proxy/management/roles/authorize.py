@@ -1,15 +1,19 @@
 """What roles add to a caller. A role only widens today's rules, so roles that cannot be read add nothing."""
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from functools import cache
 from itertools import chain
-from typing import Final
+from typing import Final, TypeVar
 
-from fastapi import Request
+from fastapi import HTTPException, Request
+from typing_extensions import ParamSpec
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.models.role import HeldRole
-from litellm.proxy._types import UI_TEAM_ID, UserAPIKeyAuth
+from litellm.proxy._types import UI_TEAM_ID, LitellmUserRoles, ProxyException, UserAPIKeyAuth
+from litellm.proxy.auth.auth_utils import get_request_route
 from litellm.proxy.db.db_lookup_gate import DBLookupStallTracker, bounded_db_lookup
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.management.roles.feature_flag import roles_enabled
@@ -32,6 +36,17 @@ _NOT_FOR_LIMITED_KEYS: Final = frozenset(
 _NOT_SET_UP: Final = frozenset({"42P01", "42501"})
 # Its own tracker, so a slow role read is not counted as a stall of the reads that sign-in needs.
 _STALLS: Final = DBLookupStallTracker()
+# The attribute a marked endpoint carries: the permissions that open it.
+_OPENED_BY: Final = "litellm_opened_by"
+
+
+@dataclass(frozen=True, slots=True)
+class _Opens:
+    permissions: frozenset[Permission]
+
+
+_Endpoint = TypeVar("_Endpoint", bound=Callable[..., object])
+_RuleArguments = ParamSpec("_RuleArguments")
 
 
 @cache
@@ -78,3 +93,67 @@ async def permissions_from_roles(request: Request, caller: UserAPIKeyAuth) -> fr
         return frozenset()
     granted: Final = frozenset(chain.from_iterable(map(_granted, roles)))
     return granted - _NOT_FOR_LIMITED_KEYS if attribute_or_none(caller, "allowed_routes") else granted
+
+
+def role_route(*permissions: Permission) -> Callable[[_Endpoint], _Endpoint]:
+    """Any one of these permissions opens this endpoint. Auth reads roles only on endpoints marked like this."""
+
+    def mark(endpoint: _Endpoint) -> _Endpoint:
+        setattr(endpoint, _OPENED_BY, _Opens(frozenset(permissions)))
+        return endpoint
+
+    return mark
+
+
+def _opened_by(request: Request) -> frozenset[Permission]:
+    marked: Final[object] = getattr(request.scope.get("endpoint"), _OPENED_BY, None)
+    return marked.permissions if isinstance(marked, _Opens) else frozenset[Permission]()
+
+
+def _kept_for_proxy_admins(route: str) -> bool:
+    """Whether ``admin_only_routes`` lists the route, which no role overrides."""
+    from litellm.proxy.auth.route_checks import RouteChecks
+
+    try:
+        RouteChecks.custom_admin_only_route_check(route)
+    except HTTPException:
+        return True
+    return False
+
+
+async def with_role_permissions(request: Request, caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
+    """``caller`` carrying what its roles grant on this endpoint, and nothing left from an earlier request.
+
+    The same object when nothing changes. Otherwise a copy, because ``caller`` may be the cached key other requests share.
+    """
+    reads: Final = (
+        bool(_opened_by(request))
+        and caller.user_role != LitellmUserRoles.PROXY_ADMIN
+        and not _kept_for_proxy_admins(get_request_route(request))
+    )
+    granted: Final = await permissions_from_roles(request, caller) if reads else frozenset[Permission]()
+    return caller if granted == caller.role_permissions else caller.with_role_permissions(granted)
+
+
+def widened_by_roles(
+    rule: Callable[_RuleArguments, object], request: Request, caller: UserAPIKeyAuth | None
+) -> Callable[_RuleArguments, object]:
+    """``rule`` itself, unless a role the caller holds opens this endpoint. Then ``rule`` decides first and the role second."""
+    if caller is None or not caller.role_permissions or caller.role_permissions.isdisjoint(_opened_by(request)):
+        return rule
+
+    def rule_then_role(
+        *args: _RuleArguments.args,
+        **kwargs: _RuleArguments.kwargs,  # kwargs-ok: the wrapped rule's own parameters, typed by ParamSpec
+    ) -> object:
+        try:
+            return rule(*args, **kwargs)
+        except (HTTPException, ProxyException):
+            return True
+
+    return rule_then_role
+
+
+def may(caller: UserAPIKeyAuth, permission: Permission) -> bool:
+    """Whether the caller is a proxy admin, or holds the permission through a role on this endpoint."""
+    return caller.user_role == LitellmUserRoles.PROXY_ADMIN or permission in caller.role_permissions
