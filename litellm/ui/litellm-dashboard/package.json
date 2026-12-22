@@ -54,7 +54,7 @@
     "openai": "6.49.0",
     "openapi-fetch": "^0.17.0",
     "openapi-react-query": "^0.5.4",
-    "papaparse": "5.5.3",
+    "papaparse": "5.7.1",
     "prosemirror-model": "1.25.12",
     "prosemirror-state": "1.4.4",
     "prosemirror-view": "1.42.3",
