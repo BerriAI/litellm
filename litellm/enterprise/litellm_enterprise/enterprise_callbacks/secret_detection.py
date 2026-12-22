@@ -805,7 +805,7 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
         _masked_entity_count.set({})
         return {
             **inputs,
-            "texts": await _run_scan(lambda: [self.redact_text(text) for text in texts], text_chars=_text_chars(texts)),
+            "texts": await _run_scan(lambda: [self.redact_text(text) for text in texts], text_chars=sum(map(len, texts))),
         }
 
     def _redact_request(self, data: dict[str, object], *, skip_tool_message: bool) -> int:
