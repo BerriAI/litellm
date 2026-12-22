@@ -3384,6 +3384,16 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         None,
         description="When true, a virtual key that grants no MCP servers of its own inherits none from its team, so the team acts as a ceiling rather than a default and the key reaches no MCP servers until it grants some explicitly or through an access group. Keyless subjects admitted through a gateway or the dashboard are unaffected, since team membership is their only access path. Default false: such a key inherits every MCP server its team holds.",
     )
+    safeguards_classifier_model: str | None = Field(
+        None,
+        description="Model from your model list that reviews each tool call for Claude Code's auto mode when the model behind /v1/messages cannot. Takes a chat model, or a decision model such as Jev. A self-hosted decision model behind a provider that also serves chat needs model_info.mode set to decisions. Unset means no review.",
+    )
+    safeguards_classifier_threshold: float | None = Field(
+        None,
+        gt=0,
+        le=1,
+        description="Probability, above 0 and up to 1, from which a decision model set as safeguards_classifier_model flags a tool call. Lower catches more and raises more false alarms. Chat models ignore it. Unset means 0.7.",
+    )
     mcp_client_id_header: str | None = Field(
         None,
         description="Request header whose value names the calling MCP client application (for example 'x-mcp-client') for callers that did not authenticate with a JWT, used only while mcp_allowed_clients is set. The client picks this value itself, so it is a policy control rather than a security boundary; prefer litellm_jwtauth.mcp_client_id_jwt_field where callers use JWTs.",
