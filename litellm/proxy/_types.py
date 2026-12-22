@@ -2278,6 +2278,8 @@ class AddTeamCallback(LiteLLMPydanticObjectBase):
     @model_validator(mode="before")
     @classmethod
     def validate_callback_vars(cls, values, info: ValidationInfo):
+        if isinstance(values, bytes):
+            return values
         is_stored_entry: Final = bool(info.context and info.context.get(STORED_CALLBACK_ENTRY))
         callback_vars: Final = values.get("callback_vars", {})
         for key, value in callback_vars.items():

@@ -4935,21 +4935,25 @@ def test_a_form_labelled_json_body_auth_already_read_answers_a_415_naming_the_js
 
 
 @pytest.mark.parametrize(
-    "path",
+    "method,path",
     [
-        "/key/delete",
-        "/user/update",
-        "/customer/new",
-        "/end_user/new",
-        "/team/member_delete",
-        "/team/member_update",
-        "/project/new",
-        "/project/update",
-        "/credentials",
+        ("POST", "/key/delete"),
+        ("POST", "/v2/key/info"),
+        ("POST", "/user/update"),
+        ("POST", "/customer/new"),
+        ("POST", "/end_user/new"),
+        ("POST", "/team/member_delete"),
+        ("POST", "/team/member_update"),
+        ("POST", "/team/team-1/callback"),
+        ("DELETE", "/organization/member_delete"),
+        ("PATCH", "/organization/member_update"),
+        ("POST", "/project/new"),
+        ("POST", "/project/update"),
+        ("POST", "/credentials"),
     ],
 )
 def test_a_form_labelled_json_body_on_a_management_model_route_answers_the_422_naming_the_body(
-    path: str, monkeypatch: pytest.MonkeyPatch
+    method: str, path: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -4957,7 +4961,8 @@ def test_a_form_labelled_json_body_on_a_management_model_route_answers_the_422_n
     monkeypatch.setitem(litellm.proxy.proxy_server.app.dependency_overrides, user_api_key_auth, UserAPIKeyAuth)
 
     client: Final = TestClient(litellm.proxy.proxy_server.app, raise_server_exceptions=False)
-    response: Final = client.post(
+    response: Final = client.request(
+        method,
         path, content=b'{"model": "m"}', headers={"content-type": "application/x-www-form-urlencoded"}
     )
 
