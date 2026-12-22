@@ -50,7 +50,12 @@ def _stream_for_model(response: SseResponse, model: str) -> SseResponse:
 
 
 def _azure_responses_json_case(
-    base: CostTrackingTestCase, name: str, response_model: str, content_filters: JsonValue
+    base: CostTrackingTestCase,
+    name: str,
+    response_model: str,
+    content_filters: JsonValue,
+    *,
+    cache_write_ttl_details: bool = False,
 ) -> CostTrackingTestCase:
     response_case: Final = bridge_pairs((base,), ("/v1/responses",))[0].bridged
     return response_case.model_copy(
@@ -62,6 +67,7 @@ def _azure_responses_json_case(
                     response_model,
                     include_content_filters=True,
                     content_filters=content_filters,
+                    cache_write_ttl_details=cache_write_ttl_details,
                 ),
             ),
         }
@@ -3513,16 +3519,6 @@ AZURE_GPT_6_LUNA_INPUT_TEXT: Final = CostTrackingTestCase(
                     "reasoning_tokens": 0,
                     "rejected_prediction_tokens": 0,
                 },
-                "latency_checkpoint": {
-                    "engine_tbt_ms": 4,
-                    "engine_ttft_ms": 131,
-                    "engine_ttlt_ms": 157,
-                    "pre_inference_ms": 55,
-                    "service_tbt_ms": 5,
-                    "service_ttft_ms": 1034,
-                    "service_ttlt_ms": 1058,
-                    "user_visible_ttft_ms": 979,
-                },
                 "prompt_tokens": 1840,
                 "prompt_tokens_details": {"audio_tokens": 0, "cache_write_tokens": 0, "cached_tokens": 0},
                 "total_tokens": 2252,
@@ -3639,16 +3635,6 @@ AZURE_GPT_6_LUNA_STREAM: Final = CostTrackingTestCase(
                         "audio_tokens": 0,
                         "reasoning_tokens": 0,
                         "rejected_prediction_tokens": 0,
-                    },
-                    "latency_checkpoint": {
-                        "engine_tbt_ms": 4,
-                        "engine_ttft_ms": 131,
-                        "engine_ttlt_ms": 157,
-                        "pre_inference_ms": 55,
-                        "service_tbt_ms": 5,
-                        "service_ttft_ms": 1034,
-                        "service_ttlt_ms": 1058,
-                        "user_visible_ttft_ms": 979,
                     },
                     "prompt_tokens": 1840,
                     "prompt_tokens_details": {"audio_tokens": 0, "cache_write_tokens": 0, "cached_tokens": 0},
@@ -4329,16 +4315,6 @@ AZURE_GPT_6_LUNA_REASONING: Final = CostTrackingTestCase(
                     "audio_tokens": 0,
                     "reasoning_tokens": 3480,
                     "rejected_prediction_tokens": 0,
-                },
-                "latency_checkpoint": {
-                    "engine_tbt_ms": 6,
-                    "engine_ttft_ms": 152,
-                    "engine_ttlt_ms": 305,
-                    "pre_inference_ms": 102,
-                    "service_tbt_ms": 9,
-                    "service_ttft_ms": 389,
-                    "service_ttlt_ms": 608,
-                    "user_visible_ttft_ms": 288,
                 },
                 "prompt_tokens": 1240,
                 "prompt_tokens_details": {"audio_tokens": 0, "cache_write_tokens": 0, "cached_tokens": 0},
@@ -5285,16 +5261,6 @@ AZURE_GPT_6_LUNA_CACHE_READ: Final = AZURE_GPT_5_6_CACHE_READ.model_copy(
                         "reasoning_tokens": 0,
                         "rejected_prediction_tokens": 0,
                     },
-                    "latency_checkpoint": {
-                        "engine_tbt_ms": 7,
-                        "engine_ttft_ms": 110,
-                        "engine_ttlt_ms": 706,
-                        "pre_inference_ms": 254,
-                        "service_tbt_ms": 7,
-                        "service_ttft_ms": 647,
-                        "service_ttlt_ms": 1238,
-                        "user_visible_ttft_ms": 393,
-                    },
                     "prompt_tokens": 12928,
                     "prompt_tokens_details": {"audio_tokens": 0, "cache_write_tokens": 0, "cached_tokens": 12288},
                     "total_tokens": 13308,
@@ -5876,7 +5842,7 @@ AZURE_GPT_6_1_SOL_RESPONSES_JSON: Final = _azure_responses_json_case(
     AZURE_GPT_6_1_SOL_INPUT_TEXT, "azure-gpt-6.1-sol-responses_json", "gpt-6.1-sol", None
 )
 AZURE_GPT_6_LUNA_RESPONSES_JSON: Final = _azure_responses_json_case(
-    AZURE_GPT_6_LUNA_INPUT_TEXT, "azure-gpt-6-luna-responses_json", "gpt-6-luna", None
+    AZURE_GPT_6_LUNA_INPUT_TEXT, "azure-gpt-6-luna-responses_json", "gpt-6-luna", None, cache_write_ttl_details=True
 )
 AZURE_GPT_6_ASTRA_RESPONSES_JSON: Final = _azure_responses_json_case(
     AZURE_GPT_6_ASTRA_INPUT_TEXT, "azure-gpt-6-astra-responses_json", "gpt-6-astra", []
@@ -5897,6 +5863,7 @@ AZURE_GPT_6_LUNA_RESPONSES_STREAM: Final = _responses_stream_case(
     "gpt-6-luna",
     25,
     include_content_filters=True,
+    cache_write_ttl_details=True,
 )
 AZURE_GPT_6_ASTRA_RESPONSES_STREAM: Final = _responses_stream_case(
     AZURE_GPT_6_ASTRA_RESPONSES_JSON,
@@ -6199,6 +6166,10 @@ def _azure_gpt_6_2_sol_case(base: CostTrackingTestCase, name: str, expected: Exa
     return _azure_case_from_gpt_6_1_sol(base, name, "azure/gpt-6.2-sol", "gpt-6.2-sol-2026-11-17", expected)
 
 
+def _azure_gpt_6_3_astra_case(base: CostTrackingTestCase, name: str, expected: ExactExpected) -> CostTrackingTestCase:
+    return _azure_case_from_gpt_6_1_sol(base, name, "azure/gpt-6.3-astra", "gpt-6.3-astra-2026-12-11", expected)
+
+
 def _azure_gpt_6_1_terra_case(base: CostTrackingTestCase, name: str, expected: ExactExpected) -> CostTrackingTestCase:
     return _azure_case_from_gpt_6_1_sol(base, name, "azure/gpt-6.1-terra", "gpt-6.1-terra-2026-10-26", expected)
 
@@ -6208,40 +6179,80 @@ AZURE_GPT_6_2_SOL_INPUT_TEXT: Final = _azure_gpt_6_2_sol_case(
     "azure-gpt-6.2-sol-input_text",
     ExactExpected(spend=0.01053, input_cost=0.004968, output_cost=0.005562, prompt_tokens=1840, completion_tokens=412),
 )
+AZURE_GPT_6_3_ASTRA_INPUT_TEXT: Final = _azure_gpt_6_3_astra_case(
+    AZURE_GPT_6_1_SOL_INPUT_TEXT,
+    "azure-gpt-6.3-astra-input_text",
+    ExactExpected(spend=0.04368, input_cost=0.020608, output_cost=0.023072, prompt_tokens=1840, completion_tokens=412),
+)
 AZURE_GPT_6_2_SOL_STREAM: Final = _azure_gpt_6_2_sol_case(
     AZURE_GPT_6_1_SOL_STREAM,
     "azure-gpt-6.2-sol-stream",
     ExactExpected(spend=0.01053, input_cost=0.004968, output_cost=0.005562, prompt_tokens=1840, completion_tokens=412),
+)
+AZURE_GPT_6_3_ASTRA_STREAM: Final = _azure_gpt_6_3_astra_case(
+    AZURE_GPT_6_1_SOL_STREAM,
+    "azure-gpt-6.3-astra-stream",
+    ExactExpected(spend=0.04368, input_cost=0.020608, output_cost=0.023072, prompt_tokens=1840, completion_tokens=412),
 )
 AZURE_GPT_6_2_SOL_REASONING: Final = _azure_gpt_6_2_sol_case(
     AZURE_GPT_6_1_SOL_REASONING,
     "azure-gpt-6.2-sol-reasoning",
     ExactExpected(spend=0.057888, input_cost=0.003348, output_cost=0.05454, prompt_tokens=1240, completion_tokens=4040),
 )
+AZURE_GPT_6_3_ASTRA_REASONING: Final = _azure_gpt_6_3_astra_case(
+    AZURE_GPT_6_1_SOL_REASONING,
+    "azure-gpt-6.3-astra-reasoning",
+    ExactExpected(spend=0.240128, input_cost=0.013888, output_cost=0.22624, prompt_tokens=1240, completion_tokens=4040),
+)
 AZURE_GPT_6_2_SOL_CACHE_READ: Final = _azure_gpt_6_2_sol_case(
     AZURE_GPT_6_1_SOL_CACHE_READ,
     "azure-gpt-6.2-sol-cache_read",
     ExactExpected(spend=0.00851688, input_cost=0.00338688, output_cost=0.00513, prompt_tokens=12928, completion_tokens=380),
+)
+AZURE_GPT_6_3_ASTRA_CACHE_READ: Final = _azure_gpt_6_3_astra_case(
+    AZURE_GPT_6_1_SOL_CACHE_READ,
+    "azure-gpt-6.3-astra-cache_read",
+    ExactExpected(spend=0.03532928, input_cost=0.01404928, output_cost=0.02128, prompt_tokens=12928, completion_tokens=380),
 )
 AZURE_GPT_6_2_SOL_CACHE_WRITE_5M: Final = _azure_gpt_6_2_sol_case(
     AZURE_GPT_6_1_SOL_CACHE_WRITE_5M,
     "azure-gpt-6.2-sol-cache_write_5m",
     ExactExpected(spend=0.04833, input_cost=0.0432, output_cost=0.00513, prompt_tokens=12928, completion_tokens=380),
 )
+AZURE_GPT_6_3_ASTRA_CACHE_WRITE_5M: Final = _azure_gpt_6_3_astra_case(
+    AZURE_GPT_6_1_SOL_CACHE_WRITE_5M,
+    "azure-gpt-6.3-astra-cache_write_5m",
+    ExactExpected(spend=0.20048, input_cost=0.1792, output_cost=0.02128, prompt_tokens=12928, completion_tokens=380),
+)
 AZURE_GPT_6_2_SOL_TIERED_INPUT_ABOVE_272K: Final = _azure_gpt_6_2_sol_case(
     AZURE_GPT_6_1_SOL_TIERED_INPUT_ABOVE_272K,
     "azure-gpt-6.2-sol-tiered_input_above_272k",
     ExactExpected(spend=1.628343, input_cost=1.62, output_cost=0.008343, prompt_tokens=300000, completion_tokens=412),
+)
+AZURE_GPT_6_3_ASTRA_TIERED_INPUT_ABOVE_272K: Final = _azure_gpt_6_3_astra_case(
+    AZURE_GPT_6_1_SOL_TIERED_INPUT_ABOVE_272K,
+    "azure-gpt-6.3-astra-tiered_input_above_272k",
+    ExactExpected(spend=6.754608, input_cost=6.72, output_cost=0.034608, prompt_tokens=300000, completion_tokens=412),
 )
 AZURE_GPT_6_2_SOL_TIERED_CACHE_READ_ABOVE_272K: Final = _azure_gpt_6_2_sol_case(
     AZURE_GPT_6_1_SOL_TIERED_CACHE_READ_ABOVE_272K,
     "azure-gpt-6.2-sol-tiered_cache_read_above_272k",
     ExactExpected(spend=0.602343, input_cost=0.594, output_cost=0.008343, prompt_tokens=300000, completion_tokens=412),
 )
+AZURE_GPT_6_3_ASTRA_TIERED_CACHE_READ_ABOVE_272K: Final = _azure_gpt_6_3_astra_case(
+    AZURE_GPT_6_1_SOL_TIERED_CACHE_READ_ABOVE_272K,
+    "azure-gpt-6.3-astra-tiered_cache_read_above_272k",
+    ExactExpected(spend=2.498608, input_cost=2.464, output_cost=0.034608, prompt_tokens=300000, completion_tokens=412),
+)
 AZURE_GPT_6_2_SOL_TIERED_AT_272K_BOUNDARY: Final = _azure_gpt_6_2_sol_case(
     AZURE_GPT_6_1_SOL_TIERED_AT_272K_BOUNDARY,
     "azure-gpt-6.2-sol-tiered_at_272k_boundary",
     ExactExpected(spend=0.739962, input_cost=0.7344, output_cost=0.005562, prompt_tokens=272000, completion_tokens=412),
+)
+AZURE_GPT_6_3_ASTRA_TIERED_AT_272K_BOUNDARY: Final = _azure_gpt_6_3_astra_case(
+    AZURE_GPT_6_1_SOL_TIERED_AT_272K_BOUNDARY,
+    "azure-gpt-6.3-astra-tiered_at_272k_boundary",
+    ExactExpected(spend=3.069472, input_cost=3.0464, output_cost=0.023072, prompt_tokens=272000, completion_tokens=412),
 )
 AZURE_GPT_6_2_SOL_MESSAGES_BRIDGED_JSON: Final = AZURE_GPT_6_2_SOL_INPUT_TEXT.model_copy(
     update={
@@ -6250,11 +6261,28 @@ AZURE_GPT_6_2_SOL_MESSAGES_BRIDGED_JSON: Final = AZURE_GPT_6_2_SOL_INPUT_TEXT.mo
         "request": AZURE_GPT_6_1_SOL_MESSAGES_BRIDGED_JSON.request,
     }
 )
+AZURE_GPT_6_3_ASTRA_MESSAGES_BRIDGED_JSON: Final = AZURE_GPT_6_3_ASTRA_INPUT_TEXT.model_copy(
+    update={
+        "name": "azure-gpt-6.3-astra-messages_bridged_json",
+        "endpoint": "/v1/messages",
+        "request": AZURE_GPT_6_1_SOL_MESSAGES_BRIDGED_JSON.request,
+    }
+)
 AZURE_GPT_6_2_SOL_MESSAGES_BRIDGED_STREAM: Final = _azure_messages_stream_case(
     AZURE_GPT_6_2_SOL_MESSAGES_BRIDGED_JSON, AZURE_GPT_6_2_SOL_STREAM, "azure-gpt-6.2-sol-messages_bridged_stream"
 )
+AZURE_GPT_6_3_ASTRA_MESSAGES_BRIDGED_STREAM: Final = _azure_messages_stream_case(
+    AZURE_GPT_6_3_ASTRA_MESSAGES_BRIDGED_JSON, AZURE_GPT_6_3_ASTRA_STREAM, "azure-gpt-6.3-astra-messages_bridged_stream"
+)
 _AZURE_GPT_6_2_SOL_RESPONSES_BASE: Final = _azure_responses_json_case(
     AZURE_GPT_6_2_SOL_INPUT_TEXT, "azure-gpt-6.2-sol-responses_json", "gpt-6.2-sol", None
+)
+_AZURE_GPT_6_3_ASTRA_RESPONSES_BASE: Final = _azure_responses_json_case(
+    AZURE_GPT_6_3_ASTRA_INPUT_TEXT,
+    "azure-gpt-6.3-astra-responses_json",
+    "gpt-6.3-astra",
+    None,
+    cache_write_ttl_details=True,
 )
 AZURE_GPT_6_2_SOL_RESPONSES_JSON: Final = _AZURE_GPT_6_2_SOL_RESPONSES_BASE.model_copy(
     update={
@@ -6268,12 +6296,32 @@ AZURE_GPT_6_2_SOL_RESPONSES_JSON: Final = _AZURE_GPT_6_2_SOL_RESPONSES_BASE.mode
         )
     }
 )
+AZURE_GPT_6_3_ASTRA_RESPONSES_JSON: Final = _AZURE_GPT_6_3_ASTRA_RESPONSES_BASE.model_copy(
+    update={
+        "response": cast(JsonResponse, _AZURE_GPT_6_3_ASTRA_RESPONSES_BASE.response).model_copy(
+            update={
+                "body": {
+                    **cast(JsonResponse, _AZURE_GPT_6_3_ASTRA_RESPONSES_BASE.response).body,
+                    "input_transformations": [],
+                }
+            }
+        )
+    }
+)
 AZURE_GPT_6_2_SOL_RESPONSES_STREAM: Final = _responses_stream_case(
     AZURE_GPT_6_2_SOL_RESPONSES_JSON,
     "azure-gpt-6.2-sol-responses_stream",
     "gpt-6.2-sol",
     14,
     include_content_filters=True,
+)
+AZURE_GPT_6_3_ASTRA_RESPONSES_STREAM: Final = _responses_stream_case(
+    AZURE_GPT_6_3_ASTRA_RESPONSES_JSON,
+    "azure-gpt-6.3-astra-responses_stream",
+    "gpt-6.3-astra",
+    14,
+    include_content_filters=True,
+    cache_write_ttl_details=True,
 )
 AZURE_GPT_6_1_TERRA_INPUT_TEXT: Final = _azure_gpt_6_1_terra_case(
     AZURE_GPT_6_1_SOL_INPUT_TEXT,
@@ -6389,6 +6437,12 @@ AZURE_GPT_6_2_SOL_TOOL_CALL: Final = _azure_gpt_6_tool_call_served_by_responses_
     "azure/gpt-6.2-sol",
     AZURE_GPT_6_2_SOL_RESPONSES_JSON.expected,
 )
+AZURE_GPT_6_3_ASTRA_TOOL_CALL: Final = _azure_gpt_6_tool_call_served_by_responses_api(
+    AZURE_GPT_6_3_ASTRA_RESPONSES_JSON,
+    "azure-gpt-6.3-astra-tool_call",
+    "azure/gpt-6.3-astra",
+    AZURE_GPT_6_3_ASTRA_RESPONSES_JSON.expected,
+)
 AZURE_GPT_6_1_TERRA_TOOL_CALL: Final = _azure_gpt_6_tool_call_served_by_responses_api(
     AZURE_GPT_6_1_TERRA_RESPONSES_JSON,
     "azure-gpt-6.1-terra-tool_call",
@@ -6400,6 +6454,7 @@ CASES: Final[tuple[CostTrackingTestCase, ...]] = (
     AZURE_GPT_6_1_TERRA_INPUT_TEXT,
     AZURE_GPT_6_1_TERRA_TOOL_CALL,
     AZURE_GPT_6_2_SOL_TOOL_CALL,
+    AZURE_GPT_6_3_ASTRA_TOOL_CALL,
     AZURE_GPT_6_1_TERRA_STREAM,
     AZURE_GPT_6_1_TERRA_REASONING,
     AZURE_GPT_6_1_TERRA_CACHE_READ,
@@ -6413,17 +6468,29 @@ CASES: Final[tuple[CostTrackingTestCase, ...]] = (
     AZURE_GPT_6_1_TERRA_RESPONSES_JSON,
     AZURE_GPT_6_1_TERRA_RESPONSES_STREAM,
     AZURE_GPT_6_2_SOL_INPUT_TEXT,
+    AZURE_GPT_6_3_ASTRA_INPUT_TEXT,
     AZURE_GPT_6_2_SOL_STREAM,
+    AZURE_GPT_6_3_ASTRA_STREAM,
     AZURE_GPT_6_2_SOL_REASONING,
+    AZURE_GPT_6_3_ASTRA_REASONING,
     AZURE_GPT_6_2_SOL_CACHE_READ,
+    AZURE_GPT_6_3_ASTRA_CACHE_READ,
     AZURE_GPT_6_2_SOL_CACHE_WRITE_5M,
+    AZURE_GPT_6_3_ASTRA_CACHE_WRITE_5M,
     AZURE_GPT_6_2_SOL_TIERED_INPUT_ABOVE_272K,
+    AZURE_GPT_6_3_ASTRA_TIERED_INPUT_ABOVE_272K,
     AZURE_GPT_6_2_SOL_TIERED_CACHE_READ_ABOVE_272K,
+    AZURE_GPT_6_3_ASTRA_TIERED_CACHE_READ_ABOVE_272K,
     AZURE_GPT_6_2_SOL_TIERED_AT_272K_BOUNDARY,
+    AZURE_GPT_6_3_ASTRA_TIERED_AT_272K_BOUNDARY,
     AZURE_GPT_6_2_SOL_MESSAGES_BRIDGED_JSON,
+    AZURE_GPT_6_3_ASTRA_MESSAGES_BRIDGED_JSON,
     AZURE_GPT_6_2_SOL_MESSAGES_BRIDGED_STREAM,
+    AZURE_GPT_6_3_ASTRA_MESSAGES_BRIDGED_STREAM,
     AZURE_GPT_6_2_SOL_RESPONSES_JSON,
+    AZURE_GPT_6_3_ASTRA_RESPONSES_JSON,
     AZURE_GPT_6_2_SOL_RESPONSES_STREAM,
+    AZURE_GPT_6_3_ASTRA_RESPONSES_STREAM,
     AZURE_GPT_6_SOL_MESSAGES_BRIDGED_JSON,
     AZURE_GPT_6_LUNA_MESSAGES_BRIDGED_JSON,
     AZURE_GPT_6_ASTRA_MESSAGES_BRIDGED_JSON,
@@ -6551,9 +6618,14 @@ PARITY: Final[tuple[StreamParityTestCase, ...]] = (
     StreamParityTestCase(plain=AZURE_GPT_6_ASTRA_INPUT_TEXT, streamed=AZURE_GPT_6_ASTRA_STREAM),
     StreamParityTestCase(plain=AZURE_GPT_6_1_SOL_INPUT_TEXT, streamed=AZURE_GPT_6_1_SOL_STREAM),
     StreamParityTestCase(plain=AZURE_GPT_6_2_SOL_INPUT_TEXT, streamed=AZURE_GPT_6_2_SOL_STREAM),
+    StreamParityTestCase(plain=AZURE_GPT_6_3_ASTRA_INPUT_TEXT, streamed=AZURE_GPT_6_3_ASTRA_STREAM),
     StreamParityTestCase(plain=AZURE_GPT_6_2_SOL_RESPONSES_JSON, streamed=AZURE_GPT_6_2_SOL_RESPONSES_STREAM),
+    StreamParityTestCase(plain=AZURE_GPT_6_3_ASTRA_RESPONSES_JSON, streamed=AZURE_GPT_6_3_ASTRA_RESPONSES_STREAM),
     StreamParityTestCase(
         plain=AZURE_GPT_6_2_SOL_MESSAGES_BRIDGED_JSON, streamed=AZURE_GPT_6_2_SOL_MESSAGES_BRIDGED_STREAM
+    ),
+    StreamParityTestCase(
+        plain=AZURE_GPT_6_3_ASTRA_MESSAGES_BRIDGED_JSON, streamed=AZURE_GPT_6_3_ASTRA_MESSAGES_BRIDGED_STREAM
     ),
     StreamParityTestCase(plain=AZURE_GPT_6_1_TERRA_INPUT_TEXT, streamed=AZURE_GPT_6_1_TERRA_STREAM),
     StreamParityTestCase(plain=AZURE_GPT_6_1_TERRA_RESPONSES_JSON, streamed=AZURE_GPT_6_1_TERRA_RESPONSES_STREAM),
@@ -6601,6 +6673,11 @@ BRIDGE_COST_PARITY: Final[tuple[BridgeCostParityTestCase, ...]] = (
         deployment=Deployment(model="azure/responses/gpt-6.2-sol"),
     ),
     *bridge_pairs(
+        (AZURE_GPT_6_3_ASTRA_RESPONSES_JSON,),
+        ("/v1/chat/completions",),
+        deployment=Deployment(model="azure/responses/gpt-6.3-astra"),
+    ),
+    *bridge_pairs(
         (AZURE_GPT_6_1_TERRA_RESPONSES_JSON,),
         ("/v1/chat/completions",),
         deployment=Deployment(model="azure/responses/gpt-6.1-terra"),
@@ -6608,7 +6685,9 @@ BRIDGE_COST_PARITY: Final[tuple[BridgeCostParityTestCase, ...]] = (
     BridgeCostParityTestCase(native=AZURE_GPT_6_1_TERRA_INPUT_TEXT, bridged=AZURE_GPT_6_1_TERRA_MESSAGES_BRIDGED_JSON),
     BridgeCostParityTestCase(native=AZURE_GPT_6_1_TERRA_STREAM, bridged=AZURE_GPT_6_1_TERRA_MESSAGES_BRIDGED_STREAM),
     BridgeCostParityTestCase(native=AZURE_GPT_6_2_SOL_INPUT_TEXT, bridged=AZURE_GPT_6_2_SOL_MESSAGES_BRIDGED_JSON),
+    BridgeCostParityTestCase(native=AZURE_GPT_6_3_ASTRA_INPUT_TEXT, bridged=AZURE_GPT_6_3_ASTRA_MESSAGES_BRIDGED_JSON),
     BridgeCostParityTestCase(native=AZURE_GPT_6_2_SOL_STREAM, bridged=AZURE_GPT_6_2_SOL_MESSAGES_BRIDGED_STREAM),
+    BridgeCostParityTestCase(native=AZURE_GPT_6_3_ASTRA_STREAM, bridged=AZURE_GPT_6_3_ASTRA_MESSAGES_BRIDGED_STREAM),
     *bridge_pairs(
         (AZURE_GPT_5_6_INPUT_TEXT, AZURE_GPT_5_6_CACHE_READ, AZURE_GPT_5_6_STREAM, AZURE_GPT_5_6_REASONING),
         ("/v1/messages",),

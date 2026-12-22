@@ -4121,6 +4121,43 @@ CLAUDE_OPUS_5_5_INPUT_TEXT: Final = CostTrackingTestCase(
         spend=0.0156, input_cost=0.00736, output_cost=0.00824, prompt_tokens=1840, completion_tokens=412
     ),
 )
+CLAUDE_OPUS_5_6_INPUT_TEXT: Final = CostTrackingTestCase(
+    name="claude-opus-5-6-input_text",
+    covers="quota_management.spend_tracking.cost_matrix.logs_cost",
+    model="claude-opus-5-6",
+    request={
+        "model": "$MODEL",
+        "messages": [{"role": "user", "content": "Say hello."}],
+        "stream": False,
+        "allowed_openai_params": [],
+    },
+    response=JsonResponse(
+        content_type="application/json",
+        body={
+            "id": "msg_$REQUEST_ID",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-5-6",
+            "content": [{"type": "text", "text": "Hello."}],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {
+                "input_tokens": 1840,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 412,
+                "output_tokens_details": {"thinking_tokens": 0},
+                "service_tier": "standard",
+                "inference_geo": "global",
+                "speed": "standard",
+            },
+        },
+    ),
+    expected=ExactExpected(
+        spend=0.01872, input_cost=0.008832, output_cost=0.009888, prompt_tokens=1840, completion_tokens=412
+    ),
+)
 
 
 CLAUDE_SONNET_5_5_INPUT_TEXT: Final = CostTrackingTestCase(
@@ -4180,6 +4217,65 @@ CLAUDE_SONNET_5_5_INPUT_TEXT: Final = CostTrackingTestCase(
     ),
     expected=ExactExpected(
         spend=0.01287, input_cost=0.006072, output_cost=0.006798, prompt_tokens=1840, completion_tokens=412
+    ),
+)
+CLAUDE_SONNET_5_6_INPUT_TEXT: Final = CostTrackingTestCase(
+    name="claude-sonnet-5-6-input_text",
+    covers="quota_management.spend_tracking.cost_matrix.logs_cost",
+    model="claude-sonnet-5-6",
+    request={
+        "model": "$MODEL",
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You are a deterministic pricing-harness assistant. Keep answers to a single short line.",
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "d5078ef4d4ba summarize the attached material in one line and name the city weather",
+                    }
+                ],
+            },
+        ],
+        "stream": False,
+        "allowed_openai_params": [],
+    },
+    response=JsonResponse(
+        content_type="application/json",
+        body={
+            "model": "claude-sonnet-5-6",
+            "id": "msg_$REQUEST_ID",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "scripted answer d5078ef4d4ba"}],
+            "container": None,
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "stop_details": None,
+            "usage": {
+                "input_tokens": 1840,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 412,
+                "output_tokens_details": {"thinking_tokens": 0},
+                "service_tier": "standard",
+                "inference_geo": "global",
+                "speed": "standard",
+            },
+            "diagnostics": None,
+        },
+    ),
+    expected=ExactExpected(
+        spend=0.01092, input_cost=0.005152, output_cost=0.005768, prompt_tokens=1840, completion_tokens=412
     ),
 )
 
@@ -4267,6 +4363,90 @@ CLAUDE_SONNET_5_5_STREAM: Final = CostTrackingTestCase(
         spend=0.01287, input_cost=0.006072, output_cost=0.006798, prompt_tokens=1840, completion_tokens=412
     ),
 )
+CLAUDE_SONNET_5_6_STREAM: Final = CostTrackingTestCase(
+    name="claude-sonnet-5-6-stream",
+    covers="quota_management.spend_tracking.scripted_wire.logs_cost",
+    model="claude-sonnet-5-6",
+    request={
+        "model": "$MODEL",
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You are a deterministic pricing-harness assistant. Keep answers to a single short line.",
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "a648e59362e1 summarize the attached material in one line and name the city weather",
+                    }
+                ],
+            },
+        ],
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "allowed_openai_params": [],
+    },
+    response=SseResponse(
+        content_type="text/event-stream",
+        frames=sse_frames(
+            {
+                "type": "message_start",
+                "message": {
+                    "model": "claude-sonnet-5-6",
+                    "id": "msg_$REQUEST_ID",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [],
+                    "container": None,
+                    "stop_reason": None,
+                    "stop_sequence": None,
+                    "stop_details": None,
+                    "usage": {
+                        "input_tokens": 1840,
+                        "cache_creation_input_tokens": 0,
+                        "cache_read_input_tokens": 0,
+                        "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                        "output_tokens": 1,
+                        "service_tier": "standard",
+                        "inference_geo": "global",
+                        "speed": "standard",
+                    },
+                    "diagnostics": None,
+                },
+            },
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "ping"},
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "scripted answer a648e59362e1"},
+            },
+            {"type": "content_block_stop", "index": 0},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn", "stop_sequence": None, "stop_details": None, "container": None},
+                "usage": {
+                    "input_tokens": 1840,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "output_tokens": 412,
+                    "output_tokens_details": {"thinking_tokens": 0},
+                },
+            },
+            {"type": "message_stop"},
+        ),
+    ),
+    expected=ExactExpected(
+        spend=0.01092, input_cost=0.005152, output_cost=0.005768, prompt_tokens=1840, completion_tokens=412
+    ),
+)
 
 CLAUDE_SONNET_5_5_CACHE_READ: Final = CostTrackingTestCase(
     name="claude-sonnet-5-5-cache_read",
@@ -4326,6 +4506,66 @@ CLAUDE_SONNET_5_5_CACHE_READ: Final = CostTrackingTestCase(
     ),
     expected=ExactExpected(
         spend=0.01243704, input_cost=0.00616704, output_cost=0.00627, prompt_tokens=12928, completion_tokens=380
+    ),
+)
+CLAUDE_SONNET_5_6_CACHE_READ: Final = CostTrackingTestCase(
+    name="claude-sonnet-5-6-cache_read",
+    covers="quota_management.spend_tracking.cost_matrix.logs_cost",
+    model="claude-sonnet-5-6",
+    request={
+        "model": "$MODEL",
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You are a deterministic pricing-harness assistant. Keep answers to a single short line.",
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "d07bcc773205 summarize the attached material in one line and name the city weather",
+                    }
+                ],
+            },
+        ],
+        "stream": False,
+        "allowed_openai_params": [],
+    },
+    response=JsonResponse(
+        content_type="application/json",
+        body={
+            "model": "claude-sonnet-5-6",
+            "id": "msg_$REQUEST_ID",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "scripted answer d07bcc773205"}],
+            "container": None,
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "stop_details": None,
+            "usage": {
+                "input_tokens": 640,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 12288,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 380,
+                "output_tokens_details": {"thinking_tokens": 0},
+                "service_tier": "standard",
+                "inference_geo": "global",
+                "speed": "standard",
+            },
+            "diagnostics": None,
+        },
+    ),
+    expected=ExactExpected(
+        spend=0.00883232, input_cost=0.00351232, output_cost=0.00532, prompt_tokens=12928, completion_tokens=380
     ),
 )
 
@@ -4388,6 +4628,65 @@ CLAUDE_SONNET_5_5_CACHE_WRITE_5M: Final = CostTrackingTestCase(
         spend=0.0454806, input_cost=0.0397056, output_cost=0.005775, prompt_tokens=9728, completion_tokens=350
     ),
 )
+CLAUDE_SONNET_5_6_CACHE_WRITE_5M: Final = CostTrackingTestCase(
+    name="claude-sonnet-5-6-cache_write_5m",
+    covers="quota_management.spend_tracking.cost_matrix.logs_cost",
+    model="claude-sonnet-5-6",
+    request={
+        "model": "$MODEL",
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You are a deterministic pricing-harness assistant. Keep answers to a single short line.",
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "f163bea2f9c0 summarize the attached material in one line and name the city weather",
+                    }
+                ],
+            },
+        ],
+        "stream": False,
+        "allowed_openai_params": [],
+    },
+    response=JsonResponse(
+        content_type="application/json",
+        body={
+            "model": "claude-sonnet-5-6",
+            "id": "msg_$REQUEST_ID",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "scripted answer f163bea2f9c0"}],
+            "container": None,
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "stop_details": None,
+            "usage": {
+                "input_tokens": 512,
+                "cache_creation_input_tokens": 9216,
+                "cache_read_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 9216, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 350,
+                "output_tokens_details": {"thinking_tokens": 0},
+                "service_tier": "standard",
+                "inference_geo": "global",
+            },
+            "diagnostics": None,
+        },
+    ),
+    expected=ExactExpected(
+        spend=0.0385896, input_cost=0.0336896, output_cost=0.0049, prompt_tokens=9728, completion_tokens=350
+    ),
+)
 
 CLAUDE_SONNET_5_5_CACHE_WRITE_1H: Final = CostTrackingTestCase(
     name="claude-sonnet-5-5-cache_write_1h",
@@ -4448,6 +4747,65 @@ CLAUDE_SONNET_5_5_CACHE_WRITE_1H: Final = CostTrackingTestCase(
         spend=0.0682902, input_cost=0.0625152, output_cost=0.005775, prompt_tokens=9728, completion_tokens=350
     ),
 )
+CLAUDE_SONNET_5_6_CACHE_WRITE_1H: Final = CostTrackingTestCase(
+    name="claude-sonnet-5-6-cache_write_1h",
+    covers="quota_management.spend_tracking.cost_matrix.logs_cost",
+    model="claude-sonnet-5-6",
+    request={
+        "model": "$MODEL",
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You are a deterministic pricing-harness assistant. Keep answers to a single short line.",
+                        "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "c42d91d3c8cb summarize the attached material in one line and name the city weather",
+                    }
+                ],
+            },
+        ],
+        "stream": False,
+        "allowed_openai_params": [],
+    },
+    response=JsonResponse(
+        content_type="application/json",
+        body={
+            "model": "claude-sonnet-5-6",
+            "id": "msg_$REQUEST_ID",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "scripted answer c42d91d3c8cb"}],
+            "container": None,
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "stop_details": None,
+            "usage": {
+                "input_tokens": 512,
+                "cache_creation_input_tokens": 9216,
+                "cache_read_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 9216},
+                "output_tokens": 350,
+                "output_tokens_details": {"thinking_tokens": 0},
+                "service_tier": "standard",
+                "inference_geo": "global",
+            },
+            "diagnostics": None,
+        },
+    ),
+    expected=ExactExpected(
+        spend=0.0579432, input_cost=0.0530432, output_cost=0.0049, prompt_tokens=9728, completion_tokens=350
+    ),
+)
 
 CLAUDE_SONNET_5_5_MESSAGES_INPUT_TEXT: Final = CostTrackingTestCase(
     name="claude-sonnet-5-5-messages_input_text",
@@ -4489,6 +4847,46 @@ CLAUDE_SONNET_5_5_MESSAGES_INPUT_TEXT: Final = CostTrackingTestCase(
         spend=0.01287, input_cost=0.006072, output_cost=0.006798, prompt_tokens=1840, completion_tokens=412
     ),
 )
+CLAUDE_SONNET_5_6_MESSAGES_INPUT_TEXT: Final = CostTrackingTestCase(
+    name="claude-sonnet-5-6-messages_input_text",
+    covers="quota_management.spend_tracking.cost_matrix.logs_cost",
+    model="claude-sonnet-5-6",
+    endpoint="/v1/messages",
+    request={
+        "model": "$MODEL",
+        "max_tokens": 412,
+        "messages": [{"role": "user", "content": "summarize the attached material in one line"}],
+    },
+    response=JsonResponse(
+        content_type="application/json",
+        body={
+            "model": "claude-sonnet-5-6",
+            "id": "msg_$REQUEST_ID",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "scripted response"}],
+            "container": None,
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "stop_details": None,
+            "usage": {
+                "input_tokens": 1840,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 412,
+                "output_tokens_details": {"thinking_tokens": 0},
+                "service_tier": "standard",
+                "inference_geo": "global",
+                "speed": "standard",
+            },
+            "diagnostics": None,
+        },
+    ),
+    expected=ExactExpected(
+        spend=0.01092, input_cost=0.005152, output_cost=0.005768, prompt_tokens=1840, completion_tokens=412
+    ),
+)
 
 
 CLAUDE_SONNET_5_5_MESSAGES_STREAM: Final = CostTrackingTestCase(
@@ -4521,6 +4919,38 @@ CLAUDE_SONNET_5_5_MESSAGES_STREAM: Final = CostTrackingTestCase(
     ),
     expected=ExactExpected(
         spend=0.01287, input_cost=0.006072, output_cost=0.006798, prompt_tokens=1840, completion_tokens=412
+    ),
+)
+CLAUDE_SONNET_5_6_MESSAGES_STREAM: Final = CostTrackingTestCase(
+    name="claude-sonnet-5-6-messages_stream",
+    covers="quota_management.spend_tracking.scripted_wire.logs_cost",
+    model="claude-sonnet-5-6",
+    endpoint="/v1/messages",
+    request={
+        "model": "$MODEL",
+        "max_tokens": 412,
+        "messages": [{"role": "user", "content": "summarize the attached material in one line"}],
+        "stream": True,
+    },
+    response=SseResponse(
+        content_type="text/event-stream",
+        frames=(
+            'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-sonnet-5-6","id":"msg_$REQUEST_ID","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":1840,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":1,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}}',
+            'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}',
+            'event: ping\ndata: {"type":"ping"}',
+            'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}}',
+            'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_$REQUEST_ID"}}',
+            'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}',
+            'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}',
+            'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"scripted "}}',
+            'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"response"}}',
+            'event: content_block_stop\ndata: {"type":"content_block_stop","index":1}',
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":1840,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":412,"output_tokens_details":{"thinking_tokens":0}}}',
+            'event: message_stop\ndata: {"type":"message_stop"}',
+        ),
+    ),
+    expected=ExactExpected(
+        spend=0.01092, input_cost=0.005152, output_cost=0.005768, prompt_tokens=1840, completion_tokens=412
     ),
 )
 CLAUDE_HAIKU_5_5_INPUT_TEXT: Final = CostTrackingTestCase(
@@ -6162,6 +6592,90 @@ CLAUDE_OPUS_5_5_STREAM: Final = CostTrackingTestCase(
         spend=0.0156, input_cost=0.00736, output_cost=0.00824, prompt_tokens=1840, completion_tokens=412
     ),
 )
+CLAUDE_OPUS_5_6_STREAM: Final = CostTrackingTestCase(
+    name="claude-opus-5-6-stream",
+    covers="quota_management.spend_tracking.scripted_wire.logs_cost",
+    model="claude-opus-5-6",
+    request={
+        "model": "$MODEL",
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You are a deterministic pricing-harness assistant. Keep answers to a single short line.",
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "9d9d47a4b07a summarize the attached material in one line and name the city weather",
+                    }
+                ],
+            },
+        ],
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "allowed_openai_params": [],
+    },
+    response=SseResponse(
+        content_type="text/event-stream",
+        frames=sse_frames(
+            {
+                "type": "message_start",
+                "message": {
+                    "model": "claude-opus-5-6",
+                    "id": "msg_$REQUEST_ID",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [],
+                    "container": None,
+                    "stop_reason": None,
+                    "stop_sequence": None,
+                    "stop_details": None,
+                    "usage": {
+                        "input_tokens": 1840,
+                        "cache_creation_input_tokens": 0,
+                        "cache_read_input_tokens": 0,
+                        "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                        "output_tokens": 1,
+                        "service_tier": "standard",
+                        "inference_geo": "global",
+                        "speed": "standard",
+                    },
+                    "diagnostics": None,
+                },
+            },
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "ping"},
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "scripted answer 9d9d47a4b07a"},
+            },
+            {"type": "content_block_stop", "index": 0},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn", "stop_sequence": None, "stop_details": None, "container": None},
+                "usage": {
+                    "input_tokens": 1840,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "output_tokens": 412,
+                    "output_tokens_details": {"thinking_tokens": 0},
+                },
+            },
+            {"type": "message_stop"},
+        ),
+    ),
+    expected=ExactExpected(
+        spend=0.01872, input_cost=0.008832, output_cost=0.009888, prompt_tokens=1840, completion_tokens=412
+    ),
+)
 
 CLAUDE_OPUS_5_5_CACHE_READ: Final = CostTrackingTestCase(
     name="claude-opus-5-5-cache_read",
@@ -6221,6 +6735,66 @@ CLAUDE_OPUS_5_5_CACHE_READ: Final = CostTrackingTestCase(
     ),
     expected=ExactExpected(
         spend=0.0126176, input_cost=0.0050176, output_cost=0.0076, prompt_tokens=12928, completion_tokens=380
+    ),
+)
+CLAUDE_OPUS_5_6_CACHE_READ: Final = CostTrackingTestCase(
+    name="claude-opus-5-6-cache_read",
+    covers="quota_management.spend_tracking.cost_matrix.logs_cost",
+    model="claude-opus-5-6",
+    request={
+        "model": "$MODEL",
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You are a deterministic pricing-harness assistant. Keep answers to a single short line.",
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "6c9f4bd8c5cb summarize the attached material in one line and name the city weather",
+                    }
+                ],
+            },
+        ],
+        "stream": False,
+        "allowed_openai_params": [],
+    },
+    response=JsonResponse(
+        content_type="application/json",
+        body={
+            "model": "claude-opus-5-6",
+            "id": "msg_$REQUEST_ID",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "scripted answer 6c9f4bd8c5cb"}],
+            "container": None,
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "stop_details": None,
+            "usage": {
+                "input_tokens": 640,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 12288,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 380,
+                "output_tokens_details": {"thinking_tokens": 0},
+                "service_tier": "standard",
+                "inference_geo": "global",
+                "speed": "standard",
+            },
+            "diagnostics": None,
+        },
+    ),
+    expected=ExactExpected(
+        spend=0.01514112, input_cost=0.00602112, output_cost=0.00912, prompt_tokens=12928, completion_tokens=380
     ),
 )
 
@@ -6283,6 +6857,65 @@ CLAUDE_OPUS_5_5_CACHE_WRITE_5M: Final = CostTrackingTestCase(
         spend=0.055128, input_cost=0.048128, output_cost=0.007, prompt_tokens=9728, completion_tokens=350
     ),
 )
+CLAUDE_OPUS_5_6_CACHE_WRITE_5M: Final = CostTrackingTestCase(
+    name="claude-opus-5-6-cache_write_5m",
+    covers="quota_management.spend_tracking.cost_matrix.logs_cost",
+    model="claude-opus-5-6",
+    request={
+        "model": "$MODEL",
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You are a deterministic pricing-harness assistant. Keep answers to a single short line.",
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "e0df66e44e28 summarize the attached material in one line and name the city weather",
+                    }
+                ],
+            },
+        ],
+        "stream": False,
+        "allowed_openai_params": [],
+    },
+    response=JsonResponse(
+        content_type="application/json",
+        body={
+            "model": "claude-opus-5-6",
+            "id": "msg_$REQUEST_ID",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "scripted answer e0df66e44e28"}],
+            "container": None,
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "stop_details": None,
+            "usage": {
+                "input_tokens": 512,
+                "cache_creation_input_tokens": 9216,
+                "cache_read_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 9216, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 350,
+                "output_tokens_details": {"thinking_tokens": 0},
+                "service_tier": "standard",
+                "inference_geo": "global",
+            },
+            "diagnostics": None,
+        },
+    ),
+    expected=ExactExpected(
+        spend=0.0661536, input_cost=0.0577536, output_cost=0.0084, prompt_tokens=9728, completion_tokens=350
+    ),
+)
 
 CLAUDE_OPUS_5_5_CACHE_WRITE_1H: Final = CostTrackingTestCase(
     name="claude-opus-5-5-cache_write_1h",
@@ -6343,6 +6976,65 @@ CLAUDE_OPUS_5_5_CACHE_WRITE_1H: Final = CostTrackingTestCase(
         spend=0.082776, input_cost=0.075776, output_cost=0.007, prompt_tokens=9728, completion_tokens=350
     ),
 )
+CLAUDE_OPUS_5_6_CACHE_WRITE_1H: Final = CostTrackingTestCase(
+    name="claude-opus-5-6-cache_write_1h",
+    covers="quota_management.spend_tracking.cost_matrix.logs_cost",
+    model="claude-opus-5-6",
+    request={
+        "model": "$MODEL",
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You are a deterministic pricing-harness assistant. Keep answers to a single short line.",
+                        "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "458ab0cbfb35 summarize the attached material in one line and name the city weather",
+                    }
+                ],
+            },
+        ],
+        "stream": False,
+        "allowed_openai_params": [],
+    },
+    response=JsonResponse(
+        content_type="application/json",
+        body={
+            "model": "claude-opus-5-6",
+            "id": "msg_$REQUEST_ID",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "scripted answer 458ab0cbfb35"}],
+            "container": None,
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "stop_details": None,
+            "usage": {
+                "input_tokens": 512,
+                "cache_creation_input_tokens": 9216,
+                "cache_read_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 9216},
+                "output_tokens": 350,
+                "output_tokens_details": {"thinking_tokens": 0},
+                "service_tier": "standard",
+                "inference_geo": "global",
+            },
+            "diagnostics": None,
+        },
+    ),
+    expected=ExactExpected(
+        spend=0.0993312, input_cost=0.0909312, output_cost=0.0084, prompt_tokens=9728, completion_tokens=350
+    ),
+)
 
 CLAUDE_OPUS_5_5_MESSAGES_INPUT_TEXT: Final = CostTrackingTestCase(
     name="claude-opus-5-5-messages_input_text",
@@ -6384,6 +7076,46 @@ CLAUDE_OPUS_5_5_MESSAGES_INPUT_TEXT: Final = CostTrackingTestCase(
         spend=0.0156, input_cost=0.00736, output_cost=0.00824, prompt_tokens=1840, completion_tokens=412
     ),
 )
+CLAUDE_OPUS_5_6_MESSAGES_INPUT_TEXT: Final = CostTrackingTestCase(
+    name="claude-opus-5-6-messages_input_text",
+    covers="quota_management.spend_tracking.cost_matrix.logs_cost",
+    model="claude-opus-5-6",
+    endpoint="/v1/messages",
+    request={
+        "model": "$MODEL",
+        "max_tokens": 412,
+        "messages": [{"role": "user", "content": "summarize the attached material in one line"}],
+    },
+    response=JsonResponse(
+        content_type="application/json",
+        body={
+            "model": "claude-opus-5-6",
+            "id": "msg_$REQUEST_ID",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "scripted response"}],
+            "container": None,
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "stop_details": None,
+            "usage": {
+                "input_tokens": 1840,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 412,
+                "output_tokens_details": {"thinking_tokens": 0},
+                "service_tier": "standard",
+                "inference_geo": "global",
+                "speed": "standard",
+            },
+            "diagnostics": None,
+        },
+    ),
+    expected=ExactExpected(
+        spend=0.01872, input_cost=0.008832, output_cost=0.009888, prompt_tokens=1840, completion_tokens=412
+    ),
+)
 
 
 CLAUDE_OPUS_5_5_MESSAGES_STREAM: Final = CostTrackingTestCase(
@@ -6416,6 +7148,38 @@ CLAUDE_OPUS_5_5_MESSAGES_STREAM: Final = CostTrackingTestCase(
     ),
     expected=ExactExpected(
         spend=0.0156, input_cost=0.00736, output_cost=0.00824, prompt_tokens=1840, completion_tokens=412
+    ),
+)
+CLAUDE_OPUS_5_6_MESSAGES_STREAM: Final = CostTrackingTestCase(
+    name="claude-opus-5-6-messages_stream",
+    covers="quota_management.spend_tracking.scripted_wire.logs_cost",
+    model="claude-opus-5-6",
+    endpoint="/v1/messages",
+    request={
+        "model": "$MODEL",
+        "max_tokens": 412,
+        "messages": [{"role": "user", "content": "summarize the attached material in one line"}],
+        "stream": True,
+    },
+    response=SseResponse(
+        content_type="text/event-stream",
+        frames=(
+            'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-opus-5-6","id":"msg_$REQUEST_ID","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":1840,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":1,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}}',
+            'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}',
+            'event: ping\ndata: {"type":"ping"}',
+            'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}}',
+            'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_$REQUEST_ID"}}',
+            'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}',
+            'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}',
+            'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"scripted "}}',
+            'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"response"}}',
+            'event: content_block_stop\ndata: {"type":"content_block_stop","index":1}',
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":1840,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":412,"output_tokens_details":{"thinking_tokens":0}}}',
+            'event: message_stop\ndata: {"type":"message_stop"}',
+        ),
+    ),
+    expected=ExactExpected(
+        spend=0.01872, input_cost=0.008832, output_cost=0.009888, prompt_tokens=1840, completion_tokens=412
     ),
 )
 CLAUDE_SONNET_5_5_TOOL_CALL: Final = CostTrackingTestCase(
@@ -6503,6 +7267,91 @@ CLAUDE_SONNET_5_5_TOOL_CALL: Final = CostTrackingTestCase(
         spend=0.01287, input_cost=0.006072, output_cost=0.006798, prompt_tokens=1840, completion_tokens=412
     ),
 )
+CLAUDE_SONNET_5_6_TOOL_CALL: Final = CostTrackingTestCase(
+    name="claude-sonnet-5-6-tool_call",
+    covers="quota_management.spend_tracking.cost_matrix.logs_cost",
+    model="claude-sonnet-5-6",
+    request={
+        "model": "$MODEL",
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You are a deterministic pricing-harness assistant. Keep answers to a single short line.",
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "545ca20285d9 summarize the attached material in one line and name the city weather",
+                    }
+                ],
+            },
+        ],
+        "stream": False,
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get the current weather and a short forecast for a city.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "city": {"type": "string", "description": "City name"},
+                            "days": {"type": "integer", "description": "Forecast horizon in days"},
+                            "units": {"type": "string", "enum": ["metric", "imperial"]},
+                        },
+                        "required": ["city"],
+                    },
+                },
+            }
+        ],
+        "tool_choice": "auto",
+        "allowed_openai_params": ["tool_choice"],
+    },
+    response=JsonResponse(
+        content_type="application/json",
+        body={
+            "model": "claude-sonnet-5-6",
+            "id": "msg_$REQUEST_ID",
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "toolu_$REQUEST_ID",
+                    "name": "get_weather",
+                    "input": {"city": "Berlin", "days": 7, "units": "metric"},
+                    "caller": {"type": "direct"},
+                }
+            ],
+            "container": None,
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "stop_details": None,
+            "usage": {
+                "input_tokens": 1840,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 412,
+                "output_tokens_details": {"thinking_tokens": 0},
+                "service_tier": "standard",
+                "inference_geo": "global",
+            },
+            "diagnostics": None,
+        },
+    ),
+    expected=ExactExpected(
+        spend=0.01092, input_cost=0.005152, output_cost=0.005768, prompt_tokens=1840, completion_tokens=412
+    ),
+)
 
 CLAUDE_SONNET_5_5_THINKING: Final = CostTrackingTestCase(
     name="claude-sonnet-5-5-thinking",
@@ -6562,6 +7411,66 @@ CLAUDE_SONNET_5_5_THINKING: Final = CostTrackingTestCase(
     ),
     expected=ExactExpected(
         spend=0.01089, input_cost=0.004092, output_cost=0.006798, prompt_tokens=1240, completion_tokens=412
+    ),
+)
+CLAUDE_SONNET_5_6_THINKING: Final = CostTrackingTestCase(
+    name="claude-sonnet-5-6-thinking",
+    covers="quota_management.spend_tracking.cost_matrix.logs_cost",
+    model="claude-sonnet-5-6",
+    request={
+        "model": "$MODEL",
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You are a deterministic pricing-harness assistant. Keep answers to a single short line.",
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "87d4acad824b summarize the attached material in one line and name the city weather",
+                    }
+                ],
+            },
+        ],
+        "stream": False,
+        "reasoning_effort": "medium",
+        "allowed_openai_params": ["reasoning_effort"],
+    },
+    response=JsonResponse(
+        content_type="application/json",
+        body={
+            "model": "claude-sonnet-5-6",
+            "id": "msg_$REQUEST_ID",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "scripted answer 87d4acad824b"}],
+            "container": None,
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "stop_details": None,
+            "usage": {
+                "input_tokens": 1240,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 412,
+                "output_tokens_details": {"thinking_tokens": 0},
+                "service_tier": "standard",
+                "inference_geo": "global",
+                "speed": "standard",
+            },
+            "diagnostics": None,
+        },
+    ),
+    expected=ExactExpected(
+        spend=0.00924, input_cost=0.003472, output_cost=0.005768, prompt_tokens=1240, completion_tokens=412
     ),
 )
 
@@ -7251,6 +8160,91 @@ CLAUDE_OPUS_5_5_TOOL_CALL: Final = CostTrackingTestCase(
         spend=0.0156, input_cost=0.00736, output_cost=0.00824, prompt_tokens=1840, completion_tokens=412
     ),
 )
+CLAUDE_OPUS_5_6_TOOL_CALL: Final = CostTrackingTestCase(
+    name="claude-opus-5-6-tool_call",
+    covers="quota_management.spend_tracking.cost_matrix.logs_cost",
+    model="claude-opus-5-6",
+    request={
+        "model": "$MODEL",
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You are a deterministic pricing-harness assistant. Keep answers to a single short line.",
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "31f57d0ee701 summarize the attached material in one line and name the city weather",
+                    }
+                ],
+            },
+        ],
+        "stream": False,
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get the current weather and a short forecast for a city.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "city": {"type": "string", "description": "City name"},
+                            "days": {"type": "integer", "description": "Forecast horizon in days"},
+                            "units": {"type": "string", "enum": ["metric", "imperial"]},
+                        },
+                        "required": ["city"],
+                    },
+                },
+            }
+        ],
+        "tool_choice": "auto",
+        "allowed_openai_params": ["tool_choice"],
+    },
+    response=JsonResponse(
+        content_type="application/json",
+        body={
+            "model": "claude-opus-5-6",
+            "id": "msg_$REQUEST_ID",
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "toolu_$REQUEST_ID",
+                    "name": "get_weather",
+                    "input": {"city": "Berlin", "days": 7, "units": "metric"},
+                    "caller": {"type": "direct"},
+                }
+            ],
+            "container": None,
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "stop_details": None,
+            "usage": {
+                "input_tokens": 1840,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 412,
+                "output_tokens_details": {"thinking_tokens": 0},
+                "service_tier": "standard",
+                "inference_geo": "global",
+            },
+            "diagnostics": None,
+        },
+    ),
+    expected=ExactExpected(
+        spend=0.01872, input_cost=0.008832, output_cost=0.009888, prompt_tokens=1840, completion_tokens=412
+    ),
+)
 
 CLAUDE_OPUS_5_5_THINKING: Final = CostTrackingTestCase(
     name="claude-opus-5-5-thinking",
@@ -7317,6 +8311,73 @@ CLAUDE_OPUS_5_5_THINKING: Final = CostTrackingTestCase(
     ),
     expected=ExactExpected(
         spend=0.08576, input_cost=0.00496, output_cost=0.0808, prompt_tokens=1240, completion_tokens=4040
+    ),
+)
+CLAUDE_OPUS_5_6_THINKING: Final = CostTrackingTestCase(
+    name="claude-opus-5-6-thinking",
+    covers="quota_management.spend_tracking.cost_matrix.logs_cost",
+    model="claude-opus-5-6",
+    request={
+        "model": "$MODEL",
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You are a deterministic pricing-harness assistant. Keep answers to a single short line.",
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "d4af5bf007f7 summarize the attached material in one line and name the city weather",
+                    }
+                ],
+            },
+        ],
+        "stream": False,
+        "reasoning_effort": "medium",
+        "allowed_openai_params": ["reasoning_effort"],
+    },
+    response=JsonResponse(
+        content_type="application/json",
+        body={
+            "model": "claude-opus-5-6",
+            "id": "msg_$REQUEST_ID",
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "thinking",
+                    "thinking": "",
+                    "signature": "CAQS1gQKEAgSGAI4AUIIdGhpbmtpbmcSDOsCmv80YWY0IrUDvBoMog2",
+                },
+                {"type": "text", "text": "scripted answer d4af5bf007f7"},
+            ],
+            "container": None,
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "stop_details": None,
+            "usage": {
+                "input_tokens": 1240,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 4040,
+                "output_tokens_details": {"thinking_tokens": 3480},
+                "service_tier": "standard",
+                "inference_geo": "global",
+                "speed": "standard",
+            },
+            "diagnostics": None,
+        },
+    ),
+    expected=ExactExpected(
+        spend=0.102912, input_cost=0.005952, output_cost=0.09696, prompt_tokens=1240, completion_tokens=4040
     ),
 )
 
@@ -7415,6 +8476,13 @@ CLAUDE_SONNET_5_5_RESPONSES_BRIDGED_JSON: Final = CLAUDE_SONNET_5_5_MESSAGES_INP
         "request": {"model": "$MODEL", "input": "summarize the attached material in one line"},
     }
 )
+CLAUDE_SONNET_5_6_RESPONSES_BRIDGED_JSON: Final = CLAUDE_SONNET_5_6_MESSAGES_INPUT_TEXT.model_copy(
+    update={
+        "name": "claude-sonnet-5-6-responses_bridged_json",
+        "endpoint": "/v1/responses",
+        "request": {"model": "$MODEL", "input": "summarize the attached material in one line"},
+    }
+)
 
 CLAUDE_HAIKU_5_5_RESPONSES_BRIDGED_JSON: Final = CLAUDE_HAIKU_5_5_MESSAGES_INPUT_TEXT.model_copy(
     update={
@@ -7455,6 +8523,13 @@ CLAUDE_OPUS_5_5_RESPONSES_BRIDGED_JSON: Final = CLAUDE_OPUS_5_5_MESSAGES_INPUT_T
         "request": {"model": "$MODEL", "input": "summarize the attached material in one line"},
     }
 )
+CLAUDE_OPUS_5_6_RESPONSES_BRIDGED_JSON: Final = CLAUDE_OPUS_5_6_MESSAGES_INPUT_TEXT.model_copy(
+    update={
+        "name": "claude-opus-5-6-responses_bridged_json",
+        "endpoint": "/v1/responses",
+        "request": {"model": "$MODEL", "input": "summarize the attached material in one line"},
+    }
+)
 
 
 def _responses_bridged_stream_case(
@@ -7490,10 +8565,20 @@ CLAUDE_OPUS_5_5_RESPONSES_BRIDGED_STREAM: Final = _responses_bridged_stream_case
     CLAUDE_OPUS_5_5_MESSAGES_STREAM,
     "claude-opus-5-5-responses_bridged_stream",
 )
+CLAUDE_OPUS_5_6_RESPONSES_BRIDGED_STREAM: Final = _responses_bridged_stream_case(
+    CLAUDE_OPUS_5_6_RESPONSES_BRIDGED_JSON,
+    CLAUDE_OPUS_5_6_MESSAGES_STREAM,
+    "claude-opus-5-6-responses_bridged_stream",
+)
 CLAUDE_SONNET_5_5_RESPONSES_BRIDGED_STREAM: Final = _responses_bridged_stream_case(
     CLAUDE_SONNET_5_5_RESPONSES_BRIDGED_JSON,
     CLAUDE_SONNET_5_5_MESSAGES_STREAM,
     "claude-sonnet-5-5-responses_bridged_stream",
+)
+CLAUDE_SONNET_5_6_RESPONSES_BRIDGED_STREAM: Final = _responses_bridged_stream_case(
+    CLAUDE_SONNET_5_6_RESPONSES_BRIDGED_JSON,
+    CLAUDE_SONNET_5_6_MESSAGES_STREAM,
+    "claude-sonnet-5-6-responses_bridged_stream",
 )
 
 CLAUDE_HAIKU_5_5_TIERED_INPUT_ABOVE_100K: Final = with_usage(
@@ -7735,6 +8820,27 @@ CLAUDE_SONNET_5_5_PROMPT_CACHE_WRITE_5M: Final = _with_real_usage(
         cache_creation_cost=0.022699875,
     ),
 )
+CLAUDE_SONNET_5_6_PROMPT_CACHE_WRITE_5M: Final = _with_real_usage(
+    CLAUDE_SONNET_5_6_CACHE_WRITE_5M,
+    "prompt_cache_write_5m",
+    _PROMPT_CACHE_5M_REQUEST,
+    {
+        "input_tokens": 13,
+        "cache_creation_input_tokens": 5503,
+        "cache_read_input_tokens": 0,
+        "cache_creation": {"ephemeral_5m_input_tokens": 5503, "ephemeral_1h_input_tokens": 0},
+        "output_tokens": 5,
+        "output_tokens_details": {"thinking_tokens": 0},
+    },
+    ExactExpected(
+        spend=0.0193669,
+        input_cost=0.0192969,
+        output_cost=7e-05,
+        prompt_tokens=5516,
+        completion_tokens=5,
+        cache_creation_cost=0.0192605,
+    ),
+)
 CLAUDE_SONNET_5_5_PROMPT_CACHE_READ: Final = _with_real_usage(
     CLAUDE_SONNET_5_5_CACHE_READ,
     "prompt_cache_read",
@@ -7754,6 +8860,27 @@ CLAUDE_SONNET_5_5_PROMPT_CACHE_READ: Final = _with_real_usage(
         prompt_tokens=5516,
         completion_tokens=5,
         cache_read_cost=0.00181599,
+    ),
+)
+CLAUDE_SONNET_5_6_PROMPT_CACHE_READ: Final = _with_real_usage(
+    CLAUDE_SONNET_5_6_CACHE_READ,
+    "prompt_cache_read",
+    _PROMPT_CACHE_5M_REQUEST,
+    {
+        "input_tokens": 13,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 5503,
+        "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+        "output_tokens": 5,
+        "output_tokens_details": {"thinking_tokens": 0},
+    },
+    ExactExpected(
+        spend=0.00087682,
+        input_cost=0.00080682,
+        output_cost=7e-05,
+        prompt_tokens=5516,
+        completion_tokens=5,
+        cache_read_cost=0.00077042,
     ),
 )
 CLAUDE_SONNET_5_5_PROMPT_CACHE_WRITE_1H: Final = _with_real_usage(
@@ -7777,6 +8904,27 @@ CLAUDE_SONNET_5_5_PROMPT_CACHE_WRITE_1H: Final = _with_real_usage(
         cache_creation_cost=0.0406758,
     ),
 )
+CLAUDE_SONNET_5_6_PROMPT_CACHE_WRITE_1H: Final = _with_real_usage(
+    CLAUDE_SONNET_5_6_CACHE_WRITE_1H,
+    "prompt_cache_write_1h",
+    _PROMPT_CACHE_1H_REQUEST,
+    {
+        "input_tokens": 13,
+        "cache_creation_input_tokens": 6163,
+        "cache_read_input_tokens": 0,
+        "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 6163},
+        "output_tokens": 5,
+        "output_tokens_details": {"thinking_tokens": 0},
+    },
+    ExactExpected(
+        spend=0.0346192,
+        input_cost=0.0345492,
+        output_cost=7e-05,
+        prompt_tokens=6176,
+        completion_tokens=5,
+        cache_creation_cost=0.0345128,
+    ),
+)
 CLAUDE_OPUS_5_5_PROMPT_CACHE_WRITE_5M: Final = _with_real_usage(
     CLAUDE_OPUS_5_5_CACHE_WRITE_5M,
     "prompt_cache_write_5m",
@@ -7796,6 +8944,27 @@ CLAUDE_OPUS_5_5_PROMPT_CACHE_WRITE_5M: Final = _with_real_usage(
         prompt_tokens=5516,
         completion_tokens=4,
         cache_creation_cost=0.027515,
+    ),
+)
+CLAUDE_OPUS_5_6_PROMPT_CACHE_WRITE_5M: Final = _with_real_usage(
+    CLAUDE_OPUS_5_6_CACHE_WRITE_5M,
+    "prompt_cache_write_5m",
+    _PROMPT_CACHE_5M_REQUEST,
+    {
+        "input_tokens": 13,
+        "cache_creation_input_tokens": 5503,
+        "cache_read_input_tokens": 0,
+        "cache_creation": {"ephemeral_5m_input_tokens": 5503, "ephemeral_1h_input_tokens": 0},
+        "output_tokens": 4,
+        "output_tokens_details": {"thinking_tokens": 0},
+    },
+    ExactExpected(
+        spend=0.0331764,
+        input_cost=0.0330804,
+        output_cost=9.6e-05,
+        prompt_tokens=5516,
+        completion_tokens=4,
+        cache_creation_cost=0.033018,
     ),
 )
 CLAUDE_OPUS_5_5_PROMPT_CACHE_READ: Final = _with_real_usage(
@@ -7819,6 +8988,27 @@ CLAUDE_OPUS_5_5_PROMPT_CACHE_READ: Final = _with_real_usage(
         cache_read_cost=0.0011006,
     ),
 )
+CLAUDE_OPUS_5_6_PROMPT_CACHE_READ: Final = _with_real_usage(
+    CLAUDE_OPUS_5_6_CACHE_READ,
+    "prompt_cache_read",
+    _PROMPT_CACHE_5M_REQUEST,
+    {
+        "input_tokens": 13,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 5503,
+        "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+        "output_tokens": 4,
+        "output_tokens_details": {"thinking_tokens": 0},
+    },
+    ExactExpected(
+        spend=0.00147912,
+        input_cost=0.00138312,
+        output_cost=9.6e-05,
+        prompt_tokens=5516,
+        completion_tokens=4,
+        cache_read_cost=0.00132072,
+    ),
+)
 CLAUDE_OPUS_5_5_PROMPT_CACHE_WRITE_1H: Final = _with_real_usage(
     CLAUDE_OPUS_5_5_CACHE_WRITE_1H,
     "prompt_cache_write_1h",
@@ -7840,6 +9030,27 @@ CLAUDE_OPUS_5_5_PROMPT_CACHE_WRITE_1H: Final = _with_real_usage(
         cache_creation_cost=0.049304,
     ),
 )
+CLAUDE_OPUS_5_6_PROMPT_CACHE_WRITE_1H: Final = _with_real_usage(
+    CLAUDE_OPUS_5_6_CACHE_WRITE_1H,
+    "prompt_cache_write_1h",
+    _PROMPT_CACHE_1H_REQUEST,
+    {
+        "input_tokens": 13,
+        "cache_creation_input_tokens": 6163,
+        "cache_read_input_tokens": 0,
+        "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 6163},
+        "output_tokens": 4,
+        "output_tokens_details": {"thinking_tokens": 0},
+    },
+    ExactExpected(
+        spend=0.0593232,
+        input_cost=0.0592272,
+        output_cost=9.6e-05,
+        prompt_tokens=6176,
+        completion_tokens=4,
+        cache_creation_cost=0.0591648,
+    ),
+)
 CLAUDE_OPUS_5_5_THINKING_ADAPTIVE: Final = _with_real_usage(
     CLAUDE_OPUS_5_5_THINKING,
     "thinking_adaptive",
@@ -7853,6 +9064,20 @@ CLAUDE_OPUS_5_5_THINKING_ADAPTIVE: Final = _with_real_usage(
         "output_tokens_details": {"thinking_tokens": 356},
     },
     ExactExpected(spend=0.010324, input_cost=0.000264, output_cost=0.01006, prompt_tokens=66, completion_tokens=503),
+)
+CLAUDE_OPUS_5_6_THINKING_ADAPTIVE: Final = _with_real_usage(
+    CLAUDE_OPUS_5_6_THINKING,
+    "thinking_adaptive",
+    _THINKING_ADAPTIVE_REQUEST,
+    {
+        "input_tokens": 66,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 0,
+        "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+        "output_tokens": 503,
+        "output_tokens_details": {"thinking_tokens": 356},
+    },
+    ExactExpected(spend=0.0123888, input_cost=0.0003168, output_cost=0.012072, prompt_tokens=66, completion_tokens=503),
 )
 CLAUDE_FABLE_5_1_PROMPT_CACHE_WRITE_5M: Final = _with_real_usage(
     CLAUDE_FABLE_5_1_CACHE_WRITE_5M,
@@ -8100,16 +9325,20 @@ CASES: Final[tuple[CostTrackingTestCase, ...]] = (
     CLAUDE_HAIKU_5_5_TIERED_CACHE_WRITE_1H_ABOVE_100K,
     CLAUDE_SONNET_5_RESPONSES_BRIDGED_JSON,
     CLAUDE_SONNET_5_5_RESPONSES_BRIDGED_JSON,
+    CLAUDE_SONNET_5_6_RESPONSES_BRIDGED_JSON,
     CLAUDE_HAIKU_5_5_RESPONSES_BRIDGED_JSON,
     CLAUDE_FABLE_5_1_RESPONSES_BRIDGED_STREAM,
     CLAUDE_FABLE_5_2_RESPONSES_BRIDGED_STREAM,
     CLAUDE_HAIKU_5_5_RESPONSES_BRIDGED_STREAM,
     CLAUDE_OPUS_5_5_RESPONSES_BRIDGED_STREAM,
+    CLAUDE_OPUS_5_6_RESPONSES_BRIDGED_STREAM,
     CLAUDE_SONNET_5_5_RESPONSES_BRIDGED_STREAM,
+    CLAUDE_SONNET_5_6_RESPONSES_BRIDGED_STREAM,
     CLAUDE_FABLE_5_RESPONSES_BRIDGED_JSON,
     CLAUDE_FABLE_5_1_RESPONSES_BRIDGED_JSON,
     CLAUDE_FABLE_5_2_RESPONSES_BRIDGED_JSON,
     CLAUDE_OPUS_5_5_RESPONSES_BRIDGED_JSON,
+    CLAUDE_OPUS_5_6_RESPONSES_BRIDGED_JSON,
     CLAUDE_HAIKU_4_5_INPUT_TEXT,
     CLAUDE_HAIKU_4_5_CACHE_READ,
     CLAUDE_HAIKU_4_5_CACHE_WRITE_5M,
@@ -8184,13 +9413,21 @@ CASES: Final[tuple[CostTrackingTestCase, ...]] = (
     CLAUDE_SONNET_5_PASSTHROUGH_MESSAGES_STREAM_CACHE_WRITE_ON_MESSAGE_DELTA,
     CLAUDE_SONNET_5_CACHE_CREATION_1H_ABOVE_200K,
     CLAUDE_OPUS_5_5_INPUT_TEXT,
+    CLAUDE_OPUS_5_6_INPUT_TEXT,
     CLAUDE_SONNET_5_5_INPUT_TEXT,
+    CLAUDE_SONNET_5_6_INPUT_TEXT,
     CLAUDE_SONNET_5_5_STREAM,
+    CLAUDE_SONNET_5_6_STREAM,
     CLAUDE_SONNET_5_5_CACHE_READ,
+    CLAUDE_SONNET_5_6_CACHE_READ,
     CLAUDE_SONNET_5_5_CACHE_WRITE_5M,
+    CLAUDE_SONNET_5_6_CACHE_WRITE_5M,
     CLAUDE_SONNET_5_5_CACHE_WRITE_1H,
+    CLAUDE_SONNET_5_6_CACHE_WRITE_1H,
     CLAUDE_SONNET_5_5_MESSAGES_INPUT_TEXT,
+    CLAUDE_SONNET_5_6_MESSAGES_INPUT_TEXT,
     CLAUDE_SONNET_5_5_MESSAGES_STREAM,
+    CLAUDE_SONNET_5_6_MESSAGES_STREAM,
     CLAUDE_HAIKU_5_5_INPUT_TEXT,
     CLAUDE_HAIKU_5_5_STREAM,
     CLAUDE_HAIKU_5_5_CACHE_READ,
@@ -8219,13 +9456,21 @@ CASES: Final[tuple[CostTrackingTestCase, ...]] = (
     CLAUDE_FABLE_5_1_MESSAGES_STREAM,
     CLAUDE_FABLE_5_2_MESSAGES_STREAM,
     CLAUDE_OPUS_5_5_STREAM,
+    CLAUDE_OPUS_5_6_STREAM,
     CLAUDE_OPUS_5_5_CACHE_READ,
+    CLAUDE_OPUS_5_6_CACHE_READ,
     CLAUDE_OPUS_5_5_CACHE_WRITE_5M,
+    CLAUDE_OPUS_5_6_CACHE_WRITE_5M,
     CLAUDE_OPUS_5_5_CACHE_WRITE_1H,
+    CLAUDE_OPUS_5_6_CACHE_WRITE_1H,
     CLAUDE_OPUS_5_5_MESSAGES_INPUT_TEXT,
+    CLAUDE_OPUS_5_6_MESSAGES_INPUT_TEXT,
     CLAUDE_OPUS_5_5_MESSAGES_STREAM,
+    CLAUDE_OPUS_5_6_MESSAGES_STREAM,
     CLAUDE_SONNET_5_5_TOOL_CALL,
+    CLAUDE_SONNET_5_6_TOOL_CALL,
     CLAUDE_SONNET_5_5_THINKING,
+    CLAUDE_SONNET_5_6_THINKING,
     CLAUDE_HAIKU_5_5_TOOL_CALL,
     CLAUDE_HAIKU_5_5_THINKING,
     CLAUDE_FABLE_5_TOOL_CALL,
@@ -8235,7 +9480,9 @@ CASES: Final[tuple[CostTrackingTestCase, ...]] = (
     CLAUDE_FABLE_5_1_THINKING,
     CLAUDE_FABLE_5_2_THINKING,
     CLAUDE_OPUS_5_5_TOOL_CALL,
+    CLAUDE_OPUS_5_6_TOOL_CALL,
     CLAUDE_OPUS_5_5_THINKING,
+    CLAUDE_OPUS_5_6_THINKING,
     CLAUDE_OPUS_5_5_UPSTREAM_404_ZERO_SPEND,
     CLAUDE_OPUS_5_5_INPUT_TEXT_ROLLUPS,
     CLAUDE_HAIKU_5_5_PROMPT_CACHE_WRITE_5M,
@@ -8243,12 +9490,19 @@ CASES: Final[tuple[CostTrackingTestCase, ...]] = (
     CLAUDE_HAIKU_5_5_PROMPT_CACHE_WRITE_1H,
     CLAUDE_HAIKU_5_5_THINKING_ADAPTIVE,
     CLAUDE_SONNET_5_5_PROMPT_CACHE_WRITE_5M,
+    CLAUDE_SONNET_5_6_PROMPT_CACHE_WRITE_5M,
     CLAUDE_SONNET_5_5_PROMPT_CACHE_READ,
+    CLAUDE_SONNET_5_6_PROMPT_CACHE_READ,
     CLAUDE_SONNET_5_5_PROMPT_CACHE_WRITE_1H,
+    CLAUDE_SONNET_5_6_PROMPT_CACHE_WRITE_1H,
     CLAUDE_OPUS_5_5_PROMPT_CACHE_WRITE_5M,
+    CLAUDE_OPUS_5_6_PROMPT_CACHE_WRITE_5M,
     CLAUDE_OPUS_5_5_PROMPT_CACHE_READ,
+    CLAUDE_OPUS_5_6_PROMPT_CACHE_READ,
     CLAUDE_OPUS_5_5_PROMPT_CACHE_WRITE_1H,
+    CLAUDE_OPUS_5_6_PROMPT_CACHE_WRITE_1H,
     CLAUDE_OPUS_5_5_THINKING_ADAPTIVE,
+    CLAUDE_OPUS_5_6_THINKING_ADAPTIVE,
     CLAUDE_FABLE_5_1_PROMPT_CACHE_WRITE_5M,
     CLAUDE_FABLE_5_1_PROMPT_CACHE_READ,
     CLAUDE_FABLE_5_1_PROMPT_CACHE_WRITE_1H,
@@ -8266,19 +9520,33 @@ BILLED_AGAINST_REAL_PROVIDER_BY_COST_TRACKING_RECONCILIATION_AUTOMATION: Final[t
     CLAUDE_HAIKU_5_5_RESPONSES_BRIDGED_JSON,
     CLAUDE_HAIKU_5_5_RESPONSES_BRIDGED_STREAM,
     CLAUDE_SONNET_5_5_INPUT_TEXT,
+    CLAUDE_SONNET_5_6_INPUT_TEXT,
     CLAUDE_SONNET_5_5_STREAM,
+    CLAUDE_SONNET_5_6_STREAM,
     CLAUDE_SONNET_5_5_TOOL_CALL,
+    CLAUDE_SONNET_5_6_TOOL_CALL,
     CLAUDE_SONNET_5_5_MESSAGES_INPUT_TEXT,
+    CLAUDE_SONNET_5_6_MESSAGES_INPUT_TEXT,
     CLAUDE_SONNET_5_5_MESSAGES_STREAM,
+    CLAUDE_SONNET_5_6_MESSAGES_STREAM,
     CLAUDE_SONNET_5_5_RESPONSES_BRIDGED_JSON,
+    CLAUDE_SONNET_5_6_RESPONSES_BRIDGED_JSON,
     CLAUDE_SONNET_5_5_RESPONSES_BRIDGED_STREAM,
+    CLAUDE_SONNET_5_6_RESPONSES_BRIDGED_STREAM,
     CLAUDE_OPUS_5_5_INPUT_TEXT,
+    CLAUDE_OPUS_5_6_INPUT_TEXT,
     CLAUDE_OPUS_5_5_STREAM,
+    CLAUDE_OPUS_5_6_STREAM,
     CLAUDE_OPUS_5_5_TOOL_CALL,
+    CLAUDE_OPUS_5_6_TOOL_CALL,
     CLAUDE_OPUS_5_5_MESSAGES_INPUT_TEXT,
+    CLAUDE_OPUS_5_6_MESSAGES_INPUT_TEXT,
     CLAUDE_OPUS_5_5_MESSAGES_STREAM,
+    CLAUDE_OPUS_5_6_MESSAGES_STREAM,
     CLAUDE_OPUS_5_5_RESPONSES_BRIDGED_JSON,
+    CLAUDE_OPUS_5_6_RESPONSES_BRIDGED_JSON,
     CLAUDE_OPUS_5_5_RESPONSES_BRIDGED_STREAM,
+    CLAUDE_OPUS_5_6_RESPONSES_BRIDGED_STREAM,
     CLAUDE_FABLE_5_1_INPUT_TEXT,
     CLAUDE_FABLE_5_1_STREAM,
     CLAUDE_FABLE_5_1_TOOL_CALL,
@@ -8298,12 +9566,19 @@ BILLED_AGAINST_REAL_PROVIDER_BY_COST_TRACKING_RECONCILIATION_AUTOMATION: Final[t
     CLAUDE_HAIKU_5_5_PROMPT_CACHE_WRITE_1H,
     CLAUDE_HAIKU_5_5_THINKING_ADAPTIVE,
     CLAUDE_SONNET_5_5_PROMPT_CACHE_WRITE_5M,
+    CLAUDE_SONNET_5_6_PROMPT_CACHE_WRITE_5M,
     CLAUDE_SONNET_5_5_PROMPT_CACHE_READ,
+    CLAUDE_SONNET_5_6_PROMPT_CACHE_READ,
     CLAUDE_SONNET_5_5_PROMPT_CACHE_WRITE_1H,
+    CLAUDE_SONNET_5_6_PROMPT_CACHE_WRITE_1H,
     CLAUDE_OPUS_5_5_PROMPT_CACHE_WRITE_5M,
+    CLAUDE_OPUS_5_6_PROMPT_CACHE_WRITE_5M,
     CLAUDE_OPUS_5_5_PROMPT_CACHE_READ,
+    CLAUDE_OPUS_5_6_PROMPT_CACHE_READ,
     CLAUDE_OPUS_5_5_PROMPT_CACHE_WRITE_1H,
+    CLAUDE_OPUS_5_6_PROMPT_CACHE_WRITE_1H,
     CLAUDE_OPUS_5_5_THINKING_ADAPTIVE,
+    CLAUDE_OPUS_5_6_THINKING_ADAPTIVE,
     CLAUDE_FABLE_5_1_PROMPT_CACHE_WRITE_5M,
     CLAUDE_FABLE_5_1_PROMPT_CACHE_READ,
     CLAUDE_FABLE_5_1_PROMPT_CACHE_WRITE_1H,
@@ -8327,7 +9602,13 @@ PARITY: Final[tuple[StreamParityTestCase, ...]] = (
         plain=CLAUDE_OPUS_5_5_RESPONSES_BRIDGED_JSON, streamed=CLAUDE_OPUS_5_5_RESPONSES_BRIDGED_STREAM
     ),
     StreamParityTestCase(
+        plain=CLAUDE_OPUS_5_6_RESPONSES_BRIDGED_JSON, streamed=CLAUDE_OPUS_5_6_RESPONSES_BRIDGED_STREAM
+    ),
+    StreamParityTestCase(
         plain=CLAUDE_SONNET_5_5_RESPONSES_BRIDGED_JSON, streamed=CLAUDE_SONNET_5_5_RESPONSES_BRIDGED_STREAM
+    ),
+    StreamParityTestCase(
+        plain=CLAUDE_SONNET_5_6_RESPONSES_BRIDGED_JSON, streamed=CLAUDE_SONNET_5_6_RESPONSES_BRIDGED_STREAM
     ),
     StreamParityTestCase(plain=CLAUDE_HAIKU_4_5_INPUT_TEXT, streamed=CLAUDE_HAIKU_4_5_STREAM),
     StreamParityTestCase(
@@ -8348,13 +9629,17 @@ PARITY: Final[tuple[StreamParityTestCase, ...]] = (
     StreamParityTestCase(plain=CLAUDE_SONNET_5_TOOL_CALL, streamed=CLAUDE_SONNET_5_STREAM_TOOL_CALL),
     StreamParityTestCase(plain=CLAUDE_SONNET_5_MESSAGES_INPUT_TEXT, streamed=CLAUDE_SONNET_5_MESSAGES_STREAM),
     StreamParityTestCase(plain=CLAUDE_SONNET_5_5_INPUT_TEXT, streamed=CLAUDE_SONNET_5_5_STREAM),
+    StreamParityTestCase(plain=CLAUDE_SONNET_5_6_INPUT_TEXT, streamed=CLAUDE_SONNET_5_6_STREAM),
     StreamParityTestCase(plain=CLAUDE_HAIKU_5_5_INPUT_TEXT, streamed=CLAUDE_HAIKU_5_5_STREAM),
     StreamParityTestCase(plain=CLAUDE_FABLE_5_INPUT_TEXT, streamed=CLAUDE_FABLE_5_STREAM),
     StreamParityTestCase(plain=CLAUDE_FABLE_5_1_INPUT_TEXT, streamed=CLAUDE_FABLE_5_1_STREAM),
     StreamParityTestCase(plain=CLAUDE_FABLE_5_2_INPUT_TEXT, streamed=CLAUDE_FABLE_5_2_STREAM),
     StreamParityTestCase(plain=CLAUDE_OPUS_5_5_INPUT_TEXT, streamed=CLAUDE_OPUS_5_5_STREAM),
+    StreamParityTestCase(plain=CLAUDE_OPUS_5_6_INPUT_TEXT, streamed=CLAUDE_OPUS_5_6_STREAM),
     StreamParityTestCase(plain=CLAUDE_OPUS_5_5_MESSAGES_INPUT_TEXT, streamed=CLAUDE_OPUS_5_5_MESSAGES_STREAM),
+    StreamParityTestCase(plain=CLAUDE_OPUS_5_6_MESSAGES_INPUT_TEXT, streamed=CLAUDE_OPUS_5_6_MESSAGES_STREAM),
     StreamParityTestCase(plain=CLAUDE_SONNET_5_5_MESSAGES_INPUT_TEXT, streamed=CLAUDE_SONNET_5_5_MESSAGES_STREAM),
+    StreamParityTestCase(plain=CLAUDE_SONNET_5_6_MESSAGES_INPUT_TEXT, streamed=CLAUDE_SONNET_5_6_MESSAGES_STREAM),
     StreamParityTestCase(plain=CLAUDE_HAIKU_5_5_MESSAGES_INPUT_TEXT, streamed=CLAUDE_HAIKU_5_5_MESSAGES_STREAM),
     StreamParityTestCase(plain=CLAUDE_FABLE_5_1_MESSAGES_INPUT_TEXT, streamed=CLAUDE_FABLE_5_1_MESSAGES_STREAM),
     StreamParityTestCase(plain=CLAUDE_FABLE_5_2_MESSAGES_INPUT_TEXT, streamed=CLAUDE_FABLE_5_2_MESSAGES_STREAM),
@@ -8377,6 +9662,9 @@ BRIDGE_COST_PARITY: Final[tuple[BridgeCostParityTestCase, ...]] = (
         native=CLAUDE_SONNET_5_5_MESSAGES_INPUT_TEXT, bridged=CLAUDE_SONNET_5_5_RESPONSES_BRIDGED_JSON
     ),
     BridgeCostParityTestCase(
+        native=CLAUDE_SONNET_5_6_MESSAGES_INPUT_TEXT, bridged=CLAUDE_SONNET_5_6_RESPONSES_BRIDGED_JSON
+    ),
+    BridgeCostParityTestCase(
         native=CLAUDE_HAIKU_5_5_MESSAGES_INPUT_TEXT, bridged=CLAUDE_HAIKU_5_5_RESPONSES_BRIDGED_JSON
     ),
     BridgeCostParityTestCase(native=CLAUDE_FABLE_5_MESSAGES_INPUT_TEXT, bridged=CLAUDE_FABLE_5_RESPONSES_BRIDGED_JSON),
@@ -8388,5 +9676,8 @@ BRIDGE_COST_PARITY: Final[tuple[BridgeCostParityTestCase, ...]] = (
     ),
     BridgeCostParityTestCase(
         native=CLAUDE_OPUS_5_5_MESSAGES_INPUT_TEXT, bridged=CLAUDE_OPUS_5_5_RESPONSES_BRIDGED_JSON
+    ),
+    BridgeCostParityTestCase(
+        native=CLAUDE_OPUS_5_6_MESSAGES_INPUT_TEXT, bridged=CLAUDE_OPUS_5_6_RESPONSES_BRIDGED_JSON
     ),
 )

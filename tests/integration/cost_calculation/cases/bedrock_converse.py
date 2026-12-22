@@ -3114,6 +3114,38 @@ US_ANTHROPIC_CLAUDE_OPUS_5_5_INPUT_TEXT: Final = CostTrackingTestCase(
         spend=0.01716, input_cost=0.008096, output_cost=0.009064, prompt_tokens=1840, completion_tokens=412
     ),
 )
+US_ANTHROPIC_CLAUDE_OPUS_5_6_INPUT_TEXT: Final = CostTrackingTestCase(
+    name="us.anthropic.claude-opus-5-6-input_text",
+    covers="quota_management.spend_tracking.cost_matrix.logs_cost",
+    model="us.anthropic.claude-opus-5-6",
+    request={
+        "model": "$MODEL",
+        "messages": [{"role": "user", "content": "Say hello."}],
+        "stream": False,
+        "allowed_openai_params": [],
+    },
+    response=JsonResponse(
+        content_type="application/json",
+        body={
+            "output": {"message": {"role": "assistant", "content": [{"text": "Hello."}]}},
+            "stopReason": "end_turn",
+            "usage": {
+                "cacheReadInputTokenCount": 0,
+                "cacheReadInputTokens": 0,
+                "cacheWriteInputTokenCount": 0,
+                "cacheWriteInputTokens": 0,
+                "inputTokens": 1840,
+                "outputTokens": 412,
+                "serverToolUsage": {},
+                "totalTokens": 2252,
+            },
+            "metrics": {"latencyMs": 42},
+        },
+    ),
+    expected=ExactExpected(
+        spend=0.020592, input_cost=0.0097152, output_cost=0.0108768, prompt_tokens=1840, completion_tokens=412
+    ),
+)
 
 
 US_ANTHROPIC_CLAUDE_SONNET_5_INPUT_TEXT: Final = CostTrackingTestCase(
@@ -3425,6 +3457,57 @@ US_ANTHROPIC_CLAUDE_SONNET_5_5_INPUT_TEXT: Final = CostTrackingTestCase(
         spend=0.01443, input_cost=0.006808, output_cost=0.007622, prompt_tokens=1840, completion_tokens=412
     ),
 )
+US_ANTHROPIC_CLAUDE_SONNET_5_6_INPUT_TEXT: Final = CostTrackingTestCase(
+    name="us.anthropic.claude-sonnet-5-6-input_text",
+    covers="quota_management.spend_tracking.cost_matrix.logs_cost",
+    model="us.anthropic.claude-sonnet-5-6",
+    request={
+        "model": "$MODEL",
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You are a deterministic pricing-harness assistant. Keep answers to a single short line.",
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "1a50e720f40a summarize the attached material in one line and name the city weather",
+                    }
+                ],
+            },
+        ],
+        "stream": False,
+        "allowed_openai_params": [],
+    },
+    response=JsonResponse(
+        content_type="application/json",
+        body={
+            "metrics": {"latencyMs": 878},
+            "output": {"message": {"content": [{"text": "scripted answer 1a50e720f40a"}], "role": "assistant"}},
+            "stopReason": "end_turn",
+            "usage": {
+                "cacheReadInputTokenCount": 0,
+                "cacheReadInputTokens": 0,
+                "cacheWriteInputTokenCount": 0,
+                "cacheWriteInputTokens": 0,
+                "inputTokens": 1840,
+                "outputTokens": 412,
+                "serverToolUsage": {},
+                "totalTokens": 2252,
+            },
+        },
+    ),
+    expected=ExactExpected(
+        spend=0.012012, input_cost=0.0056672, output_cost=0.0063448, prompt_tokens=1840, completion_tokens=412
+    ),
+)
 
 US_ANTHROPIC_CLAUDE_SONNET_5_5_STREAM: Final = CostTrackingTestCase(
     name="us.anthropic.claude-sonnet-5-5-stream",
@@ -3485,6 +3568,65 @@ US_ANTHROPIC_CLAUDE_SONNET_5_5_STREAM: Final = CostTrackingTestCase(
         spend=0.01443, input_cost=0.006808, output_cost=0.007622, prompt_tokens=1840, completion_tokens=412
     ),
 )
+US_ANTHROPIC_CLAUDE_SONNET_5_6_STREAM: Final = CostTrackingTestCase(
+    name="us.anthropic.claude-sonnet-5-6-stream",
+    covers="quota_management.spend_tracking.scripted_wire.logs_cost",
+    model="us.anthropic.claude-sonnet-5-6",
+    request={
+        "model": "$MODEL",
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You are a deterministic pricing-harness assistant. Keep answers to a single short line.",
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "00d4a73ea61d summarize the attached material in one line and name the city weather",
+                    }
+                ],
+            },
+        ],
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "allowed_openai_params": [],
+    },
+    response=EventStreamResponse(
+        content_type="application/vnd.amazon.eventstream",
+        events=(
+            EventStreamEvent(event_type="messageStart", payload={"role": "assistant"}),
+            EventStreamEvent(
+                event_type="contentBlockDelta",
+                payload={"contentBlockIndex": 0, "delta": {"text": "scripted answer 00d4a73ea61d"}},
+            ),
+            EventStreamEvent(event_type="contentBlockStop", payload={"contentBlockIndex": 0}),
+            EventStreamEvent(event_type="messageStop", payload={"stopReason": "end_turn"}),
+            EventStreamEvent(
+                event_type="metadata",
+                payload={
+                    "metrics": {"latencyMs": 883},
+                    "usage": {
+                        "cacheReadInputTokens": 0,
+                        "cacheWriteInputTokens": 0,
+                        "inputTokens": 1840,
+                        "outputTokens": 412,
+                        "totalTokens": 2252,
+                    },
+                },
+            ),
+        ),
+    ),
+    expected=ExactExpected(
+        spend=0.012012, input_cost=0.0056672, output_cost=0.0063448, prompt_tokens=1840, completion_tokens=412
+    ),
+)
 
 US_ANTHROPIC_CLAUDE_SONNET_5_5_CACHE_READ: Final = CostTrackingTestCase(
     name="us.anthropic.claude-sonnet-5-5-cache_read",
@@ -3538,6 +3680,58 @@ US_ANTHROPIC_CLAUDE_SONNET_5_5_CACHE_READ: Final = CostTrackingTestCase(
         spend=0.01394456, input_cost=0.00691456, output_cost=0.00703, prompt_tokens=12928, completion_tokens=380
     ),
 )
+US_ANTHROPIC_CLAUDE_SONNET_5_6_CACHE_READ: Final = CostTrackingTestCase(
+    name="us.anthropic.claude-sonnet-5-6-cache_read",
+    covers="quota_management.spend_tracking.cost_matrix.logs_cost",
+    model="us.anthropic.claude-sonnet-5-6",
+    request={
+        "model": "$MODEL",
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You are a deterministic pricing-harness assistant. Keep answers to a single short line.",
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "5eff7f685f14 summarize the attached material in one line and name the city weather",
+                    }
+                ],
+            },
+        ],
+        "stream": False,
+        "allowed_openai_params": [],
+    },
+    response=JsonResponse(
+        content_type="application/json",
+        body={
+            "metrics": {"latencyMs": 878},
+            "output": {"message": {"content": [{"text": "scripted answer 5eff7f685f14"}], "role": "assistant"}},
+            "stopReason": "end_turn",
+            "usage": {
+                "cacheReadInputTokenCount": 12288,
+                "cacheReadInputTokens": 12288,
+                "cacheWriteInputTokenCount": 0,
+                "cacheWriteInputTokens": 0,
+                "inputTokens": 640,
+                "outputTokens": 380,
+                "serverToolUsage": {},
+                "totalTokens": 13308,
+            },
+        },
+    ),
+    expected=ExactExpected(
+        spend=0.009715552, input_cost=0.003863552, output_cost=0.005852, prompt_tokens=12928, completion_tokens=380
+    ),
+)
 
 US_ANTHROPIC_CLAUDE_SONNET_5_5_CACHE_WRITE_5M: Final = CostTrackingTestCase(
     name="us.anthropic.claude-sonnet-5-5-cache_write_5m",
@@ -3589,6 +3783,56 @@ US_ANTHROPIC_CLAUDE_SONNET_5_5_CACHE_WRITE_5M: Final = CostTrackingTestCase(
         spend=0.0509934, input_cost=0.0445184, output_cost=0.006475, prompt_tokens=9728, completion_tokens=350
     ),
 )
+US_ANTHROPIC_CLAUDE_SONNET_5_6_CACHE_WRITE_5M: Final = CostTrackingTestCase(
+    name="us.anthropic.claude-sonnet-5-6-cache_write_5m",
+    covers="quota_management.spend_tracking.cost_matrix.logs_cost",
+    model="us.anthropic.claude-sonnet-5-6",
+    request={
+        "model": "$MODEL",
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You are a deterministic pricing-harness assistant. Keep answers to a single short line.",
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "eda648e63c9f summarize the attached material in one line and name the city weather",
+                    }
+                ],
+            },
+        ],
+        "stream": False,
+        "allowed_openai_params": [],
+    },
+    response=JsonResponse(
+        content_type="application/json",
+        body={
+            "metrics": {"latencyMs": 878},
+            "output": {"message": {"content": [{"text": "scripted answer eda648e63c9f"}], "role": "assistant"}},
+            "stopReason": "end_turn",
+            "usage": {
+                "inputTokens": 512,
+                "outputTokens": 350,
+                "totalTokens": 10078,
+                "cacheReadInputTokens": 0,
+                "cacheWriteInputTokens": 9216,
+                "cacheDetails": [{"ttl": "5m", "inputTokens": 9216}],
+            },
+        },
+    ),
+    expected=ExactExpected(
+        spend=0.04244856, input_cost=0.03705856, output_cost=0.00539, prompt_tokens=9728, completion_tokens=350
+    ),
+)
 
 US_ANTHROPIC_CLAUDE_SONNET_5_5_CACHE_WRITE_1H: Final = CostTrackingTestCase(
     name="us.anthropic.claude-sonnet-5-5-cache_write_1h",
@@ -3638,6 +3882,56 @@ US_ANTHROPIC_CLAUDE_SONNET_5_5_CACHE_WRITE_1H: Final = CostTrackingTestCase(
     ),
     expected=ExactExpected(
         spend=0.0765678, input_cost=0.0700928, output_cost=0.006475, prompt_tokens=9728, completion_tokens=350
+    ),
+)
+US_ANTHROPIC_CLAUDE_SONNET_5_6_CACHE_WRITE_1H: Final = CostTrackingTestCase(
+    name="us.anthropic.claude-sonnet-5-6-cache_write_1h",
+    covers="quota_management.spend_tracking.cost_matrix.logs_cost",
+    model="us.anthropic.claude-sonnet-5-6",
+    request={
+        "model": "$MODEL",
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You are a deterministic pricing-harness assistant. Keep answers to a single short line.",
+                        "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "1799189351b9 summarize the attached material in one line and name the city weather",
+                    }
+                ],
+            },
+        ],
+        "stream": False,
+        "allowed_openai_params": [],
+    },
+    response=JsonResponse(
+        content_type="application/json",
+        body={
+            "metrics": {"latencyMs": 878},
+            "output": {"message": {"content": [{"text": "scripted answer 1799189351b9"}], "role": "assistant"}},
+            "stopReason": "end_turn",
+            "usage": {
+                "inputTokens": 512,
+                "outputTokens": 350,
+                "totalTokens": 10078,
+                "cacheReadInputTokens": 0,
+                "cacheWriteInputTokens": 9216,
+                "cacheDetails": [{"ttl": "1h", "inputTokens": 9216}],
+            },
+        },
+    ),
+    expected=ExactExpected(
+        spend=0.06373752, input_cost=0.05834752, output_cost=0.00539, prompt_tokens=9728, completion_tokens=350
     ),
 )
 
@@ -3958,6 +4252,65 @@ US_ANTHROPIC_CLAUDE_OPUS_5_5_STREAM: Final = CostTrackingTestCase(
         spend=0.01716, input_cost=0.008096, output_cost=0.009064, prompt_tokens=1840, completion_tokens=412
     ),
 )
+US_ANTHROPIC_CLAUDE_OPUS_5_6_STREAM: Final = CostTrackingTestCase(
+    name="us.anthropic.claude-opus-5-6-stream",
+    covers="quota_management.spend_tracking.scripted_wire.logs_cost",
+    model="us.anthropic.claude-opus-5-6",
+    request={
+        "model": "$MODEL",
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You are a deterministic pricing-harness assistant. Keep answers to a single short line.",
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "cd0638ad2925 summarize the attached material in one line and name the city weather",
+                    }
+                ],
+            },
+        ],
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "allowed_openai_params": [],
+    },
+    response=EventStreamResponse(
+        content_type="application/vnd.amazon.eventstream",
+        events=(
+            EventStreamEvent(event_type="messageStart", payload={"role": "assistant"}),
+            EventStreamEvent(
+                event_type="contentBlockDelta",
+                payload={"contentBlockIndex": 0, "delta": {"text": "scripted answer cd0638ad2925"}},
+            ),
+            EventStreamEvent(event_type="contentBlockStop", payload={"contentBlockIndex": 0}),
+            EventStreamEvent(event_type="messageStop", payload={"stopReason": "end_turn"}),
+            EventStreamEvent(
+                event_type="metadata",
+                payload={
+                    "metrics": {"latencyMs": 883},
+                    "usage": {
+                        "cacheReadInputTokens": 0,
+                        "cacheWriteInputTokens": 0,
+                        "inputTokens": 1840,
+                        "outputTokens": 412,
+                        "totalTokens": 2252,
+                    },
+                },
+            ),
+        ),
+    ),
+    expected=ExactExpected(
+        spend=0.020592, input_cost=0.0097152, output_cost=0.0108768, prompt_tokens=1840, completion_tokens=412
+    ),
+)
 
 US_ANTHROPIC_CLAUDE_OPUS_5_5_CACHE_READ: Final = CostTrackingTestCase(
     name="us.anthropic.claude-opus-5-5-cache_read",
@@ -4011,6 +4364,58 @@ US_ANTHROPIC_CLAUDE_OPUS_5_5_CACHE_READ: Final = CostTrackingTestCase(
         spend=0.01387936, input_cost=0.00551936, output_cost=0.00836, prompt_tokens=12928, completion_tokens=380
     ),
 )
+US_ANTHROPIC_CLAUDE_OPUS_5_6_CACHE_READ: Final = CostTrackingTestCase(
+    name="us.anthropic.claude-opus-5-6-cache_read",
+    covers="quota_management.spend_tracking.cost_matrix.logs_cost",
+    model="us.anthropic.claude-opus-5-6",
+    request={
+        "model": "$MODEL",
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You are a deterministic pricing-harness assistant. Keep answers to a single short line.",
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "bbd4da2e326b summarize the attached material in one line and name the city weather",
+                    }
+                ],
+            },
+        ],
+        "stream": False,
+        "allowed_openai_params": [],
+    },
+    response=JsonResponse(
+        content_type="application/json",
+        body={
+            "metrics": {"latencyMs": 878},
+            "output": {"message": {"content": [{"text": "scripted answer bbd4da2e326b"}], "role": "assistant"}},
+            "stopReason": "end_turn",
+            "usage": {
+                "cacheReadInputTokenCount": 12288,
+                "cacheReadInputTokens": 12288,
+                "cacheWriteInputTokenCount": 0,
+                "cacheWriteInputTokens": 0,
+                "inputTokens": 640,
+                "outputTokens": 380,
+                "serverToolUsage": {},
+                "totalTokens": 13308,
+            },
+        },
+    ),
+    expected=ExactExpected(
+        spend=0.016655232, input_cost=0.006623232, output_cost=0.010032, prompt_tokens=12928, completion_tokens=380
+    ),
+)
 
 US_ANTHROPIC_CLAUDE_OPUS_5_5_CACHE_WRITE_5M: Final = CostTrackingTestCase(
     name="us.anthropic.claude-opus-5-5-cache_write_5m",
@@ -4062,6 +4467,56 @@ US_ANTHROPIC_CLAUDE_OPUS_5_5_CACHE_WRITE_5M: Final = CostTrackingTestCase(
         spend=0.0606408, input_cost=0.0529408, output_cost=0.0077, prompt_tokens=9728, completion_tokens=350
     ),
 )
+US_ANTHROPIC_CLAUDE_OPUS_5_6_CACHE_WRITE_5M: Final = CostTrackingTestCase(
+    name="us.anthropic.claude-opus-5-6-cache_write_5m",
+    covers="quota_management.spend_tracking.cost_matrix.logs_cost",
+    model="us.anthropic.claude-opus-5-6",
+    request={
+        "model": "$MODEL",
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You are a deterministic pricing-harness assistant. Keep answers to a single short line.",
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "0bd639d53999 summarize the attached material in one line and name the city weather",
+                    }
+                ],
+            },
+        ],
+        "stream": False,
+        "allowed_openai_params": [],
+    },
+    response=JsonResponse(
+        content_type="application/json",
+        body={
+            "metrics": {"latencyMs": 878},
+            "output": {"message": {"content": [{"text": "scripted answer 0bd639d53999"}], "role": "assistant"}},
+            "stopReason": "end_turn",
+            "usage": {
+                "inputTokens": 512,
+                "outputTokens": 350,
+                "totalTokens": 10078,
+                "cacheReadInputTokens": 0,
+                "cacheWriteInputTokens": 9216,
+                "cacheDetails": [{"ttl": "5m", "inputTokens": 9216}],
+            },
+        },
+    ),
+    expected=ExactExpected(
+        spend=0.07276896, input_cost=0.06352896, output_cost=0.00924, prompt_tokens=9728, completion_tokens=350
+    ),
+)
 
 US_ANTHROPIC_CLAUDE_OPUS_5_5_CACHE_WRITE_1H: Final = CostTrackingTestCase(
     name="us.anthropic.claude-opus-5-5-cache_write_1h",
@@ -4111,6 +4566,56 @@ US_ANTHROPIC_CLAUDE_OPUS_5_5_CACHE_WRITE_1H: Final = CostTrackingTestCase(
     ),
     expected=ExactExpected(
         spend=0.0910536, input_cost=0.0833536, output_cost=0.0077, prompt_tokens=9728, completion_tokens=350
+    ),
+)
+US_ANTHROPIC_CLAUDE_OPUS_5_6_CACHE_WRITE_1H: Final = CostTrackingTestCase(
+    name="us.anthropic.claude-opus-5-6-cache_write_1h",
+    covers="quota_management.spend_tracking.cost_matrix.logs_cost",
+    model="us.anthropic.claude-opus-5-6",
+    request={
+        "model": "$MODEL",
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You are a deterministic pricing-harness assistant. Keep answers to a single short line.",
+                        "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "74362dbc328e summarize the attached material in one line and name the city weather",
+                    }
+                ],
+            },
+        ],
+        "stream": False,
+        "allowed_openai_params": [],
+    },
+    response=JsonResponse(
+        content_type="application/json",
+        body={
+            "metrics": {"latencyMs": 878},
+            "output": {"message": {"content": [{"text": "scripted answer 74362dbc328e"}], "role": "assistant"}},
+            "stopReason": "end_turn",
+            "usage": {
+                "inputTokens": 512,
+                "outputTokens": 350,
+                "totalTokens": 10078,
+                "cacheReadInputTokens": 0,
+                "cacheWriteInputTokens": 9216,
+                "cacheDetails": [{"ttl": "1h", "inputTokens": 9216}],
+            },
+        },
+    ),
+    expected=ExactExpected(
+        spend=0.10926432, input_cost=0.10002432, output_cost=0.00924, prompt_tokens=9728, completion_tokens=350
     ),
 )
 
@@ -5392,6 +5897,87 @@ US_ANTHROPIC_CLAUDE_SONNET_5_5_TOOL_CALL: Final = CostTrackingTestCase(
         spend=0.01443, input_cost=0.006808, output_cost=0.007622, prompt_tokens=1840, completion_tokens=412
     ),
 )
+US_ANTHROPIC_CLAUDE_SONNET_5_6_TOOL_CALL: Final = CostTrackingTestCase(
+    name="us.anthropic.claude-sonnet-5-6-tool_call",
+    covers="quota_management.spend_tracking.cost_matrix.logs_cost",
+    model="us.anthropic.claude-sonnet-5-6",
+    request={
+        "model": "$MODEL",
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You are a deterministic pricing-harness assistant. Keep answers to a single short line.",
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "a19e69e4777a summarize the attached material in one line and name the city weather",
+                    }
+                ],
+            },
+        ],
+        "stream": False,
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get the current weather and a short forecast for a city.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "city": {"type": "string", "description": "City name"},
+                            "days": {"type": "integer", "description": "Forecast horizon in days"},
+                            "units": {"type": "string", "enum": ["metric", "imperial"]},
+                        },
+                        "required": ["city"],
+                    },
+                },
+            }
+        ],
+        "tool_choice": "auto",
+        "allowed_openai_params": ["tool_choice"],
+    },
+    response=JsonResponse(
+        content_type="application/json",
+        body={
+            "output": {
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "toolUse": {
+                                "toolUseId": "tooluse_$REQUEST_ID",
+                                "name": "get_weather",
+                                "input": {"city": "Berlin", "days": 7, "units": "metric"},
+                                "type": "tool_use",
+                            }
+                        }
+                    ],
+                }
+            },
+            "stopReason": "tool_use",
+            "usage": {
+                "inputTokens": 1840,
+                "outputTokens": 412,
+                "totalTokens": 2252,
+                "cacheReadInputTokens": 0,
+                "cacheWriteInputTokens": 0,
+            },
+            "metrics": {"latencyMs": 2071},
+        },
+    ),
+    expected=ExactExpected(
+        spend=0.012012, input_cost=0.0056672, output_cost=0.0063448, prompt_tokens=1840, completion_tokens=412
+    ),
+)
 
 US_ANTHROPIC_CLAUDE_SONNET_5_5_THINKING: Final = CostTrackingTestCase(
     name="us.anthropic.claude-sonnet-5-5-thinking",
@@ -5443,6 +6029,58 @@ US_ANTHROPIC_CLAUDE_SONNET_5_5_THINKING: Final = CostTrackingTestCase(
     ),
     expected=ExactExpected(
         spend=0.01221, input_cost=0.004588, output_cost=0.007622, prompt_tokens=1240, completion_tokens=412
+    ),
+)
+US_ANTHROPIC_CLAUDE_SONNET_5_6_THINKING: Final = CostTrackingTestCase(
+    name="us.anthropic.claude-sonnet-5-6-thinking",
+    covers="quota_management.spend_tracking.cost_matrix.logs_cost",
+    model="us.anthropic.claude-sonnet-5-6",
+    request={
+        "model": "$MODEL",
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You are a deterministic pricing-harness assistant. Keep answers to a single short line.",
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "fe9c9714d04d summarize the attached material in one line and name the city weather",
+                    }
+                ],
+            },
+        ],
+        "stream": False,
+        "reasoning_effort": "medium",
+        "allowed_openai_params": ["reasoning_effort"],
+    },
+    response=JsonResponse(
+        content_type="application/json",
+        body={
+            "output": {"message": {"role": "assistant", "content": [{"text": "scripted answer fe9c9714d04d"}]}},
+            "stopReason": "end_turn",
+            "usage": {
+                "cacheReadInputTokenCount": 0,
+                "cacheReadInputTokens": 0,
+                "cacheWriteInputTokenCount": 0,
+                "cacheWriteInputTokens": 0,
+                "inputTokens": 1240,
+                "outputTokens": 412,
+                "serverToolUsage": {},
+                "totalTokens": 1652,
+            },
+            "metrics": {"latencyMs": 2071},
+        },
+    ),
+    expected=ExactExpected(
+        spend=0.010164, input_cost=0.0038192, output_cost=0.0063448, prompt_tokens=1240, completion_tokens=412
     ),
 )
 
@@ -5674,6 +6312,87 @@ US_ANTHROPIC_CLAUDE_OPUS_5_5_TOOL_CALL: Final = CostTrackingTestCase(
         spend=0.01716, input_cost=0.008096, output_cost=0.009064, prompt_tokens=1840, completion_tokens=412
     ),
 )
+US_ANTHROPIC_CLAUDE_OPUS_5_6_TOOL_CALL: Final = CostTrackingTestCase(
+    name="us.anthropic.claude-opus-5-6-tool_call",
+    covers="quota_management.spend_tracking.cost_matrix.logs_cost",
+    model="us.anthropic.claude-opus-5-6",
+    request={
+        "model": "$MODEL",
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You are a deterministic pricing-harness assistant. Keep answers to a single short line.",
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "6095fb901387 summarize the attached material in one line and name the city weather",
+                    }
+                ],
+            },
+        ],
+        "stream": False,
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get the current weather and a short forecast for a city.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "city": {"type": "string", "description": "City name"},
+                            "days": {"type": "integer", "description": "Forecast horizon in days"},
+                            "units": {"type": "string", "enum": ["metric", "imperial"]},
+                        },
+                        "required": ["city"],
+                    },
+                },
+            }
+        ],
+        "tool_choice": "auto",
+        "allowed_openai_params": ["tool_choice"],
+    },
+    response=JsonResponse(
+        content_type="application/json",
+        body={
+            "output": {
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "toolUse": {
+                                "toolUseId": "tooluse_$REQUEST_ID",
+                                "name": "get_weather",
+                                "input": {"city": "Berlin", "days": 7, "units": "metric"},
+                                "type": "tool_use",
+                            }
+                        }
+                    ],
+                }
+            },
+            "stopReason": "tool_use",
+            "usage": {
+                "inputTokens": 1840,
+                "outputTokens": 412,
+                "totalTokens": 2252,
+                "cacheReadInputTokens": 0,
+                "cacheWriteInputTokens": 0,
+            },
+            "metrics": {"latencyMs": 2071},
+        },
+    ),
+    expected=ExactExpected(
+        spend=0.020592, input_cost=0.0097152, output_cost=0.0108768, prompt_tokens=1840, completion_tokens=412
+    ),
+)
 
 US_ANTHROPIC_CLAUDE_OPUS_5_5_THINKING: Final = CostTrackingTestCase(
     name="us.anthropic.claude-opus-5-5-thinking",
@@ -5740,6 +6459,73 @@ US_ANTHROPIC_CLAUDE_OPUS_5_5_THINKING: Final = CostTrackingTestCase(
     ),
     expected=ExactExpected(
         spend=0.094336, input_cost=0.005456, output_cost=0.08888, prompt_tokens=1240, completion_tokens=4040
+    ),
+)
+US_ANTHROPIC_CLAUDE_OPUS_5_6_THINKING: Final = CostTrackingTestCase(
+    name="us.anthropic.claude-opus-5-6-thinking",
+    covers="quota_management.spend_tracking.cost_matrix.logs_cost",
+    model="us.anthropic.claude-opus-5-6",
+    request={
+        "model": "$MODEL",
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You are a deterministic pricing-harness assistant. Keep answers to a single short line.",
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "2ba98156d243 summarize the attached material in one line and name the city weather",
+                    }
+                ],
+            },
+        ],
+        "stream": False,
+        "reasoning_effort": "medium",
+        "allowed_openai_params": ["reasoning_effort"],
+    },
+    response=JsonResponse(
+        content_type="application/json",
+        body={
+            "output": {
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "reasoningContent": {
+                                "reasoningText": {
+                                    "text": "",
+                                    "signature": "CAQS1gQKEAgSGAI4AUIIdGhpbmtpbmcSDOsCmv80YWY0IrUDvBoMog2",
+                                }
+                            }
+                        },
+                        {"text": "scripted answer 2ba98156d243"},
+                    ],
+                }
+            },
+            "stopReason": "end_turn",
+            "usage": {
+                "cacheReadInputTokenCount": 0,
+                "cacheReadInputTokens": 0,
+                "cacheWriteInputTokenCount": 0,
+                "cacheWriteInputTokens": 0,
+                "inputTokens": 1240,
+                "outputTokens": 4040,
+                "serverToolUsage": {},
+                "totalTokens": 5280,
+            },
+            "metrics": {"latencyMs": 2071},
+        },
+    ),
+    expected=ExactExpected(
+        spend=0.1132032, input_cost=0.0065472, output_cost=0.106656, prompt_tokens=1240, completion_tokens=4040
     ),
 )
 
@@ -6381,6 +7167,13 @@ US_ANTHROPIC_CLAUDE_SONNET_5_5_RESPONSES_BRIDGED_JSON: Final = US_ANTHROPIC_CLAU
         "request": {"model": "$MODEL", "input": "summarize the attached material in one line"},
     }
 )
+US_ANTHROPIC_CLAUDE_SONNET_5_6_RESPONSES_BRIDGED_JSON: Final = US_ANTHROPIC_CLAUDE_SONNET_5_6_INPUT_TEXT.model_copy(
+    update={
+        "name": "us.anthropic.claude-sonnet-5-6-responses_bridged_json",
+        "endpoint": "/v1/responses",
+        "request": {"model": "$MODEL", "input": "summarize the attached material in one line"},
+    }
+)
 
 US_ANTHROPIC_CLAUDE_OPUS_5_RESPONSES_BRIDGED_JSON: Final = US_ANTHROPIC_CLAUDE_OPUS_5_INPUT_TEXT.model_copy(
     update={
@@ -6393,6 +7186,13 @@ US_ANTHROPIC_CLAUDE_OPUS_5_RESPONSES_BRIDGED_JSON: Final = US_ANTHROPIC_CLAUDE_O
 US_ANTHROPIC_CLAUDE_OPUS_5_5_RESPONSES_BRIDGED_JSON: Final = US_ANTHROPIC_CLAUDE_OPUS_5_5_INPUT_TEXT.model_copy(
     update={
         "name": "us.anthropic.claude-opus-5-5-responses_bridged_json",
+        "endpoint": "/v1/responses",
+        "request": {"model": "$MODEL", "input": "summarize the attached material in one line"},
+    }
+)
+US_ANTHROPIC_CLAUDE_OPUS_5_6_RESPONSES_BRIDGED_JSON: Final = US_ANTHROPIC_CLAUDE_OPUS_5_6_INPUT_TEXT.model_copy(
+    update={
+        "name": "us.anthropic.claude-opus-5-6-responses_bridged_json",
         "endpoint": "/v1/responses",
         "request": {"model": "$MODEL", "input": "summarize the attached material in one line"},
     }
@@ -6555,10 +7355,20 @@ US_ANTHROPIC_CLAUDE_OPUS_5_5_RESPONSES_BRIDGED_STREAM: Final = _us_anthropic_res
     US_ANTHROPIC_CLAUDE_OPUS_5_5_STREAM,
     "us.anthropic.claude-opus-5-5-responses_bridged_stream",
 )
+US_ANTHROPIC_CLAUDE_OPUS_5_6_RESPONSES_BRIDGED_STREAM: Final = _us_anthropic_responses_stream_case(
+    US_ANTHROPIC_CLAUDE_OPUS_5_6_RESPONSES_BRIDGED_JSON,
+    US_ANTHROPIC_CLAUDE_OPUS_5_6_STREAM,
+    "us.anthropic.claude-opus-5-6-responses_bridged_stream",
+)
 US_ANTHROPIC_CLAUDE_SONNET_5_5_RESPONSES_BRIDGED_STREAM: Final = _us_anthropic_responses_stream_case(
     US_ANTHROPIC_CLAUDE_SONNET_5_5_RESPONSES_BRIDGED_JSON,
     US_ANTHROPIC_CLAUDE_SONNET_5_5_STREAM,
     "us.anthropic.claude-sonnet-5-5-responses_bridged_stream",
+)
+US_ANTHROPIC_CLAUDE_SONNET_5_6_RESPONSES_BRIDGED_STREAM: Final = _us_anthropic_responses_stream_case(
+    US_ANTHROPIC_CLAUDE_SONNET_5_6_RESPONSES_BRIDGED_JSON,
+    US_ANTHROPIC_CLAUDE_SONNET_5_6_STREAM,
+    "us.anthropic.claude-sonnet-5-6-responses_bridged_stream",
 )
 _US_ANTHROPIC_FABLE_5_1_MESSAGES_PAIRS: Final = _us_anthropic_messages_bridge_pairs(
     US_ANTHROPIC_CLAUDE_FABLE_5_1_INPUT_TEXT, US_ANTHROPIC_CLAUDE_FABLE_5_1_STREAM
@@ -6572,15 +7382,23 @@ _US_ANTHROPIC_HAIKU_5_5_MESSAGES_PAIRS: Final = _us_anthropic_messages_bridge_pa
 _US_ANTHROPIC_OPUS_5_5_MESSAGES_PAIRS: Final = _us_anthropic_messages_bridge_pairs(
     US_ANTHROPIC_CLAUDE_OPUS_5_5_INPUT_TEXT, US_ANTHROPIC_CLAUDE_OPUS_5_5_STREAM
 )
+_US_ANTHROPIC_OPUS_5_6_MESSAGES_PAIRS: Final = _us_anthropic_messages_bridge_pairs(
+    US_ANTHROPIC_CLAUDE_OPUS_5_6_INPUT_TEXT, US_ANTHROPIC_CLAUDE_OPUS_5_6_STREAM
+)
 _US_ANTHROPIC_SONNET_5_5_MESSAGES_PAIRS: Final = _us_anthropic_messages_bridge_pairs(
     US_ANTHROPIC_CLAUDE_SONNET_5_5_INPUT_TEXT, US_ANTHROPIC_CLAUDE_SONNET_5_5_STREAM
+)
+_US_ANTHROPIC_SONNET_5_6_MESSAGES_PAIRS: Final = _us_anthropic_messages_bridge_pairs(
+    US_ANTHROPIC_CLAUDE_SONNET_5_6_INPUT_TEXT, US_ANTHROPIC_CLAUDE_SONNET_5_6_STREAM
 )
 
 CASES: Final[tuple[CostTrackingTestCase, ...]] = (
     US_ANTHROPIC_CLAUDE_SONNET_5_RESPONSES_BRIDGED_JSON,
     US_ANTHROPIC_CLAUDE_SONNET_5_5_RESPONSES_BRIDGED_JSON,
+    US_ANTHROPIC_CLAUDE_SONNET_5_6_RESPONSES_BRIDGED_JSON,
     US_ANTHROPIC_CLAUDE_OPUS_5_RESPONSES_BRIDGED_JSON,
     US_ANTHROPIC_CLAUDE_OPUS_5_5_RESPONSES_BRIDGED_JSON,
+    US_ANTHROPIC_CLAUDE_OPUS_5_6_RESPONSES_BRIDGED_JSON,
     US_ANTHROPIC_CLAUDE_HAIKU_5_5_RESPONSES_BRIDGED_JSON,
     US_ANTHROPIC_CLAUDE_FABLE_5_RESPONSES_BRIDGED_JSON,
     US_ANTHROPIC_CLAUDE_FABLE_5_1_RESPONSES_BRIDGED_JSON,
@@ -6649,25 +7467,35 @@ CASES: Final[tuple[CostTrackingTestCase, ...]] = (
     BEDROCK_CONVERSE_NOVA_2_PRO,
     BEDROCK_CONVERSE_MISTRAL_LARGE_3_STREAM,
     US_ANTHROPIC_CLAUDE_OPUS_5_5_INPUT_TEXT,
+    US_ANTHROPIC_CLAUDE_OPUS_5_6_INPUT_TEXT,
     US_ANTHROPIC_CLAUDE_SONNET_5_INPUT_TEXT,
     US_ANTHROPIC_CLAUDE_SONNET_5_STREAM,
     US_ANTHROPIC_CLAUDE_SONNET_5_CACHE_READ,
     US_ANTHROPIC_CLAUDE_SONNET_5_CACHE_WRITE_5M,
     US_ANTHROPIC_CLAUDE_SONNET_5_CACHE_WRITE_1H,
     US_ANTHROPIC_CLAUDE_SONNET_5_5_INPUT_TEXT,
+    US_ANTHROPIC_CLAUDE_SONNET_5_6_INPUT_TEXT,
     US_ANTHROPIC_CLAUDE_SONNET_5_5_STREAM,
+    US_ANTHROPIC_CLAUDE_SONNET_5_6_STREAM,
     US_ANTHROPIC_CLAUDE_SONNET_5_5_CACHE_READ,
+    US_ANTHROPIC_CLAUDE_SONNET_5_6_CACHE_READ,
     US_ANTHROPIC_CLAUDE_SONNET_5_5_CACHE_WRITE_5M,
+    US_ANTHROPIC_CLAUDE_SONNET_5_6_CACHE_WRITE_5M,
     US_ANTHROPIC_CLAUDE_SONNET_5_5_CACHE_WRITE_1H,
+    US_ANTHROPIC_CLAUDE_SONNET_5_6_CACHE_WRITE_1H,
     US_ANTHROPIC_CLAUDE_OPUS_5_INPUT_TEXT,
     US_ANTHROPIC_CLAUDE_OPUS_5_STREAM,
     US_ANTHROPIC_CLAUDE_OPUS_5_CACHE_READ,
     US_ANTHROPIC_CLAUDE_OPUS_5_CACHE_WRITE_5M,
     US_ANTHROPIC_CLAUDE_OPUS_5_CACHE_WRITE_1H,
     US_ANTHROPIC_CLAUDE_OPUS_5_5_STREAM,
+    US_ANTHROPIC_CLAUDE_OPUS_5_6_STREAM,
     US_ANTHROPIC_CLAUDE_OPUS_5_5_CACHE_READ,
+    US_ANTHROPIC_CLAUDE_OPUS_5_6_CACHE_READ,
     US_ANTHROPIC_CLAUDE_OPUS_5_5_CACHE_WRITE_5M,
+    US_ANTHROPIC_CLAUDE_OPUS_5_6_CACHE_WRITE_5M,
     US_ANTHROPIC_CLAUDE_OPUS_5_5_CACHE_WRITE_1H,
+    US_ANTHROPIC_CLAUDE_OPUS_5_6_CACHE_WRITE_1H,
     US_ANTHROPIC_CLAUDE_HAIKU_5_5_INPUT_TEXT,
     US_ANTHROPIC_CLAUDE_HAIKU_5_5_STREAM,
     US_ANTHROPIC_CLAUDE_HAIKU_5_5_CACHE_READ,
@@ -6691,11 +7519,15 @@ CASES: Final[tuple[CostTrackingTestCase, ...]] = (
     US_ANTHROPIC_CLAUDE_SONNET_5_TOOL_CALL,
     US_ANTHROPIC_CLAUDE_SONNET_5_THINKING,
     US_ANTHROPIC_CLAUDE_SONNET_5_5_TOOL_CALL,
+    US_ANTHROPIC_CLAUDE_SONNET_5_6_TOOL_CALL,
     US_ANTHROPIC_CLAUDE_SONNET_5_5_THINKING,
+    US_ANTHROPIC_CLAUDE_SONNET_5_6_THINKING,
     US_ANTHROPIC_CLAUDE_OPUS_5_TOOL_CALL,
     US_ANTHROPIC_CLAUDE_OPUS_5_THINKING,
     US_ANTHROPIC_CLAUDE_OPUS_5_5_TOOL_CALL,
+    US_ANTHROPIC_CLAUDE_OPUS_5_6_TOOL_CALL,
     US_ANTHROPIC_CLAUDE_OPUS_5_5_THINKING,
+    US_ANTHROPIC_CLAUDE_OPUS_5_6_THINKING,
     US_ANTHROPIC_CLAUDE_HAIKU_5_5_TOOL_CALL,
     US_ANTHROPIC_CLAUDE_HAIKU_5_5_THINKING,
     US_ANTHROPIC_CLAUDE_FABLE_5_TOOL_CALL,
@@ -6710,12 +7542,16 @@ CASES: Final[tuple[CostTrackingTestCase, ...]] = (
     US_ANTHROPIC_CLAUDE_FABLE_5_2_RESPONSES_BRIDGED_STREAM,
     US_ANTHROPIC_CLAUDE_HAIKU_5_5_RESPONSES_BRIDGED_STREAM,
     US_ANTHROPIC_CLAUDE_OPUS_5_5_RESPONSES_BRIDGED_STREAM,
+    US_ANTHROPIC_CLAUDE_OPUS_5_6_RESPONSES_BRIDGED_STREAM,
     US_ANTHROPIC_CLAUDE_SONNET_5_5_RESPONSES_BRIDGED_STREAM,
+    US_ANTHROPIC_CLAUDE_SONNET_5_6_RESPONSES_BRIDGED_STREAM,
     *tuple(pair.bridged for pair in _US_ANTHROPIC_FABLE_5_1_MESSAGES_PAIRS),
     *tuple(pair.bridged for pair in _US_ANTHROPIC_FABLE_5_2_MESSAGES_PAIRS),
     *tuple(pair.bridged for pair in _US_ANTHROPIC_HAIKU_5_5_MESSAGES_PAIRS),
     *tuple(pair.bridged for pair in _US_ANTHROPIC_OPUS_5_5_MESSAGES_PAIRS),
+    *tuple(pair.bridged for pair in _US_ANTHROPIC_OPUS_5_6_MESSAGES_PAIRS),
     *tuple(pair.bridged for pair in _US_ANTHROPIC_SONNET_5_5_MESSAGES_PAIRS),
+    *tuple(pair.bridged for pair in _US_ANTHROPIC_SONNET_5_6_MESSAGES_PAIRS),
 )
 
 PARITY: Final[tuple[StreamParityTestCase, ...]] = (
@@ -6736,8 +7572,12 @@ PARITY: Final[tuple[StreamParityTestCase, ...]] = (
     StreamParityTestCase(
         plain=US_ANTHROPIC_CLAUDE_SONNET_5_5_INPUT_TEXT, streamed=US_ANTHROPIC_CLAUDE_SONNET_5_5_STREAM
     ),
+    StreamParityTestCase(
+        plain=US_ANTHROPIC_CLAUDE_SONNET_5_6_INPUT_TEXT, streamed=US_ANTHROPIC_CLAUDE_SONNET_5_6_STREAM
+    ),
     StreamParityTestCase(plain=US_ANTHROPIC_CLAUDE_OPUS_5_INPUT_TEXT, streamed=US_ANTHROPIC_CLAUDE_OPUS_5_STREAM),
     StreamParityTestCase(plain=US_ANTHROPIC_CLAUDE_OPUS_5_5_INPUT_TEXT, streamed=US_ANTHROPIC_CLAUDE_OPUS_5_5_STREAM),
+    StreamParityTestCase(plain=US_ANTHROPIC_CLAUDE_OPUS_5_6_INPUT_TEXT, streamed=US_ANTHROPIC_CLAUDE_OPUS_5_6_STREAM),
     StreamParityTestCase(plain=US_ANTHROPIC_CLAUDE_HAIKU_5_5_INPUT_TEXT, streamed=US_ANTHROPIC_CLAUDE_HAIKU_5_5_STREAM),
     StreamParityTestCase(plain=US_ANTHROPIC_CLAUDE_FABLE_5_INPUT_TEXT, streamed=US_ANTHROPIC_CLAUDE_FABLE_5_STREAM),
     StreamParityTestCase(plain=US_ANTHROPIC_CLAUDE_FABLE_5_1_INPUT_TEXT, streamed=US_ANTHROPIC_CLAUDE_FABLE_5_1_STREAM),
@@ -6759,8 +7599,16 @@ PARITY: Final[tuple[StreamParityTestCase, ...]] = (
         streamed=US_ANTHROPIC_CLAUDE_OPUS_5_5_RESPONSES_BRIDGED_STREAM,
     ),
     StreamParityTestCase(
+        plain=US_ANTHROPIC_CLAUDE_OPUS_5_6_RESPONSES_BRIDGED_JSON,
+        streamed=US_ANTHROPIC_CLAUDE_OPUS_5_6_RESPONSES_BRIDGED_STREAM,
+    ),
+    StreamParityTestCase(
         plain=US_ANTHROPIC_CLAUDE_SONNET_5_5_RESPONSES_BRIDGED_JSON,
         streamed=US_ANTHROPIC_CLAUDE_SONNET_5_5_RESPONSES_BRIDGED_STREAM,
+    ),
+    StreamParityTestCase(
+        plain=US_ANTHROPIC_CLAUDE_SONNET_5_6_RESPONSES_BRIDGED_JSON,
+        streamed=US_ANTHROPIC_CLAUDE_SONNET_5_6_RESPONSES_BRIDGED_STREAM,
     ),
     StreamParityTestCase(
         plain=_US_ANTHROPIC_FABLE_5_1_MESSAGES_PAIRS[0].bridged,
@@ -6779,8 +7627,16 @@ PARITY: Final[tuple[StreamParityTestCase, ...]] = (
         streamed=_US_ANTHROPIC_OPUS_5_5_MESSAGES_PAIRS[1].bridged,
     ),
     StreamParityTestCase(
+        plain=_US_ANTHROPIC_OPUS_5_6_MESSAGES_PAIRS[0].bridged,
+        streamed=_US_ANTHROPIC_OPUS_5_6_MESSAGES_PAIRS[1].bridged,
+    ),
+    StreamParityTestCase(
         plain=_US_ANTHROPIC_SONNET_5_5_MESSAGES_PAIRS[0].bridged,
         streamed=_US_ANTHROPIC_SONNET_5_5_MESSAGES_PAIRS[1].bridged,
+    ),
+    StreamParityTestCase(
+        plain=_US_ANTHROPIC_SONNET_5_6_MESSAGES_PAIRS[0].bridged,
+        streamed=_US_ANTHROPIC_SONNET_5_6_MESSAGES_PAIRS[1].bridged,
     ),
 )
 
@@ -6800,10 +7656,16 @@ BRIDGE_COST_PARITY: Final[tuple[BridgeCostParityTestCase, ...]] = (
         native=US_ANTHROPIC_CLAUDE_SONNET_5_5_INPUT_TEXT, bridged=US_ANTHROPIC_CLAUDE_SONNET_5_5_RESPONSES_BRIDGED_JSON
     ),
     BridgeCostParityTestCase(
+        native=US_ANTHROPIC_CLAUDE_SONNET_5_6_INPUT_TEXT, bridged=US_ANTHROPIC_CLAUDE_SONNET_5_6_RESPONSES_BRIDGED_JSON
+    ),
+    BridgeCostParityTestCase(
         native=US_ANTHROPIC_CLAUDE_OPUS_5_INPUT_TEXT, bridged=US_ANTHROPIC_CLAUDE_OPUS_5_RESPONSES_BRIDGED_JSON
     ),
     BridgeCostParityTestCase(
         native=US_ANTHROPIC_CLAUDE_OPUS_5_5_INPUT_TEXT, bridged=US_ANTHROPIC_CLAUDE_OPUS_5_5_RESPONSES_BRIDGED_JSON
+    ),
+    BridgeCostParityTestCase(
+        native=US_ANTHROPIC_CLAUDE_OPUS_5_6_INPUT_TEXT, bridged=US_ANTHROPIC_CLAUDE_OPUS_5_6_RESPONSES_BRIDGED_JSON
     ),
     BridgeCostParityTestCase(
         native=US_ANTHROPIC_CLAUDE_HAIKU_5_5_INPUT_TEXT, bridged=US_ANTHROPIC_CLAUDE_HAIKU_5_5_RESPONSES_BRIDGED_JSON
@@ -6834,12 +7696,22 @@ BRIDGE_COST_PARITY: Final[tuple[BridgeCostParityTestCase, ...]] = (
         bridged=US_ANTHROPIC_CLAUDE_OPUS_5_5_RESPONSES_BRIDGED_STREAM,
     ),
     BridgeCostParityTestCase(
+        native=US_ANTHROPIC_CLAUDE_OPUS_5_6_STREAM,
+        bridged=US_ANTHROPIC_CLAUDE_OPUS_5_6_RESPONSES_BRIDGED_STREAM,
+    ),
+    BridgeCostParityTestCase(
         native=US_ANTHROPIC_CLAUDE_SONNET_5_5_STREAM,
         bridged=US_ANTHROPIC_CLAUDE_SONNET_5_5_RESPONSES_BRIDGED_STREAM,
+    ),
+    BridgeCostParityTestCase(
+        native=US_ANTHROPIC_CLAUDE_SONNET_5_6_STREAM,
+        bridged=US_ANTHROPIC_CLAUDE_SONNET_5_6_RESPONSES_BRIDGED_STREAM,
     ),
     *_US_ANTHROPIC_FABLE_5_1_MESSAGES_PAIRS,
     *_US_ANTHROPIC_FABLE_5_2_MESSAGES_PAIRS,
     *_US_ANTHROPIC_HAIKU_5_5_MESSAGES_PAIRS,
     *_US_ANTHROPIC_OPUS_5_5_MESSAGES_PAIRS,
+    *_US_ANTHROPIC_OPUS_5_6_MESSAGES_PAIRS,
     *_US_ANTHROPIC_SONNET_5_5_MESSAGES_PAIRS,
+    *_US_ANTHROPIC_SONNET_5_6_MESSAGES_PAIRS,
 )
