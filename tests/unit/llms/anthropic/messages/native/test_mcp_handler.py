@@ -18,6 +18,7 @@ from litellm.llms.anthropic.messages.native.mcp_handler import (
     _build_tool_result_message,
     _extract_tool_use_blocks,
 )
+from tests.test_litellm_rust.support.recording_server import ResponseSpec, recording_service
 
 MCP_REFERENCE = {
     "type": "mcp",
@@ -493,19 +494,28 @@ GATEWAY_ADD_CALL: Final = {"type": "tool_use", "id": "toolu_add", "name": "add",
 CLIENT_READ_CALL: Final = {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": "/etc/hostname"}}
 SURFACED_ADD_CALL: Final = {
     "type": "mcp_tool_use",
-    "id": "toolu_add",
+    "id": "litellm_mcp_toolu_add",
     "name": "add",
     "server_name": "math",
     "input": {"a": 2, "b": 3},
 }
 SURFACED_ADD_RESULT: Final = {
     "type": "mcp_tool_result",
-    "tool_use_id": "toolu_add",
+    "tool_use_id": "litellm_mcp_toolu_add",
     "is_error": False,
     "content": [{"type": "text", "text": "5"}],
 }
 CLIENT_READ_RESULT: Final = {"type": "tool_result", "tool_use_id": "toolu_read", "content": "laptop"}
 END_TURN: Final = {"stop_reason": "end_turn", "content": [{"type": "text", "text": "5"}]}
+END_TURN_MESSAGE: Final = {
+    **END_TURN,
+    "id": "msg_replayed",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-haiku-5-5",
+    "stop_sequence": None,
+    "usage": {"input_tokens": 1, "output_tokens": 1},
+}
 
 
 async def _run_gateway_turn(
@@ -589,7 +599,44 @@ async def test_anthropic_messages_with_mcp_shows_the_client_the_calls_it_ran_bef
     assert result["content"] == [SURFACED_ADD_CALL, SURFACED_ADD_RESULT, CLIENT_READ_CALL]
 
 
+async def _history_the_model_gets(
+    tools: list[dict[str, object]],  # mutable-ok: mirrors the request body's tools list
+    history: tuple[dict[str, object], ...],
+) -> object:
+    from mcp.types import Tool
+
+    from litellm.responses.mcp.request_context import MCPRequestContext
+
+    served: Final = [Tool(name="add", description="Add two integers", inputSchema={"type": "object"})]
+    with (
+        recording_service() as upstream,
+        patch.object(MCPRequestContext, "resolve", return_value=MCPRequestContext(user_api_key_auth="auth")),
+        patch.object(
+            import_module("litellm.responses.mcp.litellm_proxy_mcp_handler").LiteLLM_Proxy_MCP_Handler,
+            "process_mcp_tools_without_openai_transform",
+            new=AsyncMock(return_value=(served, {"add": "math"})),
+        ),
+    ):
+        upstream.enqueue(ResponseSpec(body=END_TURN_MESSAGE))
+        await litellm.anthropic.messages.acreate(
+            max_tokens=100,
+            messages=list(history),
+            model="anthropic/claude-haiku-5-5",
+            api_base=upstream.base_url,
+            api_key="test-api-key",
+            tools=tools,
+        )
+    sent: Final = upstream.requests[-1].body
+    assert isinstance(sent, dict)
+    return sent["messages"]
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tools",
+    [[MCP_REFERENCE, READ_TOOL], [READ_TOOL]],
+    ids=["model-with-the-mcp-server", "model-without-the-mcp-server"],
+)
 @pytest.mark.parametrize(
     "turns",
     [
@@ -601,8 +648,9 @@ async def test_anthropic_messages_with_mcp_shows_the_client_the_calls_it_ran_bef
     ],
     ids=["call-from-an-earlier-round", "call-from-the-same-turn"],
 )
-async def test_anthropic_messages_with_mcp_gives_the_model_back_every_call_it_ran_when_the_client_replays_the_turn(
+async def test_a_replayed_turn_gives_the_model_back_every_call_the_gateway_ran(
     turns: tuple[dict[str, object], ...],
+    tools: list[dict[str, object]],  # mutable-ok: mirrors the request body's tools list
 ) -> None:
     prompt: Final = {"role": "user", "content": "add 2 and 3, then read /etc/hostname"}
     first, _, _ = await _run_gateway_turn([MCP_REFERENCE, READ_TOOL], {"add": "math"}, *turns, messages=(prompt,))
@@ -612,12 +660,7 @@ async def test_anthropic_messages_with_mcp_gives_the_model_back_every_call_it_ra
         {"role": "user", "content": [CLIENT_READ_RESULT]},
     )
 
-    _, execute, backend = await _run_gateway_turn(
-        [MCP_REFERENCE, READ_TOOL], {"add": "math"}, END_TURN, messages=replayed
-    )
-
-    assert not execute.called
-    assert backend.call_args_list[0].kwargs["messages"] == [
+    assert await _history_the_model_gets(tools, replayed) == [
         prompt,
         {"role": "assistant", "content": [GATEWAY_ADD_CALL]},
         {
@@ -637,33 +680,30 @@ async def test_anthropic_messages_with_mcp_gives_the_model_back_every_call_it_ra
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "foreign_call",
-    [{**SURFACED_ADD_CALL, "server_name": "another-server"}, {**SURFACED_ADD_CALL, "name": "subtract"}],
-    ids=["another-server", "a-tool-the-gateway-does-not-serve"],
-)
-async def test_anthropic_messages_with_mcp_leaves_mcp_blocks_it_did_not_run_in_the_history_untouched(
-    foreign_call: dict[str, object],  # mutable-ok: a raw mcp_tool_use block from the client's history
-) -> None:
-    assistant: Final = {"role": "assistant", "content": [foreign_call, SURFACED_ADD_RESULT, CLIENT_READ_CALL]}
-    history: Final = ({"role": "user", "content": "hi"}, assistant, {"role": "user", "content": [CLIENT_READ_RESULT]})
+async def test_a_replayed_turn_leaves_mcp_blocks_the_gateway_did_not_run_untouched() -> None:
+    connector_call: Final = {**SURFACED_ADD_CALL, "id": "mcptoolu_add"}
+    connector_result: Final = {**SURFACED_ADD_RESULT, "tool_use_id": "mcptoolu_add"}
+    history: Final = (
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": [connector_call, connector_result, CLIENT_READ_CALL]},
+        {"role": "user", "content": [CLIENT_READ_RESULT]},
+    )
 
-    _, _, backend = await _run_gateway_turn([MCP_REFERENCE, READ_TOOL], {"add": "math"}, END_TURN, messages=history)
-
-    assert backend.call_args_list[0].kwargs["messages"] == list(history)
+    assert await _history_the_model_gets([MCP_REFERENCE, READ_TOOL], history) == list(history)
 
 
 @pytest.mark.asyncio
-async def test_anthropic_messages_with_mcp_drops_a_replayed_call_of_its_own_that_lost_its_result() -> None:
+async def test_a_replayed_turn_drops_a_gateway_call_that_lost_its_result() -> None:
     history: Final = (
         {"role": "user", "content": "hi"},
         {"role": "assistant", "content": [SURFACED_ADD_CALL, CLIENT_READ_CALL]},
         {"role": "user", "content": [CLIENT_READ_RESULT]},
     )
 
-    _, _, backend = await _run_gateway_turn([MCP_REFERENCE, READ_TOOL], {"add": "math"}, END_TURN, messages=history)
+    sent: Final = await _history_the_model_gets([MCP_REFERENCE, READ_TOOL], history)
 
-    assert backend.call_args_list[0].kwargs["messages"][1] == {"role": "assistant", "content": [CLIENT_READ_CALL]}
+    assert isinstance(sent, list)
+    assert sent[1] == {"role": "assistant", "content": [CLIENT_READ_CALL]}
 
 
 @pytest.mark.asyncio

@@ -1050,6 +1050,137 @@ pub fn flatten_unencrypted_web_search_results(messages: Vec<Message>) -> Vec<Mes
         .collect()
 }
 
+const MCP_TOOL_USE: &str = "mcp_tool_use";
+const MCP_TOOL_RESULT: &str = "mcp_tool_result";
+const SURFACED_GATEWAY_CALL_ID_PREFIX: &str = "litellm_mcp_";
+
+fn is_other_block(block: &ContentBlock, kind: &str) -> bool {
+    matches!(block.known_type(), Some(ContentBlockType::Other(other)) if other == kind)
+}
+
+fn is_surfaced_gateway_call(block: &ContentBlock) -> bool {
+    is_other_block(block, MCP_TOOL_USE)
+        && block
+            .id
+            .as_deref()
+            .is_some_and(|id| id.starts_with(SURFACED_GATEWAY_CALL_ID_PREFIX))
+}
+
+fn model_tool_use_id(surfaced: Option<String>) -> Option<String> {
+    surfaced.map(|id| {
+        id.strip_prefix(SURFACED_GATEWAY_CALL_ID_PREFIX)
+            .map_or_else(|| id.clone(), str::to_owned)
+    })
+}
+
+fn replayed_gateway_call(block: ContentBlock) -> ContentBlock {
+    ContentBlock {
+        block_type: Some(Recognized::Known(ContentBlockType::ToolUse)),
+        id: model_tool_use_id(block.id),
+        name: block.name,
+        input: Some(block.input.unwrap_or_else(|| json!({}))),
+        ..ContentBlock::default()
+    }
+}
+
+fn replayed_gateway_result(block: ContentBlock) -> ContentBlock {
+    let is_error = block.extra.get("is_error") == Some(&Value::Bool(true));
+    ContentBlock {
+        block_type: Some(Recognized::Known(ContentBlockType::ToolResult)),
+        tool_use_id: model_tool_use_id(block.tool_use_id),
+        content: Some(block.content.unwrap_or_else(|| json!([]))),
+        extra: serde_json::Map::from_iter([("is_error".to_owned(), Value::Bool(is_error))]),
+        ..ContentBlock::default()
+    }
+}
+
+#[derive(Default)]
+struct GatewayRound {
+    calls: Vec<ContentBlock>,
+    results: Vec<ContentBlock>,
+}
+
+fn surfaced_gateway_call_ids(message: &Message) -> HashSet<String> {
+    match &message.content {
+        MessageContent::Blocks(blocks) if message.role == "assistant" => blocks
+            .iter()
+            .filter(|block| is_surfaced_gateway_call(block))
+            .filter_map(|block| block.id.clone())
+            .collect(),
+        _ => HashSet::new(),
+    }
+}
+
+fn gateway_rounds(blocks: Vec<ContentBlock>, call_ids: &HashSet<String>) -> Vec<GatewayRound> {
+    let answered: HashSet<String> = blocks
+        .iter()
+        .filter(|block| is_other_block(block, MCP_TOOL_RESULT))
+        .filter_map(|block| block.tool_use_id.clone())
+        .filter(|id| call_ids.contains(id))
+        .collect();
+    let is_answer = |block: &ContentBlock| {
+        is_other_block(block, MCP_TOOL_RESULT)
+            && block
+                .tool_use_id
+                .as_ref()
+                .is_some_and(|id| answered.contains(id))
+    };
+    let kept = blocks.into_iter().filter(|block| {
+        !is_surfaced_gateway_call(block)
+            || block.id.as_ref().is_some_and(|id| answered.contains(id))
+    });
+    let (rounds, _) = kept.fold(
+        (Vec::<GatewayRound>::new(), false),
+        |(mut rounds, after_answer), block| {
+            let answer = is_answer(&block);
+            if rounds.is_empty() || (after_answer && !answer) {
+                rounds.push(GatewayRound::default());
+            }
+            if let Some(round) = rounds.last_mut() {
+                match (answer, is_surfaced_gateway_call(&block)) {
+                    (true, _) => round.results.push(replayed_gateway_result(block)),
+                    (false, true) => round.calls.push(replayed_gateway_call(block)),
+                    (false, false) => round.calls.push(block),
+                }
+            }
+            (rounds, answer)
+        },
+    );
+    rounds
+}
+
+fn with_gateway_calls_replayed(message: Message) -> Vec<Message> {
+    let call_ids = surfaced_gateway_call_ids(&message);
+    match message.content {
+        MessageContent::Blocks(blocks) if !call_ids.is_empty() => gateway_rounds(blocks, &call_ids)
+            .into_iter()
+            .flat_map(|round| {
+                [
+                    (!round.calls.is_empty()).then(|| Message {
+                        role: message.role.clone(),
+                        content: MessageContent::Blocks(round.calls),
+                        extra: message.extra.clone(),
+                    }),
+                    (!round.results.is_empty()).then(|| Message {
+                        role: USER.to_owned(),
+                        content: MessageContent::Blocks(round.results),
+                        extra: serde_json::Map::new(),
+                    }),
+                ]
+            })
+            .flatten()
+            .collect(),
+        content => vec![Message { content, ..message }],
+    }
+}
+
+pub fn replay_gateway_calls(messages: Vec<Message>) -> Vec<Message> {
+    messages
+        .into_iter()
+        .flat_map(with_gateway_calls_replayed)
+        .collect()
+}
+
 const CONTENT: &str = "content";
 const USER: &str = "user";
 

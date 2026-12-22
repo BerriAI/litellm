@@ -14,9 +14,9 @@ use crate::{
         fill_empty_raw_tool_use_ids, fill_empty_tool_use_ids,
         flatten_unencrypted_raw_web_search_results, flatten_unencrypted_web_search_results,
         map_messages, map_messages_rejecting_emptied, non_string_system_text_path,
-        non_string_user_text_path, sanitize_raw_tool_use_ids, sanitize_tool_use_ids,
-        strip_empty_content_blocks, strip_empty_raw_content_blocks, strip_provider_specific_fields,
-        strip_raw_provider_specific_fields,
+        non_string_user_text_path, replay_gateway_calls, sanitize_raw_tool_use_ids,
+        sanitize_tool_use_ids, strip_empty_content_blocks, strip_empty_raw_content_blocks,
+        strip_provider_specific_fields, strip_raw_provider_specific_fields,
     },
     base_llm::messages::context::MessagesShapeOptions,
 };
@@ -113,7 +113,7 @@ fn sanitize_anthropic_messages(
     messages: Vec<Message>,
     rewrites_tool_use_ids: bool,
 ) -> Vec<Message> {
-    let stripped = strip_empty_content_blocks(messages);
+    let stripped = strip_empty_content_blocks(replay_gateway_calls(messages));
     let identified = if rewrites_tool_use_ids {
         sanitize_tool_use_ids(stripped)
     } else {
@@ -284,6 +284,59 @@ mod tests {
                 {"type": "text", "text": "Web search results:\n\nURL: u"}
             ]},
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "functions_Bash_0", "content": "ok"}]}
+        ]),
+    )]
+    #[case::replayed_mcp_gateway_calls(
+        json!([
+            {"role": "user", "content": "add 2 and 3, then read /etc/hostname"},
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "Adding and reading."},
+                {"type": "mcp_tool_use", "id": "litellm_mcp_toolu_add", "name": "add", "server_name": "math", "input": {"a": 2, "b": 3}},
+                {"type": "mcp_tool_result", "tool_use_id": "litellm_mcp_toolu_add", "is_error": false, "content": [{"type": "text", "text": "5"}]},
+                {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": "/etc/hostname"}}
+            ]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_read", "content": "laptop"}]}
+        ]),
+        json!([
+            {"role": "user", "content": "add 2 and 3, then read /etc/hostname"},
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "Adding and reading."},
+                {"type": "tool_use", "id": "toolu_add", "name": "add", "input": {"a": 2, "b": 3}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_add", "content": [{"type": "text", "text": "5"}], "is_error": false}
+            ]},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": "/etc/hostname"}}
+            ]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_read", "content": "laptop"}]}
+        ]),
+    )]
+    #[case::mcp_gateway_call_that_lost_its_result(
+        json!([
+            {"role": "assistant", "content": [
+                {"type": "mcp_tool_use", "id": "litellm_mcp_toolu_add", "name": "add", "server_name": "math", "input": {}},
+                {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {}}
+            ]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_read", "content": "laptop"}]}
+        ]),
+        json!([
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_read", "content": "laptop"}]}
+        ]),
+    )]
+    #[case::mcp_blocks_from_anthropics_own_connector(
+        json!([
+            {"role": "assistant", "content": [
+                {"type": "mcp_tool_use", "id": "mcptoolu_01", "name": "add", "server_name": "math", "input": {}},
+                {"type": "mcp_tool_result", "tool_use_id": "mcptoolu_01", "is_error": false, "content": [{"type": "text", "text": "5"}]}
+            ]}
+        ]),
+        json!([
+            {"role": "assistant", "content": [
+                {"type": "mcp_tool_use", "id": "mcptoolu_01", "name": "add", "server_name": "math", "input": {}},
+                {"type": "mcp_tool_result", "tool_use_id": "mcptoolu_01", "is_error": false, "content": [{"type": "text", "text": "5"}]}
+            ]}
         ]),
     )]
     fn sanitize_anthropic_messages_cleans_replayed_history(
