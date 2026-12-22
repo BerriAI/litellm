@@ -23,6 +23,7 @@ import asyncio
 import socket
 from collections.abc import Mapping, Sequence
 from ipaddress import ip_address, ip_network
+from types import MappingProxyType
 from typing import Any, Final, Protocol, TypeAlias
 from urllib.parse import quote, urlparse, urlsplit, urlunparse
 
@@ -52,6 +53,7 @@ class _UrlFetcher(Protocol):
         headers: dict[str, str] | None = None,
         follow_redirects: bool = False,
         timeout: float | httpx.Timeout | None = None,
+        extensions: dict[str, Any] | None = None,
     ) -> httpx.Response: ...
 
 
@@ -66,6 +68,7 @@ class _AsyncUrlFetcher(Protocol):
         follow_redirects: bool = False,
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
+        extensions: dict[str, Any] | None = None,
     ) -> httpx.Response: ...
 
 
@@ -89,6 +92,7 @@ _CLOUD_METADATA_EXCEPTIONS: Final = [
     ip_network("168.63.129.16/32"),  # Azure Wire Server
     ip_network("192.0.0.0/24"),
 ]
+_NAT64_WELL_KNOWN_PREFIX: Final = ip_network("64:ff9b::/96")  # RFC 6052
 
 _ALLOWED_SCHEMES: Final = ("http", "https")
 
@@ -168,9 +172,12 @@ def _is_blocked_ip(addr: str) -> bool:
         ip = ip_address(addr)
     except ValueError:
         return True  # fail-closed: unparseable addresses are blocked
-    if ip.version == 6 and hasattr(ip, "ipv4_mapped") and ip.ipv4_mapped:
-        ip = ip.ipv4_mapped
-    if not ip.is_global or ip.is_multicast:
+    if ip.version == 6:
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip in _NAT64_WELL_KNOWN_PREFIX:
+            ip = ip_address(ip.packed[-4:])
+    if not ip.is_global or ip.is_multicast or ip.is_reserved:
         return True
     return any(ip in net for net in _CLOUD_METADATA_EXCEPTIONS)
 
@@ -324,7 +331,7 @@ def _checked_ip(sockaddr: _SockAddr, *, invalid_host: type[SSRFError], blocked_i
         raise blocked_ip(
             f"URL targets a blocked address ({ip}). "
             "If this is a legitimate internal service, add the host "
-            "to `user_url_allowed_hosts` in litellm_settings."
+            "to `user_url_allowed_hosts` in general_settings."
         )
     return ip
 
@@ -372,7 +379,6 @@ def validate_url(url: str) -> tuple[str, str]:
     host_header: Final = _format_host_header(ascii_hostname, effective_port, default_port)
 
     is_allowlisted: Final = _is_host_allowlisted(hostname, effective_port)
-
     addrinfo: Final = _resolve_host(hostname, effective_port)
     if not is_allowlisted:
         for entry in addrinfo:
@@ -383,7 +389,7 @@ def validate_url(url: str) -> tuple[str, str]:
     # to a different server because the cert wouldn't match.
     # When SSL verification is disabled, this defense doesn't apply, so
     # we rewrite to the validated IP like HTTP.
-    from litellm.llms.custom_httpx.http_handler import get_ssl_verify
+    from litellm.llms.custom_httpx.http_handler import get_ssl_verify  # noqa: PLC0415
 
     ssl_verify: Final = get_ssl_verify()
     if parsed.scheme == "https" and ssl_verify is not False:
@@ -409,6 +415,52 @@ def validate_url(url: str) -> tuple[str, str]:
     rewritten: Final = urlunparse((parsed.scheme, new_netloc, parsed.path, parsed.params, parsed.query, ""))
 
     return rewritten, host_header
+
+
+def validate_outbound_url(url: str) -> tuple[str, ...]:
+    """Validate an outbound URL (such as a discovered OAuth endpoint) against SSRF.
+
+    Enforces ``http``/``https`` scheme, non-empty hostname, no embedded userinfo,
+    and rejects DNS results targeting non-global, multicast, reserved, cloud
+    metadata, IPv4-mapped IPv6, or NAT64 addresses. Respects
+    ``litellm.user_url_validation`` and ``litellm.user_url_allowed_hosts``.
+
+    Returns the deduplicated tuple of validated resolved IP addresses in
+    ``getaddrinfo`` order, or ``()`` when validation is skipped via
+    ``user_url_validation=False`` or ``user_url_allowed_hosts``.
+    """
+    if not getattr(litellm, "user_url_validation", True):
+        return ()
+
+    try:
+        parsed: Final = urlparse(url)
+        port: Final = parsed.port
+    except ValueError as exc:
+        raise SSRFError(f"Invalid URL: {exc}") from exc
+
+    if parsed.scheme not in _ALLOWED_SCHEMES:
+        raise SSRFError(f"URL scheme '{parsed.scheme}' is not allowed")
+
+    if parsed.username is not None or parsed.password is not None:
+        raise SSRFError("URL must not contain embedded credentials")
+
+    hostname: Final = parsed.hostname
+    if not hostname:
+        raise SSRFError("URL has no hostname")
+
+    effective_port: Final = port if port is not None else _default_port_for_scheme(parsed.scheme)
+    if _is_host_allowlisted(hostname, effective_port):
+        return ()
+
+    addresses: Final = _resolve_host(hostname, effective_port)
+    return tuple(dict.fromkeys(_checked_ip(entry[4], invalid_host=SSRFError) for entry in addresses))
+
+
+async def async_validate_outbound_url(url: str) -> tuple[str, ...]:
+    """Async wrapper around ``validate_outbound_url``."""
+    if not getattr(litellm, "user_url_validation", True):
+        return ()
+    return await asyncio.to_thread(validate_outbound_url, url)
 
 
 def assert_same_origin(candidate_url: str, expected_url: str) -> None:
@@ -465,121 +517,6 @@ def _extract_redirect_url(response: httpx.Response, request_url: str) -> str:
     return str(httpx.URL(request_url).join(location))
 
 
-def safe_get(client: _UrlFetcher, url: str, **kwargs: Any) -> httpx.Response:
-    """
-    Fetch a user-supplied URL with SSRF protection on every redirect hop.
-
-    Validates the initial URL and each redirect target before making the
-    request. No DNS rebinding (resolve-and-rewrite). No redirect bypass
-    (each hop validated). No breaking change for legitimate CDN redirects.
-
-    When ``litellm.user_url_validation`` is False, validation is bypassed
-    and this function delegates to ``client.get(url, follow_redirects=True)``.
-
-    Args:
-        client: An httpx.Client (sync).
-        url: The user-supplied URL.
-        **kwargs: Additional kwargs passed to client.get().
-
-    Returns:
-        The final httpx.Response.
-    """
-    if not getattr(litellm, "user_url_validation", True):
-        kwargs.setdefault("follow_redirects", True)
-        unvalidated: Final[_ResponseView] = {"response": client.get(url, **kwargs)}
-        return unvalidated["response"]
-    fetcher_view: Final[_FetcherView] = {"fetcher": client}
-    fetcher: Final = fetcher_view["fetcher"]
-    kwargs.pop("follow_redirects", None)
-    headers_view: Final[_CallerHeadersView] = {"headers": kwargs.pop("headers", {})}
-    for _ in range(_MAX_REDIRECTS):
-        validated_url, original_host = validate_url(url)
-        response = fetcher.get(
-            validated_url,
-            headers={**headers_view["headers"], "Host": original_host},
-            follow_redirects=False,
-            **kwargs,
-        )
-        if not response.is_redirect:
-            return response
-        # Resolve the next hop against the ORIGINAL (pre-rewrite) URL so
-        # relative Location headers keep the original hostname.
-        url = _extract_redirect_url(response, url)
-    raise SSRFError("Too many redirects")
-
-
-async def async_safe_get(client: _AsyncUrlFetcher, url: str, **kwargs: Any) -> httpx.Response:
-    """Async version of safe_get."""
-    if not getattr(litellm, "user_url_validation", True):
-        kwargs.setdefault("follow_redirects", True)
-        unvalidated: Final[_ResponseView] = {"response": await client.get(url, **kwargs)}
-        return unvalidated["response"]
-    fetcher_view: Final[_AsyncFetcherView] = {"fetcher": client}
-    fetcher: Final = fetcher_view["fetcher"]
-    kwargs.pop("follow_redirects", None)
-    headers_view: Final[_CallerHeadersView] = {"headers": kwargs.pop("headers", {})}
-    for _ in range(_MAX_REDIRECTS):
-        validated_url, original_host = await asyncio.to_thread(validate_url, url)
-        response = await fetcher.get(
-            validated_url,
-            headers={**headers_view["headers"], "Host": original_host},
-            follow_redirects=False,
-            **kwargs,
-        )
-        if not response.is_redirect:
-            return response
-        # Resolve the next hop against the ORIGINAL (pre-rewrite) URL so
-        # relative Location headers keep the original hostname.
-        url = _extract_redirect_url(response, url)
-    raise SSRFError("Too many redirects")
-
-
-def validate_outbound_url(url: str) -> tuple[str, ...]:
-    """Validate an outbound URL (such as a discovered OAuth endpoint) against SSRF.
-
-    Enforces ``http``/``https`` scheme, non-empty hostname, no embedded userinfo,
-    and rejects DNS results targeting non-global, multicast, reserved, cloud
-    metadata, IPv4-mapped IPv6, or NAT64 addresses. Respects
-    ``litellm.user_url_validation`` and ``litellm.user_url_allowed_hosts``.
-
-    Returns the deduplicated tuple of validated resolved IP addresses in
-    ``getaddrinfo`` order, or ``()`` when validation is skipped via
-    ``user_url_validation=False`` or ``user_url_allowed_hosts``.
-    """
-    if not getattr(litellm, "user_url_validation", True):
-        return ()
-
-    try:
-        parsed: Final = urlparse(url)
-        port: Final = parsed.port
-    except ValueError as exc:
-        raise SSRFError(f"Invalid URL: {exc}") from exc
-
-    if parsed.scheme not in _ALLOWED_SCHEMES:
-        raise SSRFError(f"URL scheme '{parsed.scheme}' is not allowed")
-
-    if parsed.username is not None or parsed.password is not None:
-        raise SSRFError("URL must not contain embedded credentials")
-
-    hostname: Final = parsed.hostname
-    if not hostname:
-        raise SSRFError("URL has no hostname")
-
-    effective_port: Final = port if port is not None else _default_port_for_scheme(parsed.scheme)
-    if _is_host_allowlisted(hostname, effective_port):
-        return ()
-
-    addresses: Final = _resolve_host(hostname, effective_port)
-    return tuple(dict.fromkeys(_checked_ip(entry[4], invalid_host=SSRFError) for entry in addresses))
-
-
-async def async_validate_outbound_url(url: str) -> tuple[str, ...]:
-    """Async wrapper around ``validate_outbound_url``."""
-    if not getattr(litellm, "user_url_validation", True):
-        return ()
-    return await asyncio.to_thread(validate_outbound_url, url)
-
-
 def _uses_https_proxy(client: object, target_url: str) -> bool:
     raw: Final = getattr(client, "client", client)
     if not isinstance(raw, (httpx.Client, httpx.AsyncClient)):
@@ -618,17 +555,125 @@ def _hop_headers(base_headers: Mapping[str, str], original_host: str, *, close_c
     return headers
 
 
+def safe_get(client: _UrlFetcher, url: str, **kwargs: Any) -> httpx.Response:
+    """
+    Fetch a user-supplied URL with SSRF protection on every redirect hop.
+
+    Validates the initial URL and each redirect target before making the
+    request. No DNS rebinding (resolve-and-rewrite). No redirect bypass
+    (each hop validated). No breaking change for legitimate CDN redirects.
+
+    When ``litellm.user_url_validation`` is False, validation is bypassed
+    and this function delegates to ``client.get(url, follow_redirects=True)``.
+
+    Args:
+        client: An httpx.Client (sync).
+        url: The user-supplied URL.
+        **kwargs: Additional kwargs passed to client.get().
+
+    Returns:
+        The final httpx.Response.
+    """
+    if not getattr(litellm, "user_url_validation", True):
+        kwargs.setdefault("follow_redirects", True)
+        unvalidated: Final[_ResponseView] = {"response": client.get(url, **kwargs)}
+        return unvalidated["response"]
+    fetcher_view: Final[_FetcherView] = {"fetcher": client}
+    fetcher: Final = fetcher_view["fetcher"]
+    kwargs.pop("follow_redirects", None)
+    headers_view: Final[_CallerHeadersView] = {"headers": kwargs.pop("headers", {})}
+    caller_extensions: Final[Mapping[str, Any] | None] = kwargs.pop("extensions", None)
+    for _ in range(_MAX_REDIRECTS):
+        validated_url, original_host = validate_url(url)
+        hop_extensions, sni_rewritten = _sni_hop_options(fetcher, url, validated_url, caller_extensions)
+        hop_kwargs = {**kwargs, "extensions": hop_extensions} if hop_extensions is not None else kwargs
+        response = fetcher.get(
+            validated_url,
+            headers=_hop_headers(headers_view["headers"], original_host, close_connection=sni_rewritten),
+            follow_redirects=False,
+            **hop_kwargs,
+        )
+        if not response.is_redirect:
+            return response
+        # Resolve the next hop against the ORIGINAL (pre-rewrite) URL so
+        # relative Location headers keep the original hostname.
+        url = _extract_redirect_url(response, url)
+    raise SSRFError("Too many redirects")
+
+
+async def async_safe_get(client: _AsyncUrlFetcher, url: str, **kwargs: Any) -> httpx.Response:
+    """Async version of safe_get."""
+    if not getattr(litellm, "user_url_validation", True):
+        kwargs.setdefault("follow_redirects", True)
+        unvalidated: Final[_ResponseView] = {"response": await client.get(url, **kwargs)}
+        return unvalidated["response"]
+    fetcher_view: Final[_AsyncFetcherView] = {"fetcher": client}
+    fetcher: Final = fetcher_view["fetcher"]
+    kwargs.pop("follow_redirects", None)
+    headers_view: Final[_CallerHeadersView] = {"headers": kwargs.pop("headers", {})}
+    caller_extensions: Final[Mapping[str, Any] | None] = kwargs.pop("extensions", None)
+    for _ in range(_MAX_REDIRECTS):
+        validated_url, original_host = await asyncio.to_thread(validate_url, url)
+        hop_extensions, sni_rewritten = _sni_hop_options(fetcher, url, validated_url, caller_extensions)
+        hop_kwargs = {**kwargs, "extensions": hop_extensions} if hop_extensions is not None else kwargs
+        response = await fetcher.get(
+            validated_url,
+            headers=_hop_headers(headers_view["headers"], original_host, close_connection=sni_rewritten),
+            follow_redirects=False,
+            **hop_kwargs,
+        )
+        if not response.is_redirect:
+            return response
+        # Resolve the next hop against the ORIGINAL (pre-rewrite) URL so
+        # relative Location headers keep the original hostname.
+        url = _extract_redirect_url(response, url)
+    raise SSRFError("Too many redirects")
+
+
+async def async_get_configured_url(client: _AsyncUrlFetcher, url: str, **kwargs: Any) -> httpx.Response:
+    """GET an operator-configured URL as typed, following redirects on its own origin the same way.
+
+    A redirect that leaves the configured origin continues through ``async_safe_get``.
+    """
+    if not getattr(litellm, "user_url_validation", True):
+        configured: Final[_ResponseView] = {"response": await client.get(url, **kwargs)}
+        return configured["response"]
+    kwargs.pop("follow_redirects", None)
+    configured_origins: Final = origins_kept_by_redirect(url)
+    for _ in range(_MAX_REDIRECTS):
+        response = await client.get(url, follow_redirects=False, **kwargs)
+        if not response.is_redirect:
+            return response
+        url = _extract_redirect_url(response, url)
+        if _origin_of(url, allow_userinfo=True) not in configured_origins:
+            return await async_safe_get(client, url, **kwargs)
+    raise SSRFError("Too many redirects")
+
+
+_DEFAULT_PORTS: Final = MappingProxyType({"http": 80, "https": 443})
+
+
 def _origin_of(url: str, *, allow_userinfo: bool = False) -> tuple[str, str, int] | None:
     try:
         parsed: Final = httpx.URL(url)
         host: Final = parsed.host
     except (httpx.InvalidURL, UnicodeError):
         return None
-    if parsed.scheme not in _ALLOWED_SCHEMES or not host or parsed.port == 0:
+    if parsed.scheme not in _DEFAULT_PORTS or not host or parsed.port == 0:
         return None
     if not allow_userinfo and parsed.userinfo:
         return None
-    return parsed.scheme, host, parsed.port if parsed.port is not None else _default_port_for_scheme(parsed.scheme)
+    return parsed.scheme, host, parsed.port if parsed.port is not None else _DEFAULT_PORTS[parsed.scheme]
+
+
+def origins_kept_by_redirect(url: str) -> frozenset[tuple[str, str, int]]:
+    """Origins a redirect from ``url`` stays on: its own, or the HTTPS upgrade of an HTTP origin."""
+    origin: Final = _origin_of(url, allow_userinfo=True)
+    if origin is None:
+        return frozenset()
+    if origin[0] != "http":
+        return frozenset({origin})
+    return frozenset({origin, ("https", origin[1], 443 if origin[2] == 80 else origin[2])})
 
 
 _Origin: TypeAlias = tuple[str, str | None, int | None]

@@ -1738,10 +1738,11 @@ async def _run_refresh(monkeypatch, server, response_body=None):
 
     captured: dict = {}
 
-    async def _post(url, headers=None, data=None):
+    async def _post(url, headers=None, data=None, follow_redirects=None):
         captured["url"] = url
         captured["headers"] = headers
         captured["data"] = data
+        captured["follow_redirects"] = follow_redirects
         return _RefreshResponse(response_body or {"access_token": "at-new", "expires_in": 3600})
 
     monkeypatch.setattr(db_mod, "get_async_httpx_client", lambda **_: SimpleNamespace(post=_post))
@@ -1847,6 +1848,7 @@ async def test_refresh_user_oauth_token_uses_client_secret_basic(monkeypatch):
     import litellm.proxy._experimental.mcp_server.db as db_mod
 
     server = MagicMock(oauth_identity_binding=None)
+    server.effective_token_url = None
     server.token_url = "https://idp.example.com/oauth2/token"
     server.server_id = "srv"
     server.client_id = "cid"
@@ -1886,6 +1888,7 @@ async def test_refresh_user_oauth_token_defaults_to_client_secret_post(monkeypat
     import litellm.proxy._experimental.mcp_server.db as db_mod
 
     server = MagicMock(oauth_identity_binding=None)
+    server.effective_token_url = None
     server.token_url = "https://idp.example.com/oauth2/token"
     server.server_id = "srv"
     server.client_id = "cid"
@@ -2318,3 +2321,24 @@ async def test_silent_refresh_preserves_omitted_scope_but_accepts_explicit_grant
         **({"scope": provider_scope} if provider_scope is not None else {}),
     })
     assert db_mod.store_user_oauth_credential.await_args.kwargs["scopes"] == expected
+
+
+@pytest.mark.asyncio
+async def test_refresh_user_oauth_token_blocks_ssrf_and_disables_redirects(monkeypatch):
+    import litellm.proxy._experimental.mcp_server.db as db_mod
+
+    mock_client = AsyncMock()
+    monkeypatch.setattr(db_mod, "get_async_httpx_client", lambda **_: mock_client)
+    ssrf_server = _refresh_server(token_url="http://169.254.169.254/latest/meta-data/")
+    result = await db_mod.refresh_user_oauth_token(
+        prisma_client=MagicMock(),
+        user_id="alice",
+        server=ssrf_server,
+        cred={"refresh_token": "rt-old"},
+    )
+    assert result is None
+    mock_client.post.assert_not_called()
+
+    _, captured = await _run_refresh(monkeypatch, _refresh_server())
+    assert captured["follow_redirects"] is False
+

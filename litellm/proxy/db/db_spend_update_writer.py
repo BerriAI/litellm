@@ -53,6 +53,7 @@ from litellm.proxy._types import (
     ToolDiscoveryQueueItem,
 )
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET, project_cache_key
+from litellm.proxy.db.column_types import conform_spend_log_columns
 from litellm.proxy.db.daily_spend_bulk_upsert import (
     DAILY_SPEND_TABLES,
     build_bulk_upsert,
@@ -585,24 +586,28 @@ class DBSpendUpdateWriter:
             )
 
             llm_router: Final = get_llm_router()
-            payload: Final = get_logging_payload(
+            raw_payload: Final = get_logging_payload(
                 kwargs=kwargs,
                 response_obj=completion_response,
                 start_time=start_time,
                 end_time=end_time,
                 llm_router=llm_router,
             )
-            payload["spend"] = response_cost or 0.0
-            if isinstance(payload["startTime"], datetime):
-                payload["startTime"] = payload["startTime"].isoformat()
-            if isinstance(payload["endTime"], datetime):
-                payload["endTime"] = payload["endTime"].isoformat()
+            raw_payload["spend"] = response_cost or 0.0
+            if isinstance(raw_payload["startTime"], datetime):
+                raw_payload["startTime"] = raw_payload["startTime"].isoformat()
+            if isinstance(raw_payload["endTime"], datetime):
+                raw_payload["endTime"] = raw_payload["endTime"].isoformat()
 
             if org_id is not None and org_id != "":
-                payload["organization_id"] = org_id
+                raw_payload["organization_id"] = org_id
 
             if team_id is not None and team_id != "":
-                payload["team_id"] = team_id
+                raw_payload["team_id"] = team_id
+
+            payload: Final = cast(  # cast-ok: the conformed copy has the payload's keys
+                SpendLogsPayload, conform_spend_log_columns(raw_payload, containers_only=True)
+            )
 
             if fal_result_id is not None:
                 if prisma_client is None:
@@ -752,7 +757,8 @@ class DBSpendUpdateWriter:
         )
 
         row: Final = spend_log_row_with_retained_metadata(
-            _batch_cost_row_to_write(payload, disable_spend_logs), configured_spend_logs_metadata_fields()
+            conform_spend_log_columns(_batch_cost_row_to_write(payload, disable_spend_logs)),
+            configured_spend_logs_metadata_fields(),
         )
         spend_logs: Final = SpendLogsRepository(prisma_client).table
         try:
@@ -1494,9 +1500,9 @@ class DBSpendUpdateWriter:
         response_cost: float | None,
         agent_id: str | None,
         prisma_client: PrismaClient | None,
-    ):
+    ) -> None:
         try:
-            if agent_id is None or prisma_client is None:
+            if not isinstance(agent_id, str) or prisma_client is None:
                 return
 
             await self.spend_update_queue.add_update(

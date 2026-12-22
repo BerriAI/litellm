@@ -536,3 +536,10 @@ def test_batch_file_caps_accept_only_positive_limits(setting):
         with pytest.raises(ValidationError):
             ConfigGeneralSettings.model_validate({setting: invalid})
     assert getattr(ConfigGeneralSettings.model_validate({setting: 3}), setting) == 3
+
+
+def test_config_update_keeps_the_request_parser_setting() -> None:
+    from litellm.proxy._types import ConfigGeneralSettings
+
+    settings: Final = ConfigGeneralSettings.model_validate({"parse_request_body_like_route": False})
+    assert settings.model_dump(exclude_unset=True)["parse_request_body_like_route"] is False

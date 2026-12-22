@@ -29,6 +29,7 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
+from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import *
 from litellm.proxy.auth.auth_checks import (
@@ -1874,6 +1875,68 @@ async def bulk_update_processed_users(
         raise HTTPException(status_code=500, detail={"error": str(e)})
 
 
+_BULK_ALL_USERS_SCALAR_COLUMNS: Final[frozenset[str]] = frozenset(
+    {
+        "user_alias",
+        "team_id",
+        "user_role",
+        "max_budget",
+        "spend",
+        "max_parallel_requests",
+        "tpm_limit",
+        "rpm_limit",
+        "budget_duration",
+        "budget_reset_at",
+    }
+)
+_BULK_ALL_USERS_STRING_ARRAY_COLUMNS: Final[frozenset[str]] = frozenset(
+    {"models", "allowed_cache_controls", "policies"}
+)
+_BULK_ALL_USERS_JSON_COLUMNS: Final[frozenset[str]] = frozenset({"model_max_budget", "metadata"})
+_BULK_ALL_USERS_ALLOWED_COLUMNS: Final[frozenset[str]] = (
+    _BULK_ALL_USERS_SCALAR_COLUMNS | _BULK_ALL_USERS_STRING_ARRAY_COLUMNS | _BULK_ALL_USERS_JSON_COLUMNS
+)
+
+
+def _is_string_list(value: object) -> bool:
+    if not isinstance(value, list):
+        return False
+    items: Final = cast(Sequence[object], value)  # cast-ok: narrowed from object by isinstance(list)
+    return all(isinstance(item, str) for item in items)
+
+
+def _prepare_bulk_all_users_update_data(
+    non_default_values: Mapping[str, object],
+) -> Mapping[str, object]:
+    unsupported_fields: Final = sorted(
+        field for field in non_default_values if field not in _BULK_ALL_USERS_ALLOWED_COLUMNS
+    )
+    if unsupported_fields:
+        unsupported_error: Final[HTTPExceptionErrorDetail] = {
+            "error": (
+                f"Fields {', '.join(unsupported_fields)} are not supported with all_users=True. "
+                "Use per-user updates via the 'users' list instead."
+            )
+        }
+        raise HTTPException(status_code=400, detail=unsupported_error)
+
+    invalid_string_array_fields: Final = sorted(
+        field
+        for field in _BULK_ALL_USERS_STRING_ARRAY_COLUMNS
+        if field in non_default_values and not _is_string_list(non_default_values[field])
+    )
+    if invalid_string_array_fields:
+        invalid_list_error: Final[HTTPExceptionErrorDetail] = {
+            "error": f"Field '{invalid_string_array_fields[0]}' must be a list of strings."
+        }
+        raise HTTPException(status_code=400, detail=invalid_list_error)
+
+    return {
+        field: (safe_dumps(value) if field in _BULK_ALL_USERS_JSON_COLUMNS and value is not None else value)
+        for field, value in non_default_values.items()
+    }
+
+
 @router.post(
     "/user/bulk_update",
     tags=["Internal User management"],
@@ -2005,6 +2068,7 @@ async def bulk_user_update(
         # Remove user identification fields since we're updating by user_id
         non_default_values.pop("user_id", None)
         non_default_values.pop("user_email", None)
+        bulk_update_data: Final = _prepare_bulk_all_users_update_data(non_default_values)
 
         successful_updates = 0
         failed_updates: Final = 0
@@ -2014,11 +2078,7 @@ async def bulk_user_update(
             # Perform bulk database update
             await UserRepository(prisma_client).table.update_many(
                 where={},
-                data=(
-                    {**non_default_values, "model_max_budget": json.dumps(non_default_values["model_max_budget"])}
-                    if "model_max_budget" in non_default_values
-                    else non_default_values
-                ),
+                data=bulk_update_data,
             )
 
             for start in range(0, len(all_users_in_db), _USER_CACHE_INVALIDATION_BATCH_SIZE):

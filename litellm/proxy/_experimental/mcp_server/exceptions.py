@@ -27,6 +27,12 @@ class MCPServerURLCredentialsError(HTTPException):
         )
 
 
+class MCPOAuthEndpointRefused(HTTPException):
+    def __init__(self, field: str) -> None:
+        self.field = field
+        super().__init__(status_code=503, detail=f"OAuth {field} was refused")
+
+
 class MCPUpstreamAuthError(Exception):
     """Raised when an upstream MCP server returns an authentication failure
     (typically HTTP 401) and the gateway should surface it transparently to
