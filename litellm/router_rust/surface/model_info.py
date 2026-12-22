@@ -36,6 +36,7 @@ import litellm
 from litellm._logging import verbose_router_logger
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
 from litellm.cost.shared.model_resolution import provider_base_model_key, unpriced_bedrock_arn
+from litellm.litellm_core_utils.get_llm_provider_logic import declared_provider
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     apply_quality_router_decision_headers,
     apply_remaining_usage_headers,
@@ -165,8 +166,24 @@ def _provider_base_model_row(deployment: Mapping[str, object]) -> Mapping[str, s
     return {base_model: key} if isinstance(base_model, str) and key is not None else {}
 
 
-def _priced_under_its_provider(deployment: Mapping[str, object]) -> Mapping[str, object]:
-    provider_row: Final = _provider_base_model_row(deployment)
+def _declared_provider(deployment: Mapping[str, object]) -> str | None:
+    params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
+    model: Final = params.get("model")
+    provider: Final = params.get("custom_llm_provider")
+    return declared_provider(model if isinstance(model, str) else None, provider if isinstance(provider, str) else None)
+
+
+def _provider_base_model_rows(deployments: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, str], ...]:
+    """Each deployment's provider row, or none for a group that mixes providers: the group reports one
+    answer for all of its deployments, and only the bare row describes a model every provider serves"""
+    if len({_declared_provider(deployment) for deployment in deployments}) != 1:
+        return tuple({} for _ in deployments)
+    return tuple(_provider_base_model_row(deployment) for deployment in deployments)
+
+
+def _priced_under_its_provider(
+    deployment: Mapping[str, object], provider_row: Mapping[str, str]
+) -> Mapping[str, object]:
     if not provider_row:
         return deployment
     model_info: Final = _configured_model_info(deployment)
@@ -246,6 +263,7 @@ class _GroupBuild:
 
     model_list: "Sequence[dict[str, Any]]"  # mutable-ok: the stored entries, read only
     team_id: str | None
+    provider_base_model_rows: Sequence[Mapping[str, str]]
     # Filled as the lookups arrive.
     params: dict[int, LiteLLM_Params] = dataclasses.field(default_factory=dict)  # mutable-ok: see above
     info: ModelGroupInfo | None = None
@@ -409,7 +427,9 @@ class HostModelInfo:
             and self._core_pattern_router.route(model_group) is not None
         )
         wire: Final = _Wire()
-        group: Final = _GroupBuild(model_list=model_list, team_id=team_id)
+        group: Final = _GroupBuild(
+            model_list=model_list, team_id=team_id, provider_base_model_rows=_provider_base_model_rows(model_list)
+        )
         call: Final = self._core_handle().model_group_info(
             {
                 "model_group": model_group,
@@ -504,7 +524,7 @@ class HostModelInfo:
                 self._core_get_deployment_model_info(
                     model_id=model_id,
                     model_name=litellm_params.model,
-                    provider_base_model_row=_provider_base_model_row(model),
+                    provider_base_model_row=group.provider_base_model_rows[index],
                     ignore_unreadable_mode=True,
                 )
                 if model_id is not None
@@ -811,7 +831,10 @@ class HostModelInfo:
             return self._core_get_wildcard_listing_info(model_name, team_id)
         wire: Final = _Wire()
         call: Final = self._core_handle().model_listing_info(
-            [wire.to_wire(_priced_under_its_provider(deployment)) for deployment in deployments]
+            [
+                wire.to_wire(_priced_under_its_provider(deployment, provider_row))
+                for deployment, provider_row in zip(deployments, _provider_base_model_rows(deployments), strict=True)
+            ]
         )
         done: Final = _drive_model_info(call, partial(self._answer_model_info_lookup, wire=wire))
         listing: Final = as_str_mapping(done["value"]) or {}
