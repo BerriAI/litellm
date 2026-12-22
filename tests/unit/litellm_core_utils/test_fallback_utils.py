@@ -249,6 +249,18 @@ def test_completion_with_fallbacks_raises_the_primary_error_when_the_top_level_f
     assert isinstance(raised.value.__cause__, litellm.InternalServerError)
 
 
+def test_completion_with_fallbacks_keeps_a_malformed_top_level_fallbacks_value_out_of_the_logs(
+    caplog: pytest.LogCaptureFixture,
+):
+    provider_key: Final = "-".join(("malformed", "fallbacks", "provider", "key"))
+    with caplog.at_level("WARNING", logger="LiteLLM"), pytest.raises(Exception, match="All fallback attempts failed"):
+        completion_with_fallbacks(
+            **_failing_primary_request(), fallbacks={"model": "openai/backup-llm", "api_key": provider_key}
+        )
+
+    assert "Ignoring malformed top-level fallbacks" in caplog.text and provider_key[-8:] not in caplog.text
+
+
 def test_process_response_headers_preserves_x_litellm_headers_when_internal():
     """
     `process_response_headers` must not add the `llm_provider-` prefix to

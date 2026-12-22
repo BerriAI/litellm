@@ -199,7 +199,10 @@ def _top_level_fallbacks(plan: _FallbackPlan) -> FallbackChain:
     try:
         return _FALLBACK_CHAIN.validate_python(plan.top_level_fallbacks or ())
     except ValidationError as malformed_fallbacks:
-        verbose_logger.warning("Ignoring malformed top-level fallbacks: %s", malformed_fallbacks)
+        verbose_logger.warning(
+            "Ignoring malformed top-level fallbacks: %s",
+            malformed_fallbacks.errors(include_input=False, include_url=False, include_context=False),
+        )
         return ()
 
 
