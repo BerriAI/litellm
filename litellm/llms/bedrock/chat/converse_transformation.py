@@ -51,7 +51,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     _bedrock_converse_messages_pt,
     _bedrock_tools_pt,
     assistant_turns_as_converse_sends_them,
-    has_bedrock_tool_spec,
+    bedrock_tool_blocks,
     make_valid_bedrock_tool_name,
     user_turns_as_converse_sends_them,
 )
@@ -1860,11 +1860,11 @@ class AmazonConverseConfig(BaseConfig):
     ):
         optional_params = self._add_tools_to_optional_params(optional_params=optional_params, tools=tools)
 
-        sends_tool_config: Final = any(has_bedrock_tool_spec(tool) for tool in tools)
-        replays: Final = (
-            bedrock_converse_rejects_streamed_tools if sends_tool_config else bedrock_converse_replays_empty_tool_list
-        )
-        if non_default_params.get("stream", False) is True and replays(model):
+        if non_default_params.get("stream", False) is not True or not bedrock_converse_rejects_streamed_tools(model):
+            return
+        # Tools Converse has no entry for are dropped, and a request left without toolConfig streams.
+        sends_tool_config: Final = len(bedrock_tool_blocks(_TOOLS_AS_SENT.validate_python(tools), model)) > 0
+        if sends_tool_config or bedrock_converse_replays_empty_tool_list(model):
             optional_params["fake_stream"] = True
 
     def hosted_mcp_tool_handling(self, model: str) -> HostedMcpToolHandling:
