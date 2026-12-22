@@ -262,3 +262,15 @@ def test_deepinfra_reasoning_models_support_and_forward_reasoning_effort(
         drop_params=False,
     )
     assert mapped == {"reasoning_effort": "low"}
+
+
+def test_deepinfra_forwards_seed_logprobs_and_user_instead_of_rejecting_or_dropping_them() -> None:
+    optional_params: Final = litellm.get_optional_params(
+        model="meta-llama/Llama-3.3-70B-Instruct",
+        custom_llm_provider="deepinfra",
+        seed=7,
+        logprobs=True,
+        user="user-1",
+    )
+
+    assert optional_params == {"seed": 7, "logprobs": True, "user": "user-1", "stream": False, "extra_body": {}}

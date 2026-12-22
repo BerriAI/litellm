@@ -66,16 +66,19 @@ class DeepInfraConfig(OpenAIGPTConfig):
             "function_call",
             "functions",
             "logit_bias",
+            "logprobs",
             "max_tokens",
             "max_completion_tokens",
             "n",
             "presence_penalty",
+            "seed",
             "stop",
             "temperature",
             "top_p",
             "response_format",
             "tools",
             "tool_choice",
+            "user",
         ]
 
         if litellm.supports_reasoning(
