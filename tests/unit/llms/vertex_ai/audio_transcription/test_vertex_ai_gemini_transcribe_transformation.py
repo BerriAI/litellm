@@ -380,8 +380,10 @@ def test_word_timestamps_keep_speaker_labels_when_keywords_are_sent(
             [f"term{number}" for number in range(1001)],
             {"customVocabulary": tuple(f"term{number}" for number in range(1000))},
         ),
+        (["Kubernetes", "k" * 10_000, "Istio"], {"customVocabulary": ("Kubernetes",)}),
+        ("k" * 400_000, {}),
     ],
-    ids=["non_string_entry", "not_a_list", "more_than_vertex_takes"],
+    ids=["non_string_entry", "not_a_list", "more_than_vertex_takes", "terms_past_the_size_held", "one_oversized_term"],
 )
 def test_keywords_vertex_would_refuse_never_fail_the_call(
     config: VertexGeminiAudioTranscriptionConfig, keywords: object, expected_config: dict[str, tuple[str, ...]]

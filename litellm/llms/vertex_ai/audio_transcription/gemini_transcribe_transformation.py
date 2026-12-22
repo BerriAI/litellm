@@ -60,6 +60,8 @@ _DECODED_JSON: Final = TypeAdapter(object)
 _KEYWORD_ENTRIES: Final = TypeAdapter(tuple[object, ...])
 # Vertex answers 400 to a customVocabulary of more than this many entries.
 _VERTEX_MAX_CUSTOM_VOCABULARY_TERMS: Final = 1000
+# The vocabulary counts toward the model's input token limit, which the audio shares.
+_MAX_CUSTOM_VOCABULARY_CHARACTERS: Final = 10_000
 
 
 class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexBase):
@@ -249,7 +251,8 @@ def _custom_vocabulary(keywords: object) -> tuple[str, ...]:
     """The caller's keywords as Vertex takes them.
 
     Before keywords were sent, any value here returned a transcript, so nothing in it fails the
-    call now: entries that are not text are left out, and so is every term past Vertex's limit.
+    call now: entries that are not text are left out, and so is every term past Vertex's limit
+    or past the size the vocabulary is held to.
     """
     entries: Final = (
         (keywords,)
@@ -258,8 +261,14 @@ def _custom_vocabulary(keywords: object) -> tuple[str, ...]:
         if isinstance(keywords, (list, tuple))
         else ()
     )
-    terms: Final = (entry for entry in entries if isinstance(entry, str) and entry.strip())
-    return tuple(itertools.islice(terms, _VERTEX_MAX_CUSTOM_VOCABULARY_TERMS))
+    terms: Final = tuple(
+        itertools.islice(
+            (entry for entry in entries if isinstance(entry, str) and entry.strip()),
+            _VERTEX_MAX_CUSTOM_VOCABULARY_TERMS,
+        )
+    )
+    sizes: Final = itertools.accumulate(len(term) for term in terms)
+    return tuple(term for term, size in zip(terms, sizes) if size <= _MAX_CUSTOM_VOCABULARY_CHARACTERS)
 
 
 def _audio_transcription_config(
