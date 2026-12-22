@@ -675,6 +675,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     openai_error_param,
     openai_error_type,
     proxy_exception_for,
+    public_bad_request_message,
     relayable_headers,
     route_failure_proxy_exception,
     sendable_headers,
@@ -10839,6 +10840,7 @@ async def async_data_generator(
     *,
     responses_stream_errors: bool = False,
     dispatched_call_type: str | None = None,
+    relay_pre_stream_bad_request: bool = False,
 ):
     verbose_proxy_logger.debug("inside generator")
     stream_completed = False
@@ -11104,15 +11106,21 @@ async def async_data_generator(
             return
         if isinstance(e, HTTPException) and (not stream_started or not ends_with_openai_done):
             raise client_error
+        error_msg: Final = str(attribute_of(client_error, "message", client_error))
+        public_message: Final = (
+            public_bad_request_message(
+                client_error, error_msg, error_status_code(client_error, status.HTTP_500_INTERNAL_SERVER_ERROR)
+            )
+            if relay_pre_stream_bad_request and not stream_started
+            else error_msg
+        )
         error_returned: Final = json.dumps(
             {
                 "error": sse_error_payload(client_error)[1]
                 if isinstance(client_error, HTTPException)
                 else route_failure_proxy_exception(
                     client_error,
-                    redact_internal_details_from_client_message(
-                        str(attribute_of(client_error, "message", client_error))
-                    ),
+                    redact_internal_details_from_client_message(public_message),
                     status.HTTP_500_INTERNAL_SERVER_ERROR,
                 ).to_dict()
             },
@@ -11146,6 +11154,7 @@ def select_data_generator(
     request: Request | None = None,
     *,
     responses_stream_errors: bool = False,
+    relay_pre_stream_bad_request: bool = False,
 ):
     return async_data_generator(
         response=response,
@@ -11153,6 +11162,7 @@ def select_data_generator(
         request_data=request_data,
         request=request,
         responses_stream_errors=responses_stream_errors,
+        relay_pre_stream_bad_request=relay_pre_stream_bad_request,
     )
 
 
@@ -13457,6 +13467,7 @@ async def _stream_text_completion_passthrough_block(
             user_api_key_dict=user_api_key_dict,
             request_data=e.request_data,
             request=request,
+            relay_pre_stream_bad_request=True,
         ),
         media_type="text/event-stream",
         status_code=200,
@@ -13670,7 +13681,7 @@ async def completion(
             llm_router=llm_router,
             general_settings=general_settings,
             proxy_config=proxy_config,
-            select_data_generator=select_data_generator,
+            select_data_generator=partial(select_data_generator, relay_pre_stream_bad_request=True),
             model=model,
             user_model=user_model,
             user_temperature=user_temperature,
@@ -13719,6 +13730,7 @@ async def completion(
                 user_api_key_dict=user_api_key_dict,
                 request_data=data,
                 request=request,
+                relay_pre_stream_bad_request=True,
             )
 
             return StreamingResponse(
@@ -13749,9 +13761,11 @@ async def completion(
         log_llm_api_exception(e, litellm_call_id)
         if isinstance(e, ProxyException):
             raise with_litellm_call_id(e, litellm_call_id)
+        error_status: Final = error_status_code(e, status.HTTP_500_INTERNAL_SERVER_ERROR)
+        message: Final = public_bad_request_message(e, str(attribute_of(e, "message", e)), error_status)
         raise route_failure_proxy_exception(
             e,
-            str(attribute_of(e, "message", e)),
+            message,
             status.HTTP_500_INTERNAL_SERVER_ERROR,
             headers=litellm_call_id_headers(litellm_call_id),
             openai_code=getattr(e, "code", None),
