@@ -5637,8 +5637,12 @@ class _ConfigWithBaseline(dict[str, object]):
         return self._baseline
 
     @cached_property
+    def raw_config_model_entries(self) -> tuple[object, ...]:
+        return _config_model_entries(self._raw_model_list)
+
+    @cached_property
     def config_model_keys(self) -> tuple[str | None, ...]:
-        return _config_model_keys(self._raw_model_list)
+        return tuple(map(_config_model_key, self.raw_config_model_entries))
 
     def update_baseline(self, config: Mapping[str, object]) -> None:
         self._baseline = MappingProxyType({key: copy.deepcopy(value) for key, value in config.items()})
@@ -5710,13 +5714,38 @@ def _config_model_entries(model_list: object) -> tuple[object, ...]:
     return _CONFIG_MODEL_ENTRIES.validate_python(model_list) if isinstance(model_list, list) else ()
 
 
-def _config_model_keys(model_list: object) -> tuple[str | None, ...]:
-    return tuple(map(_config_model_key, _config_model_entries(model_list)))
-
-
 def _aligned_config_model_keys(config: _ConfigWithBaseline) -> tuple[str | None, ...]:
     entry_count: Final = len(_config_model_entries(config.get("model_list")))
     return config.config_model_keys if len(config.config_model_keys) == entry_count else (None,) * entry_count
+
+
+def _aligned_raw_config_model_entries(config: _ConfigWithBaseline) -> tuple[object, ...]:
+    entry_count: Final = len(_config_model_entries(config.get("model_list")))
+    raw_entries: Final = config.raw_config_model_entries
+    return raw_entries if len(raw_entries) == entry_count else (None,) * entry_count
+
+
+def _litellm_params_of(entry: object) -> Mapping[str, object]:
+    return _str_keyed((_str_keyed(entry) or {}).get("litellm_params")) or {}
+
+
+def _unresolved_env_reference_params(raw_entry: object, entry: object, served: Deployment) -> frozenset[str]:
+    params: Final = _litellm_params_of(entry)
+    return frozenset(
+        key
+        for key, raw_value in _litellm_params_of(raw_entry).items()
+        if _is_env_reference(raw_value)
+        and _is_missing(params.get(key))
+        and not _is_missing(served.litellm_params.get(key))
+    )
+
+
+def _is_env_reference(value: object) -> bool:
+    return isinstance(value, str) and value.startswith("os.environ/")
+
+
+def _is_missing(value: object) -> bool:
+    return value is None or value == ""
 
 
 def _loaded_config_model_ids(config: _ConfigWithBaseline) -> Mapping[str, str]:
@@ -8104,7 +8133,9 @@ class ProxyConfig:
                 combined_id_list.append(model_id)  # ADD CONFIG MODEL TO COMBINED LIST
 
         served_ids: Final = (
-            self._serve_current_config_models(config, reused_ids) if isinstance(config, _ConfigWithBaseline) else ()
+            self._serve_current_config_models(config, reused_ids)
+            if isinstance(config, _ConfigWithBaseline) and model_list is not None
+            else ()
         )
         reused_config_ids: Final = frozenset(served_id for served_id in served_ids if served_id is not None)
 
@@ -8138,12 +8169,13 @@ class ProxyConfig:
         self, config: _ConfigWithBaseline, loaded_ids: Sequence[str | None]
     ) -> tuple[str | None, ...]:
         entries: Final = _config_model_entries(config.get("model_list"))
+        raw_entries: Final = _aligned_raw_config_model_entries(config)
         self._explicit_config_model_fingerprints = _fingerprints_by_id(
-            self._served_explicit_id_fingerprints(entries, config.explicit_config_model_fingerprints)
+            self._served_explicit_id_fingerprints(entries, raw_entries, config.explicit_config_model_fingerprints)
         )
         served_ids: Final = tuple(
-            None if loaded_id is None else self._served_config_model_id(entry, loaded_id)
-            for entry, loaded_id in zip(entries, loaded_ids)
+            None if loaded_id is None else self._served_config_model_id(entry, raw_entry, loaded_id)
+            for entry, raw_entry, loaded_id in zip(entries, raw_entries, loaded_ids)
         )
         self._loaded_config_model_ids = MappingProxyType(
             {
@@ -8155,38 +8187,55 @@ class ProxyConfig:
         return served_ids
 
     def _served_explicit_id_fingerprints(
-        self, entries: Sequence[object], fingerprints: Sequence[tuple[str, str] | None]
+        self,
+        entries: Sequence[object],
+        raw_entries: Sequence[object],
+        fingerprints: Sequence[tuple[str, str] | None],
     ) -> Iterator[tuple[str, str]]:
-        for entry, fingerprinted in zip(entries, fingerprints):
+        for entry, raw_entry, fingerprinted in zip(entries, raw_entries, fingerprints):
             if fingerprinted is None:
                 continue
             model_id, fingerprint = fingerprinted
             if (loaded_fingerprint := self._explicit_config_model_fingerprints.get(model_id)) is not None:
-                yield model_id, self._served_explicit_id_fingerprint(entry, model_id, fingerprint, loaded_fingerprint)
+                yield (
+                    model_id,
+                    self._served_explicit_id_fingerprint(entry, raw_entry, model_id, fingerprint, loaded_fingerprint),
+                )
 
     def _served_explicit_id_fingerprint(
-        self, entry: object, model_id: str, fingerprint: str, loaded_fingerprint: str
+        self, entry: object, raw_entry: object, model_id: str, fingerprint: str, loaded_fingerprint: str
     ) -> str:
         if fingerprint == loaded_fingerprint:
             return fingerprint
-        rebuilt: Final = self._rebuild_config_model(entry, model_id)
+        rebuilt: Final = self._rebuild_config_model(entry, raw_entry, served_id=model_id, model_id=model_id)
         return fingerprint if rebuilt is not None and any(rebuilt.upserted) else loaded_fingerprint
 
-    def _served_config_model_id(self, entry: object, loaded_id: str) -> str:
+    def _served_config_model_id(self, entry: object, raw_entry: object, loaded_id: str) -> str:
         current_id: Final = _config_model_id(entry)
         if current_id is None or current_id == loaded_id or llm_router is None:
             return loaded_id
-        rebuilt: Final = self._rebuild_config_model(entry, current_id)
+        rebuilt: Final = self._rebuild_config_model(entry, raw_entry, served_id=loaded_id, model_id=current_id)
         if rebuilt is None or llm_router.registry().deployment(current_id) is None:
             return loaded_id
         return current_id
 
-    def _rebuild_config_model(self, entry: object, model_id: str) -> ApplyResult | None:
+    def _rebuild_config_model(
+        self, entry: object, raw_entry: object, *, served_id: str, model_id: str
+    ) -> ApplyResult | None:
         if llm_router is None or not isinstance(entry, dict):
             return None
         model: Final[dict[str, object]] = entry  # mutable-ok: the re-read entry is resolved in place
         model_name: Final = model.get("model_name")
         if not isinstance(model_name, str):
+            return None
+        served: Final = llm_router.registry().deployment(served_id)
+        unresolved: Final = () if served is None else sorted(_unresolved_env_reference_params(raw_entry, model, served))
+        if unresolved:
+            verbose_proxy_logger.warning(
+                "Config model %s keeps its previous values, since %s no longer resolve to a value",
+                model_name,
+                ", ".join(unresolved),
+            )
             return None
         try:
             prepare_config_deployment(model, config_file_path=user_config_file_path)

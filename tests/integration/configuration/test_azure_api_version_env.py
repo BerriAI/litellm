@@ -5,11 +5,12 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from tests.integration._support.client import Gateway
-from tests.integration._support.process import owned_proxy
-from tests.integration._support.wire import Reply, Request, wire_server
+from tests.integration._support.client import Gateway, eventually
+from tests.integration._support.process import OwnedState, owned_proxy
+from tests.integration._support.wire import Reply, Request, Wire, wire_server
 
 _OPERATOR_API_VERSION: Final = "2025-04-01-preview"
+_UPDATED_API_VERSION: Final = "2024-10-21"
 _CHAT_COMPLETION: Final = json.dumps(
     {
         "id": "chatcmpl-integration",
@@ -54,8 +55,15 @@ def _chat_api_versions(requests: tuple[Request, ...]) -> tuple[str, ...]:
     )
 
 
+def _chat_outcome(candidate: Gateway, wire: Wire, model: str) -> tuple[int, tuple[str, ...]]:
+    response: Final = candidate.request(
+        "POST", "/v1/chat/completions", {"model": model, "messages": [{"role": "user", "content": "version"}]}
+    )
+    return response.status_code, _chat_api_versions(wire.drain())
+
+
 @pytest.mark.timeout(240)
-def test_an_azure_config_model_reading_azure_api_version_is_served_with_the_operators_value(
+def test_an_azure_config_model_reading_azure_api_version_follows_the_operators_value_across_db_syncs(
     gateway: Gateway, tmp_path: Path
 ) -> None:
     with wire_server(lambda _request: Reply(body=_CHAT_COMPLETION)) as wire:
@@ -65,6 +73,7 @@ def test_an_azure_config_model_reading_azure_api_version_is_served_with_the_oper
             tmp_path,
             {"STORE_MODEL_IN_DB": "True", "AZURE_API_VERSION": _OPERATOR_API_VERSION},
             config=config,
+            state=OwnedState.PRIVATE,
         ) as candidate:
             served: Final = candidate.get("/v1/models")["data"]
             assert isinstance(served, list)
@@ -73,4 +82,11 @@ def test_an_azure_config_model_reading_azure_api_version_is_served_with_the_oper
             }, served
             for model in ("azure-chat", "azure-chat-envfallback"):
                 candidate.chat(model)
-        assert _chat_api_versions(wire.drain()) == (_OPERATOR_API_VERSION, _OPERATOR_API_VERSION)
+            assert _chat_api_versions(wire.drain()) == (_OPERATOR_API_VERSION, _OPERATOR_API_VERSION)
+
+            candidate.post("/config/update", {"environment_variables": {"AZURE_API_VERSION": _UPDATED_API_VERSION}})
+            eventually(
+                lambda: _chat_outcome(candidate, wire, "azure-chat"),
+                lambda outcome: outcome == (200, (_UPDATED_API_VERSION,)),
+                seconds=75,
+            )
