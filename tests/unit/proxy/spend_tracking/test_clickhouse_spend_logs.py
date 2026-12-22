@@ -120,8 +120,8 @@ class FakeClickHouse:
     pages: list[tuple[Mapping[str, object], bool]] = field(default_factory=list)
     counts: list[Mapping[str, object]] = field(default_factory=list)
     lookups: list[Mapping[str, object]] = field(default_factory=list)
-    session_pages: list[Mapping[str, object]] = field(default_factory=list)
-    session_counts: list[Mapping[str, object]] = field(default_factory=list)
+    drawer_pages: list[Mapping[str, object]] = field(default_factory=list)
+    drawer_counts: list[Mapping[str, object]] = field(default_factory=list)
 
     async def list_spend_logs(
         self, params: Mapping[str, object], *, descending: bool
@@ -138,13 +138,13 @@ class FakeClickHouse:
         return [{"total": self.total}]
 
     async def list_session_spend_logs(self, params: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
-        self.session_pages.append(params)
+        self.drawer_pages.append(params)
         if self.error is not None:
             raise self.error
         return self.rows
 
     async def count_session_spend_logs(self, params: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
-        self.session_counts.append(params)
+        self.drawer_counts.append(params)
         if self.error is not None:
             raise self.error
         return [{"total": self.total}]
@@ -157,7 +157,7 @@ class FakeClickHouse:
 
     @property
     def calls(self) -> int:
-        return sum(map(len, (self.pages, self.counts, self.lookups, self.session_pages, self.session_counts)))
+        return sum(map(len, (self.pages, self.counts, self.lookups, self.drawer_pages, self.drawer_counts)))
 
 
 class FakePostgres:
@@ -603,7 +603,7 @@ def test_session_drawer_reads_the_session_from_clickhouse(
         "total_is_capped": False,
     }
     assert body["data"] == [dict(ui_row(_clickhouse_row("req-2"))), dict(ui_row(_clickhouse_row("req-1")))]
-    (page,), (count,) = clickhouse.session_pages, clickhouse.session_counts
+    (page,), (count,) = clickhouse.drawer_pages, clickhouse.drawer_counts
     session: Final = {"session_id": "session-1", "start_ms": 0}
     assert {name: value for name, value in page.items() if name != "end_ms"} == {**session, "limit": 2, "offset": 2}
     assert {name: value for name, value in count.items() if name != "end_ms"} == {
