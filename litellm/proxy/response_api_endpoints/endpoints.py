@@ -45,6 +45,7 @@ from litellm.constants import (
     SESSION_ID_OMITTED_METADATA_KEY,
     TERMINAL_RESPONSE_STATUSES,
 )
+from litellm.cost.shared.response_usage import requested_background_options
 from litellm.exceptions import EndpointNotSupportedByModelError, RateLimitError
 from litellm.integrations.custom_guardrail import (
     ModifyResponseException,
@@ -602,14 +603,15 @@ async def responses_api(
                             response.id,
                         )
                         raise Exception("No model_id found in response hidden params")
+                    request_data: Final = _PROXY_SERVER_REQUEST_ADAPTER.validate_python(processor.data)
                     await managed_files_obj.store_unified_object_id(
                         unified_object_id=response.id,
-                        file_object=response,
+                        file_object=_with_requested_background_options(response, request_data),
                         litellm_parent_otel_span=None,
                         model_object_id=decrypted_response_id(response.id),
                         file_purpose="response",
                         user_api_key_dict=user_api_key_dict,
-                        request_tags=_background_response_spend_tags(processor.data),
+                        request_tags=_background_response_spend_tags(request_data),
                         persist_attribution=True,
                     )
 
@@ -1247,6 +1249,17 @@ def _without_managed_background_marker(request_data: Mapping[str, object]) -> Ma
     }
 
 
+def _with_requested_background_options(
+    response: ResponsesAPIResponse, data: Mapping[str, object]
+) -> ResponsesAPIResponse:
+    """The response as it is stored for billing. The provider does not report the completion window back, and it
+    picks the rate the finished response is billed at."""
+    background_options: Final = requested_background_options(data)
+    if background_options is None:
+        return response
+    return response.model_copy(update={"background_options": dict(background_options)})
+
+
 def _streamed_background_data_generator(
     select_data_generator: Callable[..., AsyncIterator[str | bytes]],
     proxy_logging_obj: "ProxyLogging",
@@ -1261,11 +1274,16 @@ def _streamed_background_data_generator(
     managed_files_hook: Final = _managed_files_hook(proxy_logging_obj)
     if managed_files_hook is None:
         return chunks
-    track_untracked: Final = partial(
-        managed_files_hook.track_untracked_background_response,
-        user_api_key_dict=user_api_key_dict,
-        request_tags=_background_response_spend_tags(request_data),
-    )
+    request_tags: Final = _background_response_spend_tags(request_data)
+
+    async def track_untracked(response_id: str, completed: ResponsesAPIResponse) -> bool:
+        return await managed_files_hook.track_untracked_background_response(
+            response_id,
+            _with_requested_background_options(completed, request_data),
+            user_api_key_dict=user_api_key_dict,
+            request_tags=request_tags,
+        )
+
     return _bill_streamed_background_response(
         response, chunks, partial(_bill_finished_stream, track_untracked=track_untracked)
     )
@@ -1985,6 +2003,14 @@ async def _responses_input_tokens(
                 param=str(e.errors(include_url=False)[0]["loc"][0]),
                 code=None,
                 body_call_id=body_call_id,
+            ),
+            litellm_call_id,
+            model_name,
+        )
+    except litellm.BadRequestError as e:
+        return rejected_token_count(
+            _responses_invalid_request_response(
+                message=str(e.message), param=e.param, code=None, body_call_id=body_call_id
             ),
             litellm_call_id,
             model_name,

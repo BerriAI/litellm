@@ -29,6 +29,7 @@ from pydantic import BaseModel, TypeAdapter
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger
 from litellm.caching import DualCache
+from litellm.cost.shared.guardrail_cost import proxy_recorded, proxy_recorded_entries
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
@@ -1934,7 +1935,7 @@ class CustomGuardrail(CustomLogger):
 
         clean_guardrail_response = mask_credentials_in_payload(clean_guardrail_response)
 
-        slg: Final = StandardLoggingGuardrailInformation(
+        recorded_entry: Final = StandardLoggingGuardrailInformation(
             guardrail_name=self.guardrail_name,
             guardrail_provider=guardrail_provider,
             guardrail_mode=guardrail_mode,
@@ -1946,6 +1947,7 @@ class CustomGuardrail(CustomLogger):
             masked_entity_count=masked_entity_count,
             **(tracing_detail or {}),
         )
+        slg: Final = proxy_recorded(recorded_entry)
 
         def _append_guardrail_info(container: dict[str, object]) -> None:
             key: Final = "standard_logging_guardrail_information"
@@ -2175,8 +2177,6 @@ class CustomGuardrail(CustomLogger):
         # User/System messages are stored in the "input" key, use litellm transformation to get the messages
         #########################################################
         if call_type == CallTypes.responses.value or call_type == CallTypes.aresponses.value:
-            from typing import cast
-
             from litellm.litellm_core_utils.tool_fields import qualified_member_name
             from litellm.responses.litellm_completion_transformation.transformation import (
                 LiteLLMCompletionResponsesConfig,
@@ -2192,6 +2192,22 @@ class CustomGuardrail(CustomLogger):
                 member_name=qualified_member_name,
             )
             return cast(list[AllMessageValues], messages)
+
+        if call_type in (CallTypes.embedding.value, CallTypes.aembedding.value):
+            from litellm.llms.openai.embeddings.guardrail_translation.handler import embedding_input_texts
+            from litellm.types.llms.openai import ChatCompletionTextObject, ChatCompletionUserMessage
+
+            texts: Final = embedding_input_texts(
+                cast("Mapping[str, object]", data).get("input")  # cast-ok: request bodies are keyed by field name
+            )
+            if not texts:
+                return None
+            return [
+                ChatCompletionUserMessage(
+                    role="user",
+                    content=[ChatCompletionTextObject(type="text", text=text) for text in texts],
+                )
+            ]
         return None
 
 
@@ -2311,7 +2327,9 @@ def fold_guardrail_log_entries(
     earlier: StandardLoggingGuardrailInformation,
     later: StandardLoggingGuardrailInformation,
 ) -> StandardLoggingGuardrailInformation:
-    folded: Final = _folded_entry(earlier, later)
+    summed: Final = _folded_entry(earlier, later)
+    # Scans the proxy recorded stay proxy-recorded once folded, so a failed request still bills them.
+    folded: Final = proxy_recorded(summed) if len(proxy_recorded_entries((earlier, later))) == 2 else summed
     logging_obj: Final = request_data.get("litellm_logging_obj")
     model_call_details: Final = as_str_mapping(attribute_or_none(logging_obj, "model_call_details"))
     metadata_dicts: Final = (

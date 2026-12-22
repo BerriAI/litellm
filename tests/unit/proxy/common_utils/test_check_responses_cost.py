@@ -1827,6 +1827,7 @@ def _priced_poller(
     model_group_alias: Mapping[str, str] = MappingProxyType({}),
     team_id: str | None = None,
     creator_billing_context: Mapping[str, object] | None = None,
+    stored_background_options: Mapping[str, object] | None = None,
 ) -> _PricedPoller:
     from types import SimpleNamespace
 
@@ -1845,7 +1846,14 @@ def _priced_poller(
                 unified_object_id=response_id,
                 status="queued",
                 api_key=api_key,
-                file_object={"model": requested_model},
+                file_object={
+                    "model": requested_model,
+                    **(
+                        {"background_options": dict(stored_background_options)}
+                        if stored_background_options is not None
+                        else {}
+                    ),
+                },
                 creator_billing_context=creator_billing_context,
                 team_id=team_id or _team_alpha_when_its_rows_exist(team_row, deleted_team_row, default_team_settings),
             ),
@@ -1909,6 +1917,7 @@ async def _bill_through_a_priced_deployment(
     requested_model: str = "priced-gpt",
     model_group_alias: Mapping[str, str] = MappingProxyType({}),
     team_id: str | None = None,
+    stored_background_options: Mapping[str, object] | None = None,
 ) -> _PricedBilling:
     priced: Final = _priced_poller(
         litellm_params=litellm_params,
@@ -1925,6 +1934,7 @@ async def _bill_through_a_priced_deployment(
         requested_model=requested_model,
         model_group_alias=model_group_alias,
         team_id=team_id,
+        stored_background_options=stored_background_options,
     )
     charge: Final = await priced.bill(read)
     return _PricedBilling(
@@ -2076,6 +2086,50 @@ async def test_the_billing_event_prices_the_usage_at_the_deployments_base_model(
     (payload,) = capture.payloads
     assert payload["response_cost"] == pytest.approx(_PRICED_COST)
     assert billing.cost == pytest.approx(_PRICED_COST)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_background_options", "discount"),
+    [
+        pytest.param({"completion_window": "2h"}, 0.75, id="2h"),
+        pytest.param({"completion_window": "8h"}, 0.5, id="8h"),
+        pytest.param({"completion_window": "soonest"}, 1.0, id="soonest"),
+        pytest.param({"continuation_id": "bgc_1"}, 1.0, id="options_without_a_window"),
+        pytest.param(None, 1.0, id="no_options"),
+    ],
+)
+async def test_the_billing_event_prices_the_usage_at_the_completion_window_the_create_asked_for(
+    monkeypatch: pytest.MonkeyPatch, stored_background_options: Mapping[str, object] | None, discount: float
+):
+    """The provider's finished response never names the completion window, so the charge must take it from the
+    `background_options` stored at create and apply that window's discount from the model's row."""
+    import litellm
+
+    capture: Final = _spend_capture_logger()
+    monkeypatch.setattr(litellm, "_async_success_callback", [capture])
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "qa-windowed-base-model",
+        {
+            "litellm_provider": "openai",
+            "mode": "responses",
+            "input_cost_per_token": 0.001,
+            "output_cost_per_token": 0.002,
+            "background_completion_window_discount_multiplier_2h": 0.75,
+            "background_completion_window_discount_multiplier_8h": 0.5,
+        },
+    )
+
+    billing: Final = await _bill_through_a_priced_deployment(
+        _terminal_response(),
+        litellm_params={"model": "openai/gpt-5.6", "api_key": "sk-unused", "base_model": "qa-windowed-base-model"},
+        stored_background_options=stored_background_options,
+    )
+
+    (payload,) = capture.payloads
+    assert payload["response_cost"] == pytest.approx(_PRICED_COST * discount)
+    assert billing.cost == pytest.approx(_PRICED_COST * discount)
 
 
 @pytest.mark.asyncio
