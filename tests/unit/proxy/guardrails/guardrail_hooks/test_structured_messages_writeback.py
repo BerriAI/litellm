@@ -127,6 +127,7 @@ async def test_anthropic_handler_converts_structured_messages_to_anthropic_forma
         model="claude-3-5-sonnet-20241022",
         llm_provider="anthropic",
         rewrites_tool_use_ids=False,
+        drops_final_thinking=False,
     )
     assert result["messages"] == converted_back
 

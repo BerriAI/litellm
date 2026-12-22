@@ -3542,8 +3542,9 @@ def _cannot_end_a_final_assistant_message(block: object) -> bool:
             return _is_empty_text_block(block)
 
 
-def _without_unsendable_ending(blocks: Sequence[_Replayed]) -> tuple[_Replayed, ...]:
-    unsendable: Final = sum(1 for _ in itertools.takewhile(_cannot_end_a_final_assistant_message, reversed(blocks)))
+def _without_unsendable_ending(blocks: Sequence[_Replayed], drops_thinking: bool) -> tuple[_Replayed, ...]:
+    unsendable_ending: Final = _cannot_end_a_final_assistant_message if drops_thinking else _is_empty_text_block
+    unsendable: Final = sum(1 for _ in itertools.takewhile(unsendable_ending, reversed(blocks)))
     return tuple(blocks[: len(blocks) - unsendable])
 
 
@@ -3570,8 +3571,8 @@ def _with_breakpoint(block: _Replayed, source: Mapping[str, object]) -> _Replaye
     )
 
 
-def _final_assistant_blocks(blocks: Sequence[_Replayed]) -> tuple[_Replayed, ...]:
-    kept: Final = _without_unsendable_ending(blocks)
+def _final_assistant_blocks(blocks: Sequence[_Replayed], drops_thinking: bool) -> tuple[_Replayed, ...]:
+    kept: Final = _without_unsendable_ending(blocks, drops_thinking)
     dropped_breakpoint: Final = next(
         (fields for fields in map(_dict_block, reversed(blocks[len(kept) :])) if _cache_control_of(fields) is not None),
         None,
@@ -3996,6 +3997,7 @@ def anthropic_messages_pt(
     llm_provider: str,
     drop_params: bool = False,
     rewrites_tool_use_ids: bool = True,
+    drops_final_thinking: bool = True,
 ) -> _AnthropicMessageList:
     """
     format messages for anthropic
@@ -4498,7 +4500,9 @@ def anthropic_messages_pt(
         if isinstance(new_messages[-1]["content"], str):
             new_messages[-1]["content"] = new_messages[-1]["content"].rstrip()
         elif isinstance(new_messages[-1]["content"], list):
-            new_messages[-1]["content"] = list(_final_assistant_blocks(new_messages[-1]["content"]))
+            new_messages[-1]["content"] = list(
+                _final_assistant_blocks(new_messages[-1]["content"], drops_thinking=drops_final_thinking)
+            )
             for content in new_messages[-1]["content"][-1:]:
                 if isinstance(content, dict) and content["type"] == "text":
                     content["text"] = content["text"].rstrip()  # no trailing whitespace for final assistant message
