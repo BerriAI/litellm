@@ -1,6 +1,6 @@
 import json
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
@@ -10,7 +10,7 @@ from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
 )
 
 
-class TestVertexAIHTTPStatus201(unittest.TestCase):
+class TestVertexAIHTTPStatus201(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         # Setup mock messages
         self.messages = [{"role": "user", "content": "Hello, how are you?"}]
@@ -44,13 +44,13 @@ class TestVertexAIHTTPStatus201(unittest.TestCase):
 
         # Setup mock client
         mock_client = MagicMock()
-        mock_client.post = MagicMock()
-        mock_client.post.return_value = mock_response
+        mock_client.post = AsyncMock(return_value=mock_response)
         mock_get_client.return_value = mock_client
 
         # Call the make_call function
         result = await make_call(
             client=None,
+            gemini_client=None,
             api_base="https://mock-vertex-ai-api.com",
             headers=self.mock_headers,
             data=self.mock_data,
