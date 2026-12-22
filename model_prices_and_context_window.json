@@ -19103,12 +19103,16 @@
         "supports_tool_choice": false
     },
     "cysuo/deepseek-v4-flash-0731": {
-        "input_cost_per_token": 3e-07,
+        "cache_read_input_token_cost": 1.49138e-08,
+        "input_cost_per_token": 4.47414e-07,
         "litellm_provider": "cysuo",
         "max_input_tokens": 1000000,
         "max_output_tokens": 393216,
+        "metadata": {
+            "comment": "Vendor list price on the Cysuo model page, checked 2026-12-21: input 3, output 9, cached input 0.1 CNY per million tokens, converted at the 2026-12-03 CFETS central parity of 6.7052 CNY/USD. Each supplier resource bills at or below this price, so set a deployment price to match the resources an API key routes to."
+        },
         "mode": "chat",
-        "output_cost_per_token": 1.2e-06,
+        "output_cost_per_token": 1.34224e-06,
         "source": "https://cysuo.com/model-market/deepseek-v4-flash-0731",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -19123,12 +19127,16 @@
         "supports_vision": false
     },
     "cysuo/deepseek-v4-pro": {
-        "input_cost_per_token": 1.32e-06,
+        "cache_read_input_token_cost": 4.47414e-08,
+        "input_cost_per_token": 1.34224e-06,
         "litellm_provider": "cysuo",
         "max_input_tokens": 1000000,
         "max_output_tokens": 393216,
+        "metadata": {
+            "comment": "Vendor list price on the Cysuo model page, checked 2026-12-21: input 9, output 27, cached input 0.3 CNY per million tokens, converted at the 2026-12-03 CFETS central parity of 6.7052 CNY/USD. Each supplier resource bills at or below this price, so set a deployment price to match the resources an API key routes to."
+        },
         "mode": "chat",
-        "output_cost_per_token": 3.96e-06,
+        "output_cost_per_token": 4.02673e-06,
         "source": "https://cysuo.com/model-market/deepseek-v4-pro",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -19143,12 +19151,16 @@
         "supports_vision": false
     },
     "cysuo/deepseek-v4-pro-0813": {
-        "input_cost_per_token": 1.32e-06,
+        "cache_read_input_token_cost": 4.47414e-08,
+        "input_cost_per_token": 1.34224e-06,
         "litellm_provider": "cysuo",
         "max_input_tokens": 1000000,
         "max_output_tokens": 393216,
+        "metadata": {
+            "comment": "Vendor list price on the Cysuo model page, checked 2026-12-21: input 9, output 27, cached input 0.3 CNY per million tokens, converted at the 2026-12-03 CFETS central parity of 6.7052 CNY/USD. Each supplier resource bills at or below this price, so set a deployment price to match the resources an API key routes to."
+        },
         "mode": "chat",
-        "output_cost_per_token": 3.96e-06,
+        "output_cost_per_token": 4.02673e-06,
         "source": "https://cysuo.com/model-market/deepseek-v4-pro-0813",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -19163,12 +19175,16 @@
         "supports_vision": false
     },
     "cysuo/deepseek-v4.1-flash": {
-        "input_cost_per_token": 3e-07,
+        "cache_read_input_token_cost": 5.96552e-09,
+        "input_cost_per_token": 2.98276e-07,
         "litellm_provider": "cysuo",
         "max_input_tokens": 1000000,
         "max_output_tokens": 393216,
+        "metadata": {
+            "comment": "Vendor list price on the Cysuo model page, checked 2026-12-21: input 2, output 8, cached input 0.04 CNY per million tokens, converted at the 2026-12-03 CFETS central parity of 6.7052 CNY/USD. Each supplier resource bills at or below this price, so set a deployment price to match the resources an API key routes to."
+        },
         "mode": "chat",
-        "output_cost_per_token": 1.2e-06,
+        "output_cost_per_token": 1.1931e-06,
         "source": "https://cysuo.com/model-market/deepseek-v4.1-flash",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -19183,12 +19199,16 @@
         "supports_vision": true
     },
     "cysuo/deepseek-v4.1-flash-1017": {
-        "input_cost_per_token": 3e-07,
+        "cache_read_input_token_cost": 5.96552e-09,
+        "input_cost_per_token": 2.98276e-07,
         "litellm_provider": "cysuo",
         "max_input_tokens": 1000000,
         "max_output_tokens": 393216,
+        "metadata": {
+            "comment": "Vendor list price on the Cysuo model page, checked 2026-12-21: input 2, output 8, cached input 0.04 CNY per million tokens, converted at the 2026-12-03 CFETS central parity of 6.7052 CNY/USD. Each supplier resource bills at or below this price, so set a deployment price to match the resources an API key routes to."
+        },
         "mode": "chat",
-        "output_cost_per_token": 1.2e-06,
+        "output_cost_per_token": 1.1931e-06,
         "source": "https://cysuo.com/model-market/deepseek-v4.1-flash-1017",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -19203,15 +19223,16 @@
         "supports_vision": true
     },
     "cysuo/ernie-5.5-flash-preview": {
-        "input_cost_per_token": 2.98276e-07,
+        "cache_read_input_token_cost": 1.49138e-08,
+        "input_cost_per_token": 1.49138e-07,
         "litellm_provider": "cysuo",
         "max_input_tokens": 1000000,
         "max_output_tokens": 1000000,
         "metadata": {
-            "comment": "Baidu Qianfan peak list price (https://cloud.baidu.com/doc/qianfan/s/wmh4sv6ya, checked 2026-12-17), 2 CNY input and 8 CNY output per million tokens at the 2026-12-03 rate of 6.7052 CNY per USD. Excludes off-peak and cached input discounts."
+            "comment": "Vendor list price on the Cysuo model page, checked 2026-12-21: input 1, output 4, cached input 0.1 CNY per million tokens, converted at the 2026-12-03 CFETS central parity of 6.7052 CNY/USD. Each supplier resource bills at or below this price, so set a deployment price to match the resources an API key routes to."
         },
         "mode": "chat",
-        "output_cost_per_token": 1.193104e-06,
+        "output_cost_per_token": 5.96552e-07,
         "source": "https://cysuo.com/model-market/ernie-5.5-flash-preview",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -19225,12 +19246,16 @@
         "supports_vision": false
     },
     "cysuo/glm-5.1": {
-        "input_cost_per_token": 1.4e-06,
+        "cache_read_input_token_cost": 8.94828e-08,
+        "input_cost_per_token": 8.94828e-07,
         "litellm_provider": "cysuo",
         "max_input_tokens": 200000,
         "max_output_tokens": 131072,
+        "metadata": {
+            "comment": "Vendor list price on the Cysuo model page, checked 2026-12-21: input 6, output 24, cached input 0.6 CNY per million tokens, converted at the 2026-12-03 CFETS central parity of 6.7052 CNY/USD. Each supplier resource bills at or below this price, so set a deployment price to match the resources an API key routes to."
+        },
         "mode": "chat",
-        "output_cost_per_token": 4.4e-06,
+        "output_cost_per_token": 3.57931e-06,
         "source": "https://cysuo.com/model-market/glm-5.1",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -19244,12 +19269,16 @@
         "supports_vision": false
     },
     "cysuo/glm-5.2": {
-        "input_cost_per_token": 1.4e-06,
+        "cache_read_input_token_cost": 2.98276e-07,
+        "input_cost_per_token": 1.1931e-06,
         "litellm_provider": "cysuo",
         "max_input_tokens": 1000000,
         "max_output_tokens": 131072,
+        "metadata": {
+            "comment": "Vendor list price on the Cysuo model page, checked 2026-12-21: input 8, output 28, cached input 2 CNY per million tokens, converted at the 2026-12-03 CFETS central parity of 6.7052 CNY/USD. Each supplier resource bills at or below this price, so set a deployment price to match the resources an API key routes to."
+        },
         "mode": "chat",
-        "output_cost_per_token": 4.4e-06,
+        "output_cost_per_token": 4.17586e-06,
         "source": "https://cysuo.com/model-market/glm-5.2",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -19264,12 +19293,16 @@
         "supports_vision": false
     },
     "cysuo/glm-5.3": {
-        "input_cost_per_token": 1.4e-06,
+        "cache_read_input_token_cost": 2.98276e-07,
+        "input_cost_per_token": 1.1931e-06,
         "litellm_provider": "cysuo",
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
+        "metadata": {
+            "comment": "Vendor list price on the Cysuo model page, checked 2026-12-21: input 8, output 28, cached input 2 CNY per million tokens, converted at the 2026-12-03 CFETS central parity of 6.7052 CNY/USD. Each supplier resource bills at or below this price, so set a deployment price to match the resources an API key routes to."
+        },
         "mode": "chat",
-        "output_cost_per_token": 4.4e-06,
+        "output_cost_per_token": 4.17586e-06,
         "source": "https://cysuo.com/model-market/glm-5.3",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -19284,12 +19317,16 @@
         "supports_vision": false
     },
     "cysuo/glm-5.3-flash": {
-        "input_cost_per_token": 1.5e-07,
+        "cache_read_input_token_cost": 3.43017e-08,
+        "input_cost_per_token": 1.1931e-07,
         "litellm_provider": "cysuo",
         "max_input_tokens": 1000000,
         "max_output_tokens": 131072,
+        "metadata": {
+            "comment": "Vendor list price on the Cysuo model page, checked 2026-12-21: input 0.8, output 2.8, cached input 0.23 CNY per million tokens, converted at the 2026-12-03 CFETS central parity of 6.7052 CNY/USD. Each supplier resource bills at or below this price, so set a deployment price to match the resources an API key routes to."
+        },
         "mode": "chat",
-        "output_cost_per_token": 5e-07,
+        "output_cost_per_token": 4.17586e-07,
         "source": "https://cysuo.com/model-market/glm-5.3-flash",
         "supported_endpoints": [
             "/v1/chat/completions",

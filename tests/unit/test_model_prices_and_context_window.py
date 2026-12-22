@@ -97,19 +97,28 @@ def test_gemini_live_translate_bills_only_audio_tokens(local_model_cost_map: Non
         "cysuo/deepseek-v4.1-flash",
         "cysuo/deepseek-v4.1-flash-1017",
         "cysuo/ernie-5.5-flash-preview",
+        "cysuo/glm-5.3",
     ),
 )
-def test_cysuo_estimates_cost_from_its_catalog_rates(local_model_cost_map: None, prices: CostMap, model: str) -> None:
-    input_tokens: Final = 19
-    output_tokens: Final = 11
+def test_cysuo_bills_cached_prompt_tokens_at_its_cache_read_rate(
+    local_model_cost_map: None, prices: CostMap, model: str
+) -> None:
     input_rate: Final = prices[model]["input_cost_per_token"]
     output_rate: Final = prices[model]["output_cost_per_token"]
-    assert isinstance(input_rate, (int, float)) and input_rate > 0
-    assert isinstance(output_rate, (int, float)) and output_rate > 0
+    cache_rate: Final = prices[model]["cache_read_input_token_cost"]
+    assert isinstance(input_rate, float) and isinstance(output_rate, float) and isinstance(cache_rate, float)
+    assert 0 < cache_rate < input_rate < output_rate
 
-    costs: Final = litellm.cost_per_token(model=model, prompt_tokens=input_tokens, completion_tokens=output_tokens)
+    costs: Final = litellm.cost_per_token(
+        model=model,
+        usage_object=Usage(
+            prompt_tokens=19,
+            completion_tokens=11,
+            prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=7),
+        ),
+    )
 
-    assert costs == pytest.approx((input_tokens * input_rate, output_tokens * output_rate))
+    assert costs == pytest.approx((12 * input_rate + 7 * cache_rate, 11 * output_rate))
 
 
 @pytest.mark.parametrize(
