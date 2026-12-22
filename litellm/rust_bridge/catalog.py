@@ -210,7 +210,16 @@ RULES: Final[Rules] = (
         Route.MESSAGES,
         Rollout.RUST_REQUIRED,
         providers=frozenset(
-            {"anthropic", "anthropic_google_cloud", "azure_ai", "bedrock", "bedrock_mantle", "bigmodel", "vertex_ai"}
+            {
+                "anthropic",
+                "anthropic_google_cloud",
+                "azure_ai",
+                "bedrock",
+                "bedrock_mantle",
+                "bigmodel",
+                "databricks",
+                "vertex_ai",
+            }
         ),
         targets=frozenset({Target.MESSAGES}),
     ),

@@ -257,6 +257,7 @@ mod tests {
                 supports_speed: true,
                 supports_mid_conversation_system: false,
                 supports_per_turn_effort: false,
+                supports_server_side_fallback: false,
                 bedrock: Default::default(),
                 effort_tiers: SupportedEffortTiers {
                     minimal: false,

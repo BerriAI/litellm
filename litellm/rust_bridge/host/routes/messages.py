@@ -1913,6 +1913,44 @@ def inject_stream_cost(frames: bytes, model: str, request: Mapping[str, object])
     )
 
 
+def databricks_settings(arguments: Mapping[str, object], model: str) -> Mapping[str, object]:
+    """What the Databricks config resolves outside the call: `litellm.databricks_key` and `litellm.api_base`,
+    the partner `User-Agent`, and the model's fallback support, which its beta filter reads."""
+    from litellm.llms.anthropic.common_utils import supports_server_side_fallback
+    from litellm.llms.databricks.common_utils import DatabricksBase
+
+    params: Final = _handler_params(arguments)
+    return {
+        "api_key": DatabricksBase.resolve_api_key(params.api_key),
+        "api_base": DatabricksBase.resolve_api_base(params.api_base),
+        "user_agent": DatabricksBase._build_user_agent(  # pyright: ignore[reportPrivateUsage]  # the provider's own header
+            DatabricksBase.configured_user_agent(params.model_dump())
+        ),
+        "supports_server_side_fallback": supports_server_side_fallback(
+            model, "databricks", as_str_mapping(arguments.get("model_info"))
+        ),
+    }
+
+
+def host_login(
+    provider: str,
+    model: str,
+    api_key: str | None,
+    api_base: str | None,
+    headers: Mapping[str, str],
+) -> tuple[str, Sequence[tuple[str, str]]]:
+    """The base and headers of a call whose login only Python implements."""
+    if provider != "databricks":
+        raise ValueError(f"no host login for {provider}")
+    from litellm.llms.databricks.common_utils import DatabricksBase
+
+    base, logged_in = DatabricksBase()._get_databricks_credentials(  # pyright: ignore[reportPrivateUsage]  # the provider's own SDK login
+        api_key=api_key, api_base=api_base, headers=dict(headers)
+    )
+    bearer: Final = {} if api_key is None else {"Authorization": f"Bearer {api_key}"}
+    return base, tuple({**logged_in, **bearer}.items())
+
+
 def azure_ad_token(arguments: Mapping[str, object]) -> str:
     from litellm.llms.azure.common_utils import get_azure_ad_token
 

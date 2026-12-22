@@ -58,7 +58,7 @@ pub struct MessagesRoute {
     secrets: Arc<dyn SecretSource>,
     cache: Option<litellm_cache_response::ScopedCache>,
     workload_identity: Option<Arc<dyn WorkloadIdentity>>,
-    azure_ad_token_hosts: litellm_llms::base_llm::auth::AzureAdTokenHosts,
+    auth_hosts: litellm_llms::base_llm::auth::AuthHosts,
     transport: Option<Arc<dyn Transport>>,
     pre_request_hooks: Option<Arc<dyn PreRequestHooks>>,
     safeguards: Option<Arc<dyn Safeguards>>,
@@ -80,7 +80,7 @@ impl MessagesRoute {
             secrets,
             cache: None,
             workload_identity: None,
-            azure_ad_token_hosts: Default::default(),
+            auth_hosts: Default::default(),
             transport: None,
             pre_request_hooks: None,
             safeguards: None,
@@ -105,7 +105,24 @@ impl MessagesRoute {
         hosts: litellm_llms::base_llm::auth::AzureAdTokenHosts,
     ) -> Self {
         Self {
-            azure_ad_token_hosts: hosts,
+            auth_hosts: litellm_llms::base_llm::auth::AuthHosts {
+                azure_ad_tokens: hosts,
+                ..self.auth_hosts
+            },
+            ..self
+        }
+    }
+
+    #[must_use]
+    pub fn with_host_logins(
+        self,
+        logins: Arc<dyn litellm_llms::base_llm::auth::HostLogins>,
+    ) -> Self {
+        Self {
+            auth_hosts: litellm_llms::base_llm::auth::AuthHosts {
+                logins: Some(logins),
+                ..self.auth_hosts
+            },
             ..self
         }
     }

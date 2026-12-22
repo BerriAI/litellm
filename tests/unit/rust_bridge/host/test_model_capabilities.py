@@ -63,6 +63,13 @@ def test_a_google_cloud_model_reads_the_claude_row_with_or_without_its_prefix(mo
     assert capabilities["supports_reasoning"]
 
 
+@pytest.mark.parametrize("model", ["databricks-claude-opus-4-5", "databricks-claude-opus-5-5"])
+def test_a_databricks_model_reads_the_same_with_or_without_its_prefix(model: str) -> None:
+    assert anthropic_model_capabilities(f"databricks/{model}", "databricks") == anthropic_model_capabilities(
+        model, "databricks"
+    )
+
+
 def test_unmapped_model_keeps_sampling_params_and_no_reasoning_features() -> None:
     capabilities: Final = anthropic_model_capabilities("anthropic/not-a-real-model", None)
 

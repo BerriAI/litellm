@@ -23,7 +23,7 @@
   - A route's context, its target as well as its features, reads `NativeCall.resolved`, so an argument counts the same whether it came by position, by keyword or as a signature default
   - A route's sync and async dispatches read different detector maps when the legacy handlers differ, as the sync Responses handler runs the deployment hook itself. Messages reads one map for both, since Rust serves its async-only pre-request hooks, web search short-circuit and interceptors through host calls
 - A detector that raises keeps the call on Python. `PublicDispatch` logs it and never fails the call over routing
-- Messages for providers `anthropic`, `anthropic_google_cloud`, `azure_ai` and `bigmodel` is `RUST_REQUIRED` and has no Python path
+- Messages for providers `anthropic`, `anthropic_google_cloud`, `azure_ai`, `bigmodel` and `databricks` is `RUST_REQUIRED` and has no Python path
   - their Python request code (`AnthropicMessagesConfig`, `AzureAnthropicMessagesConfig`, `BigModelMessagesConfig`) stays as the live reference the parity suite runs the Python leg through, as Vertex and Bedrock keep theirs
   - a call the rules would send to Python (a `MESSAGES_PYTHON_FEATURES` feature or a raising detector) raises `UnsupportedParamsError` from the Python fallback in `litellm/messages/dispatch.py`, which names the detected features
   - other Messages providers keep the Python fallback
