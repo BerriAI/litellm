@@ -34,6 +34,7 @@ else:
 
 
 HF_INFERENCE_MODELS_URL: Final = "https://router.huggingface.co/hf-inference/models"
+_HF_INFERENCE_WRONG_TASK_MARKER: Final = "not supported for task"
 
 
 def _configured_api_base(api_base: object) -> str | None:
@@ -304,6 +305,12 @@ class HuggingFaceRerankConfig(BaseRerankConfig):
     def get_error_class(
         self, error_message: str, status_code: int, headers: Mapping[str, object] | httpx.Headers
     ) -> BaseLLMException:
+        if status_code == 400 and _HF_INFERENCE_WRONG_TASK_MARKER in error_message:
+            return HuggingFaceError(
+                message=f"{error_message} Hugging Face does not serve this model for text ranking on its hf-inference"
+                " route. Pass an api_base for a TEI server or Inference Endpoint that serves it for rerank.",
+                status_code=status_code,
+            )
         return HuggingFaceError(message=error_message, status_code=status_code)
 
     def get_api_credentials(

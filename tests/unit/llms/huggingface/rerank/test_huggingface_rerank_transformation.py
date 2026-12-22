@@ -685,3 +685,50 @@ def test_huggingface_rerank_sends_hf_token_wherever_the_request_goes_to_hugging_
         )
 
     assert sent == [("router.huggingface.co", "Bearer token-from-hf-token")]
+
+
+def test_huggingface_rerank_says_to_pass_an_api_base_when_hugging_face_serves_the_model_for_another_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("HF_API_BASE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_API_BASE", raising=False)
+    provider_error: Final = "Input keys ['query', 'texts'] not supported for task `text-classification`."
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": provider_error})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http_client:
+        with pytest.raises(litellm.BadRequestError) as raised:
+            litellm.rerank(
+                model="huggingface/BAAI/bge-reranker-base",
+                query="hello",
+                documents=["hello"],
+                client=HTTPHandler(client=http_client),
+                num_retries=0,
+            )
+
+    assert "text-classification" in str(raised.value)
+    assert "Pass an api_base" in str(raised.value)
+
+
+def test_huggingface_rerank_leaves_other_provider_errors_as_the_provider_wrote_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("HF_API_BASE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_API_BASE", raising=False)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": "Model not supported by provider hf-inference"})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http_client:
+        with pytest.raises(litellm.BadRequestError) as raised:
+            litellm.rerank(
+                model="huggingface/unknown/model",
+                query="hello",
+                documents=["hello"],
+                client=HTTPHandler(client=http_client),
+                num_retries=0,
+            )
+
+    assert "Model not supported by provider hf-inference" in str(raised.value)
+    assert "Pass an api_base" not in str(raised.value)
