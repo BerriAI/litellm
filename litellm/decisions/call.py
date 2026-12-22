@@ -121,6 +121,7 @@ _PROMPT_CACHE_OPTION_ENTRIES_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] =
 _IMAGES_ADAPTER: Final[TypeAdapter[tuple[DecisionsImage, ...] | None]] = TypeAdapter(
     tuple[DecisionsImage, ...] | None, config=ConfigDict(title="images")
 )
+_DOCUMENTS_ADAPTER: Final[TypeAdapter[tuple[DecisionsDocument, ...]]] = TypeAdapter(tuple[DecisionsDocument, ...])
 
 
 def _without_surrounding_whitespace(value: str) -> str:
@@ -393,6 +394,19 @@ def _provider_request_fields() -> tuple[str, ...]:
 
 def _sent_provider_fields(kwargs: Mapping[str, object], names: Sequence[str]) -> Mapping[str, object]:
     return MappingProxyType({name: kwargs[name] for name in names if kwargs.get(name) is not None})
+
+
+def _split_provider_documents(
+    fields: SystemOneRequestFields | OpenAIDecisionRequestFields,
+    provider_config: BaseDecisionsConfig,
+) -> tuple[SystemOneRequestFields | OpenAIDecisionRequestFields, Mapping[str, object]]:
+    if fields.documents is None or "documents" not in provider_config.provider_request_fields:
+        return fields, MappingProxyType({})
+    try:
+        _DOCUMENTS_ADAPTER.validate_python(fields.documents)
+    except ValidationError:
+        return replace(fields, documents=None), MappingProxyType({"documents": fields.documents})
+    return fields, MappingProxyType({})
 
 
 class _UserConfigDeployment(BaseModel):
@@ -961,10 +975,13 @@ def prepare_call(
         raise litellm.BadRequestError(message=str(error), model=model, llm_provider=provider) from error
     try:
         headers: Final = decisions_outbound_headers(extra_headers, provider, kwargs)
-        support: Final = _resolved_support(provider_config, canonical_model, provider, headers, kwargs, fields)
+        validated_fields, provider_documents = _split_provider_documents(fields, provider_config)
+        support: Final = _resolved_support(
+            provider_config, canonical_model, provider, headers, kwargs, validated_fields
+        )
         request_safety_identifier: Final = _request_safety_identifier(safety_identifier, provider_config, kwargs)
         sent_fields: Final = _fields_without_unsupported_breakpoints(
-            _fields_without_unsupported_media(fields, support, kwargs), provider_config
+            _fields_without_unsupported_media(validated_fields, support, kwargs), provider_config
         )
         request: Final = sent_fields.validate(
             safety_identifier=request_safety_identifier, drops_params=_drops_params(kwargs)
@@ -1004,7 +1021,9 @@ def prepare_call(
                 request_safety_identifier,
                 _caller_drops_params(kwargs),
                 _dropped_request_image_positions(sent_fields, _drops_params(kwargs)),
-                _sent_provider_fields(kwargs, provider_config.provider_request_fields),
+                MappingProxyType(
+                    {**_sent_provider_fields(kwargs, provider_config.provider_request_fields), **provider_documents}
+                ),
             ),
             provider_config,
         ),
