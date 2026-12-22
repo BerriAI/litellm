@@ -73,6 +73,7 @@ import contextlib
 import functools
 import hashlib
 import itertools
+import math
 import os
 import re
 import time
@@ -124,8 +125,8 @@ class _OIDCDiscoveryDocument(TypedDict, total=False):
 class _JWTDecodeKwargs(TypedDict):
     algorithms: Sequence[str]
     options: "Options"
-    audience: NotRequired[str]
-    issuer: NotRequired[str]
+    audience: NotRequired[str | list[str]]  # mutable-ok: PyJWT accepts str | Iterable[str]
+    issuer: NotRequired[str | list[str]]  # mutable-ok: PyJWT accepts str | Container[str]
 
 
 class _DebugHeaderClaims(TypedDict, total=False):
@@ -184,6 +185,8 @@ class A2ASignedResult:
 # Module-level singleton for the JWKS discovery endpoint to access.
 _mcp_jwt_signer_instance: Optional["MCPJWTSigner"] = None
 _active_mcp_jwt_signers: Final[WeakSet["MCPJWTSigner"]] = WeakSet()
+
+_A2A_PROTECTED_CLAIMS: Final = ("iss", "sub", "aud", "exp", "iat", "nbf", "act")
 
 _MCP_JWT_CALL_TYPES: Final = frozenset({"call_mcp_tool", "list_mcp_tools"})
 
@@ -276,29 +279,6 @@ def peek_unverified_jwt_issuer(raw_token: str) -> str | None:
     return iss if isinstance(iss, str) and iss else None
 
 
-def _validate_jwt_temporal_claims(
-    payload: Mapping[str, object],
-    *,
-    now: float,
-    require_exp: bool,
-) -> None:
-    if "exp" not in payload:
-        if require_exp:
-            raise jwt.MissingRequiredClaimError("exp")
-    else:
-        raw_exp: Final = payload["exp"]
-        if isinstance(raw_exp, bool) or not isinstance(raw_exp, (int, float)):
-            raise jwt.DecodeError("Expiration Time claim (exp) must be an integer.")
-        if now >= raw_exp:
-            raise jwt.ExpiredSignatureError("Signature has expired")
-    if "nbf" in payload:
-        raw_nbf: Final = payload["nbf"]
-        if isinstance(raw_nbf, bool) or not isinstance(raw_nbf, (int, float)):
-            raise jwt.DecodeError("Not Before claim (nbf) must be an integer.")
-        if now < raw_nbf:
-            raise jwt.ImmatureSignatureError("The token is not yet valid (nbf)")
-
-
 def _non_empty_str(value: object) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() else None
 
@@ -308,6 +288,11 @@ def _resolve_clamped_exp(now: int, effective_ttl: int, raw_incoming_exp: object)
     if raw_incoming_exp is None:
         return candidate_exp
     if isinstance(raw_incoming_exp, bool) or not isinstance(raw_incoming_exp, (int, float)):
+        raise HTTPException(
+            status_code=401,
+            detail={"error": "Incoming end-user token carries an invalid 'exp' claim"},
+        )
+    if not math.isfinite(raw_incoming_exp):
         raise HTTPException(
             status_code=401,
             detail={"error": "Incoming end-user token carries an invalid 'exp' claim"},
@@ -322,8 +307,8 @@ def _resolve_clamped_exp(now: int, effective_ttl: int, raw_incoming_exp: object)
 
 
 def get_mcp_jwt_signer() -> Optional["MCPJWTSigner"]:
-    """Return the active MCPJWTSigner singleton, or None if not initialized."""
-    return _mcp_jwt_signer_instance
+    """Return the newest live MCPJWTSigner, or None if none is active."""
+    return next(iter(get_active_mcp_jwt_signers()), None)
 
 
 def get_active_mcp_jwt_signers() -> tuple["MCPJWTSigner", ...]:
@@ -485,7 +470,7 @@ class MCPJWTSigner(CustomGuardrail):
 
     @classmethod
     def get_supported_event_hooks(cls) -> list[GuardrailEventHooks]:
-        return [GuardrailEventHooks.pre_mcp_call, GuardrailEventHooks.pre_a2a_call]
+        return [GuardrailEventHooks.pre_mcp_call]
 
     def __init__(
         self,
@@ -496,8 +481,8 @@ class MCPJWTSigner(CustomGuardrail):
         # FR-5: Verify + re-sign
         access_token_discovery_uri: str | None = None,
         token_introspection_endpoint: str | None = None,
-        verify_issuer: str | None = None,
-        verify_audience: str | None = None,
+        verify_issuer: str | list[str] | None = None,
+        verify_audience: str | list[str] | None = None,
         # FR-12: End-user identity mapping
         end_user_claim_sources: list[str] | None = None,
         # FR-13: Claim operations
@@ -556,8 +541,8 @@ class MCPJWTSigner(CustomGuardrail):
         # --- FR-5: Verify + re-sign ---
         self.access_token_discovery_uri: str | None = access_token_discovery_uri
         self.token_introspection_endpoint: str | None = token_introspection_endpoint
-        self.verify_issuer: str | None = verify_issuer
-        self.verify_audience: str | None = verify_audience
+        self.verify_issuer: str | list[str] | None = verify_issuer
+        self.verify_audience: str | list[str] | None = verify_audience
         # Cached OIDC discovery document (fetched lazily, TTL = 24 h)
         self._oidc_discovery_doc: _OIDCDiscoveryDocument | None = None
         self._oidc_discovery_fetched_at: float = 0.0
@@ -756,7 +741,9 @@ class MCPJWTSigner(CustomGuardrail):
         # it infers from the key type (RSAPublicKey → RS256).
         alg: Final = getattr(signing_jwk, "algorithm_name", None) or "RS256"
 
-        decode_options: Final[Options] = {"verify_exp": False, "verify_nbf": False}
+        decode_options: Final[Options] = {"verify_exp": True, "verify_nbf": True}
+        if strict:
+            decode_options["require"] = ["exp"]
         decode_kwargs: Final[_JWTDecodeKwargs] = {
             "algorithms": [alg],
             "options": decode_options,
@@ -770,7 +757,6 @@ class MCPJWTSigner(CustomGuardrail):
             decode_kwargs["issuer"] = self.verify_issuer
 
         payload: Final[dict[str, object]] = jwt.decode(raw_token, signing_jwk.key, **decode_kwargs)
-        _validate_jwt_temporal_claims(payload, now=time.time(), require_exp=strict)
         return payload
 
     async def _introspect_opaque_token(self, token: str) -> Mapping[str, object]:
@@ -1095,8 +1081,8 @@ class MCPJWTSigner(CustomGuardrail):
 
         decode_options: Final[Options] = {
             "verify_signature": True,
-            "verify_exp": False,
-            "verify_nbf": False,
+            "verify_exp": True,
+            "verify_nbf": True,
             "verify_aud": False,
             "require": ["iss", "sub", "aud", "exp"],
         }
@@ -1110,8 +1096,6 @@ class MCPJWTSigner(CustomGuardrail):
         payload: Final = as_str_mapping(decoded)
         if payload is None:
             raise jwt.DecodeError("Decoded JWT payload must be an object")
-
-        _validate_jwt_temporal_claims(payload, now=time.time(), require_exp=True)
 
         incoming_aud: Final = _non_empty_str(payload.get("aud"))
         if incoming_aud is None:
@@ -1278,7 +1262,8 @@ class MCPJWTSigner(CustomGuardrail):
             base_claims["scope"] = " ".join(self.allowed_scopes)
 
         with_optional: Final = self._passthrough_optional_claims(base_claims, verified.claims)
-        return self._apply_claim_operations(with_optional)
+        protected: Final = {k: with_optional[k] for k in _A2A_PROTECTED_CLAIMS if k in with_optional}
+        return {**self._apply_claim_operations(dict(with_optional)), **protected}
 
     async def sign_a2a_request(
         self,

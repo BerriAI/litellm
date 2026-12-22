@@ -21,13 +21,9 @@ from .mcp_jwt_signer import (
 if TYPE_CHECKING:
     from litellm.types.guardrails import Guardrail, LitellmParams
 
-_SUPPORTED_MODES: Final = frozenset(
-    {
-        GuardrailEventHooks.pre_mcp_call.value,
-        GuardrailEventHooks.pre_a2a_call.value,
-    }
-)
+_SUPPORTED_MODES: Final = frozenset({GuardrailEventHooks.pre_mcp_call.value})
 _STR_LIST_ADAPTER: Final = TypeAdapter(tuple[str, ...])
+_STR_OR_STR_LIST_ADAPTER: Final = TypeAdapter(str | tuple[str, ...])
 _CLAIM_MAP_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 
 
@@ -64,10 +60,29 @@ def _get_optional_str_list(
     value: Final = _get_raw_param(litellm_params, optional_params, key)
     if value is None:
         return None
+    if isinstance(value, str):
+        raise ValueError(f"MCPJWTSigner: '{key}' must be a list of strings, got a string")
     try:
         return list(_STR_LIST_ADAPTER.validate_python(value))
-    except ValidationError:
+    except ValidationError as exc:
+        raise ValueError(f"MCPJWTSigner: '{key}' must be a list of strings") from exc
+
+
+def _get_optional_str_or_str_list(
+    litellm_params: "LitellmParams", optional_params: object, key: str
+) -> str | list[str] | None:  # mutable-ok: MCPJWTSigner.__init__ accepts str | list[str] | None
+    value: Final = _get_raw_param(litellm_params, optional_params, key)
+    if value is None:
         return None
+    try:
+        validated: Final = _STR_OR_STR_LIST_ADAPTER.validate_python(value)
+    except ValidationError as exc:
+        raise ValueError(f"MCPJWTSigner: '{key}' must be a string or a list of strings") from exc
+    if isinstance(validated, str):
+        return validated
+    if not validated:
+        raise ValueError(f"MCPJWTSigner: '{key}' must not be an empty list")
+    return list(validated)
 
 
 def _get_optional_claim_map(
@@ -93,8 +108,7 @@ def initialize_guardrail(litellm_params: "LitellmParams", guardrail: "Guardrail"
     hooks: Final = configured_event_hooks(mode)
     if not hooks or any(hook not in _SUPPORTED_MODES for hook in hooks):
         raise ValueError(
-            f"MCPJWTSigner guardrail '{guardrail_name}' has mode={mode!r} but must use "
-            "a non-empty subset of {'pre_mcp_call', 'pre_a2a_call'}."
+            f"MCPJWTSigner guardrail '{guardrail_name}' has mode={mode!r} but must use mode='pre_mcp_call'."
         )
 
     optional_params: Final[object] = getattr(litellm_params, "optional_params", None)
@@ -114,8 +128,8 @@ def initialize_guardrail(litellm_params: "LitellmParams", guardrail: "Guardrail"
         ttl_seconds=_get_optional_int(litellm_params, optional_params, "ttl_seconds"),
         access_token_discovery_uri=_get_optional_str(litellm_params, optional_params, "access_token_discovery_uri"),
         token_introspection_endpoint=_get_optional_str(litellm_params, optional_params, "token_introspection_endpoint"),
-        verify_issuer=_get_optional_str(litellm_params, optional_params, "verify_issuer"),
-        verify_audience=_get_optional_str(litellm_params, optional_params, "verify_audience"),
+        verify_issuer=_get_optional_str_or_str_list(litellm_params, optional_params, "verify_issuer"),
+        verify_audience=_get_optional_str_or_str_list(litellm_params, optional_params, "verify_audience"),
         end_user_claim_sources=_get_optional_str_list(litellm_params, optional_params, "end_user_claim_sources"),
         add_claims=_get_optional_claim_map(litellm_params, optional_params, "add_claims"),
         set_claims=_get_optional_claim_map(litellm_params, optional_params, "set_claims"),

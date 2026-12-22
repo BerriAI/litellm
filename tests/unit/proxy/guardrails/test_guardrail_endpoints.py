@@ -5227,10 +5227,7 @@ async def test_apply_guardrail_still_accepts_an_explicitly_empty_text(mocker: Mo
 
 
 @pytest.mark.asyncio
-async def test_ui_settings_mcp_jwt_signer_advertises_pre_mcp_and_pre_a2a_modes() -> None:
+async def test_ui_settings_mcp_jwt_signer_advertises_only_pre_mcp_mode() -> None:
     settings: Final = await get_guardrail_ui_settings()
 
-    assert settings.supported_modes_by_provider["mcp_jwt_signer"] == [
-        "pre_mcp_call",
-        "pre_a2a_call",
-    ]
+    assert settings.supported_modes_by_provider["mcp_jwt_signer"] == ["pre_mcp_call"]

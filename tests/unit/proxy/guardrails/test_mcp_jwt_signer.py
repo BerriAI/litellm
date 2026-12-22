@@ -10,9 +10,10 @@ Tests cover:
 """
 
 import base64
+import datetime
 import json
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, Dict, Final, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1508,10 +1509,10 @@ async def test_inject_mcp_jwt_signs_tools_list_with_an_earlier_signer_the_server
     first_signer: Final = MCPJWTSigner(
         guardrail_name="first-signer", event_hook="pre_mcp_call", default_on=False, issuer="https://first.example.com"
     )
-    MCPJWTSigner(
+    second_signer: Final = MCPJWTSigner(
         guardrail_name="second-signer", event_hook="pre_mcp_call", default_on=False, issuer="https://second.example.com"
     )
-    monkeypatch.setattr(litellm, "callbacks", [first_signer])
+    monkeypatch.setattr(litellm, "callbacks", [first_signer, second_signer])
 
     signed_by: Final = {
         attached: _decode_unverified(
@@ -1603,6 +1604,18 @@ async def test_inject_mcp_jwt_never_introspects_the_admission_key(
 
 
 _A2A_FIXED_NOW: Final = 1_750_000_000
+
+
+def _freeze_clock(monkeypatch: pytest.MonkeyPatch, read_now: Callable[[], float]) -> None:
+    class _ClockedDatetime(datetime.datetime):
+        @classmethod
+        def now(cls, tz: datetime.tzinfo | None = None) -> "_ClockedDatetime":  # pyright: ignore[reportIncompatibleMethodOverride]  # test clock stub narrows tz
+            return cls.fromtimestamp(read_now(), tz=tz)
+
+    monkeypatch.setattr(_signer_mod.time, "time", read_now)
+    monkeypatch.setattr(jwt.api_jwt, "datetime", _ClockedDatetime)
+
+
 _A2A_IDP_ISSUER: Final = "https://idp.a2a.example.com"
 _A2A_IDP_AUDIENCE: Final = "litellm-gateway"
 _A2A_GATEWAY_ISSUER: Final = "https://gateway.a2a.example.com"
@@ -1666,7 +1679,7 @@ def _make_a2a_signer(
     _signer_mod._active_mcp_jwt_signers.clear()
     return _signer_mod.MCPJWTSigner(
         guardrail_name="a2a-jwt-signer",
-        event_hook="pre_a2a_call",
+        event_hook="pre_mcp_call",
         default_on=True,
         issuer=_A2A_GATEWAY_ISSUER,
         ttl_seconds=ttl_seconds,
@@ -1681,39 +1694,30 @@ def _make_a2a_signer(
     )
 
 
-def test_supported_event_hooks_and_initialize_guardrail_a2a_modes(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_initialize_guardrail_accepts_only_pre_mcp_call_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import initialize_guardrail
     from litellm.types.guardrails import Guardrail, GuardrailEventHooks, LitellmParams, Mode
 
-    hooks: Final = _signer_mod.MCPJWTSigner.get_supported_event_hooks()
-    assert hooks == [GuardrailEventHooks.pre_mcp_call, GuardrailEventHooks.pre_a2a_call]
+    assert _signer_mod.MCPJWTSigner.get_supported_event_hooks() == [GuardrailEventHooks.pre_mcp_call]
 
     monkeypatch.setattr(litellm, "callbacks", [])
-    valid_modes: Final = (
-        "pre_mcp_call",
+    valid_params: Final = LitellmParams(guardrail="mcp_jwt_signer", mode="pre_mcp_call", default_on=False)
+    valid_spec: Final[Guardrail] = {"guardrail_name": "mcp-signer", "litellm_params": valid_params}
+    assert initialize_guardrail(valid_params, valid_spec).guardrail_name == "mcp-signer"
+
+    rejected_modes: Final = (
         "pre_a2a_call",
         ["pre_mcp_call", "pre_a2a_call"],
         Mode(tags={}, default=["pre_mcp_call", "pre_a2a_call"]),
+        "pre_call",
+        "post_call",
+        [],
+        Mode(tags={}, default=[]),
     )
-    for configured_mode in valid_modes:
-        params = LitellmParams(
-            guardrail="mcp_jwt_signer",
-            mode=configured_mode,
-            default_on=False,
-            a2a_target_header="x-custom-a2a-jwt",
-            end_user_token_header="x-inbound-user-jwt",
-            max_act_chain_depth=6,
-        )
-        guardrail_spec: Guardrail = {"guardrail_name": "dual-signer", "litellm_params": params}
-        initialized = initialize_guardrail(params, guardrail_spec)
-        assert initialized.a2a_target_header == "x-custom-a2a-jwt"
-        assert initialized.end_user_token_header == "x-inbound-user-jwt"
-        assert initialized.max_act_chain_depth == 6
-
-    for invalid_mode in ("pre_call", "post_call", [], ["pre_mcp_call", "pre_call"], Mode(tags={}, default=[])):
+    for invalid_mode in rejected_modes:
         bad_params = LitellmParams(guardrail="mcp_jwt_signer", mode=invalid_mode, default_on=False)
         bad_spec: Guardrail = {"guardrail_name": "bad-signer", "litellm_params": bad_params}
-        with pytest.raises(ValueError, match="pre_a2a_call"):
+        with pytest.raises(ValueError, match="pre_mcp_call"):
             initialize_guardrail(bad_params, bad_spec)
 
     _signer_mod._active_mcp_jwt_signers.clear()
@@ -1748,7 +1752,7 @@ async def test_sign_a2a_request_rs256_and_eddsa_round_trips(
 ) -> None:
     from litellm.proxy._types import UserAPIKeyAuth
 
-    monkeypatch.setattr(_signer_mod.time, "time", lambda: float(_A2A_FIXED_NOW))
+    _freeze_clock(monkeypatch, lambda: float(_A2A_FIXED_NOW))
     idp_rsa: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     idp_ed: Final = ed25519.Ed25519PrivateKey.generate()
     respx_idp.get(f"{_A2A_IDP_ISSUER}/.well-known/openid-configuration").respond(
@@ -1846,7 +1850,7 @@ async def test_gateway_ed25519_signing_key_and_multi_signer_jwks_aggregation(
         get_all_mcp_jwt_signing_algorithms,
     )
 
-    monkeypatch.setattr(_signer_mod.time, "time", lambda: float(_A2A_FIXED_NOW))
+    _freeze_clock(monkeypatch, lambda: float(_A2A_FIXED_NOW))
     idp_rsa: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     respx_idp.get(f"{_A2A_IDP_ISSUER}/.well-known/openid-configuration").respond(
         json={"jwks_uri": f"{_A2A_IDP_ISSUER}/jwks"}
@@ -1875,7 +1879,7 @@ async def test_gateway_ed25519_signing_key_and_multi_signer_jwks_aggregation(
     monkeypatch.setenv("MCP_JWT_SIGNING_KEY", ed_pem)
     ed_signer_one: Final = _signer_mod.MCPJWTSigner(
         guardrail_name="ed-signer-1",
-        event_hook="pre_a2a_call",
+        event_hook="pre_mcp_call",
         default_on=True,
         issuer=_A2A_GATEWAY_ISSUER,
         access_token_discovery_uri=f"{_A2A_IDP_ISSUER}/.well-known/openid-configuration",
@@ -1884,7 +1888,7 @@ async def test_gateway_ed25519_signing_key_and_multi_signer_jwks_aggregation(
     )
     ed_signer_dup: Final = _signer_mod.MCPJWTSigner(
         guardrail_name="ed-signer-2",
-        event_hook="pre_a2a_call",
+        event_hook="pre_mcp_call",
         default_on=False,
         issuer=_A2A_GATEWAY_ISSUER,
     )
@@ -1945,7 +1949,7 @@ async def test_sign_a2a_request_fail_closed_verification_matrix_and_log_redactio
 
     from litellm.proxy._types import UserAPIKeyAuth
 
-    monkeypatch.setattr(_signer_mod.time, "time", lambda: float(_A2A_FIXED_NOW))
+    _freeze_clock(monkeypatch, lambda: float(_A2A_FIXED_NOW))
     idp_rsa: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     rogue_rsa: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     idp_pub_pem: Final = idp_rsa.public_key().public_bytes(
@@ -2115,7 +2119,7 @@ async def test_sign_a2a_request_multi_hop_act_chain_ttl_clamping_and_replay_defe
     from litellm.proxy._types import UserAPIKeyAuth
 
     current_clock: Final[list[int]] = [_A2A_FIXED_NOW]  # mutable-ok: mutable clock cell controlled across hops
-    monkeypatch.setattr(_signer_mod.time, "time", lambda: float(current_clock[0]))
+    _freeze_clock(monkeypatch, lambda: float(current_clock[0]))
 
     idp_rsa: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     disc_route: Final = respx_idp.get(f"{_A2A_IDP_ISSUER}/.well-known/openid-configuration").respond(
@@ -2276,7 +2280,7 @@ async def test_mcp_minted_token_is_rejected_as_a2a_end_user_token(
     from litellm.caching import DualCache
     from litellm.proxy._types import UserAPIKeyAuth
 
-    monkeypatch.setattr(_signer_mod.time, "time", lambda: float(_A2A_FIXED_NOW))
+    _freeze_clock(monkeypatch, lambda: float(_A2A_FIXED_NOW))
     idp_rsa: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     respx_idp.get(f"{_A2A_IDP_ISSUER}/.well-known/openid-configuration").respond(
         json={"jwks_uri": f"{_A2A_IDP_ISSUER}/jwks"}
@@ -2326,7 +2330,7 @@ async def test_multi_hop_a2a_chain_succeeds_when_shared_signer_allows_mcp_scopes
 ) -> None:
     from litellm.proxy._types import UserAPIKeyAuth
 
-    monkeypatch.setattr(_signer_mod.time, "time", lambda: float(_A2A_FIXED_NOW))
+    _freeze_clock(monkeypatch, lambda: float(_A2A_FIXED_NOW))
     idp_rsa: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     respx_idp.get(f"{_A2A_IDP_ISSUER}/.well-known/openid-configuration").respond(
         json={"jwks_uri": f"{_A2A_IDP_ISSUER}/jwks"}
@@ -2469,7 +2473,7 @@ def test_unregistered_signer_is_dropped_from_active_signers_and_jwks(monkeypatch
     litellm.logging_callback_manager.add_litellm_callback(registered)
     stale: Final = _signer_mod.MCPJWTSigner(
         guardrail_name="stale-signer",
-        event_hook="pre_a2a_call",
+        event_hook="pre_mcp_call",
         default_on=True,
         issuer=_A2A_GATEWAY_ISSUER,
     )
@@ -2480,3 +2484,217 @@ def test_unregistered_signer_is_dropped_from_active_signers_and_jwks(monkeypatch
     published_kids: Final = {jwk["kid"] for jwk in _signer_mod.get_all_mcp_jwt_jwks()["keys"]}
     assert published_kids == registered_kids
     assert not published_kids & stale_kids
+
+
+def _verified_idp_claims(exp: float | None = None) -> "_signer_mod._VerifiedIncomingToken":
+    return _signer_mod._VerifiedIncomingToken(
+        claims={
+            "iss": _A2A_IDP_ISSUER,
+            "aud": _A2A_IDP_AUDIENCE,
+            "sub": "user-123",
+            **({} if exp is None else {"exp": exp}),
+        },
+        is_gateway_chain=False,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+@pytest.mark.parametrize(
+    ("verify_audience", "verify_issuer", "accepted"),
+    [
+        ([_A2A_IDP_AUDIENCE, "other-aud"], [_A2A_IDP_ISSUER, "https://other.example.com"], True),
+        (["other-aud"], [_A2A_IDP_ISSUER], False),
+        ([_A2A_IDP_AUDIENCE], ["https://other.example.com"], False),
+    ],
+)
+async def test_idp_verification_enforces_list_valued_audience_and_issuer(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    verify_audience: list[str],  # mutable-ok: parametrized signer config
+    verify_issuer: list[str],  # mutable-ok: parametrized signer config
+    accepted: bool,
+) -> None:
+    key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    _mock_a2a_idp_with_keys(respx_mock, {"k1": key})
+    signer: Final = _make_a2a_signer(monkeypatch)
+    monkeypatch.setattr(signer, "verify_audience", verify_audience)
+    monkeypatch.setattr(signer, "verify_issuer", verify_issuer)
+    token: Final = _idp_token(key, kid="k1")
+
+    if accepted:
+        assert (await signer._verify_incoming_jwt(token, strict=True))["sub"] == "user-123"
+        return
+    with pytest.raises(jwt.PyJWTError):
+        await signer._verify_incoming_jwt(token, strict=True)
+
+
+def test_initialize_guardrail_keeps_list_valued_audience_and_issuer(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import initialize_guardrail
+    from litellm.types.guardrails import Guardrail, LitellmParams
+
+    monkeypatch.setattr(litellm, "callbacks", [])
+    params: Final = LitellmParams(
+        guardrail="mcp_jwt_signer",
+        mode="pre_mcp_call",
+        default_on=False,
+        verify_audience=["api://a", "api://b"],
+        verify_issuer=["https://idp-1.example.com", "https://idp-2.example.com"],
+    )
+    spec: Final[Guardrail] = {"guardrail_name": "list-verify", "litellm_params": params}
+
+    signer: Final = initialize_guardrail(params, spec)
+
+    assert signer.verify_audience == ["api://a", "api://b"]
+    assert signer.verify_issuer == ["https://idp-1.example.com", "https://idp-2.example.com"]
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("verify_audience", 7),
+        ("verify_audience", []),
+        ("verify_audience", ["api://a", 3]),
+        ("verify_issuer", {"iss": "x"}),
+        ("verify_issuer", []),
+        ("required_claims", "sub"),
+        ("required_claims", 5),
+        ("required_claims", {"sub": True}),
+        ("required_claims", ["sub", 1]),
+        ("allowed_scopes", "mcp:tools/call"),
+        ("allowed_scopes", 5),
+        ("allowed_scopes", {"scope": "x"}),
+        ("allowed_scopes", ["ok", 2]),
+    ],
+)
+def test_initialize_guardrail_rejects_mistyped_validation_params(
+    monkeypatch: pytest.MonkeyPatch, key: str, value: object
+) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import initialize_guardrail
+
+    monkeypatch.setattr(litellm, "callbacks", [])
+    params: Final = MagicMock()
+    params.mode = "pre_mcp_call"
+    params.default_on = False
+    params.optional_params = None
+    params.timeout = None
+    for name in (
+        "issuer",
+        "audience",
+        "ttl_seconds",
+        "access_token_discovery_uri",
+        "token_introspection_endpoint",
+        "verify_issuer",
+        "verify_audience",
+        "end_user_claim_sources",
+        "add_claims",
+        "set_claims",
+        "remove_claims",
+        "channel_token_audience",
+        "channel_token_ttl",
+        "required_claims",
+        "optional_claims",
+        "debug_headers",
+        "allowed_scopes",
+        "a2a_target_header",
+        "end_user_token_header",
+        "max_act_chain_depth",
+    ):
+        setattr(params, name, None)
+    setattr(params, key, value)
+
+    with pytest.raises(ValueError, match=key):
+        initialize_guardrail(params, {"guardrail_name": "mistyped"})
+
+
+@pytest.mark.usefixtures("_clean_signer_state")
+def test_a2a_claims_ignore_set_and_remove_operations_on_security_claims(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    signer: Final = _make_a2a_signer(monkeypatch)
+    monkeypatch.setattr(
+        signer,
+        "set_claims",
+        {"aud": "evil-agent", "exp": 1, "act": {"sub": "attacker"}, "iss": "evil", "tenant": "acme"},
+    )
+    monkeypatch.setattr(signer, "remove_claims", ["aud", "exp", "act", "sub", "iat", "nbf", "iss"])
+    user: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="alice", team_id="team-a")
+
+    claims: Final = signer.build_a2a_claims(
+        user_api_key_dict=user, verified=_verified_idp_claims(), target_audience="loans_agent"
+    )
+
+    assert claims["aud"] == "loans_agent"
+    assert claims["iss"] == _A2A_GATEWAY_ISSUER
+    assert claims["sub"] == "user-123"
+    assert claims["act"] == {"sub": "team-a"}
+    assert isinstance(claims["exp"], int) and claims["exp"] > time.time()
+    assert {"iat", "nbf"} <= claims.keys()
+    assert claims["tenant"] == "acme"
+
+
+@pytest.mark.usefixtures("_clean_signer_state")
+def test_mcp_claims_still_honor_set_and_remove_operations(monkeypatch: pytest.MonkeyPatch) -> None:
+    signer: Final = _make_a2a_signer(monkeypatch)
+    monkeypatch.setattr(signer, "set_claims", {"aud": "custom-aud"})
+    monkeypatch.setattr(signer, "remove_claims", ["nbf"])
+
+    claims: Final = signer._apply_claim_operations({"aud": "orig", "nbf": 1, "sub": "u"})
+
+    assert claims == {"aud": "custom-aud", "sub": "u"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+@pytest.mark.parametrize("bad_exp", [float("nan"), float("inf"), float("-inf")])
+async def test_a2a_rejects_non_finite_exp_from_idp_jwt_with_401(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, bad_exp: float
+) -> None:
+    from fastapi import HTTPException
+
+    key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    _mock_a2a_idp_with_keys(respx_mock, {"k1": key})
+    signer: Final = _make_a2a_signer(monkeypatch)
+    token: Final = jwt.encode(
+        {"iss": _A2A_IDP_ISSUER, "aud": _A2A_IDP_AUDIENCE, "sub": "user-123", "exp": bad_exp},
+        key,
+        algorithm="RS256",
+        headers={"kid": "k1"},
+    )
+
+    with pytest.raises(HTTPException) as rejected:
+        await signer._verify_a2a_incoming_token(token, target_audience="loans_agent")
+
+    assert rejected.value.status_code == 401
+
+
+@pytest.mark.usefixtures("_clean_signer_state")
+@pytest.mark.parametrize("bad_exp", [float("nan"), float("inf"), float("-inf")])
+def test_a2a_claims_reject_non_finite_exp_from_introspection(monkeypatch: pytest.MonkeyPatch, bad_exp: float) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    signer: Final = _make_a2a_signer(monkeypatch)
+
+    with pytest.raises(HTTPException) as rejected:
+        signer.build_a2a_claims(
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", user_id="alice"),
+            verified=_verified_idp_claims(exp=bad_exp),
+            target_audience="loans_agent",
+        )
+
+    assert rejected.value.status_code == 401
+
+
+@pytest.mark.usefixtures("_clean_signer_state")
+def test_get_mcp_jwt_signer_skips_unregistered_signer_when_live_signers_exist(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    live: Final = _make_a2a_signer(monkeypatch)
+    litellm.logging_callback_manager.add_litellm_callback(live)
+    _signer_mod.MCPJWTSigner(
+        guardrail_name="deleted-signer", event_hook="pre_mcp_call", default_on=True, issuer=_A2A_GATEWAY_ISSUER
+    )
+
+    assert _signer_mod.get_mcp_jwt_signer() is live
