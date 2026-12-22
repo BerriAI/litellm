@@ -53,10 +53,12 @@ impl Api {
             }
             Self::Decisions => {
                 decisions::OPENAI_FIELDS.contains(&key)
+                    || decisions::PROVIDER_REQUEST_FIELDS.contains(&key)
                     || decisions::REQUEST_SETTINGS.contains(&key)
             }
             Self::SystemOne => {
                 decisions::SYSTEMONE_FIELDS.contains(&key)
+                    || decisions::PROVIDER_REQUEST_FIELDS.contains(&key)
                     || decisions::REQUEST_SETTINGS.contains(&key)
             }
         }

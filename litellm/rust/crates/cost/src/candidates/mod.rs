@@ -35,6 +35,8 @@ pub enum CostProvider {
     VertexAi,
     #[strum(serialize = "bespoke")]
     Bespoke,
+    #[strum(serialize = "bivia")]
+    Bivia,
     #[strum(serialize = "cloudflare")]
     Cloudflare,
     #[strum(serialize = "empiriolabs")]

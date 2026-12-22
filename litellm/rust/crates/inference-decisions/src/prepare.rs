@@ -331,6 +331,13 @@ fn caller(
             without_prompt_cache_breakpoints(&ir.input)
         },
         drop_params: settings.caller_drop_params,
+        provider_fields: ir
+            .provider_fields
+            .into_iter()
+            .filter(|(name, value)| {
+                config.provider_request_fields().contains(&name.as_str()) && !value.is_null()
+            })
+            .collect(),
         ..ir
     };
     Ok(Caller {

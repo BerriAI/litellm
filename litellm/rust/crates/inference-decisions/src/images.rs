@@ -69,7 +69,7 @@ fn checked_types(mut call: PreparedCall) -> Result<PreparedCall, Error> {
 }
 
 fn checked_count(call: PreparedCall) -> Result<PreparedCall, Error> {
-    let count = input_images(&call.request.input).len();
+    let count = input_images(&call.request.input).len() + call.request.assets.len();
     match call.config.max_images() {
         Some(max) if count > max => Err(refuse(DecisionsRefusal::TooManyImages {
             provider: call.provider_name().to_owned(),
@@ -88,6 +88,12 @@ fn refused_sizes(call: &PreparedCall) -> Option<Error> {
     let sizes: Vec<usize> = input_images(&call.request.input)
         .iter()
         .map(decoded_bytes)
+        .chain(
+            call.request
+                .assets
+                .values()
+                .map(|asset| decoded_base64_bytes(&asset.data_base64)),
+        )
         .collect();
     let largest = sizes.iter().copied().max().unwrap_or_default();
     let total: usize = sizes.iter().sum();
@@ -140,6 +146,10 @@ fn decoded_bytes(image: &DecisionsMedia) -> usize {
             None => return 0,
         },
     };
+    decoded_base64_bytes(data)
+}
+
+fn decoded_base64_bytes(data: &str) -> usize {
     data.trim_end_matches('=').len() * 3 / 4
 }
 
@@ -309,6 +319,60 @@ mod tests {
                 provider: "cloudflare".to_owned(),
                 max: 4,
                 got: 5,
+            }
+        );
+    }
+
+    fn bivia_call(images: usize, assets: Vec<String>) -> PreparedCall {
+        let assets: serde_json::Map<_, _> = assets
+            .into_iter()
+            .enumerate()
+            .map(|(index, data)| {
+                (
+                    index.to_string(),
+                    json!({"format": "png", "data_base64": data}),
+                )
+            })
+            .collect();
+        prepared(request(
+            "bivia/dec-1",
+            systemone(json!({
+                "model": "judge",
+                "state": "s",
+                "images": vec!["https://example.com/a.png"; images],
+                "assets": assets,
+                "questions": {"urgent": {"type": "noul", "instructions": "Is it urgent?"}},
+            })),
+        ))
+        .unwrap()
+    }
+
+    #[rstest]
+    #[case::as_many_as_it_takes(1, None)]
+    #[case::one_too_many(2, Some(17))]
+    fn assets_count_as_images(#[case] assets: usize, #[case] refused: Option<usize>) {
+        let checked = checked_count(bivia_call(15, vec!["AAAA".to_owned(); assets]));
+
+        assert_eq!(
+            checked.is_err().then(|| refusal(checked)),
+            refused.map(|got| DecisionsRefusal::TooManyImages {
+                provider: "bivia".to_owned(),
+                max: 16,
+                got,
+            })
+        );
+    }
+
+    #[rstest]
+    fn an_asset_larger_than_an_image_can_be_is_refused() {
+        let asset = "A".repeat((25 * 1024 * 1024 + 3) / 3 * 4);
+
+        assert_eq!(
+            refusal(checked_sizes(bivia_call(0, vec![asset]))),
+            DecisionsRefusal::ImageTooLarge {
+                provider: "bivia".to_owned(),
+                max: 26_214_400,
+                got: 26_214_402,
             }
         );
     }
