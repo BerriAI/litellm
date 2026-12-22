@@ -309,6 +309,27 @@ def test_responses_gone_at_the_provider_do_not_starve_a_newer_response_out_of_co
         )
 
 
+@pytest.mark.timeout(300)
+def test_responses_the_provider_will_not_let_us_read_do_not_starve_a_newer_one_out_of_billing(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        key: Final = scenario.key()
+        refused: Final = _json({"error": {"message": "Invalid credentials.", "type": "invalid_request_error"}}, 401)
+        blocked_ids: Final = tuple(
+            _submit_background_response(
+                scenario, key, _scripted_deployment(scenario, f"refused{index}", _routes("queued", refused))[0]
+            )
+            for index in range(MAX_OBJECTS_PER_POLL_CYCLE)
+        )
+        completable_model, _ = _scripted_deployment(
+            scenario, "readable", _routes("queued", _json(_response_body("completed")))
+        )
+        completable_id: Final = _submit_background_response(scenario, key, completable_model)
+        _await_status(completable_id, "completed", TWO_POLLS_SECONDS)
+        assert [_row_status(blocked_id) for blocked_id in blocked_ids] == [
+            [{"status": "queued"}]
+        ] * MAX_OBJECTS_PER_POLL_CYCLE
+
+
 @pytest.mark.timeout(OWNED_PROXY_CELL_SECONDS)
 def test_a_404_on_a_response_whose_deployment_left_the_router_keeps_the_row_queued_for_retry(
     gateway: Gateway, tmp_path: Path

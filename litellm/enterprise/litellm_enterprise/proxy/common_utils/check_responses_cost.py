@@ -26,7 +26,7 @@ billing it once a read has already tracked the response under the provider id.
 """
 
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
@@ -285,6 +285,41 @@ class CheckResponsesCost:
         self._creator_attribution: Final = ManagedObjectCreatorAttribution(prisma_client, "CheckResponsesCost")
         self._log_billed_response: Final = log_billed_response
         self._proxy_config: Final = proxy_config
+        self._resume_after: ManagedObjectRow | None = None
+
+    async def _next_pending_jobs(self) -> Sequence[ManagedObjectRow]:
+        """Each cycle resumes after the last page, so rows that can never be read do not hold every slot."""
+        resumed: Final = self._resume_after is not None
+        page: Final = await self._pending_job_page(MAX_OBJECTS_PER_POLL_CYCLE)
+        if len(page) == MAX_OBJECTS_PER_POLL_CYCLE or not resumed:
+            return page
+        seen: Final = frozenset(job.id for job in page)
+        wrapped: Final = await self._pending_job_page(MAX_OBJECTS_PER_POLL_CYCLE - len(page))
+        return (*page, *(job for job in wrapped if job.id not in seen))
+
+    async def _pending_job_page(self, take: int) -> Sequence[ManagedObjectRow]:
+        after: Final = self._resume_after
+        page: Final = await _managed_object_table(self.prisma_client).find_many(
+            where={
+                # bounded-ok: PENDING_RESPONSE_STATUSES is a two-value constant tuple
+                "status": {"in": list(PENDING_RESPONSE_STATUSES)},
+                "file_purpose": "response",
+                **(
+                    {}
+                    if after is None
+                    else {
+                        "OR": [
+                            {"created_at": {"gt": after.created_at}},
+                            {"created_at": after.created_at, "id": {"gt": after.id}},
+                        ]
+                    }
+                ),
+            },
+            take=take,
+            order=[{"created_at": "asc"}, {"id": "asc"}],
+        )
+        self._resume_after = page[-1] if len(page) == take else None
+        return page
 
     def _resolve_deployment(self, response_id: str) -> Deployment | None:
         model_id: str | None = ResponsesAPIRequestUtils.get_model_id_from_response_id(response_id)
@@ -547,15 +582,7 @@ class CheckResponsesCost:
                 f"CheckResponsesCost: stale cleanup failed (poll will continue): {cleanup_err}"
             )
 
-        jobs = await _managed_object_table(self.prisma_client).find_many(
-            where={
-                # bounded-ok: PENDING_RESPONSE_STATUSES is a two-value constant tuple
-                "status": {"in": list(PENDING_RESPONSE_STATUSES)},
-                "file_purpose": "response",
-            },
-            take=MAX_OBJECTS_PER_POLL_CYCLE,
-            order={"created_at": "asc"},
-        )
+        jobs: Final = await self._next_pending_jobs()
 
         verbose_proxy_logger.debug(f"Found {len(jobs)} response jobs to check")
         expired_jobs: Final[list[ManagedObjectRow]] = []

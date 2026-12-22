@@ -105,7 +105,7 @@ class TestCheckResponsesCost:
                 "file_purpose": "response",
             },
             take=MAX_OBJECTS_PER_POLL_CYCLE,
-            order={"created_at": "asc"},
+            order=[{"created_at": "asc"}, {"id": "asc"}],
         )
 
     @pytest.mark.asyncio

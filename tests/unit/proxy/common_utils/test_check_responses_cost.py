@@ -101,7 +101,7 @@ class _InMemoryManagedObjectTable:
             if field == "OR" and isinstance(condition, list):
                 return any(self._matches(row, alternative) for alternative in condition)
             if isinstance(condition, dict):
-                return value_of(field) in condition["in"]
+                return value_of(field) > condition["gt"] if "gt" in condition else value_of(field) in condition["in"]
             return value_of(field) == condition
 
         return all(holds(field, condition) for field, condition in where.items())
@@ -113,8 +113,10 @@ class _InMemoryManagedObjectTable:
             if self._matches(row, where)
         ]
 
-    async def find_many(self, where: Mapping[str, object], **_: object) -> list[_StoredResponse]:
-        return self._current(where)
+    async def find_many(self, where: Mapping[str, object], **page: object) -> list[_StoredResponse]:
+        oldest_first: Final = sorted(self._current(where), key=lambda row: (row.created_at, row.id))
+        take: Final = page.get("take")
+        return oldest_first[:take] if isinstance(take, int) else oldest_first
 
     async def find_first(self, where: Mapping[str, object]) -> _StoredResponse | None:
         return next(iter(self._current(where)), None)
@@ -258,7 +260,7 @@ class TestCheckResponsesCost:
             "file_purpose": "response",
         }
         assert find_many_call[1]["take"] == MAX_OBJECTS_PER_POLL_CYCLE
-        assert find_many_call[1]["order"] == {"created_at": "asc"}
+        assert find_many_call[1]["order"] == [{"created_at": "asc"}, {"id": "asc"}]
 
     @pytest.mark.asyncio
     async def test_cleanup_stale_managed_objects(
@@ -2668,3 +2670,36 @@ async def test_background_settlement_keeps_the_admitted_app_customer_and_request
         assert metadata.get("user_api_key_app_id") is None
         assert metadata.get("user_api_key_customer_org_id") is None
         assert metadata.get("user_api_key_customer_budget_scopes") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", [MAX_OBJECTS_PER_POLL_CYCLE, MAX_OBJECTS_PER_POLL_CYCLE * 2 + 1])
+async def test_responses_that_cannot_be_read_do_not_stop_later_ones_from_being_billed(blocked: int) -> None:
+    stuck: Final = tuple(
+        _StoredResponse(id=f"stuck-{n:04}", unified_object_id=f"resp_stuck_{n}", status="queued") for n in range(blocked)
+    )
+    later: Final = tuple(
+        _StoredResponse(
+            id=f"later-{n}", unified_object_id=f"resp_later_{n}", status="queued", created_at=datetime(2026, 1, 3)
+        )
+        for n in range(3)
+    )
+    table: Final = _InMemoryManagedObjectTable((*stuck, *later))
+    billed_logger: Final = _RecordingBilledLogger()
+    poller: Final = _poller_over(table, billed_logger)
+    reads: Final[list[str]] = []
+
+    async def read(response_id: str, **_: object) -> ResponsesAPIResponse:
+        reads.append(response_id)
+        if response_id.startswith("resp_stuck"):
+            raise RuntimeError("401 invalid api key")
+        return _terminal_response()
+
+    with patch("litellm.aget_responses", new=read):
+        for _ in range(4):
+            await poller.check_responses_cost()
+
+    assert sorted(billed.response.id for billed in billed_logger.billed) == [row.unified_object_id for row in later]
+    assert {table.statuses[row.id] for row in stuck} == {"queued"}
+    assert len(reads) <= 4 * MAX_OBJECTS_PER_POLL_CYCLE
+    assert {f"resp_stuck_{n}" for n in range(blocked)} <= set(reads)
