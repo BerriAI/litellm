@@ -279,11 +279,11 @@ def test_owner_filtered_spend_logs_keep_a_deleted_keys_logs_once_its_daily_rows_
         assert listed_by_each_owner_filter() == both_requests, "the period was unset after the rows were pruned"
 
 
-async def _ptu_catch_up(database_url: str | None) -> None:
+async def _ptu_rows_written_by_catch_up(database_url: str | None) -> int:
     from litellm.proxy.spend_tracking.ptu_flat_cost_rollup import run_ptu_flat_cost_backfill
 
     async with connected_proxy_prisma(database_url) as prisma:
-        await run_ptu_flat_cost_backfill(prisma)
+        return (await run_ptu_flat_cost_backfill(prisma)).rows_written
 
 
 def _ptu_priced_days(model_id: str, database_url: str | None) -> tuple[str, ...]:
@@ -333,7 +333,7 @@ def test_ptu_catch_up_never_prices_a_pruned_day_again_even_once_a_late_request_r
             },
         )
         model_id: Final = string_value(object_value(created["model_info"])["id"])
-        asyncio.run(_ptu_catch_up(owned.database_url))
+        assert asyncio.run(_ptu_rows_written_by_catch_up(owned.database_url)) == 60
         assert _ptu_priced_days(model_id, owned.database_url) == tuple(_day(ago) for ago in range(60, 0, -1))
 
         owned.post("/config/update", {"general_settings": {RETENTION_SETTING: "30d"}})
@@ -341,5 +341,5 @@ def test_ptu_catch_up_never_prices_a_pruned_day_again_even_once_a_late_request_r
         eventually(lambda: _ptu_priced_days(model_id, owned.database_url), lambda days: days == kept, seconds=150)
 
         _seed_late_request_row(team_id, _day(45), owned.database_url)
-        asyncio.run(_ptu_catch_up(owned.database_url))
+        assert asyncio.run(_ptu_rows_written_by_catch_up(owned.database_url)) == 0
         assert _ptu_priced_days(model_id, owned.database_url) == kept

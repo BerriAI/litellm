@@ -770,7 +770,7 @@ async def test_daily_spend_retention_alone_prunes_six_entity_rollups_by_calendar
     assert tuple(table for table, _ in deletes) == _DAILY_SPEND_ROLLUPS
     assert all('WHERE "date" < $1' in call[0][0] for call in calls[1:])
     assert {day for _, day in deletes} <= {cutoff_day_before_the_run, cutoff_day_after_the_run}
-    assert not any("LiteLLM_DailyEndUserSpend" in call[0][0] for call in calls)
+    assert {call[0][0].split('"')[1] for call in calls[1:]} == set(_DAILY_SPEND_ROLLUPS)
 
 
 @pytest.mark.asyncio
