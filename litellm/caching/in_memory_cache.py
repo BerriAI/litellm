@@ -29,11 +29,14 @@ from .base_cache import BaseCache
 
 DEFAULT_MAX_SIZE_IN_MEMORY: Final = 200
 _UNTYPED_VALUE: Final = TypeAdapter(object)
+_UNTYPED_MEMBERS: Final = TypeAdapter(list[object])
 
 
 def _json_default(value: object) -> object:
     if isinstance(value, (bytes, bytearray)):
         return "0" * len(value)
+    if isinstance(value, (set, frozenset)):
+        return _UNTYPED_MEMBERS.validate_python(value)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return {field.name: getattr(value, field.name) for field in dataclasses.fields(value)}
     return type(value).__name__

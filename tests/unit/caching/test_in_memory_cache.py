@@ -125,8 +125,9 @@ def test_in_memory_cache_max_size_per_item():
         lambda payload: {"timestamp": 0.0, "response": payload},
         lambda payload: [payload],
         lambda payload: {("key", "key-hash"): (payload,)},
+        lambda payload: {payload},
     ],
-    ids=["dict", "list", "non_json_keys"],
+    ids=["dict", "list", "non_json_keys", "set"],
 )
 def test_in_memory_cache_max_size_per_item_counts_container_contents(wrap: Callable[[str], object]) -> None:
     in_memory_cache: Final = InMemoryCache(max_size_per_item=1)
