@@ -12754,7 +12754,7 @@ def test_db_config_sync_registers_a_callback_stored_as_a_single_name(monkeypatch
     import litellm.proxy.proxy_server as ps
 
     _reset_runtime_callbacks(monkeypatch)
-    pc = ps.ProxyConfig()
+    pc: Final = ps.ProxyConfig()
 
     pc._add_callbacks_from_db_config({"litellm_settings": {setting_key: "helicone"}})
     assert "helicone" in _runtime_callback_names()
