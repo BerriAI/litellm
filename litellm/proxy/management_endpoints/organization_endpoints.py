@@ -1837,7 +1837,8 @@ async def add_member_to_organization(
         existing_user_id_row = None
         ## Check if user exists in LiteLLM_UserTable - user exists - either the user_id or user_email is in LiteLLM_UserTable
         if member.user_id is not None:
-            existing_user_id_row = await _table(UserRepository(prisma_client)).find_unique(
+            # The writer, like the email lookup, or a lagging replica makes one user look like two
+            existing_user_id_row = await _table(UserRepository(prisma_client, use_writer=True)).find_unique(
                 where={"user_id": member.user_id}
             )
 

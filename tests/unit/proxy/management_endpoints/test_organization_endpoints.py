@@ -678,7 +678,7 @@ async def test_organization_member_add_budget_omission_and_null_leave_budget_uns
         litellm_usertable=SimpleNamespace(find_unique=AsyncMock(return_value=user)),
         litellm_organizationmembership=SimpleNamespace(create=create_membership),
     )
-    mock_prisma = SimpleNamespace(db=mock_db)
+    mock_prisma = SimpleNamespace(db=mock_db, writer_db=mock_db)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
     monkeypatch.setattr(
         "litellm.proxy.management_endpoints.organization_endpoints._verify_org_access",
@@ -2415,7 +2415,7 @@ class _OrgMemberTables:
     """Serves the tables behind the organization member endpoints from rows held in memory.
 
     Email is not a unique column, so a find_unique by email is refused the way Prisma refuses it. The read
-    replica lags, so it has none of the emails or memberships."""
+    replica lags, so it has none of the users or memberships."""
 
     def __init__(self, users: tuple[LiteLLM_UserTable, ...]) -> None:
         self.users = users
@@ -2423,7 +2423,9 @@ class _OrgMemberTables:
         self.memberships: tuple[LiteLLM_OrganizationMembershipTable, ...] = ()
         self.db = SimpleNamespace(
             litellm_organizationtable=SimpleNamespace(find_unique=self._organization),
-            litellm_usertable=SimpleNamespace(find_unique=self._user_by_id, find_many=AsyncMock(return_value=[])),
+            litellm_usertable=SimpleNamespace(
+                find_unique=AsyncMock(return_value=None), find_many=AsyncMock(return_value=[])
+            ),
             litellm_organizationmembership=SimpleNamespace(
                 create=self._create_membership, find_unique=AsyncMock(return_value=None)
             ),
@@ -2519,6 +2521,18 @@ async def test_organization_member_add_by_email_uses_the_existing_user(
 
     assert [membership.user_id for membership in response.updated_organization_memberships] == ["u1"]
     assert len(tables.users) == 2
+
+
+@pytest.mark.asyncio
+async def test_organization_member_add_accepts_a_user_id_with_its_own_email(monkeypatch: pytest.MonkeyPatch) -> None:
+    tables: Final = _OrgMemberTables(users=(LiteLLM_UserTable(user_id="u1", user_email="known@example.com"),))
+
+    response: Final = await _add_org_members(
+        monkeypatch, tables, member={"role": "internal_user", "user_id": "u1", "user_email": "known@example.com"}
+    )
+
+    assert [membership.user_id for membership in response.updated_organization_memberships] == ["u1"]
+    assert len(tables.users) == 1
 
 
 @pytest.mark.asyncio
