@@ -6,6 +6,7 @@ layer; ``litellm.types.utils`` re-exports them for backwards compatibility.
 """
 
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Literal, TypeAlias
 
 from pydantic import ConfigDict, Field, model_validator
@@ -31,6 +32,23 @@ class CredentialItem(CredentialBase):
     # write, and the in-memory list, none of which have a place for it.
     credential_values_to_delete: tuple[str, ...] | None = Field(default=None, exclude=True)
     source: CredentialSource = Field(default="db", exclude=True)
+
+    @property
+    def written_values(self) -> Mapping[str, object]:
+        """The values as written, before any ``os.environ/`` reference in them was read."""
+        return self.credential_values
+
+
+class ResolvedCredentialItem(CredentialItem):
+    """A credential whose ``os.environ/`` references were read into ``credential_values``."""
+
+    model_config = ConfigDict(frozen=True)
+
+    references: Mapping[str, str] = Field(exclude=True)
+
+    @property
+    def written_values(self) -> Mapping[str, object]:
+        return MappingProxyType({**self.credential_values, **self.references})
 
 
 class CredentialView(CredentialBase):
