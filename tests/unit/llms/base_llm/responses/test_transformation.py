@@ -1,6 +1,8 @@
 """The shared Responses API config contract."""
 
-import asyncio, importlib, json
+import asyncio, dataclasses, importlib, itertools, json
+from datetime import datetime
+from types import MappingProxyType
 from collections.abc import AsyncIterator, Callable, Mapping
 
 import httpx
@@ -13,6 +15,7 @@ from litellm.types.router import GenericLiteLLMParams
 from litellm import Router
 from pydantic import BaseModel, ConfigDict
 from litellm.constants import STREAM_SSE_DONE_STRING
+from litellm.integrations.clickhouse.clickhouse_spend_logger import spend_log_row_from_payload
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
@@ -28,7 +31,8 @@ from litellm.types.llms.openai import(
     ResponsesAPIStreamEvents,
 )
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
-from typing import Any, Final, List
+from litellm.types.utils import StandardLoggingPayload
+from typing import Any, Final, List, cast
 from unittest.mock import Mock, patch
 
 
@@ -1564,11 +1568,13 @@ def priced_cut_and_fallback() -> None:
 class _SuccessPayloads(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
-        self.payloads: list[Mapping[str, Any]] = []
-        self.logged = asyncio.Event()
+        self.payloads: tuple[StandardLoggingPayload, ...] = ()
+        self.logged: Final = asyncio.Event()
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
-        self.payloads.append(kwargs["standard_logging_object"])
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.payloads = (*self.payloads, cast(StandardLoggingPayload, kwargs["standard_logging_object"]))
         self.logged.set()
 
 
@@ -1678,7 +1684,7 @@ async def test_responses_fallback_chain_bills_every_cut_partial_once(
     respx_mock.post("https://api.openai.com/v1/responses").mock(side_effect=upstream)
     router: Final = Router(
         model_list=[
-            {"model_name": name, "litellm_params": {"model": f"openai/{name}-model", "api_key": "sk-test"}}
+            {"model_name": name, "litellm_params": {"model": f"openai/{name}-model", "api_key": "<API_KEY>"}}
             for name in ("primary", "middle", "fallback")
         ],
         fallbacks=[{"primary": ["middle", "fallback"]}],
@@ -1705,3 +1711,230 @@ async def test_responses_fallback_chain_bills_every_cut_partial_once(
         _priced(_CUT_REPORTED_USAGE, _CUT_PRIMARY_PRICES) + _priced(_CUT_REPORTED_USAGE, _CUT_MIDDLE_PRICES)
     )
     assert payload["response_cost"] == pytest.approx(_priced(_FALLBACK_USAGE, _FALLBACK_PRICES) + partial_cost)
+
+
+_CUT_PRE_TEXT_INPUT_TOKENS: Final = 40
+
+
+class _ExportedRows(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.success: tuple[StandardLoggingPayload, ...] = ()
+        self.exported: tuple[tuple[str, float | None], ...] = ()
+        self.logged: Final = asyncio.Event()
+
+    def _export(self, kwargs: Mapping[str, object]) -> StandardLoggingPayload:
+        payload: Final = cast(StandardLoggingPayload, kwargs["standard_logging_object"])
+        self.exported = (*self.exported, (payload["status"], spend_log_row_from_payload(payload, kwargs)["spend"]))
+        return payload
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.success = (*self.success, self._export(kwargs))
+        self.logged.set()
+
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self._export(kwargs)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _FallbackRun:
+    client_usage: ResponseAPIUsage
+    billed: StandardLoggingPayload
+    exported: tuple[tuple[str, float | None], ...]
+
+
+def _pre_text_cut_stream(model: str) -> httpx.Response:
+    return _sse(_openai_created(model), {
+        "type": "response.failed",
+        "sequence_number": 1,
+        "response": {**_openai_response(model, "failed"), "error": _INTERRUPTED, "usage": {
+            "input_tokens": _CUT_PRE_TEXT_INPUT_TOKENS, "output_tokens": 0, "total_tokens": _CUT_PRE_TEXT_INPUT_TOKENS,
+        }},
+    })
+
+
+def _deepseek_completed_stream(request: httpx.Request) -> httpx.Response:
+    chunks: Final = (
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "content": " and lit the lamp."}}]},
+        {
+            "choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": _FALLBACK_USAGE[0],
+                "completion_tokens": _FALLBACK_USAGE[1],
+                "total_tokens": sum(_FALLBACK_USAGE),
+            },
+        },
+    )
+    envelope: Final = {"id": "chat_fallback", "object": "chat.completion.chunk", "created": 0, "model": "deepseek-chat"}
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content="".join(f"data: {json.dumps({**envelope, **chunk})}\n\n" for chunk in chunks)
+        + f"data: {STREAM_SSE_DONE_STRING}\n\n",
+    )
+
+
+async def _cut_then_fall_back(
+    upstream: Callable[[httpx.Request], httpx.Response],
+    groups: Mapping[str, str],
+    num_retries: int,
+    shares_logging: bool,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> _FallbackRun:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _ExportedRows()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    respx_mock.post("https://api.openai.com/v1/responses").mock(side_effect=upstream)
+    respx_mock.post("https://deepseek.example/beta/chat/completions").mock(side_effect=_deepseek_completed_stream)
+    router: Final = Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {
+                "model": model, "api_key": "<API_KEY>",
+                **({"api_base": "https://deepseek.example/beta"} if model.startswith("deepseek/") else {}),
+            }}
+            for name, model in groups.items()
+        ],
+        fallbacks=[{"primary": [name for name in groups if name != "primary"]}],
+        num_retries=num_retries,
+    )
+    prompt: Final = "Write a short story about a lighthouse keeper."
+    shared_logging: Final = (
+        {
+            "litellm_call_id": "shared-call",
+            "litellm_logging_obj": litellm.utils.function_setup(
+                original_function="aresponses", rules_obj=litellm.utils.Rules(), start_time=datetime.now(),
+                model="primary", input=prompt, stream=True, litellm_call_id="shared-call",
+            )[0],
+        }
+        if shares_logging
+        else {}
+    )
+    try:
+        stream: Final = await router.aresponses(model="primary", input=prompt, stream=True, **shared_logging)
+        events: Final = [event async for event in stream]
+        await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+    finally:
+        router.retire()
+    assert events[-1].type == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
+    assert len(recorder.success) == 1
+    return _FallbackRun(
+        client_usage=cast(ResponseAPIUsage, cast(ResponseCompletedEvent, events[-1]).response.usage),
+        billed=recorder.success[0],
+        exported=recorder.exported,
+    )
+
+
+def _cut_openai_upstream(cut_models: frozenset[str], reported_usage: bool) -> Callable[[httpx.Request], httpx.Response]:
+    def upstream(request: httpx.Request) -> httpx.Response:
+        model: Final = json.loads(request.content)["model"]
+        return _cut_stream(model, reported_usage) if model in cut_models else _fallback_completed_stream(model)
+
+    return upstream
+
+
+_ONE_CUT: Final = frozenset({"primary-model"})
+_TWO_CUTS: Final = frozenset({"primary-model", "middle-model"})
+_OPENAI_FALLBACK: Final = MappingProxyType({"primary": "openai/primary-model", "fallback": "openai/fallback-model"})
+_OPENAI_CHAIN: Final = MappingProxyType({
+    "primary": "openai/primary-model", "middle": "openai/middle-model", "fallback": "openai/fallback-model",
+})
+_BRIDGED_FALLBACK: Final = MappingProxyType({"primary": "openai/primary-model", "fallback": "deepseek/deepseek-chat"})
+_CUT_SCENARIOS: Final = (
+    pytest.param(_ONE_CUT, False, _OPENAI_FALLBACK, id="estimated_partial"),
+    pytest.param(_ONE_CUT, True, _OPENAI_FALLBACK, id="provider_reported_partial"),
+    pytest.param(_TWO_CUTS, False, _OPENAI_CHAIN, id="estimated_chain"),
+    pytest.param(_ONE_CUT, False, _BRIDGED_FALLBACK, id="chat_bridge_fallback"),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shares_logging", [False, True], ids=["sdk_logging", "proxy_logging"])
+@pytest.mark.parametrize(("cut_models", "reported_usage", "groups"), _CUT_SCENARIOS)
+async def test_responses_fallback_client_usage_carries_what_the_row_bills(
+    cut_models: frozenset[str],
+    reported_usage: bool,
+    groups: Mapping[str, str],
+    shares_logging: bool,
+    priced_cut_and_fallback: None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run: Final = await _cut_then_fall_back(
+        _cut_openai_upstream(cut_models, reported_usage), groups, 0, shares_logging, respx_mock, monkeypatch
+    )
+
+    assert run.billed["prompt_tokens"] > _FALLBACK_USAGE[0]
+    assert (
+        run.client_usage.input_tokens,
+        run.client_usage.output_tokens,
+        run.client_usage.total_tokens,
+        run.client_usage.cost,
+    ) == (
+        run.billed["prompt_tokens"],
+        run.billed["completion_tokens"],
+        run.billed["total_tokens"],
+        pytest.approx(run.billed["response_cost"]),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shares_logging", [False, True], ids=["sdk_logging", "proxy_logging"])
+@pytest.mark.parametrize(("cut_models", "reported_usage", "groups"), _CUT_SCENARIOS)
+async def test_responses_fallback_exported_rows_sum_to_the_bill(
+    cut_models: frozenset[str],
+    reported_usage: bool,
+    groups: Mapping[str, str],
+    shares_logging: bool,
+    priced_cut_and_fallback: None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run: Final = await _cut_then_fall_back(
+        _cut_openai_upstream(cut_models, reported_usage), groups, 0, shares_logging, respx_mock, monkeypatch
+    )
+
+    failure_spends: Final = tuple(spend for status, spend in run.exported if status == "failure")
+    assert failure_spends and all(spend is not None and spend > 0 for spend in failure_spends)
+    assert sum(spend or 0.0 for _, spend in run.exported) == pytest.approx(run.billed["response_cost"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shares_logging", [False, True], ids=["sdk_logging", "proxy_logging"])
+@pytest.mark.parametrize(("answering_model", "cut_attempts"), [("primary-model", 1), ("fallback-model", 2)])
+async def test_responses_retry_bills_every_cut_attempt_once(
+    answering_model: str,
+    cut_attempts: int,
+    shares_logging: bool,
+    priced_cut_and_fallback: None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary_calls: Final = itertools.count()
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        model: Final = json.loads(request.content)["model"]
+        if model == "primary-model" and next(primary_calls) < cut_attempts:
+            return _pre_text_cut_stream(model)
+        return _fallback_completed_stream(model)
+
+    run: Final = await _cut_then_fall_back(upstream, _OPENAI_FALLBACK, 1, shares_logging, respx_mock, monkeypatch)
+
+    answer_prices: Final = _CUT_PRIMARY_PRICES if answering_model == "primary-model" else _FALLBACK_PRICES
+    cut_input_tokens: Final = cut_attempts * _CUT_PRE_TEXT_INPUT_TOKENS
+    assert (run.billed["prompt_tokens"], run.billed["completion_tokens"]) == (
+        _FALLBACK_USAGE[0] + cut_input_tokens,
+        _FALLBACK_USAGE[1],
+    )
+    assert run.billed["response_cost"] == pytest.approx(
+        _priced(_FALLBACK_USAGE, answer_prices) + _priced((cut_input_tokens, 0), _CUT_PRIMARY_PRICES)
+    )
+    assert (run.client_usage.input_tokens, run.client_usage.cost) == (
+        run.billed["prompt_tokens"],
+        pytest.approx(run.billed["response_cost"]),
+    )
+    assert sum(spend or 0.0 for _, spend in run.exported) == pytest.approx(run.billed["response_cost"])

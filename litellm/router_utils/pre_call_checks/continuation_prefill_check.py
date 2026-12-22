@@ -213,6 +213,7 @@ class ContinuedPartial:
     usage: Usage
     response_cost: float
     response_id: str | None
+    exported_failure_cost: float
 
 
 class ContinuationOutput:

@@ -1695,9 +1695,11 @@ class Logging(LiteLLMLoggingBaseClass):
         self._stream_refused_in_band: Exception | None = None
         self._stash_owed_on_success: bool = False
         self._stash_failure_logged: bool = False
+        self._stash_failure_exported: bool = False
         self._stash_billed_by_continuation: bool = False
         self._failed_attempts_owed_on_success: tuple[ServedRound, ...] = ()
         self._failure_logged_cost_owed_on_success: float = 0.0
+        self._exported_failure_cost_owed_on_success: float = 0.0
         self.failed_attempts_billed_on_success: tuple[ServedRound, ...] = ()
         self.shadow_eval_request_snapshot: GuardrailRequestSnapshot | None = None
         self.logging_only_guardrail_masked: bool = False
@@ -4145,7 +4147,9 @@ class Logging(LiteLLMLoggingBaseClass):
         """Move what a failed earlier attempt stashed off the retry sharing this logging object, so the retry logs its
         own usage while the request's failure log still bills every attempt."""
         failure_logged: Final = self._stash_failure_logged
+        failure_exported: Final = self._stash_failure_exported
         self._stash_failure_logged = False
+        self._stash_failure_exported = False
         if self._carry_parked_success():
             return
         usage: Final = self._model_call_details_view.get("combined_usage_object")
@@ -4171,6 +4175,8 @@ class Logging(LiteLLMLoggingBaseClass):
         self._failed_attempts_owed_on_success = (*self._failed_attempts_owed_on_success, attempt)
         if failure_logged:
             self._failure_logged_cost_owed_on_success = self._failure_logged_cost_owed_on_success + attempt[1]
+        if failure_exported:
+            self._exported_failure_cost_owed_on_success = self._exported_failure_cost_owed_on_success + attempt[1]
 
     def _carry_parked_success(self) -> bool:
         """A billed response the router discards after its success log was parked (a safeguard refusal it falls
@@ -4199,11 +4205,14 @@ class Logging(LiteLLMLoggingBaseClass):
     def mark_stash_billed_by_continuation(self) -> None:
         self._stash_billed_by_continuation = True
 
-    def record_continued_partial(self, usage: Usage, response_cost: float, response_id: str | None) -> None:
+    def record_continued_partial(
+        self, usage: Usage, response_cost: float, response_id: str | None, exported_failure_cost: float = 0.0
+    ) -> None:
         """Bill what a cut stream already consumed on this continuation's success log, under the id the caller saw
         when the continuation keeps the cut stream's id."""
         self.model_call_details["continued_partial_usage"] = usage
         self.model_call_details["continued_partial_cost"] = response_cost
+        self.model_call_details["continued_partial_exported_failure_cost"] = exported_failure_cost
         if response_id is not None:
             self.model_call_details["continued_response_id"] = response_id
 
@@ -4220,6 +4229,10 @@ class Logging(LiteLLMLoggingBaseClass):
             return combined_usage
         self.model_call_details["response_cost"] = own_cost + partial_cost
         self.model_call_details["failure_logged_cost_billed_on_success"] = FailureLoggedCost(partial_cost)
+        exported_partial_cost: Final = self.model_call_details.get("continued_partial_exported_failure_cost")
+        self.model_call_details["exported_failure_cost_billed_on_success"] = FailureLoggedCost(
+            exported_partial_cost if isinstance(exported_partial_cost, float) else 0.0
+        )
         if self.cost_breakdown is not None:
             self.cost_breakdown = self.cost_breakdown | CostBreakdown(
                 total_cost=own_cost + partial_cost,
@@ -4250,6 +4263,11 @@ class Logging(LiteLLMLoggingBaseClass):
         self.model_call_details["failure_logged_cost_billed_on_success"] = FailureLoggedCost(
             self._failure_logged_cost_owed_on_success
             + (continued_partial_logged.cost if isinstance(continued_partial_logged, FailureLoggedCost) else 0.0)
+        )
+        continued_partial_exported: Final = self.model_call_details.get("exported_failure_cost_billed_on_success")
+        self.model_call_details["exported_failure_cost_billed_on_success"] = FailureLoggedCost(
+            self._exported_failure_cost_owed_on_success
+            + (continued_partial_exported.cost if isinstance(continued_partial_exported, FailureLoggedCost) else 0.0)
         )
         if self.cost_breakdown is not None:
             self.cost_breakdown = _with_failed_attempts_cost(self.cost_breakdown, own_cost, failed_attempts_cost)
@@ -6906,6 +6924,7 @@ class Logging(LiteLLMLoggingBaseClass):
         callbacks: Final = self._async_failure_callbacks()
 
         self._stash_failure_logged = True
+        self._stash_failure_exported = True
         self.mark_logging_complete(event_type="async_failure")
         await _deliver_attempt_ended(
             callbacks,

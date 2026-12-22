@@ -118,8 +118,9 @@ from litellm.llms.base_llm.vector_store.transformation import (
     LiteLLMVectorStoreEmbeddingExecutor,
     RouterVectorStoreEmbeddingExecutor,
 )
-from litellm.types.utils import CallTypes, CredentialItem, Usage
+from litellm.types.utils import CallTypes, CredentialItem, StandardLoggingPayload, Usage
 from litellm.litellm_core_utils.model_cost_table import publish
+from litellm.integrations.clickhouse.clickhouse_spend_logger import spend_log_row_from_payload
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 from tests.fake_openai_endpoint import FAKE_OPENAI_API_BASE
 from tests.large_text import text
@@ -2695,16 +2696,23 @@ class _SpendRecorder(CustomLogger):
         self.successes: Final[list[dict[str, object]]] = []
         self.failures: Final[list[dict[str, object]]] = []
         self.spend_rows: Final[list[dict[str, object]]] = []
+        self.exported_spends: tuple[float | None, ...] = ()
         self.succeeded: Final = asyncio.Event()
+
+    def _export(self, kwargs: Mapping[str, object]) -> None:
+        payload: Final = cast(StandardLoggingPayload, kwargs["standard_logging_object"])
+        self.exported_spends = (*self.exported_spends, spend_log_row_from_payload(payload, kwargs)["spend"])
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
         from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 
+        self._export(kwargs)
         self.successes.append(kwargs["standard_logging_object"])
         self.spend_rows.append(get_logging_payload(kwargs, response_obj, start_time, end_time))
         self.succeeded.set()
 
     async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self._export(kwargs)
         self.failures.append(kwargs["standard_logging_object"])
 
 
@@ -2797,6 +2805,7 @@ async def test_continued_stream_success_log_bills_every_cut_leg(
         success["prompt_tokens"],
         success["completion_tokens"],
     )
+    assert sum(spend or 0.0 for spend in recorder.exported_spends) == pytest.approx(success["response_cost"])
     client_usage: Final = next(chunk.usage for chunk in reversed(chunks) if getattr(chunk, "usage", None))
     assert (client_usage.prompt_tokens, client_usage.completion_tokens) == (
         success["prompt_tokens"],
@@ -3144,7 +3153,7 @@ def _responses_envelope(response_id: str, model: str, status: str, **fields: obj
 
 
 @pytest.mark.asyncio
-async def test_responses_fallback_sharing_the_proxy_logging_object_logs_the_fallback_usage(
+async def test_responses_fallback_sharing_the_proxy_logging_object_bills_the_cut_partial_once(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
@@ -3246,12 +3255,26 @@ async def test_responses_fallback_sharing_the_proxy_logging_object_logs_the_fall
     _ = [event async for event in response]
     await asyncio.wait_for(recorder.succeeded.wait(), timeout=10)
 
+    fallback_prompt_cost, fallback_completion_cost = litellm.cost_per_token(
+        model="gpt-4o-mini", prompt_tokens=1000, completion_tokens=700
+    )
+    cut: Final = recorder.failures[-1]
     success: Final = recorder.successes[-1]
-    assert (success["prompt_tokens"], success["completion_tokens"]) == (1000, 700)
+    assert cut["completion_tokens"] > 0
+    assert (success["prompt_tokens"], success["completion_tokens"]) == (
+        cut["prompt_tokens"] + 1000,
+        cut["completion_tokens"] + 700,
+    )
+    assert success["cost_breakdown"]["additional_costs"]["mid_stream_partial_cost"] == pytest.approx(
+        cut["response_cost"]
+    )
+    assert success["response_cost"] == pytest.approx(
+        cut["response_cost"] + fallback_prompt_cost + fallback_completion_cost
+    )
     spend_row: Final = recorder.spend_rows[-1]
     assert (spend_row["prompt_tokens"], spend_row["completion_tokens"], spend_row["spend"]) == (
-        1000,
-        700,
+        success["prompt_tokens"],
+        success["completion_tokens"],
         success["response_cost"],
     )
 
