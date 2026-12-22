@@ -12249,6 +12249,92 @@ async def test_passthrough_body_cannot_forge_budget_reservation():
     assert increment_spend_counters.await_args.kwargs["budget_reservation"] is None
 
 
+class _UpstreamSilentAfter(httpx.AsyncByteStream):
+    def __init__(self, frames: Sequence[bytes], silent: asyncio.Event) -> None:
+        self._frames: Final = frames
+        self._silent: Final = silent
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for frame in self._frames:
+            yield frame
+        self._silent.set()
+        await asyncio.Event().wait()
+
+
+async def _failure_statuses_when_the_client_leaves_a_silent_upstream(
+    silent_before: Literal["headers", "first byte", "second frame"], client_asked_for_stream: bool
+) -> list[int]:
+    silent: Final = asyncio.Event()
+
+    async def upstream(request: httpx.Request) -> httpx.Response:
+        if silent_before == "headers":
+            silent.set()
+            await asyncio.Event().wait()
+        frames: Final = (MESSAGE_START_SSE_FRAME,) if silent_before == "second frame" else ()
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, stream=_UpstreamSilentAfter(frames, silent)
+        )
+
+    body: Final = {"model": "claude-sonnet-4-5", **({"stream": True} if client_asked_for_stream else {})}
+    mock_request: Final = MagicMock(spec=Request)
+    mock_request.method = "POST"
+    mock_request.url = httpx.URL("http://test-proxy.com/v1/messages")
+    mock_request.body = AsyncMock(return_value=json.dumps(body).encode())
+    mock_request.headers = Headers({})
+    mock_request.query_params = QueryParams({})
+
+    async def serve() -> None:
+        response: Final = await pass_through_request(
+            request=mock_request,
+            target="http://target-api.com/v1/messages",
+            custom_headers={},
+            user_api_key_dict=UserAPIKeyAuth(),
+            stream=client_asked_for_stream,
+        )
+        async for _ in response.body_iterator:
+            pass
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        with (
+            patch("litellm.proxy.proxy_server.proxy_logging_obj") as proxy_logging,
+            patch(
+                "litellm.proxy.pass_through_endpoints.pass_through_endpoints.get_async_httpx_client",
+                return_value=MagicMock(client=client),
+            ),
+        ):
+            proxy_logging.pre_call_hook = AsyncMock(return_value=body)
+            proxy_logging.post_call_failure_hook = AsyncMock()
+            proxy_logging.post_call_response_headers_hook = AsyncMock(return_value={})
+            serving: Final = asyncio.create_task(serve())
+            await silent.wait()
+            serving.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await serving
+            return [
+                reported.kwargs["original_exception"].status_code
+                for reported in proxy_logging.post_call_failure_hook.await_args_list
+            ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client_asked_for_stream", [True, False])
+@pytest.mark.parametrize("silent_before, reported", [("headers", [499]), ("first byte", [499]), ("second frame", [])])
+async def test_a_client_that_leaves_a_pass_through_stream_before_any_output_is_reported_once(
+    silent_before: Literal["headers", "first byte", "second frame"],
+    reported: list[int],
+    client_asked_for_stream: bool,
+):
+    """
+    The failure hook is what frees the key's parallel request slot and budget reservation when no
+    spend log runs, so a stream abandoned while the provider was still silent held both. Once output
+    was relayed, the partial spend log settles them and a failure report would count the request twice.
+    """
+    assert (
+        await _failure_statuses_when_the_client_leaves_a_silent_upstream(silent_before, client_asked_for_stream)
+        == reported
+    )
+
+
 async def _drive_streaming_pass_through(upstream_content_type, chunk_delay_seconds, client_asked_for_stream=True):
     """Drive pass_through_request against an upstream that stalls before its first byte.
 
