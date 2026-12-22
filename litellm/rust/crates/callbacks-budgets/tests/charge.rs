@@ -345,7 +345,7 @@ async fn a_reserved_counter_settles_through_the_reconcile_and_the_reservation_is
 
 #[tokio::test]
 async fn a_reserved_team_member_counter_whose_team_id_holds_a_colon_is_charged_once() {
-    let member = "spend:team_member:alice:org:engineering";
+    let member = "spend:team_member:alice:org%3Aengineering";
     let store = memory(&[(member, 5.0)]);
     let charged = CounterStep {
         user_id: Some("alice".into()),
