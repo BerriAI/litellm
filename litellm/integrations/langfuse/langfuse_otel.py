@@ -36,6 +36,7 @@ from litellm.integrations.opentelemetry import (
     OpenTelemetryConfig,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls
@@ -467,7 +468,11 @@ class LangfuseOtelLogger(OpenTelemetry):
         joins_existing_trace: Final = metadata.get("existing_trace_id") is not None or not _starts_its_own_trace(
             span, kwargs
         )
-        input_json: Final = safe_dumps(kwargs.get("messages"), ensure_ascii=False) if kwargs.get("messages") else None
+        input_json: Final = (
+            safe_dumps(logged_request_messages(kwargs.get("messages")), ensure_ascii=False)
+            if kwargs.get("messages")
+            else None
+        )
         if input_json is not None:
             safe_set_attribute(span, LangfuseSpanAttributes.OBSERVATION_INPUT.value, input_json)
 

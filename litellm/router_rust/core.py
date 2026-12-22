@@ -189,6 +189,7 @@ from litellm.router_rust.steps.precall import (
     cannot_serve_route,
     declares_no_vision,
     refuses_decisions_media,
+    request_carries_file_input,
     request_carries_image,
     request_carries_json_input,
     serves_route_capability,
@@ -3030,7 +3031,11 @@ class RustCore(
         # drops the others, and a Decisions call carrying media skips the deployments refusing it.
         handler: Final = plan.handler
         decisions_media: Final = handler in DECISIONS_MEDIA_CALL_TYPES and bool(
-            request.get("audio") or request.get("videos") or request_carries_json_input(request.get("input"))
+            request.get("audio")
+            or request.get("videos")
+            or request.get("documents")
+            or request_carries_json_input(request.get("input"))
+            or request_carries_file_input(request.get("input"))
         )
         return {
             **_request_narrowing(request),
@@ -3720,6 +3725,7 @@ class RustCore(
         sent: Final = {**defaults, **request}
         audio: Final = bool(request.get("audio"))
         videos: Final = bool(request.get("videos"))
+        documents: Final = bool(request.get("documents"))
         decision_input: Final = routed_decision_input(request.get("input"))
         return [
             str(id)
@@ -3730,6 +3736,7 @@ class RustCore(
                 sent,
                 audio=audio,
                 videos=videos,
+                documents=documents,
                 decision_input=decision_input,
             )
         ]

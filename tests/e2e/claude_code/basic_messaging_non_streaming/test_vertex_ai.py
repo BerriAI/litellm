@@ -11,8 +11,8 @@ The (feature, provider) for this cell is inferred from the file path by
                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^      ^^^^^^^^^
                        feature_id                          provider
 
-Per the PRD, every cell exercises Claude Haiku 5.5, Sonnet 5.5, and Opus
-5.5; the cell only goes green if all three pass. The shared
+Per the PRD, every cell exercises Claude Haiku 5.5, Sonnet 5.6, and Opus
+5.6; the cell only goes green if all three pass. The shared
 `run_basic_messaging_cell` helper fans the three model runs out in
 parallel and reports one `compat_result.add(...)` entry per model so
 the matrix builder still sees three rows for this (feature, provider).
@@ -30,8 +30,8 @@ from claude_code._basic_messaging import run_basic_messaging_cell
 # model id and the GCP region.
 VERTEX_AI_MODELS = [
     "claude-haiku-5-5-vertex",
-    "claude-sonnet-5-5-vertex",
-    "claude-opus-5-5-vertex",
+    "claude-sonnet-5-6-vertex",
+    "claude-opus-5-6-vertex",
 ]
 
 

@@ -12661,6 +12661,23 @@ def test_log_auth_failure_key_identity_follows_db_config_reload(monkeypatch, wor
     assert litellm.log_auth_failure_key_identity is db_value
 
 
+@pytest.mark.parametrize("worker_value, db_value", [(True, False), (False, True)])
+def test_strip_base64_files_from_logs_follows_db_config_reload(monkeypatch, worker_value, db_value):
+    """A dashboard edit of `strip_base64_files_from_logs` lands on the DB row; every worker must
+    take that value on its next config reload."""
+    import litellm.proxy.proxy_server as ps
+
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", worker_value)
+
+    pc = ps.ProxyConfig()
+    pc._apply_litellm_settings_db_values(
+        pc._prepared_db_settings_values("litellm_settings", {"strip_base64_files_from_logs": db_value})
+    )
+
+    assert litellm.strip_base64_files_from_logs is db_value
+    assert ps._GENERAL_SETTINGS_UI_LITELLM_FIELDS["strip_base64_files_from_logs"]["type"] == "Boolean"
+
+
 @pytest.mark.asyncio
 async def test_db_stored_datadog_redaction_settings_apply_before_logger_init(monkeypatch: pytest.MonkeyPatch):
     """A DB-only litellm_settings row that pairs success_callback: ["datadog"] with
@@ -17449,6 +17466,30 @@ def test_initialize_jwt_auth_refuses_a_global_audience_or_jwks_url_naming_an_uns
     )
 
     with pytest.raises(ValidationError, match=field):
+        ProxyStartupEvent.initialize_jwt_auth(
+            general_settings=general_settings, prisma_client=None, user_api_key_cache=DualCache()
+        )
+
+
+def test_initialize_jwt_auth_refuses_a_spiffe_trust_domain_naming_an_unset_variable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pydantic import ValidationError
+
+    from litellm.proxy.proxy_server import ProxyConfig, ProxyStartupEvent
+
+    monkeypatch.delenv("UNSET_SPIFFE_TRUST_DOMAIN", raising=False)
+    monkeypatch.setattr(proxy_server_module, "litellm_jwtauth", proxy_server_module.litellm_jwtauth)
+    issuer: Final = {
+        "issuer": "https://spire.example",
+        "audience": "litellm",
+        "spiffe_trust_domain": "os.environ/UNSET_SPIFFE_TRUST_DOMAIN",
+    }
+    general_settings: Final = ProxyConfig()._check_for_os_environ_vars(
+        config={"enable_jwt_auth": True, "litellm_jwtauth": {"issuers": [issuer]}}
+    )
+
+    with pytest.raises(ValidationError, match="spiffe_trust_domain"):
         ProxyStartupEvent.initialize_jwt_auth(
             general_settings=general_settings, prisma_client=None, user_api_key_cache=DualCache()
         )
