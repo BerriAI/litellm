@@ -40,7 +40,12 @@ def test_build_insights_splits_labeled_spend_by_task_and_team():
 
     insights: Final = build_insights(rows, totals, sessions=4, days=30)
 
-    assert (insights.total_spend, insights.labeled_spend, insights.total_tokens, insights.sessions) == (10.0, 6.0, 1234, 4)
+    assert (insights.total_spend, insights.labeled_spend, insights.total_tokens, insights.sessions) == (
+        10.0,
+        6.0,
+        1234,
+        4,
+    )
     assert {item.task: item.spend for item in insights.by_task} == {"debugging": 3.0, "feature": 3.0}
     assert {team.team_id: dict(team.by_task) for team in insights.by_team} == {
         "t1": {"debugging": 3.0, "feature": 1.0},
@@ -82,5 +87,7 @@ def test_only_teams_well_below_the_org_cache_share_are_flagged():
     found: Final = optimizations(rows, days=30, price_of=_price_of, today=date(2026, 12, 22))
 
     org_share: Final = 1_100 / 3_000
-    assert [(item.kind, item.title) for item in found] == [("low_cache_hit_rate", "Raise prompt cache hits for cold-alias")]
+    assert [(item.kind, item.title) for item in found] == [
+        ("low_cache_hit_rate", "Raise prompt cache hits for cold-alias")
+    ]
     assert found[0].monthly_savings == pytest.approx(round(org_share * 1_000 * (0.8 - 0.08), 2))

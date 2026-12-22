@@ -3,10 +3,10 @@ from datetime import date
 from itertools import groupby
 from operator import itemgetter
 from types import MappingProxyType
-from typing import Final, Literal, TypeVar
+from typing import Final, Literal, TypeVar, cast  # noqa: TID251  # the cost map is untyped JSON
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, ConfigDict, TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm.proxy._types import CommonProxyErrors, UserAPIKeyAuth
@@ -17,7 +17,7 @@ from litellm.proxy.management_endpoints.common_daily_activity import (
     raise_public,
 )
 from litellm.proxy.spend_tracking.spend_management_endpoints import is_admin_view_safe
-from litellm.proxy.utils import PrismaClient
+from litellm.proxy.utils import PrismaClient, query_raw_within_statement_timeout
 
 router: Final = APIRouter()
 
@@ -154,43 +154,68 @@ PriceLookup = Callable[[str, str | None], Price | None]
 
 def _sum_by(pairs: Iterable[tuple[_K, float]]) -> Mapping[_K, float]:
     ordered: Final = sorted(pairs, key=lambda pair: repr(pair[0]))
-    return MappingProxyType({key: sum(value for _, value in group) for key, group in groupby(ordered, itemgetter(0))})
+    return MappingProxyType(
+        {key: sum(value for _, value in group) for key, group in groupby(ordered, lambda pair: pair[0])}
+    )
 
 
-def _price_from_entry(model: str, entry: Mapping[str, object]) -> Price | None:
-    input_cost: Final = entry.get("input_cost_per_token")
-    output_cost: Final = entry.get("output_cost_per_token")
-    provider: Final = entry.get("litellm_provider")
-    if (
-        not isinstance(input_cost, float | int)
-        or not isinstance(output_cost, float | int)
-        or not isinstance(provider, str)
-    ):
+class _CostEntry(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+    input_cost_per_token: float | None = None
+    output_cost_per_token: float | None = None
+    cache_read_input_token_cost: float | None = None
+    litellm_provider: str | None = None
+    mode: str | None = None
+    supports_function_calling: bool | None = None
+    deprecation_date: str | None = None
+
+
+def _cost_entry(entry: object) -> _CostEntry | None:
+    try:
+        return _CostEntry.model_validate(entry)
+    except ValidationError:
         return None
-    cache_read: Final = entry.get("cache_read_input_token_cost")
+
+
+def _cost_map() -> Mapping[str, object]:
+    return cast(Mapping[str, object], litellm.model_cost)  # cast-ok: the cost map is a JSON object keyed by model
+
+
+def _price(model: str, entry: _CostEntry | None) -> Price | None:
+    if entry is None or entry.input_cost_per_token is None or entry.output_cost_per_token is None:
+        return None
+    if entry.litellm_provider is None:
+        return None
     return Price(
         model=model,
-        provider=provider,
-        per_token=float(input_cost) + float(output_cost),
-        input=float(input_cost),
-        cache_read=float(cache_read) if isinstance(cache_read, float | int) else float(input_cost),
+        provider=entry.litellm_provider,
+        per_token=entry.input_cost_per_token + entry.output_cost_per_token,
+        input=entry.input_cost_per_token,
+        cache_read=entry.cache_read_input_token_cost
+        if entry.cache_read_input_token_cost is not None
+        else entry.input_cost_per_token,
     )
 
 
 def cost_map_price(model: str, provider: str | None) -> Price | None:
-    entry: Final = litellm.model_cost.get(model) or litellm.model_cost.get(f"{provider}/{model}")
-    return _price_from_entry(model, entry) if isinstance(entry, dict) else None
+    costs: Final = _cost_map()
+    return _price(model, _cost_entry(costs.get(model) or costs.get(f"{provider}/{model}")))
+
+
+def _is_current_chat_model(entry: _CostEntry | None, provider: str, today: date) -> bool:
+    return (
+        entry is not None
+        and entry.litellm_provider == provider
+        and entry.mode == "chat"
+        and entry.supports_function_calling is True
+        and (entry.deprecation_date or "9999-12-31") > today.isoformat()
+    )
 
 
 def _cheaper_catalog_model(expensive: Price, today: date) -> Price | None:
+    entries: Final = ((name, _cost_entry(raw)) for name, raw in _cost_map().items())
     candidates: Final = (
-        _price_from_entry(name, entry)
-        for name, entry in litellm.model_cost.items()
-        if isinstance(entry, dict)
-        and entry.get("litellm_provider") == expensive.provider
-        and entry.get("mode") == "chat"
-        and entry.get("supports_function_calling") is True
-        and str(entry.get("deprecation_date") or "9999-12-31") > today.isoformat()
+        _price(name, entry) for name, entry in entries if _is_current_chat_model(entry, expensive.provider, today)
     )
     cheaper: Final = tuple(
         price for price in candidates if price is not None and 0 < price.per_token < expensive.per_token
@@ -289,7 +314,7 @@ def optimizations(
 
 
 def _by_task(rows: Iterable[tuple[str, float]]) -> Mapping[str, float]:
-    return MappingProxyType({task: round(spend, 6) for task, spend in _sum_by(rows).items()})
+    return _sum_by(rows)
 
 
 def build_insights(
@@ -368,11 +393,15 @@ async def lens_spend_insights(
     """Where AI spend goes by task, team and month, plus savings suggestions, from Lens request labels."""
     _require_admin(user_api_key_dict)
     start, end = _date_range(start_date, end_date)
-    db: Final = _prisma().db
+    prisma_client: Final = _prisma()
     params: Final = (start.isoformat(), end.isoformat(), organization_id)
-    rows: Final = TypeAdapter(tuple[LensRow, ...]).validate_python(await db.query_raw(_LENS_ROWS_SQL, *params))
-    totals: Final = TypeAdapter(tuple[_TotalsRow, ...]).validate_python(await db.query_raw(_TOTALS_SQL, *params))
-    sessions: Final = TypeAdapter(tuple[_SessionsRow, ...]).validate_python(await db.query_raw(_SESSIONS_SQL, *params))
+
+    async def read(sql: str) -> Sequence[Mapping[str, object]]:
+        return await query_raw_within_statement_timeout(prisma_client, sql, *params, what="Lens spend insights")
+
+    rows: Final = TypeAdapter(tuple[LensRow, ...]).validate_python(await read(_LENS_ROWS_SQL))
+    totals: Final = TypeAdapter(tuple[_TotalsRow, ...]).validate_python(await read(_TOTALS_SQL))
+    sessions: Final = TypeAdapter(tuple[_SessionsRow, ...]).validate_python(await read(_SESSIONS_SQL))
     return build_insights(rows, totals, sessions[0].sessions if sessions else 0, (end - start).days + 1)
 
 
@@ -391,7 +420,9 @@ async def lens_team_people(
     """Lens spend for each person on one team, split by task."""
     _require_admin(user_api_key_dict)
     start, end = _date_range(start_date, end_date)
-    raw: Final = await _prisma().db.query_raw(_PEOPLE_SQL, start.isoformat(), end.isoformat(), team_id)
+    raw: Final = await query_raw_within_statement_timeout(
+        _prisma(), _PEOPLE_SQL, start.isoformat(), end.isoformat(), team_id, what="Lens spend insights"
+    )
     rows: Final = TypeAdapter(tuple[_PersonRow, ...]).validate_python(raw)
     people: Final = sorted({(row.user_id, row.user_email) for row in rows}, key=repr)
     return sorted(

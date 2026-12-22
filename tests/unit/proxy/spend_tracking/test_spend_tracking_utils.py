@@ -10270,6 +10270,7 @@ def _lens_payload(monkeypatch: pytest.MonkeyPatch, kill_switch: str | None) -> S
         monkeypatch.delenv("LITELLM_LENS_LABELS", raising=False)
     else:
         monkeypatch.setenv("LITELLM_LENS_LABELS", kill_switch)
+
     def fake_label(request: object) -> tuple[str, int]:
         return ("debugging", 3)
 
