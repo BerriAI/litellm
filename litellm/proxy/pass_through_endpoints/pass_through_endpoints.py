@@ -280,22 +280,29 @@ def _is_mergeable_client_metadata(key: str, value: object) -> bool:
     )
 
 
+def _invalid_request_body(reason: object) -> ProxyException:
+    return ProxyException(
+        message=f"Invalid JSON payload: {reason}",
+        type="invalid_request_error",
+        param="request_body",
+        code=status.HTTP_400_BAD_REQUEST,
+    )
+
+
 def _python_literal_or_json(body: str) -> object:
     try:
         return _DECODED_JSON.validate_python(ast.literal_eval(body))
     except Exception:
-        return _DECODED_JSON.validate_python(json.loads(body))
+        try:
+            return _DECODED_JSON.validate_python(json.loads(body))
+        except json.JSONDecodeError as error:
+            raise _invalid_request_body(error) from error
 
 
 def _request_body_fields(parsed: object) -> Mapping[str, object]:
     fields: Final = as_str_mapping(parsed)
     if fields is None:
-        raise ProxyException(
-            message="Invalid JSON payload: expected an object",
-            type="invalid_request_error",
-            param="request_body",
-            code=status.HTTP_400_BAD_REQUEST,
-        )
+        raise _invalid_request_body("expected an object")
     return fields
 
 
