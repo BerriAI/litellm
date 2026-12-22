@@ -1311,9 +1311,18 @@ def test_async_sdk_call_is_not_sent_a_second_time_by_the_sync_hook(
 
 @pytest.mark.asyncio
 async def test_logger_built_without_event_loop_still_flushes_async_spans_on_the_interval(
-    logger_built_without_event_loop: DataDogLLMObsLogger, respx_mock: respx.MockRouter
+    logger_built_without_event_loop: DataDogLLMObsLogger,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sent: Final = asyncio.Event()
+    interval_elapsed: Final = asyncio.Event()
+
+    async def sleep_until_the_test_ends_the_interval(_: float) -> None:
+        await interval_elapsed.wait()
+        interval_elapsed.clear()
+
+    monkeypatch.setattr(asyncio, "sleep", sleep_until_the_test_ends_the_interval)
 
     def accept(_: httpx.Request) -> httpx.Response:
         sent.set()
@@ -1327,7 +1336,8 @@ async def test_logger_built_without_event_loop_still_flushes_async_spans_on_the_
         build_payload(), None, start, start + timedelta(seconds=2)
     )
     assert intake.call_count == 0, "one span is below the batch size, so only the interval may send it"
-    await asyncio.wait_for(sent.wait(), timeout=5)
+    interval_elapsed.set()
+    await sent.wait()
 
     assert len(json.loads(intake.calls[0].request.content)["data"]["attributes"]["spans"]) == 1
 
