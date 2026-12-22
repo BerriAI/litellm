@@ -67,11 +67,12 @@ def timeout(timeout_duration: float = 0.0, exception_to_raise: Callable[..., Bas
         @wraps(func)
         async def async_wrapper(*args: object, **kwargs: object):
             local_timeout_duration = timeout_duration
-            for per_call_kwarg in ("force_timeout", "request_timeout"):
-                per_call_timeout = kwargs.get(per_call_kwarg)
-                if isinstance(per_call_timeout, (int, float)):
-                    local_timeout_duration = per_call_timeout
-                    break
+            force_timeout: Final = kwargs.get("force_timeout")
+            request_timeout: Final = kwargs.get("request_timeout")
+            if isinstance(force_timeout, (int, float)):
+                local_timeout_duration = force_timeout
+            elif isinstance(request_timeout, (int, float)):
+                local_timeout_duration = request_timeout
             try:
                 value: Final = await asyncio.wait_for(func(*args, **kwargs), timeout=local_timeout_duration)
                 return value
