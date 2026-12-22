@@ -532,11 +532,12 @@ def _plugin_class_names(path: str) -> frozenset[str] | None:
 
         file: Final = path[len("file://") :]
         module: Final = _plugin_module(file) if os.path.isfile(os.path.realpath(file)) else None
-        names: Final[frozenset[str]] = (
-            frozenset[str]()
-            if module is None
-            else frozenset(plugin.__name__ for plugin in get_plugins_from_module(module))  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]  # detect-secrets is not installed for type checking
-        )
+        with _exits_as_import_error("while its classes were listed"):
+            names: Final[frozenset[str]] = (
+                frozenset[str]()
+                if module is None
+                else frozenset(plugin.__name__ for plugin in get_plugins_from_module(module))  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]  # detect-secrets is not installed for type checking
+            )
     except Exception:  # noqa: BLE001  # importing an admin's plugin file runs their code, which can raise anything; its scans import it again and raise it
         return None
     return names
@@ -677,7 +678,20 @@ def _plugin_classes(paths: tuple[str, ...]) -> Mapping[object, object]:
     files: Final = (path[len("file://") :] for path in paths)
     modules: Final = itertools.chain(bundled, map(_plugin_module, files))
     classes: Final = itertools.chain.from_iterable(map(get_plugins_from_module, modules))  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # detect-secrets is not installed for type checking
-    return MappingProxyType({plugin.secret_type: plugin for plugin in classes})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]  # detect-secrets is not installed for type checking
+    with _exits_as_import_error("while its classes were listed"):
+        return MappingProxyType({plugin.secret_type: plugin for plugin in classes})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]  # detect-secrets is not installed for type checking
+
+
+@contextlib.contextmanager
+def _exits_as_import_error(when: str) -> Generator[None, None, None]:
+    """Run an admin's plugin file code, raising ImportError when it exits or raises a BaseException that is not an
+    Exception, so a scan that runs it fails instead of stopping the worker or escaping the handlers around it."""
+    try:
+        yield
+    except Exception:
+        raise
+    except BaseException as exc:
+        raise ImportError(f"a hide-secrets plugin file exited {when}") from exc  # noqa: TRY003  # the one place this is raised; a failed scan reports this message
 
 
 # Each imported plugin file's module by the file's real path.
@@ -686,9 +700,7 @@ _plugin_modules: Final[dict[str, ModuleType]] = {}  # mutable-ok: a cache filled
 
 def _plugin_module(file: str) -> ModuleType:
     """The module of the plugin file at ``file``, imported from ``file`` as detect-secrets imports it, once per
-    worker however a plugin path spells the file; ImportError when the file exits on import or raises a
-    BaseException that is not an Exception, so a scan that imports it fails instead of stopping the worker or
-    escaping the handlers around it."""
+    worker however a plugin path spells the file; ImportError when the file exits on import."""
     from detect_secrets.util.importlib import (
         import_file_as_module,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
     )
@@ -696,12 +708,8 @@ def _plugin_module(file: str) -> ModuleType:
     real_file: Final = os.path.realpath(file)
     if real_file in _plugin_modules:
         return _plugin_modules[real_file]
-    try:
+    with _exits_as_import_error("on import"):
         module: Final = import_file_as_module(file)  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
-    except Exception:
-        raise
-    except BaseException as exc:
-        raise ImportError("a hide-secrets plugin file exited on import") from exc  # noqa: TRY003  # the one place this is raised; a failed scan reports this message
     _plugin_modules[real_file] = module  # rebind-ok: a cache filled once per plugin file per worker
     return module  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
 

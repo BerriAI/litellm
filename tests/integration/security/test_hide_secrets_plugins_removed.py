@@ -1077,6 +1077,9 @@ FAILS_TO_LOAD: Final = {
     "lists-a-class-it-cannot-load": "def __dir__():\n    return ['OwnDetector', 'LazyDetector']\n\n\n"
     "def __getattr__(name):\n    if name == 'LazyDetector':\n        from own_missing_vendor_package import LazyDetector\n\n"
     "        return LazyDetector\n    raise AttributeError(name)\n",
+    "exits-while-its-classes-are-listed": "def __dir__():\n    return ['OwnDetector', 'LazyDetector']\n\n\n"
+    "def __getattr__(name):\n    if name == 'LazyDetector':\n        raise SystemExit('own plugin settings are not set')\n"
+    "    raise AttributeError(name)\n",
 }
 
 
