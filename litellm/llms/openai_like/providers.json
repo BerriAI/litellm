@@ -416,5 +416,14 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "ulk_cloud": {
+    "base_url": "https://api.ulkcloud.com/v1",
+    "api_key_env": "ULK_CLOUD_API_KEY",
+    "api_base_env": "ULK_CLOUD_API_BASE",
+    "provider_info": {
+      "supports_function_calling": true
+    },
+    "supported_endpoints": ["/v1/chat/completions", "/v1/responses"]
   }
 }
