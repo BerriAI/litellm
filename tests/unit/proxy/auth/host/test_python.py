@@ -268,6 +268,19 @@ async def test_a_team_read_that_fails_for_another_reason_reads_as_unreadable(mon
 
 
 @pytest.mark.asyncio
+async def test_a_team_upsert_that_cannot_create_the_team_reads_as_unreadable_so_the_gateway_can_fall_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "default_team_params", {"models": "gpt-4o"})
+    install_rust_auth_stores(monkeypatch, RustAuthStores(team=FakeTeamStore()))
+    host: Final = replace(_host(), prisma_client=SimpleNamespace())  # pyright: ignore[reportArgumentType]  # the team read goes through the repository
+
+    read: Final = await host.team("new-dept", upsert=True)
+
+    assert read is TeamMissing.UNREADABLE
+
+
+@pytest.mark.asyncio
 async def test_object_permission_is_not_read_without_a_database() -> None:
     assert await _host().object_permission("op-1") is None
 

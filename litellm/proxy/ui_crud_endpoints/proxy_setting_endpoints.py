@@ -1148,14 +1148,17 @@ async def _validate_default_teams_exist(teams: list[str] | list[NewUserRequestTe
         )
 
 
-async def _validate_default_organization_exists(organization_id: str) -> None:
-    """Reject a default organization that cannot be assigned.
+async def _validate_default_organization(organization_id: str, models: Sequence[str]) -> None:
+    """Reject a default organization that cannot be assigned, or that refuses the default models.
 
     Teams are created from these settings long after they are saved, and an unknown
-    organization id would fail every future team creation instead of here, where the
-    admin who typed it can still fix it.
+    organization id or a model it does not allow would fail every future team creation
+    instead of here, where the admin who typed it can still fix it.
     """
-    from litellm.proxy.proxy_server import prisma_client
+    from litellm.proxy.management_endpoints.team_endpoints import (
+        _check_org_team_limits,  # pyright: ignore[reportPrivateUsage]  # the same check new_team runs on these teams
+    )
+    from litellm.proxy.proxy_server import llm_router, prisma_client
 
     if prisma_client is None:
         raise HTTPException(
@@ -1163,10 +1166,10 @@ async def _validate_default_organization_exists(organization_id: str) -> None:
             detail={"error": "Database not connected. Please connect a database."},
         )
 
-    organization_exists: Final = await OrganizationRepository(prisma_client).exists(
+    organization: Final = await OrganizationRepository(prisma_client).find_by_id(
         organization_id, id_field="organization_id"
     )
-    if not organization_exists:
+    if organization is None:
         raise HTTPException(
             status_code=400,
             detail={
@@ -1174,6 +1177,12 @@ async def _validate_default_organization_exists(organization_id: str) -> None:
                 "An organization must exist before it can be set as the default organization for new teams."
             },
         )
+    await _check_org_team_limits(
+        org_table=organization,
+        data=NewTeamRequest(models=list(models)),
+        prisma_client=prisma_client,
+        llm_router=llm_router,
+    )
 
 
 async def update_default_team_member_budget(teams: list[NewUserRequestTeam], user_api_key_dict: UserAPIKeyAuth):
@@ -1351,10 +1360,11 @@ async def update_default_team_settings(
     """
     Update the default team parameters (litellm_settings.default_team_params).
     Applied to every new team for fields not explicitly provided in the create request;
-    `models` only applies to teams automatically created via SSO Groups.
+    `models` only applies to teams automatically created via SSO Groups, SCIM, LDAP sync, or `team_id_upsert`
+    (a JWT request or a UI SSO login). A default organization with a model allowlist must allow them.
     """
     if settings.organization_id is not None:
-        await _validate_default_organization_exists(settings.organization_id)
+        await _validate_default_organization(settings.organization_id, settings.models)
     if settings.access_group_ids is not None:
         await _validate_default_access_groups_exist(settings.access_group_ids)
 

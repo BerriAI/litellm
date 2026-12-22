@@ -3798,25 +3798,55 @@ async def _find_team_retrying_a_lost_connection(
 async def _get_team_db_check(
     team_id: str, prisma_client: PrismaClient, team_id_upsert: bool | None = None, *, use_writer: bool = False
 ) -> LiteLLM_TeamTableCachedObj | None:
-    response: LiteLLM_TeamTableCachedObj | None = await bounded_db_lookup(
+    response: Final = await bounded_db_lookup(
         _find_team_retrying_a_lost_connection(team_id, prisma_client, use_writer=use_writer), name="team"
     )
+    if response is not None or not team_id_upsert:
+        return response
+    return await _upsert_team(team_id, prisma_client)
 
-    if response is None and team_id_upsert:
-        from litellm.proxy.management_endpoints.team_endpoints import new_team
 
-        new_team_data: Final = NewTeamRequest(team_id=team_id)
+async def _upsert_team(team_id: str, prisma_client: PrismaClient) -> LiteLLM_TeamTableCachedObj:
+    from litellm.proxy.management_endpoints.team_endpoints import (
+        _get_default_team_param,  # pyright: ignore[reportPrivateUsage]  # the team endpoints' own default_team_params reader
+        new_team,
+    )
 
-        mock_request: Final = Request(scope={"type": "http"})
-        system_admin_user: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
-
-        created_team_dict: Final = await new_team(
-            data=new_team_data,
-            http_request=mock_request,
-            user_api_key_dict=system_admin_user,
+    try:
+        default_models: Final = TypeAdapter(list[str]).validate_python(_get_default_team_param("models") or [])
+    except ValidationError:
+        verbose_proxy_logger.warning(
+            "team_id_upsert could not create Team=%s. litellm_settings.default_team_params.models must be a list "
+            "of model names.",
+            team_id,
         )
-        response = LiteLLM_TeamTableCachedObj.model_validate(created_team_dict)
-    return response
+        raise
+    try:
+        created: Final = await new_team(
+            data=NewTeamRequest(team_id=team_id, models=default_models),
+            http_request=Request(scope={"type": "http"}),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
+        )
+    except ProxyException as error:
+        created_concurrently: Final = await bounded_db_lookup(
+            _find_team_retrying_a_lost_connection(team_id, prisma_client, use_writer=True), name="team"
+        )
+        if created_concurrently is None:
+            verbose_proxy_logger.warning(
+                "team_id_upsert could not create Team=%s. %s", team_id, _creation_failure_reason(error)
+            )
+            raise
+        return created_concurrently
+    return LiteLLM_TeamTableCachedObj.model_validate(created)
+
+
+def _creation_failure_reason(error: ProxyException) -> str:
+    from litellm.proxy.common_request_processing import serialize_http_exception_detail
+
+    refusal: Final = error.__cause__ or error.__context__
+    if not isinstance(refusal, HTTPException):
+        return error.message
+    return serialize_http_exception_detail(refusal.detail)[0]
 
 
 async def _get_team_object_from_user_api_key_cache(

@@ -3764,7 +3764,13 @@ def mock_organization_lookup(monkeypatch):
         organization_id = where["organization_id"]
         if organization_id not in existing_organization_ids:
             return None
-        return {"organization_id": organization_id}
+        return {
+            "organization_id": organization_id,
+            "budget_id": "budget",
+            "models": ["org-allowed-model"],
+            "created_by": "admin",
+            "updated_by": "admin",
+        }
 
     find_unique = AsyncMock(side_effect=_find_unique)
     fake_prisma = MagicMock()
@@ -3819,6 +3825,25 @@ def test_update_default_team_settings_saves_when_organization_exists(
     import litellm
 
     assert litellm.default_team_params["organization_id"] == "real-org"
+
+
+@pytest.mark.parametrize(
+    ("models", "expected_status"),
+    [(["approved-model"], 400), (["org-allowed-model"], 200), ([], 200)],
+    ids=["organization-refuses-default-model", "organization-allows-default-model", "no-default-models"],
+)
+def test_update_default_team_settings_saves_default_models_only_when_the_organization_allows_them(
+    mock_proxy_config, mock_auth, mock_organization_lookup, models: list[str], expected_status: int
+):
+    """Regression: default models the default organization refused saved fine here and then failed
+    every team created from them, far from the admin who chose them."""
+    mock_organization_lookup["existing_organization_ids"].add("real-org")
+
+    resp = client.patch("/update/default_team_settings", json={"models": models, "organization_id": "real-org"})
+
+    assert (resp.status_code, mock_proxy_config["save_call_count"]()) == (expected_status, int(expected_status == 200))
+    if expected_status == 400:
+        assert "'approved-model' not in organization's allowed models" in resp.json()["detail"]["error"]
 
 
 def test_update_default_team_settings_without_organization_skips_lookup(

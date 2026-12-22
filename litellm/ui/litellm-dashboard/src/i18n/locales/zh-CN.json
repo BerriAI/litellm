@@ -18600,7 +18600,7 @@
         },
         "models": {
           "label": "模型",
-          "description": "从 SSO 组自动创建的团队的默认模型列表。通过 UI 或 /team/new 创建的团队不受影响。"
+          "description": "从 SSO 组、SCIM、LDAP 同步或 team_id_upsert（JWT 请求或 UI SSO 登录）自动创建的团队的默认模型列表。通过 UI 或 /team/new 创建的团队不受影响。"
         },
         "permissions": {
           "label": "团队成员权限",
