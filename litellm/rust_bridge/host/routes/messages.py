@@ -107,10 +107,6 @@ from litellm.llms.anthropic.messages.native.handler import (
 from litellm.llms.anthropic.messages.native.interceptors import MessagesInterceptor, get_messages_interceptors
 from litellm.llms.anthropic.messages.native.utils import (
     cleaned_native_messages,
-    continues_message_thread,
-    diagnostics_refusal,
-    message_thread_not_found_body,
-    message_thread_unsupported_body,
     normalize_native_messages,
     prepare_native_messages,
 )
@@ -162,6 +158,9 @@ from litellm.utils import clamp_max_tokens, get_base_model_from_metadata
 _RaisedT = TypeVar("_RaisedT", bound=Exception)
 _METADATA: Final = TypeAdapter(dict[str, object])
 _BODY_FIELDS: Final = frozenset(_rust.messages_optional_params())
+_REFUSED_FIELDS: Final = frozenset(
+    {"thread"}
+)  # Rust refuses a thread the provider cannot serve, even one the call asks to drop
 
 WORKLOAD_IDENTITY_FIELDS: Final = anthropic_wif_litellm_params
 ANTHROPIC_AUTH_FIELDS: Final = (*WORKLOAD_IDENTITY_FIELDS, *provider_oauth_litellm_params)
@@ -249,14 +248,7 @@ def _body_fields(request: Mapping[str, object]) -> Mapping[str, object]:
     dropped: Final = handler.additional_drop_paths(request)
     params: Final = _anthropic_metadata(
         _without_unthought_edits(
-            known_params(
-                _BODY_FIELDS.difference(
-                    dropped,
-                    _dropped_thread(request),
-                    () if _diagnostics_provider(request) is None else ("diagnostics",),
-                ),
-                request,
-            ),
+            known_params(_BODY_FIELDS.difference(dropped) | _REFUSED_FIELDS, request),
             request,
             dropped,
         )
@@ -283,80 +275,6 @@ def _messages_config(request: Mapping[str, object]) -> tuple[str, BaseAnthropicM
     return str(provider), native_messages_config(
         model, provider, request.get("model_info"), optional_str(request.get("api_base"))
     )
-
-
-def _thread_provider(request: Mapping[str, object]) -> str | None:
-    """The provider of a call carrying a thread its Messages config cannot serve, as Python's handler
-    resolves it, or None when the call carries no thread or its config serves threads."""
-    if request.get("thread") is None:
-        return None
-    provider, config = _messages_config(request)
-    if config is not None and config.supports_message_threads():
-        return None
-    return provider
-
-
-def _diagnostics_provider(request: Mapping[str, object]) -> str | None:
-    """The provider of a call carrying diagnostics its native Messages config rejects, or None."""
-    if request.get("diagnostics") is None or "diagnostics" in handler.additional_drop_paths(request):
-        return None
-    provider, config = _messages_config(request)
-    if config is None or config.supports_diagnostics():
-        return None
-    return provider
-
-
-def _refuse_unsupported_diagnostics(request: Mapping[str, object], asynchronous: bool) -> None:
-    """Python's handler refuses diagnostics its provider rejects, or drops them under drop_params."""
-    provider: Final = _diagnostics_provider(request)
-    if provider is None:
-        return
-    refusal: Final = diagnostics_refusal(provider, str(request["model"]), request.get("drop_params"))
-    if refusal is None:
-        return
-    _flag_messages_call(request.get("litellm_logging_obj"), asynchronous)
-    raise refusal
-
-
-def _dropped_thread(request: Mapping[str, object]) -> tuple[str, ...]:
-    return () if _thread_provider(request) is None else ("thread",)
-
-
-def _thread_refusal(thread: object, provider: str, drop_params: object) -> AnthropicError | None:
-    if continues_message_thread(thread):
-        return AnthropicError(
-            status_code=404,
-            message=message_thread_not_found_body(
-                f"message threads are not supported for provider {provider}, "
-                "so this thread cannot be continued. Send the full conversation to start over"
-            ),
-        )
-    if not drops_unsupported_params(drop_params):
-        return AnthropicError(
-            status_code=400,
-            message=message_thread_unsupported_body(
-                f"message threads are not supported for provider {provider}. "
-                "Send the request without thread, or set drop_params to serve it without a server-side thread"
-            ),
-        )
-    verbose_logger.warning(
-        "Dropping thread for provider %s: message threads are not supported there, "
-        "so the request is served without a server-side thread",
-        provider,
-    )
-    return None
-
-
-def _refuse_unsupported_thread(request: Mapping[str, object], asynchronous: bool) -> None:
-    """Python's handler refuses a thread its provider cannot serve, or drops it under drop_params."""
-    provider: Final = _thread_provider(request)
-    if provider is None:
-        return
-    refusal: Final = _thread_refusal(request.get("thread"), provider, request.get("drop_params"))
-    if refusal is None:
-        return
-    _flag_messages_call(request.get("litellm_logging_obj"), asynchronous)
-    _raise_provider_refusal(refusal, request, provider)
 
 
 def _refuse_unusable_deferred_tools(request: Mapping[str, object], asynchronous: bool) -> None:
@@ -1571,8 +1489,6 @@ def settings(
         return asdict(configured)
     call_settings: Final = _with_call_settings(configured, request, kwargs.get("litellm_logging_obj"))
     if call_settings.mock_response is None and not call_settings.mcp_gateway:
-        _refuse_unsupported_thread(request, asynchronous)
-        _refuse_unsupported_diagnostics(request, asynchronous)
         _refuse_unusable_deferred_tools(request, asynchronous)
     return asdict(call_settings)
 

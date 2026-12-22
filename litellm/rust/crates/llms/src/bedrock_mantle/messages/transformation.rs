@@ -810,6 +810,10 @@ impl MessagesDialect for BedrockMantleMessagesConfig {
         false
     }
 
+    fn supports_diagnostics(&self) -> bool {
+        false
+    }
+
     fn without_dropped_thinking(
         &self,
         request: MessagesRequest,
