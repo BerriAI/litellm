@@ -648,11 +648,11 @@ def _build_responses_kwargs(
     """
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
         reject_background_on_messages,
-        without_dropped_background,
+        without_dropped_background_for_responses,
     )
     from litellm.responses.bridge_check import drop_refused_forwarded_reasoning
 
-    forwarded_kwargs: Final = without_dropped_background(
+    forwarded_kwargs: Final = without_dropped_background_for_responses(
         _without_dropped_persistent_effort(
             drop_refused_forwarded_reasoning(_forwarded_kwargs(extra_kwargs), model=model)
         )

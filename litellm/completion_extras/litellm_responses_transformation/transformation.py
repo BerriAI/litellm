@@ -1018,12 +1018,18 @@ def without_background(
     return _without_fields(optional_params, _BACKGROUND_RUN_FIELDS)
 
 
-def without_dropped_background(params: Mapping[str, object]) -> Mapping[str, object]:
+def without_dropped_background_for_responses(params: Mapping[str, object]) -> Mapping[str, object]:
     if not drop_policy(params).drops("background"):
         return params
     return _without_fields(
         params, _BACKGROUND_RUN_FIELDS if requests_background_run(params) else _BACKGROUND_OPTIONS_FIELD
     )
+
+
+def without_dropped_background_for_chat(params: Mapping[str, object]) -> Mapping[str, object]:
+    if not drop_policy(params).drops("background"):
+        return params
+    return without_background(params)
 
 
 _DROP_BACKGROUND_HINT: Final = (

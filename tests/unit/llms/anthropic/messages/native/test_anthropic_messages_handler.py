@@ -260,9 +260,10 @@ async def test_background_answers_400_before_compaction_calls_the_provider(monke
     [
         pytest.param({"background_options": {"completion_window": "8h"}}, id="options-alone"),
         pytest.param({"background": False, "background_options": {"completion_window": "8h"}}, id="beside-false"),
+        pytest.param({"background": False}, id="false-alone"),
     ],
 )
-async def test_drop_params_on_the_chat_route_drops_background_options_without_a_background_run(
+async def test_drop_params_on_the_chat_route_drops_background_fields_without_a_background_run(
     monkeypatch: pytest.MonkeyPatch, background_request: Mapping[str, object]
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
@@ -280,7 +281,7 @@ async def test_drop_params_on_the_chat_route_drops_background_options_without_a_
 
     body: Final = json.loads(chat.calls.last.request.content)
     assert "background_options" not in body
-    assert body.get("background") == background_request.get("background")
+    assert "background" not in body
 
 
 CONTAINER_RESPONSE: Final = {

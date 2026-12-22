@@ -1043,10 +1043,10 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             )
         )
         from litellm.completion_extras.litellm_responses_transformation.transformation import (
-            without_dropped_background,
+            without_dropped_background_for_chat,
         )
 
-        forwarded_kwargs: Final = without_dropped_background(extra_kwargs)
+        forwarded_kwargs: Final = without_dropped_background_for_chat(extra_kwargs)
         for key, value in forwarded_kwargs.items():
             if key == "litellm_logging_obj" and value is not None and isinstance(value, LiteLLMLoggingObject):
                 from litellm.types.utils import CallTypes
