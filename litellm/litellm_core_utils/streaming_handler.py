@@ -2455,6 +2455,7 @@ class CustomStreamWrapper:
             except ValueError:
                 typed_call_type = None
 
+            chunk_before_hooks: Final = self._retained_chunk_dump(chunk)
             for callback in self._post_streaming_hooks:
                 result = await callback.async_post_call_streaming_deployment_hook(
                     request_data=request_data,
@@ -2464,6 +2465,8 @@ class CustomStreamWrapper:
                 if result is not None:
                     chunk = result
 
+            if chunk_before_hooks is not None and self._retained_chunk_dump(chunk) != chunk_before_hooks:
+                self._retains_complete_streaming_response = False
             return chunk
         except Exception as e:
             from litellm._logging import verbose_logger
@@ -2864,16 +2867,24 @@ class CustomStreamWrapper:
         except Exception as e:
             return self._builder_failure_response(e)
 
-    async def _async_build_complete_streaming_response(self) -> _CompleteStreamingResponse:
+    async def _async_build_complete_streaming_response(
+        self,
+    ) -> tuple[_CompleteStreamingResponse, _CompleteStreamingResponse]:
         try:
-            return await asyncify(litellm.stream_chunk_builder)(
-                chunks=self.chunks,
-                messages=self.messages,
-                logging_obj=self.logging_obj,
-                count_prompt_tokens=self.count_prompt_tokens,
-            )
+            return await asyncify(self._build_and_retain_complete_streaming_response)()
         except Exception as e:
-            return self._builder_failure_response(e)
+            return self._builder_failure_response(e), None
+
+    def _build_and_retain_complete_streaming_response(
+        self,
+    ) -> tuple[_CompleteStreamingResponse, _CompleteStreamingResponse]:
+        built: Final = litellm.stream_chunk_builder(
+            chunks=self.chunks,
+            messages=self.messages,
+            logging_obj=self.logging_obj,
+            count_prompt_tokens=self.count_prompt_tokens,
+        )
+        return built, self._retained_copy(built)
 
     def _set_final_chunk_usage(self, chunk: ModelResponseStream) -> None:
         reported_usage: Final = _reported_total_usage(chunks=self.chunks)
@@ -3272,14 +3283,14 @@ class CustomStreamWrapper:
 
         if self.sent_last_chunk is True:
             built_before_usage_chunk: Final = self._built_before_usage_chunk
-            complete_streaming_response: Final = (
-                built_before_usage_chunk
+            complete_streaming_response, retained_copy = (
+                (built_before_usage_chunk, None)
                 if built_before_usage_chunk is not None
                 else await self._async_build_complete_streaming_response()
             )
             response: Final = self._new_usage_chunk()
             if complete_streaming_response is not None and built_before_usage_chunk is None:
-                self.complete_streaming_response = self._retained_copy(complete_streaming_response)
+                self.complete_streaming_response = retained_copy
                 self._propagate_usage_cost_to_hidden_params(
                     complete_streaming_response, self.custom_llm_provider, self.chunks
                 )
@@ -3407,6 +3418,11 @@ class CustomStreamWrapper:
         if not isinstance(usage, Usage):
             return usage_chunk
         return usage_chunk.model_copy(update={"usage": usage.model_copy(deep=True)})
+
+    def _retained_chunk_dump(self, chunk: object) -> Mapping[str, object] | None:
+        if not self._retains_complete_streaming_response or not isinstance(chunk, BaseModel):
+            return None
+        return chunk.model_dump()
 
     def _retained_copy(self, response: _CompleteStreamingResponse) -> _CompleteStreamingResponse:
         if not self._retains_complete_streaming_response or response is None:

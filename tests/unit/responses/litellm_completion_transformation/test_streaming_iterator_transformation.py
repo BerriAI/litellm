@@ -13,7 +13,7 @@ spend tracking stores, so a follow-up previous_response_id still finds the conve
 import asyncio
 import itertools
 import json
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from itertools import accumulate, chain, islice, product
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
@@ -35,6 +36,7 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.responses.main import build_web_search_call
 from litellm.types.utils import (
+    CallTypes,
     Delta,
     ModelResponse,
     ModelResponseStream,
@@ -2948,3 +2950,81 @@ async def test_async_bridge_completes_with_the_streamed_text_when_the_request_re
     completed: Final = events[-1]
     assert isinstance(completed, ResponseCompletedEvent)
     assert completed.response.output_text == "Thursday"
+
+
+class _ReplacesTheFinalChunk(CustomLogger):
+    async def async_post_call_streaming_deployment_hook(
+        self, request_data: Mapping[str, object], response_chunk: object, call_type: CallTypes | None
+    ) -> object | None:
+        if not isinstance(response_chunk, ModelResponseStream):
+            return None
+        choice: Final = response_chunk.choices[0]
+        return response_chunk.model_copy(
+            update={
+                "choices": [
+                    choice.model_copy(
+                        update={"delta": Delta(role="assistant", content=f"{choice.delta.content or ''} [checked]")}
+                    )
+                ]
+            }
+        )
+
+
+class _EditsTheFinalChunkInPlace(CustomLogger):
+    async def async_post_call_streaming_deployment_hook(
+        self, request_data: Mapping[str, object], response_chunk: object, call_type: CallTypes | None
+    ) -> object | None:
+        if isinstance(response_chunk, ModelResponseStream):
+            delta: Final = response_chunk.choices[0].delta
+            delta.content = f"{delta.content or ''} [checked]"
+        return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hook", [_ReplacesTheFinalChunk(), _EditsTheFinalChunkInPlace()])
+async def test_async_bridge_completes_with_a_callbacks_edit_to_the_final_chunk(
+    hook: CustomLogger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.types.llms.openai import ResponseCompletedEvent
+
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+    logging_obj: Final = Logging(
+        model="claude-haiku-4-5",
+        messages=[{"role": "user", "content": "What day is it?"}],
+        stream=True,
+        call_type="completion",
+        start_time=1.0,
+        litellm_call_id="bridge-hook-edits-final-chunk",
+        function_id="test",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={}, optional_params={}, model="claude-haiku-4-5", custom_llm_provider="anthropic"
+    )
+    finish_with_usage: Final = _chunk("", finish_reason="stop").model_copy(
+        update={"usage": Usage(prompt_tokens=12, completion_tokens=2, total_tokens=14)}
+    )
+    stream: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-haiku-4-5",
+        litellm_custom_stream_wrapper=CustomStreamWrapper(
+            completion_stream=ModelResponseListIterator(model_responses=[_chunk("Thurs"), _chunk("day"), finish_with_usage]),
+            model="claude-haiku-4-5",
+            logging_obj=logging_obj,
+            custom_llm_provider="anthropic",
+            stream_options={"include_usage": True},
+        ),
+        request_input="What day is it?",
+        responses_api_request={},
+        custom_llm_provider="anthropic",
+    )
+
+    events: Final = [event async for event in stream]
+
+    completed: Final = events[-1]
+    assert isinstance(completed, ResponseCompletedEvent)
+    streamed: Final = "".join(event.delta for event in events if isinstance(event, OutputTextDeltaEvent))
+    text_done: Final = [getattr(event, "text", None) for event in events if event.type == "response.output_text.done"]
+    assert (streamed, text_done, completed.response.output_text) == (
+        "Thursday [checked]",
+        ["Thursday [checked]"],
+        "Thursday [checked]",
+    )
