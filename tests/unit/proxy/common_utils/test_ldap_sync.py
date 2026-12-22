@@ -849,3 +849,27 @@ async def test_already_deactivated_user_is_not_written_or_audited_again(
     await job_for(prisma, _disabled_alice_connection(), DEPROVISIONING).run()
     assert prisma.ledger.statements.count("usertable.update") == writes_after_first_run == 1
     assert len([row for row in rust_auth_stores.audit_log.rows if row["table_name"] == "LiteLLM_UserTable"]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("rust_auth_stores")
+async def test_key_block_interrupted_midway_is_finished_by_the_next_run(monkeypatch: pytest.MonkeyPatch):
+    prisma: Final = _disabled_alice_prisma(monkeypatch)
+    tokens: Final = prisma.writer_db.litellm_verificationtoken
+    working_update: Final = tokens.update
+    updates: Final[list[object]] = []  # mutable-ok: counts key updates so the second one can fail
+
+    async def update_failing_on_second_key(where: Mapping[str, object], data: Mapping[str, object]) -> object:
+        updates.append(where)
+        if len(updates) == 2:
+            raise ConnectionError("database connection reset")
+        return await working_update(where, data)
+
+    monkeypatch.setattr(tokens, "update", update_failing_on_second_key)
+    await job_for(prisma, _disabled_alice_connection(), DEPROVISIONING).run()
+    assert list(_key_blocks(prisma).values()).count(True) == 1
+    assert prisma.writer_db.litellm_usertable.rows["alice"].model_dump().get("metadata") is None
+
+    await job_for(prisma, _disabled_alice_connection(), DEPROVISIONING).run()
+    assert _key_blocks(prisma) == {"alice-personal-key": True, "alice-team-key": True, "bob-key": None}
+    assert prisma.writer_db.litellm_usertable.rows["alice"].model_dump().get("metadata") == {"scim_active": False}

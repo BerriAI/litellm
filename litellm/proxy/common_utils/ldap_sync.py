@@ -223,9 +223,10 @@ class LDAPSync:
     async def _deactivate(self, user: LiteLLM_UserTable) -> None:
         before: Final = _UserMetadata.model_validate(user, from_attributes=True).metadata or {}
         metadata: Final = {**before, "scim_active": False}
+        # Keys are blocked first so a failure before the user is marked deactivated is retried on the next run.
+        blocked_keys: Final = await _set_user_keys_blocked(user_id=user.user_id, blocked=True)
         await self.users.table.update(where={"user_id": user.user_id}, data={"metadata": safe_dumps(metadata)})
         await evict_and_broadcast(cache_keys=(user.user_id,), user_api_key_cache=self.user_api_key_cache)
-        blocked_keys: Final = await _set_user_keys_blocked(user_id=user.user_id, blocked=True)
         await create_object_audit_log(
             object_id=user.user_id,
             action="updated",
