@@ -8694,6 +8694,25 @@ def test_ui_view_request_response_opens_request_id_without_call_id_index(client,
 
 
 @pytest.mark.parametrize("user_role", [LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.INTERNAL_USER])
+@pytest.mark.parametrize("path_id", ["resp%2F3fef%2Fe14e", "resp/3fef/e14e"])
+def test_ui_view_request_response_opens_request_id_containing_slashes(client, monkeypatch, user_role, path_id):
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.prisma_client",
+        _SpendLogsWithoutCallIdIndex([_payload_row("resp/3fef/e14e", "call-1", "user_a", "slash prompt")]),
+    )
+    monkeypatch.setattr(
+        litellm.logging_callback_manager, "get_active_additional_logging_utils_from_custom_logger", lambda: []
+    )
+    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=user_role, user_id="user_a")
+    try:
+        response = client.get(f"/spend/logs/ui/{path_id}")
+        assert response.status_code == 200, response.text
+        assert response.json()["messages"] == [{"role": "user", "content": "slash prompt"}]
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+
+
+@pytest.mark.parametrize("user_role", [LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.INTERNAL_USER])
 def test_ui_view_request_response_call_id_scan_times_out_with_503(client, monkeypatch, user_role):
     """An id only a litellm_call_id carries still needs the scan, which Postgres cancels at
     the read statement timeout, so the caller gets a 503 naming the index, not a hang."""

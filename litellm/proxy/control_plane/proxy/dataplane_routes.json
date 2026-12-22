@@ -727,7 +727,7 @@
 {"path": "/spend/logs", "methods": ["GET"], "category": "management"},
 {"path": "/spend/logs/session/ui", "methods": ["GET"], "category": "management"},
 {"path": "/spend/logs/ui", "methods": ["GET"], "category": "management"},
-{"path": "/spend/logs/ui/{request_id}", "methods": ["GET"], "category": "management"},
+{"path": "/spend/logs/ui/{request_id:path}", "methods": ["GET"], "category": "management"},
 {"path": "/spend/logs/v2", "methods": ["GET"], "category": "management"},
 {"path": "/spend/tags", "methods": ["GET"], "category": "management"},
 {"path": "/spend/users", "methods": ["GET"], "category": "management"},
