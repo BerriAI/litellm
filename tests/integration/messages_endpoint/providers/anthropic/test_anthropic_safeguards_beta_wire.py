@@ -664,7 +664,7 @@ _PROVIDERS: Final = MappingProxyType(
             client_beta=f"{NEWER_BETA},{_CONTEXT_1M_BETA}",
             target="/model/anthropic.claude-sonnet-4-5-20250929-v1:0/invoke",
             auth=("authorization", "Bearer synthetic-bedrock-bearer"),
-            expected_beta=None,
+            expected_beta=f"{_CONTEXT_1M_BETA},{NEWER_BETA}",
             keys=frozenset({"anthropic_beta", "anthropic_version", "max_tokens", "messages"}),
             body_beta=[_CONTEXT_1M_BETA, NEWER_BETA],
         ),

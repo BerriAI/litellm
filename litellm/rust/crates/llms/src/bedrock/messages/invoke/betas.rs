@@ -388,7 +388,7 @@ pub(super) fn get_bedrock_invoke_anthropic_beta_headers(
     if carries_safeguards && !user.iter().any(|beta| is_dangerous_tool_use(beta)) {
         betas.insert(DANGEROUS_TOOL_USE.into());
     } else if !carries_safeguards && settings.drops_dangerous_tool_use_beta_without_safeguards {
-        betas.retain(|beta| !is_dangerous_tool_use(beta));
+        betas.remove(DANGEROUS_TOOL_USE);
     }
     filter_context_management_for_bedrock_invoke(
         body,
@@ -543,13 +543,13 @@ mod tests {
         "dangerous-tool-use-2026-09-03,interleaved-thinking-2025-05-14",
         Value::Null
     )]
-    #[case::newer_dangerous_tool_use_dropped_without_safeguards(
+    #[case::newer_dangerous_tool_use_kept_without_safeguards(
         "dangerous-tool-use-2099-01-01,context-1m-2025-08-07",
-        json!(["context-1m-2025-08-07"])
+        json!(["context-1m-2025-08-07", "dangerous-tool-use-2099-01-01"])
     )]
-    #[case::every_dangerous_tool_use_beta_dropped_without_safeguards(
+    #[case::only_the_default_dangerous_tool_use_dropped_without_safeguards(
         "dangerous-tool-use-2026-09-03,dangerous-tool-use-2099-01-01",
-        Value::Null
+        json!(["dangerous-tool-use-2099-01-01"])
     )]
     fn user_betas_go_through_the_bedrock_column(#[case] header: &str, #[case] expected: Value) {
         assert_eq!(
@@ -631,11 +631,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::flagged(true, json!(["per-turn-control-2026-07-01"]))]
-    #[case::not_flagged(false, Value::Null)]
+    #[case::flagged(true, json!(["per-turn-control-2026-07-01"]), Some("per-turn-control-2026-07-01"))]
+    #[case::not_flagged(false, Value::Null, None)]
     fn per_turn_control_is_kept_only_where_the_model_flags_it(
         #[case] supports_per_turn_control: bool,
         #[case] expected: Value,
+        #[case] header: Option<&str>,
     ) {
         let (body, headers) = sent(
             json!({}),
@@ -650,7 +651,7 @@ mod tests {
             body.get("anthropic_beta").cloned().unwrap_or(Value::Null),
             expected
         );
-        assert_eq!(beta_header(&headers), None);
+        assert_eq!(beta_header(&headers), header);
     }
 
     #[rstest]
@@ -659,9 +660,17 @@ mod tests {
         "anthropic-beta",
         json!(["context-1m-2025-08-07", "dangerous-tool-use-2026-09-03", "dangerous-tool-use-2099-01-01"])
     )]
-    #[case::without_safeguards(json!({}), "anthropic-beta", json!(["context-1m-2025-08-07"]))]
-    #[case::capitalized_header(json!({}), "Anthropic-Beta", json!(["context-1m-2025-08-07"]))]
-    fn the_callers_betas_travel_only_in_the_body(
+    #[case::without_safeguards(
+        json!({}),
+        "anthropic-beta",
+        json!(["context-1m-2025-08-07", "dangerous-tool-use-2099-01-01"])
+    )]
+    #[case::capitalized_header(
+        json!({}),
+        "Anthropic-Beta",
+        json!(["context-1m-2025-08-07", "dangerous-tool-use-2099-01-01"])
+    )]
+    fn the_callers_betas_reach_the_body_and_the_header(
         #[case] params: Value,
         #[case] name: &str,
         #[case] expected: Value,
@@ -677,7 +686,12 @@ mod tests {
             false,
         );
         assert_eq!(body["anthropic_beta"], expected);
-        assert_eq!(beta_header(&headers), None);
+        assert_eq!(
+            beta_header(&headers),
+            Some(
+                "context-1m-2025-08-07,dangerous-tool-use-2026-09-03,dangerous-tool-use-2099-01-01"
+            )
+        );
     }
 
     #[rstest]
