@@ -207,6 +207,7 @@ model_list:
     litellm_params:
       model: bedrock_mantle/openai.gpt-6-luna
       aws_region_name: us-east-1
+  # TODO: Test Astra 6.3 again once stage resolves "AccessDenied" for "aws-marketplace:Subscribe" (litellm-e2e-pr 3372).
   - model_name: gpt-6-2-astra-bedrock-mantle
     litellm_params:
       model: bedrock_mantle/openai.gpt-6.2-astra

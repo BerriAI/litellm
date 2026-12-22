@@ -715,6 +715,8 @@ _BANNED_REQUEST_BODY_PARAMS: Final[tuple[str, ...]] = (
     # SDK-only field; also rejected outright in is_request_body_safe.
     "model_list",
     "vertex_ai_credentials",
+    # The deployment or saved credential determines subscription billing.
+    "anthropic_auth_type",
     # Per-user GitHub Copilot connection slots: the mode is decided by the
     # stored credential's values and the caller's connection by the proxy's own
     # secret_fields, so a body-supplied value could only spoof either.

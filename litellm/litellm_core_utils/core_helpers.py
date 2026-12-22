@@ -441,8 +441,23 @@ def lax_bool(value: object) -> bool | None:
         return None
 
 
-def normalize_drop_params(value: object) -> bool | None:
-    return lax_bool(value)
+def apply_best_effort_alias(
+    params: MutableMapping[str, _Value],  # mutable-ok: consume the alias in the request that downstream hooks share
+) -> None:
+    if "best_effort" in params:
+        params.setdefault("drop_params", params.pop("best_effort"))
+
+
+def canonical_drop_params(params: Mapping[str, _Value]) -> Mapping[str, _Value]:
+    if "best_effort" not in params:
+        return params
+    normalized: Final = dict(params)
+    apply_best_effort_alias(normalized)
+    return normalized
+
+
+def normalize_drop_params(value: object, *, best_effort: object = None) -> bool | None:
+    return lax_bool(value if value is not None else best_effort)
 
 
 def drops_unsupported_params(drop_params: object) -> bool:
@@ -464,7 +479,8 @@ def env_flag(environ: Mapping[str, str], name: str, logger: logging.Logger) -> b
 
 
 def drop_params_env_flag(environ: Mapping[str, str], logger: logging.Logger) -> bool:
-    return env_flag(environ, DROP_PARAMS_ENV_VAR, logger)
+    name: Final = DROP_PARAMS_ENV_VAR if DROP_PARAMS_ENV_VAR in environ else "LITELLM_BEST_EFFORT"
+    return env_flag(environ, name, logger)
 
 
 def safe_divide(
@@ -779,12 +795,15 @@ def claude_subscription_usage(
 ) -> "ClaudeSubscriptionUsage | None":
     params: Final = as_str_mapping(call_details.get("litellm_params"))
     metadata: Final = params.get("metadata") if params is not None else None
-    if (
-        call_details.get("custom_llm_provider") != "anthropic"
-        or proxy_stamped_used_client_oauth_token(metadata, params) is not True
+    hidden: Final = as_str_mapping(attribute_or_none(response, "_hidden_params"))
+    provider: Final = call_details.get("custom_llm_provider") or (hidden or {}).get("custom_llm_provider")
+    subscription: Final = (params or {}).get("anthropic_auth_type") == "claude_subscription" or (
+        hidden is not None and hidden.get("anthropic_auth_type") == "claude_subscription"
+    )
+    if provider != "anthropic" or (
+        not subscription and proxy_stamped_used_client_oauth_token(metadata, params) is not True
     ):
         return None
-    hidden: Final = as_str_mapping(attribute_or_none(response, "_hidden_params"))
     additional: Final = as_str_mapping(hidden.get("additional_headers")) if hidden is not None else None
     raw: Final = as_str_mapping(call_details.get("response_headers"))
     headers: Final = {**_claude_subscription_headers(additional), **_claude_subscription_headers(raw)}
@@ -794,7 +813,7 @@ def claude_subscription_usage(
     is_overage: Final = headers.get(f"{prefix}overage-in-use") == "true" or (
         status == "rejected" and overage_status in ("allowed", "allowed_warning")
     )
-    if status is None and not is_overage:
+    if status is None and not is_overage and not subscription:
         return None
     return {
         "is_overage": is_overage,

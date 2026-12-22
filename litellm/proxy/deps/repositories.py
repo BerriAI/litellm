@@ -79,6 +79,7 @@ async def get_alert_monitoring_repository(database: DatabaseDep) -> AlertMonitor
             database.prisma,
             enterprise=premium_user is True,
             configured=general_settings_view().get("performance_alerts_enabled", True) is True,
+            prompt_cache_configured=general_settings_view().get("prompt_cache_alerts") is True,
         )
     )
 

@@ -61,6 +61,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     extract_file_metadata,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import gemini_media_source
+from litellm.litellm_core_utils.prompt_templates.file_id_utils import configuration_update_tool_definitions
 from litellm.llms.base_llm.files.storage_backend_factory import get_storage_backend
 from litellm.llms.base_llm.files.transformation import BaseFileEndpoints, FileListModelScope
 from litellm.llms.base_llm.managed_resources.isolation import (
@@ -2158,11 +2159,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                 )
                 data["model_file_id_mapping"] = model_file_id_mapping
 
-            # Check access for file_search vector_store_ids
-            if tools:
-                unified_vs_ids = self.get_vector_store_ids_from_file_search_tools(tools)
-                if unified_vs_ids:
-                    await self.check_vector_store_ids_access(unified_vs_ids, user_api_key_dict)
+            await self.check_responses_vector_store_access(data, user_api_key_dict)
             create_request: Final = _REQUEST_FIELDS.validate_python(data)
             if _is_streamed_background_create(create_request):
                 return _with_managed_background_marker(create_request)
@@ -2346,7 +2343,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         - A string (no files)
         - A list of input items, where each item can have:
           - type: "input_file" with file_id
-          - content: a list that can contain items with type: "input_file" and file_id
+          - content: a list whose parts of any type (input_file, input_image, input_video_reference) can have a file_id
         """
         file_ids: List[str] = []
 
@@ -2366,11 +2363,10 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                 if isinstance(file_id, str) and file_id:
                     file_ids.append(file_id)
 
-            # Check for input_file in content array
             content = item.get("content")
             if isinstance(content, list):
                 for content_item in content:
-                    if isinstance(content_item, dict) and content_item.get("type") == "input_file":
+                    if isinstance(content_item, dict):
                         file_id = content_item.get("file_id")
                         if isinstance(file_id, str) and file_id:
                             file_ids.append(file_id)
@@ -2436,6 +2432,19 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                     vs_ids.append(vs_id)
 
         return vs_ids
+
+    async def check_responses_vector_store_access(
+        self, data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth
+    ) -> None:
+        tools: Final = data.get("tools")
+        unified_vs_ids: Final = self.get_vector_store_ids_from_file_search_tools(
+            [
+                *(tools if isinstance(tools, list) else []),
+                *map(dict, configuration_update_tool_definitions(data.get("input"))),
+            ]
+        )
+        if unified_vs_ids:
+            await self.check_vector_store_ids_access(unified_vs_ids, user_api_key_dict)
 
     async def check_vector_store_ids_access(
         self,
