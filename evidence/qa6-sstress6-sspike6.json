@@ -1,0 +1,1461 @@
+{
+ "label": "sspike6",
+ "mode": "spike",
+ "seconds": 0.0,
+ "rps": 60.0,
+ "legs": {
+  "base": 26710,
+  "head": 26711
+ },
+ "summary": {
+  "base/chat-nolog": {
+   "sent": 10,
+   "ok": 10,
+   "errors": {},
+   "p50": 1.3,
+   "p99": 3.18,
+   "prom_requests": {},
+   "cb_success_primary": 0,
+   "cb_success_shadow": 0,
+   "cb_failure": 0,
+   "cb_with_prompt": 0,
+   "langfuse_observations": 0,
+   "rows": 10,
+   "rows_shadow": 0,
+   "rows_content_free": 10,
+   "rows_with_prompt": 0
+  },
+  "base/resp-shadow-dis": {
+   "sent": 10,
+   "ok": 10,
+   "errors": {},
+   "p50": 1.25,
+   "p99": 1.79,
+   "prom_requests": {},
+   "cb_success_primary": 0,
+   "cb_success_shadow": 0,
+   "cb_failure": 0,
+   "cb_with_prompt": 0,
+   "langfuse_observations": 0,
+   "rows": 20,
+   "rows_shadow": 10,
+   "rows_content_free": 20,
+   "rows_with_prompt": 0
+  },
+  "base/msg-shadow-dis": {
+   "sent": 10,
+   "ok": 10,
+   "errors": {},
+   "p50": 0.9,
+   "p99": 1.27,
+   "prom_requests": {},
+   "cb_success_primary": 0,
+   "cb_success_shadow": 0,
+   "cb_failure": 0,
+   "cb_with_prompt": 0,
+   "langfuse_observations": 0,
+   "rows": 20,
+   "rows_shadow": 10,
+   "rows_content_free": 20,
+   "rows_with_prompt": 0
+  },
+  "base/keyprom-shadow-dis": {
+   "sent": 10,
+   "ok": 10,
+   "errors": {},
+   "p50": 1.31,
+   "p99": 3.22,
+   "prom_requests": {},
+   "cb_success_primary": 0,
+   "cb_success_shadow": 0,
+   "cb_failure": 0,
+   "cb_with_prompt": 0,
+   "langfuse_observations": 0,
+   "rows": 20,
+   "rows_shadow": 10,
+   "rows_content_free": 20,
+   "rows_with_prompt": 0
+  },
+  "base/guard-shadow-dis": {
+   "sent": 10,
+   "ok": 10,
+   "errors": {},
+   "p50": 1.4,
+   "p99": 1.98,
+   "prom_requests": {},
+   "cb_success_primary": 0,
+   "cb_success_shadow": 0,
+   "cb_failure": 0,
+   "cb_with_prompt": 0,
+   "langfuse_observations": 0,
+   "rows": 20,
+   "rows_shadow": 10,
+   "rows_content_free": 20,
+   "rows_with_prompt": 0,
+   "guardrail": {
+    "calls": 20,
+    "primary_calls": 10,
+    "primary_own_tenant": 10,
+    "shadow_calls": 10,
+    "shadow_with_a_sent_tenant": 10,
+    "shadow_distinct_tenants": 10,
+    "shadow_without_tenant": 0,
+    "shadow_header_names": [
+     "accept,accept-encoding,content-length,content-type,host,user-agent,x-litellm-disable-callbacks,x-tenant-id"
+    ]
+   }
+  },
+  "base/chat-plain": {
+   "sent": 10,
+   "ok": 10,
+   "errors": {},
+   "p50": 1.26,
+   "p99": 3.06,
+   "prom_requests": {
+    "primary": 10.0
+   },
+   "cb_success_primary": 10,
+   "cb_success_shadow": 0,
+   "cb_failure": 0,
+   "cb_with_prompt": 10,
+   "langfuse_observations": 10,
+   "rows": 10,
+   "rows_shadow": 0,
+   "rows_content_free": 0,
+   "rows_with_prompt": 10
+  },
+  "head/chat-nolog": {
+   "sent": 10,
+   "ok": 10,
+   "errors": {},
+   "p50": 1.42,
+   "p99": 3.23,
+   "prom_requests": {
+    "primary": 10.0
+   },
+   "cb_success_primary": 10,
+   "cb_success_shadow": 0,
+   "cb_failure": 0,
+   "cb_with_prompt": 0,
+   "langfuse_observations": 10,
+   "rows": 10,
+   "rows_shadow": 0,
+   "rows_content_free": 10,
+   "rows_with_prompt": 0
+  },
+  "head/resp-shadow-dis": {
+   "sent": 10,
+   "ok": 10,
+   "errors": {},
+   "p50": 1.43,
+   "p99": 1.67,
+   "prom_requests": {
+    "primary": 10.0,
+    "shadow": 10.0
+   },
+   "cb_success_primary": 10,
+   "cb_success_shadow": 10,
+   "cb_failure": 0,
+   "cb_with_prompt": 0,
+   "langfuse_observations": 0,
+   "rows": 20,
+   "rows_shadow": 10,
+   "rows_content_free": 20,
+   "rows_with_prompt": 0
+  },
+  "head/msg-shadow-dis": {
+   "sent": 10,
+   "ok": 10,
+   "errors": {},
+   "p50": 1.11,
+   "p99": 1.37,
+   "prom_requests": {
+    "primary": 10.0,
+    "shadow": 10.0
+   },
+   "cb_success_primary": 10,
+   "cb_success_shadow": 10,
+   "cb_failure": 0,
+   "cb_with_prompt": 0,
+   "langfuse_observations": 0,
+   "rows": 20,
+   "rows_shadow": 10,
+   "rows_content_free": 20,
+   "rows_with_prompt": 0
+  },
+  "head/keyprom-shadow-dis": {
+   "sent": 10,
+   "ok": 10,
+   "errors": {},
+   "p50": 1.41,
+   "p99": 1.68,
+   "prom_requests": {},
+   "cb_success_primary": 10,
+   "cb_success_shadow": 10,
+   "cb_failure": 0,
+   "cb_with_prompt": 0,
+   "langfuse_observations": 0,
+   "rows": 20,
+   "rows_shadow": 10,
+   "rows_content_free": 20,
+   "rows_with_prompt": 0
+  },
+  "head/guard-shadow-dis": {
+   "sent": 10,
+   "ok": 10,
+   "errors": {},
+   "p50": 1.51,
+   "p99": 3.18,
+   "prom_requests": {
+    "shadow": 10.0,
+    "primary": 10.0
+   },
+   "cb_success_primary": 10,
+   "cb_success_shadow": 10,
+   "cb_failure": 0,
+   "cb_with_prompt": 0,
+   "langfuse_observations": 0,
+   "rows": 20,
+   "rows_shadow": 10,
+   "rows_content_free": 20,
+   "rows_with_prompt": 0,
+   "guardrail": {
+    "calls": 20,
+    "primary_calls": 10,
+    "primary_own_tenant": 10,
+    "shadow_calls": 10,
+    "shadow_with_a_sent_tenant": 10,
+    "shadow_distinct_tenants": 10,
+    "shadow_without_tenant": 0,
+    "shadow_header_names": [
+     "accept,accept-encoding,content-length,content-type,host,user-agent,x-litellm-disable-callbacks,x-tenant-id"
+    ]
+   }
+  },
+  "head/chat-plain": {
+   "sent": 10,
+   "ok": 10,
+   "errors": {},
+   "p50": 1.46,
+   "p99": 1.67,
+   "prom_requests": {
+    "primary": 10.0
+   },
+   "cb_success_primary": 10,
+   "cb_success_shadow": 0,
+   "cb_failure": 0,
+   "cb_with_prompt": 10,
+   "langfuse_observations": 10,
+   "rows": 10,
+   "rows_shadow": 0,
+   "rows_content_free": 0,
+   "rows_with_prompt": 10
+  }
+ },
+ "records": {
+  "base": [
+   {
+    "kind": "msg-shadow-dis",
+    "port": 26710,
+    "t": 3.13,
+    "lat": 0.846,
+    "status": 200,
+    "mark": "pme1ae7fc79c0f4671",
+    "tenant": null,
+    "call_id": "64506fe2-d4bd-4b60-9266-31d43e5b4e81"
+   },
+   {
+    "kind": "msg-shadow-dis",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 0.846,
+    "status": 200,
+    "mark": "pmcd7c6449c7264096",
+    "tenant": null,
+    "call_id": "581cfd6a-5c11-4ddd-b2ae-6d22af9ada64"
+   },
+   {
+    "kind": "msg-shadow-dis",
+    "port": 26710,
+    "t": 3.13,
+    "lat": 0.863,
+    "status": 200,
+    "mark": "pm21eb8e8d0d3c41d9",
+    "tenant": null,
+    "call_id": "f7ea5779-da1f-4633-9e56-5a7dc02fb673"
+   },
+   {
+    "kind": "msg-shadow-dis",
+    "port": 26710,
+    "t": 3.13,
+    "lat": 0.886,
+    "status": 200,
+    "mark": "pmcbf450b6859d493e",
+    "tenant": null,
+    "call_id": "8e994a3f-8c0b-457d-b008-327bc275014c"
+   },
+   {
+    "kind": "msg-shadow-dis",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 0.9,
+    "status": 200,
+    "mark": "pmcc3dd19b612a4e5d",
+    "tenant": null,
+    "call_id": "b08365b1-e9b6-4847-a7c7-a18bb5670d7f"
+   },
+   {
+    "kind": "msg-shadow-dis",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 0.915,
+    "status": 200,
+    "mark": "pmdfdfa98c29a24751",
+    "tenant": null,
+    "call_id": "7ec7798f-e652-4d05-bc3b-11eee9958873"
+   },
+   {
+    "kind": "msg-shadow-dis",
+    "port": 26710,
+    "t": 3.13,
+    "lat": 0.98,
+    "status": 200,
+    "mark": "pm2b9ece27378d41ed",
+    "tenant": null,
+    "call_id": "da73cdf3-638f-4691-a9d1-d009ba7e779c"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 1.067,
+    "status": 200,
+    "mark": "pme245d1a0c7584411",
+    "tenant": null,
+    "call_id": "f87bcff1-576e-423f-95e7-315d7f4cf55c"
+   },
+   {
+    "kind": "msg-shadow-dis",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 1.068,
+    "status": 200,
+    "mark": "pm36f9e4f0f3ad4c20",
+    "tenant": null,
+    "call_id": "24b2e5a1-317c-48a8-aa9b-4e4c0b7199e1"
+   },
+   {
+    "kind": "resp-shadow-dis",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 1.071,
+    "status": 200,
+    "mark": "pm2e812e7782ff457b",
+    "tenant": null,
+    "call_id": "4a34da70-d5f9-4c01-9ac7-1f8c6e2ddda1"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 26710,
+    "t": 3.13,
+    "lat": 1.092,
+    "status": 200,
+    "mark": "pm6b9b25d5e1004c76",
+    "tenant": null,
+    "call_id": "cfa75a94-fc72-4d30-91f5-7d5ff0fd1903"
+   },
+   {
+    "kind": "resp-shadow-dis",
+    "port": 26710,
+    "t": 3.13,
+    "lat": 1.11,
+    "status": 200,
+    "mark": "pme554bf93115449df",
+    "tenant": null,
+    "call_id": "97e0e2f0-3699-4352-bde7-96c9e638d479"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 1.125,
+    "status": 200,
+    "mark": "pmbd91b2f820e0474c",
+    "tenant": null,
+    "call_id": "91255d03-b54f-4c22-9b57-68f9610f1dcc"
+   },
+   {
+    "kind": "resp-shadow-dis",
+    "port": 26710,
+    "t": 3.13,
+    "lat": 1.14,
+    "status": 200,
+    "mark": "pm4f0198784b2f476c",
+    "tenant": null,
+    "call_id": "1d5edacf-76aa-4c71-a2f8-29f20c2e98c0"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 26710,
+    "t": 3.13,
+    "lat": 1.16,
+    "status": 200,
+    "mark": "pm75311802368f46f6",
+    "tenant": null,
+    "call_id": "3f3f9cfc-fc69-45ac-8309-f49c19242e45"
+   },
+   {
+    "kind": "msg-shadow-dis",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 1.161,
+    "status": 200,
+    "mark": "pm4dae29f3d8364694",
+    "tenant": null,
+    "call_id": "268323dd-8bdd-4a7c-afbe-bacf98944e3a"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 26710,
+    "t": 3.13,
+    "lat": 1.167,
+    "status": 200,
+    "mark": "pm77c03afb18fc4b33",
+    "tenant": null,
+    "call_id": "0cab3913-245c-4eff-846f-cea352127e7e"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 26710,
+    "t": 3.13,
+    "lat": 1.179,
+    "status": 200,
+    "mark": "pma502becf7355422f",
+    "tenant": null,
+    "call_id": "da594b8a-d7ab-4df4-bb27-5c999caa1639"
+   },
+   {
+    "kind": "guard-shadow-dis",
+    "port": 26710,
+    "t": 3.13,
+    "lat": 1.192,
+    "status": 200,
+    "mark": "pmc3d53b54ffde4964",
+    "tenant": "t-3f3cc67bd1f9",
+    "call_id": "a607db5b-f8d2-4d65-bc0e-5b67554d1db3"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 1.189,
+    "status": 200,
+    "mark": "pme61c1295abe64470",
+    "tenant": null,
+    "call_id": "05313eab-eff3-488b-966f-f4fd09365e5b"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 1.198,
+    "status": 200,
+    "mark": "pma6b4d7eaa5ef4777",
+    "tenant": null,
+    "call_id": "a143c766-0526-4ca1-8776-d8f13cbeb875"
+   },
+   {
+    "kind": "keyprom-shadow-dis",
+    "port": 26710,
+    "t": 3.13,
+    "lat": 1.225,
+    "status": 200,
+    "mark": "pm6cb323c62d9649d5",
+    "tenant": null,
+    "call_id": "c53d42f8-38d3-48e3-88ac-10cecbc75c8c"
+   },
+   {
+    "kind": "resp-shadow-dis",
+    "port": 26710,
+    "t": 3.13,
+    "lat": 1.227,
+    "status": 200,
+    "mark": "pm094ee37b133048e8",
+    "tenant": null,
+    "call_id": "55d75972-9984-4a75-8cde-f560c2534486"
+   },
+   {
+    "kind": "resp-shadow-dis",
+    "port": 26710,
+    "t": 3.13,
+    "lat": 1.251,
+    "status": 200,
+    "mark": "pmdcb677392cc34abf",
+    "tenant": null,
+    "call_id": "7c1203e1-1cd6-41e5-8869-62539eed59b8"
+   },
+   {
+    "kind": "keyprom-shadow-dis",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 1.255,
+    "status": 200,
+    "mark": "pm9154fe5955f14042",
+    "tenant": null,
+    "call_id": "ff643cb8-ce84-4773-ae11-ad2dbd5a0242"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 26710,
+    "t": 3.13,
+    "lat": 1.26,
+    "status": 200,
+    "mark": "pm2c7373303dcc4a94",
+    "tenant": null,
+    "call_id": "10d05220-f934-41af-b13e-937281f9899c"
+   },
+   {
+    "kind": "resp-shadow-dis",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 1.262,
+    "status": 200,
+    "mark": "pm88cb549bf22b451c",
+    "tenant": null,
+    "call_id": "21c8e198-4c3a-45d6-8cc3-e0c728a9483a"
+   },
+   {
+    "kind": "msg-shadow-dis",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 1.266,
+    "status": 200,
+    "mark": "pmda2d7324de614932",
+    "tenant": null,
+    "call_id": "9b2cc753-4fdd-4675-bd2d-c94223274400"
+   },
+   {
+    "kind": "keyprom-shadow-dis",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 1.289,
+    "status": 200,
+    "mark": "pmd9c52715fec44873",
+    "tenant": null,
+    "call_id": "af218846-710d-4c46-884e-e3e0598f32d1"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 26710,
+    "t": 3.13,
+    "lat": 1.298,
+    "status": 200,
+    "mark": "pma4976af219ad40d8",
+    "tenant": null,
+    "call_id": "ebd72b25-2ae5-44da-a2f9-66a3efcec6fd"
+   },
+   {
+    "kind": "keyprom-shadow-dis",
+    "port": 26710,
+    "t": 3.13,
+    "lat": 1.299,
+    "status": 200,
+    "mark": "pmf61e611abac94f2a",
+    "tenant": null,
+    "call_id": "097a4998-40de-408d-9116-8296ba3f6cce"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 1.303,
+    "status": 200,
+    "mark": "pm696df0d8cf514168",
+    "tenant": null,
+    "call_id": "379ef2df-5f82-4fc5-aa27-dc6380de8a05"
+   },
+   {
+    "kind": "keyprom-shadow-dis",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 1.306,
+    "status": 200,
+    "mark": "pmfc03a3aa7870457d",
+    "tenant": null,
+    "call_id": "8f5413f5-1fe2-4d9f-a879-a0f6d44f3b08"
+   },
+   {
+    "kind": "guard-shadow-dis",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 1.326,
+    "status": 200,
+    "mark": "pm2122fe812c824079",
+    "tenant": "t-523305994144",
+    "call_id": "c5a0aa35-6c05-47fd-989d-0059466977d7"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 26710,
+    "t": 3.13,
+    "lat": 1.346,
+    "status": 200,
+    "mark": "pm370d3b45bc8e4f3d",
+    "tenant": null,
+    "call_id": "8b5893e5-16e0-48a1-ad84-e974c5f8b9fd"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 1.349,
+    "status": 200,
+    "mark": "pm402f8c673c9142b7",
+    "tenant": null,
+    "call_id": "a490b6d7-a3ea-4576-b723-8c1b24ca944f"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 1.372,
+    "status": 200,
+    "mark": "pme661ef07c103416d",
+    "tenant": null,
+    "call_id": "0f8feb5c-6272-458c-a773-46707629b0c1"
+   },
+   {
+    "kind": "guard-shadow-dis",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 1.372,
+    "status": 200,
+    "mark": "pmf7467fad55e148a7",
+    "tenant": "t-337ea0a79222",
+    "call_id": "c7a00cb8-416a-47b4-b405-5c9e5164beb1"
+   },
+   {
+    "kind": "guard-shadow-dis",
+    "port": 26710,
+    "t": 3.13,
+    "lat": 1.378,
+    "status": 200,
+    "mark": "pm0073d56043024d86",
+    "tenant": "t-66fd0059d7ad",
+    "call_id": "d5397215-c4b0-477d-912c-6533ef0a0186"
+   },
+   {
+    "kind": "keyprom-shadow-dis",
+    "port": 26710,
+    "t": 3.13,
+    "lat": 1.38,
+    "status": 200,
+    "mark": "pm90d0e086a4954947",
+    "tenant": null,
+    "call_id": "aa992fda-01f8-4a81-9d7d-7fc014d42e4a"
+   },
+   {
+    "kind": "resp-shadow-dis",
+    "port": 26710,
+    "t": 3.13,
+    "lat": 1.383,
+    "status": 200,
+    "mark": "pmd022ca90f8634e5e",
+    "tenant": null,
+    "call_id": "2ae7d979-5687-4207-a276-a6ba2bd319a3"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 1.391,
+    "status": 200,
+    "mark": "pm6e208597fea14b22",
+    "tenant": null,
+    "call_id": "ec6adc11-7e87-4f5e-baf4-ebfc20d13ce7"
+   },
+   {
+    "kind": "guard-shadow-dis",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 1.403,
+    "status": 200,
+    "mark": "pmd3030a3e399c4123",
+    "tenant": "t-288b5b05bf75",
+    "call_id": "82cdbab7-341a-454a-8caa-e7ad7a711f26"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 26710,
+    "t": 3.13,
+    "lat": 1.409,
+    "status": 200,
+    "mark": "pm0809a78b63514fae",
+    "tenant": null,
+    "call_id": "c498b67a-60bb-4cbd-9f4b-27e2cbb107b9"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 1.409,
+    "status": 200,
+    "mark": "pm50eb5ad0b57b4fc1",
+    "tenant": null,
+    "call_id": "8466f410-b2c7-43e3-be47-2348c24ab745"
+   },
+   {
+    "kind": "keyprom-shadow-dis",
+    "port": 26710,
+    "t": 3.13,
+    "lat": 1.429,
+    "status": 200,
+    "mark": "pm6c2147dcb9364543",
+    "tenant": null,
+    "call_id": "d4df29f9-dd58-4a74-a4d5-cfcbda845777"
+   },
+   {
+    "kind": "guard-shadow-dis",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 1.436,
+    "status": 200,
+    "mark": "pm2924ee750ba04cd1",
+    "tenant": "t-6ef7854d6544",
+    "call_id": "b3ff8343-0836-457f-b83e-dff94d0bd245"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 1.455,
+    "status": 200,
+    "mark": "pmee295a2add6740a8",
+    "tenant": null,
+    "call_id": "08066c73-2aad-4f32-83d2-33458c80c6d9"
+   },
+   {
+    "kind": "guard-shadow-dis",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 1.46,
+    "status": 200,
+    "mark": "pmedb9e9649f7c4306",
+    "tenant": "t-707bbb23a844",
+    "call_id": "e06699b0-84ce-44d6-ad8d-4def95b194fc"
+   },
+   {
+    "kind": "resp-shadow-dis",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 1.473,
+    "status": 200,
+    "mark": "pm1841d6061b0c4f70",
+    "tenant": null,
+    "call_id": "41c12fc7-cf86-4dba-9c6a-27349eb7e38e"
+   },
+   {
+    "kind": "keyprom-shadow-dis",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 1.478,
+    "status": 200,
+    "mark": "pmf6113599cf1d42a5",
+    "tenant": null,
+    "call_id": "21e10a8f-d6f3-40a6-8cf9-28d52e1580e7"
+   },
+   {
+    "kind": "resp-shadow-dis",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 1.48,
+    "status": 200,
+    "mark": "pma5255dd112f745d4",
+    "tenant": null,
+    "call_id": "7bf73f92-b681-4dea-845a-315c249bd115"
+   },
+   {
+    "kind": "guard-shadow-dis",
+    "port": 26710,
+    "t": 3.13,
+    "lat": 1.626,
+    "status": 200,
+    "mark": "pm5d725f2663624a6b",
+    "tenant": "t-6ace7d9782b2",
+    "call_id": "1081803c-6876-4e01-b1f2-d47a45e2e9d2"
+   },
+   {
+    "kind": "guard-shadow-dis",
+    "port": 26710,
+    "t": 3.13,
+    "lat": 1.674,
+    "status": 200,
+    "mark": "pm250f76233f3f44cd",
+    "tenant": "t-9dea614c24b8",
+    "call_id": "4ae86540-1371-42e9-836c-b19d5173899b"
+   },
+   {
+    "kind": "keyprom-shadow-dis",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 1.705,
+    "status": 200,
+    "mark": "pm5c5bde97138c4fcc",
+    "tenant": null,
+    "call_id": "02dd11b3-fba4-446e-a854-e77263f3b91f"
+   },
+   {
+    "kind": "resp-shadow-dis",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 1.793,
+    "status": 200,
+    "mark": "pm268b188a547f4d26",
+    "tenant": null,
+    "call_id": "48f74859-65b5-4b62-be7f-0bddd612f538"
+   },
+   {
+    "kind": "guard-shadow-dis",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 1.982,
+    "status": 200,
+    "mark": "pmf5aba6b344304419",
+    "tenant": "t-f694e7e4fb5f",
+    "call_id": "09a8cd95-8eaf-4612-9adf-8ceb1ac2a95e"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 26710,
+    "t": 3.13,
+    "lat": 3.065,
+    "status": 200,
+    "mark": "pm761c26e4c2a5471a",
+    "tenant": null,
+    "call_id": "29a6718e-80c6-4c29-99ed-835e180e9fb4"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 3.179,
+    "status": 200,
+    "mark": "pmd7c46a5e5ec94a10",
+    "tenant": null,
+    "call_id": "ea65368d-be3f-4554-bc3a-2a3d97d9df4b"
+   },
+   {
+    "kind": "keyprom-shadow-dis",
+    "port": 26710,
+    "t": 3.14,
+    "lat": 3.216,
+    "status": 200,
+    "mark": "pm3133845db8a4434f",
+    "tenant": null,
+    "call_id": "542741d6-0d91-4a51-94c7-24925093996b"
+   }
+  ],
+  "head": [
+   {
+    "kind": "msg-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 0.711,
+    "status": 200,
+    "mark": "pmbbfbc121ab0d4a1f",
+    "tenant": null,
+    "call_id": "961062bb-7752-40a4-9f82-853185ae59dd"
+   },
+   {
+    "kind": "msg-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 0.792,
+    "status": 200,
+    "mark": "pma75ddde3efab43b0",
+    "tenant": null,
+    "call_id": "9c5ce653-6349-4edc-b90e-6ef2817d1053"
+   },
+   {
+    "kind": "msg-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 0.832,
+    "status": 200,
+    "mark": "pm58ebdb0cf66b446d",
+    "tenant": null,
+    "call_id": "89d80348-04c0-405f-bea4-19d117bf2691"
+   },
+   {
+    "kind": "msg-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 0.991,
+    "status": 200,
+    "mark": "pme8fefd5bfc094a0c",
+    "tenant": null,
+    "call_id": "e4716f59-36f7-4c4e-b3d2-f131cebc5cc3"
+   },
+   {
+    "kind": "msg-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.108,
+    "status": 200,
+    "mark": "pmbd490970738d41a4",
+    "tenant": null,
+    "call_id": "99dba77e-f281-4a2f-9612-843c3b493061"
+   },
+   {
+    "kind": "msg-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.111,
+    "status": 200,
+    "mark": "pm55db195ec4ed442b",
+    "tenant": null,
+    "call_id": "646fe707-3a5e-4cf7-894d-13dcdb3539fa"
+   },
+   {
+    "kind": "msg-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.111,
+    "status": 200,
+    "mark": "pm333f329c87a54de4",
+    "tenant": null,
+    "call_id": "f33f1a80-728e-49ce-9c9f-c01c4bc6f109"
+   },
+   {
+    "kind": "resp-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.111,
+    "status": 200,
+    "mark": "pm5b5ed555bd564242",
+    "tenant": null,
+    "call_id": "def59293-3da1-4a86-99e7-3f26ce04eac7"
+   },
+   {
+    "kind": "guard-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.171,
+    "status": 200,
+    "mark": "pmbd43822b690640ff",
+    "tenant": "t-20df31f10ec5",
+    "call_id": "04e75486-86ed-4780-8130-77aa1746ba7d"
+   },
+   {
+    "kind": "guard-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.201,
+    "status": 200,
+    "mark": "pme20fbcc757c74ec4",
+    "tenant": "t-44cd3c51e933",
+    "call_id": "22f9ed1d-e8a9-47fc-b640-a04b8d19eee9"
+   },
+   {
+    "kind": "resp-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.238,
+    "status": 200,
+    "mark": "pm95fb485502944b66",
+    "tenant": null,
+    "call_id": "8c6a14a5-c819-4b23-9c95-44395eee890e"
+   },
+   {
+    "kind": "keyprom-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.259,
+    "status": 200,
+    "mark": "pm1fe266bc28084924",
+    "tenant": null,
+    "call_id": "642eead6-419f-4f24-b0c4-c054fee4e3e7"
+   },
+   {
+    "kind": "msg-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.262,
+    "status": 200,
+    "mark": "pm31448e3b9d4a4610",
+    "tenant": null,
+    "call_id": "2c72bac9-c7ee-4768-81e4-dba62d262caa"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.278,
+    "status": 200,
+    "mark": "pme96b44301d5e4626",
+    "tenant": null,
+    "call_id": "490bb284-f9eb-41b6-96ff-a1adef829109"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.279,
+    "status": 200,
+    "mark": "pm2c122ad2817c4fab",
+    "tenant": null,
+    "call_id": "99aaa2d5-dcb9-4ed1-afde-231e7e42462b"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.282,
+    "status": 200,
+    "mark": "pm4ad5af3e33484e18",
+    "tenant": null,
+    "call_id": "c4229e53-2654-426c-a616-eb60117e89a5"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.286,
+    "status": 200,
+    "mark": "pm08666a4ab05e4e2c",
+    "tenant": null,
+    "call_id": "bd72650c-c0af-4883-9fc7-85af270b9f0b"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.301,
+    "status": 200,
+    "mark": "pm55da970b8ad74b6c",
+    "tenant": null,
+    "call_id": "eb4582ff-718c-4257-afd8-69db70005c7e"
+   },
+   {
+    "kind": "msg-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.302,
+    "status": 200,
+    "mark": "pm8b48360d465e400f",
+    "tenant": null,
+    "call_id": "8471ef5d-422e-458a-b6c8-0831dd96cb2a"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.311,
+    "status": 200,
+    "mark": "pm5088034df66b47b1",
+    "tenant": null,
+    "call_id": "e3b1a5b5-5bdb-4c7e-9c11-f5c0852656f0"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.351,
+    "status": 200,
+    "mark": "pm67117104e14548c7",
+    "tenant": null,
+    "call_id": "eccf9f92-ac03-4554-9627-59d42f63accf"
+   },
+   {
+    "kind": "keyprom-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.355,
+    "status": 200,
+    "mark": "pm71c8f426f4e04178",
+    "tenant": null,
+    "call_id": "ccc47515-1b79-4939-8a2c-9d9b506f8357"
+   },
+   {
+    "kind": "resp-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.363,
+    "status": 200,
+    "mark": "pm3ca401b83cb749ca",
+    "tenant": null,
+    "call_id": "4dd272a0-7d67-456e-a8ce-b542687a4ce9"
+   },
+   {
+    "kind": "msg-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.37,
+    "status": 200,
+    "mark": "pmf52c777f7b8641a4",
+    "tenant": null,
+    "call_id": "668e9d1b-1890-4a8a-8455-a6f22d209cbc"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.374,
+    "status": 200,
+    "mark": "pm81865d5ee4fd4e0f",
+    "tenant": null,
+    "call_id": "e0aa8f75-2cca-45dc-aae1-378075171f5e"
+   },
+   {
+    "kind": "keyprom-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.38,
+    "status": 200,
+    "mark": "pm8f732fa907fd4e1f",
+    "tenant": null,
+    "call_id": "84790e52-4f00-40df-8ad7-57b51dd4d803"
+   },
+   {
+    "kind": "resp-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.392,
+    "status": 200,
+    "mark": "pme07d7bd85e1047e0",
+    "tenant": null,
+    "call_id": "44e57fb2-1f3b-4ee1-8a6f-d8162621e6da"
+   },
+   {
+    "kind": "guard-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.4,
+    "status": 200,
+    "mark": "pmfd2082cf0db544e0",
+    "tenant": "t-680e93678fb7",
+    "call_id": "9dac11e6-9df8-4309-b7be-cdd0391f40a0"
+   },
+   {
+    "kind": "keyprom-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.405,
+    "status": 200,
+    "mark": "pm7f6634947f0b4317",
+    "tenant": null,
+    "call_id": "ac95912d-669f-4db2-b5c4-d6fa3d138482"
+   },
+   {
+    "kind": "keyprom-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.403,
+    "status": 200,
+    "mark": "pm12fe93aac6274f78",
+    "tenant": null,
+    "call_id": "90934c53-707b-4fbe-9d56-323ab58ba4e2"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.419,
+    "status": 200,
+    "mark": "pmbe6021707fca49a5",
+    "tenant": null,
+    "call_id": "cdbcc91f-996e-4b6d-9646-ff7f3e442b7b"
+   },
+   {
+    "kind": "resp-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.432,
+    "status": 200,
+    "mark": "pmf2238b9c3bf8457c",
+    "tenant": null,
+    "call_id": "7f00ea20-22d9-42f1-92c2-686ef58b9b0f"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.464,
+    "status": 200,
+    "mark": "pm2f51abb4831044ac",
+    "tenant": null,
+    "call_id": "f628199c-f2f2-4cda-81da-357c262ffdc2"
+   },
+   {
+    "kind": "guard-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.472,
+    "status": 200,
+    "mark": "pm4c6832e8929c4ca2",
+    "tenant": "t-4be155e8c964",
+    "call_id": "fd40396d-1e8a-467c-a056-aaa5e4396a87"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.472,
+    "status": 200,
+    "mark": "pmb822071095ba405d",
+    "tenant": null,
+    "call_id": "5d8a4308-d9b8-4070-a67a-e4710346c15c"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.487,
+    "status": 200,
+    "mark": "pm96f7980abcb04e45",
+    "tenant": null,
+    "call_id": "88aa05e9-01d1-4325-9dad-405926dcdc1a"
+   },
+   {
+    "kind": "resp-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.504,
+    "status": 200,
+    "mark": "pm7239386f930542f9",
+    "tenant": null,
+    "call_id": "bb8ec020-605d-443d-9851-56dab886dbe6"
+   },
+   {
+    "kind": "guard-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.513,
+    "status": 200,
+    "mark": "pma3fdc4f9d4444fc3",
+    "tenant": "t-c484c81c6c6e",
+    "call_id": "3a063dc2-4a67-4809-bd2c-4d0831cf167b"
+   },
+   {
+    "kind": "keyprom-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.517,
+    "status": 200,
+    "mark": "pm4dfc920eb9ae459a",
+    "tenant": null,
+    "call_id": "22e9e320-5f13-46c4-87c6-e8ac441c0a1f"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.518,
+    "status": 200,
+    "mark": "pm21cf136e0a174ee8",
+    "tenant": null,
+    "call_id": "21373bcc-3eef-4f2d-8437-eba59e97591d"
+   },
+   {
+    "kind": "resp-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.555,
+    "status": 200,
+    "mark": "pm880f68d2f01346c6",
+    "tenant": null,
+    "call_id": "a15db55f-9431-4d70-b9c6-0a0e159330d3"
+   },
+   {
+    "kind": "resp-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.561,
+    "status": 200,
+    "mark": "pm10622e94a1664307",
+    "tenant": null,
+    "call_id": "b59341d2-c5cc-4006-84c4-fa7237257350"
+   },
+   {
+    "kind": "keyprom-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.567,
+    "status": 200,
+    "mark": "pmd288171f201d47d8",
+    "tenant": null,
+    "call_id": "5283a741-1624-450f-a1e9-02cbe818f16d"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.568,
+    "status": 200,
+    "mark": "pm8597f553ab314348",
+    "tenant": null,
+    "call_id": "0365ac63-4c15-4038-be55-eb95e21dfe81"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.573,
+    "status": 200,
+    "mark": "pm2c9202a9bd5d490e",
+    "tenant": null,
+    "call_id": "25a04c91-6352-4686-ad59-982745cb9147"
+   },
+   {
+    "kind": "guard-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.583,
+    "status": 200,
+    "mark": "pmd3ccedc4a8bb4606",
+    "tenant": "t-9dbedf5e9bb0",
+    "call_id": "502da730-31ef-49a4-8642-a97001739a4e"
+   },
+   {
+    "kind": "guard-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.585,
+    "status": 200,
+    "mark": "pmae2f458e7bb84278",
+    "tenant": "t-5bd280b4a287",
+    "call_id": "f4ce5ec1-1bf7-42f1-a81a-083cf695a273"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.588,
+    "status": 200,
+    "mark": "pm3582573f91c040f9",
+    "tenant": null,
+    "call_id": "8ce217b9-e2d3-4cc6-bf5f-235a665d946d"
+   },
+   {
+    "kind": "keyprom-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.596,
+    "status": 200,
+    "mark": "pmf94e267030774492",
+    "tenant": null,
+    "call_id": "987f22f6-bce6-41ba-819d-518b35f00b33"
+   },
+   {
+    "kind": "guard-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.645,
+    "status": 200,
+    "mark": "pm317c66c2c18047cd",
+    "tenant": "t-de9c6b0953c6",
+    "call_id": "2a9385dd-8c7a-4a38-aa7e-d66d175049cf"
+   },
+   {
+    "kind": "resp-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.646,
+    "status": 200,
+    "mark": "pmf7a03e4b667842f6",
+    "tenant": null,
+    "call_id": "fcf94870-7f27-41d1-834c-0fcf29535892"
+   },
+   {
+    "kind": "keyprom-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.662,
+    "status": 200,
+    "mark": "pm6bede49df2a54702",
+    "tenant": null,
+    "call_id": "0c1653ad-f979-4b2b-9970-640b86e58979"
+   },
+   {
+    "kind": "guard-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.666,
+    "status": 200,
+    "mark": "pm6cd7079c0d514bf0",
+    "tenant": "t-6ac1c48da5fc",
+    "call_id": "add6df0f-2a18-4f16-98eb-b39ba8d25041"
+   },
+   {
+    "kind": "resp-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.669,
+    "status": 200,
+    "mark": "pm779ca986cd144037",
+    "tenant": null,
+    "call_id": "15e27982-07cc-434d-a0dd-c19e74e661da"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.672,
+    "status": 200,
+    "mark": "pm4631cd157d644901",
+    "tenant": null,
+    "call_id": "4ef4b715-f952-44d2-8b67-12f38abf1869"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.672,
+    "status": 200,
+    "mark": "pm4148af5882a840e3",
+    "tenant": null,
+    "call_id": "10fd06ce-e305-4326-88aa-07d256db767b"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.676,
+    "status": 200,
+    "mark": "pm9d4baaf47a694811",
+    "tenant": null,
+    "call_id": "f4d7df05-46b2-44ba-81ad-7de5623bc0c7"
+   },
+   {
+    "kind": "keyprom-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 1.682,
+    "status": 200,
+    "mark": "pm8093ea061e924e67",
+    "tenant": null,
+    "call_id": "1150ac1e-01e8-44a5-9ea3-3fe1a5388ada"
+   },
+   {
+    "kind": "guard-shadow-dis",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 3.177,
+    "status": 200,
+    "mark": "pmdbefeeb48af44c25",
+    "tenant": "t-629724880e0a",
+    "call_id": "357e504d-7bbb-4ca3-8aed-86fc414fb75f"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 26711,
+    "t": 3.13,
+    "lat": 3.226,
+    "status": 200,
+    "mark": "pmf21313f0f5fc462c",
+    "tenant": null,
+    "call_id": "664c1c46-f3b9-4b53-bfbd-40376c04d524"
+   }
+  ]
+ }
+}

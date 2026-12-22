@@ -1,0 +1,46 @@
+model_list:
+  - model_name: gpt-mini
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/OPENAI_API_KEY}
+  - model_name: resp-primary
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/OPENAI_API_KEY, silent_model: resp-shadow}
+  - model_name: resp-shadow
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/OPENAI_API_KEY}
+  - model_name: msg-primary
+    litellm_params: {model: anthropic/claude-haiku-5-5, api_key: os.environ/ANTHROPIC_API_KEY, silent_model: msg-shadow}
+  - model_name: msg-shadow
+    litellm_params: {model: anthropic/claude-haiku-5-5, api_key: os.environ/ANTHROPIC_API_KEY}
+  - model_name: msg-xprimary
+    litellm_params: {model: anthropic/claude-haiku-5-5, api_key: os.environ/ANTHROPIC_API_KEY, silent_model: xshadow-gpt}
+  - model_name: xshadow-gpt
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/OPENAI_API_KEY}
+  - model_name: resp-badshadow
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/OPENAI_API_KEY, silent_model: shadow-badkey}
+  - model_name: shadow-badkey
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/QA_BAD_OPENAI_KEY}
+  - model_name: resp-g-primary
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/OPENAI_API_KEY, silent_model: resp-g-shadow, guardrails: [tenant-guard]}
+  - model_name: resp-g-shadow
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/OPENAI_API_KEY, guardrails: [tenant-guard]}
+  - model_name: msg-g-primary
+    litellm_params: {model: anthropic/claude-haiku-5-5, api_key: os.environ/ANTHROPIC_API_KEY, silent_model: msg-g-shadow, guardrails: [tenant-guard]}
+  - model_name: msg-g-shadow
+    litellm_params: {model: anthropic/claude-haiku-5-5, api_key: os.environ/ANTHROPIC_API_KEY, guardrails: [tenant-guard]}
+guardrails:
+  - guardrail_name: tenant-guard
+    litellm_params:
+      guardrail: generic_guardrail_api
+      mode: post_call
+      api_base: http://127.0.0.1:26720/head
+      extra_headers: ["x-tenant-id"]
+      unreachable_fallback: fail_closed
+litellm_settings:
+  callbacks: ["prometheus", "otel", "langfuse", "custom_cb.handler"]
+  no_log_mode: redact
+router_settings:
+  redis_host: 127.0.0.1
+  redis_port: 26702
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  store_prompts_in_spend_logs: true
+  proxy_batch_write_at: 2
+  coordination_redis: {host: 127.0.0.1, port: 26702}

@@ -1,0 +1,37 @@
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"headline-no-log-$NAME\"}" | jq -r .key)
+
+$ curl -s -D $HDR localhost:$PORT/v1/chat/completions -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -d "{\"model\": \"gpt-mini\", \"messages\": [{\"role\": \"user\", \"content\": \"Write one short sentence about a lighthouse at night. ref $MARK\"}], \"no-log\": true}" | jq -c "{model, answer: .choices[0].message.content, usage: {prompt_tokens: .usage.prompt_tokens, completion_tokens: .usage.completion_tokens}}"
+{"model":"gpt-mini","answer":"The lighthouse glowed warmly through the dark, guiding ships safely at night.","usage":{"prompt_tokens":25,"completion_tokens":18}}
+
+$ grep -iE "^HTTP|x-litellm-call-id|x-litellm-response-cost:" $HDR
+HTTP/1.1 200 OK
+x-litellm-call-id: 3fcd147f-7e5d-429e-8e9b-042316f20e38
+x-litellm-response-cost: 9.975000000000001e-05
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"headline-no-log-$NAME\"" | grep -E "^litellm_(requests|spend|total_tokens)_metric_total" | sed -E "s/hashed_api_key=\"<redacted>\"/hashed_api_key=\"<hash>\"/; s/model_id=\"[0-9a-f]+\"/model_id=\"<id>\"/"
+litellm_requests_metric_total{api_key_alias="headline-no-log-r-head",api_provider="openai",client_ip="127.0.0.1",end_user="None",hashed_api_key="<hash>",model="gpt-5.4-mini",model_id="<id>",org_alias="None",org_id="None",requested_model="gpt-mini",team="None",team_alias="None",user="None",user_agent="curl/8.7.1",user_email="None"} 1.0
+litellm_spend_metric_total{api_key_alias="headline-no-log-r-head",api_provider="openai",client_ip="127.0.0.1",end_user="None",hashed_api_key="<hash>",model="gpt-5.4-mini",model_id="<id>",org_alias="None",org_id="None",requested_model="gpt-mini",service_tier="default",team="None",team_alias="None",user="None",user_agent="curl/8.7.1",user_email="None"} 9.975000000000001e-05
+litellm_total_tokens_metric_total{api_key_alias="headline-no-log-r-head",api_provider="openai",end_user="None",hashed_api_key="<hash>",model="gpt-5.4-mini",model_id="<id>",org_alias="None",org_id="None",requested_model="gpt-mini",team="None",team_alias="None",user="None",user_email="None"} 43.0
+
+$ curl -s "localhost:$PORT/spend/logs?request_id=$CALL_ID" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c ".[] | {status, spend, prompt_tokens, completion_tokens, messages, response, proxy_server_request}"
+{"status":"success","spend":0.00009975000000000001,"prompt_tokens":25,"completion_tokens":18,"messages":{},"response":{},"proxy_server_request":{}}
+
+$ curl -s "localhost:$PORT/key/info?key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "{key_alias: .info.key_alias, spend: .info.spend}"
+{"key_alias":"headline-no-log-r-head","spend":0.00009975000000000001}
+
+$ curl -s "localhost:26704/api/traces?service=qa6-$NAME&lookback=1h&tags=%7B%22litellm.call_id%22%3A%22$CALL_ID%22%7D" | jq -c "[.data[].spans[] | select(.operationName | test(\"^(chat|POST|route)\")) | {span: .operationName, usage: ([.tags[] | select(.key | test(\"usage.(input|output|total)_tokens|cost.total\")) | {(.key): .value}] | add)}]"
+[{"span":"chat gpt-mini","usage":{"gen_ai.usage.input_tokens":25,"gen_ai.usage.output_tokens":18,"gen_ai.usage.total_tokens":43,"litellm.cost.total":0.00009975000000000001}},{"span":"POST /v1/chat/completions","usage":null},{"span":"route gpt-mini","usage":null}]
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:26705/api/public/observations?limit=100" | jq -c --arg id $CALL_ID "[.data[] | select(.metadata.litellm_call_id == \$id) | {name, input, output, usageDetails, totalCost: .calculatedTotalCost}]"
+[{"name":"litellm:headline-no-log-r-head","input":{"messages":[{"role":"user","content":"redacted-by-litellm"}]},"output":{"content":"redacted-by-litellm","role":"assistant","tool_calls":null,"function_call":null,"provider_specific_fields":null,"annotations":null,"refusal":null},"usageDetails":{"input":25,"output":18,"total":43,"cache_creation_input_tokens":0,"cache_read_input_tokens":0},"totalCost":0.00009975}]
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:26705/api/public/observations?limit=100" | grep -c "$MARK"
+0
+
+$ grep -h "$CALL_ID" $CB_EVENTS | jq -c "{event, prompt_tokens, completion_tokens, response_cost, slo_messages, prompt_marks}"
+{"event":"success","prompt_tokens":25,"completion_tokens":18,"response_cost":0.00009975000000000001,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]","prompt_marks":[]}
+
+$ grep -h "$CALL_ID" $CB_EVENTS | jq -c "{hidden_params: (.hidden_params | {custom_llm_provider, provider_response_model, litellm_call_id, _response_ms, callback_duration_ms, model_id, response_cost})}"
+{"hidden_params":{"custom_llm_provider":"openai","provider_response_model":"gpt-5.4-mini-2026-03-17","litellm_call_id":"3fcd147f-7e5d-429e-8e9b-042316f20e38","_response_ms":1134.0320110321045,"callback_duration_ms":0.0,"model_id":"f0eaae7bdb6d3cbb070d4c5ea20d3c0c2b5df5f68dc6fcb0eee72bc7f3e55336","response_cost":0.00009975000000000001}}
+
+CALL_ID=3fcd147f-7e5d-429e-8e9b-042316f20e38 MARK=pm38382407fff26a89

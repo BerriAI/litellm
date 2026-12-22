@@ -1,0 +1,4 @@
+r-prev: tree /Users/yucheng/wt/lit11195-qa-h5 HEAD e1b491a9e87c1e4abe022d70a061854fca893281 clean; litellm.__file__ = /Users/yucheng/wt/lit11195-qa-h5/litellm/__init__.py skip /private/tmp/claude-501/-Users-yucheng/48f7546b-b4b2-44fa-aa5b-9de4487efbcf/scratchpad/qa6r/prismagen/prisma/__init__.py 
+$ /Users/yucheng/wt/lit11195/.venv/bin/python /Users/yucheng/wt/lit11195-qa-h5/litellm/proxy/proxy_cli.py --config /Users/yucheng/rigs/lit11195/stamp/qa6/rig/config-r-prev.yaml --port 26712 --num_workers 2
+r-prev: ready on 26712 pid 24532
+prev exit 0
