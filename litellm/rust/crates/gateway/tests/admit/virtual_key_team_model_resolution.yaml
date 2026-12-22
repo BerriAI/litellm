@@ -1,0 +1,33 @@
+# A team's own deployment, or one that gives a model other access groups for the team, still goes to
+# Python for a virtual key as it does for a JWT (`jwt_team_model_resolution.yaml`).
+config:
+  model_list:
+    - model_name: claude
+      litellm_params: {model: anthropic/claude-haiku-5-5, api_key: provider-key}
+      model_info: {access_groups: [fast]}
+    - model_name: model_name_team-a_private
+      litellm_params: {model: anthropic/claude-haiku-5-5, api_key: provider-key}
+      model_info: {team_id: team-a, team_public_model_name: claude, access_groups: [restricted]}
+  general_settings:
+    master_key: gateway-key
+
+teams:
+  team-a: {}
+  team-shared: {}
+
+keys:
+  sk-team-a: {team_id: team-a}
+  sk-team-shared: {team_id: team-shared}
+
+requests:
+  - name: a key in a team with its own deployment of the model
+    headers: {authorization: Bearer sk-team-a}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: team_owned_deployment
+
+  - name: a key in a team the model resolves the same for
+    headers: {authorization: Bearer sk-team-shared}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
