@@ -1685,8 +1685,6 @@ def function_setup(
         ### DYNAMIC CALLBACKS ###
         dynamic_success_callbacks: list[str | Callable[..., object] | CustomLogger] | None = None
         dynamic_async_success_callbacks: list[str | Callable[..., object] | CustomLogger] | None = None
-        dynamic_failure_callbacks: list[str | Callable[..., object] | CustomLogger] | None = None
-        dynamic_async_failure_callbacks: Final[list[str | Callable[..., object] | CustomLogger] | None] = None
         if kwargs.get("success_callback", None) is not None and isinstance(kwargs["success_callback"], list):
             removed_async_items = []
             for index, callback in enumerate(kwargs["success_callback"]):
@@ -1706,8 +1704,19 @@ def function_setup(
             for index in reversed(removed_async_items):
                 kwargs["success_callback"].pop(index)
             dynamic_success_callbacks = kwargs.pop("success_callback")
-        if kwargs.get("failure_callback", None) is not None and isinstance(kwargs["failure_callback"], list):
-            dynamic_failure_callbacks = kwargs.pop("failure_callback")
+        failure_callbacks: Final[list[str | Callable[..., object] | CustomLogger] | None] = (
+            kwargs.pop("failure_callback") if isinstance(kwargs.get("failure_callback"), list) else None
+        )
+        dynamic_failure_callbacks: Final = (
+            None
+            if failure_callbacks is None
+            else [cb for cb in failure_callbacks if not coroutine_checker.is_async_callable(cb)]
+        )
+        dynamic_async_failure_callbacks: Final = (
+            None
+            if failure_callbacks is None
+            else [cb for cb in failure_callbacks if coroutine_checker.is_async_callable(cb)]
+        )
 
         if add_breadcrumb:
             try:
