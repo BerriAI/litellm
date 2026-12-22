@@ -1,9 +1,12 @@
-import { formatCompactUsd } from "@/app/(dashboard)/usage/_components/components/overview/overviewData";
+import { formatCompactUsd, formatUsd } from "@/app/(dashboard)/usage/_components/components/overview/overviewData";
 import type { SpendInsights, TaskSpendMap } from "./spendInsightsApi";
 
 /** Sub-cent spend keeps three significant digits so a handful of requests still reads as a change. */
 export const spendUsd = (value: number): string =>
   value > 0 && value < 0.01 ? `$${value.toPrecision(3)}` : formatCompactUsd(value);
+
+export const exactUsd = (value: number): string =>
+  value > 0 && value < 0.01 ? `$${value.toPrecision(3)}` : formatUsd(value);
 
 export const UNLABELED = "unlabeled";
 

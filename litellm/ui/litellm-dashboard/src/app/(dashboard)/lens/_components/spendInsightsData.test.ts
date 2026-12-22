@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { SpendInsights } from "./spendInsightsApi";
 import {
   cellIntensity,
+  exactUsd,
   heatmapMax,
   insightsWindow,
   monthLabel,
@@ -153,6 +154,14 @@ describe("monthLabel", () => {
   it("formats a month key and keeps an unparseable one as is", () => {
     expect(monthLabel("2026-01", "en-US")).toBe("Jan 26");
     expect(monthLabel("unknown", "en-US")).toBe("unknown");
+  });
+});
+
+describe("exactUsd", () => {
+  it("shows the headline to the cent so two requests visibly move a four-figure total", () => {
+    expect(exactUsd(2451.764)).toBe("$2,451.76");
+    expect(exactUsd(2452.904)).not.toBe(exactUsd(2451.764));
+    expect(exactUsd(0.00004708)).toBe("$0.0000471");
   });
 });
 

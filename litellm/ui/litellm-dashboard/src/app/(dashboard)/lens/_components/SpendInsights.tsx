@@ -22,6 +22,7 @@ import {
 } from "./spendInsightsApi";
 import {
   cellIntensity,
+  exactUsd,
   heatmapMax,
   monthLabel,
   roi,
@@ -89,7 +90,7 @@ function SpendCard({ data, shares }: { data: Insights; shares: TaskShare[] }) {
   return (
     <Panel title={t("lensSpendInsights.spend.title")}>
       <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
-        <Stat label={t("lensSpendInsights.spend.aiSpend")} value={usd(kpis.spend)} size="lg" />
+        <Stat label={t("lensSpendInsights.spend.aiSpend")} value={exactUsd(kpis.spend)} size="lg" />
         <Stat label={t("lensSpendInsights.spend.aiTokens")} value={formatCompact(kpis.tokens)} size="lg" />
         <Stat label={t("lensSpendInsights.spend.costPerSession")} value={usd(kpis.costPerSession)} size="lg" />
         <Stat
