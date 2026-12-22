@@ -20,6 +20,7 @@ from integration._support.client import (
     Scenario,
     eventually,
     gateway_from_environment,
+    list_value,
     object_value,
     string_value,
 )
@@ -1059,6 +1060,85 @@ def test_a_key_whose_only_toolset_is_dead_hands_the_model_no_team_tools(gateway:
         rig.send(rig.scenario.key(team_id=team), [AUTO])
         inherited: Final = rig.upstream_tools()
         assert inherited and rig.tool in inherited[0], inherited
+
+
+GroupHold = Literal["owned", "attached"]
+
+
+def _access_group_on_rig_server(rig: Rig, owners: Sequence[str] = ()) -> str:
+    created: Final = rig.gateway.request(
+        "POST",
+        "/v1/access_group",
+        {
+            "access_group_name": "llmgroup" + uuid.uuid4().hex[:8],
+            "access_mcp_server_ids": [rig.server_id],
+            "mcp_tool_permissions": {rig.server_id: ["add"]},
+            "assigned_key_ids": [sha256(owner.encode()).hexdigest() for owner in owners],
+        },
+    )
+    assert created.status_code == 201, created.text
+    group: Final = string_value(object_value(created.json())["access_group_id"])
+    rig.scenario.cleanups.callback(rig.gateway.request, "DELETE", f"/v1/access_group/{group}")
+    return group
+
+
+def _team_keys_holding_the_group(rig: Rig, hold: GroupHold, team: str, *toolsets: str) -> tuple[str, ...]:
+    if hold == "owned":
+        owners: Final = tuple(
+            rig.scenario.key(team_id=team, object_permission={"mcp_toolsets": [toolset]}) for toolset in toolsets
+        )
+        _access_group_on_rig_server(rig, owners)
+        return owners
+    group: Final = _access_group_on_rig_server(rig)
+    return tuple(
+        rig.scenario.key(team_id=team, access_group_ids=[group], object_permission={"mcp_toolsets": [toolset]})
+        for toolset in toolsets
+    )
+
+
+def _tools_listed_to_client(rig: Rig, response: httpx.Response) -> str:
+    body: Final = object_value(response.json())
+    if rig.surface == "responses":
+        output: Final = (object_value(item) for item in list_value(body["output"]))
+        return json.dumps([item for item in output if item.get("type") == "mcp_tools_fetched"])
+    if rig.surface == "chat":
+        message: Final = object_value(object_value(list_value(body["choices"])[0])["message"])
+        return json.dumps(object_value(message.get("provider_specific_fields") or {}).get("mcp_list_tools"))
+    return ""
+
+
+@pytest.mark.parametrize("hold", ("owned", "attached"))
+@pytest.mark.parametrize("surface", ("chat", "responses", "messages"))
+def test_a_key_whose_toolset_was_emptied_is_offered_no_access_group_tool_when_it_names_that_toolset(
+    gateway: Gateway, surface: Surface, hold: GroupHold
+) -> None:
+    with _rig(gateway, surface) as rig, mcp_peer() as team_peer, mcp_peer() as open_peer:
+        team_server: Final = register_mcp(rig.scenario, team_peer, "llmteam" + uuid.uuid4().hex[:6])
+        open_alias: Final = "llmopen" + uuid.uuid4().hex[:6]
+        register_mcp(rig.scenario, open_peer, open_alias, allow_all_keys=True)
+        team: Final = rig.scenario.team(object_permission={"mcp_servers": [team_server]})
+        dead_name: Final = "llmdead" + uuid.uuid4().hex[:8]
+        live_name: Final = "llmlive" + uuid.uuid4().hex[:8]
+        dead: Final = create_toolset(rig.scenario, ((team_server, "add"),), toolset_name=dead_name)
+        live: Final = create_toolset(rig.scenario, ((team_server, "add"),), toolset_name=live_name)
+        emptied: Final = gateway.request("PUT", "/v1/mcp/toolset", {"toolset_id": dead, "tools": []})
+        assert emptied.status_code == 200, emptied.text
+        live_key, refused_key = _team_keys_holding_the_group(rig, hold, team, live, dead)
+        open_server: Final = {**AUTO, "server_url": f"litellm_proxy/mcp/{open_alias}"}
+
+        served: Final = rig.send(live_key, [{**AUTO, "server_url": f"litellm_proxy/mcp/{live_name}"}, open_server])
+        assert served.status_code == 200, served.text
+        handed: Final = rig.upstream_tools()
+        assert handed and all(rig.tool in names for names in handed), handed
+        assert (rig.tool in _tools_listed_to_client(rig, served)) == (surface != "messages"), served.text
+        assert [call["body"]["params"]["name"] for call in _peer_add_calls(rig.peer)] == ["add"]
+
+        refused: Final = rig.send(refused_key, [{**AUTO, "server_url": f"litellm_proxy/mcp/{dead_name}"}, open_server])
+        assert refused.status_code == 200, refused.text
+        offered: Final = rig.upstream_tools()
+        assert offered and all(rig.tool not in names for names in offered), offered
+        assert rig.tool not in _tools_listed_to_client(rig, refused), refused.text
+        assert _peer_add_calls(rig.peer) == ()
 
 
 @pytest.mark.parametrize("surface", ("chat", "responses", "messages"))

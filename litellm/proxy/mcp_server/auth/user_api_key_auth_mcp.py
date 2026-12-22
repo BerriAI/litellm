@@ -3285,6 +3285,17 @@ class MCPRequestHandler:
             raise UnloadableEntitlementError(f"key mcp_toolsets unreadable: {e}") from e
 
     @staticmethod
+    async def refused_by_key_toolsets(user_api_key_auth: UserAPIKeyAuth) -> bool:
+        try:
+            await MCPRequestHandler._key_toolset_tool_permissions(
+                await MCPRequestHandler._key_object_permission_hydrated(user_api_key_auth),
+                requires_fresh_policy=bool(user_api_key_auth.requires_fresh_policy),
+            )
+        except UnloadableEntitlementError:
+            return True
+        return False
+
+    @staticmethod
     def _union_tool_grants(
         direct: Sequence[str] | None,
         via_toolsets: Sequence[str] | None,

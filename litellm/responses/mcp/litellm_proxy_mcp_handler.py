@@ -344,6 +344,9 @@ class LiteLLM_Proxy_MCP_Handler:
 
             # A dashboard session resolves what it holds as the signed-in user, as the toolset grant does
             acting: Final = await acting_user_auth(user_api_key_auth)
+            # A key its own toolsets refuse keeps them, so the listing meets the same refusal as every other path
+            if acting is user_api_key_auth and await MCPRequestHandler.refused_by_key_toolsets(acting):
+                return user_api_key_auth
             tool_permissions: Final = global_mcp_server_manager.expand_tool_permissions(
                 await global_mcp_server_manager.resolve_toolset_tool_permissions(toolset_ids=list(resolved_toolset_ids))
             )

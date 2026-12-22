@@ -1201,6 +1201,34 @@ class TestMCPRequestHandler:
         assert servers == []
         assert tools == []
 
+    @pytest.mark.parametrize(
+        ("declared", "resolved", "refused"),
+        [
+            pytest.param(["ts-1"], {}, True, id="declared-toolsets-resolve-to-nothing"),
+            pytest.param(["ts-1"], {"server-a": ["add"]}, False, id="declared-toolsets-grant-tools"),
+            pytest.param([], {}, False, id="empty-toolset-list-declares-none"),
+        ],
+    )
+    async def test_a_key_is_refused_by_its_own_toolsets_even_when_its_permission_row_was_not_loaded(
+        self, declared, resolved, refused
+    ):
+        key = UserAPIKeyAuth(api_key="test-key", object_permission_id="op-1")
+        row = LiteLLM_ObjectPermissionTable(object_permission_id="op-1", mcp_toolsets=declared)
+
+        with (
+            patch(  # test-quality-ok: the row reader uses the proxy's module-global prisma client
+                "litellm.proxy.proxy_server.prisma_client", MagicMock()
+            ),
+            patch(  # test-quality-ok: stub the DB row loader; the resolver reads module globals with no injection seam
+                "litellm.proxy.auth.auth_checks.get_object_permission", AsyncMock(return_value=row)
+            ),
+            patch(
+                "litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager",
+                self._real_manager_with_toolsets(resolved),
+            ),
+        ):
+            assert await MCPRequestHandler.refused_by_key_toolsets(key) is refused
+
     async def test_org_toolset_restricts_tools_on_granted_server(self):
         """An org's toolset must act as the org tool ceiling, unioned with the
         org's direct tool permissions"""
