@@ -2420,15 +2420,6 @@ def _map_azure_exception(
             original_exception=original_exception,
             response=response,
         )
-    elif _image_moderation_blocked(original_exception, response, custom_llm_provider, request_kwargs):
-        raise ContentPolicyViolationError(
-            message=f"AzureException - {message}",
-            llm_provider="azure",
-            model=model,
-            litellm_debug_info=extra_information,
-            response=response,
-            body=getattr(original_exception, "body", None),
-        )
     elif azure_error_code == "invalid_encrypted_content" or "could not be verified" in error_str:
         helpful_message: Final = (
             f"AzureException - {message}\n\n"
@@ -2484,6 +2475,15 @@ def _map_azure_exception(
             llm_provider=custom_llm_provider,
             model=model,
             litellm_debug_info=extra_information,
+        )
+    elif _image_moderation_blocked(original_exception, response, custom_llm_provider, request_kwargs):
+        raise ContentPolicyViolationError(
+            message=f"AzureException - {message}",
+            llm_provider="azure",
+            model=model,
+            litellm_debug_info=extra_information,
+            response=response,
+            body=getattr(original_exception, "body", None),
         )
     elif hasattr(original_exception, "status_code"):
         if original_exception.status_code == 400:

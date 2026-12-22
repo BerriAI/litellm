@@ -292,6 +292,34 @@ def test_azure_image_rejection_with_content_filter_details_keeps_them_when_it_is
     assert (caught.value.provider_specific_fields or {}).get("inner_error") == upstream_error["inner_error"]
 
 
+@pytest.mark.parametrize(
+    ("upstream_message", "expected"),
+    [
+        pytest.param("prompt is too long", litellm.ContextWindowExceededError, id="context_window_text"),
+        pytest.param("Connection error", litellm.APIConnectionError, id="connection_error_text"),
+    ],
+)
+def test_azure_image_rejection_an_earlier_azure_rule_claims_keeps_that_mapping_when_it_is_also_moderation_blocked(
+    upstream_message: str, expected: type[Exception]
+) -> None:
+    upstream_error: Final = {**_AZURE_MODERATION_BLOCKED_BODY["error"], "message": upstream_message}
+    request: Final = httpx.Request("POST", f"{_AZURE_API_BASE}/openai/deployments/gpt-image-2/images/generations")
+    original: Final = OpenAIError(
+        status_code=400,
+        message=json.dumps({"error": upstream_error}),
+        request=request,
+        response=httpx.Response(400, request=request, json={"error": upstream_error}),
+    )
+    with pytest.raises(expected):
+        exception_type(
+            model="gpt-image-2",
+            original_exception=original,
+            custom_llm_provider="azure",
+            completion_kwargs={},
+            extra_kwargs=_image_request_kwargs(),
+        )
+
+
 # Body shape from a live Azure OpenAI gpt-image-1-mini repro (api-version 2025-04-01-preview) on 2026-12-15
 _AZURE_INVALID_SIZE_BODY: Final = {
     "error": {
