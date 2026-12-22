@@ -12,6 +12,7 @@ pub mod cohere;
 pub mod databricks;
 pub mod deepseek;
 pub mod edenai;
+pub mod eevo;
 pub mod empiriolabs;
 mod error;
 pub mod eu_jev;

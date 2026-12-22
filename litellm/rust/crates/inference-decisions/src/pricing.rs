@@ -340,6 +340,14 @@ mod tests {
         None,
         4.2e-5
     )]
+    #[case::eevo(
+        DecisionsProvider::Eevo,
+        "eevo-1",
+        json!({"input_cost_per_token": 4.2e-8, "output_cost_per_token": 0.0}),
+        DecisionsIRUsage { input_tokens: 412, ..DecisionsIRUsage::default() },
+        None,
+        1.7304e-5
+    )]
     #[case::azure(
         DecisionsProvider::Azure,
         "judge",
