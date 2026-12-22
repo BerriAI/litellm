@@ -353,6 +353,18 @@ _CHAT_PARAMS: Final = {
     else None
     for name, parameter in inspect.signature(litellm.completion).parameters.items()
 }
+_ROUTER_TEXT_PARAMS: Final = frozenset(
+    {
+        "vertex_ai_project",
+        "vertex_ai_location",
+        "vertex_ai_credentials",
+        "azure_authority_host",
+        "azure_credential",
+        "azure_federated_token_file",
+        "azure_ad_token_provider",
+        "req_format",
+    }
+)
 _INTEGER: Final = re.compile(r"-?(0|[1-9]\d*)")
 _DECIMAL: Final = re.compile(r"-?(0|[1-9]\d*)\.\d+")
 _PARAM_HELP: Final = (
@@ -367,7 +379,7 @@ def _typed_param_value(name: str, value: str) -> str | int | float | bool:
     """The proxy converts the params it declares and stores the rest as sent, so those need their type here"""
     if len(value) > 1 and value.startswith('"') and value.endswith('"'):
         return value[1:-1]
-    if name in updateLiteLLMParams.model_fields:
+    if name in updateLiteLLMParams.model_fields or name in _ROUTER_TEXT_PARAMS:
         return value
     if name not in _CHAT_PARAMS:
         if value in ("true", "false"):
