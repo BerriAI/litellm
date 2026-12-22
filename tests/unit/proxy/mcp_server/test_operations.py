@@ -3088,30 +3088,31 @@ async def test_an_unusable_profile_is_refused_before_the_tool_is_checked(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("caller", "expected"),
-    [
-        (
-            UserAPIKeyAuth(object_permission_id="unreadable-row"),
-            (503, "the caller's MCP auth profile grants could not be read"),
-        ),
-        (caller_granted("ghost"), (500, _GHOST_REFUSAL)),
-    ],
-)
-async def test_a_server_without_profiles_refuses_missing_or_unreadable_grants_before_dispatch(
+async def test_a_server_without_profiles_refuses_a_missing_grant_before_dispatch(
     monkeypatch: pytest.MonkeyPatch,
-    caller: UserAPIKeyAuth,
-    expected: tuple[int, str],
 ) -> None:
     upstream: Final = ProfileUpstream()
     server: Final = tickets_server(profiles=())
     install_profile_manager(monkeypatch, profile_manager(server, upstream))
 
     with pytest.raises(HTTPException) as refused:
-        await call_tickets_add(server, caller)
+        await call_tickets_add(server, caller_granted("ghost"))
 
-    assert (refused.value.status_code, refused.value.detail) == expected
+    assert (refused.value.status_code, refused.value.detail) == (500, _GHOST_REFUSAL)
     assert upstream.request_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_unreadable_grants_call_a_server_without_profiles_as_the_server_itself(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = ProfileUpstream()
+    server: Final = tickets_server(profiles=())
+    install_profile_manager(monkeypatch, profile_manager(server, upstream))
+
+    await call_tickets_add(server, UserAPIKeyAuth(object_permission_id="unreadable-row"))
+
+    assert upstream.authorizations("tools/call") == ("Bearer default-credential",)
 
 
 @pytest.mark.asyncio

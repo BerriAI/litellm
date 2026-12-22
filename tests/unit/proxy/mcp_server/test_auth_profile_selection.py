@@ -14,6 +14,7 @@ from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
 from litellm.proxy import proxy_server
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.mcp_server.auth.auth_profile_grants import OmittedCustomAuthGrants
 from litellm.proxy.mcp_server.auth_profile_selection import (
     AmbiguousProfile,
     IncompleteProfile,
@@ -487,13 +488,13 @@ async def test_db_free_custom_auth_omitting_assignments_keeps_only_the_plain_ser
         ({"mcp_auth_profiles": None}, None),
         ({"mcp_auth_profiles": {}}, None),
         ({"mcp_auth_profiles": {"tickets": "Reader"}}, MissingProfile("tickets", "Reader")),
-        ({"mcp_auth_profiles": {"tickets": ["Reader"]}}, UnreadableGrants()),
+        ({"mcp_auth_profiles": {"tickets": ["Reader"]}}, None),
     ],
 )
 async def test_db_free_custom_auth_honors_explicit_assignments_on_a_plain_server(
     monkeypatch: pytest.MonkeyPatch,
     fields: Mapping[str, object],
-    expected: MissingProfile | UnreadableGrants | None,
+    expected: MissingProfile | None,
     supplied_id: str,
     fresh: bool,
 ) -> None:
@@ -547,14 +548,14 @@ def _custom_auth_caller(
             MissingProfile("tickets", "Reader"),
             id="stored-naming-a-profile",
         ),
-        pytest.param(ConnectionError("database down"), UnreadableGrants(), id="lookup-fails"),
-        pytest.param(TimeoutError(), UnreadableGrants(), id="lookup-times-out"),
+        pytest.param(ConnectionError("database down"), None, id="lookup-fails"),
+        pytest.param(TimeoutError(), None, id="lookup-times-out"),
     ],
 )
-async def test_custom_auth_with_a_database_is_refused_on_a_plain_server_only_for_a_named_or_unreadable_grant(
+async def test_custom_auth_with_a_database_is_refused_on_a_plain_server_only_for_a_named_grant(
     stored_permissions: RustStoreRows,
     row: LiteLLM_ObjectPermissionTable | Exception | None,
-    expected: MissingProfile | UnreadableGrants | None,
+    expected: MissingProfile | None,
     supplied_id: str | None,
     fresh: bool,
 ) -> None:
@@ -631,13 +632,13 @@ async def test_the_stored_grant_beats_a_supplied_one_on_a_fresh_read_or_under_an
             id="names-a-profile",
         ),
         pytest.param(_permission("team-link"), None, id="names-none"),
-        pytest.param(ConnectionError("database down"), UnreadableGrants(), id="unreadable"),
+        pytest.param(ConnectionError("database down"), None, id="unreadable"),
     ],
 )
 async def test_custom_auth_with_an_absent_row_still_answers_to_its_teams_grant(
     stored_permissions: RustStoreRows,
     team_row: LiteLLM_ObjectPermissionTable | Exception,
-    expected: MissingProfile | UnreadableGrants | None,
+    expected: MissingProfile | None,
     supplied_id: str | None,
 ) -> None:
     stored_permissions.seed("team-link", team_row)
@@ -648,20 +649,60 @@ async def test_custom_auth_with_an_absent_row_still_answers_to_its_teams_grant(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("stored_permissions")
-async def test_a_virtual_key_whose_permission_row_is_absent_stays_refused_on_a_plain_server() -> None:
+async def test_a_virtual_key_whose_permission_row_is_absent_is_refused_only_on_a_server_with_profiles() -> None:
     caller: Final = _custom_auth_caller()
     caller.via_virtual_key = True
-    assert await resolve_effective_server(_server(profiles=()), caller) == UnreadableGrants()
+    plain: Final = _server(profiles=())
+    assert await resolve_effective_server(plain, caller) is plain
+    assert await resolve_effective_server(_server(), caller) == UnreadableGrants()
 
 
 @pytest.mark.asyncio
-async def test_unreadable_grants_can_hide_a_required_profile_even_on_a_plain_server() -> None:
+@pytest.mark.parametrize("error", [ConnectionError("database down"), TimeoutError()], ids=("fails", "times-out"))
+async def test_a_failed_grant_lookup_refuses_a_server_with_profiles(
+    stored_permissions: RustStoreRows, error: Exception
+) -> None:
+    stored_permissions.seed("link", error)
+    assert await resolve_effective_server(_server(), _custom_auth_caller()) == UnreadableGrants()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides",
+    ({"additional_auth": ()}, {"auth_profiles_unreadable": True}),
+    ids=("emptied-profile-set", "unreadable-profile-set"),
+)
+async def test_unreadable_grants_refuse_a_server_whose_profile_set_is_not_known_to_be_absent(
+    overrides: Mapping[str, object],
+) -> None:
+    server: Final = _server(profiles=(), overrides=overrides)
+    assert await resolve_effective_server(server, None, _Source(UnreadableGrants())) == UnreadableGrants()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host", _UNSUPPORTED_HOSTS.values(), ids=_UNSUPPORTED_HOSTS.keys())
+async def test_unreadable_grants_leave_a_host_without_profiles_on_its_default_credential(
+    host: Mapping[str, object],
+) -> None:
+    server: Final = _server(profiles=()).model_copy(update=host)
+    assert await resolve_effective_server(server, None, _Source(UnreadableGrants())) is server
+
+
+@pytest.mark.asyncio
+async def test_omitted_custom_auth_grants_still_apply_the_other_carriers_on_a_plain_server() -> None:
+    source: Final = _Source(OmittedCustomAuthGrants(other_carriers=(_grants({"tickets": "Reader"}),)))
+    assert await resolve_effective_server(_server(profiles=()), None, source) == MissingProfile("tickets", "Reader")
+    assert await resolve_effective_server(_server(), None, source) == source.outcome
+
+
+@pytest.mark.asyncio
+async def test_unreadable_grants_leave_out_only_the_servers_with_profiles() -> None:
     source: Final = _Source(UnreadableGrants())
     plain: Final = _server("plain", profiles=())
     profiled: Final = _server("profiled")
     resolutions: Final = await resolve_effective_servers((plain, profiled), None, source)
-    assert resolutions.usable == ()
-    assert resolutions.left_out == ((plain, UnreadableGrants()), (profiled, UnreadableGrants()))
+    assert resolutions.usable == (plain,)
+    assert resolutions.left_out == ((profiled, UnreadableGrants()),)
     assert source.calls == [None]
 
 
@@ -674,7 +715,8 @@ async def test_every_left_out_server_is_named_in_one_warning_and_the_outcomes_ke
         resolutions: Final = await resolve_effective_servers(servers, None, _Source(UnreadableGrants()))
     assert [resolution.server for resolution in resolutions.outcomes] == list(servers)
     warnings: Final = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
-    assert len(warnings) == 1 and all(f"{name}:" in warnings[0] for name in ("a", "plain", "b", "c"))
+    assert len(warnings) == 1 and all(f"{name}:" in warnings[0] for name in ("a", "b", "c"))
+    assert "plain:" not in warnings[0]
 
 
 @pytest.mark.asyncio

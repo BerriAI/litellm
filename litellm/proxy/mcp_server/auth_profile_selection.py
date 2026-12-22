@@ -354,7 +354,8 @@ async def resolve_effective_server(
         else grants
     )
     if isinstance(carriers, UnreadableGrants):
-        return carriers
+        # Refuse only where there is a profile to get wrong; other servers keep their own credential.
+        return carriers if has_auth_profiles(server) else server
     selection: Final = select_auth_profile(server, carriers)
     if isinstance(selection, _REFUSALS):
         return selection
