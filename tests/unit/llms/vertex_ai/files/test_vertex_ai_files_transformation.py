@@ -12,7 +12,7 @@ import re
 import sys
 import urllib.parse
 import wave
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 from urllib.parse import parse_qs, urlparse
@@ -907,6 +907,54 @@ class TestVertexBatchOutputTransformation:
         transformed_content = config._try_transform_vertex_batch_output_to_openai(content)
 
         assert transformed_content == content
+
+    @pytest.mark.parametrize("streamed", [False, True])
+    async def test_a_first_row_without_candidates_does_not_leave_the_file_in_vertex_format(
+        self, config, streamed: bool
+    ) -> None:
+        def vertex_row(custom_id: str, response: Mapping[str, object]) -> Mapping[str, object]:
+            return {
+                "status": "",
+                "processed_time": "2024-11-01T18:13:16.826+00:00",
+                "request": {"contents": [], "labels": {"litellm_custom_id": custom_id}},
+                "response": {"modelVersion": "gemini-2.5-flash", **response},
+            }
+
+        content: Final = "\n".join(
+            json.dumps(row)
+            for row in (
+                vertex_row("empty", {"usageMetadata": {"promptTokenCount": 7, "totalTokenCount": 7}}),
+                vertex_row(
+                    "answered",
+                    {
+                        "candidates": [{"content": {"parts": [{"text": "ok"}]}}],
+                        "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+                    },
+                ),
+            )
+        ).encode()
+
+        async def chunks() -> AsyncGenerator[bytes, None]:
+            yield content
+
+        if streamed:
+            result: Final = await config.transform_file_content_stream(
+                stream_iterator=chunks(),
+                headers={},
+                request_url="https://storage.googleapis.com/storage/v1/b/bucket/o/predictions.jsonl?alt=media",
+                logging_obj=MagicMock(),
+                litellm_params={},
+            )
+            output = b"".join([chunk async for chunk in result.stream_iterator])
+        else:
+            output = config._try_transform_vertex_batch_output_to_openai(content)
+
+        empty, answered = (json.loads(line) for line in output.splitlines())
+        assert (empty["custom_id"], empty["response"]["body"]["usage"]["prompt_tokens"]) == ("empty", 7)
+        assert (answered["custom_id"], answered["response"]["body"]["choices"][0]["message"]["content"]) == (
+            "answered",
+            "ok",
+        )
 
     def test_reuses_batch_transform_helpers_per_jsonl_file(self, config, monkeypatch):
         """Test that heavy helper objects are reused while transforming a JSONL file."""

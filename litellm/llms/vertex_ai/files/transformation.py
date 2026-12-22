@@ -140,6 +140,7 @@ _EMBED_CONTENT_CONFIG_REQUEST_FIELD_BY_GEMINI_PARAM: Final = (
     ("autoTruncate", "auto_truncate"),
 )
 _VERTEX_BATCH_FANNED_OUT_KEY_PATTERN: Final = re.compile(r"(?P<custom_id>[^#]*)#(?P<index>\d+)/(?P<total>\d+)")
+_GENERATE_CONTENT_RESPONSE_FIELDS: Final = frozenset({"candidates", "promptFeedback", "usageMetadata"})
 _JSONL_NEWLINE: Final = b"\n"
 _BATCH_OUTPUT_FIRST_ROW_PEEK_LIMIT_BYTES: Final = 32 * 1024 * 1024
 _PASSTHROUGH_MANAGED_GCS_PREFIX: Final = f"{VERTEX_AI_MANAGED_GCS_PREFIX}passthrough/"
@@ -386,7 +387,7 @@ def _is_vertex_generate_content_batch_output_row(vertex_output_row: Mapping[str,
     ):
         return False
     response: Final = vertex_output_row.get("response")
-    return (isinstance(response, dict) and ("candidates" in response or "promptFeedback" in response)) or bool(
+    return (isinstance(response, dict) and not _GENERATE_CONTENT_RESPONSE_FIELDS.isdisjoint(response)) or bool(
         vertex_output_row.get("status")
     )
 
