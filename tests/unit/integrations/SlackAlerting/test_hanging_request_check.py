@@ -430,6 +430,22 @@ async def test_finished_mcp_tool_call_never_alerts_while_a_pending_completion_st
 
 
 @pytest.mark.asyncio
+async def test_finished_rest_mcp_tool_call_never_alerts(alerting_proxy: AlertingProxy) -> None:
+    with time_machine.travel(START, tick=False):
+        await alerting_proxy.logger.pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(),
+            data={"litellm_call_id": "rest-call", "model": "MCP: echo"},
+            call_type=CallTypes.call_mcp_tool.value,
+            skip_guardrails=True,
+        )
+        await asyncio.sleep(0)
+
+    await alerting_proxy.tick_at(300)
+
+    assert alerting_proxy.alerted_models() == ()
+
+
+@pytest.mark.asyncio
 async def test_completed_burst_never_alerts_after_its_status_markers_expire(alerting_proxy):
     for index in range(61):
         await alerting_proxy.track(f"finished-{index}")

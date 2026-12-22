@@ -112,6 +112,9 @@ def test_a_price_is_read_from_the_flat_field_and_never_from_the_config_object() 
             "bedrock_provider_config", "output_config_effort_ceiling", "high", "bedrock_output_config_effort_ceiling"
         ),
         pytest.param("bedrock_provider_config", "supports_compaction", True, "supports_anthropic_compaction"),
+        pytest.param(
+            "bedrock_provider_config", "supports_tool_call_streaming", False, "bedrock_supports_tool_call_streaming"
+        ),
         pytest.param("anthropic_provider_config", "supports_fast_mode", True, "supports_fast_mode"),
         pytest.param("anthropic_provider_config", "supports_compaction", True, "supports_anthropic_compaction"),
         pytest.param("gemini_realtime_model_config", "native_audio", True, "gemini_native_audio"),

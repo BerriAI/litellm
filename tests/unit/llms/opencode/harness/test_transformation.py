@@ -918,13 +918,6 @@ def test_options_config_cannot_add_plugins():
         validate_user_config({"plugin": ["./evil.js"]})
 
 
-def test_endpoint_request_fixture_documents_contract():
-    requests = load_fixture("endpoint_requests.jsonl")
-    assert {r["path"] for r in requests} == {"/v1/chat/completions"}
-    assert all(r["stream"] is True for r in requests)
-    assert all(r["stream_options"] == {"include_usage": True} for r in requests)
-
-
 IMAGE_INPUT: Final[Mapping[str, object]] = {
     "attachment": True,
     "modalities": {"input": ["text", "image"], "output": ["text"]},

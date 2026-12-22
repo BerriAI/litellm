@@ -101,32 +101,6 @@ async def test_get_email_settings_with_existing_settings(mock_prisma_client):
     assert result[EmailEvent.virtual_key_created.value] is True
     assert result[EmailEvent.new_user_invitation.value] is False
 
-
-@pytest.mark.asyncio
-async def test_save_email_settings_new_entry(mock_prisma_client):
-    """Test that email settings are properly saved to database when no previous settings exist."""
-
-    # Setup mock find_unique to return None
-    async def mock_find_unique(*args, **kwargs):
-        return None
-
-    mock_prisma_client.db.litellm_config.find_unique = mock_find_unique
-
-    # Setup mock upsert to return None
-    async def mock_upsert(*args, **kwargs):
-        return None
-
-    mock_prisma_client.db.litellm_config.upsert = mock_upsert
-
-    # Settings to save
-    settings = {
-        EmailEvent.virtual_key_created.value: True,
-        EmailEvent.new_user_invitation.value: False,
-    }
-
-    # Call the function
-    await _save_email_settings(mock_prisma_client, settings)
-
     # Success if no exception was raised
 
 

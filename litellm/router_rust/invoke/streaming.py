@@ -72,6 +72,7 @@ from litellm.exceptions import MidStreamFallbackError
 from litellm.files.types import FileContentStreamingResult
 from litellm.google_genai.streaming_iterator import AsyncGoogleGenAIGenerateContentStreamingIterator
 from litellm.images.streaming import AsyncImageStream, ImageStream
+from litellm.integrations.custom_guardrail import is_guardrail_intervention
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_retry_headers_to_response,
     get_hidden_params_dict,
@@ -737,6 +738,12 @@ def _raise_original_mid_stream_error(e: MidStreamFallbackError) -> NoReturn:
     if e.original_exception is not None:
         raise e.original_exception from e
     raise e
+
+
+def _raise_a_guardrail_block(retried: BaseException, trigger: Exception) -> None:
+    """A guardrail's block of a retry is its answer to the caller, so no fallback gets to replace it."""
+    if retried is not trigger and isinstance(retried, Exception) and is_guardrail_intervention(retried):
+        raise retried
 
 
 def _raise_fallback_failure(error: Exception) -> NoReturn:
@@ -1686,6 +1693,10 @@ class FallbackAwareAnthropicMessagesStream:
         }
 
 
+def _anthropic_stream_can_be_taken_over(policy: Mapping[str, object]) -> bool:
+    return any(policy.get(flag) is True for flag in ("can_retry", "can_fall_back", "context_window_takeover"))
+
+
 def _anthropic_stream_sends_message_start_live(policy: Mapping[str, object], request: Mapping[str, object]) -> bool:
     return (
         policy.get("can_retry") is True
@@ -1694,6 +1705,14 @@ def _anthropic_stream_sends_message_start_live(policy: Mapping[str, object], req
         and policy.get("context_window_fallback") is not True
         and request.get("thread") is None
     )
+
+
+def _anthropic_stream_error_has_no_takeover(policy: Mapping[str, object], stream_error: Exception) -> bool:
+    """A stream held only for its context window chain is released on any other failure."""
+    if policy.get("can_retry") is True or policy.get("can_fall_back") is True:
+        return False
+    cause: Final = stream_error.original_exception if isinstance(stream_error, MidStreamFallbackError) else stream_error
+    return not isinstance(cause, litellm_exceptions.ContextWindowExceededError)
 
 
 def _is_sse_comment_frame(chunk: object) -> bool:
@@ -1868,6 +1887,7 @@ def _anthropic_recoverable_frame_error(
     chunk: object,
     has_generated_content: bool,
     model_group: str,
+    bridged_failure: Exception | None = None,
 ) -> Exception | None:
     """The exception a provider ``event: error`` frame before content recovers through when a retry of
     its class or a fallback can still take over; None forwards the frame as the provider sent it."""
@@ -1875,6 +1895,8 @@ def _anthropic_recoverable_frame_error(
 
     if has_generated_content or error_event is None:
         return None
+    if isinstance(bridged_failure, litellm_exceptions.ContextWindowExceededError):
+        return bridged_failure if attempt.policy().get("context_window_takeover") is True else None
     error_type, message, status_code = error_event
     if not _is_retriable_anthropic_status(status_code) or _anthropic_stream_error_is_gateway_verdict(chunk):
         return None
@@ -1963,9 +1985,7 @@ def wrap_anthropic_stream(
 
     async def stream_with_fallbacks() -> AsyncGenerator[bytes, None]:
         policy: Final = attempt.policy()
-        has_generated_content = not (  # rebind-ok: set once content is seen, the buffer cap is hit, or nothing can take over
-            policy.get("can_retry") is True or policy.get("can_fall_back") is True
-        )
+        has_generated_content = not _anthropic_stream_can_be_taken_over(policy)  # rebind-ok: set at the commit
         sends_message_start_live: Final = _anthropic_stream_sends_message_start_live(policy, attempt.request)
         reads: Final = _anthropic_stream_reads(source_iterator, sends_message_start_live, attempt.level > 0)
         message_start_sent = False  # rebind-ok: set once message_start went out ahead of the held frames
@@ -2001,7 +2021,7 @@ def wrap_anthropic_stream(
                 if bridged_failure is not None:
                     attempt.report_failure(bridged_failure)
                 recoverable_frame_error = _anthropic_recoverable_frame_error(
-                    attempt, error_event, chunk, has_generated_content, model
+                    attempt, error_event, chunk, has_generated_content, model, bridged_failure
                 )
                 refusal_stop_details = (
                     parse_anthropic_refusal_stop_details(parse_window)
@@ -2078,8 +2098,11 @@ async def _anthropic_recover_stream_error(
     close_superseded: Callable[[], Awaitable[None]],
 ) -> AsyncGenerator[bytes, None]:
     """Turns a source-iterator failure into a retry, a fallback, or the error reaching the caller."""
-    if isinstance(stream_error, MidStreamFallbackError) and _anthropic_stream_should_decline_fallback(
+    declines: Final = isinstance(stream_error, MidStreamFallbackError) and _anthropic_stream_should_decline_fallback(
         progress.has_generated_content, stream_error
+    )
+    if declines or (
+        not progress.has_generated_content and _anthropic_stream_error_has_no_takeover(attempt.policy(), stream_error)
     ):
         for buffered_chunk in progress.buffered:
             yield buffered_chunk
@@ -2098,6 +2121,7 @@ async def _anthropic_recover_stream_error(
     await attempt.failure_recorded()
     retried: Final = await attempt.retry(_mid_stream_retry_trigger(fallback_error))
     if isinstance(retried, BaseException):
+        _raise_a_guardrail_block(retried, _mid_stream_retry_trigger(fallback_error))
         last_error: Final = (
             fallback_error
             if retried is _mid_stream_retry_trigger(fallback_error)
@@ -2825,6 +2849,7 @@ async def _responses_recover_stream_error(
             async for retried_item in _responses_yield_retried(retried, wrapper_ref, attempt.explain_failure):
                 yield retried_item
             return
+        _raise_a_guardrail_block(retried, trigger)
         if retried is not trigger:
             last_error = _stream_pre_content_error(  # rebind-ok: the retry failed again, so its failure is the newest
                 retried if isinstance(retried, Exception) else e, e.model or "", e.llm_provider

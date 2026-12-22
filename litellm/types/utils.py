@@ -468,6 +468,12 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
     fedramp_uplift_multiplier: ReadOnly[
         float | None
     ]  # OpenAI FedRAMP endpoint (gov.api.openai.com) uplift multiplier applied to all token costs (e.g. 1.10 = +10%)
+    background_completion_window_discount_multiplier_2h: ReadOnly[
+        float | None
+    ]  # OpenAI background 2-hour completion window multiplier applied to all token costs (e.g. 0.70 = -30%)
+    background_completion_window_discount_multiplier_8h: ReadOnly[
+        float | None
+    ]  # OpenAI background 8-hour completion window multiplier applied to all token costs (e.g. 0.60 = -40%)
     regional_endpoint_uplift_multiplier: ReadOnly[
         float | None
     ]  # Vertex AI non-global (regional) endpoint uplift multiplier applied to all token costs (e.g. 1.10 = +10%)
@@ -4845,6 +4851,7 @@ class LlmProviders(str, Enum):
     STRANDS_DECIDER = "strands_decider"
     LAYA = "laya"
     BESPOKE = "bespoke"
+    EEVO = "eevo"
     BIVIA = "bivia"
     EMPIRIOLABS = "empiriolabs"
     EU_JEV = "eu_jev"
