@@ -67,7 +67,7 @@ def with_canonical_authorization(
     custom_llm_provider: str | None,
     headers: dict[str, _HeaderValue] | None,  # mutable-ok: callers pass it on to handlers typed dict
 ) -> dict[str, _HeaderValue] | None:  # mutable-ok: same
-    if headers is None or not JSONProviderRegistry.exists(custom_llm_provider or ""):
+    if headers is None or accepts_openai_key(custom_llm_provider):
         return headers
     return {"Authorization" if name.lower() == "authorization" else name: value for name, value in headers.items()}
 

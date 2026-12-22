@@ -17517,8 +17517,10 @@ def test_xinference_key_goes_to_the_xinference_base_not_the_openai_one(
     assert xinference_route.calls.last.request.headers["authorization"] == "Bearer xinference-value"
 
 
+@pytest.mark.parametrize("header_param", ["headers", "extra_headers"])
+@pytest.mark.parametrize("header_name", ["Authorization", "authorization", "AUTHORIZATION"])
 def test_caller_authorization_header_replaces_the_openai_key_for_another_provider(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    header_param: str, header_name: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
     _clear_provider_credentials(monkeypatch)
     monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
@@ -17530,10 +17532,40 @@ def test_caller_authorization_header_replaces_the_openai_key_for_another_provide
         model="cerebras/some-model",
         messages=[{"role": "user", "content": "ping"}],
         api_base="https://provider.internal/v1",
-        extra_headers={"Authorization": "Bearer caller-value"},
+        **{header_param: {header_name: "Bearer caller-value"}},
     )
 
-    assert [call.request.headers["authorization"] for call in route.calls] == ["Bearer caller-value"]
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer caller-value"]]
+
+
+@pytest.mark.parametrize("header_name", ["Authorization", "authorization", "AUTHORIZATION"])
+def test_caller_authorization_header_replaces_the_openai_key_for_another_provider_text_completion(
+    header_name: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    route: Final = respx_mock.post("https://provider.internal/v1/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "cmpl-1",
+                "object": "text_completion",
+                "created": 1,
+                "model": "some-model",
+                "choices": [{"index": 0, "text": "pong", "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+
+    litellm.text_completion(
+        model="together_ai/some-model",
+        prompt="ping",
+        api_base="https://provider.internal/v1",
+        headers={header_name: "Bearer caller-value"},
+    )
+
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer caller-value"]]
 
 
 def test_inception_fim_with_only_a_caller_authorization_header_never_receives_the_openai_key(
