@@ -2179,7 +2179,7 @@ class TestBedrockPassthroughAwsErrors:
         assert response.headers["llm_provider-x-amzn-requestid"] == "req-1"
 
     @pytest.mark.asyncio
-    async def test_bedrock_signature_error_reaches_the_caller_without_the_proxys_session_token(
+    async def test_bedrock_signature_error_reaches_the_caller_without_the_proxys_signing_details(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(litellm, "callbacks", [])
@@ -2188,12 +2188,14 @@ class TestBedrockPassthroughAwsErrors:
             "POST\n/model/m/converse\n\nhost:bedrock-runtime.us-east-1.amazonaws.com\n"
             f"x-amz-security-token:{session_token}\n\nhost;x-amz-security-token"
         )
+        string_to_sign: Final = "AWS4-HMAC-SHA256\n20261222T072030Z\n20261222/us-east-1/bedrock/aws4_request\n7a69"
         error: Final = _bedrock_status_error(
             403,
             json.dumps(
                 {
                     "message": "The request signature we calculated does not match the signature you provided."
                     f"\n\nThe Canonical String for this request should have been\n'{canonical_string}'"
+                    f"\n\nThe String-to-Sign should have been\n'{string_to_sign}'\n"
                 }
             ).encode(),
             {"x-amzn-errortype": "InvalidSignatureException:http://internal.amazon.com/coral/com.amazon.coral.service/"},
@@ -2205,7 +2207,8 @@ class TestBedrockPassthroughAwsErrors:
         assert response.headers["x-amzn-errortype"].startswith("InvalidSignatureException")
         message: Final = json.loads(response.body)["message"]
         assert message.startswith("The request signature we calculated does not match")
-        assert session_token not in message
+        assert "should have been\nREDACTED" in message
+        assert not [detail for detail in (session_token, canonical_string, string_to_sign) if detail in message]
 
     @pytest.mark.asyncio
     async def test_arn_model_error_reaches_the_caller_as_bedrock_sent_it(self, monkeypatch: pytest.MonkeyPatch) -> None:

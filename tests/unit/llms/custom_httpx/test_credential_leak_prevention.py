@@ -263,30 +263,43 @@ class TestRaiseMaskedError:
 
 
 _AWS_SESSION_TOKEN = "FwoGZXIvYXdzEXAMPLE/session+token=="
-_S3_INVALID_TOKEN = (
-    "<Error><Code>InvalidToken</Code><Message>The provided token is malformed or otherwise invalid.</Message>"
-    f"<Token-0>{_AWS_SESSION_TOKEN}</Token-0></Error>"
+_S3_REJECTIONS = (
+    pytest.param(
+        "<Error><Code>InvalidToken</Code><Message>The provided token is malformed or otherwise invalid.</Message>"
+        f"<Token-0>{_AWS_SESSION_TOKEN}</Token-0></Error>",
+        id="invalid_token",
+    ),
+    pytest.param(
+        "<Error><Code>SignatureDoesNotMatch</Code><AWSAccessKeyId>ASIAEXAMPLEKEYID1234</AWSAccessKeyId>"
+        "<StringToSign>AWS4-HMAC-SHA256\n20261222T072030Z</StringToSign><SignatureProvided>9f2c41d0b7e5a3c8"
+        f"</SignatureProvided><CanonicalRequest>PUT\n/b/k\nx-amz-security-token:{_AWS_SESSION_TOKEN}"
+        "</CanonicalRequest></Error>",
+        id="signature_mismatch",
+    ),
 )
+_S3_SIGNING_DETAILS = (_AWS_SESSION_TOKEN, "ASIAEXAMPLEKEYID1234", "AWS4-HMAC-SHA256", "9f2c41d0b7e5a3c8", "PUT\n/b/k")
 
 
 @pytest.mark.parametrize("stream", (False, True), ids=("buffered", "streamed"))
-def test_sync_provider_error_drops_an_echoed_aws_session_token(stream):
+@pytest.mark.parametrize("s3_rejection", _S3_REJECTIONS)
+def test_sync_provider_error_drops_the_echoed_aws_signing_details(stream, s3_rejection):
     with pytest.raises(MaskedHTTPStatusError) as exc_info:
-        _raise_masked_sync_error(_make_httpx_status_error(body=_S3_INVALID_TOKEN), stream=stream)
+        _raise_masked_sync_error(_make_httpx_status_error(body=s3_rejection), stream=stream)
 
-    assert "<Code>InvalidToken</Code>" in exc_info.value.text
-    assert _AWS_SESSION_TOKEN not in exc_info.value.text
+    assert "<Error><Code>" in exc_info.value.text
+    assert not [detail for detail in _S3_SIGNING_DETAILS if detail in exc_info.value.text]
     assert exc_info.value.message == exc_info.value.text
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", (False, True), ids=("buffered", "streamed"))
-async def test_async_provider_error_drops_an_echoed_aws_session_token(stream):
+@pytest.mark.parametrize("s3_rejection", _S3_REJECTIONS)
+async def test_async_provider_error_drops_the_echoed_aws_signing_details(stream, s3_rejection):
     with pytest.raises(MaskedHTTPStatusError) as exc_info:
-        await _raise_masked_async_error(_make_httpx_status_error(body=_S3_INVALID_TOKEN), stream=stream)
+        await _raise_masked_async_error(_make_httpx_status_error(body=s3_rejection), stream=stream)
 
-    assert "<Code>InvalidToken</Code>" in exc_info.value.text
-    assert _AWS_SESSION_TOKEN not in exc_info.value.text
+    assert "<Error><Code>" in exc_info.value.text
+    assert not [detail for detail in _S3_SIGNING_DETAILS if detail in exc_info.value.text]
     assert exc_info.value.message == exc_info.value.text
 
 

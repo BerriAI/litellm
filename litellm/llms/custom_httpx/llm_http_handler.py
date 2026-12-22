@@ -50,7 +50,7 @@ import litellm.litellm_core_utils
 import litellm.types
 import litellm.types.utils
 from litellm._internal_context import internal_sub_call
-from litellm._logging import redact_aws_session_tokens, redact_string, verbose_logger
+from litellm._logging import redact_aws_sigv4_echoes, redact_string, verbose_logger
 from litellm.anthropic_beta_headers_manager import (
     aload_beta_headers_config,
     update_headers_with_filtered_beta,
@@ -7402,7 +7402,7 @@ class BaseLLMHTTPHandler:
             error_headers = dict(error_headers)
         else:
             error_headers = {}
-        error_message: Final = redact_aws_session_tokens(error_text)
+        error_message: Final = redact_aws_sigv4_echoes(error_text)
 
         if provider_config is None:
             raise with_provider_reply(

@@ -19,20 +19,28 @@ _MINIMUM_TOKEN_LENGTH: Final = min(MINIMUM_CUSTOM_KEY_LENGTH, len("xoxb-") + 10)
 
 _PEM_PRIVATE_KEY_BLOCK: Final = r"-----BEGIN[A-Z \-]*PRIVATE KEY-----[\s\S]*?-----END[A-Z \-]*PRIVATE KEY-----"
 
-# AWS session tokens that SigV4 errors echo back: the value of the signed header or presigned query param (its
-# name stays, as a canonical header line, a query param, a header line, or a quoted dict or JSON key), S3's
-# <Token-N> element, and S3's hex dump of a canonical request that carried the header
-_AWS_SESSION_TOKEN_ECHOES: Final = (
+_AWS_ACCESS_KEY_ID: Final = r"(?:AKIA|ASIA)[0-9A-Z]{16}"
+_SIGV4_LINE_BREAK: Final = r"(?:\n|\\{1,2}n)"
+
+# What a SigV4 error echoes back about the credential that signed the call: the session token as the value of the
+# signed header or presigned query param (its name stays, as a canonical header line, a query param, a header line,
+# or a quoted dict or JSON key), the quoted canonical request and string to sign in a JSON service's message, and
+# S3's token, canonical request, string to sign and signature elements, hex dumps included
+_AWS_SIGV4_ECHOES: Final = (
     r"(?:(?<=x-amz-security-token[:=])|(?<=x-amz-security-token: )|(?<=x-amz-security-token['\"][:=]['\"])"
     r"|(?<=x-amz-security-token['\"][:=] ['\"]))[A-Za-z0-9+/=%]+",
+    rf"'(?:GET|HEAD|POST|PUT|PATCH|DELETE){_SIGV4_LINE_BREAK}/[^']*'",
+    rf"'AWS4-HMAC-SHA256{_SIGV4_LINE_BREAK}[^']*'",
     r"<Token-\d+>[^<]*</Token-\d+>",
-    r"<CanonicalRequestBytes>[^<]*</CanonicalRequestBytes>",
+    r"<CanonicalRequest(?:Bytes)?>[^<]*</CanonicalRequest(?:Bytes)?>",
+    r"<StringToSign(?:Bytes)?>[^<]*</StringToSign(?:Bytes)?>",
+    r"<SignatureProvided>[^<]*</SignatureProvided>",
 )
-_AWS_SESSION_TOKEN_ECHO_RE: Final = re.compile("|".join(_AWS_SESSION_TOKEN_ECHOES), re.IGNORECASE)
+_AWS_SIGV4_ECHO_RE: Final = re.compile("|".join((_AWS_ACCESS_KEY_ID, *_AWS_SIGV4_ECHOES)), re.IGNORECASE)
 
 
-def redact_aws_session_tokens(value: str) -> str:
-    return _AWS_SESSION_TOKEN_ECHO_RE.sub(REDACTED, value)
+def redact_aws_sigv4_echoes(value: str) -> str:
+    return _AWS_SIGV4_ECHO_RE.sub(REDACTED, value)
 
 
 def _build_secret_patterns() -> "re.Pattern[str]":
@@ -44,8 +52,8 @@ def _build_secret_patterns() -> "re.Pattern[str]":
         # Credential %s formatting (space separator, no key= prefix)
         r"(?:client_secret|azure_password|azure_username)\s+[^\s,'\"})\]{}>]+",
         # AWS access key IDs
-        r"(?:AKIA|ASIA)[0-9A-Z]{16}",
-        *_AWS_SESSION_TOKEN_ECHOES,
+        _AWS_ACCESS_KEY_ID,
+        *_AWS_SIGV4_ECHOES,
         # Bearer tokens (OAuth, JWT, etc.)
         r"Bearer\s+[A-Za-z0-9\-._~+/]{10,}=*",
         # Basic auth headers

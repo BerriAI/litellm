@@ -12,7 +12,7 @@ import pytest
 
 from litellm._logging import (
     JsonFormatter,
-    redact_aws_session_tokens,
+    redact_aws_sigv4_echoes,
     redact_string,
     _secret_filter,
     redact_internal_details_from_client_message,
@@ -306,8 +306,7 @@ _AWS_SESSION_TOKEN: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
         (
             f"<CanonicalRequest>PUT\nhost:s3.us-west-2.amazonaws.com\nx-amz-security-token:{_AWS_SESSION_TOKEN}\n\n"
             "host;x-amz-security-token\nUNSIGNED-PAYLOAD</CanonicalRequest>",
-            "<CanonicalRequest>PUT\nhost:s3.us-west-2.amazonaws.com\nx-amz-security-token:REDACTED\n\n"
-            "host;x-amz-security-token\nUNSIGNED-PAYLOAD</CanonicalRequest>",
+            "REDACTED",
         ),
         (
             "GET /bucket/key?X-Amz-Security-Token=FwoGZXIvYXdzEXAMPLE%2Fsession%2Btoken%3D%3D&X-Amz-Date=20261221T000000Z",
@@ -333,6 +332,31 @@ _AWS_SESSION_TOKEN: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
             "<CanonicalRequestBytes>50 55 54 0a 78 2d 61 6d 7a</CanonicalRequestBytes><RequestId>R1</RequestId>",
             "REDACTED<RequestId>R1</RequestId>",
         ),
+        (
+            "should have been\\n'POST\\n/model/m/converse\\n\\nhost:bedrock-runtime.us-west-2.amazonaws.com\\n"
+            f"x-amz-security-token:{_AWS_SESSION_TOKEN}\\n\\nhost;x-amz-security-token\\ne3b0c442'\\n\\n"
+            "The String-to-Sign should have been\\n'AWS4-HMAC-SHA256\\n20261222T072030Z\\n"
+            "20261222/us-west-2/bedrock/aws4_request\\n7a69286f'\\n",
+            "should have been\\nREDACTED\\n\\nThe String-to-Sign should have been\\nREDACTED\\n",
+        ),
+        (
+            "should have been\n'POST\n/model/m/converse\n\nhost:bedrock-runtime.us-west-2.amazonaws.com\n"
+            f"x-amz-security-token:{_AWS_SESSION_TOKEN}\n\nhost;x-amz-security-token\ne3b0c442'\n\n"
+            "The String-to-Sign should have been\n'AWS4-HMAC-SHA256\n20261222T072030Z\n"
+            "20261222/us-west-2/bedrock/aws4_request\n7a69286f'\n",
+            "should have been\nREDACTED\n\nThe String-to-Sign should have been\nREDACTED\n",
+        ),
+        (
+            "BedrockException - {\\\"message\\\":\\\"should have been\\\\n'GET\\\\n/model/m\\\\n"
+            f"x-amz-security-token:{_AWS_SESSION_TOKEN}'\\\\n\\\"}}",
+            "BedrockException - {\\\"message\\\":\\\"should have been\\\\nREDACTED\\\\n\\\"}",
+        ),
+        (
+            "<AWSAccessKeyId>ASIAEXAMPLEKEYID1234</AWSAccessKeyId><StringToSign>AWS4-HMAC-SHA256\n20261222T072030Z"
+            "</StringToSign><SignatureProvided>9f2c41d0</SignatureProvided><StringToSignBytes>41 57 53 34"
+            "</StringToSignBytes><RequestId>R1</RequestId>",
+            "<AWSAccessKeyId>REDACTED</AWSAccessKeyId>REDACTEDREDACTEDREDACTED<RequestId>R1</RequestId>",
+        ),
     ),
     ids=(
         "bedrock_canonical_string",
@@ -343,9 +367,13 @@ _AWS_SESSION_TOKEN: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
         "compact_json",
         "s3_token",
         "s3_hex_dump",
+        "json_service_quoted_blocks",
+        "json_service_decoded_blocks",
+        "json_service_message_inside_a_json_error",
+        "s3_signature_elements",
     ),
 )
-def test_an_aws_session_token_a_sigv4_error_echoes_is_redacted(
+def test_what_a_sigv4_error_echoes_about_the_signing_credential_is_redacted(
     monkeypatch: pytest.MonkeyPatch, native: bool, echoed: str, expected: str
 ) -> None:
     monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
@@ -357,8 +385,8 @@ def test_disabling_redaction_leaves_an_aws_error_as_aws_sent_it() -> None:
     echoed: Final = f"<Code>InvalidToken</Code><Token-0>{_AWS_SESSION_TOKEN}</Token-0>"
 
     with patch("litellm._logging._ENABLE_SECRET_REDACTION", False):  # test-quality-ok: the opt-out flag is the SUT
-        assert redact_aws_session_tokens(echoed) == echoed
-    assert redact_aws_session_tokens(echoed) == "<Code>InvalidToken</Code>REDACTED"
+        assert redact_aws_sigv4_echoes(echoed) == echoed
+    assert redact_aws_sigv4_echoes(echoed) == "<Code>InvalidToken</Code>REDACTED"
 
 
 @pytest.mark.parametrize(

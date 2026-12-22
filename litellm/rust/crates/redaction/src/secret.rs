@@ -57,8 +57,12 @@ fn secret_patterns(minimum_custom_key_length: usize) -> Vec<(Cow<'static, str>, 
             )),
             Shape::Around(&["x-amz-security-token"]),
         ),
+        plain(r"'(?:GET|HEAD|POST|PUT|PATCH|DELETE)(?:\n|\\{1,2}n)/[^']*'"),
+        plain(r"'AWS4-HMAC-SHA256(?:\n|\\{1,2}n)[^']*'"),
         plain(r"<Token-\d+>[^<]*</Token-\d+>"),
-        plain(r"<CanonicalRequestBytes>[^<]*</CanonicalRequestBytes>"),
+        plain(r"<CanonicalRequest(?:Bytes)?>[^<]*</CanonicalRequest(?:Bytes)?>"),
+        plain(r"<StringToSign(?:Bytes)?>[^<]*</StringToSign(?:Bytes)?>"),
+        plain(r"<SignatureProvided>[^<]*</SignatureProvided>"),
         plain(r"Bearer\s+[A-Za-z0-9\-._~+/]{10,}=*"),
         plain(r"Basic\s+[A-Za-z0-9+/]{10,}={0,2}"),
         (
@@ -546,6 +550,18 @@ mod tests {
         "<CanonicalRequestBytes>50 55 54 0a</CanonicalRequestBytes><RequestId>",
         "REDACTED<RequestId>"
     )]
+    #[case::sigv4_quoted_canonical_string(
+        r"should have been\n'POST\n/model/m/converse\n\nhost:h\n\nhost\ne3b0'\n\nThe String-to-Sign",
+        r"should have been\nREDACTED\n\nThe String-to-Sign"
+    )]
+    #[case::sigv4_quoted_string_to_sign(
+        "should have been\n'AWS4-HMAC-SHA256\n20261222T072030Z\n20261222/us-west-2/bedrock/aws4_request\n7a69'\n",
+        "should have been\nREDACTED\n"
+    )]
+    #[case::s3_signature_elements(
+        "<StringToSign>AWS4-HMAC-SHA256\n2026</StringToSign><SignatureProvided>9f2c</SignatureProvided><RequestId>",
+        "REDACTEDREDACTED<RequestId>"
+    )]
     #[case::password_needs_word_boundary("db_password=hunter2", "REDACTED")]
     #[case::plain_text_is_kept(r#"{"message": "rejected"}"#, r#"{"message": "rejected"}"#)]
     #[case::mcp_authorization_token(
@@ -730,6 +746,16 @@ mod tests {
         "</Token-0>",
         "<CanonicalRequestBytes>",
         "</CanonicalRequestBytes>",
+        "'POST\n/",
+        "'GET\\n/",
+        "'AWS4-HMAC-SHA256\n",
+        "'AWS4-HMAC-SHA256\\n",
+        "<CanonicalRequest>",
+        "</CanonicalRequest>",
+        "<StringToSign>",
+        "</StringToSignBytes>",
+        "<SignatureProvided>",
+        "</SignatureProvided>",
     ];
 
     /// Compiling the patterns takes longer than matching, so the generated cases share one redactor.

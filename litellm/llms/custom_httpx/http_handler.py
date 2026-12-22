@@ -29,7 +29,7 @@ from httpx._utils import get_environment_proxies
 from pydantic import TypeAdapter
 
 import litellm
-from litellm._logging import redact_aws_session_tokens, verbose_logger
+from litellm._logging import redact_aws_sigv4_echoes, verbose_logger
 from litellm.constants import (
     _DEFAULT_TTL_FOR_HTTPX_CLIENTS,
     AIOHTTP_CONNECTOR_LIMIT,
@@ -819,7 +819,7 @@ def _raise_masked_sync_error(e: httpx.HTTPStatusError, stream: bool) -> NoReturn
     """Raise a MaskedHTTPStatusError for sync HTTP handlers."""
     if stream:
         try:
-            _body: Final = redact_aws_session_tokens(
+            _body: Final = redact_aws_sigv4_echoes(
                 decode_streamed_error_body(
                     _safe_read_response(
                         e.response,
@@ -833,7 +833,7 @@ def _raise_masked_sync_error(e: httpx.HTTPStatusError, stream: bool) -> NoReturn
                 e.response.close()
             except Exception:
                 pass
-    _text: Final = redact_aws_session_tokens(mask_sensitive_info(_safe_get_response_text(e.response)))
+    _text: Final = redact_aws_sigv4_echoes(mask_sensitive_info(_safe_get_response_text(e.response)))
     raise MaskedHTTPStatusError(e, message=_text, text=_text) from None
 
 
@@ -873,7 +873,7 @@ async def _raise_masked_async_error(e: httpx.HTTPStatusError, stream: bool) -> N
     """Raise a MaskedHTTPStatusError for async HTTP handlers."""
     if stream:
         try:
-            _body: Final = redact_aws_session_tokens(
+            _body: Final = redact_aws_sigv4_echoes(
                 decode_streamed_error_body(
                     await _safe_aread_response(
                         e.response,
@@ -887,7 +887,7 @@ async def _raise_masked_async_error(e: httpx.HTTPStatusError, stream: bool) -> N
                 await e.response.aclose()
             except Exception:
                 pass
-    _text: Final = redact_aws_session_tokens(mask_sensitive_info(_safe_get_response_text(e.response)))
+    _text: Final = redact_aws_sigv4_echoes(mask_sensitive_info(_safe_get_response_text(e.response)))
     raise MaskedHTTPStatusError(e, message=_text, text=_text) from None
 
 

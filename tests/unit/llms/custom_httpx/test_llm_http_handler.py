@@ -8796,6 +8796,9 @@ _S3_CANONICAL_REQUEST: Final = (
     f"PUT\n/qa-bucket/batch.jsonl\n\nhost:s3.us-west-2.amazonaws.com\nx-amz-security-token:{_AWS_SESSION_TOKEN}\n\n"
     "host;x-amz-security-token\nUNSIGNED-PAYLOAD"
 )
+_S3_ACCESS_KEY_ID: Final = "ASIAEXAMPLEKEYID1234"
+_S3_STRING_TO_SIGN: Final = "AWS4-HMAC-SHA256\n20261222T072030Z\n20261222/us-west-2/s3/aws4_request\n5d672d79"
+_S3_SIGNATURE: Final = "9f2c41d0b7e5a3c8"
 
 
 _S3_REJECTIONS: Final = (
@@ -8809,8 +8812,11 @@ _S3_REJECTIONS: Final = (
     pytest.param(
         403,
         "<Error><Code>SignatureDoesNotMatch</Code><Message>The request signature we calculated does not match"
-        f"</Message><CanonicalRequest>{_S3_CANONICAL_REQUEST}</CanonicalRequest><CanonicalRequestBytes>"
-        f"{_S3_CANONICAL_REQUEST.encode().hex(' ')}</CanonicalRequestBytes></Error>",
+        f"</Message><AWSAccessKeyId>{_S3_ACCESS_KEY_ID}</AWSAccessKeyId><StringToSign>{_S3_STRING_TO_SIGN}"
+        f"</StringToSign><SignatureProvided>{_S3_SIGNATURE}</SignatureProvided><StringToSignBytes>"
+        f"{_S3_STRING_TO_SIGN.encode().hex(' ')}</StringToSignBytes><CanonicalRequest>{_S3_CANONICAL_REQUEST}"
+        f"</CanonicalRequest><CanonicalRequestBytes>{_S3_CANONICAL_REQUEST.encode().hex(' ')}"
+        "</CanonicalRequestBytes></Error>",
         "<Code>SignatureDoesNotMatch</Code>",
         id="signature_mismatch",
     ),
@@ -8819,13 +8825,14 @@ _S3_REJECTIONS: Final = (
 
 def _assert_keeps_only_the_aws_error(message: str, kept: str) -> None:
     assert kept in message
-    assert _AWS_SESSION_TOKEN not in message
-    assert _AWS_SESSION_TOKEN.encode().hex(" ") not in message
+    for signing_detail in (_AWS_SESSION_TOKEN, _S3_ACCESS_KEY_ID, _S3_SIGNATURE, "PUT\n/qa-bucket", "AWS4-HMAC-SHA256"):
+        assert signing_detail not in message
+        assert signing_detail.encode().hex(" ") not in message
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status_code, s3_rejection, kept", _S3_REJECTIONS)
-async def test_a_rejected_bedrock_file_upload_keeps_the_aws_session_token_out_of_the_error(
+async def test_a_rejected_bedrock_file_upload_keeps_the_signing_credential_out_of_the_error(
     status_code: int, s3_rejection: str, kept: str
 ) -> None:
     row: Final = json.dumps(
@@ -8860,7 +8867,7 @@ async def test_a_rejected_bedrock_file_upload_keeps_the_aws_session_token_out_of
     "provider_config", [pytest.param(None, id="no_provider_config"), pytest.param(BedrockFilesConfig(), id="bedrock")]
 )
 @pytest.mark.parametrize("status_code, s3_rejection, kept", _S3_REJECTIONS)
-def test_handle_error_keeps_the_aws_session_token_out_of_a_bedrock_rejection(
+def test_handle_error_keeps_the_signing_credential_out_of_a_bedrock_rejection(
     status_code: int, s3_rejection: str, kept: str, provider_config: BedrockFilesConfig | None
 ) -> None:
     request: Final = httpx.Request("PUT", "https://s3.us-west-2.amazonaws.com/qa-bucket/batch.jsonl")
