@@ -8433,6 +8433,15 @@ class ProxyConfig:
             )
 
     @staticmethod
+    def _apply_router_setting_values(llm_router: Router, settings: Mapping[str, object]) -> None:
+        try:
+            llm_router.apply(ChangeSet(settings=settings))
+        except (TypeError, ValueError):
+            for key, value in settings.items():
+                with _applying_db_setting(f"router_settings {key}"):
+                    llm_router.apply(ChangeSet(settings={key: value}))
+
+    @staticmethod
     def _apply_router_settings(
         llm_router: Router,
         router_settings: Mapping[str, object],
@@ -8441,14 +8450,9 @@ class ProxyConfig:
         content_policy_rules_changed: bool,
     ) -> None:
         with _applying_db_setting("router_settings"):
-            llm_router.apply(
-                ChangeSet(
-                    settings={
-                        k: v
-                        for k, v in router_settings.items()
-                        if k not in ("routing_groups", "content_policy_fallbacks")
-                    }
-                )
+            ProxyConfig._apply_router_setting_values(
+                llm_router,
+                {k: v for k, v in router_settings.items() if k not in ("routing_groups", "content_policy_fallbacks")},
             )
         if "content_policy_fallbacks" in router_settings and not content_policy_owned_by_config:
             apply_content_policy_fallbacks(
@@ -8876,7 +8880,8 @@ class ProxyConfig:
 
     def _apply_litellm_settings_db_values(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
         self.litellm_settings.apply_db_row("litellm_settings", db_values)
-        _apply_background_response_settings(self.litellm_settings.get("responses", {}))
+        with _applying_db_setting("litellm_settings responses"):
+            _apply_background_response_settings(self.litellm_settings.get("responses", {}))
         for key in LITELLM_SETTINGS_SAFE_DB_OVERRIDES:
             if key in db_values and (value := self.litellm_settings.get(key)) is not None:
                 setattr(litellm, key, value)

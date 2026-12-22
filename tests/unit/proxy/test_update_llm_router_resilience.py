@@ -164,6 +164,24 @@ class TestUpdateLlmRouterResilience:
 
         assert router.settings().content_policy_fallbacks == [{"primary": ["backup"]}]
 
+    @pytest.mark.asyncio
+    async def test_bad_stored_routing_strategy_still_applies_the_router_settings_saved_after_it(self):
+        proxy_config = ProxyConfig()
+        stored_router_settings = MagicMock()
+        stored_router_settings.param_value = {
+            "routing_strategy": "nope",
+            "model_group_alias": {"house-model": "primary"},
+        }
+        prisma = MagicMock()
+        prisma.db.litellm_config.find_first = AsyncMock(return_value=stored_router_settings)
+        router = Router(
+            model_list=[{"model_name": "primary", "litellm_params": {"model": "openai/primary", "api_key": "sk-test"}}]
+        )
+
+        await proxy_config._add_router_settings_from_db_config(llm_router=router, prisma_client=prisma)
+
+        assert len(router.get_model_list(model_name="house-model")) == 1
+
 
 class TestDeleteDeploymentResilience:
     """Test _delete_deployment handles get_config failures gracefully."""

@@ -10,6 +10,7 @@ from base64 import b64encode
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
+    Awaitable,
     Callable,
     Coroutine,
     Iterable,
@@ -5198,6 +5199,23 @@ async def _register_pass_through_endpoint(
     verbose_proxy_logger.debug("Added new pass through endpoint: %s (ID: %s)", path, endpoint_id)
 
 
+def _registered_route_keys_of(
+    endpoint: Mapping[str, object] | PassThroughGenericEndpoint, registered_route_keys: Sequence[str]
+) -> frozenset[str]:
+    endpoint_id: Final = endpoint.id if isinstance(endpoint, PassThroughGenericEndpoint) else endpoint.get("id")
+    if endpoint_id is None:
+        return frozenset()
+    return frozenset(key for key in registered_route_keys if key.startswith(f"{endpoint_id}:"))
+
+
+async def _registration_error(registration: Awaitable[None]) -> Exception | None:
+    try:
+        await registration
+    except Exception as error:  # noqa: BLE001  # raised by the caller once every other route is registered
+        return error
+    return None
+
+
 async def initialize_pass_through_endpoints(
     pass_through_endpoints: list[dict] | list[PassThroughGenericEndpoint],
     config_file_path: str | None = None,
@@ -5248,14 +5266,28 @@ async def initialize_pass_through_endpoints(
 
     visited_endpoints: Final[set[str]] = set()
 
-    for endpoint in combined_pass_through_endpoints:
-        await _register_pass_through_endpoint(
-            endpoint=endpoint,
-            app=app,
-            premium_user=premium_user,
-            visited_endpoints=visited_endpoints,
-            config_file_path=config_file_path,
+    registration_errors: Final = [
+        (
+            endpoint,
+            await _registration_error(
+                _register_pass_through_endpoint(
+                    endpoint=endpoint,
+                    app=app,
+                    premium_user=premium_user,
+                    visited_endpoints=visited_endpoints,
+                    config_file_path=config_file_path,
+                )
+            ),
         )
+        for endpoint in combined_pass_through_endpoints
+    ]
+    kept_route_keys: Final = frozenset(visited_endpoints).union(
+        *(
+            _registered_route_keys_of(endpoint, registered_pass_through_endpoints)
+            for endpoint, error in registration_errors
+            if error is not None
+        )
+    )
 
     # Drop stale registry entries by their exact route key. registered_pass_through_endpoints
     # holds route keys ("{id}:{type}:{path}:{methods}"), not endpoint ids, so remove_endpoint_routes
@@ -5263,10 +5295,13 @@ async def initialize_pass_through_endpoints(
     # We pop the key directly and leave openai_routes alone: its append is path-deduped, and the path
     # is still owned by the live endpoint that was just re-registered under a new id this same cycle.
     for endpoint_key in registered_pass_through_endpoints:
-        if endpoint_key not in visited_endpoints:
+        if endpoint_key not in kept_route_keys:
             _registered_pass_through_routes.pop(endpoint_key, None)
     if not builtin_pass_through_routes_first():
         SafeRouteAdder.remove_unregistered_routes(app)
+    first_error: Final = next((error for _, error in registration_errors if error is not None), None)
+    if first_error is not None:
+        raise first_error
 
 
 def _get_pass_through_endpoints_from_config() -> list[PassThroughGenericEndpoint]:
