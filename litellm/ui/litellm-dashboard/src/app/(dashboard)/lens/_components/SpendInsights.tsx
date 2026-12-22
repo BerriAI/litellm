@@ -18,6 +18,7 @@ import {
   type OptimizeItem,
   type SpendInsights as Insights,
   type TaskSpendMap,
+  type InsightsRange,
   useTeamPeople,
 } from "./spendInsightsApi";
 import {
@@ -40,7 +41,15 @@ const SPEND_COLOR = CHART_COLOR_HEX.blue;
 const PR_COLOR = CHART_COLOR_HEX.emerald;
 const usd = (value: number | null) => (value === null ? "—" : spendUsd(value));
 
-export function SpendInsights({ data, loading }: { data: Insights | undefined; loading: boolean }) {
+export function SpendInsights({
+  data,
+  loading,
+  range,
+}: {
+  data: Insights | undefined;
+  loading: boolean;
+  range: InsightsRange;
+}) {
   const shares = useMemo(() => (data ? taskShares(data) : []), [data]);
   if (loading || !data) {
     return (
@@ -53,7 +62,7 @@ export function SpendInsights({ data, loading }: { data: Insights | undefined; l
   return (
     <div className="grid gap-3">
       <SpendCard data={data} shares={shares} />
-      <TeamCard data={data} shares={shares} />
+      <TeamCard data={data} shares={shares} range={range} />
       <RoiCard data={data} />
       <OptimizeCard items={data.optimize ?? []} />
     </div>
@@ -151,9 +160,9 @@ function HeatCells({ byTask, tasks, max }: { byTask: TaskSpendMap; tasks: TaskSh
   });
 }
 
-function TeamPeopleRows({ teamId, tasks }: { teamId: string; tasks: TaskShare[] }) {
+function TeamPeopleRows({ teamId, tasks, range }: { teamId: string; tasks: TaskShare[]; range: InsightsRange }) {
   const { t } = useTranslation();
-  const { data: people, isLoading, isError } = useTeamPeople(teamId);
+  const { data: people, isLoading, isError } = useTeamPeople(teamId, range);
   const rows = useMemo(
     () => (people ?? []).map((person) => ({ ...person, by_task: withUnlabeled(person.by_task, person.spend) })),
     [people],
@@ -179,7 +188,7 @@ function TeamPeopleRows({ teamId, tasks }: { teamId: string; tasks: TaskShare[] 
   ));
 }
 
-function TeamCard({ data, shares }: { data: Insights; shares: TaskShare[] }) {
+function TeamCard({ data, shares, range }: { data: Insights; shares: TaskShare[]; range: InsightsRange }) {
   const { t } = useTranslation();
   const taskLabel = useTaskLabel();
   const [expanded, setExpanded] = useState<string | null>(null);
@@ -230,7 +239,7 @@ function TeamCard({ data, shares }: { data: Insights; shares: TaskShare[] }) {
                     <td className="pr-3 text-right tabular-nums">{spendUsd(team.spend)}</td>
                     <HeatCells byTask={team.by_task} tasks={shares} max={max} />
                   </tr>
-                  {open && <TeamPeopleRows teamId={team.team_id} tasks={shares} />}
+                  {open && <TeamPeopleRows teamId={team.team_id} tasks={shares} range={range} />}
                 </Fragment>
               );
             })}

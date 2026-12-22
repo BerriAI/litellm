@@ -4,10 +4,11 @@ import { renderWithProviders } from "../../../../tests/test-utils";
 import { getGlobalLitellmHeaderName, setGlobalLitellmHeaderName } from "@/components/networking";
 import LensPage from "./page";
 
-const { auth, workspace, insights } = vi.hoisted(() => ({
+const { auth, workspace, insights, people } = vi.hoisted(() => ({
   auth: vi.fn<() => { token: string | null; isLoading: boolean; isAuthorized: boolean }>(),
   workspace: vi.fn(),
   insights: vi.fn(),
+  people: vi.fn(),
 }));
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({ default: auth }));
 vi.mock("@/components/lens/EmbeddedLens", () => ({
@@ -18,7 +19,7 @@ vi.mock("@/components/lens/EmbeddedLens", () => ({
 }));
 vi.mock("./_components/spendInsightsApi", () => ({
   useSpendInsights: insights,
-  useTeamPeople: () => ({ data: [], isLoading: false, isError: false }),
+  useTeamPeople: people,
 }));
 
 const session = (claims: Record<string, unknown> = {}) =>
@@ -43,6 +44,7 @@ describe("Lens route", () => {
     setGlobalLitellmHeaderName("Authorization");
     auth.mockReturnValue({ token: session(), isLoading: false, isAuthorized: true });
     insights.mockReturnValue({ data: DATA, isLoading: false, isError: false });
+    people.mockReturnValue({ data: [], isLoading: false, isError: false });
   });
 
   it.each([
@@ -81,6 +83,19 @@ describe("Lens route", () => {
     expect(screen.getByRole("link", { name: "Connect GitHub to see merged PRs" })).toBeVisible();
     expect(screen.queryByText("Cost per merged PR")).not.toBeInTheDocument();
     expect(screen.queryByText("Merged PRs")).not.toBeInTheDocument();
+  });
+
+  it("loads a team's people for the same date range as the page when the team is expanded", () => {
+    const byTeam = [
+      { team_id: "team-eng", team_alias: "Engineering", spend: 1000, merged_prs: null, by_task: { code_review: 1000 } },
+    ];
+    insights.mockReturnValue({ data: { ...DATA, by_team: byTeam }, isLoading: false, isError: false });
+    renderWithProviders(<LensPage />);
+    expect(people).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Engineering" }));
+    const [[pageRange]] = insights.mock.calls;
+    expect(people).toHaveBeenCalledWith("team-eng", pageRange);
+    expect(pageRange).toEqual({ start_date: expect.any(String), end_date: expect.any(String) });
   });
 
   it("keeps Lens workspace deep links on Traces", () => {

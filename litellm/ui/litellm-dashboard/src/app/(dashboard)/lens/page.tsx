@@ -21,7 +21,7 @@ function InsightsView() {
   const [range] = useState(() => insightsWindow(new Date()));
   const { data, isLoading, isError } = useSpendInsights(range);
   if (isError) return <Notice>{t("lensSpendInsights.unavailable")}</Notice>;
-  return <SpendInsights data={data} loading={isLoading} />;
+  return <SpendInsights data={data} loading={isLoading} range={range} />;
 }
 
 function TracesView({ accessToken, headerName }: { accessToken: string; headerName: string }) {

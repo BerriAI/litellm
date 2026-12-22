@@ -60,13 +60,14 @@ export const useSpendInsights = (range: InsightsRange | null) => {
   return useQuery(options);
 };
 
-export const useTeamPeople = (teamId: string) => {
+export const useTeamPeople = (teamId: string, range: InsightsRange) => {
   const { accessToken } = useAuthorized();
   const options = {
-    queryKey: ["lensSpendInsightsPeople", teamId],
+    queryKey: ["lensSpendInsightsPeople", teamId, range],
     queryFn: () =>
       quietClient.get<TeamPerson[]>(`/lens/spend-insights/teams/${encodeURIComponent(teamId)}/people`, {
         accessToken,
+        query: { ...range },
       }),
     enabled: Boolean(accessToken),
     retry: false,
