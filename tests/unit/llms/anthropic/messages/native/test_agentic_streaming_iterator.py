@@ -312,16 +312,18 @@ def _build_hold_back_iterator(
     mock_handler: MagicMock,
     ping_interval_seconds: float = PING_INTERVAL_SECONDS,
     server_fulfilled_tool_names: frozenset = frozenset({"litellm_content_retrieve"}),
+    custom_llm_provider: str = "anthropic",
+    model: str = "claude-sonnet-4-20250514",
 ) -> AgenticAnthropicStreamingIterator:
     return AgenticAnthropicStreamingIterator(
         completion_stream=stream,
         http_handler=mock_handler,
-        model="claude-sonnet-4-20250514",
+        model=model,
         messages=[],
         anthropic_messages_provider_config=MagicMock(),
         anthropic_messages_optional_request_params={},
         logging_obj=MagicMock(),
-        custom_llm_provider="anthropic",
+        custom_llm_provider=custom_llm_provider,
         kwargs={},
         hold_back=True,
         server_fulfilled_tool_names=server_fulfilled_tool_names,
@@ -331,6 +333,45 @@ def _build_hold_back_iterator(
 
 def _compact_sse_event(event_type: str, data: dict) -> bytes:
     return f"event: {event_type}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n".encode()
+
+
+def _thinking_block(index: int, thinking: str) -> List[bytes]:
+    return [
+        _compact_sse_event(
+            "content_block_start",
+            {"type": "content_block_start", "index": index, "content_block": {"type": "thinking", "thinking": ""}},
+        ),
+        _compact_sse_event(
+            "content_block_delta",
+            {"type": "content_block_delta", "index": index, "delta": {"type": "thinking_delta", "thinking": thinking}},
+        ),
+        _compact_sse_event("content_block_stop", {"type": "content_block_stop", "index": index}),
+    ]
+
+
+def _redacted_thinking_block(index: int) -> List[bytes]:
+    return [
+        _compact_sse_event(
+            "content_block_start",
+            {
+                "type": "content_block_start",
+                "index": index,
+                "content_block": {"type": "redacted_thinking", "data": "opaque"},
+            },
+        ),
+        _compact_sse_event("content_block_stop", {"type": "content_block_stop", "index": index}),
+    ]
+
+
+def _follow_up_stream_thinking_first(*thinking_blocks: List[bytes]) -> List[bytes]:
+    follow_up = _follow_up_stream()
+    text_index = len(thinking_blocks)
+    return [
+        follow_up[0],
+        *(frame for block in thinking_blocks for frame in block),
+        *(_compact_sse_event(event, {**data, "index": text_index}) for event, data in _wire_events(follow_up[1:4])),
+        *follow_up[4:],
+    ]
 
 
 def _text_then_tool_use_stream(tool_name: str = "litellm_content_retrieve") -> List[bytes]:
@@ -1137,37 +1178,12 @@ class TestAgenticStreamingIteratorHoldBack:
 
     @pytest.mark.asyncio
     async def test_a_follow_up_never_joins_thinking_from_two_responses_into_one_message(self):
-        """Anthropic rejects the next request when its last assistant message mixes thinking from two responses."""
-
-        def thinking_block(index: int, thinking: str) -> List[bytes]:
-            return [
-                _compact_sse_event(
-                    "content_block_start",
-                    {
-                        "type": "content_block_start",
-                        "index": index,
-                        "content_block": {"type": "thinking", "thinking": ""},
-                    },
-                ),
-                _compact_sse_event(
-                    "content_block_delta",
-                    {
-                        "type": "content_block_delta",
-                        "index": index,
-                        "delta": {"type": "thinking_delta", "thinking": thinking},
-                    },
-                ),
-                _compact_sse_event("content_block_stop", {"type": "content_block_stop", "index": index}),
-            ]
-
+        """Claude rejects the next request when its last assistant message mixes thinking from two responses."""
         live = _text_then_tool_use_stream()
-        live[1:4] = thinking_block(0, "Live thinking.")
-        follow_up = _follow_up_stream()
-        follow_up[1:4] = [
-            *thinking_block(0, "Follow-up thinking."),
-            *thinking_block(1, "More follow-up thinking."),
-            *(_compact_sse_event(event, {**data, "index": 2}) for event, data in _wire_events(follow_up[1:4])),
-        ]
+        live[1:4] = _thinking_block(0, "Live thinking.")
+        follow_up = _follow_up_stream_thinking_first(
+            _thinking_block(0, "Follow-up thinking."), _redacted_thinking_block(1)
+        )
         iterator = _build_hold_back_iterator(MockAsyncStream(live), _hooks_returning(MockAsyncStream(follow_up)))
 
         events = _wire_events(await _drain_without_pings(iterator))
@@ -1180,6 +1196,37 @@ class TestAgenticStreamingIteratorHoldBack:
         assert sorted({data["index"] for event, data in events if "index" in data}) == [0, 1]
         assert [data["index"] for event, data in events if data.get("delta", {}).get("type") == "text_delta"] == [1]
         assert [data["index"] for event, data in events if event == "content_block_stop"] == [0, 1]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("custom_llm_provider", "model", "live_thinks", "expected_block_starts"),
+        [
+            ("anthropic", "claude-sonnet-4-20250514", False, [(0, "text"), (1, "thinking"), (2, "text")]),
+            ("deepseek", "deepseek-reasoner", True, [(0, "thinking"), (1, "thinking"), (2, "text")]),
+        ],
+        ids=["live-part-had-no-thinking", "target-is-not-claude"],
+    )
+    async def test_a_follow_up_keeps_its_thinking_when_no_two_responses_join_on_claude(
+        self, custom_llm_provider, model, live_thinks, expected_block_starts
+    ):
+        live = _text_then_tool_use_stream()
+        if live_thinks:
+            live[1:4] = _thinking_block(0, "Live thinking.")
+        follow_up = _follow_up_stream_thinking_first(_thinking_block(0, "Follow-up thinking."))
+        iterator = _build_hold_back_iterator(
+            MockAsyncStream(live),
+            _hooks_returning(MockAsyncStream(follow_up)),
+            custom_llm_provider=custom_llm_provider,
+            model=model,
+        )
+
+        events = _wire_events(await _drain_without_pings(iterator))
+
+        assert _block_starts(events) == expected_block_starts
+        assert "Follow-up thinking." in [
+            data["delta"]["thinking"] for event, data in events if data.get("delta", {}).get("type") == "thinking_delta"
+        ]
+        assert [data["index"] for event, data in events if event == "content_block_stop"] == [0, 1, 2]
 
     @pytest.mark.asyncio
     async def test_a_follow_up_after_a_leading_tool_use_passes_through_unchanged_without_its_message_start(self):
