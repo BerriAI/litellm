@@ -34,6 +34,7 @@ from litellm.integrations.opentelemetry import LITELLM_PROXY_REQUEST_SPAN_NAME, 
 from litellm.integrations.otel.model.destination import OtelDestination
 from litellm.integrations.otel.plumbing.context import set_request_destinations
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.types.decisions import DecisionsResponse
 from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.rerank import RerankResponse
 from litellm.types.utils import Choices, Message, ModelResponse, StandardCallbackDynamicParams
@@ -2118,3 +2119,36 @@ def test_observation_input_messages_drop_attachments_only_when_strip_base64_file
     LangfuseLLMObsOTELAttributes.set_messages(span, {"messages": _MESSAGES_WITH_ATTACHMENTS})
 
     assert json.loads(str(span.attributes["langfuse.observation.input"])) == {"messages": exported_messages}
+
+
+_DECISION_ANSWERS: Final = {"is_allowed": {"type": "noul", "noul": 0.91}}
+
+
+@pytest.mark.parametrize(
+    ("capture_message_content", "exported_output"),
+    [("span_only", _DECISION_ANSWERS), ("span_and_event", _DECISION_ANSWERS), ("event_only", None), ("no_content", None)],
+)
+def test_a_decisions_response_exports_its_token_counts_and_its_answers_only_when_span_content_is_captured(
+    capture_message_content: str, exported_output: Mapping[str, object] | None
+) -> None:
+    provider: Final = TracerProvider()
+    logger: Final = LangfuseOtelLogger(
+        config=OpenTelemetryConfig(skip_set_global=True, capture_message_content=capture_message_content),
+        callback_name="langfuse_otel",
+        tracer_provider=provider,
+    )
+    span: Final = provider.get_tracer(__name__).start_span("litellm_request")
+    response: Final = DecisionsResponse.model_validate(
+        {"answers": _DECISION_ANSWERS, "usage": {"input_tokens": 12, "output_tokens": 0}}
+    )
+
+    logger.set_attributes(span, {"call_type": "adecisions", "standard_logging_object": {"metadata": {}}}, response)
+
+    attributes: Final = dict(getattr(span, "attributes", None) or {})
+    output: Final = attributes.get("langfuse.observation.output")
+    assert (
+        json.loads(output) if isinstance(output, str) else output,
+        attributes.get(SpanAttributes.LLM_TOKEN_COUNT_PROMPT),
+        attributes.get(SpanAttributes.LLM_TOKEN_COUNT_COMPLETION),
+        attributes.get(SpanAttributes.LLM_TOKEN_COUNT_TOTAL),
+    ) == (exported_output, 12, 0, 12)

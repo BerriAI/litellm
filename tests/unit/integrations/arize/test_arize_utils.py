@@ -1738,3 +1738,29 @@ def test_arize_input_messages_drop_attachments_only_when_strip_base64_files_from
         "llm.input_messages.0.message.contents.0.message_content.text": "What does this chart show?",
         **image_contents,
     }
+
+
+@pytest.mark.parametrize(
+    ("usage", "prompt", "completion", "total"),
+    [
+        ({"input_tokens": 12, "output_tokens": 0}, 12, 0, 12),
+        ({"prompt_tokens": 0, "completion_tokens": 5}, 0, 5, 5),
+        ({"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 25}, 7, 3, 25),
+        ({"prompt_tokens": 0, "input_tokens": 9, "output_tokens": 1}, 0, 1, 1),
+    ],
+    ids=["input_output_only", "zero_prompt", "reported_total_wins", "zero_beats_alias"],
+)
+def test_usage_outputs_keep_zero_counts_and_derive_a_total_the_provider_did_not_report(
+    usage: Mapping[str, int], prompt: int, completion: int, total: int
+) -> None:
+    from litellm.integrations.arize._utils import _set_usage_outputs
+
+    span: Final = TracerProvider().get_tracer(__name__).start_span("litellm_request")
+    _set_usage_outputs(span, {"usage": usage}, SpanAttributes)
+
+    attrs: Final = dict(getattr(span, "attributes", None) or {})
+    assert (
+        attrs.get(SpanAttributes.LLM_TOKEN_COUNT_PROMPT),
+        attrs.get(SpanAttributes.LLM_TOKEN_COUNT_COMPLETION),
+        attrs.get(SpanAttributes.LLM_TOKEN_COUNT_TOTAL),
+    ) == (prompt, completion, total)

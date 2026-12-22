@@ -325,17 +325,28 @@ def _safe_get(obj: object, key: str, default: object = None) -> object:
     return getattr(obj, key, default)
 
 
+def _first_reported(usage: object, *keys: str) -> object:
+    return next((value for value in (_safe_get(usage, key) for key in keys) if value is not None), None)
+
+
 def _set_usage_outputs(span: "Span", response_obj: _SupportsGetWithDefault | None, span_attrs: type[SpanAttributes]):
     usage: Final = response_obj and response_obj.get("usage")
     if not usage:
         return
 
-    safe_set_attribute(span, span_attrs.LLM_TOKEN_COUNT_TOTAL, _safe_get(usage, "total_tokens"))
-    completion_tokens: Final = _safe_get(usage, "completion_tokens") or _safe_get(usage, "output_tokens")
-    if completion_tokens:
+    completion_tokens: Final = _first_reported(usage, "completion_tokens", "output_tokens")
+    prompt_tokens: Final = _first_reported(usage, "prompt_tokens", "input_tokens")
+    reported_total: Final = _safe_get(usage, "total_tokens")
+    safe_set_attribute(
+        span,
+        span_attrs.LLM_TOKEN_COUNT_TOTAL,
+        prompt_tokens + completion_tokens
+        if reported_total is None and isinstance(prompt_tokens, int) and isinstance(completion_tokens, int)
+        else reported_total,
+    )
+    if completion_tokens is not None:
         safe_set_attribute(span, span_attrs.LLM_TOKEN_COUNT_COMPLETION, completion_tokens)
-    prompt_tokens: Final = _safe_get(usage, "prompt_tokens") or _safe_get(usage, "input_tokens")
-    if prompt_tokens:
+    if prompt_tokens is not None:
         safe_set_attribute(span, span_attrs.LLM_TOKEN_COUNT_PROMPT, prompt_tokens)
 
     # Reasoning tokens live in `completion_tokens_details` for Chat Completions
