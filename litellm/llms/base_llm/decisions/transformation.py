@@ -667,6 +667,7 @@ class BaseDecisionsConfig(ABC):
     inlines_remote_images: bool = False
     takes_google_requests: bool = False
     openai_evidence_fields: frozenset[str] = frozenset()
+    provider_request_fields: tuple[str, ...] = ()
     confidence_optional: bool = False
     health_check_questions: Mapping[str, Mapping[str, object]] = MappingProxyType(
         {"reachable": MappingProxyType({"type": "noul", "instructions": "Is the service reachable?"})}

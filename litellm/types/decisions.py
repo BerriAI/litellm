@@ -187,8 +187,8 @@ class DecisionsRequestBody(_DecisionsRequestFields):
         DecisionsAssets | None,
         Field(
             description=(
-                "TypeSafe only. Images keyed by a reference string. Write the reference in state, instructions "
-                "or criteria where the image belongs"
+                "TypeSafe and Bivia only. Images keyed by a reference string. Write the reference in state, "
+                "instructions or criteria where the image belongs"
             )
         ),
     ] = None
@@ -204,8 +204,8 @@ class DecisionsFormRequest(_DecisionsRequestFields):
         Mapping[DecisionsAssetReference, DecisionsUploadedAsset | DecisionsAsset] | None,
         Field(
             description=(
-                "TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names "
-                "or inline. Write the reference in state, instructions or criteria where the image belongs"
+                "TypeSafe and Bivia only. Images keyed by a reference string, each sent as the multipart part its "
+                "`part` names or inline. Write the reference in state, instructions or criteria where the image belongs"
             )
         ),
     ] = None
@@ -666,6 +666,7 @@ class DecisionsIRRequest:
     drop_params: bool = False
     google_request: Mapping[str, object] | None = None
     google_route: bool = False
+    provider_fields: Mapping[str, object] = field(default_factory=lambda: _NO_EXTRA)
 
 
 @dataclass(frozen=True, slots=True)

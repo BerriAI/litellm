@@ -1403,6 +1403,54 @@ export interface paths {
         patch: operations["share_artifact_artifact__artifact_id__patch"];
         trace?: never;
     };
+    "/artifact/{artifact_id}/comments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Artifact Comments
+         * @description List threads with their messages in posting order for a signed-in reader.
+         */
+        get: operations["list_artifact_comments_artifact__artifact_id__comments_get"];
+        put?: never;
+        /**
+         * Add Artifact Comment
+         * @description Comment on the document or a Markdown passage, or reply to an existing thread.
+         */
+        post: operations["add_artifact_comment_artifact__artifact_id__comments_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/artifact/{artifact_id}/comments/{comment_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete Artifact Comment
+         * @description Delete your comment while keeping replies. Artifact editors may also remove other readers' comments.
+         */
+        delete: operations["delete_artifact_comment_artifact__artifact_id__comments__comment_id__delete"];
+        options?: never;
+        head?: never;
+        /**
+         * Resolve Artifact Comment
+         * @description Resolve or reopen a thread as a signed-in reader.
+         */
+        patch: operations["resolve_artifact_comment_artifact__artifact_id__comments__comment_id__patch"];
+        trace?: never;
+    };
     "/assemblyai/{endpoint}": {
         parameters: {
             query?: never;
@@ -11480,6 +11528,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/memory/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Memory Settings */
+        get: operations["memory_settings_memory_settings_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/milvus/{endpoint}": {
         parameters: {
             query?: never;
@@ -18576,9 +18641,9 @@ export interface paths {
          *     Question types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with
          *     `confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,
          *     `legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).
-         *     TypeSafe models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`
-         *     body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part, and each asset names
-         *     the file part holding its image in `part`. Requests that break
+         *     TypeSafe and Bivia models also take images in `assets`, each one referenced by its key in `state`. A
+         *     `multipart/form-data` body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part,
+         *     and each asset names the file part holding its image in `part`. Requests that break
          *     these rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format
          *     too, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.
          *
@@ -23206,30 +23271,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/mcp/connectors": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Hosted Connector Catalog
-         * @description List the connectors, pending submissions and setup permissions for the signed-in hosted app user.
-         */
-        get: operations["hosted_connector_catalog_v1_mcp_connectors_get"];
-        put?: never;
-        /**
-         * Setup Hosted Connector
-         * @description Submit a new connector for approval or configure a personal or shared connector as an administrator.
-         */
-        post: operations["setup_hosted_connector_v1_mcp_connectors_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/v1/mcp/discover": {
         parameters: {
             query?: never;
@@ -25036,9 +25077,9 @@ export interface paths {
          *     Question types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with
          *     `confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,
          *     `legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).
-         *     TypeSafe models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`
-         *     body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part, and each asset names
-         *     the file part holding its image in `part`. Requests that break
+         *     TypeSafe and Bivia models also take images in `assets`, each one referenced by its key in `state`. A
+         *     `multipart/form-data` body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part,
+         *     and each asset names the file part holding its image in `part`. Requests that break
          *     these rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format
          *     too, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.
          *
@@ -29903,6 +29944,14 @@ export interface components {
             updated_at: string | null;
             visibility: components["schemas"]["ArtifactVisibility"];
         };
+        /** ArtifactCommentInput */
+        ArtifactCommentInput: {
+            anchor?: components["schemas"]["CommentAnchor"] | null;
+            /** Body */
+            body: string;
+            /** Parent Id */
+            parent_id?: string | null;
+        };
         /** ArtifactDomains */
         ArtifactDomains: {
             /**
@@ -29945,12 +29994,33 @@ export interface components {
             recommend_object_storage: boolean;
             viewer_policy?: components["schemas"]["ArtifactDomains"] | null;
         };
+        /** ArtifactMessage */
+        ArtifactMessage: {
+            /** Author */
+            author: string | null;
+            /** Body */
+            body: string | null;
+            /** Can Delete */
+            can_delete: boolean;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Message Id */
+            message_id: string;
+        };
         /** ArtifactRecipient */
         ArtifactRecipient: {
             /** User Email */
             user_email: string | null;
             /** User Id */
             user_id: string;
+        };
+        /** ArtifactResolution */
+        ArtifactResolution: {
+            /** Resolved */
+            resolved: boolean;
         };
         /** ArtifactSharingUpdate */
         ArtifactSharingUpdate: {
@@ -29972,6 +30042,21 @@ export interface components {
              * @enum {string}
              */
             format: "html" | "markdown";
+        };
+        /** ArtifactThread */
+        ArtifactThread: {
+            anchor: components["schemas"]["CommentAnchor"] | null;
+            /** Messages */
+            messages: components["schemas"]["ArtifactMessage"][];
+            /** Resolved */
+            resolved: boolean;
+            /** Thread Id */
+            thread_id: string;
+        };
+        /** ArtifactThreads */
+        ArtifactThreads: {
+            /** Threads */
+            threads: components["schemas"]["ArtifactThread"][];
         };
         /**
          * ArtifactVisibility
@@ -33620,6 +33705,17 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** CommentAnchor */
+        CommentAnchor: {
+            /** Content Hash */
+            content_hash: string;
+            /** End */
+            end: number;
+            /** Quote */
+            quote: string;
+            /** Start */
+            start: number;
+        };
         /**
          * ComparisonFilter
          * @description A filter used to compare a specified attribute key to a given value using a defined comparison operation.
@@ -36108,10 +36204,20 @@ export interface components {
              */
             models?: string[] | null;
             /**
+             * Rpm Limit
+             * @description Default requests per minute limit for new users
+             */
+            rpm_limit?: number | null;
+            /**
              * Teams
              * @description Default teams for new users created
              */
             teams?: string[] | components["schemas"]["NewUserRequestTeam"][] | null;
+            /**
+             * Tpm Limit
+             * @description Default tokens per minute limit for new users
+             */
+            tpm_limit?: number | null;
             /**
              * User Role
              * @description Default role assigned to new users created
@@ -36626,6 +36732,11 @@ export interface components {
              * @constant
              */
             type?: "message";
+        };
+        /** EditMemory */
+        EditMemory: {
+            /** Content */
+            content: string;
         };
         /** EffectiveCollection */
         EffectiveCollection: {
@@ -38197,97 +38308,6 @@ export interface components {
              * @description Token for Vault token-based authentication
              */
             vault_token?: string | null;
-        };
-        /** HostedConnector */
-        HostedConnector: {
-            /** Description */
-            description: string | null;
-            /** Id */
-            id: string;
-            /** Name */
-            name: string;
-            /**
-             * State
-             * @enum {string}
-             */
-            state: "connected" | "connect" | "external" | "unavailable";
-            /** Transport */
-            transport: string;
-        };
-        /** HostedConnectorCatalog */
-        HostedConnectorCatalog: {
-            /**
-             * Action
-             * @enum {string}
-             */
-            action: "configure" | "request" | "none";
-            /** Mcps */
-            mcps: components["schemas"]["HostedConnector"][];
-            /** Pending */
-            pending: string[];
-            /** Teams */
-            teams: components["schemas"]["HostedConnectorTeam"][];
-        };
-        /** HostedConnectorReceipt */
-        HostedConnectorReceipt: {
-            /** Id */
-            id: string;
-            /**
-             * Status
-             * @enum {string}
-             */
-            status: "created" | "pending" | "sharing_failed";
-        };
-        /** HostedConnectorSetup */
-        HostedConnectorSetup: {
-            /**
-             * Action
-             * @enum {string}
-             */
-            action: "configure" | "request";
-            /**
-             * Audience
-             * @default personal
-             * @enum {string}
-             */
-            audience: "personal" | "teams" | "organization";
-            /**
-             * Provider
-             * @enum {string}
-             */
-            provider: "pylon" | "linear";
-            /**
-             * Read Only
-             * @default true
-             */
-            read_only: boolean;
-            /**
-             * Region
-             * @default us
-             * @enum {string}
-             */
-            region: "us" | "eu";
-            /**
-             * Request Id
-             * @description Use a fresh UUID for each shared account and reuse it for retries.
-             */
-            request_id?: string;
-            /**
-             * Teams
-             * @default []
-             */
-            teams: string[];
-            /** Token */
-            token?: string | null;
-        };
-        /** HostedConnectorTeam */
-        HostedConnectorTeam: {
-            /** Id */
-            id: string;
-            /** In Organization */
-            in_organization: boolean;
-            /** Name */
-            name: string;
         };
         /** Hyperparameters */
         Hyperparameters: {
@@ -40263,6 +40283,8 @@ export interface components {
             annotation_cost_per_page?: number | null;
             /** Annotation Cost Per Page Batches */
             annotation_cost_per_page_batches?: number | null;
+            /** Anthropic Auth Type */
+            anthropic_auth_type?: ("api_key" | "claude_subscription") | null;
             /** Anthropic Disable Workload Identity Federation */
             anthropic_disable_workload_identity_federation?: boolean | null;
             /** Anthropic Federation Rule Id */
@@ -43737,12 +43759,74 @@ export interface components {
             /** Key */
             key: string;
         };
+        /** MemoryFact */
+        MemoryFact: {
+            /** Can Edit */
+            can_edit: boolean;
+            /** Created At */
+            created_at?: string | null;
+            /** Created By */
+            created_by?: string | null;
+            /** Key */
+            key: string;
+            /** Memory Id */
+            memory_id: string;
+            /** Metadata */
+            metadata?: unknown | null;
+            /**
+             * Scope
+             * @enum {string}
+             */
+            scope: "personal" | "team" | "org" | "agent";
+            /** Scope Id */
+            scope_id: string;
+            /** Team Id */
+            team_id?: string | null;
+            /** Updated At */
+            updated_at?: string | null;
+            /** Updated By */
+            updated_by?: string | null;
+            /** User Id */
+            user_id?: string | null;
+            /** Value */
+            value: string;
+        };
         /** MemoryListResponse */
         MemoryListResponse: {
             /** Memories */
             memories: components["schemas"]["LiteLLM_MemoryRow"][];
             /** Total */
             total: number;
+        };
+        /** MemorySearchResponse */
+        MemorySearchResponse: {
+            /** Memories */
+            memories: components["schemas"]["MemoryFact"][];
+            /** Spaces */
+            spaces: components["schemas"]["MemorySpace"][];
+            /** Total */
+            total: number;
+        };
+        /** MemorySettings */
+        MemorySettings: {
+            /** Embedding Model */
+            embedding_model: string | null;
+            /** Enabled */
+            enabled: boolean;
+            /** S3 Vector Index */
+            s3_vector_index: string | null;
+        };
+        /** MemorySpace */
+        MemorySpace: {
+            /** Name */
+            name: string;
+            /**
+             * Scope
+             * @enum {string}
+             */
+            scope: "personal" | "team" | "org" | "agent";
+            /** Scope Id */
+            scope_id: string;
         };
         /** MemoryUpdateRequest */
         MemoryUpdateRequest: {
@@ -51326,6 +51410,15 @@ export interface components {
                 [key: string]: unknown;
             };
         };
+        /** SaveMemory */
+        SaveMemory: {
+            /** Content */
+            content: string;
+            /** Scope */
+            scope?: ("personal" | "team" | "org" | "agent") | null;
+            /** Scope Id */
+            scope_id?: string | null;
+        };
         /**
          * ScheduledJobStaggerSettings
          * @description Spreads the proxy's scheduled background jobs across a window instead of firing them
@@ -52871,10 +52964,8 @@ export interface components {
             azure_cost_service_names: string[];
             /**
              * Bedrock Cost Explorer Services
-             * @description AWS Cost Explorer SERVICE names summed as the Bedrock bill. Models sold through AWS Marketplace are billed under their own service name, so list each one LiteLLM calls
-             * @default [
-             *       "Amazon Bedrock"
-             *     ]
+             * @description Limit the Bedrock bill to these AWS Cost Explorer SERVICE names; empty sums every Bedrock service: Amazon Bedrock, Amazon Bedrock Service, and each '<model> (Amazon Bedrock Edition)' service that a third-party model is billed under
+             * @default []
              */
             bedrock_cost_explorer_services: string[];
             /**
@@ -58429,6 +58520,8 @@ export interface components {
             annotation_cost_per_page?: number | null;
             /** Annotation Cost Per Page Batches */
             annotation_cost_per_page_batches?: number | null;
+            /** Anthropic Auth Type */
+            anthropic_auth_type?: ("api_key" | "claude_subscription") | null;
             /** Anthropic Disable Workload Identity Federation */
             anthropic_disable_workload_identity_federation?: boolean | null;
             /** Anthropic Federation Rule Id */
@@ -61206,6 +61299,146 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Artifact"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_artifact_comments_artifact__artifact_id__comments_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                artifact_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ArtifactThreads"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    add_artifact_comment_artifact__artifact_id__comments_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                artifact_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ArtifactCommentInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_artifact_comment_artifact__artifact_id__comments__comment_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                artifact_id: string;
+                comment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    resolve_artifact_comment_artifact__artifact_id__comments__comment_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                artifact_id: string;
+                comment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ArtifactResolution"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: boolean;
+                    };
                 };
             };
             /** @description Validation Error */
@@ -76626,6 +76859,26 @@ export interface operations {
             };
         };
     };
+    memory_settings_memory_settings_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemorySettings"];
+                };
+            };
+        };
+    };
     milvus_proxy_route_milvus__endpoint__get: {
         parameters: {
             query?: never;
@@ -86159,7 +86412,7 @@ export interface operations {
                 "application/json": {
                     /**
                      * Assets
-                     * @description TypeSafe only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
+                     * @description TypeSafe and Bivia only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
                      */
                     assets?: {
                         [key: string]: {
@@ -86340,7 +86593,7 @@ export interface operations {
                     request: {
                         /**
                          * Assets
-                         * @description TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
+                         * @description TypeSafe and Bivia only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
                          */
                         assets?: {
                             [key: string]: {
@@ -93317,59 +93570,6 @@ export interface operations {
             };
         };
     };
-    hosted_connector_catalog_v1_mcp_connectors_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HostedConnectorCatalog"];
-                };
-            };
-        };
-    };
-    setup_hosted_connector_v1_mcp_connectors_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["HostedConnectorSetup"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HostedConnectorReceipt"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     discover_mcp_servers_v1_mcp_discover_get: {
         parameters: {
             query?: {
@@ -94531,6 +94731,10 @@ export interface operations {
                 key_prefix?: string | null;
                 /** @description Match entries whose key starts with this value or whose memory_id equals it. Takes precedence over `key_prefix` and `key` when provided. */
                 search?: string | null;
+                /** @description Search memory content. An empty query lists recent memories. */
+                query?: string | null;
+                scope?: ("personal" | "team" | "org" | "agent") | null;
+                scope_id?: string | null;
                 page?: number;
                 page_size?: number;
             };
@@ -94546,7 +94750,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["MemoryListResponse"];
+                    "application/json": components["schemas"]["MemorySearchResponse"] | components["schemas"]["MemoryListResponse"];
                 };
             };
             /** @description Validation Error */
@@ -94569,7 +94773,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["MemoryCreateRequest"];
+                "application/json": components["schemas"]["SaveMemory"] | components["schemas"]["MemoryCreateRequest"];
             };
         };
         responses: {
@@ -94579,7 +94783,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["LiteLLM_MemoryRow"];
+                    "application/json": components["schemas"]["MemoryFact"] | components["schemas"]["LiteLLM_MemoryRow"];
                 };
             };
             /** @description Validation Error */
@@ -94610,7 +94814,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["LiteLLM_MemoryRow"];
+                    "application/json": components["schemas"]["MemoryFact"] | components["schemas"]["LiteLLM_MemoryRow"];
                 };
             };
             /** @description Validation Error */
@@ -94635,7 +94839,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["MemoryUpdateRequest"];
+                "application/json": components["schemas"]["EditMemory"] | components["schemas"]["MemoryUpdateRequest"];
             };
         };
         responses: {
@@ -94645,7 +94849,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["LiteLLM_MemoryRow"];
+                    "application/json": components["schemas"]["MemoryFact"] | components["schemas"]["LiteLLM_MemoryRow"];
                 };
             };
             /** @description Validation Error */
@@ -95825,7 +96029,7 @@ export interface operations {
                 "application/json": {
                     /**
                      * Assets
-                     * @description TypeSafe only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
+                     * @description TypeSafe and Bivia only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
                      */
                     assets?: {
                         [key: string]: {
@@ -96006,7 +96210,7 @@ export interface operations {
                     request: {
                         /**
                          * Assets
-                         * @description TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
+                         * @description TypeSafe and Bivia only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
                          */
                         assets?: {
                             [key: string]: {
