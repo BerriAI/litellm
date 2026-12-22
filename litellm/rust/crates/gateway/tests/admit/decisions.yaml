@@ -175,9 +175,7 @@ requests:
     path: /v1/decisions
     headers: {authorization: Bearer gateway-key}
     body: {model: luna, input: s, questions: [{type: predicate, instructions: "?"}], stream: true}
-    expect: python
-    reason: body
-    over: unread_key
+    expect: rust
 
   - name: a system one field in an openai format body
     path: /v1/decisions

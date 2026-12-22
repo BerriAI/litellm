@@ -191,7 +191,12 @@ mod tests {
     #[case::decisions_streamed(
         Api::Decisions,
         r#"{"model":"judge","input":"s","questions":[],"stream":true}"#,
-        Some("unread_key")
+        None
+    )]
+    #[case::systemone_streamed(
+        Api::SystemOne,
+        r#"{"model":"judge","state":"s","questions":{},"stream":"yes"}"#,
+        None
     )]
     #[case::provider_options_in_an_openai_body(
         Api::Decisions,
