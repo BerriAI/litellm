@@ -32,10 +32,14 @@ from tests.integration._support.daily_activity import (
     SPEND_LOGS_TABLE,
     TEAM_SPEND,
     DailyRow,
+    SpendLogRow,
+    digest_no_key_table_holds,
     insert_daily_rows,
     key_no_key_table_holds,
     locked_table,
     seeded_row,
+    spend_logs_of_key,
+    started_at,
 )
 from tests.integration._support.database import read_rows, write_rows
 from tests.integration._support.openai_wire import answering_model_discovery, chat_reply
@@ -279,6 +283,16 @@ def test_spend_per_user_answers_while_the_spend_logs_table_is_locked(gateway: Ga
     with locked_table(SPEND_LOGS_TABLE):
         rows: Final = _reported(_spend_by_user(gateway, (team,), DAY, DAY))
     assert rows == [pytest.approx(_seeded(team, member.user, member.email, 1))]
+
+
+def test_a_key_named_only_by_a_spend_log_stays_unattributed(gateway: Gateway, scenario: Scenario) -> None:
+    team, _ = _team_with_rollup_rows(scenario, 0)
+    named_by_the_log: Final = scenario.user()
+    purged_key: Final = digest_no_key_table_holds()
+    insert_daily_rows((seeded_row(TEAM_SPEND, "team_id", team, purged_key, DAY),))
+    with spend_logs_of_key(purged_key, (SpendLogRow(started_at(0), {}, team_id=team, user=named_by_the_log),)):
+        rows: Final = _reported(_spend_by_user(gateway, (team,), DAY, DAY))
+    assert rows == [pytest.approx(_seeded(team, "", None, 1))]
 
 
 def test_spend_per_user_counts_only_the_days_inside_the_requested_range(gateway: Gateway, scenario: Scenario) -> None:
