@@ -1,241 +1,73 @@
 {
   "servers": [
     {
-      "name": "github",
-      "title": "GitHub",
-      "description": "Manage repos, issues, PRs, and workflows through natural language",
-      "icon_url": "https://cdn.simpleicons.org/github",
-      "category": "Developer Tools",
-      "registry_url": "https://registry.modelcontextprotocol.io/servers/io.github.github%2Fgithub-mcp-server",
+      "name": "google_docs",
+      "title": "Google Docs",
+      "description": "Read, search, create, and edit Google Docs with per-user OAuth",
+      "icon_url": "https://cdn.simpleicons.org/googledocs",
+      "category": "Google Workspace",
+      "deployment_mode": "remote",
+      "registry_url": null,
       "transport": "http",
-      "url": "https://api.githubcopilot.com/mcp/",
-      "env_vars": [
-        {"name": "GITHUB_PERSONAL_ACCESS_TOKEN", "description": "GitHub Personal Access Token", "secret": true}
-      ]
-    },
-    {
-      "name": "gitlab",
-      "title": "GitLab",
-      "description": "Official GitLab MCP Server for project and repository management",
-      "icon_url": "https://cdn.simpleicons.org/gitlab",
-      "category": "Developer Tools",
-      "registry_url": "https://registry.modelcontextprotocol.io/servers/com.gitlab%2Fmcp",
-      "transport": "http",
-      "url": "https://gitlab.com/api/v4/mcp",
-      "env_vars": [
-        {"name": "GITLAB_PERSONAL_ACCESS_TOKEN", "description": "GitLab Personal Access Token", "secret": true}
-      ]
-    },
-    {
-      "name": "atlassian",
-      "title": "Atlassian (Jira & Confluence)",
-      "description": "Jira issues, Confluence pages, and Atlassian product integration",
-      "icon_url": "https://cdn.simpleicons.org/atlassian",
-      "category": "Developer Tools",
-      "registry_url": "https://registry.modelcontextprotocol.io/servers/com.atlassian%2Fatlassian-mcp-server",
-      "transport": "http",
-      "url": "https://mcp.atlassian.com/v1/mcp",
+      "url": "https://docsmcp.googleapis.com/mcp/v1",
       "auth_type": "oauth2",
-      "env_vars": []
-    },
-    {
-      "name": "linear",
-      "title": "Linear",
-      "description": "Issue tracking, project management, and team workflow automation",
-      "icon_url": "https://cdn.simpleicons.org/linear",
-      "category": "Developer Tools",
-      "registry_url": "https://registry.modelcontextprotocol.io/servers/app.linear%2Flinear",
-      "transport": "http",
-      "url": "https://mcp.linear.app/mcp",
-      "auth_type": "oauth2",
-      "env_vars": []
-    },
-    {
-      "name": "sentry",
-      "title": "Sentry",
-      "description": "Error monitoring, issue tracking, and debugging for AI assistants",
-      "icon_url": "https://cdn.simpleicons.org/sentry",
-      "category": "Developer Tools",
-      "registry_url": "https://registry.modelcontextprotocol.io/servers/io.github.getsentry%2Fsentry-mcp",
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@sentry/mcp-server"],
-      "env_vars": [
-        {"name": "SENTRY_ACCESS_TOKEN", "description": "Sentry Access Token", "secret": true}
-      ]
-    },
-    {
-      "name": "slack",
-      "title": "Slack",
-      "description": "Channel management, messaging, and Slack workspace integration",
-      "icon_url": "/ui/assets/logos/slack.svg",
-      "category": "Communication",
-      "registry_url": null,
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-slack"],
-      "env_vars": [
-        {"name": "SLACK_BOT_TOKEN", "description": "Slack Bot User OAuth Token", "secret": true},
-        {"name": "SLACK_TEAM_ID", "description": "Slack Team/Workspace ID", "secret": false}
-      ]
-    },
-    {
-      "name": "discord",
-      "title": "Discord",
-      "description": "Discord server management, messaging, and bot integration",
-      "icon_url": "https://cdn.simpleicons.org/discord",
-      "category": "Communication",
-      "registry_url": null,
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-discord"],
-      "env_vars": [
-        {"name": "DISCORD_BOT_TOKEN", "description": "Discord Bot Token", "secret": true}
-      ]
-    },
-    {
-      "name": "postgresql",
-      "title": "PostgreSQL",
-      "description": "Query and manage PostgreSQL databases with read-only access",
-      "icon_url": "https://cdn.simpleicons.org/postgresql",
-      "category": "Databases",
-      "registry_url": null,
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-postgres"],
-      "env_vars": [
-        {"name": "POSTGRES_CONNECTION_STRING", "description": "PostgreSQL connection string (e.g., postgresql://user:pass@host:5432/db)", "secret": true}
-      ]
-    },
-    {
-      "name": "sqlite",
-      "title": "SQLite",
-      "description": "Query and manage SQLite databases",
-      "icon_url": "https://cdn.simpleicons.org/sqlite",
-      "category": "Databases",
-      "registry_url": null,
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-sqlite"],
-      "env_vars": [
-        {"name": "SQLITE_DB_PATH", "description": "Path to SQLite database file", "secret": false}
-      ]
-    },
-    {
-      "name": "mysql",
-      "title": "MySQL",
-      "description": "Query and manage MySQL databases",
-      "icon_url": "https://cdn.simpleicons.org/mysql",
-      "category": "Databases",
-      "registry_url": null,
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-mysql"],
-      "env_vars": [
-        {"name": "MYSQL_HOST", "description": "MySQL host", "secret": false},
-        {"name": "MYSQL_USER", "description": "MySQL username", "secret": false},
-        {"name": "MYSQL_PASSWORD", "description": "MySQL password", "secret": true},
-        {"name": "MYSQL_DATABASE", "description": "MySQL database name", "secret": false}
-      ]
-    },
-    {
-      "name": "mongodb",
-      "title": "MongoDB",
-      "description": "Query and manage MongoDB databases and collections",
-      "icon_url": "https://cdn.simpleicons.org/mongodb",
-      "category": "Databases",
-      "registry_url": null,
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-mongodb"],
-      "env_vars": [
-        {"name": "MONGODB_CONNECTION_STRING", "description": "MongoDB connection string", "secret": true}
-      ]
-    },
-    {
-      "name": "redis",
-      "title": "Redis",
-      "description": "Interact with Redis key-value stores",
-      "icon_url": "https://cdn.simpleicons.org/redis",
-      "category": "Databases",
-      "registry_url": null,
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-redis"],
-      "env_vars": [
-        {"name": "REDIS_URL", "description": "Redis connection URL (e.g., redis://localhost:6379)", "secret": true}
-      ]
-    },
-    {
-      "name": "snowflake",
-      "title": "Snowflake",
-      "description": "MCP Server for Snowflake from Snowflake Labs",
-      "icon_url": "https://cdn.simpleicons.org/snowflake",
-      "category": "Databases",
-      "registry_url": "https://registry.modelcontextprotocol.io/servers/io.github.Snowflake-Labs%2Fmcp",
-      "transport": "stdio",
-      "command": "uvx",
-      "args": ["snowflake-labs-mcp"],
-      "env_vars": [
-        {"name": "SNOWFLAKE_ACCOUNT", "description": "Snowflake account identifier (e.g., xy12345.us-east-1)", "secret": false},
-        {"name": "SNOWFLAKE_USER", "description": "Snowflake username", "secret": false},
-        {"name": "SNOWFLAKE_PASSWORD", "description": "Snowflake password", "secret": true}
-      ]
-    },
-    {
-      "name": "notion",
-      "title": "Notion",
-      "description": "Official Notion MCP server for pages and databases",
-      "icon_url": "https://cdn.simpleicons.org/notion",
-      "category": "Productivity",
-      "registry_url": "https://registry.modelcontextprotocol.io/servers/com.notion%2Fmcp",
-      "transport": "http",
-      "url": "https://mcp.notion.com/mcp",
-      "auth_type": "oauth2",
-      "env_vars": []
-    },
-    {
-      "name": "granola",
-      "title": "Granola",
-      "description": "Search meeting notes and transcripts in Granola",
-      "icon_url": "https://www.granola.ai/favicon/favicon.svg",
-      "category": "Productivity",
-      "transport": "http",
-      "url": "https://mcp.granola.ai/mcp",
-      "auth_type": "oauth2",
-      "env_vars": []
-    },
-    {
-      "name": "attio",
-      "title": "Attio",
-      "description": "Read and update CRM records, lists, notes, and tasks in Attio",
-      "icon_url": "https://attio.com/favicon.ico",
-      "category": "Productivity",
-      "transport": "http",
-      "url": "https://mcp.attio.com/mcp",
-      "auth_type": "oauth2",
-      "env_vars": []
-    },
-    {
-      "name": "pylon",
-      "title": "Pylon",
-      "description": "Search and update customer support issues, accounts, and contacts in Pylon",
-      "icon_url": "https://cdn.prod.website-files.com/6a2c6d7ab6674379553c0824/6a2c722c1b6ec8316309587e_webclip.png",
-      "category": "Productivity",
-      "transport": "http",
-      "url": "https://mcp.usepylon.com/",
-      "auth_type": "oauth2",
+      "oauth_mode": "pre_registered",
       "env_vars": []
     },
     {
       "name": "google_drive",
       "title": "Google Drive",
       "description": "Search and access files in Google Drive",
-      "icon_url": "https://cdn.simpleicons.org/googledrive",
-      "category": "Productivity",
+      "icon_url": "/ui/assets/logos/google_drive.svg",
+      "category": "Google Workspace",
+      "deployment_mode": "remote",
       "registry_url": null,
       "transport": "http",
       "url": "https://drivemcp.googleapis.com/mcp/v1",
+      "auth_type": "oauth2",
+      "oauth_mode": "pre_registered",
+      "env_vars": []
+    },
+    {
+      "name": "google_sheets",
+      "title": "Google Sheets",
+      "description": "Read, query, and update Google Sheets spreadsheets",
+      "icon_url": "https://cdn.simpleicons.org/googlesheets",
+      "category": "Google Workspace",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://sheetsmcp.googleapis.com/mcp/v1",
+      "auth_type": "oauth2",
+      "oauth_mode": "pre_registered",
+      "env_vars": []
+    },
+    {
+      "name": "google_slides",
+      "title": "Google Slides",
+      "description": "Read, create, and update Google Slides presentations",
+      "icon_url": "https://cdn.simpleicons.org/googleslides",
+      "category": "Google Workspace",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://slidesmcp.googleapis.com/mcp/v1",
+      "auth_type": "oauth2",
+      "oauth_mode": "pre_registered",
+      "env_vars": []
+    },
+    {
+      "name": "gmail",
+      "title": "Gmail",
+      "description": "Search, read, and draft emails in Gmail",
+      "icon_url": "/ui/assets/logos/gmail.svg",
+      "category": "Google Workspace",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://gmailmcp.googleapis.com/mcp/v1",
+      "auth_type": "oauth2",
+      "oauth_mode": "pre_registered",
       "env_vars": []
     },
     {
@@ -243,66 +75,843 @@
       "title": "Google Calendar",
       "description": "Manage events and calendars in Google Calendar",
       "icon_url": "https://cdn.simpleicons.org/googlecalendar",
-      "category": "Productivity",
+      "category": "Google Workspace",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://calendarmcp.googleapis.com/mcp/v1",
+      "auth_type": "oauth2",
+      "oauth_mode": "pre_registered",
+      "env_vars": []
+    },
+    {
+      "name": "github",
+      "title": "GitHub",
+      "description": "Manage repos, issues, PRs, and workflows through natural language",
+      "icon_url": "/ui/assets/logos/github.svg",
+      "category": "Code & Issues",
+      "deployment_mode": "remote",
+      "registry_url": "https://registry.modelcontextprotocol.io/servers/io.github.github%2Fgithub-mcp-server",
+      "transport": "http",
+      "url": "https://api.githubcopilot.com/mcp/",
+      "auth_type": "oauth2",
+      "oauth_mode": "pre_registered",
+      "env_vars": []
+    },
+    {
+      "name": "gitlab",
+      "title": "GitLab",
+      "description": "Official GitLab MCP Server for project and repository management",
+      "icon_url": "/ui/assets/logos/gitlab.svg",
+      "category": "Code & Issues",
+      "deployment_mode": "remote",
+      "registry_url": "https://registry.modelcontextprotocol.io/servers/com.gitlab%2Fmcp",
+      "transport": "http",
+      "url": "https://gitlab.com/api/v4/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "pre_registered",
+      "env_vars": []
+    },
+    {
+      "name": "linear",
+      "title": "Linear",
+      "description": "Issue tracking, project management, and team workflow automation",
+      "icon_url": "/ui/assets/logos/linear.svg",
+      "category": "Code & Issues",
+      "deployment_mode": "remote",
+      "registry_url": "https://registry.modelcontextprotocol.io/servers/app.linear%2Flinear",
+      "transport": "http",
+      "url": "https://mcp.linear.app/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "atlassian",
+      "title": "Atlassian (Jira & Confluence)",
+      "description": "Jira issues, Confluence pages, and Atlassian product integration",
+      "icon_url": "https://cdn.simpleicons.org/atlassian",
+      "category": "Code & Issues",
+      "deployment_mode": "remote",
+      "registry_url": "https://registry.modelcontextprotocol.io/servers/com.atlassian%2Fatlassian-mcp-server",
+      "transport": "http",
+      "url": "https://mcp.atlassian.com/v1/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "asana",
+      "title": "Asana",
+      "description": "Manage Asana projects, tasks, and team workflows",
+      "icon_url": "https://cdn.simpleicons.org/asana",
+      "category": "Code & Issues",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.asana.com/v2/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "pre_registered",
+      "env_vars": []
+    },
+    {
+      "name": "clickup",
+      "title": "ClickUp",
+      "description": "Access and update ClickUp workspace tasks, lists, and docs",
+      "icon_url": "https://cdn.simpleicons.org/clickup",
+      "category": "Code & Issues",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.clickup.com/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "monday",
+      "title": "monday.com",
+      "description": "Manage monday.com boards, items, and workspace updates",
+      "icon_url": "https://cdn.simpleicons.org/mondaydotcom",
+      "category": "Code & Issues",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.monday.com/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "circleci",
+      "title": "CircleCI",
+      "description": "Inspect build failures, flaky tests, and CI pipelines in CircleCI",
+      "icon_url": "https://cdn.simpleicons.org/circleci",
+      "category": "Code & Issues",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.circleci.com/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "buildkite",
+      "title": "Buildkite",
+      "description": "Inspect pipeline runs, job logs, and CI triage in Buildkite",
+      "icon_url": "https://cdn.simpleicons.org/buildkite",
+      "category": "Code & Issues",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.buildkite.com/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "notion",
+      "title": "Notion",
+      "description": "Official Notion MCP server for pages and databases",
+      "icon_url": "/ui/assets/logos/notion.svg",
+      "category": "Docs & Design",
+      "deployment_mode": "remote",
+      "registry_url": "https://registry.modelcontextprotocol.io/servers/com.notion%2Fmcp",
+      "transport": "http",
+      "url": "https://mcp.notion.com/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "figma",
+      "title": "Figma",
+      "description": "Access design context, variables, and FigJam diagrams in Figma",
+      "icon_url": "/ui/assets/logos/figma.svg",
+      "category": "Docs & Design",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.figma.com/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "canva",
+      "title": "Canva",
+      "description": "Search, generate, and export Canva designs",
+      "icon_url": "https://cdn.simpleicons.org/canva",
+      "category": "Docs & Design",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.canva.com/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "miro",
+      "title": "Miro",
+      "description": "Read and create Miro boards and diagrams",
+      "icon_url": "https://cdn.simpleicons.org/miro",
+      "category": "Docs & Design",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.miro.com/",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "coda",
+      "title": "Coda",
+      "description": "Read and write Coda docs, pages, and tables",
+      "icon_url": "https://cdn.simpleicons.org/coda",
+      "category": "Docs & Design",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://coda.io/apis/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "box",
+      "title": "Box",
+      "description": "Enterprise file search and Box AI document Q&A",
+      "icon_url": "https://cdn.simpleicons.org/box",
+      "category": "Docs & Design",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.box.com",
+      "auth_type": "oauth2",
+      "oauth_mode": "pre_registered",
+      "env_vars": []
+    },
+    {
+      "name": "dropbox",
+      "title": "Dropbox",
+      "description": "Search, read, and organize Dropbox files",
+      "icon_url": "https://cdn.simpleicons.org/dropbox",
+      "category": "Docs & Design",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.dropbox.com/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "pre_registered",
+      "env_vars": []
+    },
+    {
+      "name": "airtable",
+      "title": "Airtable",
+      "description": "Read and update Airtable bases, tables, and records",
+      "icon_url": "https://cdn.simpleicons.org/airtable",
+      "category": "Docs & Design",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.airtable.com/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "sentry",
+      "title": "Sentry",
+      "description": "Error monitoring, issue tracking, and debugging for AI assistants",
+      "icon_url": "/ui/assets/logos/sentry.svg",
+      "category": "Observability & On-Call",
+      "deployment_mode": "remote",
+      "registry_url": "https://registry.modelcontextprotocol.io/servers/io.github.getsentry%2Fsentry-mcp",
+      "transport": "http",
+      "url": "https://mcp.sentry.dev/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "datadog",
+      "title": "Datadog",
+      "description": "Query logs, metrics, traces, monitors, and incidents in Datadog",
+      "icon_url": "/ui/assets/logos/datadog.png",
+      "category": "Observability & On-Call",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.datadoghq.com/api/unstable/mcp-server/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "grafana",
+      "title": "Grafana Cloud",
+      "description": "Hosted Grafana Cloud MCP for dashboards, metrics, logs, and alerts",
+      "icon_url": "https://cdn.simpleicons.org/grafana",
+      "category": "Observability & On-Call",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://<stack>.grafana.net/api/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "pagerduty",
+      "title": "PagerDuty",
+      "description": "Manage incidents, services, on-call schedules, and escalations",
+      "icon_url": "https://cdn.simpleicons.org/pagerduty",
+      "category": "Observability & On-Call",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.pagerduty.com/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "honeycomb",
+      "title": "Honeycomb",
+      "description": "Distributed traces, observability queries, and SLOs in Honeycomb",
+      "icon_url": "https://cdn.simpleicons.org/honeycomb",
+      "category": "Observability & On-Call",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.honeycomb.io/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "axiom",
+      "title": "Axiom",
+      "description": "Query logs, traces, and events with APL in Axiom",
+      "icon_url": "https://cdn.simpleicons.org/axiom",
+      "category": "Observability & On-Call",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.axiom.co/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "incident_io",
+      "title": "incident.io",
+      "description": "Incident triage, alerts, timelines, and follow-ups in incident.io",
+      "icon_url": "https://incident.io/favicon.ico",
+      "category": "Observability & On-Call",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.incident.io/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "vercel",
+      "title": "Vercel",
+      "description": "Manage projects, deployments, build logs, and Vercel documentation",
+      "icon_url": "/ui/assets/logos/vercel.svg",
+      "category": "Cloud & Databases",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.vercel.com",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "supabase",
+      "title": "Supabase",
+      "description": "Manage Supabase projects, databases, and storage",
+      "icon_url": "https://cdn.simpleicons.org/supabase",
+      "category": "Cloud & Databases",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.supabase.com/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "neon",
+      "title": "Neon",
+      "description": "Manage serverless Postgres branches, SQL queries, and migrations",
+      "icon_url": "https://cdn.simpleicons.org/neon",
+      "category": "Cloud & Databases",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.neon.tech/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "cloudflare",
+      "title": "Cloudflare",
+      "description": "Manage Cloudflare Workers, KV, R2, D1, and more",
+      "icon_url": "/ui/assets/logos/cloudflare.svg",
+      "category": "Cloud & Databases",
+      "deployment_mode": "remote",
+      "registry_url": "https://registry.modelcontextprotocol.io/servers/com.cloudflare.mcp%2Fmcp",
+      "transport": "http",
+      "url": "https://bindings.mcp.cloudflare.com/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "clickhouse",
+      "title": "ClickHouse Cloud",
+      "description": "Hosted analytical SQL queries and schema exploration in ClickHouse Cloud",
+      "icon_url": "https://cdn.simpleicons.org/clickhouse",
+      "category": "Cloud & Databases",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.clickhouse.cloud/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "netlify",
+      "title": "Netlify",
+      "description": "Deploy sites, inspect build logs, and manage Netlify extensions",
+      "icon_url": "https://cdn.simpleicons.org/netlify",
+      "category": "Cloud & Databases",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://netlify-mcp.netlify.app/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "postgresql",
+      "title": "PostgreSQL",
+      "description": "Query and manage PostgreSQL databases with read-only access",
+      "icon_url": "/ui/assets/logos/postgresql.svg",
+      "category": "Cloud & Databases",
+      "deployment_mode": "self_hosted",
       "registry_url": null,
       "transport": "stdio",
       "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-google-calendar"],
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-postgres"
+      ],
       "env_vars": [
-        {"name": "GOOGLE_CLIENT_ID", "description": "Google OAuth Client ID", "secret": false},
-        {"name": "GOOGLE_CLIENT_SECRET", "description": "Google OAuth Client Secret", "secret": true}
+        {
+          "name": "POSTGRES_CONNECTION_STRING",
+          "description": "PostgreSQL connection string (e.g., postgresql://<user>:<password>@<host>:5432/<db>)",
+          "secret": true
+        }
       ]
+    },
+    {
+      "name": "mysql",
+      "title": "MySQL",
+      "description": "Query and manage MySQL databases",
+      "icon_url": "https://cdn.simpleicons.org/mysql",
+      "category": "Cloud & Databases",
+      "deployment_mode": "self_hosted",
+      "registry_url": null,
+      "transport": "stdio",
+      "command": "uvx",
+      "args": [
+        "mcp-mysql-server"
+      ],
+      "env_vars": [
+        {
+          "name": "MYSQL_HOST",
+          "description": "MySQL host",
+          "secret": false
+        },
+        {
+          "name": "MYSQL_USER",
+          "description": "MySQL username",
+          "secret": false
+        },
+        {
+          "name": "MYSQL_PASSWORD",
+          "description": "MySQL password",
+          "secret": true
+        },
+        {
+          "name": "MYSQL_DATABASE",
+          "description": "MySQL database name",
+          "secret": false
+        }
+      ]
+    },
+    {
+      "name": "mongodb",
+      "title": "MongoDB",
+      "description": "Query and manage MongoDB databases and collections",
+      "icon_url": "/ui/assets/logos/mongodb.svg",
+      "category": "Cloud & Databases",
+      "deployment_mode": "self_hosted",
+      "registry_url": null,
+      "transport": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "mongodb-mcp-server"
+      ],
+      "env_vars": [
+        {
+          "name": "MDB_MCP_CONNECTION_STRING",
+          "description": "MongoDB connection string",
+          "secret": true
+        }
+      ]
+    },
+    {
+      "name": "redis",
+      "title": "Redis",
+      "description": "Interact with Redis key-value stores",
+      "icon_url": "https://cdn.simpleicons.org/redis",
+      "category": "Cloud & Databases",
+      "deployment_mode": "self_hosted",
+      "registry_url": null,
+      "transport": "stdio",
+      "command": "uvx",
+      "args": [
+        "--from",
+        "redis-mcp-server@latest",
+        "redis-mcp-server"
+      ],
+      "env_vars": [
+        {
+          "name": "REDIS_URL",
+          "description": "Redis connection URL (e.g., redis://<host>:6379)",
+          "secret": true
+        }
+      ]
+    },
+    {
+      "name": "snowflake",
+      "title": "Snowflake",
+      "description": "MCP Server for Snowflake from Snowflake Labs",
+      "icon_url": "/ui/assets/logos/snowflake.svg",
+      "category": "Cloud & Databases",
+      "deployment_mode": "self_hosted",
+      "registry_url": "https://registry.modelcontextprotocol.io/servers/io.github.Snowflake-Labs%2Fmcp",
+      "transport": "stdio",
+      "command": "uvx",
+      "args": [
+        "snowflake-labs-mcp"
+      ],
+      "env_vars": [
+        {
+          "name": "SNOWFLAKE_ACCOUNT",
+          "description": "Snowflake account identifier (e.g., xy12345.us-east-1)",
+          "secret": false
+        },
+        {
+          "name": "SNOWFLAKE_USER",
+          "description": "Snowflake username",
+          "secret": false
+        },
+        {
+          "name": "SNOWFLAKE_PASSWORD",
+          "description": "Snowflake password",
+          "secret": true
+        }
+      ]
+    },
+    {
+      "name": "slack",
+      "title": "Slack",
+      "description": "Channel management, messaging, and Slack workspace integration",
+      "icon_url": "/ui/assets/logos/slack.svg",
+      "category": "Communication & Meetings",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.slack.com/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "pre_registered",
+      "env_vars": []
     },
     {
       "name": "microsoft_365",
       "title": "Microsoft 365 (Graph)",
-      "description": "Outlook mail and calendar, OneDrive and SharePoint files, and Teams through Microsoft Graph, with each user's own Entra ID sign-in. Self-hosted: run ms-365-mcp-server next to the proxy and point the URL at it",
+      "description": "Outlook mail and calendar, OneDrive and SharePoint files, and Teams through Microsoft Graph with per-user Entra ID sign-in",
       "icon_url": "/ui/assets/logos/microsoft_365.svg",
-      "category": "Productivity",
+      "category": "Communication & Meetings",
+      "deployment_mode": "remote",
       "registry_url": "https://registry.modelcontextprotocol.io/servers/io.github.Softeria%2Fms-365-mcp-server",
       "transport": "http",
-      "url": "http://localhost:3000/mcp",
+      "url": "https://<ms365-mcp-host>/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "pre_registered",
       "env_vars": []
     },
     {
-      "name": "obsidian",
-      "title": "Obsidian",
-      "description": "Read, search, and manage Obsidian vault notes and files",
-      "icon_url": "https://cdn.simpleicons.org/obsidian",
-      "category": "Productivity",
+      "name": "granola",
+      "title": "Granola",
+      "description": "Search meeting notes and transcripts in Granola",
+      "icon_url": "https://www.granola.ai/favicon/favicon.svg",
+      "category": "Communication & Meetings",
+      "deployment_mode": "remote",
       "registry_url": null,
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-obsidian"],
+      "transport": "http",
+      "url": "https://mcp.granola.ai/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "fireflies",
+      "title": "Fireflies",
+      "description": "Access meeting transcripts, summaries, and action items in Fireflies",
+      "icon_url": "https://fireflies.ai/favicon.ico",
+      "category": "Communication & Meetings",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://api.fireflies.ai/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "posthog",
+      "title": "PostHog",
+      "description": "Product analytics, HogQL queries, feature flags, and error tracking",
+      "icon_url": "https://cdn.simpleicons.org/posthog",
+      "category": "Analytics, CRM & Billing",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.posthog.com/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "amplitude",
+      "title": "Amplitude",
+      "description": "Explore charts, cohorts, funnels, and experiment analytics in Amplitude",
+      "icon_url": "https://cdn.simpleicons.org/amplitude",
+      "category": "Analytics, CRM & Billing",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.amplitude.com/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "mixpanel",
+      "title": "Mixpanel",
+      "description": "Query event analytics and retention reports in Mixpanel",
+      "icon_url": "/ui/assets/logos/mixpanel.svg",
+      "category": "Analytics, CRM & Billing",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.mixpanel.com/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "hubspot",
+      "title": "HubSpot",
+      "description": "Read and manage CRM contacts, companies, deals, and campaigns in HubSpot",
+      "icon_url": "/ui/assets/logos/hubspot.svg",
+      "category": "Analytics, CRM & Billing",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.hubspot.com",
+      "auth_type": "oauth2",
+      "oauth_mode": "pre_registered",
+      "env_vars": []
+    },
+    {
+      "name": "attio",
+      "title": "Attio",
+      "description": "Read and update CRM records, lists, notes, and tasks in Attio",
+      "icon_url": "https://attio.com/favicon.ico",
+      "category": "Analytics, CRM & Billing",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.attio.com/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "intercom",
+      "title": "Intercom",
+      "description": "Search and manage customer conversations, tickets, and help center articles",
+      "icon_url": "https://cdn.simpleicons.org/intercom",
+      "category": "Analytics, CRM & Billing",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.intercom.com/mcp",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "pylon",
+      "title": "Pylon",
+      "description": "Search and update customer support issues, accounts, and contacts in Pylon",
+      "icon_url": "https://cdn.prod.website-files.com/6a2c6d7ab6674379553c0824/6a2c722c1b6ec8316309587e_webclip.png",
+      "category": "Analytics, CRM & Billing",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.usepylon.com/",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "stripe",
+      "title": "Stripe",
+      "description": "Manage payments, customers, and subscriptions via Stripe",
+      "icon_url": "/ui/assets/logos/stripe.svg",
+      "category": "Analytics, CRM & Billing",
+      "deployment_mode": "remote",
+      "registry_url": "https://registry.modelcontextprotocol.io/servers/com.stripe%2Fmcp",
+      "transport": "http",
+      "url": "https://mcp.stripe.com",
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
+      "env_vars": []
+    },
+    {
+      "name": "braintrust",
+      "title": "Braintrust",
+      "description": "Inspect evals, experiments, datasets, and LLM trace logs in Braintrust",
+      "icon_url": "/ui/assets/logos/braintrust.png",
+      "category": "Analytics, CRM & Billing",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://api.braintrust.dev/mcp",
+      "auth_type": "api_key",
+      "oauth_mode": "byok",
       "env_vars": [
-        {"name": "OBSIDIAN_VAULT_PATH", "description": "Path to Obsidian vault directory", "secret": false}
+        {
+          "name": "BRAINTRUST_API_KEY",
+          "description": "Braintrust API Key",
+          "secret": true
+        }
       ]
     },
     {
-      "name": "brave_search",
-      "title": "Brave Search",
-      "description": "Web results, images, videos, and AI summaries via Brave Search API",
-      "icon_url": "https://cdn.simpleicons.org/brave",
-      "category": "Search",
-      "registry_url": "https://registry.modelcontextprotocol.io/servers/io.github.brave%2Fbrave-search-mcp-server",
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@brave/brave-search-mcp-server"],
-      "env_vars": [
-        {"name": "BRAVE_API_KEY", "description": "Brave Search API Key", "secret": true}
-      ]
+      "name": "context7",
+      "title": "Context7",
+      "description": "Up-to-date library and framework documentation for coding agents",
+      "icon_url": "https://context7.com/favicon.ico",
+      "category": "Search & Web",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.context7.com/mcp",
+      "auth_type": "none",
+      "oauth_mode": "none",
+      "env_vars": []
+    },
+    {
+      "name": "deepwiki",
+      "title": "DeepWiki",
+      "description": "AI-indexed documentation for public GitHub repositories",
+      "icon_url": "https://deepwiki.com/favicon.ico",
+      "category": "Search & Web",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.deepwiki.com/mcp",
+      "auth_type": "none",
+      "oauth_mode": "none",
+      "env_vars": []
     },
     {
       "name": "exa",
       "title": "Exa",
       "description": "Fast, intelligent web search and web crawling",
       "icon_url": "/ui/assets/logos/exa_ai.png",
-      "category": "Search",
+      "category": "Search & Web",
+      "deployment_mode": "remote",
       "registry_url": "https://registry.modelcontextprotocol.io/servers/ai.exa%2Fexa",
       "transport": "http",
       "url": "https://mcp.exa.ai/mcp",
+      "auth_type": "api_key",
+      "oauth_mode": "byok",
       "env_vars": [
-        {"name": "EXA_API_KEY", "description": "Exa API Key", "secret": true}
+        {
+          "name": "EXA_API_KEY",
+          "description": "Exa API Key",
+          "secret": true
+        }
+      ]
+    },
+    {
+      "name": "firecrawl",
+      "title": "Firecrawl",
+      "description": "Site mapping, crawling, and structured web scraping",
+      "icon_url": "https://www.firecrawl.dev/favicon.ico",
+      "category": "Search & Web",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.firecrawl.dev/v2/mcp",
+      "auth_type": "api_key",
+      "oauth_mode": "byok",
+      "env_vars": [
+        {
+          "name": "FIRECRAWL_API_KEY",
+          "description": "Firecrawl API Key",
+          "secret": true
+        }
+      ]
+    },
+    {
+      "name": "tavily",
+      "title": "Tavily",
+      "description": "AI-optimized search engine for research and retrieval",
+      "icon_url": "/ui/assets/logos/tavily.png",
+      "category": "Search & Web",
+      "deployment_mode": "remote",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.tavily.com/mcp/",
+      "auth_type": "api_key",
+      "oauth_mode": "byok",
+      "env_vars": [
+        {
+          "name": "TAVILY_API_KEY",
+          "description": "Tavily API Key",
+          "secret": true
+        }
       ]
     },
     {
@@ -310,36 +919,13 @@
       "title": "Parallel Search",
       "description": "AI-optimized web search and extraction for agents",
       "icon_url": "https://assets.parallel.ai/dark-parallel-avatar-270.png",
-      "category": "Search",
+      "category": "Search & Web",
+      "deployment_mode": "remote",
       "registry_url": null,
       "transport": "http",
       "url": "https://mcp.parallel.ai/mcp",
-      "env_vars": []
-    },
-    {
-      "name": "tavily",
-      "title": "Tavily",
-      "description": "AI-optimized search engine for research and retrieval",
-      "icon_url": "/ui/assets/logos/tavily.png",
-      "category": "Search",
-      "registry_url": null,
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-tavily"],
-      "env_vars": [
-        {"name": "TAVILY_API_KEY", "description": "Tavily API Key", "secret": true}
-      ]
-    },
-    {
-      "name": "puppeteer",
-      "title": "Puppeteer",
-      "description": "Browser automation, web scraping, and screenshot capture",
-      "icon_url": "https://cdn.simpleicons.org/puppeteer",
-      "category": "Web & Browser",
-      "registry_url": null,
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-puppeteer"],
+      "auth_type": "oauth2",
+      "oauth_mode": "dcr",
       "env_vars": []
     },
     {
@@ -347,134 +933,46 @@
       "title": "Playwright",
       "description": "Browser automation and testing with Playwright",
       "icon_url": "https://raw.githubusercontent.com/microsoft/playwright/2f6148bcd1a96ec687d55ce08645fc6315b1514e/packages/recorder/public/playwright-logo.svg",
-      "category": "Web & Browser",
+      "category": "Search & Web",
+      "deployment_mode": "self_hosted",
       "registry_url": null,
       "transport": "stdio",
       "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-playwright"],
+      "args": [
+        "-y",
+        "@playwright/mcp@latest"
+      ],
       "env_vars": []
-    },
-    {
-      "name": "browserbase",
-      "title": "Browserbase",
-      "description": "Cloud browser automation and session management",
-      "icon_url": "https://www.browserbase.com/favicon.svg",
-      "category": "Web & Browser",
-      "registry_url": null,
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-browserbase"],
-      "env_vars": [
-        {"name": "BROWSERBASE_API_KEY", "description": "Browserbase API Key", "secret": true},
-        {"name": "BROWSERBASE_PROJECT_ID", "description": "Browserbase Project ID", "secret": false}
-      ]
     },
     {
       "name": "aws",
       "title": "AWS",
       "description": "Interact with Amazon Web Services resources and APIs",
       "icon_url": "/ui/assets/logos/aws.svg",
-      "category": "Cloud",
+      "category": "Search & Web",
+      "deployment_mode": "self_hosted",
       "registry_url": null,
       "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-aws"],
+      "command": "uvx",
+      "args": [
+        "awslabs.core-mcp-server@latest"
+      ],
       "env_vars": [
-        {"name": "AWS_ACCESS_KEY_ID", "description": "AWS Access Key ID", "secret": true},
-        {"name": "AWS_SECRET_ACCESS_KEY", "description": "AWS Secret Access Key", "secret": true},
-        {"name": "AWS_REGION", "description": "AWS Region (e.g., us-east-1)", "secret": false}
-      ]
-    },
-    {
-      "name": "cloudflare",
-      "title": "Cloudflare",
-      "description": "Manage Cloudflare Workers, KV, R2, D1, and more",
-      "icon_url": "https://cdn.simpleicons.org/cloudflare",
-      "category": "Cloud",
-      "registry_url": "https://registry.modelcontextprotocol.io/servers/com.cloudflare.mcp%2Fmcp",
-      "transport": "sse",
-      "url": "https://bindings.mcp.cloudflare.com/sse",
-      "env_vars": []
-    },
-    {
-      "name": "filesystem",
-      "title": "Filesystem",
-      "description": "Read, write, and manage files and directories on disk",
-      "icon_url": "https://cdn.simpleicons.org/files",
-      "category": "System",
-      "registry_url": null,
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-filesystem"],
-      "env_vars": []
-    },
-    {
-      "name": "docker",
-      "title": "Docker",
-      "description": "Manage Docker containers, images, and networks",
-      "icon_url": "https://cdn.simpleicons.org/docker",
-      "category": "System",
-      "registry_url": null,
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-docker"],
-      "env_vars": []
-    },
-    {
-      "name": "stripe",
-      "title": "Stripe",
-      "description": "Manage payments, customers, and subscriptions via Stripe",
-      "icon_url": "https://cdn.simpleicons.org/stripe",
-      "category": "Finance",
-      "registry_url": "https://registry.modelcontextprotocol.io/servers/com.stripe%2Fmcp",
-      "transport": "http",
-      "url": "https://mcp.stripe.com",
-      "auth_type": "oauth2",
-      "env_vars": []
-    },
-    {
-      "name": "shopify",
-      "title": "Shopify",
-      "description": "Manage Shopify stores, products, orders, and customers",
-      "icon_url": "https://cdn.simpleicons.org/shopify",
-      "category": "E-Commerce",
-      "registry_url": null,
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-shopify"],
-      "env_vars": [
-        {"name": "SHOPIFY_ACCESS_TOKEN", "description": "Shopify Admin API Access Token", "secret": true},
-        {"name": "SHOPIFY_STORE_URL", "description": "Shopify Store URL (e.g., mystore.myshopify.com)", "secret": false}
-      ]
-    },
-    {
-      "name": "twilio",
-      "title": "Twilio",
-      "description": "Send SMS, make calls, and manage communication via Twilio",
-      "icon_url": "/ui/assets/logos/twilio.svg",
-      "category": "Communication",
-      "registry_url": null,
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-twilio"],
-      "env_vars": [
-        {"name": "TWILIO_ACCOUNT_SID", "description": "Twilio Account SID", "secret": false},
-        {"name": "TWILIO_AUTH_TOKEN", "description": "Twilio Auth Token", "secret": true}
-      ]
-    },
-    {
-      "name": "supabase",
-      "title": "Supabase",
-      "description": "Manage Supabase projects, databases, and storage",
-      "icon_url": "https://cdn.simpleicons.org/supabase",
-      "category": "Databases",
-      "registry_url": null,
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-supabase"],
-      "env_vars": [
-        {"name": "SUPABASE_URL", "description": "Supabase Project URL", "secret": false},
-        {"name": "SUPABASE_SERVICE_ROLE_KEY", "description": "Supabase Service Role Key", "secret": true}
+        {
+          "name": "AWS_ACCESS_KEY_ID",
+          "description": "AWS Access Key ID",
+          "secret": true
+        },
+        {
+          "name": "AWS_SECRET_ACCESS_KEY",
+          "description": "AWS Secret Access Key",
+          "secret": true
+        },
+        {
+          "name": "AWS_REGION",
+          "description": "AWS Region (e.g., us-east-1)",
+          "secret": false
+        }
       ]
     }
   ]

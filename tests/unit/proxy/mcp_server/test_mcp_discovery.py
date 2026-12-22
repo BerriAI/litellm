@@ -108,7 +108,7 @@ class TestMCPRegistryFile:
         assert entry["transport"] == "http"
         assert entry["auth_type"] == "oauth2"
 
-    def test_parallel_search_uses_anonymous_streamable_http(self, registry_path: str) -> None:
+    def test_parallel_search_uses_streamable_http_with_oauth2(self, registry_path: str) -> None:
         with open(registry_path, "r") as f:
             data: Final = json.load(f)
 
@@ -120,12 +120,13 @@ class TestMCPRegistryFile:
             "title": "Parallel Search",
             "description": "AI-optimized web search and extraction for agents",
             "icon_url": "https://assets.parallel.ai/dark-parallel-avatar-270.png",
-            "category": "Search",
+            "category": "Search & Web",
+            "deployment_mode": "remote",
             "registry_url": None,
             "transport": "http",
-            # Parallel's MCP quickstart (checked 2026-11-16) names this URL for new installs and says
-            # web_search and web_fetch need no API key https://docs.parallel.ai/integrations/mcp/quickstart
             "url": "https://mcp.parallel.ai/mcp",
+            "auth_type": "oauth2",
+            "oauth_mode": "dcr",
             "env_vars": [],
         }
 
@@ -134,19 +135,66 @@ class TestMCPRegistryFile:
         with open(registry_path, "r") as f:
             data = json.load(f)
         names = {s["name"] for s in data["servers"]}
-        expected = {"github", "slack", "postgresql", "snowflake", "atlassian", "microsoft_365"}
+        expected = {
+            "github",
+            "slack",
+            "postgresql",
+            "snowflake",
+            "atlassian",
+            "microsoft_365",
+            "google_docs",
+            "google_drive",
+            "google_sheets",
+            "google_slides",
+            "gmail",
+            "google_calendar",
+        }
         missing = expected - names
         assert not missing, f"Missing well-known servers: {missing}"
 
-    def test_microsoft_365_is_a_self_hosted_streamable_http_server(self, registry_path):
-        """The Graph server runs next to the proxy in org mode, so the entry must be streamable HTTP at /mcp."""
+    def test_microsoft_365_is_a_streamable_http_server(self, registry_path):
         with open(registry_path, "r") as f:
             data = json.load(f)
         entry: Final = next(s for s in data["servers"] if s["name"] == "microsoft_365")
         assert entry["transport"] == "http"
         assert entry["url"].endswith("/mcp")
-        assert entry["category"] == "Productivity"
+        assert entry["category"] == "Communication & Meetings"
+        assert entry["deployment_mode"] == "remote"
         assert "ms-365-mcp-server" in entry["registry_url"]
+
+    def test_no_nonexistent_anthropic_stdio_packages(self, registry_path: str) -> None:
+        with open(registry_path, "r") as f:
+            data: Final = json.load(f)
+        broken: Final = [
+            server["name"]
+            for server in data["servers"]
+            if any("@anthropic/mcp-server-" in str(arg) for arg in server.get("args", []))
+        ]
+        assert broken == [], f"Registry contains non-existent @anthropic/mcp-server-* packages: {broken}"
+
+    def test_deployment_mode_and_oauth_mode_metadata(self, registry_path: str) -> None:
+        with open(registry_path, "r") as f:
+            data: Final = json.load(f)
+        servers: Final = data["servers"]
+        valid_deployment_modes: Final = {"remote", "self_hosted"}
+        valid_oauth_modes: Final = {"dcr", "pre_registered", "byok", "none"}
+
+        for server in servers:
+            mode = server.get("deployment_mode")
+            assert mode in valid_deployment_modes, f"{server['name']} has invalid deployment_mode {mode!r}"
+            if server["transport"] == "stdio":
+                assert mode == "self_hosted", f"stdio server {server['name']} must be self_hosted"
+            else:
+                assert mode == "remote", f"HTTP/SSE server {server['name']} must be remote"
+                assert server.get("oauth_mode") in valid_oauth_modes, (
+                    f"{server['name']} has invalid oauth_mode {server.get('oauth_mode')!r}"
+                )
+
+        remote_count: Final = sum(1 for s in servers if s["deployment_mode"] == "remote")
+        self_hosted_count: Final = sum(1 for s in servers if s["deployment_mode"] == "self_hosted")
+        assert len(servers) == 62
+        assert remote_count == 55
+        assert self_hosted_count == 7
 
     def test_bundled_icons_exist(self, registry_path):
         """Icons served from the proxy's own assets must exist in the dashboard source."""
