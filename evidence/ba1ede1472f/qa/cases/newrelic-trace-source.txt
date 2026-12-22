@@ -1,0 +1,16 @@
+== base (e7a5ed113ae), OTEL_IGNORE_CONTEXT_PROPAGATION=true, caller trace 8f9c26888f52f1d074975d6482168252
+$ curl -s -D - -o /dev/null http://127.0.0.1:24190/v1/chat/completions -H "Authorization: Bearer $MK" -H 'Content-Type: application/json' -H 'traceparent: 00-8f9c26888f52f1d074975d6482168252-00f067aa0ba902b7-01' -H 'baggage: user.id=user-from-caller' -d '{"model":"gpt-nano","max_tokens":16,"messages":[{"role":"user","content":"Say ok."}]}' | grep -i -E '^(HTTP|traceresponse|x-litellm-call-id)'
+HTTP/1.1 200 OK
+x-litellm-call-id: e16c9001-6ed6-4c61-bb11-052ff703b2ca
+traceresponse: 00-8f9c26888f52f1d074975d6482168252-1b61a660376eb7e0-01
+$ tail -n 1 logs/nr_probe.jsonl   # what the success callback got, and NewRelicLogger._get_trace_context on it
+{"ts": 1797919811.5521977, "call_id": "e16c9001-6ed6-4c61-bb11-052ff703b2ca", "metadata_has_headers": true, "header_names": ["accept", "baggage", "content-length", "content-type", "host", "traceparent", "user-agent"], "headers_traceparent": "00-8f9c26888f52f1d074975d6482168252-00f067aa0ba902b7-01", "slo_trace_id": "8f9c26888f52f1d074975d6482168252", "newrelic_trace_id": "8f9c26888f52f1d074975d6482168252"}
+
+== head (ba1ede1472f), OTEL_IGNORE_CONTEXT_PROPAGATION=true, caller trace b1a22278ec33c94c1420f3822df8ebd6
+$ curl -s -D - -o /dev/null http://127.0.0.1:24191/v1/chat/completions -H "Authorization: Bearer $MK" -H 'Content-Type: application/json' -H 'traceparent: 00-b1a22278ec33c94c1420f3822df8ebd6-00f067aa0ba902b7-01' -H 'baggage: user.id=user-from-caller' -d '{"model":"gpt-nano","max_tokens":16,"messages":[{"role":"user","content":"Say ok."}]}' | grep -i -E '^(HTTP|traceresponse|x-litellm-call-id)'
+HTTP/1.1 200 OK
+x-litellm-call-id: a94aeb02-07c3-4109-a029-0c40418bb36e
+traceresponse: 00-bca71ad87ef3e7620b93dd2bcc728171-3a53bf73a308c0dc-03
+$ tail -n 1 logs/nr_probe.jsonl   # what the success callback got, and NewRelicLogger._get_trace_context on it
+{"ts": 1797919820.6119816, "call_id": "a94aeb02-07c3-4109-a029-0c40418bb36e", "metadata_has_headers": true, "header_names": ["accept", "baggage", "content-length", "content-type", "host", "traceparent", "user-agent"], "headers_traceparent": "00-b1a22278ec33c94c1420f3822df8ebd6-00f067aa0ba902b7-01", "slo_trace_id": "bca71ad87ef3e7620b93dd2bcc728171", "newrelic_trace_id": "b1a22278ec33c94c1420f3822df8ebd6"}
+
