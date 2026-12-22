@@ -347,7 +347,7 @@ class _ListedToolsEntry:
 
 _ListedToolsByCaller: TypeAlias = Mapping[str | None, _ListedToolsEntry]
 _LISTED_TOOLS_CALLERS_PER_SERVER: Final = 256
-_LISTED_TOOLS_CACHE_TTL_SECONDS: Final = 300.0
+_LISTED_TOOLS_CACHE_TTL_SECONDS: Final = 600.0
 _INITIALIZE_INSTRUCTIONS_PROBE_COOLDOWN_SECONDS: Final = 60.0
 _UNTYPED_VALUE: Final = TypeAdapter(object)
 _GUARDRAIL_NAMES: Final[TypeAdapter[tuple[str, ...] | None]] = TypeAdapter(tuple[str, ...] | None)
@@ -6894,10 +6894,26 @@ class MCPServerManager:
         now: Final = self._listed_tools_clock()
         self._prune_expired_listed_tools(now, server.server_id)
         identity: Final = self._listed_tools_identity(server, caller)
-        entry: Final = self._listed_tools_by_server_id.get(server.server_id, MappingProxyType({})).get(identity)
+        existing: Final = self._listed_tools_by_server_id.get(server.server_id)
+        if not existing:
+            return None
+        entry: Final = existing.get(identity)
         if entry is None:
             return None
-        return entry.tools.get(name)
+        tool: Final = entry.tools.get(name)
+        if tool is None:
+            return None
+        refreshed: Final = _ListedToolsEntry(
+            tools=entry.tools,
+            digest=entry.digest,
+            expires_at=now + self._listed_tools_ttl,
+        )
+        updated: Final = {
+            **{key: value for key, value in existing.items() if key != identity},
+            identity: refreshed,
+        }
+        self._listed_tools_by_server_id[server.server_id] = MappingProxyType(updated)
+        return tool
 
     def _create_prefixed_prompts(
         self, prompts: Sequence[Prompt], server: MCPServer, add_prefix: bool = True

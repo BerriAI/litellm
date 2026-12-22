@@ -9051,12 +9051,14 @@ def test_listed_tools_cache_expires_after_ttl_and_sweeps_idle_servers(monkeypatc
 
     now[0] = 129.9
     assert manager.get_listed_tool(server_a, "alpha", caller_a) == tool_a
-    assert manager.get_listed_tool(server_b, "beta", caller_b) == tool_b
-
+    # Active hit refreshes server_a's sliding TTL to 159.9; server_b is untouched and expires at 130.0.
     now[0] = 130.0
+    assert manager.get_listed_tool(server_a, "alpha", caller_a) == tool_a
+    assert server_b.server_id not in manager._listed_tools_by_server_id
+
+    now[0] = 160.0
     assert manager.get_listed_tool(server_a, "alpha", caller_a) is None
     assert server_a.server_id not in manager._listed_tools_by_server_id
-    assert server_b.server_id not in manager._listed_tools_by_server_id
 
 
 def test_listed_tools_cache_deduplicates_identical_catalogs_across_rotating_headers() -> None:
@@ -9142,7 +9144,7 @@ def test_listed_tools_cache_env_limits_disable_evict_and_validate(monkeypatch: p
     monkeypatch.setenv("LITELLM_MCP_LISTED_TOOLS_CACHE_TTL", "-5")
     monkeypatch.setenv("LITELLM_MCP_LISTED_TOOLS_MAX_CALLERS_PER_SERVER", "not-an-int")
     fallback = MCPServerManager(discovery_clock=lambda: 100.0)
-    assert fallback._listed_tools_ttl == 300.0
+    assert fallback._listed_tools_ttl == 600.0
     assert fallback._listed_tools_max_callers_per_server == 256
 
 
@@ -9169,9 +9171,40 @@ def test_listed_tools_cache_continuation_merges_pages_and_refreshes_ttl(monkeypa
     assert manager.get_listed_tool(server, "first", caller) == tool_1
     assert manager.get_listed_tool(server, "second", caller) == tool_2
 
-    now[0] = 130.0
+    now[0] = 145.0
     assert manager.get_listed_tool(server, "first", caller) is None
     assert manager.get_listed_tool(server, "second", caller) is None
+
+
+def test_listed_tools_cache_sliding_ttl_keeps_active_session_warm_and_covers_600s_cursor() -> None:
+    now = [100.0]
+    manager = MCPServerManager(discovery_clock=lambda: now[0])
+    server = MCPServer(
+        server_id="long-srv",
+        name="long_srv",
+        transport=MCPTransport.http,
+        url="https://up.example.com/mcp",
+        extra_headers=["x-tenant"],
+    )
+    caller = ListedToolsCaller(raw_headers={"x-tenant": "active-tenant"})
+    page_1 = MCPTool(name="page1", description="Page 1 tool", inputSchema={"type": "object"})
+    page_2 = MCPTool(name="page2", description="Page 2 tool", inputSchema={"type": "object"})
+
+    manager.record_listed_tools(server, [page_1], caller)
+    # Continuation arriving at 550s (< 600s cursor lifetime) merges page 1 + page 2.
+    now[0] = 650.0
+    manager.record_listed_tools(server, [page_2], caller, continuation=True)
+    assert manager.get_listed_tool(server, "page1", caller) == page_1
+    assert manager.get_listed_tool(server, "page2", caller) == page_2
+
+    # Repeated tool calls every 500s keep the active session warm past 1,500s total.
+    for step in (1150.0, 1650.0):
+        now[0] = step
+        assert manager.get_listed_tool(server, "page1", caller) == page_1
+
+    # Once idle for >= 600s, the session expires.
+    now[0] = 2250.0
+    assert manager.get_listed_tool(server, "page1", caller) is None
 
 
 @pytest.mark.asyncio
