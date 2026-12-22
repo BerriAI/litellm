@@ -452,3 +452,77 @@ async def test_progress_message_scans_are_not_recorded_as_runs_of_the_tool_call(
 
     assert relayed == ["step 1", None if withheld else "step 2", "step 3"]
     assert _logged_runs(logging_obj) == [(POST_GUARDRAIL, "post_mcp_call", "success")]
+
+
+class _OverlappingGuardrail(CustomGuardrail):
+    """Holds a progress scan open until the result scan starts, and the result scan open until
+    the progress message is relayed, so the progress scan finishes during the result scan."""
+
+    def __init__(self, *, withholds: bool) -> None:
+        super().__init__(guardrail_name=POST_GUARDRAIL, event_hook=GuardrailEventHooks.post_mcp_call, default_on=False)
+        self.withholds = withholds
+        self.result_scan_started = asyncio.Event()
+        self.progress_relayed = asyncio.Event()
+
+    @log_guardrail_information
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: Logging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        if inputs.get("texts") == ["tool output"]:
+            self.result_scan_started.set()
+            await self.progress_relayed.wait()
+            return inputs
+        await self.result_scan_started.wait()
+        if self.withholds:
+            raise GuardrailRaisedException(guardrail_name=POST_GUARDRAIL, message="progress blocked")
+        return inputs
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("post_guardrail")
+@pytest.mark.parametrize("withholds", [False, True], ids=["progress-passes", "progress-withheld"])
+@pytest.mark.parametrize("selected_by", ["key", "server"])
+async def test_a_progress_scan_that_finishes_during_the_result_scan_is_not_recorded(
+    monkeypatch: pytest.MonkeyPatch, withholds: bool, selected_by: str
+) -> None:
+    guardrail: Final = _OverlappingGuardrail(withholds=withholds)
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    logging_obj: Final = _tool_call_logger()
+    caller: Final = UserAPIKeyAuth(api_key="<API_KEY>", user_id="user-1", metadata={"guardrails": [POST_GUARDRAIL]})
+    guardrail_auth: Final = caller.model_copy() if selected_by == "key" else None
+    server_guardrails: Final = (POST_GUARDRAIL,) if selected_by == "server" else ()
+    relayed: Final[list[str | None]] = []
+
+    async def host(progress: float, total: float | None, message: str | None = None) -> None:
+        relayed.append(message)
+        guardrail.progress_relayed.set()
+
+    forward: Final = operations._guarded_progress_callback(
+        callback=host,
+        logging_obj=logging_obj,
+        original_auth=caller,
+        guardrail_auth=guardrail_auth,
+        request_data={},
+        server_guardrails=server_guardrails,
+    )
+    assert forward is not None
+    progress: Final = asyncio.create_task(forward(1, 1, "step 1"))
+    await asyncio.wait_for(
+        operations._run_post_mcp_call_guardrails(
+            result=CallToolResult(content=[TextContent(type="text", text="tool output")]),
+            litellm_logging_obj=logging_obj,
+            original_auth=caller,
+            guardrail_auth=guardrail_auth,
+            request_data={},
+            server_guardrails=server_guardrails,
+        ),
+        timeout=5,
+    )
+    await asyncio.wait_for(progress, timeout=5)
+
+    assert relayed == [None if withholds else "step 1"]
+    assert _logged_runs(logging_obj) == [(POST_GUARDRAIL, "post_mcp_call", "success")]
