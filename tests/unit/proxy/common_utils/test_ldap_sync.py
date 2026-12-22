@@ -729,6 +729,7 @@ def _disabled_alice_prisma(monkeypatch: pytest.MonkeyPatch, *extra_users: LiteLL
         ],
     )
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "premium_user", True)
     monkeypatch.setattr(litellm, "store_audit_logs", True)
     return prisma
 
