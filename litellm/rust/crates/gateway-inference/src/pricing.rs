@@ -45,6 +45,7 @@ use serde_json::{Map, Value};
 
 use crate::Error;
 use crate::base_model_billing::{BilledUnder, billed_under};
+use crate::latest_alias;
 
 const RENAMED_MODELS: [&str; 6] = [
     "gpt-35-turbo",
@@ -248,6 +249,7 @@ pub(crate) fn priced_wherever_served(
     catalog: &Catalog,
     request: &Map<String, Value>,
 ) -> bool {
+    let deployment = &*latest_alias::resolved(deployment, catalog);
     [None, Some(REGION_WITHOUT_A_ROW)]
         .into_iter()
         .all(|secret| {
