@@ -93,6 +93,7 @@ OPTIONAL_KWARGS_KEYS: Final = (
             "tpm_counts_cached_tokens",
             "use_xai_oauth",
             "chatgpt_auth_file",
+            "anthropic_auth_type",
             "github_copilot_auth_type",
             "litellm_credential_name",
             "github_copilot_host",

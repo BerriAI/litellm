@@ -263,6 +263,14 @@ def test_model_info_rejects_offset_aware_access_window_times():
         )
 
 
+@pytest.mark.parametrize("params_class", [GenericLiteLLMParams, LiteLLM_Params])
+def test_a_numeric_workspace_id_is_kept_as_a_string(params_class: type[GenericLiteLLMParams]):
+    params: Final = params_class(model="bedrock/claude_platform/claude-sonnet-4-5", workspace_id=123)
+
+    assert params.workspace_id == "123"
+    assert params.model_dump(exclude_none=True)["workspace_id"] == "123"
+
+
 def test_credential_litellm_params_declares_every_anthropic_wif_field():
     """Without these, get_deployment_credentials_with_provider round-trips litellm_params
     through a strict Pydantic dump and silently drops every WIF field before files/batches/
@@ -379,7 +387,7 @@ def test_server_owned_registry_includes_anthropic_openai_and_oauth_token_exchang
         + oauth_token_exchange_litellm_params
         + github_copilot_oauth_litellm_params
         + provider_oauth_litellm_params
-        + ("chatgpt_auth_file",)
+        + ("anthropic_auth_type", "chatgpt_auth_file")
         + chatgpt_subscription_login_litellm_params
     )
     assert set(openai_wif_litellm_params) == {

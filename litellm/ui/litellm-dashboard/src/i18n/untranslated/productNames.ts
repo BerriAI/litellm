@@ -23,6 +23,8 @@ export const productNames = {
   hashicorpVault: "Hashicorp Vault",
   agentControlPlane: "Agent Control Plane",
   openAI: "OpenAI",
+  postgreSQL: "PostgreSQL",
+  s3Vectors: "S3 Vectors",
   amazonBedrock: "Amazon Bedrock",
   azure: "Azure",
   vertexAI: "Google Vertex AI",
