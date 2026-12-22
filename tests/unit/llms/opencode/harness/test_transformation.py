@@ -1021,17 +1021,16 @@ def first_permission(turn: Mapping[str, Mapping[str, str]]) -> dict[str, object]
     return json.loads(turn["env"]["OPENCODE_CONFIG_CONTENT"])["permission"]
 
 
+def last_match(rules: Mapping[str, object], text: str) -> object:
+    return [value for pattern, value in rules.items() if fnmatchcase(text, pattern)][-1]
+
+
 def is_allowed(rules: Mapping[str, object], action: str, resource: str = "x") -> bool:
-    """Whether the last rule that matches allows it, the way opencode 2 reads them."""
-    flat: Final = [
-        (name, *rule)
-        for name, value in rules.items()
-        for rule in (value.items() if isinstance(value, dict) else [("*", value)])
-    ]
-    matching: Final = [
-        effect for name, pattern, effect in flat if fnmatchcase(action, name) and fnmatchcase(resource, pattern)
-    ]
-    return matching[-1] == "allow"
+    """Whether the last rule for the action allows the resource, the way opencode 2 reads them."""
+    rule: Final = last_match(rules, action)
+    if not isinstance(rule, dict):
+        return rule == "allow"
+    return last_match({"*": "deny", **rule}, resource) == "allow"
 
 
 @pytest.mark.parametrize(("permissions", "may_edit"), [("read-only", False), ("edit", True)])
