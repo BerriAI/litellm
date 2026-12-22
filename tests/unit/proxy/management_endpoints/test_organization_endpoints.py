@@ -1,4 +1,5 @@
 import json
+import re
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -2431,8 +2432,11 @@ class _OrgMemberTables:
         user_id: Final = where["user_id"]
         return next((user for user in self.users if user.user_id == user_id), None)
 
-    async def _users_by_email(self, where: dict[str, str]) -> list[LiteLLM_UserTable]:
-        return [user for user in self.users if user.user_email == where["user_email"]]
+    async def _users_by_email(self, where: dict[str, dict[str, str]]) -> list[LiteLLM_UserTable]:
+        condition: Final = where["user_email"]
+        assert condition["mode"] == "insensitive"
+        pattern: Final = re.sub(r"\\(.)", r"\1", condition["equals"]).lower()
+        return [user for user in self.users if (user.user_email or "").lower() == pattern]
 
     async def _create_membership(self, data: dict[str, str]) -> LiteLLM_OrganizationMembershipTable:
         now: Final = datetime(2024, 1, 1, tzinfo=timezone.utc)
@@ -2479,11 +2483,14 @@ async def test_organization_member_add_gives_each_member_their_own_budget(monkey
 
 
 @pytest.mark.asyncio
-async def test_organization_member_add_by_email_uses_the_existing_user(monkeypatch: pytest.MonkeyPatch) -> None:
-    tables: Final = _OrgMemberTables(users=(LiteLLM_UserTable(user_id="u1", user_email="known@example.com"),))
+@pytest.mark.parametrize("requested_email", ["known_user@example.com", "Known_User@Example.com"])
+async def test_organization_member_add_by_email_uses_the_existing_user(
+    monkeypatch: pytest.MonkeyPatch, requested_email: str
+) -> None:
+    tables: Final = _OrgMemberTables(users=(LiteLLM_UserTable(user_id="u1", user_email="known_user@example.com"),))
 
     response: Final = await _add_org_members(
-        monkeypatch, tables, member={"role": "internal_user", "user_email": "known@example.com"}
+        monkeypatch, tables, member={"role": "internal_user", "user_email": requested_email}
     )
 
     assert [membership.user_id for membership in response.updated_organization_memberships] == ["u1"]
@@ -2532,3 +2539,19 @@ async def test_find_member_if_email_returns_the_only_match_and_refuses_a_shared_
     with pytest.raises(HTTPException) as exc_info:
         await find_member_if_email("shared@example.com", tables)
     assert exc_info.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_find_member_if_email_prefers_the_exact_letter_case() -> None:
+    from litellm.proxy.management_endpoints.organization_endpoints import find_member_if_email
+
+    tables: Final = _OrgMemberTables(
+        users=(
+            LiteLLM_UserTable(user_id="lower", user_email="sam@example.com"),
+            LiteLLM_UserTable(user_id="upper", user_email="Sam@example.com"),
+        )
+    )
+
+    assert (await find_member_if_email("Sam@example.com", tables)).user_id == "upper"
+    with pytest.raises(HTTPException):
+        await find_member_if_email("SAM@example.com", tables)

@@ -40,6 +40,7 @@ from litellm.proxy._types import *
 from litellm.proxy.auth.auth_checks import (
     can_user_call_model,
     delete_cache_key_objects,
+    escape_ilike,
     get_jwt_key_mapping_cache_keys_for_tokens,
     get_user_object,
 )
@@ -1524,6 +1525,14 @@ async def _create_member_budget(max_budget: float | None, user_api_key_dict: Use
     return budget_id
 
 
+async def _find_users_by_email(user_email: str, prisma_client: PrismaClient) -> "Sequence[PrismaUserTable]":
+    """Users whose email matches in any letter case, or only the exact matches when there are some"""
+    users: Final = await _table(UserRepository(prisma_client)).find_many(
+        where={"user_email": {"equals": escape_ilike(user_email), "mode": "insensitive"}}
+    )
+    return [user for user in users if user.user_email == user_email] or users
+
+
 async def find_member_if_email(user_email: str, prisma_client: PrismaClient) -> LiteLLM_UserTable:
     """
     Find a member if the user_email is in LiteLLM_UserTable
@@ -1535,7 +1544,7 @@ async def find_member_if_email(user_email: str, prisma_client: PrismaClient) -> 
             "error": f"Unique user not found for user_email={user_email}. Potential duplicate OR non-existent user_email in LiteLLM_UserTable. Use 'user_id' instead."
         },
     )
-    users: Final = await _table(UserRepository(prisma_client)).find_many(where={"user_email": user_email})
+    users: Final = await _find_users_by_email(user_email, prisma_client)
     if len(users) != 1:
         raise not_unique_user_email_error
     return LiteLLM_UserTable.model_validate(users[0].model_dump())
@@ -1814,7 +1823,7 @@ async def add_member_to_organization(
             )
 
         users_with_email: Final = (
-            await _table(UserRepository(prisma_client)).find_many(where={"user_email": member.user_email})
+            await _find_users_by_email(member.user_email, prisma_client)
             if existing_user_id_row is None and member.user_email is not None
             else ()
         )
