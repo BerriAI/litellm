@@ -247,6 +247,10 @@ class InferenceProfileModels:
         except asyncio.TimeoutError:
             return None
 
+    def started_model_id(self, arn: str, lookup: Callable[[], ProfileLookup], identity: str = "") -> str | None:
+        pending: Final = self._start(_ProfileKey(arn, identity), lookup)
+        return _model_id_of(pending.result()) if pending.done() else None
+
 
 INFERENCE_PROFILE_MODELS: Final = InferenceProfileModels(
     INFERENCE_PROFILE_CACHE_SIZE,
@@ -275,6 +279,7 @@ class ApplicationProfilePricing:
     models: InferenceProfileModels
     identity: str
     rate_key: str | None
+    waits_for_lookup: bool
 
     def _control_plane_endpoint(self) -> object:
         return self.request_params.get("aws_bedrock_control_plane_endpoint") or self.litellm_params.get(
@@ -324,14 +329,23 @@ class ApplicationProfilePricing:
             return ProfileLookupFailure(repr(error))
         return profile_lookup_from_response(response)
 
+    def _started_model_id(self) -> str | None:
+        return self.rate_key or self.models.started_model_id(self.arn, self._lookup, self.identity)
+
     async def amodel_id(self) -> str | None:
+        if not self.waits_for_lookup:
+            return self._started_model_id()
         return self.rate_key or await self.models.amodel_id(self.arn, self._lookup, self.identity)
 
     def settled_model_id(self) -> str | None:
         return self.rate_key or self.models.settled_model_id(self.arn, self.identity)
 
     def price(self, logging: PricedLogging) -> None:
-        model_id: Final = self.rate_key or self.models.model_id(self.arn, self._lookup, self.identity)
+        model_id: Final = (
+            self.rate_key or self.models.model_id(self.arn, self._lookup, self.identity)
+            if self.waits_for_lookup
+            else self._started_model_id()
+        )
         if model_id is not None:
             logging.price_as_base_model(model_id)
 
@@ -364,6 +378,16 @@ def _invoked_profile_arn(model: str, invoked_model_id: object) -> re.Match[str] 
     return _APPLICATION_PROFILE_ARN.search(invoked) if isinstance(invoked, str) else None
 
 
+def waits_for_profile_lookup(stream: object, call_kwargs: Mapping[str, object]) -> bool:
+    first_output_due: Final = call_kwargs.get("stream_ttft_timeout")
+    has_first_output_deadline: Final = (
+        isinstance(first_output_due, int | float)
+        and not isinstance(first_output_due, bool)
+        and 0 < first_output_due < math.inf
+    )
+    return not (bool(stream) and has_first_output_deadline)
+
+
 def application_profile_pricing(
     model: str,
     request_params: Mapping[str, object],
@@ -371,6 +395,7 @@ def application_profile_pricing(
     api_key: str | None,
     client: HTTPHandler | AsyncHTTPHandler | None,
     models: InferenceProfileModels = INFERENCE_PROFILE_MODELS,
+    waits_for_lookup: bool = True,
 ) -> ApplicationProfilePricing | None:
     invoked_model_id: Final = request_params.get("model_id")
     match: Final = _invoked_profile_arn(model, invoked_model_id)
@@ -391,6 +416,7 @@ def application_profile_pricing(
         models=models,
         identity=_credential_identity(request_params, api_key),
         rate_key=model_rate_key or _rate_key((arn, f"bedrock/{arn}", f"bedrock/converse/{arn}")),
+        waits_for_lookup=waits_for_lookup,
     )
 
 
@@ -418,4 +444,5 @@ def request_profile_pricing(
         request,
         optional_str(request.get("api_key")),
         client if isinstance(client, HTTPHandler) else None,
+        waits_for_lookup=waits_for_profile_lookup(request.get("stream"), request),
     )

@@ -177,7 +177,10 @@ from litellm.llms.base_llm.base_model_iterator import (
     convert_model_response_to_streaming,
 )
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget, with_attribution_headers
-from litellm.llms.bedrock.chat.inference_profile_pricing import application_profile_pricing
+from litellm.llms.bedrock.chat.inference_profile_pricing import (
+    application_profile_pricing,
+    waits_for_profile_lookup,
+)
 from litellm.llms.bedrock.chat.unresolved_arn_thinking_hint import call_with_unresolved_arn_thinking_hint
 from litellm.llms.bedrock.common_utils import (
     BedrockError,
@@ -3806,7 +3809,14 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
             optional_params["aws_region_name"] = aws_bedrock_client.meta.region_name
 
     profile_pricing: Final = (
-        application_profile_pricing(model, optional_params, litellm_params, api_key, client)
+        application_profile_pricing(
+            model,
+            optional_params,
+            litellm_params,
+            api_key,
+            client,
+            waits_for_lookup=waits_for_profile_lookup(stream, _REQUEST_KWARGS_ADAPTER.validate_python(ctx.kwargs)),
+        )
         if bedrock_route in ("invoke", "converse") and not logging.has_configured_pricing()
         else None
     )

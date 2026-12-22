@@ -28,6 +28,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.litellm_logging import _get_provider_request_id
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.bedrock.chat.inference_profile_pricing import (
+    INFERENCE_PROFILE_CALL_WAIT_SECONDS,
     INFERENCE_PROFILE_LOOKUP_TIMEOUT,
     application_profile_pricing,
 )
@@ -4040,6 +4041,51 @@ def test_a_profile_lookup_that_answers_after_the_wait_but_before_bedrock_answers
     transport, lookups = _bedrock_answering_once_its_profile_lookup_settles(arn, respx_mock)
 
     cost: Final = _cost(_chat(f"bedrock/converse/{arn}", stream), transport, is_async)
+
+    assert isinstance(model_id_cost, float) and model_id_cost > 0
+    assert cost == pytest.approx(model_id_cost)
+    assert len(lookups) == 1
+
+
+def _router_stream_cost(model: str, transport: httpx.MockTransport, is_async: bool) -> object:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "deployment",
+                "litellm_params": {"model": model, "stream_ttft_timeout": INFERENCE_PROFILE_CALL_WAIT_SECONDS},
+            }
+        ],
+        num_retries=0,
+    )
+    request: Final = _chat("deployment", stream=True)
+
+    async def async_stream() -> tuple[object, list[ModelResponseStream]]:
+        response: Final = await router.acompletion(client=AsyncHTTPHandler(transport=transport), **request)
+        assert isinstance(response, CustomStreamWrapper)
+        return response, [chunk async for chunk in response]
+
+    def sync_stream() -> tuple[object, list[ModelResponseStream]]:
+        response: Final = router.completion(client=HTTPHandler(client=httpx.Client(transport=transport)), **request)
+        assert isinstance(response, CustomStreamWrapper)
+        return response, list(response)
+
+    response, chunks = asyncio.run(async_stream()) if is_async else sync_stream()
+    assert isinstance(response, CustomStreamWrapper)
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "hi"
+    return response.logging_obj.response_cost_calculator(litellm.stream_chunk_builder(chunks))
+
+
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_a_streamed_profile_call_answers_within_its_stream_ttft_timeout_while_its_lookup_is_slow_and_is_still_priced(
+    is_async: bool, respx_mock: respx.MockRouter
+) -> None:
+    arn: Final = _fresh_application_profile_arn()
+    model_id_runtime: Final = httpx.MockTransport(_bedrock_runtime(_PROFILE_MODEL))
+    model_id_cost: Final = _router_stream_cost(f"bedrock/converse/{_PROFILE_MODEL}", model_id_runtime, is_async)
+    transport, lookups = _bedrock_answering_once_its_profile_lookup_settles(arn, respx_mock)
+
+    cost: Final = _router_stream_cost(f"bedrock/converse/{arn}", transport, is_async)
 
     assert isinstance(model_id_cost, float) and model_id_cost > 0
     assert cost == pytest.approx(model_id_cost)

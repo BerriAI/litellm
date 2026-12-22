@@ -1843,7 +1843,7 @@ def _profile_pricing(request: Mapping[str, object]) -> ApplicationProfilePricing
     resolved: Final = _with_named_credential(request)
     if (
         resolved.get("mock_response") is not None
-        or _priced_by_rates(resolved)
+        or use_custom_pricing_for_model(litellm_params=resolved)
         or _configured_base_model(resolved) is not None
     ):
         return None

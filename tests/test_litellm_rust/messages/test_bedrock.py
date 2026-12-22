@@ -12,6 +12,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, 
 from contextlib import AbstractContextManager
 from dataclasses import replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final, cast  # noqa: TID251  # narrows the untyped Messages entries to their call shape
 from urllib.parse import quote
 
@@ -689,11 +690,19 @@ def _named(values: Mapping[str, object]) -> list[CredentialItem]:
 
 
 async def _answer_through_router(
-    server: RecordingServer, stream: bool, asked: Mapping[str, object], **litellm_params: object
+    server: RecordingServer,
+    stream: bool,
+    asked: Mapping[str, object],
+    model_info: Mapping[str, object] = MappingProxyType({}),
+    **litellm_params: object,
 ) -> None:
     router: Final = litellm.Router(
         model_list=[
-            {"model_name": "profile", "litellm_params": {"api_base": server.base_url, **AWS, **litellm_params}}
+            {
+                "model_name": "profile",
+                "litellm_params": {"api_base": server.base_url, **AWS, **litellm_params},
+                "model_info": dict(model_info),
+            }
         ]
     )
     response: Final = await router.aanthropic_messages(
@@ -735,6 +744,41 @@ async def test_bedrock_invoke_profile_arn_with_a_model_id_costs_what_that_model_
     assert by_model_id_cost > 0
     assert math.isclose(by_arn_cost, by_model_id_cost)
     assert_served_natively(server, count=2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", (False, True), ids=("invoke", "stream"))
+async def test_bedrock_invoke_profile_arn_on_a_deployment_with_a_pricing_provider_costs_what_its_model_costs(
+    server: RecordingServer, stream: bool
+) -> None:
+    server.default_response = _answered(stream)
+    arn: Final = _fresh_profile_arn()
+    billing: Final = _Billing()
+    priced_by: Final = {"pricing_provider": "bedrock"}
+
+    with (
+        recording_service() as control_plane,
+        rebound(litellm, "callbacks", [billing]),
+        _lookups_wait_for_their_release(),
+    ):
+        control_plane.expected_requests = None
+        control_plane.default_response = _profile_running(_PROFILE_MODEL)
+        by_arn: Final = {
+            "model": f"bedrock/invoke/anthropic/{arn}",
+            "aws_bedrock_control_plane_endpoint": control_plane.base_url,
+        }
+        await _answer_through_router(server, stream, {}, priced_by, **by_arn)
+        await _answer_through_router(server, stream, {}, priced_by, **by_arn)
+        await _answer(server, stream, model=f"bedrock/invoke/{_PROFILE_MODEL}")
+        await billing.wait_for(3)
+        lookups: Final = [sent.path for sent in control_plane.requests]
+
+    first, again, by_model_id = (float(str(billed["response_cost"])) for billed in billing.billed)
+    assert by_model_id > 0
+    assert math.isclose(first, by_model_id)
+    assert math.isclose(again, by_model_id)
+    assert lookups == [f"/inference-profiles/{quote(arn, safe='')}"]
+    assert_served_natively(server, count=3)
 
 
 async def _ask(
