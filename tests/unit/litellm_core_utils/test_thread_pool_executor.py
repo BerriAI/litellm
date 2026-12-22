@@ -45,6 +45,15 @@ def test_submit_drops_tasks_when_backlog_is_full():
         pool.shutdown(wait=True)
 
 
+def test_a_task_submitted_after_shutdown_runs_in_the_submitting_thread():
+    pool: Final = BoundedLoggingThreadPoolExecutor(max_workers=1, max_pending_tasks=1)
+    pool.shutdown(wait=True)
+
+    ran_in: Final = tuple(pool.submit(threading.get_ident).result(timeout=10) for _ in range(2))
+
+    assert ran_in == (threading.get_ident(),) * 2
+
+
 def test_submit_releases_slots_after_completion():
     pool: Final = BoundedLoggingThreadPoolExecutor(max_workers=1, max_pending_tasks=1)
 

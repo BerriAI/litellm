@@ -3,7 +3,8 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Final, ParamSpec, TypeVar
+from functools import partial
+from typing import Final, Generic, ParamSpec, TypeVar
 
 from litellm._logging import verbose_logger
 from litellm.constants import (
@@ -18,6 +19,26 @@ _P = ParamSpec("_P")
 _T = TypeVar("_T")
 
 
+class _RunsOnce(Generic[_T]):
+    """A task that only its first caller runs.
+
+    ThreadPoolExecutor.submit can raise after it queued the task, so a worker and the
+    thread that submitted it can both reach it.
+    """
+
+    def __init__(self, call: Callable[[], _T]) -> None:
+        self._call: Final = call
+        self._not_yet_claimed: Final = threading.Lock()
+
+    def claim(self) -> bool:
+        return self._not_yet_claimed.acquire(blocking=False)
+
+    def __call__(self) -> _T:
+        if not self.claim():
+            raise RuntimeError("the task already ran in the thread that submitted it")
+        return self._call()
+
+
 class BoundedLoggingThreadPoolExecutor(ThreadPoolExecutor):
     """ThreadPoolExecutor with a cap on queued-plus-running tasks.
 
@@ -26,6 +47,10 @@ class BoundedLoggingThreadPoolExecutor(ThreadPoolExecutor):
     burst of sync callbacks slower than request arrival grows memory without
     bound. Logging is best-effort: once the cap is reached, new submissions
     are dropped with a rate-limited warning instead of queueing forever.
+
+    Once the executor has stopped taking work, which happens while the
+    interpreter is exiting, a task runs in the thread that submitted it. A call
+    that finishes in a background thread after that still logs its outcome.
     """
 
     def __init__(
@@ -50,8 +75,18 @@ class BoundedLoggingThreadPoolExecutor(ThreadPoolExecutor):
             dropped_future: Final[Future[_T]] = Future()
             dropped_future.cancel()
             return dropped_future
+        call: Final = partial(fn, *args, **kwargs)
+        task: Final = _RunsOnce(call)
         try:
-            future: Final = super().submit(fn, *args, **kwargs)
+            future: Final = super().submit(task)
+        except RuntimeError:
+            self._pending_slots.release()
+            ran_here: Final[Future[_T]] = Future()
+            if task.claim():
+                ran_here.set_result(call())
+            else:
+                ran_here.cancel()
+            return ran_here
         except BaseException:
             self._pending_slots.release()
             raise

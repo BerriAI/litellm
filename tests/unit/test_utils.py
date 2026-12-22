@@ -14044,8 +14044,10 @@ def test_remove_strict_from_schema_keeps_a_schema_named_strict_and_drops_the_key
     }
 
 
+@pytest.mark.parametrize("streaming", [{}, {"stream": True, "complete_response": True}], ids=["plain", "streamed"])
 def test_a_call_that_finishes_after_the_logging_executor_stopped_still_logs_its_success(
     monkeypatch: pytest.MonkeyPatch,
+    streaming: dict[str, bool],
 ) -> None:
     class Outcomes(CustomLogger):
         def __init__(self) -> None:
@@ -14062,6 +14064,7 @@ def test_a_call_that_finishes_after_the_logging_executor_stopped_still_logs_its_
     stopped_executor: Final = BoundedLoggingThreadPoolExecutor(max_workers=1, max_pending_tasks=1)
     stopped_executor.shutdown()
     monkeypatch.setattr(litellm.utils, "executor", stopped_executor)
+    monkeypatch.setattr(litellm.litellm_core_utils.streaming_handler, "executor", stopped_executor)
     monkeypatch.setattr(litellm, "callbacks", [outcomes])
 
     response: Final = cast(
@@ -14070,6 +14073,7 @@ def test_a_call_that_finishes_after_the_logging_executor_stopped_still_logs_its_
             model="openai/some-model",
             messages=[{"role": "user", "content": "hi"}],
             mock_response="hello",
+            **streaming,
         ),
     )
 
