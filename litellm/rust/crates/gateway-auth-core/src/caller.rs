@@ -128,6 +128,7 @@ impl<R: Rows> TryFrom<Identity<R>> for Caller<R> {
             Identity::Key(KeyIdentity::VirtualKey(context)) => {
                 let KeyContext {
                     key,
+                    owner_id: _,
                     affiliation,
                     end_user,
                 } = *context;
@@ -143,6 +144,7 @@ impl<R: Rows> TryFrom<Identity<R>> for Caller<R> {
             Identity::MappedJwtKey(mapped, context) => {
                 let KeyContext {
                     key,
+                    owner_id: _,
                     affiliation,
                     end_user,
                 } = *context;
@@ -292,6 +294,7 @@ mod tests {
     fn key(record: KeyRecord) -> Box<KeyContext<Stored>> {
         Box::new(KeyContext {
             key: record,
+            owner_id: None,
             affiliation: Affiliation::nobody(),
             end_user: "end-user".to_owned(),
         })

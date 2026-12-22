@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Final
 
 from typing_extensions import assert_never
@@ -85,6 +85,10 @@ def _owned_as(key: UserAPIKeyAuth, owner_id: str | None) -> UserAPIKeyAuth:
     if owner_id is None or owner_id == key.user_id:
         return key
     return key.model_copy(update={"user_id": owner_id, "original_user_id": key.user_id})
+
+
+def owned_as_mapped_user(key: UserAPIKeyAuth, mapped_user_id: Callable[[str], str]) -> UserAPIKeyAuth:
+    return key if key.user_id is None else _owned_as(key, mapped_user_id(key.user_id))
 
 
 async def project(outcome: RustAuthOutcome, host: PythonAuthHost) -> UserAPIKeyAuth:

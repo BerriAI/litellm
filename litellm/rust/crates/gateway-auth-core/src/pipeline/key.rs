@@ -568,6 +568,7 @@ mod tests {
             context(run(&host, "sk-1", "/chat/completions", &settings).await),
             KeyContext {
                 key: "db+prepared".to_owned(),
+                owner_id: Some("u".to_owned()),
                 affiliation: Affiliation {
                     holder: Holder::Member {
                         user: Named::Stored("owner u".to_owned()),
@@ -628,9 +629,14 @@ mod tests {
         };
         let context = context(run(&host, "sk-1", "/chat/completions", &settings).await);
         assert_eq!(
-            (context.key.as_str(), context.affiliation.holder),
+            (
+                context.key.as_str(),
+                context.owner_id.as_deref(),
+                context.affiliation.holder
+            ),
             (
                 "db+prepared",
+                Some(owner),
                 Holder::Member {
                     user: Named::Stored(format!("owner {owner}")),
                     team: Team::Row("team t".to_owned()),

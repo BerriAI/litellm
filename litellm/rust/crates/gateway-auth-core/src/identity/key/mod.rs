@@ -29,6 +29,8 @@ pub struct KeyTeam<T> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct KeyContext<R: Rows> {
     pub key: R::Key,
+    /// The id the key's owner was read as: its `user_id` without its `strip_user_id_affixes` affix.
+    pub owner_id: Option<String>,
     pub affiliation: Affiliation<R>,
     pub end_user: R::EndUser,
 }
@@ -84,11 +86,11 @@ pub(crate) async fn resolve_principal<H: AuthHost>(
     } else {
         None
     };
-    let membership = match (&owner, &team, owner_id, &key.record.team_id) {
+    let membership = match (&owner, &team, owner_id.as_deref(), &key.record.team_id) {
         (Some(_), Some(team::Read::Stored(_)), Some(user_id), Some(team_id))
             if H::READ_KEY_AFFILIATIONS =>
         {
-            Box::pin(host.load_team_membership(&user_id, team_id, AffiliationRead::Key)).await?
+            Box::pin(host.load_team_membership(user_id, team_id, AffiliationRead::Key)).await?
         }
         _ => None,
     };
@@ -99,6 +101,7 @@ pub(crate) async fn resolve_principal<H: AuthHost>(
     let project = project::read(host, &key.record).await?;
     Ok(KeyPrincipal {
         key,
+        owner_id,
         affiliation: Affiliation {
             holder: Holder::new(owner, team.map(|team| (team, membership))),
             org,
@@ -111,6 +114,7 @@ pub(crate) async fn resolve_principal<H: AuthHost>(
 /// A virtual key with everything read about who holds it, which admission checks next.
 pub(crate) struct KeyPrincipal<R: Rows> {
     pub(crate) key: Keyed<R::Key>,
+    pub(crate) owner_id: Option<String>,
     pub(crate) affiliation: Affiliation<R>,
     pub(crate) end_user: R::EndUser,
 }
@@ -119,6 +123,7 @@ impl<R: Rows> From<KeyPrincipal<R>> for KeyContext<R> {
     fn from(principal: KeyPrincipal<R>) -> Self {
         Self {
             key: principal.key.row,
+            owner_id: principal.owner_id,
             affiliation: principal.affiliation,
             end_user: principal.end_user,
         }

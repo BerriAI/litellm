@@ -590,15 +590,6 @@ impl KeyContextView {
     }
 }
 
-/// The id of the user `owner` names: a stored row's `user_id`, else the id it was read under.
-fn owner_id(py: Python<'_>, owner: Option<&core::Named<PyRow>>) -> PyResult<Option<String>> {
-    match owner {
-        None => Ok(None),
-        Some(core::Named::Unstored(user_id)) => Ok(Some(user_id.clone())),
-        Some(core::Named::Stored(row)) => row.object(py).bind(py).getattr("user_id")?.extract(),
-    }
-}
-
 impl KeyContextView {
     fn new(py: Python<'_>, context: &KeyContext<PyRows>) -> PyResult<Py<Self>> {
         let affiliation = &context.affiliation;
@@ -617,7 +608,7 @@ impl KeyContextView {
                 key: row(py, &context.key),
                 end_user: row(py, &context.end_user),
                 owner: stored_row(py, affiliation.holder.user()),
-                owner_id: owner_id(py, affiliation.holder.user())?,
+                owner_id: context.owner_id.clone(),
                 team: team.into_pyobject(py)?.into_any().unbind(),
                 project: stored_row(py, affiliation.project.as_ref()),
             },

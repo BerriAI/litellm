@@ -1070,20 +1070,61 @@ async def test_a_key_owned_by_an_affixed_user_id_is_budgeted_and_charged_as_the_
 
 
 @pytest.mark.parametrize(
+    "general_settings",
+    [{"strip_user_id_affixes": [{"suffix": "_example"}]}, {}],
+    ids=["rule_set", "rule_unset"],
+)
+@pytest.mark.asyncio
+async def test_a_key_stays_charged_to_its_owner_when_the_owner_id_reads_back_another_users_row(
+    monkeypatch: pytest.MonkeyPatch,
+    general_settings: dict[str, object],
+) -> None:
+    from litellm.proxy import proxy_server
+
+    key: Final = "sk-owner-read-as-email-row"
+    cache: Final = UserApiKeyCache()
+    cache.set_cache(
+        key=AuthObject.virtual_key(hash_token(key)),
+        value=UserAPIKeyAuth(token=hash_token(key), last_refreshed_at=time.time(), user_id="s0"),
+    )
+    cache.set_cache(
+        key=AuthObject.user("s0"),
+        value=LiteLLM_UserTable(user_id="r0", spend=0, max_budget=10, user_email="e0@example.com"),
+    )
+    install_rust_auth_stores(monkeypatch)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(proxy_server, "prisma_client", _NoMembershipRowPrisma())
+    monkeypatch.setattr(proxy_server, "general_settings", general_settings)
+    request: Final = StarletteRequest(
+        scope={"type": "http", "method": "POST", "path": "/chat/completions", "headers": []}
+    )
+
+    outcome: Final = await _key_auth_outcome(request, f"Bearer {key}")
+
+    assert not isinstance(outcome, ProxyException)
+    assert (outcome.user_id, outcome.original_user_id) == ("s0", None)
+
+
+@pytest.mark.parametrize(
     ("owner", "general_settings", "expected"),
     [
-        ("a1_example", {"strip_user_id_affixes": [{"suffix": "_example"}]}, ProxyErrorTypes.budget_exceeded),
-        ("a1", {"strip_user_id_affixes": [{"suffix": "_example"}]}, ProxyErrorTypes.budget_exceeded),
-        ("a1_example", {}, "a1_example"),
+        (
+            "a1_example",
+            {"strip_user_id_affixes": [{"suffix": "_example"}]},
+            (ProxyErrorTypes.budget_exceeded, ("a1", "a1_example")),
+        ),
+        ("a1", {"strip_user_id_affixes": [{"suffix": "_example"}]}, (ProxyErrorTypes.budget_exceeded, ("a1", None))),
+        ("a1_example", {}, ("a1_example", None)),
     ],
     ids=["rule_set_affixed_owner", "rule_set_mapped_owner", "rule_unset_affixed_owner"],
 )
 @pytest.mark.asyncio
-async def test_a_key_owned_by_an_affixed_user_id_is_held_to_the_mapped_users_per_model_budget(
+async def test_a_key_owned_by_an_affixed_user_id_is_held_to_the_mapped_users_per_model_budget_and_refused_as_them(
     monkeypatch: pytest.MonkeyPatch,
     owner: str,
     general_settings: dict[str, object],
-    expected: ProxyErrorTypes | str,
+    expected: tuple[ProxyErrorTypes | str, tuple[str | None, str | None] | None],
 ) -> None:
     from litellm.caching.dual_cache import DualCache
     from litellm.proxy import proxy_server
@@ -1123,6 +1164,8 @@ async def test_a_key_owned_by_an_affixed_user_id_is_held_to_the_mapped_users_per
         "user_id_affixes",
         RustUserIdAffixes([{"suffix": "_example"}]) if general_settings else None,
     )
+    failure_hook: Final = AsyncMock(return_value=None)
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_call_failure_hook", failure_hook)
     body: Final = json.dumps({"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]}).encode()
 
     async def receive() -> Message:
@@ -1140,7 +1183,56 @@ async def test_a_key_owned_by_an_affixed_user_id_is_held_to_the_mapped_users_per
 
     outcome: Final = await _key_auth_outcome(request, f"Bearer {key}")
 
-    assert (outcome.type if isinstance(outcome, ProxyException) else outcome.user_id) == expected
+    refused_as: Final = (
+        None if failure_hook.await_args is None else failure_hook.await_args.kwargs["user_api_key_dict"]
+    )
+    assert (
+        outcome.type if isinstance(outcome, ProxyException) else outcome.user_id,
+        None if refused_as is None else (refused_as.user_id, refused_as.original_user_id),
+    ) == expected
+
+
+@pytest.mark.parametrize(
+    ("general_settings", "expected"),
+    [({"strip_user_id_affixes": [{"suffix": "_example"}]}, ("a1", "a1_example")), ({}, ("a1_example", None))],
+    ids=["rule_set", "rule_unset"],
+)
+@pytest.mark.asyncio
+async def test_a_blocked_key_owned_by_an_affixed_user_id_is_refused_as_the_user_the_rule_maps_it_to(
+    monkeypatch: pytest.MonkeyPatch,
+    general_settings: dict[str, object],
+    expected: tuple[str, str | None],
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.rust_bridge._rust import RustUserIdAffixes
+
+    key: Final = "sk-blocked-affixed-owner"
+    cache: Final = UserApiKeyCache()
+    cache.set_cache(
+        key=AuthObject.virtual_key(hash_token(key)),
+        value=UserAPIKeyAuth(token=hash_token(key), last_refreshed_at=time.time(), user_id="a1_example", blocked=True),
+    )
+    install_rust_auth_stores(monkeypatch)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(proxy_server, "prisma_client", _NoMembershipRowPrisma())
+    monkeypatch.setattr(proxy_server, "general_settings", general_settings)
+    monkeypatch.setattr(
+        proxy_server.proxy_config,
+        "user_id_affixes",
+        RustUserIdAffixes([{"suffix": "_example"}]) if general_settings else None,
+    )
+    failure_hook: Final = AsyncMock(return_value=None)
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_call_failure_hook", failure_hook)
+    request: Final = StarletteRequest(
+        scope={"type": "http", "method": "POST", "path": "/chat/completions", "headers": []}
+    )
+
+    outcome: Final = await _key_auth_outcome(request, f"Bearer {key}")
+
+    assert isinstance(outcome, ProxyException) and failure_hook.await_args is not None
+    refused_as: Final = failure_hook.await_args.kwargs["user_api_key_dict"]
+    assert (refused_as.user_id, refused_as.original_user_id) == expected
 
 
 @pytest.mark.asyncio
