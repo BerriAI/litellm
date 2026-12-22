@@ -167,7 +167,14 @@ from litellm.llms.anthropic.messages.utils import MessagesKeyHashStamp, messages
 from litellm.llms.custom_httpx.stream_close import SupportsAclose, SupportsClose, aclose_if_supported
 from litellm.llms.openai.common_utils import NON_IDEMPOTENT_CREATES, CreatedResource, create_may_already_exist
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
-from litellm.proxy._types import LiteLLMRoutes, LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import (
+    LiteLLMRoutes,
+    LitellmUserRoles,
+    ProxyErrorTypes,
+    ProxyException,
+    UserAPIKeyAuth,
+    openai_error_body_code,
+)
 from litellm.proxy.anthropic_endpoints.answered_status import is_provider_overload, with_openai_overload_status
 from litellm.proxy.auth.auth_checks import (
     can_key_call_resolved_model,
@@ -2012,7 +2019,7 @@ def sse_error_payload(exc: BaseException) -> tuple[int, Mapping[str, object]]:
         "message": message,
         "type": openai_error_type(exc, error_status),
         "param": openai_error_param(exc) or detail_error_param(raw_detail),
-        "code": str(error_status),
+        "code": openai_error_body_code(getattr(exc, "code", None), str(error_status)),
     }
     if not merged_fields:
         return error_status, error_obj
