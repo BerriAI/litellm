@@ -1,7 +1,10 @@
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
+import respx
 
+import litellm
 from litellm.cost.image.providers.bedrock import cost_calculator
 from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.llms.bedrock.image_generation.amazon_stability1_transformation import (
@@ -243,6 +246,35 @@ def test_cost_calculator_basic():
 
     assert isinstance(cost, float)
     assert cost > 0
+
+
+@pytest.mark.parametrize("model", ["stability.sd3-5-large-v1:0", "amazon.titan-image-generator-v2:0"])
+@pytest.mark.parametrize("price", [0.5, 0.0])
+async def test_deployment_price_per_image_overrides_the_published_price(
+    model: str, price: float, aws_test_credentials: None, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": "image",
+                "litellm_params": {
+                    "model": f"bedrock/{model}",
+                    "aws_region_name": "us-west-2",
+                    "output_cost_per_image": price,
+                },
+            }
+        ]
+    )
+
+    with respx.mock as upstream:
+        upstream.post(url__regex=r".*/invoke$").mock(
+            return_value=httpx.Response(200, json={"images": ["aGk=", "aGk="], "finish_reasons": [None, None]})
+        )
+        response = await router.aimage_generation(model="image", prompt="a lighthouse")
+
+    assert len(response.data) == 2
+    assert response._hidden_params["response_cost"] == pytest.approx(2 * price)
 
 
 def test_bedrock_image_gen_with_aws_region_name(aws_test_credentials):

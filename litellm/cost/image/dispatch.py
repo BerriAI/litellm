@@ -240,6 +240,7 @@ class CostCalculatorUtils:
                     size=resolved_size,
                     image_response=completion_response,
                     optional_params=None if optional_params is None else dict(optional_params),
+                    model_info=pricing,
                 )
             raise TypeError("completion_response must be of type ImageResponse for bedrock image cost calculation")
         elif custom_llm_provider == litellm.LlmProviders.GEMINI.value:
