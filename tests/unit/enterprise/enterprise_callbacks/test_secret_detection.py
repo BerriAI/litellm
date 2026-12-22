@@ -1374,8 +1374,8 @@ async def test_a_short_scan_finishes_while_a_long_scan_is_still_running(monkeypa
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "long_texts",
-    (("long\n" + "line\n" * 100_000,), ("long\n" + "line\n" * 6_000,) * 3),
-    ids=("one-long-text", "several-mid-sized-texts"),
+    (("long\n" + "line\n" * 100_000,), ("long\n" + "line\n" * 4_000,), ("long\n" + "line\n" * 1_000,) * 3),
+    ids=("one-long-text", "one-mid-sized-text", "several-short-texts"),
 )
 async def test_long_requests_take_turns_and_a_short_request_finishes_beside_a_queue_of_them(
     monkeypatch: pytest.MonkeyPatch, long_texts: tuple[str, ...]

@@ -65,7 +65,7 @@ _masked_entity_count: ContextVar[Optional[dict[str, int]]] = ContextVar(
 # they finish beside a queue of long ones.
 _short_scans: Final = ThreadPoolExecutor(max_workers=4, thread_name_prefix="hide-secrets-short-scan")
 _long_scans: Final = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hide-secrets-long-scan")
-_LONG_SCAN_CHARS: Final = 50_000
+_LONG_SCAN_CHARS: Final = 10_000
 _REQUEST_TEXT_FIELDS: Final = ("messages", "input", "prompt", "system", "instructions")
 
 
