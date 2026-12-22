@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final, TypeVar
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import FiniteFloat, TypeAdapter, ValidationError
 
 from litellm.proxy.guardrails.guardrail_initializers import configured_event_hooks
 from litellm.types.guardrails import GuardrailEventHooks, SupportedGuardrailIntegrations
@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 _SUPPORTED_MODES: Final = frozenset({GuardrailEventHooks.pre_mcp_call.value})
 _STR_ADAPTER: Final = TypeAdapter(str)
 _INT_ADAPTER: Final = TypeAdapter(int)
+_SECONDS_ADAPTER: Final[TypeAdapter[float]] = TypeAdapter(FiniteFloat)
 _BOOL_ADAPTER: Final = TypeAdapter(bool)
 _STR_OR_STR_LIST_ADAPTER: Final[TypeAdapter[str | tuple[str, ...]]] = TypeAdapter(str | tuple[str, ...])
 _CLAIM_MAP_ADAPTER: Final = TypeAdapter(Mapping[str, object])
@@ -57,6 +58,11 @@ def _get_optional_str(litellm_params: "LitellmParams", optional_params: object, 
 
 def _get_optional_int(litellm_params: "LitellmParams", optional_params: object, key: str) -> int | None:
     return _get_validated_param(litellm_params, optional_params, key, _INT_ADAPTER, "a whole number")
+
+
+def _get_optional_seconds(litellm_params: "LitellmParams", optional_params: object, key: str) -> int | None:
+    seconds: Final = _get_validated_param(litellm_params, optional_params, key, _SECONDS_ADAPTER, "a number of seconds")
+    return None if seconds is None else int(seconds)
 
 
 def _get_optional_bool(litellm_params: "LitellmParams", optional_params: object, key: str) -> bool:
@@ -123,7 +129,7 @@ def initialize_guardrail(litellm_params: "LitellmParams", guardrail: "Guardrail"
         default_on=bool(litellm_params.default_on),
         issuer=_get_optional_str(litellm_params, optional_params, "issuer"),
         audience=_get_optional_str_or_str_list(litellm_params, optional_params, "audience"),
-        ttl_seconds=_get_optional_int(litellm_params, optional_params, "ttl_seconds"),
+        ttl_seconds=_get_optional_seconds(litellm_params, optional_params, "ttl_seconds"),
         access_token_discovery_uri=_get_optional_str(litellm_params, optional_params, "access_token_discovery_uri"),
         token_introspection_endpoint=_get_optional_str(litellm_params, optional_params, "token_introspection_endpoint"),
         verify_issuer=_get_optional_str_or_str_list(litellm_params, optional_params, "verify_issuer"),
@@ -133,7 +139,7 @@ def initialize_guardrail(litellm_params: "LitellmParams", guardrail: "Guardrail"
         set_claims=_get_optional_claim_map(litellm_params, optional_params, "set_claims"),
         remove_claims=_get_optional_str_list(litellm_params, optional_params, "remove_claims"),
         channel_token_audience=_get_optional_str(litellm_params, optional_params, "channel_token_audience"),
-        channel_token_ttl=_get_optional_int(litellm_params, optional_params, "channel_token_ttl"),
+        channel_token_ttl=_get_optional_seconds(litellm_params, optional_params, "channel_token_ttl"),
         required_claims=_get_optional_str_list(litellm_params, optional_params, "required_claims"),
         optional_claims=_get_optional_str_list(litellm_params, optional_params, "optional_claims"),
         debug_headers=_get_optional_bool(litellm_params, optional_params, "debug_headers"),
