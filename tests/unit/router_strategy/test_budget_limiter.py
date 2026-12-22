@@ -1231,8 +1231,9 @@ async def test_billed_call_type_without_standard_logging_payload_raises_value_er
         await _log_success(limiter, kwargs)
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("spend", [0.0, 100.0])
-def test_provider_zero_max_budget_blocks_deployment(disable_budget_sync: None, spend: float) -> None:
+async def test_provider_zero_max_budget_blocks_deployment(disable_budget_sync: None, spend: float) -> None:
     deployment: Final[dict[str, object]] = {
         "model_name": "gpt-4o",
         "litellm_params": {"model": "openai/gpt-4o"},
@@ -1258,8 +1259,9 @@ def test_provider_zero_max_budget_blocks_deployment(disable_budget_sync: None, s
     assert f"Exceeded budget for provider openai: {spend} >= 0.0" in info
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("spend", [0.0, 5.0])
-def test_deployment_zero_max_budget_blocks_deployment(disable_budget_sync: None, spend: float) -> None:
+async def test_deployment_zero_max_budget_blocks_deployment(disable_budget_sync: None, spend: float) -> None:
     deployment: Final[dict[str, object]] = {
         "model_name": "gpt-4o",
         "litellm_params": {"model": "openai/gpt-4o", "max_budget": 0.0, "budget_duration": "1d"},
@@ -1286,37 +1288,32 @@ def test_deployment_zero_max_budget_blocks_deployment(disable_budget_sync: None,
     assert f"model_id: dep-1: {spend} >= 0.0" in info
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("spend", [0.0, 5.0])
-def test_tag_zero_max_budget_blocks_deployment(
-    disable_budget_sync: None, monkeypatch: pytest.MonkeyPatch, spend: float
-) -> None:
+async def test_tag_zero_max_budget_blocks_deployment(disable_budget_sync: None, spend: float) -> None:
     deployment: Final[dict[str, object]] = {
         "model_name": "gpt-4o",
         "litellm_params": {"model": "openai/gpt-4o"},
         "model_info": {"id": "dep-1"},
     }
-    monkeypatch.setattr(
-        litellm,
-        "tag_budget_config",
-        {"free": {"budget_limit": 0.0, "time_period": "1d"}},
-    )
     limiter: Final = RouterBudgetLimiting(dual_cache=DualCache(), provider_budget_config=None)
+    limiter.tag_budget_config = {"free": BudgetConfig(max_budget=0.0, budget_duration="1d")}
+    await limiter.dual_cache.async_set_cache(key="tag_spend:free:1d", value=spend)
 
-    kept, info = limiter._filter_out_deployments_above_budget(
-        potential_deployments=[],
-        healthy_deployments=[deployment],
-        provider_configs={},
-        deployment_configs={},
-        deployment_providers=["openai"],
-        spend_map={"tag_spend:free:1d": spend},
-        request_tags=["free"],
-    )
-
-    assert kept == []
-    assert f"Exceeded budget for tag='free', tag_spend={spend}, tag_budget_limit=0.0" in info
+    with pytest.raises(
+        ValueError,
+        match=rf"Exceeded budget for tag='free', tag_spend={spend}, tag_budget_limit=0\.0",
+    ):
+        await limiter.async_filter_deployments(
+            model="gpt-4o",
+            healthy_deployments=[deployment],
+            messages=None,
+            request_kwargs={"metadata": {"tags": ["free"]}},
+        )
 
 
-def test_provider_none_max_budget_keeps_deployment_and_checks_deployment_budget(
+@pytest.mark.asyncio
+async def test_provider_none_max_budget_keeps_deployment_and_checks_deployment_budget(
     disable_budget_sync: None,
 ) -> None:
     deployment: Final[dict[str, object]] = {
@@ -1362,3 +1359,81 @@ def test_should_init_router_budget_limiter_accepts_zero_max_budget() -> None:
         provider_budget_config=None,
         model_list=[{"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o", "max_budget": 0}}],
     )
+
+
+@pytest.mark.asyncio
+async def test_router_provider_zero_budget_fails_over_to_funded_provider(disable_budget_sync: None) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "shared",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "mock_response": "from openai"},
+                "model_info": {"id": "openai-dep"},
+            },
+            {
+                "model_name": "shared",
+                "litellm_params": {"model": "anthropic/claude-3-haiku-20240307", "mock_response": "from anthropic"},
+                "model_info": {"id": "anthropic-dep"},
+            },
+        ],
+        provider_budget_config={
+            "openai": {"budget_limit": 0.0, "time_period": "1d"},
+            "anthropic": {"budget_limit": 10.0, "time_period": "1d"},
+        },
+        num_retries=0,
+    )
+
+    for _ in range(5):
+        response = await router.acompletion(model="shared", messages=[{"role": "user", "content": "hi"}])
+        assert response.choices[0].message.content == "from anthropic"
+
+
+@pytest.mark.asyncio
+async def test_router_provider_none_budget_allows_completion(disable_budget_sync: None) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "shared",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "mock_response": "allowed"},
+                "model_info": {"id": "openai-dep"},
+            }
+        ],
+        provider_budget_config={"openai": {"budget_limit": None, "time_period": "1d"}},
+        num_retries=0,
+    )
+
+    response = await router.acompletion(model="shared", messages=[{"role": "user", "content": "hi"}])
+    assert response.choices[0].message.content == "allowed"
+
+
+@pytest.mark.asyncio
+async def test_router_deployment_zero_budget_fails_over_to_funded_deployment(disable_budget_sync: None) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "shared",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "mock_response": "frozen",
+                    "max_budget": 0.0,
+                    "budget_duration": "1d",
+                },
+                "model_info": {"id": "frozen"},
+            },
+            {
+                "model_name": "shared",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "mock_response": "active",
+                    "max_budget": 10.0,
+                    "budget_duration": "1d",
+                },
+                "model_info": {"id": "active"},
+            },
+        ],
+        num_retries=0,
+    )
+
+    for _ in range(5):
+        response = await router.acompletion(model="shared", messages=[{"role": "user", "content": "hi"}])
+        assert response.choices[0].message.content == "active"
