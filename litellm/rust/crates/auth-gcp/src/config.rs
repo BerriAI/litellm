@@ -82,6 +82,18 @@ pub fn get_vertex_ai_project_from_credentials(
     config: &VertexConfig,
     env_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Option<String> {
+    vertex_credentials_json(config, env_lookup)?
+        .get("project_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// The JSON of the credentials a call would authenticate with, `None` for application default
+/// credentials no variable names
+pub fn vertex_credentials_json(
+    config: &VertexConfig,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Option<Value> {
     let text = match credential_source(config, env_lookup) {
         CredentialSource::Inline(configured) => configured.expose().to_string(),
         CredentialSource::Trusted(configured) => {
@@ -95,11 +107,7 @@ pub fn get_vertex_ai_project_from_credentials(
         CredentialSource::ApplicationCredentials(path) => std::fs::read_to_string(path).ok()?,
         CredentialSource::Adc => return None,
     };
-    serde_json::from_str::<Value>(&text)
-        .ok()?
-        .get("project_id")
-        .and_then(Value::as_str)
-        .map(str::to_string)
+    serde_json::from_str(&text).ok()
 }
 
 pub fn get_vertex_ai_location(

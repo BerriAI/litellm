@@ -21,6 +21,15 @@ config:
       litellm_params:
         model: typesafe/judge-ts
         api_key: provider-key
+    - model_name: vertex-judge
+      litellm_params:
+        model: vertex_ai/gemini-decision-2
+        vertex_project: project-1
+        vertex_location: us-central1
+    - model_name: vertex-chat
+      litellm_params:
+        model: vertex_ai/gemini-2.5-pro
+        vertex_project: project-1
     - model_name: ollama-judge
       litellm_params:
         model: ollama_chat/judge-1
@@ -86,6 +95,20 @@ requests:
     headers: {authorization: Bearer gateway-key}
     body: {model: typesafe-judge, input: s, questions: [{type: predicate, instructions: "?"}]}
     expect: rust
+
+  - name: a vertex call, which the route signs in for
+    path: /v1/decisions
+    headers: {authorization: Bearer gateway-key}
+    body: {model: vertex-judge, input: s, questions: [{type: predicate, instructions: "?"}]}
+    expect: rust
+
+  - name: a vertex model that is no decisions model
+    path: /v1/decisions
+    headers: {authorization: Bearer gateway-key}
+    body: {model: vertex-chat, input: s, questions: [{type: predicate, instructions: "?"}]}
+    expect: python
+    reason: model
+    over: model_list.litellm_params.model of provider vertex_ai
 
   - name: a provider the rust route declines
     path: /v1/decisions

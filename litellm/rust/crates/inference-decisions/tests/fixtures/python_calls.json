@@ -2494,5 +2494,282 @@
         "total_tokens": 6
       }
     }
+  },
+  "vertex_ai_systemone": {
+    "route": "asystemone",
+    "kwargs": {
+      "model": "vertex_ai/gemini-decision-2",
+      "api_key": "<API_KEY>",
+      "api_base": "{base}",
+      "vertex_project": "proj a",
+      "state": {
+        "t": "late"
+      },
+      "questions": {
+        "q": {
+          "type": "noul",
+          "instructions": "Late?"
+        }
+      },
+      "extra_headers": {
+        "x-trace": "t1",
+        "Authorization": "Bearer caller",
+        "X-Goog-Api-Key": "caller",
+        "x-goog-user-project": "caller"
+      }
+    },
+    "reply": {
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.6
+        }
+      },
+      "usage": {
+        "total_input_tokens": 1000,
+        "total_output_tokens": 20
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "gemini-decision-2",
+        "input": [
+          {
+            "type": "text",
+            "text": "{\"t\": \"late\"}"
+          }
+        ],
+        "questions": {
+          "q": {
+            "type": "noul",
+            "instructions": "Late?"
+          }
+        }
+      },
+      "headers": {
+        "x-trace": "t1",
+        "authorization": "Bearer <API_KEY>",
+        "x-goog-user-project": "proj a",
+        "content-type": "application/json"
+      },
+      "path": "/v1/projects/proj%20a/locations/global/decisions"
+    },
+    "response": {
+      "model": "vertex_ai/gemini-decision-2",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.6
+        }
+      },
+      "usage": {
+        "input_tokens": 1000,
+        "output_tokens": 20,
+        "total_input_tokens": 1000,
+        "total_output_tokens": 20
+      }
+    }
+  },
+  "vertex_ai_openai_in_us": {
+    "route": "adecisions",
+    "kwargs": {
+      "model": "vertex_ai/gemini-decision-2",
+      "api_key": "<API_KEY>",
+      "api_base": "{base}/v1beta1",
+      "vertex_project": "proj a",
+      "vertex_location": "us-central1",
+      "input": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "late"
+            },
+            {
+              "type": "input_image",
+              "image_url": "data:image/png;base64,iVBORw0KGgo="
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "late",
+          "instructions": "Late?"
+        },
+        {
+          "type": "choice",
+          "name": "tone",
+          "instructions": "Tone?",
+          "choices": [
+            {
+              "value": "calm",
+              "description": "polite"
+            },
+            {
+              "value": "angry"
+            }
+          ]
+        }
+      ]
+    },
+    "reply": {
+      "answers": {
+        "late": {
+          "type": "noul",
+          "noul": 0.6
+        },
+        "tone": {
+          "type": "choice",
+          "choice": "calm",
+          "confidence": 0.7,
+          "probabilities": {
+            "calm": 0.7,
+            "angry": 0.3
+          }
+        }
+      },
+      "usage": {
+        "total_input_tokens": 1000,
+        "total_output_tokens": 20
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "gemini-decision-2",
+        "input": [
+          {
+            "type": "text",
+            "text": "late"
+          },
+          {
+            "type": "image",
+            "data": "iVBORw0KGgo=",
+            "mime_type": "image/png"
+          }
+        ],
+        "questions": {
+          "late": {
+            "type": "noul",
+            "instructions": "Late?"
+          },
+          "tone": {
+            "type": "choice",
+            "instructions": "Tone?",
+            "criteria": {
+              "calm": "polite",
+              "angry": ""
+            }
+          }
+        }
+      },
+      "headers": {
+        "authorization": "Bearer <API_KEY>",
+        "x-goog-user-project": "proj a",
+        "content-type": "application/json"
+      },
+      "path": "/v1beta1/projects/proj%20a/locations/us/decisions"
+    },
+    "response": {
+      "model": "vertex_ai/gemini-decision-2",
+      "answers": [
+        {
+          "type": "predicate",
+          "name": "late",
+          "probability": 0.6
+        },
+        {
+          "type": "choice",
+          "name": "tone",
+          "choice": "calm",
+          "probabilities": [
+            {
+              "value": "calm",
+              "probability": 0.7
+            },
+            {
+              "value": "angry",
+              "probability": 0.3
+            }
+          ],
+          "confidence": 0.7
+        }
+      ],
+      "usage": {
+        "input_tokens": 1000,
+        "input_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0
+        },
+        "output_tokens": 20,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 1020
+      }
+    }
+  },
+  "vertex_ai_blocked": {
+    "route": "asystemone",
+    "kwargs": {
+      "model": "vertex_ai/gemini-decision-2",
+      "api_key": "<API_KEY>",
+      "api_base": "{base}/v1/",
+      "vertex_project": "proj a",
+      "vertex_location": "europe-west4",
+      "state": "s",
+      "questions": {
+        "q": {
+          "type": "noul",
+          "instructions": "Late?"
+        }
+      }
+    },
+    "reply": {
+      "prompt_feedback": {
+        "block_reason": "SAFETY"
+      },
+      "usage": {
+        "total_input_tokens": 1000
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "gemini-decision-2",
+        "input": [
+          {
+            "type": "text",
+            "text": "s"
+          }
+        ],
+        "questions": {
+          "q": {
+            "type": "noul",
+            "instructions": "Late?"
+          }
+        }
+      },
+      "headers": {
+        "authorization": "Bearer <API_KEY>",
+        "x-goog-user-project": "proj a",
+        "content-type": "application/json"
+      },
+      "path": "/v1/projects/proj%20a/locations/eu/decisions"
+    },
+    "response": {
+      "model": "vertex_ai/gemini-decision-2",
+      "answers": {},
+      "usage": {
+        "input_tokens": 1000,
+        "output_tokens": 0,
+        "total_input_tokens": 1000,
+        "total_output_tokens": 0
+      },
+      "prompt_feedback": {
+        "block_reason": "SAFETY"
+      }
+    }
   }
 }

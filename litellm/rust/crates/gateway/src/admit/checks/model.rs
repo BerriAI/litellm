@@ -176,16 +176,18 @@ fn unserved_by_decisions(
         model_name: Some(&reached.group),
         ..DeploymentFilter::default()
     });
-    if let Some(declined) = deployments.iter().find(|deployment| {
-        !litellm_inference_decisions::serves(
-            &deployment.params.model,
-            deployment.params.custom_llm_provider.as_deref(),
-        )
-    }) {
-        return Some(of_provider(declined.provider()));
+    if deployments.len() > 1 && decisions::carries_media(fields) {
+        return Some("media in a group of several deployments".into());
     }
-    (deployments.len() > 1 && decisions::carries_media(fields))
-        .then(|| "media in a group of several deployments".into())
+    let cost_map = admit
+        .inference
+        .as_ref()
+        .map(|inference| inference.cost_map());
+    let catalog = cost_map.as_ref().map(|cost_map| cost_map.catalog());
+    deployments
+        .iter()
+        .find(|deployment| !decisions::serves(catalog, deployment))
+        .map(|declined| of_provider(declined.provider()))
 }
 
 /// The name `catalog` holds `model` of `provider` under as another model's alias, as it holds
