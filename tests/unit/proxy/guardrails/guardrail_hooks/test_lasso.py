@@ -1842,3 +1842,31 @@ async def test_mask_set_in_the_guardrail_config_masks_the_request(
     )
 
     assert result["messages"] == [{"role": "user", "content": "My email is <EMAIL_ADDRESS>"}]
+
+
+@pytest.mark.asyncio
+async def test_mask_does_not_rewrite_a_request_the_model_is_already_reading(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://lasso.example/classify").mock(
+        return_value=Response(200, json={"deputies": {}, "findings": {}, "violations_detected": False})
+    )
+    guardrail: Final = LassoGuardrail(
+        lasso_api_key="<API_KEY>",
+        api_base="https://lasso.example",
+        mask=True,
+        guardrail_name="lasso-guard",
+        event_hook="during_call",
+        default_on=True,
+    )
+    messages: Final = [{"role": "user", "content": "My email is john@example.com"}]
+
+    result: Final = await guardrail.async_moderation_hook(
+        data={"messages": list(messages)},
+        user_api_key_dict=UserAPIKeyAuth(),
+        call_type="completion",
+        cache=DualCache(),
+    )
+
+    assert result["messages"] == messages

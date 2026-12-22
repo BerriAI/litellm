@@ -241,7 +241,7 @@ class LassoGuardrail(CustomGuardrail):
         if self.should_run_guardrail(data=data, event_type=event_type) is not True:
             return data
 
-        return await self._run_lasso_guardrail(data, cache, message_type="PROMPT")
+        return await self._run_lasso_guardrail(data, cache, message_type="PROMPT", can_modify_input=False)
 
     @log_guardrail_information
     async def async_post_call_success_hook(
@@ -381,6 +381,7 @@ class LassoGuardrail(CustomGuardrail):
         data: dict,
         cache: DualCache,
         message_type: Literal["PROMPT", "COMPLETION"] = "PROMPT",
+        can_modify_input: bool = True,
     ):
         """
         Run the Lasso guardrail with the specified message type.
@@ -401,6 +402,7 @@ class LassoGuardrail(CustomGuardrail):
             data: The request data containing messages
             cache: The cache instance for storing conversation_id (optional for post-call)
             message_type: Either "PROMPT" for input or "COMPLETION" for output
+            can_modify_input: False while the model call is already running, when masking would be too late
 
         Raises:
             LassoGuardrailAPIError: If the Lasso API call fails
@@ -424,7 +426,7 @@ class LassoGuardrail(CustomGuardrail):
         # would silently strip image/audio parts, so fall back to the
         # classify endpoint (which still raises on BLOCK actions) and
         # leave the original payload intact.
-        if self.mask and not has_non_string_content(data):
+        if self.mask and can_modify_input and not has_non_string_content(data):
             return await self._handle_masking(data, cache, message_type, messages, messages_count)
         return await self._handle_classification(data, cache, message_type, messages)
 
