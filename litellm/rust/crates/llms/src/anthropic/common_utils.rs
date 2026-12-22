@@ -218,7 +218,7 @@ pub(crate) fn strip_trailing_slashes(api_base: &str) -> String {
 
 /// Python's `ensure_api_route`: an `api_base` whose path already ends in the route is kept as
 /// it is, query string included; anything else gets the route appended to the whole string.
-fn ensure_api_route(api_base: &str, route: &str) -> String {
+pub(crate) fn ensure_api_route(api_base: &str, route: &str) -> String {
     let base = strip_trailing_slashes(api_base);
     let route = route.trim_start_matches('/');
     if url_path(&base).ends_with(&format!("/{route}")) {
@@ -307,6 +307,35 @@ pub fn optionally_handle_anthropic_oauth(headers: Headers, api_key: Option<&str>
         };
     }
     OauthHandling::Untouched(headers)
+}
+
+/// The environment of a provider that takes Anthropic's credentials beside its own key: the
+/// headers Python's `AnthropicMessagesConfig.validate_anthropic_messages_environment` builds once
+/// the provider resolved `key`. Python falls back to `ANTHROPIC_API_KEY` and
+/// `ANTHROPIC_AUTH_TOKEN` when it found none, which would hand Anthropic's credential to another
+/// company, so a call without a key is `missing` here.
+pub(crate) fn keyed_environment(
+    headers: Headers,
+    key: Option<String>,
+    missing: litellm_auth::Error,
+) -> Result<ValidatedEnvironment, Error> {
+    let headers = match optionally_handle_anthropic_oauth(headers, key.as_deref()) {
+        OauthHandling::Bearer { headers, token } => {
+            return Ok(ValidatedEnvironment {
+                headers,
+                auth: oauth_bearer(token),
+            });
+        }
+        OauthHandling::Untouched(headers) => headers,
+    };
+    if has_anthropic_credential(&headers) {
+        return Ok(ValidatedEnvironment {
+            headers,
+            auth: AuthScheme::Forwarded,
+        });
+    }
+    let auth = get_auth_header(key.as_deref(), &|_| None).ok_or(Error::Auth(missing))?;
+    Ok(ValidatedEnvironment { headers, auth })
 }
 
 pub fn is_tool_search_used(tools: Option<&[Recognized<MessagesTool>]>) -> bool {
@@ -3298,6 +3327,62 @@ mod tests {
                 token: SecretValue::new(OAUTH_TOKEN),
             }
         );
+    }
+
+    fn missing_key() -> litellm_auth::Error {
+        litellm_auth::Error::MissingApiKey {
+            provider: "Example",
+            environment_variable: "EXAMPLE_API_KEY",
+        }
+    }
+
+    #[rstest]
+    #[case::own_key(&[], Some("own-key"), &[], ("x-api-key", "own-key"))]
+    #[case::own_key_with_a_newline(&[], Some("own-key\n"), &[], ("x-api-key", "own-key"))]
+    #[case::own_oauth_token(
+        &[],
+        Some(OAUTH_TOKEN),
+        &[("anthropic-beta", OAUTH_BETA), BROWSER_ACCESS],
+        ("Authorization", OAUTH_TOKEN)
+    )]
+    #[case::forwarded_oauth_token_wins(
+        &[("Authorization", OAUTH_BEARER), ("x-api-key", "caller")],
+        Some("own-key"),
+        &[("anthropic-beta", OAUTH_BETA), BROWSER_ACCESS],
+        ("Authorization", OAUTH_TOKEN)
+    )]
+    fn a_keyed_environment_authenticates_as_the_anthropic_one_does(
+        #[case] forwarded: &[(&str, &str)],
+        #[case] key: Option<&str>,
+        #[case] expected_headers: &[(&str, &str)],
+        #[case] expected: (&'static str, &str),
+    ) {
+        let environment =
+            keyed_environment(headers(forwarded), key.map(str::to_owned), missing_key()).unwrap();
+        assert_eq!(environment.headers, headers(expected_headers));
+        assert_eq!(
+            credential(Some(environment.auth)),
+            Some((expected.0, expected.1.to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_keyed_environment_sends_a_forwarded_key_over_its_own() {
+        let forwarded = headers(&[("X-Api-Key", "caller")]);
+        let environment =
+            keyed_environment(forwarded.clone(), Some("own-key".into()), missing_key()).unwrap();
+        assert_eq!(environment.headers, forwarded);
+        assert!(matches!(environment.auth, AuthScheme::Forwarded));
+    }
+
+    #[rstest]
+    #[case::no_key(None)]
+    #[case::blank_key(Some(" "))]
+    fn a_keyed_environment_without_a_key_names_the_missing_variable(#[case] key: Option<&str>) {
+        assert!(matches!(
+            keyed_environment(vec![], key.map(str::to_owned), missing_key()),
+            Err(Error::Auth(error)) if error == missing_key()
+        ));
     }
 
     #[rstest]

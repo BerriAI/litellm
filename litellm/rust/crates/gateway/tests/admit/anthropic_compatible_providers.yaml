@@ -1,0 +1,77 @@
+# The providers beside Anthropic whose own Messages endpoint serves every model they sell. The Rust
+# route serves and prices them, so a key with a budget is served too, unless the cost map has no row
+# for the model. A provider without an adapter in Rust goes to Python.
+config:
+  model_list:
+    - model_name: minimax
+      litellm_params:
+        model: minimax/MiniMax-M2.5
+        api_key: provider-key
+    - model_name: minimax-without-a-key
+      litellm_params:
+        model: minimax/MiniMax-M2.5
+    - model_name: minimax-unpriced
+      litellm_params:
+        model: minimax/MiniMax-unlisted-9
+        api_key: provider-key
+    - model_name: minimax-then-openai
+      litellm_params:
+        model: minimax/MiniMax-M2.5
+        api_key: provider-key
+    - model_name: openai
+      litellm_params:
+        model: openai/gpt-5.5
+        api_key: provider-key
+  router_settings:
+    fallbacks:
+      - minimax-then-openai: [openai]
+  general_settings:
+    master_key: gateway-key
+    disable_budget_reservation: true
+
+database: true
+
+keys:
+  sk-budget: {max_budget: 10.0}
+
+requests:
+  - name: minimax
+    headers: {authorization: Bearer gateway-key}
+    body: {model: minimax, max_tokens: 16, messages: [{role: user, content: Say ok}]}
+    expect: rust
+
+  - name: minimax streamed
+    headers: {authorization: Bearer gateway-key}
+    body: {model: minimax, max_tokens: 16, stream: true, messages: []}
+    expect: rust
+
+  - name: minimax for a key with a budget
+    headers: {authorization: Bearer sk-budget}
+    body: {model: minimax, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a minimax model the cost map has no row for
+    headers: {authorization: Bearer gateway-key}
+    body: {model: minimax-unpriced, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a minimax model the cost map has no row for, for a key with a budget
+    headers: {authorization: Bearer sk-budget}
+    body: {model: minimax-unpriced, max_tokens: 16, messages: []}
+    expect: python
+    reason: model
+    over: unpriced model_list.litellm_params.model minimax/MiniMax-unlisted-9
+
+  - name: a minimax deployment without a key
+    headers: {authorization: Bearer gateway-key}
+    body: {model: minimax-without-a-key, max_tokens: 16, messages: []}
+    expect: python
+    reason: model
+    over: model_list.litellm_params.api_key unset
+
+  - name: a minimax group that falls back to a provider python translates for
+    headers: {authorization: Bearer gateway-key}
+    body: {model: minimax-then-openai, max_tokens: 16, messages: []}
+    expect: python
+    reason: model
+    over: 'router_settings fallback to openai: model_list.litellm_params.model of provider openai'

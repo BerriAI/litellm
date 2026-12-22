@@ -10,9 +10,6 @@
         "accept-encoding": [
           "gzip,deflate"
         ],
-        "anthropic-beta": [
-          "structured-outputs-2025-11-13"
-        ],
         "anthropic-version": [
           "2023-06-01"
         ],
