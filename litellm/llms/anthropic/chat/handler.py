@@ -26,7 +26,7 @@ from litellm.anthropic_beta_headers_manager import (
 )
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
-from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_mapping
 from litellm.exceptions import with_provider_reply
 from litellm.litellm_core_utils.core_helpers import map_finish_reason
 from litellm.litellm_core_utils.hidden_params import set_hidden_params
@@ -86,15 +86,18 @@ from ..common_utils import (
     drop_clear_thinking_edits_for_model,
     is_anthropic_invalid_thinking_block_error,
     is_anthropic_tool_use_id_pattern_error,
+    is_claude_strict_tools_rejection,
     messages_with_renamed_tool_use_ids,
     messages_without_unsignable_thinking,
     process_anthropic_headers,
     refusal_params,
     stop_reason_provider_specific_fields,
     supports_per_turn_effort,
+    validated_object_list,
 )
 from .transformation import (
     ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY,
+    STRICT_FORWARDED_TOOL_NAMES_PARAM,
     AnthropicConfig,
     JsonModeRequest,
     anthropic_thinking_lacks_replayed_blocks,
@@ -109,7 +112,12 @@ if TYPE_CHECKING:
 
 _THINKING_BLOCK_TYPES: Final = frozenset({"thinking", "redacted_thinking"})
 _DECODED_JSON: Final = TypeAdapter(object)
+_STRICT_TOOL_REJECTIONS_BEYOND_THE_SHARED_CHECK: Final = (
+    "Schema is too complex",
+    "disallowed feature structured_outputs",
+)
 _STR_KEYED_MAPPING: Final = TypeAdapter(Mapping[str, object])
+_STR_LIST: Final = TypeAdapter(list[str])
 
 
 def _loads_stream_chunk(payload: str) -> dict[str, object] | None:
@@ -460,6 +468,47 @@ def _request_the_target_accepts(
     return request if without_unsigned_thinking is None else without_unsigned_thinking
 
 
+def _request_without_rejected_strict_tools(
+    request: Mapping[str, object], error: AnthropicError, strict_forwarded_tool_names: frozenset[str]
+) -> Mapping[str, object] | None:
+    """
+    Claude compiles strict tools on its side, and no local check predicts every schema or pattern it turns down, so
+    under ``drop_params`` a request it rejects for its strict tools goes out once more without the ``strict`` litellm
+    forwarded from an OpenAI tool. ``strict`` the caller wrote on an Anthropic tool stays, and so does Claude's
+    rejection of it. Without ``drop_params`` no tool name is passed in, and Claude's rejection reaches the caller.
+    """
+    message: Final[object] = error.message
+    error_text: Final = message.decode(errors="replace") if isinstance(message, bytes) else str(message)
+    tools: Final = validated_object_list(request.get("tools")) or ()
+    forwarded: Final = tuple(
+        (fields := object_mapping(tool)) is not None
+        and fields.get("strict") is True
+        and fields.get("name") in strict_forwarded_tool_names
+        for tool in tools
+    )
+    if not any(forwarded) or not (
+        is_claude_strict_tools_rejection(error.status_code, error_text)
+        or (
+            error.status_code == 400
+            and any(rejection in error_text for rejection in _STRICT_TOOL_REJECTIONS_BEYOND_THE_SHARED_CHECK)
+        )
+    ):
+        return None
+    verbose_logger.warning(
+        "Claude rejected the request's strict tools, so under drop_params litellm sent it again without the `strict` it forwarded from "
+        "%d OpenAI tools and the provider does not enforce their schemas. Claude said: %s",
+        sum(forwarded),
+        error_text,
+    )
+    return {
+        **request,
+        "tools": [
+            {key: value for key, value in (object_mapping(tool) or {}).items() if key != "strict"} if drop else tool
+            for tool, drop in zip(tools, forwarded, strict=True)
+        ],
+    }
+
+
 _REQUEST_REJECTION_STATUSES: Final = frozenset({400, 422})
 
 
@@ -467,6 +516,7 @@ def _repaired_request(
     request: Mapping[str, object],
     error: AnthropicError,
     target: _RequestTarget,
+    strict_forwarded_tool_names: frozenset[str],
     memory: _UnsignedThinkingMemory = _TARGETS_UNSIGNED_THINKING_SUPPORT,
 ) -> Mapping[str, object] | None:
     if error.status_code not in _REQUEST_REJECTION_STATUSES:
@@ -474,6 +524,9 @@ def _repaired_request(
     error_text: Final = str(error)
     if is_anthropic_tool_use_id_pattern_error(error_text):
         return _with_messages(request, messages_with_renamed_tool_use_ids(request.get("messages")))
+    without_strict: Final = _request_without_rejected_strict_tools(request, error, strict_forwarded_tool_names)
+    if without_strict is not None:
+        return without_strict
     without_unsigned_thinking: Final = _without_unsigned_thinking(request, target)
     if without_unsigned_thinking is None:
         return None
@@ -492,22 +545,27 @@ def _repaired_request(
     return without_unsigned_thinking
 
 
-_MAX_REQUEST_REPAIRS: Final = 2
+_MAX_REQUEST_REPAIRS: Final = 3
 
 
 def _send_repairing_rejected_requests(
     send: Callable[[Mapping[str, object]], "ModelResponse | CustomStreamWrapper"],
     request: Mapping[str, object],
     target: _RequestTarget,
+    strict_forwarded_tool_names: frozenset[str],
     repairs_left: int = _MAX_REQUEST_REPAIRS,
 ) -> "ModelResponse | CustomStreamWrapper":
     try:
         response: Final = send(request)
     except AnthropicError as error:
-        repaired_request: Final = _repaired_request(request, error, target) if repairs_left > 0 else None
+        repaired_request: Final = (
+            _repaired_request(request, error, target, strict_forwarded_tool_names) if repairs_left > 0 else None
+        )
         if repaired_request is None:
             raise
-        return _send_repairing_rejected_requests(send, repaired_request, target, repairs_left - 1)
+        return _send_repairing_rejected_requests(
+            send, repaired_request, target, strict_forwarded_tool_names, repairs_left - 1
+        )
     _remember_unsigned_thinking_acceptance(request, target)
     return response
 
@@ -516,15 +574,20 @@ async def _asend_repairing_rejected_requests(
     send: Callable[[Mapping[str, object]], Awaitable["ModelResponse | CustomStreamWrapper"]],
     request: Mapping[str, object],
     target: _RequestTarget,
+    strict_forwarded_tool_names: frozenset[str],
     repairs_left: int = _MAX_REQUEST_REPAIRS,
 ) -> "ModelResponse | CustomStreamWrapper":
     try:
         response: Final = await send(request)
     except AnthropicError as error:
-        repaired_request: Final = _repaired_request(request, error, target) if repairs_left > 0 else None
+        repaired_request: Final = (
+            _repaired_request(request, error, target, strict_forwarded_tool_names) if repairs_left > 0 else None
+        )
         if repaired_request is None:
             raise
-        return await _asend_repairing_rejected_requests(send, repaired_request, target, repairs_left - 1)
+        return await _asend_repairing_rejected_requests(
+            send, repaired_request, target, strict_forwarded_tool_names, repairs_left - 1
+        )
     _remember_unsigned_thinking_acceptance(request, target)
     return response
 
@@ -686,9 +749,21 @@ class AnthropicChatCompletion(BaseLLM):
         json_mode: Final = bool(optional_params.pop("json_mode", False))
         is_vertex_request: Final[bool] = optional_params.pop("is_vertex_request", False)
         optional_params.pop("vertex_count_tokens_location", None)
+        strict_forwarded_tool_names: Final = frozenset(
+            _STR_LIST.validate_python(
+                _STR_KEYED_MAPPING.validate_python(optional_params).get(STRICT_FORWARDED_TOOL_NAMES_PARAM, [])
+            )
+        )
         _is_function_call: Final = False
         messages = copy.deepcopy(messages)
-        headers = AnthropicConfig().validate_environment(
+        from litellm.llms.claude_subscription import ClaudeSubscriptionConfig
+
+        auth_config: Final = (
+            ClaudeSubscriptionConfig()
+            if _STR_KEYED_MAPPING.validate_python(litellm_params).get("anthropic_auth_type") == "claude_subscription"
+            else AnthropicConfig()
+        )
+        headers = auth_config.validate_environment(
             api_key=api_key,
             headers=headers,
             model=model,
@@ -710,6 +785,16 @@ class AnthropicChatCompletion(BaseLLM):
 
         transform_params: Final = {**optional_params, "is_vertex_request": is_vertex_request}
         target: Final = _RequestTarget(api_base=api_base, model=model, custom_llm_provider=custom_llm_provider)
+
+        def strict_tool_names_drop_params_may_drop() -> frozenset[str]:
+            """``transform_request`` rewrites tool names Anthropic does not accept, after strict was forwarded."""
+            params: Final = _STR_KEYED_MAPPING.validate_python(litellm_params)
+            if not (litellm.drop_params or params.get("drop_params") is True):
+                return frozenset()
+            sent_to_original: Final = object_mapping(params.get(ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY)) or {}
+            return strict_forwarded_tool_names | frozenset(
+                sent for sent, original in sent_to_original.items() if original in strict_forwarded_tool_names
+            )
 
         def finish_request(
             request_data: dict,  # mutable-ok: dict-typed callees take it
@@ -753,21 +838,20 @@ class AnthropicChatCompletion(BaseLLM):
 
         async def acompletion_dispatch() -> "ModelResponse | CustomStreamWrapper":
             """Translate then send, so the provider config can inline remote media off the event loop."""
+            request: Final = _STR_KEYED_MAPPING.validate_python(
+                await config.async_transform_request(
+                    model=model,
+                    messages=messages,
+                    optional_params=transform_params,
+                    litellm_params=litellm_params,
+                    headers=headers,
+                )
+            )
             return await _asend_repairing_rejected_requests(
                 asend,
-                _request_the_target_accepts(
-                    _STR_KEYED_MAPPING.validate_python(
-                        await config.async_transform_request(
-                            model=model,
-                            messages=messages,
-                            optional_params=transform_params,
-                            litellm_params=litellm_params,
-                            headers=headers,
-                        )
-                    ),
-                    target,
-                ),
+                _request_the_target_accepts(request, target),
                 target,
+                strict_tool_names_drop_params_may_drop(),
             )
 
         async def asend(request: Mapping[str, object]) -> "ModelResponse | CustomStreamWrapper":
@@ -899,21 +983,20 @@ class AnthropicChatCompletion(BaseLLM):
 
         if acompletion is True:
             return acompletion_dispatch()
+        request: Final = _STR_KEYED_MAPPING.validate_python(
+            config.transform_request(
+                model=model,
+                messages=messages,
+                optional_params=transform_params,
+                litellm_params=litellm_params,
+                headers=headers,
+            )
+        )
         return _send_repairing_rejected_requests(
             send,
-            _request_the_target_accepts(
-                _STR_KEYED_MAPPING.validate_python(
-                    config.transform_request(
-                        model=model,
-                        messages=messages,
-                        optional_params=transform_params,
-                        litellm_params=litellm_params,
-                        headers=headers,
-                    )
-                ),
-                target,
-            ),
+            _request_the_target_accepts(request, target),
             target,
+            strict_tool_names_drop_params_may_drop(),
         )
 
     def embedding(self):
@@ -1184,7 +1267,7 @@ class ModelResponseIterator:
 
     def _complete_web_search_call(self, result: dict[str, object], tool_name: str) -> None:
         tool_use_id: Final = result.get("tool_use_id")
-        if not isinstance(tool_use_id, str) or tool_use_id not in self._web_search_calls:
+        if not isinstance(tool_use_id, str):
             return
         self._web_search_calls[tool_use_id] = build_web_search_call(
             tool_id=tool_use_id,
@@ -1267,7 +1350,9 @@ class ModelResponseIterator:
                 if self.current_content_block_type in _THINKING_BLOCK_TYPES:
                     self.thinking_block_index += 1
                 if content_block_start["content_block"]["type"] == "text":
-                    text = self._release_answer_close() + self._hold_prose(content_block_start["content_block"]["text"])
+                    text = self._release_answer_close() + self._hold_prose(
+                        content_block_start["content_block"].get("text") or ""
+                    )
                 elif (
                     content_block_start["content_block"]["type"] == "tool_use"
                     or content_block_start["content_block"]["type"] == "server_tool_use"
@@ -1743,6 +1828,10 @@ class ModelResponseIterator:
             # Switch to accumulation mode and start accumulating
             self.chunk_type = "accumulated_json"
             return self._handle_accumulated_json_chunk(data_str)
+
+    @property
+    def response(self) -> httpx.Response | None:
+        return self._response
 
     # Sync iterator
     def close(self) -> None:

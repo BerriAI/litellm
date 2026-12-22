@@ -6212,6 +6212,25 @@ class TestIsRequestBodySafeBlocksVertexTargetOverrides:
         with pytest.raises(ValueError, match=r"vertex_location|api_base"):
             is_request_body_safe(request_body, {}, router, model, route="/v1/chat/completions")
 
+    def test_claude_on_google_cloud_needs_the_vertex_opt_in(self) -> None:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "claude-gcp",
+                    "litellm_params": {"model": "anthropic_google_cloud/claude-haiku-5-5", "workspace_id": "wrkspc_1"},
+                }
+            ]
+        )
+
+        with pytest.raises(ValueError, match="vertex_project"):
+            is_request_body_safe(
+                {"model": "claude-gcp", "vertex_project": "other-project"},
+                {},
+                router,
+                "claude-gcp",
+                route="/v1/chat/completions",
+            )
+
     def test_many_fallback_entries_on_one_wildcard_are_checked_in_linear_time(self) -> None:
         router: Final = Router(
             model_list=[{"model_name": "*", "litellm_params": {"model": "openai/*", "api_key": "k"}}]
@@ -6534,6 +6553,16 @@ def test_get_model_from_request_vertex_ai_passthrough(request_data, route, expec
 
     model = get_model_from_request(request_data, route)
     assert model == expected_model
+
+
+def test_request_cannot_select_subscription_billing() -> None:
+    with pytest.raises(ValueError, match="anthropic_auth_type"):
+        is_request_body_safe(
+            request_body={"model": "anthropic/claude-sonnet-5-5", "anthropic_auth_type": "claude_subscription"},
+            general_settings={},
+            llm_router=None,
+            model="anthropic/claude-sonnet-5-5",
+        )
 
 
 @pytest.mark.parametrize(

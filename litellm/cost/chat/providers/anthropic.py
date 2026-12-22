@@ -15,6 +15,7 @@ from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.cost.shared.uplifts import get_provider_specific_geo_multiplier, get_provider_specific_speed_multiplier
 from litellm.cost.shared.web_search_requests import get_web_search_requests_from_usage
 from litellm.exceptions import ModelNotMappedError
+from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.types.llms.anthropic import advisor_iteration
 
 if TYPE_CHECKING:
@@ -58,10 +59,10 @@ def advisor_iterations(usage: "Usage | None") -> tuple[tuple[str, "Usage"], ...]
     Anthropic bills an ``advisor_message`` iteration at the rates of the model the iteration names, apart from the
     executor's own tokens: https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool#usage-and-billing"""
     try:
-        iterations: Final = _USAGE_ITERATIONS.validate_python(getattr(usage, "iterations", None) or ())
+        iterations: Final = _USAGE_ITERATIONS.validate_python(attribute_or_none(usage, "iterations") or ())
     except ValidationError:
         return ()
-    inference_geo: Final = getattr(usage, "inference_geo", None)
+    inference_geo: Final = attribute_or_none(usage, "inference_geo")
     return tuple(
         (
             advisor["model"],
@@ -105,30 +106,39 @@ def advisor_cost(
 
 
 def cost_per_token(
-    model: str, usage: "Usage", service_tier: str | None = None, model_info: "ModelInfo | None" = None
+    model: str,
+    usage: "Usage",
+    service_tier: str | None = None,
+    model_info: "ModelInfo | None" = None,
+    custom_llm_provider: str = "anthropic",
 ) -> tuple[float, float]:
     """
     Prompt and completion cost of ``usage`` on an Anthropic model, with the speed and geo uplifts its row carries.
 
-    ``model`` is the model name without provider prefix, ``service_tier`` the tier the response was served at and
-    ``model_info`` the deployment's effective prices when they override the public rates.
+    ``model`` is the model name without provider prefix, ``service_tier`` the tier the response was served at,
+    ``model_info`` the deployment's effective prices when they override the public rates and
+    ``custom_llm_provider`` the first-party Claude API provider whose cost map rows price the call.
     """
     priced: Final = price_model(
-        model=model, provider="anthropic", usage=usage, service_tier=service_tier, row=model_info
+        model=model, provider=custom_llm_provider, usage=usage, service_tier=service_tier, row=model_info
     )
     if priced is not None:
         return priced
-    return _python_cost_per_token(model, usage, service_tier, model_info)
+    return _python_cost_per_token(model, usage, service_tier, model_info, custom_llm_provider)
 
 
 def _python_cost_per_token(
-    model: str, usage: "Usage", service_tier: str | None, model_info: "ModelInfo | None"
+    model: str,
+    usage: "Usage",
+    service_tier: str | None,
+    model_info: "ModelInfo | None",
+    custom_llm_provider: str,
 ) -> tuple[float, float]:
     """Main's pricing, for a call the Rust core leaves to Python."""
     prompt_cost, completion_cost = generic_cost_per_token(
         model=model,
         usage=usage,
-        custom_llm_provider="anthropic",
+        custom_llm_provider=custom_llm_provider,
         service_tier=service_tier,
         model_info=model_info,
     )
@@ -136,7 +146,7 @@ def _python_cost_per_token(
         effective_info: Final = (
             model_info
             if model_info is not None
-            else litellm.get_model_info(model=model, custom_llm_provider="anthropic")
+            else litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
         )
         geo: Final = get_provider_specific_geo_multiplier(model_info=effective_info, usage=usage)
         speed: Final = get_provider_specific_speed_multiplier(model_info=effective_info, usage=usage)

@@ -176,6 +176,19 @@ def test_chat_request_stamps_root_observation_input_and_output():
     assert [(turn["role"], turn["content"]) for turn in output] == [("assistant", "pong")]
 
 
+def test_root_observation_keeps_non_ascii_text_readable():
+    logger, exporter = _logger()
+    data: Final = {"model": "gpt-5.4-mini", "messages": [{"role": "user", "content": "Какая погода в Токио?"}]}
+    response: Final = ModelResponse(choices=[Choices(message=Message(role="assistant", content="half \ud83d 東京"))])
+
+    _run_request(logger, data, "acompletion", response)
+
+    attrs: Final = _root_attrs(exporter)
+    assert attrs[INPUT_ATTR] == '[{"role": "user", "content": "Какая погода в Токио?"}]'
+    assert '"content": "half \\ud83d 東京"' in attrs[OUTPUT_ATTR]
+    assert attrs[OUTPUT_ATTR].encode("utf-8")
+
+
 @pytest.mark.parametrize(
     ("excluded", "kept", "dropped"),
     [(["messages"], OUTPUT_ATTR, INPUT_ATTR), (["response"], INPUT_ATTR, OUTPUT_ATTR)],

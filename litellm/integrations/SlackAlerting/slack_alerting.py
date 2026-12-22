@@ -54,6 +54,7 @@ from litellm.llms.custom_httpx.http_handler import (
     httpxSpecialProvider,
 )
 from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
+from litellm.models.alert import AlertSummaryGroup
 from litellm.repositories.config_repository import ConfigRepository
 from litellm.repositories.table_repositories import InvitationLinkRepository
 from litellm.repositories.team_repository import TeamRepository
@@ -1287,10 +1288,26 @@ Model Info:
                 continue
             await asyncio.sleep(DEPRECATION_IDLE_POLL_SECONDS)
 
-    def performance_alert_webhooks(self) -> tuple[str, ...]:
-        if not self.alerting or "slack" not in self.alerting or AlertType.performance_alerts not in self.alert_types:
+    def alert_summary_webhooks(self) -> tuple[tuple[AlertSummaryGroup, str], ...]:
+        """`performance_alerts` is the All alerts subscription. A webhook on it already receives every summary line,
+        so it is left out of the service and spend summaries."""
+        everything: Final = self._summary_webhooks(AlertType.performance_alerts)
+
+        def narrower(group: AlertSummaryGroup, alert_type: AlertType) -> tuple[tuple[AlertSummaryGroup, str], ...]:
+            return tuple(
+                (group, webhook) for webhook in self._summary_webhooks(alert_type) if webhook not in everything
+            )
+
+        return (
+            *(("all", webhook) for webhook in everything),
+            *narrower("service", AlertType.service_alerts),
+            *narrower("spend", AlertType.spend_alerts),
+        )
+
+    def _summary_webhooks(self, alert_type: AlertType) -> tuple[str, ...]:
+        if not self.alerting or "slack" not in self.alerting or alert_type not in self.alert_types:
             return ()
-        configured: Final = (self.alert_to_webhook_url or {}).get(AlertType.performance_alerts)
+        configured: Final = (self.alert_to_webhook_url or {}).get(alert_type)
         destination: Final = (
             configured
             or self.default_webhook_url

@@ -42,6 +42,7 @@ from litellm.llms.custom_httpx.http_handler import HTTPHandler
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../../..")))
 
 from litellm.proxy._types import SpecialHeaders  # noqa: E402  # sys.path must be patched before importing litellm
+from tests.unit.conftest import write_cost_map_field
 
 # Fake tokens for testing (not real secrets)
 FAKE_OAUTH_TOKEN = "sk-ant-oat01-fake-token-for-testing-123456789abcdef"
@@ -2312,9 +2313,9 @@ class TestAnthropicThinkingSignatureSelfHeal:
             (
                 {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}},
                 _BOUND_THINKING_ERROR,
-                True,
+                False,
             ),
-            ({"type": "adaptive"}, _BOUND_THINKING_ERROR, True),
+            ({"type": "adaptive"}, _BOUND_THINKING_ERROR, False),
         ),
         ids=("error", "error_on_unrelated_bad_block", "drop_block", "unbound"),
     )
@@ -2547,7 +2548,7 @@ class TestCapabilityProbeUsesCallerProvider:
 
         assert AnthropicModelInfo.is_adaptive_thinking_model(self.BEDROCK_MODEL, "bedrock") is True
 
-        monkeypatch.setitem(litellm.model_cost[self.BEDROCK_MODEL], "supports_adaptive_thinking", False)
+        write_cost_map_field(monkeypatch, self.BEDROCK_MODEL, "supports_adaptive_thinking", False)
         litellm.get_model_info.cache_clear()
 
         assert AnthropicModelInfo.is_adaptive_thinking_model(self.BEDROCK_MODEL, "bedrock") is False

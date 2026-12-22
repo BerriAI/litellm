@@ -97,6 +97,7 @@ class PartType(GeminiFileInspectionMetadata, total=False):
     thought: bool
     thoughtSignature: str
     video_metadata: ReadOnly[VideoMetadataType]
+    media_processing: ReadOnly[str]
 
 
 class HttpxFunctionCall(TypedDict, total=False):
@@ -246,7 +247,7 @@ class SafetSettingsConfig(TypedDict, total=False):
 class GeminiThinkingConfig(TypedDict, total=False):
     includeThoughts: bool
     thinkingBudget: int
-    thinkingLevel: ReadOnly[Literal["minimal", "low", "medium", "high", "xhigh"]]
+    thinkingLevel: ReadOnly[Literal["minimal", "low", "medium", "high", "xhigh", "max"]]
 
 
 GeminiResponseModalities = Literal["TEXT", "IMAGE", "AUDIO", "VIDEO"]
@@ -282,6 +283,11 @@ class SpeechConfig(TypedDict, total=False):
     voiceConfig: VoiceConfig
     multiSpeakerVoiceConfig: ReadOnly[MultiSpeakerVoiceConfig]
     languageCode: str
+
+
+class TranslationConfig(TypedDict, total=False):
+    targetLanguageCode: ReadOnly[str]
+    echoTargetLanguage: ReadOnly[bool]
 
 
 class GenerationConfig(TypedDict, total=False):
@@ -778,6 +784,12 @@ class VertexRpcStatus(TypedDict, total=False):
     message: ReadOnly[str]
 
 
+class VertexCompletionStats(TypedDict, total=False):
+    successfulCount: ReadOnly[int | str]
+    failedCount: ReadOnly[int | str]
+    incompleteCount: ReadOnly[int | str]
+
+
 class VertexBatchPredictionResponse(TypedDict, total=False):
     name: str
     displayName: str
@@ -787,8 +799,11 @@ class VertexBatchPredictionResponse(TypedDict, total=False):
     outputInfo: OutputInfo
     state: str
     createTime: str
+    startTime: ReadOnly[str]
+    endTime: ReadOnly[str]
     updateTime: str
     modelVersionId: str
+    completionStats: ReadOnly[VertexCompletionStats]
     error: ReadOnly[VertexRpcStatus]
 
 

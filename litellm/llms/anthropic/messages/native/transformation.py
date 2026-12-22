@@ -19,9 +19,8 @@ from litellm.anthropic_beta_headers_manager import (
     has_beta_headers_config,
     is_beta_header_supported_by_bundled_config,
 )
-from litellm.constants import ANTHROPIC_BILLING_METADATA_PREFIX
 from litellm.exceptions import AuthenticationError, UnsupportedParamsError
-from litellm.litellm_core_utils.core_helpers import drops_unsupported_params, keyword_arguments
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params, keyword_arguments
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.reasoning_effort_utils import OPAQUE_VALUE, warn_non_string_reasoning_effort
 from litellm.litellm_core_utils.url_utils import ensure_api_route
@@ -56,7 +55,9 @@ from ...common_utils import (
     context_management_betas,
     disables_thinking,
     drop_clear_thinking_edits_for_model,
+    is_billing_header,
     is_claude_model_target,
+    is_malformed_billing_header,
     merge_anthropic_beta_headers,
     optionally_handle_anthropic_oauth,
     requests_thinking,
@@ -66,6 +67,7 @@ from ...common_utils import (
     strip_unsignable_thinking_blocks_for_claude,
     supports_per_turn_effort,
     tools_without_custom_field,
+    with_resolved_native_advisor_models,
 )
 from .mid_conversation_system import (
     as_system_content_blocks,
@@ -136,6 +138,10 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         return self.custom_llm_provider or "anthropic"
 
     @property
+    def _beta_headers_provider(self) -> str:
+        return self._resolved_provider
+
+    @property
     def _deployment_thinking_capabilities(self) -> frozenset[str]:
         return frozenset()
 
@@ -204,11 +210,11 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         ]
 
     def should_filter_anthropic_beta_headers(self) -> bool:
-        return self._resolved_provider != "anthropic"
+        return self._beta_headers_provider != "anthropic"
 
     def supports_message_threads(self) -> bool:
         return is_beta_header_supported_by_bundled_config(
-            ANTHROPIC_BETA_HEADER_VALUES.MESSAGE_THREADS_2026_08_12.value, self._resolved_provider
+            ANTHROPIC_BETA_HEADER_VALUES.MESSAGE_THREADS_2026_08_12.value, self._beta_headers_provider
         )
 
     def supports_safeguards(self) -> bool:
@@ -219,7 +225,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         """
         return not self.should_filter_anthropic_beta_headers() or (
             ANTHROPIC_BETA_HEADER_VALUES.DANGEROUS_TOOL_USE_2026_09_03.value
-            not in get_unsupported_headers(self._resolved_provider)
+            not in get_unsupported_headers(self._beta_headers_provider)
         )
 
     def drops_safeguards(self, safeguards: object, drop_params: bool) -> bool:
@@ -271,6 +277,17 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         """
         return False
 
+    def should_strip_malformed_billing_metadata(self) -> bool:
+        """
+        Whether to drop system blocks that carry the billing prefix without Claude Code's fields.
+
+        Hosts that keep Claude Code's block and answer 400 to any other use of the prefix override this to True.
+        """
+        return False
+
+    def _strips_some_billing_metadata(self) -> bool:
+        return self.should_strip_billing_metadata() or self.should_strip_malformed_billing_metadata()
+
     def hoists_wrapped_defer_loading(self, model: str) -> bool:
         return is_claude_model_target(self._resolved_provider, model)
 
@@ -282,19 +299,21 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         )
 
     @staticmethod
-    def _filter_billing_headers_from_system(system_param):
+    def _filter_billing_headers_from_system(system_param, only_malformed: bool = False):
         """
         Filter out x-anthropic-billing-header metadata from system parameter.
 
         Args:
             system_param: Can be a string or a list of system message content blocks
+            only_malformed: Keep Claude Code's own billing header and drop other text with the prefix
 
         Returns:
             Filtered system parameter (string or list), or None if all content was filtered
         """
+        is_dropped: Final = is_malformed_billing_header if only_malformed else is_billing_header
         if isinstance(system_param, str):
             # If it's a string and starts with billing header, filter it out
-            if system_param.startswith(ANTHROPIC_BILLING_METADATA_PREFIX):
+            if is_dropped(system_param):
                 return None
             return system_param
         elif isinstance(system_param, list):
@@ -305,11 +324,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
                     text = content_block.get("text", "")
                     content_type = content_block.get("type", "")
                     # Skip text blocks that start with billing header
-                    if (
-                        content_type == "text"
-                        and isinstance(text, str)
-                        and text.startswith(ANTHROPIC_BILLING_METADATA_PREFIX)
-                    ):
+                    if content_type == "text" and isinstance(text, str) and is_dropped(text):
                         continue
                     filtered_list.append(content_block)
                 else:
@@ -395,14 +410,16 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         system_content: Final = [
             block
             for source in (
-                anthropic_messages_request.get("system"),
+                anthropic_messages_request.get("system") or None,
                 *(m.get("content") for m in hoisted),
             )
             for block in as_system_content_blocks(source)
         ]
         filtered_system: Final = (
-            self._filter_billing_headers_from_system(system_content)
-            if self.should_strip_billing_metadata()
+            self._filter_billing_headers_from_system(
+                system_content, only_malformed=not self.should_strip_billing_metadata()
+            )
+            if self._strips_some_billing_metadata()
             else system_content
         )
         if filtered_system:
@@ -679,7 +696,9 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         from litellm.exceptions import BadRequestError as _BadRequestError
         from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 
-        if AnthropicConfig.is_adaptive_thinking_model(model, custom_llm_provider):
+        if "supports_adaptive_thinking" in self._deployment_thinking_capabilities or (
+            AnthropicConfig.is_adaptive_thinking_model(model, custom_llm_provider)
+        ):
             return
 
         output_config: Final = optional_params.get("output_config")
@@ -766,6 +785,19 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         if thinking_enabled or effort_enabled:
             optional_params.pop("temperature", None)
 
+    def _drop_incompatible_temperature_unless_deployment_is_adaptive(
+        self,
+        model: str,
+        optional_params: dict[str, object],  # mutable-ok: edits optional params in place
+    ) -> None:
+        thinking: Final = as_str_mapping(optional_params.get("thinking"))
+        legacy_thinking: Final = thinking is not None and thinking.get("type") == "enabled"
+        if "supports_adaptive_thinking" in self._deployment_thinking_capabilities and not legacy_thinking:
+            return
+        self._drop_incompatible_temperature_for_thinking(
+            model=model, optional_params=optional_params, custom_llm_provider=self._resolved_provider
+        )
+
     def anthropic_api_version(self, headers: Mapping[str, object], api_base: str | None) -> str | None:
         serves_versions: Final = self._resolved_provider == "anthropic" and serves_anthropic_api_versions(
             AnthropicModelInfo.resolve_anthropic_api_base(api_base)
@@ -776,7 +808,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         """False on legs whose final ``anthropic_beta`` list is only known after this transform (Bedrock Invoke),
         which strip beta-gated fields themselves once that list exists, and on providers with no row in
         ``anthropic_beta_headers_config.json``, whose filter drops every beta and so cannot say which fields fail."""
-        return has_beta_headers_config(self._resolved_provider)
+        return has_beta_headers_config(self._beta_headers_provider)
 
     def transform_anthropic_messages_request(
         self,
@@ -863,10 +895,9 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
                 max_tokens=max_tokens,  # pyright: ignore[reportUnknownArgumentType]  # max_tokens is popped from the bare request dict
             )
 
-        self._drop_incompatible_temperature_for_thinking(
+        self._drop_incompatible_temperature_unless_deployment_is_adaptive(
             model=model,
             optional_params=anthropic_messages_optional_request_params,
-            custom_llm_provider=self._resolved_provider,
         )
 
         dropped_sampling_params: Final = sampling_params_to_drop(
@@ -880,8 +911,10 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             raise dropped_sampling_params
 
         system_param: Final = anthropic_messages_optional_request_params.get("system")
-        if self.should_strip_billing_metadata() and system_param is not None:
-            filtered_system: Final = self._filter_billing_headers_from_system(system_param)
+        if self._strips_some_billing_metadata() and system_param is not None:
+            filtered_system: Final = self._filter_billing_headers_from_system(
+                system_param, only_malformed=not self.should_strip_billing_metadata()
+            )
             if filtered_system is not None and len(filtered_system) > 0:
                 anthropic_messages_optional_request_params["system"] = filtered_system
             else:
@@ -909,8 +942,10 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         # Auto-strip advisor blocks from history if advisor tool is absent.
         # Prevents Anthropic 400: advisor_tool_result in history requires advisor tool.
         # A thread continue turn omits tools by contract and the stored tools still apply, so it keeps them.
-        tools: Final = anthropic_messages_optional_request_params.get("tools")
-        _tools: Final = tools or []
+        tools: Final = with_resolved_native_advisor_models(
+            anthropic_messages_optional_request_params.get("tools")  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the request params arrive as a bare dict
+        )
+        _tools: Final = tools if isinstance(tools, list) else []
         _has_advisor: Final = any(isinstance(t, dict) and t.get("type") == ANTHROPIC_ADVISOR_TOOL_TYPE for t in _tools)
         if not _has_advisor and not continues_message_thread(
             anthropic_messages_optional_request_params.get("thread")  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the request params arrive as a bare dict

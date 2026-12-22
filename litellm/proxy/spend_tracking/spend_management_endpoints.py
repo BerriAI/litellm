@@ -1,4 +1,5 @@
 #### SPEND MANAGEMENT #####
+import asyncio
 import collections
 import json
 import os
@@ -27,6 +28,7 @@ from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict, assert_never
 
 import litellm
+from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
     EMPTY_MAPPING,
@@ -52,10 +54,15 @@ from litellm.proxy.auth.authorization_dependencies import (
     LogTeamLookupDependency,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.cache_invalidation_pubsub import broadcast_evictions
 from litellm.proxy.common_utils.client_disconnect import stops_when_client_disconnects
 from litellm.proxy.common_utils.openai_error_payload import error_status_code, openai_error_param, openai_error_type
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
-from litellm.proxy.spend_tracking.committed_spend import committed_spend_tracked, drop_committed_spend
+from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
+from litellm.proxy.spend_tracking.experimental_cost_features import (
+    SPEND_RECONCILIATION_DISABLED_DETAIL,
+    spend_reconciliation_flag_enabled,
+)
 from litellm.proxy.spend_tracking.session_page import (
     AGENT_CALL_TYPE_SQL,
     MCP_CALL_TYPES_SQL,
@@ -64,9 +71,7 @@ from litellm.proxy.spend_tracking.session_page import (
     read_session_page,
 )
 from litellm.proxy.spend_tracking.spend_capture_rate import (
-    AzureBillingScope,
     BedrockBillingScope,
-    GcpBillingScope,
     ProviderBillingCredentialMissing,
     ProviderBillingRequestFailed,
     capture_rate_report,
@@ -84,7 +89,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import (
     get_spend_by_team_and_customer,
 )
 from litellm.proxy.utils import handle_exception_on_proxy, hash_token_if_needed, query_raw_within_statement_timeout
-from litellm.redis.stores.spend_counters import key_counter, team_counter
+from litellm.redis.stores.spend_counters import SPEND_COUNTERS_TARGET, key_counter, team_counter
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.spend_logs_repository import SpendLogsRepository
 from litellm.repositories.table_repositories import OrganizationMembershipRepository
@@ -1301,9 +1306,8 @@ async def get_spend_capture_rate(
                 "Provider whose bill to compare against. openai needs OPENAI_ADMIN_KEY and anthropic needs "
                 "ANTHROPIC_ADMIN_KEY set on the proxy, anthropic scoped by "
                 "spend_capture_rate_check.anthropic_workspace_ids; bedrock reads "
-                "AWS Cost Explorer with the proxy's AWS credentials and azure reads Azure Cost Management with the "
-                "proxy's Azure identity and vertex_ai reads the Cloud Billing BigQuery export with the proxy's Google "
-                "credentials, all three scoped by general_settings.spend_capture_rate_check"
+                "AWS Cost Explorer with the proxy's AWS credentials, scoped by "
+                "general_settings.spend_capture_rate_check"
             )
         ),
     ] = "openai",
@@ -1340,6 +1344,8 @@ async def get_spend_capture_rate(
 
     if not is_admin_view_safe(user_api_key_dict):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only proxy admins can read the capture rate")
+    if not spend_reconciliation_flag_enabled():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=SPEND_RECONCILIATION_DISABLED_DETAIL)
     if prisma_client is None:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=CommonProxyErrors.db_not_connected_error.value
@@ -1365,12 +1371,6 @@ async def get_spend_capture_rate(
         anthropic_workspace_ids=configured.anthropic_workspace_ids,
         bedrock_scope=BedrockBillingScope(
             configured.bedrock_cost_explorer_services, configured.bedrock_linked_account_ids
-        ),
-        azure_scope=AzureBillingScope(configured.azure_cost_management_scopes, configured.azure_cost_service_names),
-        gcp_scope=GcpBillingScope(
-            configured.gcp_billing_export_table,
-            configured.gcp_billing_service_names,
-            configured.gcp_billing_project_ids,
         ),
         use_stored_bill=True,
     )
@@ -3731,45 +3731,64 @@ def _entity_id(row: Mapping[str, object]) -> str:
     raise TypeError(f"expected a text id, got {type(entity_id).__name__}")
 
 
-_COMMITTED_DROP_PAGE_SIZE: Final = 1000
-_CommittedDropEntity: TypeAlias = Literal["key", "team"]
-_COMMITTED_DROP_PAGE_QUERIES: Final[Mapping[_CommittedDropEntity, str]] = MappingProxyType(
+_RESET_COUNTER_PAGE_SIZE: Final = 1000
+_ResetCounterEntity: TypeAlias = Literal["key", "team"]
+_RESET_COUNTER_PAGE_QUERIES: Final[Mapping[_ResetCounterEntity, str]] = MappingProxyType(
     {
         "key": 'SELECT token AS id FROM "LiteLLM_VerificationToken" WHERE token > $1 ORDER BY token LIMIT $2',
         "team": 'SELECT team_id AS id FROM "LiteLLM_TeamTable" WHERE team_id > $1 ORDER BY team_id LIMIT $2',
     }
 )
-_COMMITTED_DROP_COUNTERS: Final[Mapping[_CommittedDropEntity, Callable[[str], str]]] = MappingProxyType(
+_RESET_COUNTERS: Final[Mapping[_ResetCounterEntity, Callable[[str], str]]] = MappingProxyType(
     {"key": key_counter, "team": team_counter}
 )
 
 
-async def _drop_committed_spend_page(
-    prisma_client: PrismaClient, entity: _CommittedDropEntity, after_id: str
-) -> str | None:
+async def _zero_spend_counter(counter: str) -> None:
     from litellm.proxy.proxy_server import spend_counter_store
 
+    try:
+        await spend_counter_store.set(counter, 0.0, ttl=60)
+    except Exception as e:  # noqa: BLE001  # one counter Redis refused must not keep the rest of the page exhausted
+        verbose_proxy_logger.warning("spend counter %s kept its spend after a global reset: %s", counter, e)
+
+
+async def _reset_spend_counter_page(
+    prisma_client: PrismaClient, entity: _ResetCounterEntity, after_id: str
+) -> str | None:
+    """Drops each stale floor on every worker before zeroing its counter, so no worker can raise the
+    counter back to the spend it cached before the reset. The counter is set to zero, not deleted,
+    so a reseed that read the row before the reset committed loses its SET NX."""
+    from litellm.proxy.proxy_server import spend_counter_cache, spend_counter_store
+
     rows: Final = await _query_raw(
-        prisma_client, _COMMITTED_DROP_PAGE_QUERIES[entity], after_id, _COMMITTED_DROP_PAGE_SIZE
+        prisma_client, _RESET_COUNTER_PAGE_QUERIES[entity], after_id, _RESET_COUNTER_PAGE_SIZE
     )
     entity_ids: Final = tuple(_entity_id(row) for row in rows)
-    counter_of: Final = _COMMITTED_DROP_COUNTERS[entity]
-    await drop_committed_spend(spend_counter_store, tuple(counter_of(entity_id) for entity_id in entity_ids))
-    return entity_ids[-1] if len(rows) == _COMMITTED_DROP_PAGE_SIZE else None
+    counters: Final = tuple(_RESET_COUNTERS[entity](entity_id) for entity_id in entity_ids)
+    floors: Final = tuple(f"spend_db_floor:{counter}" for counter in counters)
+    for floor in floors:
+        spend_counter_cache.in_memory_cache.delete_cache(floor)
+    await broadcast_evictions(floors)
+    _ = await asyncio.gather(*(_zero_spend_counter(counter) for counter in counters))
+    await drop_committed_spend(spend_counter_store, counters)
+    await broadcast_evictions(counters)
+    return entity_ids[-1] if len(rows) == _RESET_COUNTER_PAGE_SIZE else None
 
 
-async def _drop_committed_spend_pages(prisma_client: PrismaClient, entity: _CommittedDropEntity) -> None:
+async def _reset_spend_counter_pages(prisma_client: PrismaClient, entity: _ResetCounterEntity) -> None:
     after_id: str | None = ""  # rebind-ok: the keyset cursor moves one page at a time
     while after_id is not None:
-        after_id = await _drop_committed_spend_page(prisma_client, entity, after_id)
+        after_id = await _reset_spend_counter_page(prisma_client, entity, after_id)
 
 
-async def _drop_all_key_and_team_committed_spend(prisma_client: PrismaClient) -> None:
+@with_service_target(SPEND_COUNTERS_TARGET)
+async def _reset_all_key_and_team_spend_counters(prisma_client: PrismaClient) -> None:
     try:
-        await _drop_committed_spend_pages(prisma_client, "key")
-        await _drop_committed_spend_pages(prisma_client, "team")
-    except Exception as e:  # noqa: BLE001  # the reset already committed; a kept twin lasts until charges stop for its TTL
-        verbose_proxy_logger.warning("committed spend drop after a global reset failed: %s", e)
+        await _reset_spend_counter_pages(prisma_client, "key")
+        await _reset_spend_counter_pages(prisma_client, "team")
+    except Exception as e:  # noqa: BLE001  # the reset already committed; a kept counter enforces the old spend until its TTL
+        verbose_proxy_logger.warning("spend counter reset after a global reset failed: %s", e)
 
 
 @router.post(
@@ -3803,8 +3822,7 @@ async def global_spend_reset():
         _ = await transaction.litellm_teamtable.update_many(data={"spend": 0.0}, where={})
         _ = await transaction.query_raw(_LOCK_ALL_KEYS_SQL)
         _ = await transaction.litellm_verificationtoken.update_many(data={"spend": 0.0}, where={})
-    if committed_spend_tracked():
-        await _drop_all_key_and_team_committed_spend(prisma_client)
+    await _reset_all_key_and_team_spend_counters(prisma_client)
 
     return {
         "message": "Spend for all API Keys and Teams reset successfully",
