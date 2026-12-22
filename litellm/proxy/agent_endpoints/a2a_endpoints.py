@@ -28,6 +28,7 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, http_response_status, keyword_arguments, require_get
+from litellm.litellm_core_utils.safe_json_dumps import jsonable_or_str
 from litellm.litellm_core_utils.url_utils import SSRFError, validate_url
 from litellm.llms.a2a.common_utils import resolve_a2a_hop_auth_header
 from litellm.llms.azure.common_utils import caused_by_entra_rejection
@@ -144,7 +145,7 @@ def _post_url(url: object) -> str:
 
 def _sse_event(payload: object) -> str:
     """Frame a JSON-RPC object as a single A2A SSE event (``data: <json>\\n\\n``)."""
-    return f"data: {json.dumps(payload)}\n\n"
+    return f"data: {json.dumps(payload, default=jsonable_or_str)}\n\n"
 
 
 def _to_jsonrpc_object(chunk: object) -> object:
@@ -551,9 +552,6 @@ async def _forward_jsonrpc_sse(
         served_version=served_version,
     )
 
-    def _serialize_chunk(chunk: object) -> str:
-        return f"data: {json.dumps(chunk)}\n\n"
-
     def _serialize_error(proxy_exc: object) -> str:
         return (
             "data: "
@@ -583,14 +581,14 @@ async def _forward_jsonrpc_sse(
             user_api_key_dict=user_api_key_dict,
             request_data=request_data,
             proxy_logging_obj=proxy_logging_obj,
-            serialize_chunk=_serialize_chunk,
+            serialize_chunk=_sse_event,
             serialize_error=_serialize_error,
         )
     else:
 
         async def _passthrough() -> AsyncGenerator[str, None]:
             async for chunk in event_source:
-                yield _serialize_chunk(chunk)
+                yield _sse_event(chunk)
 
         generator = _passthrough()
 

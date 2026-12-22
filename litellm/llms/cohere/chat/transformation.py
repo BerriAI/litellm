@@ -1,6 +1,7 @@
 import json
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final
 
 import httpx
@@ -9,7 +10,8 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm.litellm_core_utils.prompt_templates.factory import cohere_messages_pt_v2
-from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
+from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException, ChatCallTarget
+from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse, Usage
 
@@ -397,3 +399,18 @@ class CohereChatConfig(BaseConfig):
         self, error_message: str, status_code: int, headers: dict[str, object] | httpx.Headers
     ) -> BaseLLMException:
         return CohereError(status_code=status_code, message=error_message)
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(
+            target,
+            api_key=target.api_key
+            or litellm.cohere_key
+            or get_secret_str("COHERE_API_KEY")
+            or get_secret_str("CO_API_KEY")
+            or litellm.api_key,
+            api_base=target.api_base
+            or litellm.api_base
+            or get_secret_str("COHERE_API_BASE")
+            or "https://api.cohere.ai/v1/chat",
+            headers={**(target.headers or litellm.headers or {}), **(target.extra_headers or {})},
+        )

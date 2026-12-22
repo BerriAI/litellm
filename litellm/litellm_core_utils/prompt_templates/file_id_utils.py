@@ -2,13 +2,19 @@ import io
 import mimetypes
 import re
 from collections.abc import Mapping
+from itertools import chain
 from os import PathLike
 from pathlib import Path
 from typing import Final, Protocol, cast  # noqa: TID251  # Existing casts retained unchanged in this pure move
 
 from litellm import verbose_logger
 from litellm.litellm_core_utils.batch_utils import InMemoryFile
-from litellm.litellm_core_utils.core_helpers import json_contains, require_attributes
+from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
+    json_contains,
+    require_attributes,
+)
 from litellm.litellm_core_utils.file_id_codec import (
     convert_b64_uid_to_unified_uid,
     get_original_file_id,
@@ -156,7 +162,7 @@ def update_responses_input_with_model_file_ids(
             updated_input.append(item)
             continue
 
-        updated_item = item.copy()
+        updated_item = dict(_decode_vector_store_ids_in_configuration_update(item))
         content = item.get("content")
         if isinstance(content, list):
             updated_content = []
@@ -203,6 +209,57 @@ def update_responses_input_with_model_file_ids(
         updated_input.append(updated_item)
 
     return updated_input
+
+
+_TOOL_UPDATE_ENTRY_KEYS: Final = ("add", "replace")
+
+
+def _is_dict(item: object) -> bool:
+    return isinstance(item, dict)
+
+
+def _is_configuration_update(item: object) -> bool:
+    fields: Final = as_str_mapping(item)
+    return fields is not None and fields.get("type") == "configuration_update"
+
+
+def _tool_update_of(item: object) -> Mapping[str, object]:
+    fields: Final = as_str_mapping(item) or {}
+    return (as_str_mapping(fields.get("tools")) or {}) if fields.get("type") == "configuration_update" else {}
+
+
+def _tool_update_entries(item: object) -> tuple[object, ...]:
+    tool_update: Final = _tool_update_of(item)
+    return tuple(chain.from_iterable(as_object_list(tool_update.get(key)) or () for key in _TOOL_UPDATE_ENTRY_KEYS))
+
+
+def _definition_of(entry: object) -> Mapping[str, object] | None:
+    return as_str_mapping((as_str_mapping(entry) or {}).get("definition"))
+
+
+def configuration_update_tool_definitions(input: object) -> tuple[Mapping[str, object], ...]:
+    """Tool definitions that Responses ``configuration_update`` input items add or replace."""
+    updates: Final = filter(_is_configuration_update, filter(_is_dict, as_object_list(input) or ()))
+    entries: Final = chain.from_iterable(map(_tool_update_entries, updates))
+    return tuple(definition for definition in map(_definition_of, entries) if definition is not None)
+
+
+def _with_decoded_vector_store_ids(entry: object) -> object:
+    definition: Final = _definition_of(entry)
+    if definition is None:
+        return entry
+    decoded: Final = _decode_vector_store_ids_in_tools([dict(definition)]) or [definition]
+    return {**(as_str_mapping(entry) or {}), "definition": decoded[0]}
+
+
+def _decode_vector_store_ids_in_configuration_update(item: Mapping[str, object]) -> Mapping[str, object]:
+    tool_update: Final = _tool_update_of(item)
+    decoded: Final = {
+        key: [_with_decoded_vector_store_ids(entry) for entry in entries]
+        for key in _TOOL_UPDATE_ENTRY_KEYS
+        if (entries := as_object_list(tool_update.get(key))) is not None
+    }
+    return {**item, "tools": {**tool_update, **decoded}} if decoded else item
 
 
 def _decode_vector_store_ids_in_tools(
