@@ -13739,22 +13739,25 @@ async def completion(
                 proxy_logging_obj=proxy_logging_obj,
                 version=version,
             )
-        await proxy_logging_obj.post_call_failure_hook(
+        transformed_exception: Final = await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict,
             original_exception=e,
             request_data=base_llm_response_processor.data,
             dispatched_call_type=base_llm_response_processor.route_type,
         )
+        failure: Final = transformed_exception if transformed_exception is not None else e
         litellm_call_id: Final = base_llm_response_processor.litellm_call_id
         log_llm_api_exception(e, litellm_call_id)
-        if isinstance(e, ProxyException):
-            raise with_litellm_call_id(e, litellm_call_id)
+        if isinstance(failure, ProxyException):
+            raise with_litellm_call_id(failure, litellm_call_id)
+        if isinstance(failure, HTTPException):
+            raise proxy_exception_from_http_exception(failure, litellm_call_id_headers(litellm_call_id) or {})
         raise route_failure_proxy_exception(
-            e,
-            str(attribute_of(e, "message", e)),
+            failure,
+            str(attribute_of(failure, "message", failure)),
             status.HTTP_500_INTERNAL_SERVER_ERROR,
             headers=litellm_call_id_headers(litellm_call_id),
-            openai_code=getattr(e, "code", None),
+            openai_code=getattr(failure, "code", None),
         )
 
 
@@ -13976,25 +13979,21 @@ async def moderations(
 
         return response
     except Exception as e:
-        await proxy_logging_obj.post_call_failure_hook(
+        transformed_exception: Final = await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict,
             original_exception=e,
             request_data=data,
             dispatched_call_type=CallTypes.amoderation.value,
         )
+        failure: Final = transformed_exception if transformed_exception is not None else e
         log_llm_api_exception(e, litellm_call_id)
-        if isinstance(e, ProxyException):
-            raise with_litellm_call_id(e, litellm_call_id)
-        if isinstance(e, HTTPException):
-            raise route_failure_proxy_exception(
-                e,
-                str(attribute_of(e, "message", e)),
-                status.HTTP_400_BAD_REQUEST,
-                headers=litellm_call_id_headers(litellm_call_id),
-            )
+        if isinstance(failure, ProxyException):
+            raise with_litellm_call_id(failure, litellm_call_id)
+        if isinstance(failure, HTTPException):
+            raise proxy_exception_from_http_exception(failure, litellm_call_id_headers(litellm_call_id) or {})
         raise route_failure_proxy_exception(
-            e,
-            str(attribute_of(e, "message", e)),
+            failure,
+            str(attribute_of(failure, "message", failure)),
             status.HTTP_500_INTERNAL_SERVER_ERROR,
             headers=litellm_call_id_headers(litellm_call_id),
         )
@@ -14193,29 +14192,30 @@ async def audio_speech(
             raise
 
     except Exception as e:
-        await proxy_logging_obj.post_call_failure_hook(
+        transformed_exception: Final = await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict,
             original_exception=e,
             request_data=data,
             dispatched_call_type=CallTypes.aspeech.value,
         )
+        failure: Final = transformed_exception if transformed_exception is not None else e
         log_llm_api_exception(e, litellm_call_id)
-        if isinstance(e, ProxyException):
-            raise with_litellm_call_id(e, litellm_call_id)
-        if isinstance(e, HTTPException):
+        if isinstance(failure, ProxyException):
+            raise with_litellm_call_id(failure, litellm_call_id)
+        if isinstance(failure, HTTPException):
             raise HTTPException(
-                status_code=e.status_code,
-                detail=e.detail,
+                status_code=failure.status_code,
+                detail=failure.detail,
                 headers=under_caller_headers(
-                    relayable_headers(e.headers or {}), {LITELLM_CALL_ID_HEADER: litellm_call_id}
+                    relayable_headers(failure.headers or {}), {LITELLM_CALL_ID_HEADER: litellm_call_id}
                 ),
             )
         raise route_failure_proxy_exception(
-            e,
-            str(attribute_of(e, "message", e)),
+            failure,
+            str(attribute_of(failure, "message", failure)),
             status.HTTP_500_INTERNAL_SERVER_ERROR,
             headers=litellm_call_id_headers(litellm_call_id),
-            openai_code=getattr(e, "code", None),
+            openai_code=getattr(failure, "code", None),
         )
 
 
@@ -14428,27 +14428,25 @@ async def audio_transcriptions(
 
         return response
     except Exception as e:
-        await proxy_logging_obj.post_call_failure_hook(
+        transformed_exception: Final = await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict,
             original_exception=e,
             request_data=data,
             dispatched_call_type=CallTypes.atranscription.value,
         )
+        failure: Final = transformed_exception if transformed_exception is not None else e
         log_llm_api_exception(e, litellm_call_id)
         failure_headers: Final = _transcription_failure_headers(litellm_call_id, data)
-        if isinstance(e, HTTPException):
-            raise route_failure_proxy_exception(
-                e,
-                str(attribute_of(e, "message", e.detail)),
-                status.HTTP_400_BAD_REQUEST,
-                headers=failure_headers,
-            )
+        if isinstance(failure, ProxyException):
+            raise with_litellm_call_id(failure, litellm_call_id)
+        if isinstance(failure, HTTPException):
+            raise proxy_exception_from_http_exception(failure, failure_headers or {})
         raise route_failure_proxy_exception(
-            e,
-            str(attribute_of(e, "message", e)),
+            failure,
+            str(attribute_of(failure, "message", failure)),
             status.HTTP_500_INTERNAL_SERVER_ERROR,
             headers=failure_headers,
-            openai_code=getattr(e, "code", None),
+            openai_code=getattr(failure, "code", None),
         )
 
 
@@ -20069,10 +20067,15 @@ async def async_queue_request(
         fastapi_response.headers.update(queued_headers)
         return response
     except Exception as e:
-        await proxy_logging_obj.post_call_failure_hook(
+        transformed_exception: Final = await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict, original_exception=e, request_data=request_body
         )
-        failure: Final = _queued_call_failure(e)
+        effective_error: Final = transformed_exception if transformed_exception is not None else e
+        failure: Final = (
+            proxy_exception_from_http_exception(effective_error, {LITELLM_CALL_ID_HEADER: litellm_call_id})
+            if isinstance(effective_error, HTTPException)
+            else _queued_call_failure(effective_error)
+        )
         failure.headers = under_caller_headers(failure.headers, {LITELLM_CALL_ID_HEADER: litellm_call_id})
         if failure is e:
             raise
