@@ -21,6 +21,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.anthropic.messages.native.streaming_iterator import aclose_superseded_attempt
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy.pass_through_endpoints.streaming_handler import (
     PassThroughStreamingHandler,
 )
@@ -1063,6 +1064,40 @@ async def test_chunk_processor_logs_a_stream_that_ended_at_the_provider_error_fr
     assert success_payload["status"] == "success"
     assert success_payload["prompt_tokens"] == 52
     assert logging_obj.model_call_details["prompt_cache_response_complete"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_messages_stream_that_is_only_a_provider_error_frame_still_logs_once(monkeypatch):
+    """An overloaded provider can answer 200 and send `event: error` as its only frame. Nothing assembles from that
+    stream, and the request must still reach the callbacks once instead of vanishing from every log."""
+    recorder: Final = _EventRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    client: Final = AsyncHTTPHandler()
+    client.client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, content=_anthropic_overloaded_error_frame()
+            )
+        )
+    )
+    stream: Final = await litellm.anthropic.messages.acreate(
+        model="anthropic/claude-sonnet-5",
+        messages=[{"role": "user", "content": "hi"}],
+        max_tokens=16,
+        api_key="<API_KEY>",
+        api_base="https://anthropic.test",
+        stream=True,
+        client=client,
+    )
+    received: Final = [chunk async for chunk in stream]
+    await _settle(recorder.success_kwargs)
+
+    assert received == [_anthropic_overloaded_error_frame()]
+    assert recorder.failure_kwargs == []
+    assert len(recorder.success_kwargs) == 1
+    payload: Final = recorder.success_kwargs[0]["standard_logging_object"]
+    assert payload["model"] == "claude-sonnet-5"
+    assert (payload["prompt_tokens"], payload["completion_tokens"], payload["response_cost"]) == (0, 0, 0)
 
 
 @pytest.mark.asyncio

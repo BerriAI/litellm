@@ -24,7 +24,7 @@ from litellm.proxy._types import PassThroughEndpointLoggingResultValues
 from litellm.proxy.common_utils.sse_keepalive import split_complete_sse_frames
 from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
-from litellm.types.utils import StandardPassThroughResponseObject, Usage
+from litellm.types.utils import CallTypes, ModelResponse, StandardPassThroughResponseObject, Usage
 
 from .background_response_creator import (
     NOT_A_SETTLEMENT,
@@ -798,6 +798,10 @@ class PassThroughStreamingHandler:
             standard_logging_response_object = fal_ai_handler_result["result"]  # rebind-ok: elif-chain
             kwargs = _REQUEST_FIELDS.validate_python(fal_ai_handler_result["kwargs"])  # rebind-ok: elif-chain
 
+        if standard_logging_response_object is None and (
+            litellm_logging_obj.call_type == CallTypes.anthropic_messages.value
+        ):
+            return ModelResponse(model=litellm_logging_obj.model), kwargs
         if standard_logging_response_object is None:
             standard_logging_response_object = StandardPassThroughResponseObject(
                 response=f"cannot parse chunks to standard response object. Chunks={all_chunks}"
