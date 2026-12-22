@@ -4,6 +4,7 @@ Tests for AgenticAnthropicStreamingIterator and SSE rebuild helpers.
 
 import asyncio
 import functools
+import itertools
 import json
 import selectors
 from typing import Any, AsyncGenerator, Callable, Coroutine, Dict, Final, List, Optional, ParamSpec, Tuple, TypeVar
@@ -365,14 +366,19 @@ def _redacted_thinking_block(index: int) -> List[bytes]:
 
 
 def _follow_up_stream_thinking_first(*thinking_blocks: List[bytes]) -> List[bytes]:
-    follow_up = _follow_up_stream()
-    text_index = len(thinking_blocks)
+    follow_up: Final = _follow_up_stream()
+    text_index: Final = len(thinking_blocks)
     return [
         follow_up[0],
-        *(frame for block in thinking_blocks for frame in block),
+        *itertools.chain.from_iterable(thinking_blocks),
         *(_compact_sse_event(event, {**data, "index": text_index}) for event, data in _wire_events(follow_up[1:4])),
         *follow_up[4:],
     ]
+
+
+def _thinking_then_tool_use_stream() -> List[bytes]:
+    live: Final = _text_then_tool_use_stream()
+    return [live[0], *_thinking_block(0, "Live thinking."), *live[LIVE_TEXT_FRAMES:]]
 
 
 def _text_then_tool_use_stream(tool_name: str = "litellm_content_retrieve") -> List[bytes]:
@@ -1180,17 +1186,17 @@ class TestAgenticStreamingIteratorHoldBack:
     @pytest.mark.asyncio
     async def test_a_follow_up_never_joins_thinking_from_two_responses_into_one_message(self):
         """Claude rejects the next request when its last assistant message mixes thinking from two responses."""
-        live = _text_then_tool_use_stream()
-        live[1:4] = _thinking_block(0, "Live thinking.")
-        follow_up = _follow_up_stream_thinking_first(
+        follow_up: Final = _follow_up_stream_thinking_first(
             _thinking_block(0, "Follow-up thinking."), _redacted_thinking_block(1)
         )
-        iterator = _build_hold_back_iterator(MockAsyncStream(live), _hooks_returning(MockAsyncStream(follow_up)))
+        iterator: Final = _build_hold_back_iterator(
+            MockAsyncStream(_thinking_then_tool_use_stream()), _hooks_returning(MockAsyncStream(follow_up))
+        )
 
-        events = _wire_events(await _drain_without_pings(iterator))
+        events: Final = _wire_events(await _drain_without_pings(iterator))
 
         assert _block_starts(events) == [(0, "thinking"), (1, "text")]
-        thinking = [
+        thinking: Final = [
             data["delta"]["thinking"] for event, data in events if data.get("delta", {}).get("type") == "thinking_delta"
         ]
         assert thinking == ["Live thinking."]
@@ -1209,15 +1215,15 @@ class TestAgenticStreamingIteratorHoldBack:
     )
     async def test_a_follow_up_on_claude_drops_its_thinking_when_the_live_part_had_none(self, custom_llm_provider, model):
         """Claude rejects the follow-up's thinking in the client's next request even with no live thinking beside it."""
-        follow_up = _follow_up_stream_thinking_first(_thinking_block(0, "Follow-up thinking."))
-        iterator = _build_hold_back_iterator(
+        follow_up: Final = _follow_up_stream_thinking_first(_thinking_block(0, "Follow-up thinking."))
+        iterator: Final = _build_hold_back_iterator(
             MockAsyncStream(_text_then_tool_use_stream()),
             _hooks_returning(MockAsyncStream(follow_up)),
             custom_llm_provider=custom_llm_provider,
             model=model,
         )
 
-        events = _wire_events(await _drain_without_pings(iterator))
+        events: Final = _wire_events(await _drain_without_pings(iterator))
 
         assert _block_starts(events) == [(0, "text"), (1, "text")]
         assert b"Follow-up thinking." not in b"".join(_compact_sse_event(event, data) for event, data in events)
@@ -1235,18 +1241,16 @@ class TestAgenticStreamingIteratorHoldBack:
     async def test_a_follow_up_keeps_its_thinking_when_the_target_does_not_verify_signatures(
         self, custom_llm_provider, model, api_base
     ):
-        live = _text_then_tool_use_stream()
-        live[1:4] = _thinking_block(0, "Live thinking.")
-        follow_up = _follow_up_stream_thinking_first(_thinking_block(0, "Follow-up thinking."))
-        iterator = _build_hold_back_iterator(
-            MockAsyncStream(live),
+        follow_up: Final = _follow_up_stream_thinking_first(_thinking_block(0, "Follow-up thinking."))
+        iterator: Final = _build_hold_back_iterator(
+            MockAsyncStream(_thinking_then_tool_use_stream()),
             _hooks_returning(MockAsyncStream(follow_up)),
             custom_llm_provider=custom_llm_provider,
             model=model,
             api_base=api_base,
         )
 
-        events = _wire_events(await _drain_without_pings(iterator))
+        events: Final = _wire_events(await _drain_without_pings(iterator))
 
         assert _block_starts(events) == [(0, "thinking"), (1, "thinking"), (2, "text")]
         assert "Follow-up thinking." in [
