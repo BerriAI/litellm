@@ -2042,7 +2042,7 @@ async def update_user(
 
         if client_set_active:
             new_active: Final = _scim_active_value(metadata)
-            if new_active is not None and new_active != (True if prev_active is None else prev_active):
+            if new_active is not None:
                 await _set_user_keys_blocked(user_id=user_id, blocked=not new_active)
 
         # Convert back to SCIM format
@@ -2293,6 +2293,15 @@ def _handle_active_update(op_type: str, value: object, metadata: dict[str, objec
         else:
             bool_val = bool(value)
         metadata["scim_active"] = bool_val
+
+
+def _patch_sets_active(patch_ops: SCIMPatchOp) -> bool:
+    pathless_values: Final = tuple(op.value for op in patch_ops.Operations if not op.path)
+    return any((op.path or "").lower() == "active" for op in patch_ops.Operations) or any(
+        "active" in {key.lower() for key in _JSON_OBJECT_ADAPTER.validate_python(value)}
+        for value in pathless_values
+        if isinstance(value, dict)
+    )
 
 
 def _handle_name_update(path: str, op_type: str, value: object, scim_metadata: dict[str, object]) -> None:
@@ -2868,8 +2877,6 @@ async def patch_user(
         prisma_client: Final = await _get_prisma_client_or_raise_exception()
         existing_user: Final = await _check_user_exists(user_id)
 
-        prev_active: Final = _user_scim_active(existing_user)
-
         update_data, final_teams = _apply_patch_ops(
             existing_user=existing_user,
             patch_ops=patch_ops,
@@ -2907,7 +2914,7 @@ async def patch_user(
 
         await evict_and_broadcast(cache_keys=(user_id,), user_api_key_cache=user_api_key_cache)
 
-        if new_active is not None and new_active != (True if prev_active is None else prev_active):
+        if new_active is not None and _patch_sets_active(patch_ops):
             await _set_user_keys_blocked(user_id=user_id, blocked=not new_active)
 
         scim_user: Final = await ScimTransformations.transform_litellm_user_to_scim_user(updated_user)

@@ -7,6 +7,7 @@ working immediately. Reactivating (active=True) must un-block them.
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -564,7 +565,6 @@ async def test_scim_status_write_refreshes_user_cache(
     method: str, active: bool, failure: str | None, status_change: bool
 ) -> None:
     import json
-    from typing import Final
 
     from litellm.proxy._types import ProxyException
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -600,7 +600,7 @@ async def test_scim_status_write_refreshes_user_cache(
                 Operations=[SCIMPatchOperation(op="replace", path="active", value=active)]
             ))
         )
-        if failure == "write" or (failure == "keys" and status_change):
+        if failure is not None:
             with pytest.raises(ProxyException, match="status write failed" if failure == "write" else "key update failed"):
                 await request
         else:
@@ -619,7 +619,6 @@ async def test_scim_status_write_refreshes_user_cache(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [None, "delete"])
 async def test_scim_delete_user_evicts_cached_user_row(failure: str | None) -> None:
-    from typing import Final
 
     from litellm.proxy._types import ProxyException
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -654,3 +653,48 @@ async def test_scim_delete_user_evicts_cached_user_row(failure: str | None) -> N
     else:
         assert cached is None
         broadcast.assert_awaited_once_with(cache_key=user_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_metadata", [{}, {"scim_active": True}])
+@pytest.mark.parametrize("request_shape", ["put", "patch-path", "patch-value"])
+async def test_scim_active_true_unblocks_keys_an_earlier_reactivation_left_blocked(
+    request_shape: Literal["put", "patch-path", "patch-value"], stored_metadata: dict[str, object]
+) -> None:
+    user: Final = LiteLLM_UserTable(
+        user_id="scim-user", user_email="x@example.com", teams=[], metadata=stored_metadata
+    )
+    left_blocked: Final = _build_token_row(
+        "hash-left-blocked", "scim-user", blocked=True, metadata={"scim_blocked": True}
+    )
+    admin_blocked: Final = _build_token_row("hash-admin-blocked", "scim-user", blocked=True)
+    client, db = _build_prisma_with_keys(
+        [left_blocked, admin_blocked],
+        mock_user=user,
+        updated_user=user.model_copy(update={"metadata": {"scim_active": True}}),
+    )
+
+    async def store_key(where: dict[str, str], data: dict[str, object]) -> None:
+        row: Final = next(key for key in (left_blocked, admin_blocked) if key.token == where["token"])
+        row.blocked, row.metadata = data["blocked"], data["metadata"]
+
+    db.litellm_verificationtoken.update = AsyncMock(side_effect=store_key)
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", client),
+        patch("litellm.proxy.management_endpoints.scim.scim_v2.delete_cache_key_object", AsyncMock()),
+    ):
+        if request_shape == "put":
+            await update_user(
+                user_id="scim-user", user=SCIMUser.model_validate(_build_put_user_payload("scim-user", active=True))
+            )
+        else:
+            operation: Final = (
+                SCIMPatchOperation(op="replace", path="active", value=True)
+                if request_shape == "patch-path"
+                else SCIMPatchOperation(op="replace", value={"Active": True})
+            )
+            await patch_user(user_id="scim-user", patch_ops=SCIMPatchOp(Operations=[operation]))
+
+    assert (left_blocked.blocked, left_blocked.metadata) == (False, "{}")
+    assert (admin_blocked.blocked, admin_blocked.metadata) == (True, {})
