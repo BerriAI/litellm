@@ -434,6 +434,7 @@ mod tests {
     #[case::dashscope("dashscope/qwen-flash", None, true)]
     #[case::databricks("databricks/databricks-claude-sonnet-4-5", None, true)]
     #[case::opencode_go("opencode_go/minimax-m3", None, false)]
+    #[case::github_copilot("github_copilot/claude-opus-5.5", None, false)]
     #[case::registry_host("aiand/any-model", None, false)]
     #[case::edenai("edenai/anthropic/claude-opus-5-5", None, false)]
     #[case::a_model_the_route_does_not_serve("openai/gpt-5.5", None, false)]

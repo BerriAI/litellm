@@ -339,6 +339,12 @@ def record_response(
     response.headers = wire_headers(headers)
     details: Final = logger.model_call_details  # the call's own logger: recording on it is the point
     details["httpx_response"] = response
+    if details.get("custom_llm_provider") == "github_copilot":
+        from litellm.llms.github_copilot.messages.transformation import GithubCopilotAnthropicMessagesConfig
+
+        logger.record_native_messages_logging_override(
+            response, GithubCopilotAnthropicMessagesConfig().get_anthropic_messages_logging_config()
+        )
     details["response_headers"] = dict(response.headers)
 
 
