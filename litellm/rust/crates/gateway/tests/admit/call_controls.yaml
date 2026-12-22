@@ -1,0 +1,54 @@
+# The timeouts, the retries and the fallback switch a request sets for its own call, by header or in
+# its body. The Rust route reads each written as a time or a count, and Python the rest.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+
+requests:
+  - name: by header
+    headers:
+      authorization: Bearer gateway-key
+      x-litellm-timeout: "90"
+      x-litellm-stream-timeout: "2.5"
+      x-litellm-num-retries: "0"
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: in the body
+    headers: {authorization: Bearer gateway-key}
+    body:
+      model: claude
+      max_tokens: 16
+      messages: []
+      timeout: 90
+      request_timeout: 60.5
+      stream_timeout: 5
+      num_retries: 2
+      disable_fallbacks: true
+    expect: rust
+
+  - name: a header that is no time
+    headers: {authorization: Bearer gateway-key, x-litellm-timeout: soon}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: headers
+    over: call_controls
+
+  - name: a body timeout written as text
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: [], timeout: "90"}
+    expect: python
+    reason: body
+    over: call_controls
+
+  - name: fallbacks of the request's own
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: [], fallbacks: [claude]}
+    expect: python
+    reason: body
+    over: unread_key
