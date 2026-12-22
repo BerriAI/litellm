@@ -1,6 +1,7 @@
 """Unit tests for the AdaptiveRouterPostCallHook."""
 
 from types import SimpleNamespace
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -252,8 +253,8 @@ async def test_hook_never_learns_from_a_no_log_turn_that_redact_mode_logs(
     monkeypatch: pytest.MonkeyPatch, no_log_mode: str, client_body: dict[str, object], recorded: bool
 ) -> None:
     monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
-    hook = _make_hook()
-    kwargs = _kwargs(
+    hook: Final = _make_hook()
+    kwargs: Final = _kwargs(
         chosen="smart",
         extra_litellm_params={"litellm_session_id": "sess", "proxy_server_request": {"body": client_body}},
     )

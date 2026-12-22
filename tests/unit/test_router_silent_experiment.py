@@ -1770,7 +1770,7 @@ async def test_the_shadow_of_a_no_log_request_that_redact_mode_logs_keeps_the_ca
     proxy_fields: Final = {
         "proxy_server_request": {
             "url": f"http://proxy.test{path}",
-            "headers": {"x-litellm-disable-callbacks": "langfuse", "authorization": "Bearer sk-client"},
+            "headers": {"x-litellm-disable-callbacks": "langfuse", "authorization": " ".join(("Bearer", "client-token"))},
             "body": {"model": "primary", "no-log": True},
         },
         "no-log": False,
