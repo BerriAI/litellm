@@ -106,6 +106,7 @@ from litellm.proxy.utils import (
     BilledFailedAttempt,
     ProxyUpdateSpend,
 )
+from litellm.redis.stores.spend_counters import SpendCounterStore
 from litellm.types.proxy.auth.customer_hierarchy import (
     customer_budget_scopes_from_request,
     customer_hierarchy_ids_from_request,
@@ -1996,7 +1997,7 @@ async def _update_database_and_spend_counters_in_batch(
         )
         metadata: Final = _OBJECT_MAPPING.validate_python(get_litellm_metadata_from_kwargs(kwargs=kwargs))
         if not ledger_options:
-            await settle_customer_spend(metadata, response_cost, spend_counter_store)
+            await _settle_customer_counters(metadata, response_cost, spend_counter_store)
         await increment_spend_counters(
             token=user_api_key,
             team_id=team_id,
@@ -2038,6 +2039,15 @@ async def _update_database_and_spend_counters_in_batch(
                 budget_reservation["finalized"] = True
         raise
     return True
+
+
+async def _settle_customer_counters(metadata: Mapping[str, object], cost: float, store: SpendCounterStore) -> None:
+    """A failed counter write must not keep the request's budget windows from being queued. The next budget check reads
+    the customer's saved spend when it is higher than the counter."""
+    try:
+        await settle_customer_spend(metadata, cost, store)
+    except Exception:  # noqa: BLE001  # Redis clients raise their own hierarchies
+        verbose_proxy_logger.exception("Failed to raise the customer spend counters")
 
 
 async def _reconcile_budget_reservation_before_db_update(

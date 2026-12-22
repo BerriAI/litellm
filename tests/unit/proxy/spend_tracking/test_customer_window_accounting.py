@@ -501,6 +501,59 @@ async def test_admitted_windows_are_charged_during_policy_outage(
     assert customers == sorted((scope.key, scope.entity_id, 0.75) for scope in scopes)
 
 
+@pytest.mark.asyncio
+async def test_a_redis_outage_after_admission_still_queues_the_customer_and_window_spend(
+    accounting_state: tuple[FakeSpendCounters, DBSpendUpdateWriter, MagicMock], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend, writer, prisma = accounting_state
+    monkeypatch.setattr(ps, "general_settings", {})
+    monkeypatch.setattr(ps, "disable_spend_logs", False)
+    now: Final = datetime.now(timezone.utc)
+    hierarchy: Final = CustomerHierarchyAuth(
+        customer_org_id="org",
+        scopes=(CustomerScopeAuth(key="customer_org", entity_id="org", budget_limits=LIMITS),),
+    )
+    backend.fail = True
+
+    _ = await _update_database_and_spend_counters_in_batch(
+        proxy_logging_obj=ps.proxy_logging_obj,
+        spend_writer=writer,
+        increment_spend_counters=ps.increment_spend_counters,
+        user_api_key=None,
+        user_id=None,
+        end_user_id=None,
+        team_id=None,
+        org_id=None,
+        kwargs={
+            "model": "gpt-4o-mini",
+            "call_type": "acompletion",
+            "litellm_call_id": "redis-outage",
+            "litellm_params": {
+                "metadata": {
+                    "user_api_key_customer_org_id": "org",
+                    "user_api_key_customer_hierarchy": hierarchy.model_dump(mode="json"),
+                }
+            },
+        },
+        completion_response=ModelResponse(
+            model="gpt-4o-mini", usage=Usage(prompt_tokens=2, completion_tokens=3)
+        ),
+        start_time=now,
+        end_time=now,
+        response_cost=0.75,
+        budget_reservation=None,
+        request_tags=None,
+        model_access_groups=None,
+        project_id=None,
+        customer_counters=customer_window_counters("customer_org", "org", LIMITS, now=now),
+    )
+    await drain_logging_tasks()
+
+    windows, customers = await _charged_windows_and_customers(writer, prisma, ledger=False)
+    assert windows == [("customer_org", "org", "12mo", 0.75), ("customer_org", "org", "1mo", 0.75)]
+    assert customers == [("customer_org", "org", 0.75)]
+
+
 def test_saved_window_start_names_the_counter_until_its_reset_passes():
     settings: Final = BudgetResetSettings(timezone="UTC", reset_time_of_day=time(6, 0))
     created: Final = datetime(2026, 11, 13, 3, tzinfo=timezone.utc)
