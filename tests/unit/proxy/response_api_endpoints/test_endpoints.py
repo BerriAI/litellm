@@ -3237,6 +3237,11 @@ class TestResponsesWSFirstFrameModelAuth:
                 "my-alias",
                 False,
             ),
+            (
+                UserAPIKeyAuth(api_key="hashed-fixture-key", aliases={"claude-haiku-5-5": "managed-group"}),
+                "claude-haiku-5-5",
+                False,
+            ),
         ],
         ids=[
             "requested-group-after-fallback",
@@ -3244,6 +3249,7 @@ class TestResponsesWSFirstFrameModelAuth:
             "key-alias-after-fallback",
             "key-alias",
             "team-alias",
+            "key-alias-named-like-a-model",
         ],
     )
     def test_managed_websocket_turns_naming_the_model_the_socket_opened_with_are_answered(
@@ -3268,8 +3274,10 @@ class TestResponsesWSFirstFrameModelAuth:
                 assert prime.headers["x-litellm-model-group"] == "managed-backup"
             with TestClient(app).websocket_connect("/v1/responses") as websocket:
                 turn_endings: Final = tuple(_turn_ending(websocket, client_model, word) for word in ("one", "two"))
+            sent_models: Final = {json.loads(call.request.content)["model"] for call in transport.calls}
 
         assert turn_endings == ("response.completed", "response.completed")
+        assert sent_models == {"claude-sonnet-5-6"}
 
     def test_managed_websocket_turns_naming_a_fallen_back_group_named_like_a_model_get_the_backup_model_like_http(
         self, monkeypatch: pytest.MonkeyPatch
