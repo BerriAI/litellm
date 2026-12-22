@@ -1,7 +1,7 @@
 import asyncio
 from collections.abc import Mapping
 from datetime import datetime, time, timezone
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
@@ -84,6 +84,51 @@ class _RustBackend:
     @property
     def redis(self) -> Mapping[str, float]:
         return self._store.snapshot()
+
+
+_CUSTOMER_TABLES: Final = MappingProxyType(
+    {
+        "LiteLLM_CustomerOrganizationTable": "customer_org",
+        "LiteLLM_CustomerTeamTable": "customer_team",
+        "LiteLLM_CustomerMemberTable": "customer_member",
+    }
+)
+
+
+async def _charged_windows_and_customers(
+    writer: DBSpendUpdateWriter, prisma: MagicMock, *, ledger: bool
+) -> tuple[list[tuple[str, str, str, float]], list[tuple[str, str, float]]]:
+    """What one request charges, read from its stored delivery with the ledger on and from the queues with it off."""
+    windows: Final = await writer.window_spend_update_queue.flush_and_get_aggregated_window_spend_transactions()
+    queued: Final = await writer.spend_update_queue.flush_all_updates_from_in_memory_queue()
+    customers: Final = [
+        (item["entity_type"].value, item["entity_id"], item["response_cost"])
+        for item in queued
+        if item["entity_type"].value in _CUSTOMER_TABLES.values()
+    ]
+    if not ledger:
+        assert all("accounting_payload" not in row for row in prisma.spend_log_transactions)
+        return (
+            sorted((row["entity_type"], row["entity_id"], row["window_duration"], row["spend"]) for row in windows),
+            sorted(customers),
+        )
+    assert windows == ()
+    assert customers == []
+    assert len(prisma.spend_log_transactions) == 1
+    contributions: Final = project(prisma.spend_log_transactions[0]["accounting_payload"])
+    return (
+        sorted(
+            (key["entity_type"], key["entity_id"], key["window_duration"], dict(row.increments)["spend"])
+            for row in contributions
+            if row.table == "LiteLLM_BudgetWindowSpend"
+            for key in (dict(row.key),)
+        ),
+        sorted(
+            (_CUSTOMER_TABLES[row.table], row.key[0][1], dict(row.increments)["spend"])
+            for row in contributions
+            if row.table in _CUSTOMER_TABLES
+        ),
+    )
 
 
 @pytest.mark.parametrize("scope", ("customer_org", "customer_team", "customer_member"))
@@ -193,7 +238,7 @@ async def test_real_cost_callback_keeps_customer_scalar_and_window_cost_once(
     status,
 ):
     writer, prisma = accounting_state[1:]
-    backend: Final = _RustBackend(monkeypatch)  # a customer request stores a delivery whatever the setting says
+    backend: Final = _RustBackend(monkeypatch)
     monkeypatch.setattr(ps, "general_settings", {"use_spend_logs_ledger": ledger})
     monkeypatch.setattr(ps, "disable_spend_logs", disable_logs)
     now: Final = datetime.now(timezone.utc)
@@ -235,25 +280,13 @@ async def test_real_cost_callback_keeps_customer_scalar_and_window_cost_once(
     )
     await drain_logging_tasks()
     assert tuple(backend.redis[counter.counter_key] for counter in counters) == (0.75, 0.75)
-    window_rows: Final = await writer.window_spend_update_queue.flush_and_get_aggregated_window_spend_transactions()
-    assert window_rows == ()
-    assert len(prisma.spend_log_transactions) == 1
-    contributions: Final = project(prisma.spend_log_transactions[0]["accounting_payload"])
-    window_contributions: Final = tuple(row for row in contributions if row.table == "LiteLLM_BudgetWindowSpend")
-    assert len(window_contributions) == 2
-    assert all(dict(row.increments)["spend"] == 0.75 for row in window_contributions)
-    scalar: Final = tuple(
-        row
-        for row in contributions
-        if row.table
-        in (
-            "LiteLLM_CustomerOrganizationTable",
-            "LiteLLM_CustomerTeamTable",
-            "LiteLLM_CustomerMemberTable",
-        )
-    )
-    assert len(scalar) == 3
-    assert all(dict(row.increments)["spend"] == 0.75 for row in scalar)
+    windows, customers = await _charged_windows_and_customers(writer, prisma, ledger=ledger)
+    assert windows == [("customer_member", "member", "12mo", 0.75), ("customer_member", "member", "1mo", 0.75)]
+    assert customers == [
+        ("customer_member", "member", 0.75),
+        ("customer_org", "org", 0.75),
+        ("customer_team", "team", 0.75),
+    ]
 
 
 @pytest.mark.asyncio
@@ -376,7 +409,7 @@ async def test_admitted_windows_are_charged_during_policy_outage(
     accounting_state, monkeypatch: pytest.MonkeyPatch, member, ledger: bool, failure
 ):
     writer, prisma = accounting_state[1:]
-    backend: Final = _RustBackend(monkeypatch)  # a customer request stores a delivery whatever the setting says
+    backend: Final = _RustBackend(monkeypatch)
     scopes: Final = (
         CustomerScopeAuth(key="customer_org", entity_id="org", budget_limits=LIMITS),
         *(
@@ -461,18 +494,11 @@ async def test_admitted_windows_are_charged_during_policy_outage(
     for scope in scopes:
         for counter in customer_window_counters(scope.key, scope.entity_id, LIMITS):
             assert backend.redis[counter.counter_key] == 0.75
-    queued: Final = await writer.window_spend_update_queue.flush_and_get_aggregated_window_spend_transactions()
-    assert queued == ()
-    assert len(prisma.spend_log_transactions) == 1
-    contributions: Final = project(prisma.spend_log_transactions[0]["accounting_payload"])
-    rows: Final = tuple(row for row in contributions if row.table == "LiteLLM_BudgetWindowSpend")
-    assert len(rows) == 2 * len(scopes)
-    assert {dict(row.key)["entity_id"] for row in rows} == {scope.entity_id for scope in scopes}
-    assert {dict(row.key)["window_duration"] for row in rows} == {"1mo", "12mo"}
-    assert all(dict(row.increments)["spend"] == 0.75 for row in rows)
-    scalar: Final = tuple(row for row in contributions if row.table.startswith("LiteLLM_Customer"))
-    assert len(scalar) == len(scopes)
-    assert all(dict(row.increments)["spend"] == 0.75 for row in scalar)
+    windows, customers = await _charged_windows_and_customers(writer, prisma, ledger=ledger)
+    assert windows == sorted(
+        (scope.key, scope.entity_id, duration, 0.75) for duration in ("1mo", "12mo") for scope in scopes
+    )
+    assert customers == sorted((scope.key, scope.entity_id, 0.75) for scope in scopes)
 
 
 def test_saved_window_start_names_the_counter_until_its_reset_passes():
