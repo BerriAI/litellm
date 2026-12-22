@@ -416,5 +416,20 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "scalix": {
+    "base_url": "https://api.scalix.world/v1",
+    "api_key_env": "SCALIX_API_KEY",
+    "api_base_env": "SCALIX_API_BASE",
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_reasoning": true
+    },
+    "supported_endpoints": [
+      "/v1/chat/completions",
+      "/v1/embeddings",
+      "/v1/audio/speech",
+      "/v1/audio/transcriptions"
+    ]
   }
 }
