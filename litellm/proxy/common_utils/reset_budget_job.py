@@ -1082,6 +1082,8 @@ class ResetBudgetJob:
         if await lock_manager.renew_lock(cronjob_id=RESET_BUDGET_JOB_NAME, ttl=RESET_BUDGET_JOB_LOCK_TTL_SECONDS):
             self._lease_renewed_at = self._clock()
             return
+        if self._clock() - renewed_at < RESET_BUDGET_JOB_LOCK_TTL_SECONDS:
+            return
         self._lease_renewed_at = None
         verbose_proxy_logger.warning(
             "Reset budget job: could not renew the reset lease, so another pod may start sweeping the same budgets"

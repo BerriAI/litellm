@@ -5,6 +5,7 @@ import sys
 import types
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from datetime import time as dt_time
 from typing import Any, Dict, Final, List, Optional, TypeVar, cast
@@ -15,6 +16,7 @@ import httpx
 import prisma
 import pytest
 from pydantic import TypeAdapter
+from redis.exceptions import ConnectionError as RedisConnectionError
 
 from litellm.constants import (
     PROXY_BUDGET_RESCHEDULER_MIN_TIME,
@@ -4319,23 +4321,33 @@ def test_reset_budget_lease_outlives_one_scheduler_tick(monkeypatch):
 
 
 class _SlowSweepPrismaClient(MockPrismaClient):
-    """Each read of the sweep takes half the reset lease's TTL, and ``on_read`` runs as a read starts, standing in
-    for whatever else happens on the fleet meanwhile."""
+    """Each read of the sweep takes ``read_seconds``, half the reset lease's TTL unless a test picks otherwise, and
+    ``on_read`` runs as a read starts, standing in for whatever else happens on the fleet meanwhile."""
 
-    def __init__(self, store: ScriptedClockedLockStore, on_read: Callable[[str], Awaitable[None]]):
+    def __init__(
+        self,
+        store: ScriptedClockedLockStore,
+        on_read: Callable[[str], Awaitable[None]],
+        read_seconds: float = RESET_BUDGET_JOB_LOCK_TTL_SECONDS / 2,
+    ):
         super().__init__()
         self.db.query_raw = AsyncMock(return_value=[])
         self._store = store
         self._on_read = on_read
+        self._read_seconds = read_seconds
 
     async def get_data(self, table_name, query_type, **kwargs):
-        self._store.now += RESET_BUDGET_JOB_LOCK_TTL_SECONDS / 2
+        self._store.now += self._read_seconds
         await self._on_read(table_name)
         return await super().get_data(table_name, query_type, **kwargs)
 
 
-def _slow_sweep(store: ScriptedClockedLockStore, on_read: Callable[[str], Awaitable[None]]):
-    prisma_client = _SlowSweepPrismaClient(store, on_read)
+def _slow_sweep(
+    store: ScriptedClockedLockStore,
+    on_read: Callable[[str], Awaitable[None]],
+    read_seconds: float = RESET_BUDGET_JOB_LOCK_TTL_SECONDS / 2,
+):
+    prisma_client = _SlowSweepPrismaClient(store, on_read, read_seconds)
     job = ResetBudgetJob(
         proxy_logging_obj=MockProxyLogging(),
         prisma_client=prisma_client,
@@ -4362,6 +4374,47 @@ def test_a_sweep_that_outruns_the_reset_lease_keeps_it_so_no_other_pod_starts_a_
     assert "budget" in [call["table_name"] for call in sweeping_prisma_client.get_data_calls]
     assert not _swept(other_prisma_client)
     assert store.raw(PodLockManager.get_redis_lock_key(RESET_BUDGET_JOB_NAME)) is None
+
+
+@dataclass
+class _FlakyLockStore(ScriptedClockedLockStore):
+    unreachable: bool = False
+
+    def async_register_script(self, script: str) -> Callable[..., Awaitable[object]]:
+        run = super().async_register_script(script)
+
+        async def run_unless_unreachable(keys: Sequence[str], args: Sequence[object]) -> object:
+            if self.unreachable:
+                raise RedisConnectionError("Redis did not answer")
+            return await run(keys=keys, args=args)
+
+        return run_unless_unreachable
+
+    async def async_get_cache(self, key: str, **kwargs: object) -> object:
+        if self.unreachable:
+            raise RedisConnectionError("Redis did not answer")
+        return await super().async_get_cache(key, **kwargs)
+
+
+def test_a_sweep_keeps_its_lease_through_one_renewal_redis_could_not_answer(monkeypatch):
+    """A renewal that fails because Redis blipped is tried again on the sweep's next read, so the lease does not
+    lapse and let another pod start a second sweep over tiers this one has not committed yet."""
+    store = _FlakyLockStore()
+    other_pod, other_prisma_client = _make_leader_election_job(monkeypatch, PodLockManager(redis_cache=store))
+
+    async def redis_blips_then_other_pod_ticks(table_name: str) -> None:
+        store.unreachable = table_name == "user"
+        if table_name == "budget":
+            await other_pod.reset_budget()
+
+    sweeping_pod, sweeping_prisma_client = _slow_sweep(
+        store, redis_blips_then_other_pod_ticks, read_seconds=RESET_BUDGET_JOB_LOCK_TTL_SECONDS / 4
+    )
+
+    asyncio.run(sweeping_pod.reset_budget())
+
+    assert "budget" in [call["table_name"] for call in sweeping_prisma_client.get_data_calls]
+    assert not _swept(other_prisma_client)
 
 
 def test_a_sweep_whose_lease_was_taken_over_finishes_and_leaves_the_new_holders_lease(monkeypatch):
