@@ -469,10 +469,13 @@ def kwargs_for_input(
     kwargs: Mapping[str, object], input: object, input_index: int
 ) -> dict[str, object]:  # mutable-ok: spread as the cache key kwargs
     """The call kwargs narrowed to one input and the ``extra_body`` item written for it, so a cached embedding is only
-    reused for the same input under the same item."""
+    reused for the same input under the same item. ``litellm_params`` is copied because ``get_cache_key`` memoizes the
+    computed key inside it, which must not leak into the next input's key."""
+    litellm_params: Final = kwargs.get("litellm_params")
     return {
         **kwargs,
         "input": input,
+        **({"litellm_params": {**litellm_params}} if isinstance(litellm_params, Mapping) else {}),
         **(
             {"extra_body": extra_body_for_inputs(kwargs["extra_body"], (input_index,))}
             if has_per_input_extra_body(kwargs)
