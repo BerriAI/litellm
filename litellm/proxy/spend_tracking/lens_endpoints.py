@@ -16,6 +16,14 @@ from litellm.proxy.management_endpoints.common_daily_activity import (
     parse_canonical_date_range,
     raise_public,
 )
+from litellm.proxy.spend_tracking.lens_roi import (
+    GITHUB_NOT_CONNECTED,
+    LensRoi,
+    PullRequestReport,
+    github_connected,
+    load_report,
+    merged_by_person,
+)
 from litellm.proxy.spend_tracking.spend_management_endpoints import is_admin_view_safe
 from litellm.proxy.utils import PrismaClient, query_raw_within_statement_timeout
 
@@ -130,6 +138,7 @@ class SpendInsights(_Frozen):
     by_task: Sequence[TaskSpend]
     by_team: Sequence[TeamSpend]
     by_month: Sequence[MonthSpend]
+    roi: LensRoi
     optimize: Sequence[Optimization]
 
 
@@ -318,7 +327,12 @@ def _by_task(rows: Iterable[tuple[str, float]]) -> Mapping[str, float]:
 
 
 def build_insights(
-    rows: Sequence[LensRow], totals: Sequence[_TotalsRow], sessions: int, days: int, today: date | None = None
+    rows: Sequence[LensRow],
+    totals: Sequence[_TotalsRow],
+    sessions: int,
+    days: int,
+    today: date | None = None,
+    prs: PullRequestReport = GITHUB_NOT_CONNECTED,
 ) -> SpendInsights:
     task_rows: Final = tuple(row for row in rows if row.tag.startswith(_TASK_PREFIX))
     team_keys: Final = sorted({(row.team_id, row.team_alias) for row in task_rows}, key=repr)
@@ -326,6 +340,7 @@ def build_insights(
         team: _by_task((row.tag.removeprefix(_TASK_PREFIX), row.spend) for row in task_rows if row.team_id == team[0])
         for team in team_keys
     }
+    month_spend: Final = {row.month: row.spend or 0.0 for row in totals}
     return SpendInsights(
         total_spend=sum(row.spend or 0.0 for row in totals),
         labeled_spend=sum(row.spend for row in task_rows),
@@ -343,15 +358,23 @@ def build_insights(
         ),
         by_team=sorted(
             (
-                TeamSpend(team_id=team_id, team_alias=alias, spend=sum(tasks.values()), by_task=tasks)
+                TeamSpend(
+                    team_id=team_id,
+                    team_alias=alias,
+                    spend=sum(tasks.values()),
+                    merged_prs=prs.merged_by_team(team_id),
+                    by_task=tasks,
+                )
                 for (team_id, alias), tasks in team_tasks.items()
             ),
             key=lambda item: item.spend,
             reverse=True,
         ),
-        by_month=sorted(
-            (MonthSpend(month=row.month, spend=row.spend or 0.0) for row in totals), key=lambda item: item.month
+        by_month=tuple(
+            MonthSpend(month=month, spend=month_spend.get(month, 0.0), merged_prs=prs.merged_in_month(month))
+            for month in sorted({*month_spend, *prs.by_month})
         ),
+        roi=prs.roi,
         optimize=optimizations(rows, days, today=today),
     )
 
@@ -389,8 +412,9 @@ async def lens_spend_insights(
     end_date: str,
     organization_id: str | None = None,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+    connected: bool = Depends(github_connected),
 ) -> SpendInsights:
-    """Where AI spend goes by task, team and month, plus savings suggestions, from Lens request labels."""
+    """Where AI spend goes by task, team and month, cost per merged PR, and savings suggestions."""
     _require_admin(user_api_key_dict)
     start, end = _date_range(start_date, end_date)
     prisma_client: Final = _prisma()
@@ -402,7 +426,8 @@ async def lens_spend_insights(
     rows: Final = TypeAdapter(tuple[LensRow, ...]).validate_python(await read(_LENS_ROWS_SQL))
     totals: Final = TypeAdapter(tuple[_TotalsRow, ...]).validate_python(await read(_TOTALS_SQL))
     sessions: Final = TypeAdapter(tuple[_SessionsRow, ...]).validate_python(await read(_SESSIONS_SQL))
-    return build_insights(rows, totals, sessions[0].sessions if sessions else 0, (end - start).days + 1)
+    prs: Final = await load_report(prisma_client, start, end, organization_id, connected)
+    return build_insights(rows, totals, sessions[0].sessions if sessions else 0, (end - start).days + 1, prs=prs)
 
 
 @router.get(
@@ -416,20 +441,33 @@ async def lens_team_people(
     start_date: str,
     end_date: str,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+    connected: bool = Depends(github_connected),
 ) -> list[PersonSpend]:
     """Lens spend for each person on one team, split by task."""
     _require_admin(user_api_key_dict)
     start, end = _date_range(start_date, end_date)
+    prisma_client: Final = _prisma()
     raw: Final = await query_raw_within_statement_timeout(
-        _prisma(), _PEOPLE_SQL, start.isoformat(), end.isoformat(), team_id, what="Lens spend insights"
+        prisma_client, _PEOPLE_SQL, start.isoformat(), end.isoformat(), team_id, what="Lens spend insights"
     )
     rows: Final = TypeAdapter(tuple[_PersonRow, ...]).validate_python(raw)
+    merged: Final = await merged_by_person(prisma_client, start, end, team_id, connected)
     people: Final = sorted({(row.user_id, row.user_email) for row in rows}, key=repr)
     return sorted(
-        (_person(user_id, email, rows) for user_id, email in people), key=lambda person: person.spend, reverse=True
+        (_person(user_id, email, rows, merged) for user_id, email in people),
+        key=lambda person: person.spend,
+        reverse=True,
     )
 
 
-def _person(user_id: str | None, email: str | None, rows: Sequence[_PersonRow]) -> PersonSpend:
+def _person(
+    user_id: str | None, email: str | None, rows: Sequence[_PersonRow], merged: Mapping[str, int] | None
+) -> PersonSpend:
     tasks: Final = _by_task((row.task, row.spend) for row in rows if row.user_id == user_id)
-    return PersonSpend(user_id=user_id, user_email=email, spend=sum(tasks.values()), by_task=tasks)
+    return PersonSpend(
+        user_id=user_id,
+        user_email=email,
+        spend=sum(tasks.values()),
+        merged_prs=None if merged is None else merged.get(user_id or "", 0),
+        by_task=tasks,
+    )
