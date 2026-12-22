@@ -3812,6 +3812,48 @@ def test_gemini_stream_that_names_its_finish_after_earlier_chunks_completes(
     assert finish_reasons == [expected]
 
 
+_SSE_COMMENT: Final = ": keep-alive\r\n\r\n"
+
+
+@pytest.mark.usefixtures("_gemini_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize("comment_index", [0, 1, 2], ids=["before_first_event", "between_events", "after_last_event"])
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+async def test_gemini_stream_ignores_sse_comment_lines(
+    respx_mock: respx.MockRouter, comment_index: int, sync_stream: bool
+) -> None:
+    events: Final = tuple(
+        f"data: {json.dumps(event)}\r\n\r\n"
+        for event in (
+            _gemini_stream_chunk({"text": "The capital of France "}),
+            _gemini_stream_chunk({"text": "is Paris."}, finish_reason="STOP"),
+        )
+    )
+    body: Final = "".join((*events[:comment_index], _SSE_COMMENT, *events[comment_index:]))
+    respx_mock.post(f"{GEMINI_MODELS_URL}/gemini-2.5-flash:streamGenerateContent?alt=sse").mock(
+        return_value=httpx.Response(200, content=body.encode(), headers={"content-type": "text/event-stream"})
+    )
+    request: Final = {
+        "model": "gemini/gemini-2.5-flash",
+        "messages": [{"role": "user", "content": "What is the capital of France?"}],
+        "stream": True,
+        "api_key": "test-api-key",
+    }
+
+    chunks: Final = (
+        list(litellm.completion(**request))
+        if sync_stream
+        else [chunk async for chunk in await litellm.acompletion(**request)]
+    )
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks if chunk.choices) == (
+        "The capital of France is Paris."
+    )
+    assert [chunk.choices[0].finish_reason for chunk in chunks if chunk.choices and chunk.choices[0].finish_reason] == [
+        "stop"
+    ]
+
+
 @pytest.mark.respx(assert_all_called=True)
 def test_system_message_with_no_user_message(respx_mock: respx.MockRouter) -> None:
     route: Final = respx_mock.post(f"{GEMINI_MODELS_URL}/gemini-2.5-flash:generateContent").mock(
