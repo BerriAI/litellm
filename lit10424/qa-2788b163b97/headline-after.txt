@@ -1,0 +1,111 @@
+########## HEADLINE chat: prod-chat (qa-prodchat) cooldown, recovery, metrics after each success ##########
+[gate] deployment prodchat -> pass  (07:22:30.080)
+--- step 1: provider healthy
+$ curl -sS --max-time 60 -w '\nHTTP %{http_code}  x-litellm-model-id=%header{x-litellm-model-id}  x-litellm-cache-key=%header{x-litellm-cache-key}\n' http://127.0.0.1:26123/v1/chat/completions -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' -d '{"model":"prod-chat","messages":[{"role":"user","content":"Reply with the single word ok. qa6-head-1"}],"max_tokens":5}'
+{"id":"chatcmpl-ExoUYfE3f2LzbXI9CllSE6cSjyEOD","created":1797924150,"model":"prod-chat","object":"chat.completion","system_fingerprint":"fp_4525505969","choices":[{"finish_reason":"stop","index":0,"message":{"content":"ok","role":"assistant","annotations":[],"refusal":null},"provider_specific_fields":{},"logprobs":null}],"usage":{"completion_tokens":1,"prompt_tokens":19,"total_tokens":20,"completion_tokens_details":{"accepted_prediction_tokens":0,"audio_tokens":0,"reasoning_tokens":0,"rejected_prediction_tokens":0},"prompt_tokens_details":{"audio_tokens":0,"cached_tokens":0}},"service_tier":"default"}
+HTTP 200  x-litellm-model-id=qa-prodchat  x-litellm-cache-key=
+
+$ curl -sS --max-time 10 http://127.0.0.1:26123/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -E '^litellm_deployment_state\{' | grep 'model_id="qa-prodchat"' | sort | grep . || echo '(no litellm_deployment_state line for qa-prodchat)'
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-prodchat",pid="2264177"} 0.0
+
+[gate] deployment prodchat -> badkey  (07:22:32.263)
+--- step 2: provider rejects the key
+$ curl -sS --max-time 60 -w '\nHTTP %{http_code}  x-litellm-model-id=%header{x-litellm-model-id}  x-litellm-cache-key=%header{x-litellm-cache-key}\n' http://127.0.0.1:26123/v1/chat/completions -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' -d '{"model":"prod-chat","messages":[{"role":"user","content":"Reply with the single word ok. qa6-head-2"}],"max_tokens":5}'
+{"error":{"message":"litellm.AuthenticationError: AuthenticationError: OpenAIException - Incorrect API key provided: <invalid test key>. You can find your API key at https://platform.openai.com/account/api-keys.\n\nLiteLLM: model group 'prod-chat' failed with the error above. No fallback was attempted.","type":"authentication_error","param":null,"code":"401","provider_specific_fields":{"code":"invalid_api_key"}}}
+HTTP 401  x-litellm-model-id=qa-prodchat  x-litellm-cache-key=
+
+$ curl -sS --max-time 10 http://127.0.0.1:26123/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -E '^litellm_deployment_state\{' | grep 'model_id="qa-prodchat"' | sort | grep . || echo '(no litellm_deployment_state line for qa-prodchat)'
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-prodchat",pid="2264176"} 1.0
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-prodchat",pid="2264177"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="prod-chat",model_id="qa-prodchat",pid="2264176"} 2.0
+
+--- step 2b: request during the cooldown
+$ curl -sS --max-time 60 -w '\nHTTP %{http_code}  x-litellm-model-id=%header{x-litellm-model-id}  x-litellm-cache-key=%header{x-litellm-cache-key}\n' http://127.0.0.1:26123/v1/chat/completions -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' -d '{"model":"prod-chat","messages":[{"role":"user","content":"Reply with the single word ok. qa6-head-3"}],"max_tokens":5}'
+{"error":{"message":"No deployments available for selected model, Try again in 10 seconds. All deployments for selected model are in cooldown. Passed model=prod-chat. pre-call-checks=False, cooldown_list=['qa-prodchat']","type":"all_deployments_in_cooldown","param":null,"code":"429"}}
+HTTP 429  x-litellm-model-id=  x-litellm-cache-key=
+
+$ curl -sS --max-time 10 http://127.0.0.1:26123/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -E '^litellm_deployment_state\{' | grep 'model_id="qa-prodchat"' | sort | grep . || echo '(no litellm_deployment_state line for qa-prodchat)'
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-prodchat",pid="2264176"} 1.0
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-prodchat",pid="2264177"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="prod-chat",model_id="qa-prodchat",pid="2264176"} 2.0
+
+[gate] deployment prodchat -> pass  (07:22:46.298)
+--- step 3.1: provider recovered, success 1
+$ curl -sS --max-time 60 -w '\nHTTP %{http_code}  x-litellm-model-id=%header{x-litellm-model-id}  x-litellm-cache-key=%header{x-litellm-cache-key}\n' http://127.0.0.1:26123/v1/chat/completions -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' -d '{"model":"prod-chat","messages":[{"role":"user","content":"Reply with the single word ok. qa6-head-4"}],"max_tokens":5}'
+{"id":"chatcmpl-ExoUoeyrgrq00sNPPqqEEMlSO2wCd","created":1797924166,"model":"prod-chat","object":"chat.completion","system_fingerprint":"fp_ca7dcfed6f","choices":[{"finish_reason":"stop","index":0,"message":{"content":"ok","role":"assistant","annotations":[],"refusal":null},"provider_specific_fields":{},"logprobs":null}],"usage":{"completion_tokens":1,"prompt_tokens":19,"total_tokens":20,"completion_tokens_details":{"accepted_prediction_tokens":0,"audio_tokens":0,"reasoning_tokens":0,"rejected_prediction_tokens":0},"prompt_tokens_details":{"audio_tokens":0,"cached_tokens":0}},"service_tier":"default"}
+HTTP 200  x-litellm-model-id=qa-prodchat  x-litellm-cache-key=
+
+$ curl -sS --max-time 10 http://127.0.0.1:26123/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -E '^litellm_deployment_state\{' | grep 'model_id="qa-prodchat"' | sort | grep . || echo '(no litellm_deployment_state line for qa-prodchat)'
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-prodchat",pid="2264176"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-prodchat",pid="2264177"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="prod-chat",model_id="qa-prodchat",pid="2264176"} 0.0
+
+--- step 3.2: provider recovered, success 2
+$ curl -sS --max-time 60 -w '\nHTTP %{http_code}  x-litellm-model-id=%header{x-litellm-model-id}  x-litellm-cache-key=%header{x-litellm-cache-key}\n' http://127.0.0.1:26123/v1/chat/completions -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' -d '{"model":"prod-chat","messages":[{"role":"user","content":"Reply with the single word ok. qa6-head-5"}],"max_tokens":5}'
+{"id":"chatcmpl-ExoUqEcRDK9hMaasIbHzLMdOVK3kU","created":1797924168,"model":"prod-chat","object":"chat.completion","system_fingerprint":"fp_58bb4b33ad","choices":[{"finish_reason":"stop","index":0,"message":{"content":"ok","role":"assistant","annotations":[],"refusal":null},"provider_specific_fields":{},"logprobs":null}],"usage":{"completion_tokens":1,"prompt_tokens":19,"total_tokens":20,"completion_tokens_details":{"accepted_prediction_tokens":0,"audio_tokens":0,"reasoning_tokens":0,"rejected_prediction_tokens":0},"prompt_tokens_details":{"audio_tokens":0,"cached_tokens":0}},"service_tier":"default"}
+HTTP 200  x-litellm-model-id=qa-prodchat  x-litellm-cache-key=
+
+$ curl -sS --max-time 10 http://127.0.0.1:26123/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -E '^litellm_deployment_state\{' | grep 'model_id="qa-prodchat"' | sort | grep . || echo '(no litellm_deployment_state line for qa-prodchat)'
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-prodchat",pid="2264176"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-prodchat",pid="2264177"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="prod-chat",model_id="qa-prodchat",pid="2264176"} 0.0
+
+--- step 3.3: provider recovered, success 3
+$ curl -sS --max-time 60 -w '\nHTTP %{http_code}  x-litellm-model-id=%header{x-litellm-model-id}  x-litellm-cache-key=%header{x-litellm-cache-key}\n' http://127.0.0.1:26123/v1/chat/completions -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' -d '{"model":"prod-chat","messages":[{"role":"user","content":"Reply with the single word ok. qa6-head-6"}],"max_tokens":5}'
+{"id":"chatcmpl-ExoUtlNBoGHAjtKJdmWuGmD9guXXT","created":1797924171,"model":"prod-chat","object":"chat.completion","system_fingerprint":"fp_346145fe65","choices":[{"finish_reason":"stop","index":0,"message":{"content":"ok","role":"assistant","annotations":[],"refusal":null},"provider_specific_fields":{},"logprobs":null}],"usage":{"completion_tokens":1,"prompt_tokens":19,"total_tokens":20,"completion_tokens_details":{"accepted_prediction_tokens":0,"audio_tokens":0,"reasoning_tokens":0,"rejected_prediction_tokens":0},"prompt_tokens_details":{"audio_tokens":0,"cached_tokens":0}},"service_tier":"default"}
+HTTP 200  x-litellm-model-id=qa-prodchat  x-litellm-cache-key=
+
+$ curl -sS --max-time 10 http://127.0.0.1:26123/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -E '^litellm_deployment_state\{' | grep 'model_id="qa-prodchat"' | sort | grep . || echo '(no litellm_deployment_state line for qa-prodchat)'
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-prodchat",pid="2264176"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-prodchat",pid="2264177"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="prod-chat",model_id="qa-prodchat",pid="2264176"} 0.0
+
+--- step 3.4: provider recovered, success 4
+$ curl -sS --max-time 60 -w '\nHTTP %{http_code}  x-litellm-model-id=%header{x-litellm-model-id}  x-litellm-cache-key=%header{x-litellm-cache-key}\n' http://127.0.0.1:26123/v1/chat/completions -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' -d '{"model":"prod-chat","messages":[{"role":"user","content":"Reply with the single word ok. qa6-head-7"}],"max_tokens":5}'
+{"id":"chatcmpl-ExoUvMtX9PTSJq7WrgLHZ6aQ8n58y","created":1797924173,"model":"prod-chat","object":"chat.completion","system_fingerprint":"fp_ca7dcfed6f","choices":[{"finish_reason":"stop","index":0,"message":{"content":"ok","role":"assistant","annotations":[],"refusal":null},"provider_specific_fields":{},"logprobs":null}],"usage":{"completion_tokens":1,"prompt_tokens":19,"total_tokens":20,"completion_tokens_details":{"accepted_prediction_tokens":0,"audio_tokens":0,"reasoning_tokens":0,"rejected_prediction_tokens":0},"prompt_tokens_details":{"audio_tokens":0,"cached_tokens":0}},"service_tier":"default"}
+HTTP 200  x-litellm-model-id=qa-prodchat  x-litellm-cache-key=
+
+$ curl -sS --max-time 10 http://127.0.0.1:26123/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -E '^litellm_deployment_state\{' | grep 'model_id="qa-prodchat"' | sort | grep . || echo '(no litellm_deployment_state line for qa-prodchat)'
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-prodchat",pid="2264176"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-prodchat",pid="2264177"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="prod-chat",model_id="qa-prodchat",pid="2264176"} 0.0
+
+--- step 3.5: provider recovered, success 5
+$ curl -sS --max-time 60 -w '\nHTTP %{http_code}  x-litellm-model-id=%header{x-litellm-model-id}  x-litellm-cache-key=%header{x-litellm-cache-key}\n' http://127.0.0.1:26123/v1/chat/completions -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' -d '{"model":"prod-chat","messages":[{"role":"user","content":"Reply with the single word ok. qa6-head-8"}],"max_tokens":5}'
+{"id":"chatcmpl-ExoUyPFIjZ1X48VKydztvgL3yi0cg","created":1797924176,"model":"prod-chat","object":"chat.completion","system_fingerprint":"fp_cd23355c21","choices":[{"finish_reason":"stop","index":0,"message":{"content":"ok","role":"assistant","annotations":[],"refusal":null},"provider_specific_fields":{},"logprobs":null}],"usage":{"completion_tokens":1,"prompt_tokens":19,"total_tokens":20,"completion_tokens_details":{"accepted_prediction_tokens":0,"audio_tokens":0,"reasoning_tokens":0,"rejected_prediction_tokens":0},"prompt_tokens_details":{"audio_tokens":0,"cached_tokens":0}},"service_tier":"default"}
+HTTP 200  x-litellm-model-id=qa-prodchat  x-litellm-cache-key=
+
+$ curl -sS --max-time 10 http://127.0.0.1:26123/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -E '^litellm_deployment_state\{' | grep 'model_id="qa-prodchat"' | sort | grep . || echo '(no litellm_deployment_state line for qa-prodchat)'
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-prodchat",pid="2264176"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-prodchat",pid="2264177"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="prod-chat",model_id="qa-prodchat",pid="2264176"} 0.0
+
+--- step 3.6: provider recovered, success 6
+$ curl -sS --max-time 60 -w '\nHTTP %{http_code}  x-litellm-model-id=%header{x-litellm-model-id}  x-litellm-cache-key=%header{x-litellm-cache-key}\n' http://127.0.0.1:26123/v1/chat/completions -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' -d '{"model":"prod-chat","messages":[{"role":"user","content":"Reply with the single word ok. qa6-head-9"}],"max_tokens":5}'
+{"id":"chatcmpl-ExoV0f85OE3671m4eNScrUp3uzJ5v","created":1797924178,"model":"prod-chat","object":"chat.completion","system_fingerprint":"fp_6a4c5291a6","choices":[{"finish_reason":"stop","index":0,"message":{"content":"ok","role":"assistant","annotations":[],"refusal":null},"provider_specific_fields":{},"logprobs":null}],"usage":{"completion_tokens":1,"prompt_tokens":19,"total_tokens":20,"completion_tokens_details":{"accepted_prediction_tokens":0,"audio_tokens":0,"reasoning_tokens":0,"rejected_prediction_tokens":0},"prompt_tokens_details":{"audio_tokens":0,"cached_tokens":0}},"service_tier":"default"}
+HTTP 200  x-litellm-model-id=qa-prodchat  x-litellm-cache-key=
+
+$ curl -sS --max-time 10 http://127.0.0.1:26123/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -E '^litellm_deployment_state\{' | grep 'model_id="qa-prodchat"' | sort | grep . || echo '(no litellm_deployment_state line for qa-prodchat)'
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-prodchat",pid="2264176"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-prodchat",pid="2264177"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="prod-chat",model_id="qa-prodchat",pid="2264176"} 0.0
+
+--- step 3.7: provider recovered, success 7
+$ curl -sS --max-time 60 -w '\nHTTP %{http_code}  x-litellm-model-id=%header{x-litellm-model-id}  x-litellm-cache-key=%header{x-litellm-cache-key}\n' http://127.0.0.1:26123/v1/chat/completions -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' -d '{"model":"prod-chat","messages":[{"role":"user","content":"Reply with the single word ok. qa6-head-10"}],"max_tokens":5}'
+{"id":"chatcmpl-ExoV3lB5CPtIItxHPqCtEkwKRzDrm","created":1797924181,"model":"prod-chat","object":"chat.completion","system_fingerprint":"fp_ac3d611a02","choices":[{"finish_reason":"stop","index":0,"message":{"content":"ok","role":"assistant","annotations":[],"refusal":null},"provider_specific_fields":{},"logprobs":null}],"usage":{"completion_tokens":1,"prompt_tokens":19,"total_tokens":20,"completion_tokens_details":{"accepted_prediction_tokens":0,"audio_tokens":0,"reasoning_tokens":0,"rejected_prediction_tokens":0},"prompt_tokens_details":{"audio_tokens":0,"cached_tokens":0}},"service_tier":"default"}
+HTTP 200  x-litellm-model-id=qa-prodchat  x-litellm-cache-key=
+
+$ curl -sS --max-time 10 http://127.0.0.1:26123/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -E '^litellm_deployment_state\{' | grep 'model_id="qa-prodchat"' | sort | grep . || echo '(no litellm_deployment_state line for qa-prodchat)'
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-prodchat",pid="2264176"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-prodchat",pid="2264177"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="prod-chat",model_id="qa-prodchat",pid="2264176"} 0.0
+
+--- step 3.8: provider recovered, success 8
+$ curl -sS --max-time 60 -w '\nHTTP %{http_code}  x-litellm-model-id=%header{x-litellm-model-id}  x-litellm-cache-key=%header{x-litellm-cache-key}\n' http://127.0.0.1:26123/v1/chat/completions -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' -d '{"model":"prod-chat","messages":[{"role":"user","content":"Reply with the single word ok. qa6-head-11"}],"max_tokens":5}'
+{"id":"chatcmpl-ExoV5Jb7nrQxGlzeexAMCoIGUrr55","created":1797924183,"model":"prod-chat","object":"chat.completion","system_fingerprint":"fp_ac3d611a02","choices":[{"finish_reason":"stop","index":0,"message":{"content":"ok","role":"assistant","annotations":[],"refusal":null},"provider_specific_fields":{},"logprobs":null}],"usage":{"completion_tokens":1,"prompt_tokens":19,"total_tokens":20,"completion_tokens_details":{"accepted_prediction_tokens":0,"audio_tokens":0,"reasoning_tokens":0,"rejected_prediction_tokens":0},"prompt_tokens_details":{"audio_tokens":0,"cached_tokens":0}},"service_tier":"default"}
+HTTP 200  x-litellm-model-id=qa-prodchat  x-litellm-cache-key=
+
+$ curl -sS --max-time 10 http://127.0.0.1:26123/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -E '^litellm_deployment_state\{' | grep 'model_id="qa-prodchat"' | sort | grep . || echo '(no litellm_deployment_state line for qa-prodchat)'
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-prodchat",pid="2264176"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="gpt-4.1-mini",model_id="qa-prodchat",pid="2264177"} 0.0
+litellm_deployment_state{api_base="http://127.0.0.1:26104/d/prodchat/v1",api_provider="openai",litellm_model_name="prod-chat",model_id="qa-prodchat",pid="2264176"} 0.0
