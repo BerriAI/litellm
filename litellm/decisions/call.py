@@ -399,9 +399,13 @@ def _sent_provider_fields(kwargs: Mapping[str, object], names: Sequence[str]) ->
 def _split_provider_documents(
     fields: SystemOneRequestFields | OpenAIDecisionRequestFields,
     provider_config: BaseDecisionsConfig,
+    *,
+    takes_pdf: bool,
 ) -> tuple[SystemOneRequestFields | OpenAIDecisionRequestFields, Mapping[str, object]]:
     if fields.documents is None or "documents" not in provider_config.provider_request_fields:
         return fields, MappingProxyType({})
+    if not takes_pdf:
+        return replace(fields, documents=None), MappingProxyType({"documents": fields.documents})
     try:
         _DOCUMENTS_ADAPTER.validate_python(fields.documents)
     except ValidationError:
@@ -598,18 +602,20 @@ def deployment_refuses_media(
     takes_audio: Final = audio and _takes_audio(provider_config, canonical_model, custom_llm_provider, deployment)
     takes_videos: Final = videos and _takes_videos(provider_config, canonical_model, custom_llm_provider, deployment)
     takes_pdf: Final = _takes_pdf(provider_config, canonical_model, custom_llm_provider, deployment)
+    takes_documents: Final = takes_pdf or "documents" in provider_config.provider_request_fields
     if drops_params and decision_input is not None:
         headers: Final = decisions_outbound_headers(call_kwargs.get("extra_headers"), custom_llm_provider, call_kwargs)
         return _leaves_no_input(
             _with_images_surely_kept(
                 _supported_input(decision_input, provider_config, headers, supports_pdf=takes_pdf), provider_config
             ),
-            has_top_level_media=takes_audio or takes_videos or (documents and takes_pdf),
+            has_top_level_media=takes_audio or takes_videos or (documents and takes_documents),
         )
     return (
         (audio and not takes_audio)
         or (videos and not takes_videos)
-        or ((documents or file_input) and not takes_pdf)
+        or (documents and not takes_documents)
+        or (file_input and not takes_pdf)
         or (json_input and not provider_config.supports_json_input)
     )
 
@@ -975,10 +981,8 @@ def prepare_call(
         raise litellm.BadRequestError(message=str(error), model=model, llm_provider=provider) from error
     try:
         headers: Final = decisions_outbound_headers(extra_headers, provider, kwargs)
-        validated_fields, provider_documents = _split_provider_documents(fields, provider_config)
-        support: Final = _resolved_support(
-            provider_config, canonical_model, provider, headers, kwargs, validated_fields
-        )
+        support: Final = _resolved_support(provider_config, canonical_model, provider, headers, kwargs, fields)
+        validated_fields, provider_documents = _split_provider_documents(fields, provider_config, takes_pdf=support.pdf)
         request_safety_identifier: Final = _request_safety_identifier(safety_identifier, provider_config, kwargs)
         sent_fields: Final = _fields_without_unsupported_breakpoints(
             _fields_without_unsupported_media(validated_fields, support, kwargs), provider_config
