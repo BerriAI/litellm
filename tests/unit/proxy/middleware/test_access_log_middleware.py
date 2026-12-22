@@ -395,6 +395,32 @@ async def test_a_stream_whose_send_fails_once_the_client_left_is_logged_as_499_o
 
 
 @pytest.mark.asyncio
+async def test_an_accepted_websocket_whose_send_fails_once_the_client_left_keeps_its_101():
+    logger, lines = _access_logger()
+    clock = _Clock()
+
+    async def realtime(_: Scope, receive: Receive, send: Send) -> None:
+        await receive()
+        await send({"type": "websocket.accept"})
+        await send({"type": "websocket.send", "text": "ready"})
+        await send({"type": "websocket.send", "text": "done"})
+
+    async def connects() -> Message:
+        return {"type": "websocket.connect"}
+
+    middleware = AccessLogMiddleware(realtime, logger=logger, trusted_proxy_cidrs=lambda: (), clock=clock)
+
+    with pytest.raises(OSError, match="connection reset by peer"):
+        await middleware(
+            {"type": "websocket", "path": "/v1/realtime", "headers": [], "query_string": b""},
+            connects,
+            _send_fails_once_the_client_left(clock),
+        )
+
+    assert [line["status"] for line in lines.lines] == [101]
+
+
+@pytest.mark.asyncio
 async def test_work_after_the_whole_response_was_sent_is_not_counted_in_its_duration():
     logger, lines = _access_logger()
     clock = _Clock()

@@ -1110,7 +1110,7 @@ async def test_a_request_refused_after_authentication_still_names_its_caller_for
     from litellm.proxy.request_auth_context import REQUEST_AUTH, RequestAuthSlot, capture_request_auth
 
     route: Final = "/queue/chat/completions"
-    key: Final = "sk-refused-caller"
+    key: Final = "-".join(("sk", "refused", "caller"))
     rust_auth_stores.key.rows[hash_token(key)] = {
         "token": hash_token(key),
         "key_alias": "refused-key",

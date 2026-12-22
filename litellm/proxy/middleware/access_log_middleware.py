@@ -159,8 +159,8 @@ class _ObservedResponse:
         if self.complete and self.sent_ns is None:
             self.sent_ns = self.clock()
 
-    def observe_send_failed(self) -> None:
-        if self.client_left_ns is None:
+    def observe_send_failed(self, message: Message) -> None:
+        if self.client_left_ns is None and _message_fields(message).get("type", "").startswith("http."):
             self.client_left_ns = self.clock()
 
     def observe_received(self, message: Message) -> None:
@@ -254,7 +254,7 @@ class AccessLogMiddleware:
             try:
                 await send(message)
             except OSError:
-                response.observe_send_failed()
+                response.observe_send_failed(message)
                 raise
             response.observe_sent()
 

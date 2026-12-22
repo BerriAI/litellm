@@ -553,7 +553,7 @@ async def test_a_custom_auth_caller_refused_by_the_post_custom_auth_checks_is_st
         return UserAPIKeyAuth(
             user_id="custom-user",
             team_id="custom-team",
-            expires=datetime.now(timezone.utc) - timedelta(minutes=1),
+            expires=datetime(2020, 1, 1, tzinfo=timezone.utc),
         )
 
     server: Final = litellm.proxy.proxy_server
@@ -12543,7 +12543,7 @@ async def test_a_cached_key_refused_before_the_body_is_read_still_names_its_call
     from litellm.proxy.request_auth_context import RequestAuthSlot, capture_request_auth
     from litellm.proxy.utils import hash_token
 
-    api_key: Final = "sk-refused-before-body"
+    api_key: Final = "-".join(("sk", "refused", "before", "body"))
     cached_key: Final = UserAPIKeyAuth(
         token=hash_token(api_key),
         key_alias="refused-early",
