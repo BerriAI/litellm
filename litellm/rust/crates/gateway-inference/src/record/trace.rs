@@ -1,19 +1,24 @@
-//! The `litellm_trace_id` the proxy gives a request from its headers, which the spend log row
-//! names as its session: the call chain the caller names (`get_chain_id_from_headers`), else the
-//! trace of a W3C `traceparent`, else a fresh id. `add_litellm_data_to_request` sets it so, and
-//! a request whose body names a trace or session of its own is one the gateway's `admit` leaves
-//! to Python.
+//! The id the proxy logs a request's calls under, which the spend log row names as its session: the
+//! call chain the caller names (`get_chain_id_from_headers`), else the session its
+//! `metadata.user_id` names (`_get_anthropic_session_id_from_metadata`), else the `session.id` of a
+//! W3C `baggage` header, else the trace of a W3C `traceparent`, else a fresh id.
+//! `add_litellm_metadata_from_request_headers` reads them in that order.
 
 use std::sync::LazyLock;
 
 use axum::http::{HeaderMap, header::USER_AGENT};
 use regex::Regex;
+use serde_json::{Map, Value};
 
 const EXPLICIT: [&str; 2] = ["x-litellm-trace-id", "x-litellm-session-id"];
 /// Codex's own session headers, newest first, read only from Codex.
 const CODEX: [&str; 4] = ["session-id", "session_id", "thread-id", "conversation_id"];
 const BARE: &str = "x-session-id";
 const TRACEPARENT: &str = "traceparent";
+const BAGGAGE: &str = "baggage";
+const BAGGAGE_SESSION: &str = "session.id";
+/// What comes before the session in the `user_id` older Claude Code clients send.
+const USER_ID_SESSION: &str = "_session_";
 /// The longest trace or session id a header may name. Clients send UUIDs (36) and a traceparent
 /// trace is 32 hex, so this leaves room for prefixed ids while keeping an oversized header out
 /// of the spend log row. A longer value names no session, and the next header is read.
@@ -23,6 +28,9 @@ static SESSION_HEADER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^x-.+-session-id$").expect("session header pattern compiles"));
 static SESSION_VALUE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9_\-]{8,}$").expect("session value pattern compiles"));
+static USER_ID_SESSION_VALUE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[a-zA-Z0-9_\-]+$").expect("user id session value pattern compiles")
+});
 static CODEX_CLIENT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^codex[-_ /]").expect("codex pattern compiles"));
 static TRACE_CONTEXT: LazyLock<Regex> = LazyLock::new(|| {
@@ -85,12 +93,43 @@ fn traceparent(headers: &HeaderMap) -> Option<String> {
     trace.bytes().any(|digit| digit != b'0').then_some(trace)
 }
 
-/// The request's `litellm_trace_id`.
+fn baggage(headers: &HeaderMap) -> Option<&str> {
+    text(headers, BAGGAGE)?
+        .split(',')
+        .filter_map(|pair| pair.split_once('='))
+        .find_map(|(key, value)| {
+            let value = value.trim();
+            (key.trim() == BAGGAGE_SESSION && !value.is_empty() && within(value)).then_some(value)
+        })
+}
+
+fn user_id_session(metadata: &Map<String, Value>) -> Option<&str> {
+    let (_, session) = metadata
+        .get("user_id")?
+        .as_str()?
+        .rsplit_once(USER_ID_SESSION)?;
+    (within(session) && USER_ID_SESSION_VALUE.is_match(session)).then_some(session)
+}
+
+/// The request's trace as its headers name it, before its body is read.
 pub(crate) fn of(headers: &HeaderMap) -> String {
     chain(headers)
+        .or_else(|| baggage(headers))
         .map(str::to_owned)
         .or_else(|| traceparent(headers))
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+}
+
+/// The trace the body's `metadata` names in place of the one [`of`] gave the request, `None` when
+/// that one stands.
+pub(crate) fn named_by_body<'a>(
+    headers: &HeaderMap,
+    metadata: &'a Map<String, Value>,
+) -> Option<&'a str> {
+    match chain(headers) {
+        Some(_) => None,
+        None => user_id_session(metadata),
+    }
 }
 
 #[cfg(test)]
@@ -138,6 +177,14 @@ mod tests {
         &[("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"), ("x-claude-code-session-id", SESSION)],
         SESSION
     )]
+    #[case::a_baggage_session_over_a_traceparent(
+        &[("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"), ("baggage", "user.id=42, session.id = abc.123 ")],
+        "abc.123"
+    )]
+    #[case::a_session_over_baggage(
+        &[("baggage", "session.id=abc"), ("x-claude-code-session-id", SESSION)],
+        SESSION
+    )]
     fn the_trace_is_the_session_or_trace_the_caller_sent(
         #[case] sent: &[(&str, &str)],
         #[case] trace: &str,
@@ -153,6 +200,7 @@ mod tests {
     #[case::an_all_zero_traceparent(
         &[("traceparent", "00-00000000000000000000000000000000-00f067aa0ba902b7-01")]
     )]
+    #[case::a_baggage_with_no_session(&[("baggage", "user.id=42,session.id=")])]
     #[case::a_malformed_traceparent(&[("traceparent", "00-4bf92f-00f067aa0ba902b7-01")])]
     fn a_request_that_names_no_trace_gets_a_fresh_one(#[case] sent: &[(&str, &str)]) {
         let headers = headers(sent);
@@ -161,6 +209,27 @@ mod tests {
             first != second && uuid::Uuid::parse_str(&first).is_ok(),
             "{first} {second}"
         );
+    }
+
+    #[rstest]
+    #[case::the_text_after_the_last_marker(&[], "user_1_session_a_session_s-1", Some("s-1"))]
+    #[case::over_a_traceparent(
+        &[("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")],
+        "user_1_session_s",
+        Some("s")
+    )]
+    #[case::over_baggage(&[("baggage", "session.id=abc")], "user_1_session_s", Some("s"))]
+    #[case::under_a_session_header(&[("x-session-id", SESSION)], "user_1_session_s", None)]
+    #[case::no_marker(&[], "user_1", None)]
+    #[case::nothing_after_the_marker(&[], "user_1_session_", None)]
+    #[case::other_characters_after_the_marker(&[], "user_1_session_a.b", None)]
+    fn a_user_id_names_the_session_no_header_does(
+        #[case] sent: &[(&str, &str)],
+        #[case] user_id: &str,
+        #[case] session: Option<&str>,
+    ) {
+        let metadata = Map::from_iter([("user_id".to_owned(), Value::from(user_id))]);
+        assert_eq!(named_by_body(&headers(sent), &metadata), session);
     }
 
     #[rstest]

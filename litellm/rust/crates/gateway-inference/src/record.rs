@@ -25,6 +25,7 @@ use std::{
 use axum::{
     body::{Body, Bytes, HttpBody},
     extract::{Request, State},
+    http::HeaderMap,
     middleware::Next,
     response::Response,
 };
@@ -32,7 +33,7 @@ use http_body::{Frame, SizeHint};
 use litellm_call_scope::Call;
 use litellm_router_core::Deployment;
 use parking_lot::Mutex;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::task::futures::TaskLocalFuture;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -75,6 +76,13 @@ pub fn write<R>(change: impl FnOnce(&mut CallState) -> R) -> Option<R> {
     litellm_call_scope::with(|record: &CallRecord| change(&mut record.0.lock()))
         .map_err(|error| report_missing_scope("call record", error))
         .ok()
+}
+
+/// Puts the call under the session its body's `metadata` names, when none of its headers names one.
+pub(crate) fn name_session(headers: &HeaderMap, metadata: &Map<String, Value>) {
+    if let Some(session) = trace::named_by_body(headers, metadata) {
+        write(|state| state.trace_id = session.to_owned());
+    }
 }
 
 /// Reads the record of the call this code runs in. `None` outside a call, which is a bug.
