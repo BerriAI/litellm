@@ -67,6 +67,7 @@ else:
 
 _ADVISOR_ORCHESTRATION_FAILURE_ATTR: Final = "_litellm_advisor_orchestration_failure"
 _DEPLOYMENT_SELECTION_FAILURE_ATTR: Final = "_litellm_deployment_selection_failure"
+_PRE_DISPATCH_REFUSAL_ATTR: Final = "_litellm_pre_dispatch_refusal"
 _CREDENTIAL_VALUES_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 
 
@@ -146,6 +147,20 @@ def mark_deployment_selection_failure(exception: BaseException) -> None:
     setattr(exception, _DEPLOYMENT_SELECTION_FAILURE_ATTR, True)
 
 
+def mark_pre_dispatch_refusal(exception: BaseException) -> None:
+    """Tag an exception a pre-dispatch deployment hook raised before the request
+    reached the selected deployment, so the refusal is never recorded as that
+    deployment's failure. The exception object is tagged rather than wrapped so
+    its type, and the router's retry and fallback classification, are unchanged.
+    """
+    setattr(exception, _PRE_DISPATCH_REFUSAL_ATTR, True)
+
+
+def is_pre_dispatch_refusal(exception: BaseException | None) -> bool:
+    """Whether ``exception`` was tagged by ``mark_pre_dispatch_refusal``."""
+    return bool(getattr(exception, _PRE_DISPATCH_REFUSAL_ATTR, False))
+
+
 def is_failure_outside_selected_deployment(exception: BaseException | None) -> bool:
     return (
         is_advisor_orchestration_failure(exception)
@@ -153,6 +168,7 @@ def is_failure_outside_selected_deployment(exception: BaseException | None) -> b
         or is_previous_response_rejected(exception)
         or is_answer_without_an_image(exception)
         or bool(getattr(exception, _DEPLOYMENT_SELECTION_FAILURE_ATTR, False))
+        or is_pre_dispatch_refusal(exception)
     )
 
 
@@ -451,6 +467,12 @@ def _should_run_cooldown_logic(
     ):
         verbose_router_logger.debug(
             "Should Not Run Cooldown Logic: caller-credential errors are scoped to one user's connection"
+        )
+        return False
+
+    if is_pre_dispatch_refusal(original_exception):
+        verbose_router_logger.debug(
+            "Should Not Run Cooldown Logic: a pre-dispatch hook refused the request before it reached the deployment"
         )
         return False
 

@@ -1784,6 +1784,77 @@ def test_only_a_role_less_request_is_a_failure_outside_the_deployment(
     assert is_failure_outside_selected_deployment(exception) is outside_deployment
 
 
+@pytest.mark.usefixtures("setup_and_teardown")
+@pytest.mark.asyncio
+async def test_a_pre_dispatch_hook_refusal_does_not_cool_down_the_uncontacted_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.integrations.custom_logger import CustomLogger
+
+    class Gate(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.stopped: bool = False
+
+        async def async_pre_call_deployment_hook(
+            self, kwargs: dict[str, object], call_type: object
+        ) -> dict[str, object] | None:
+            if "/scripted-d/" not in str(kwargs.get("api_base", "")) or self.stopped:
+                return None
+            self.stopped = True
+            raise litellm.ServiceUnavailableError(message="budget reached", llm_provider="", model="")
+
+    monkeypatch.setattr(litellm, "callbacks", [Gate()])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "sample",
+                "litellm_params": {
+                    "model": f"hosted_vllm/{name}",
+                    "api_base": f"https://example.com/scripted-{name}/v1",
+                    "api_key": "synthetic",
+                    "order": order,
+                },
+                "model_info": {"id": name},
+            }
+            for order, name in enumerate(("a", "b", "c", "d", "e"), start=1)
+        ],
+        num_retries=0,
+        max_fallbacks=2,
+        disable_cooldowns=False,
+        allowed_fails=0,
+        cooldown_time=60,
+    )
+    arrivals: Final[list[str]] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        arrivals.append(request.url.path)
+        if any(f"/scripted-{name}/" in request.url.path for name in "abc"):
+            return httpx.Response(503, json={"error": {"message": "unavailable", "type": "service_unavailable"}})
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "sample",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(url__startswith="https://example.com/").mock(side_effect=upstream)
+        await router.acompletion(model="sample", messages=[{"role": "user", "content": "cut"}])
+        cooled: Final = await async_get_cooldown_deployments(ctx=RoutingContext(router), parent_otel_span=None)
+        arrivals.clear()
+        await router.acompletion(model="sample", messages=[{"role": "user", "content": "later"}])
+
+    assert sorted(cooled) == ["a", "b", "c"]
+    assert arrivals == ["/scripted-d/v1/chat/completions"]
+
+
 _IMAGE_USAGE: Final = {"promptTokenCount": 9, "candidatesTokenCount": 7, "totalTokenCount": 16}
 
 
