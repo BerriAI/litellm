@@ -62,3 +62,24 @@ def test_map_openai_params_preserves_max_retries_zero_falsy() -> None:
     assert "max_retries" in result and result["max_retries"] == 0, (
         f"max_retries=0 (falsy) must not be silently omitted; got: {result!r}"
     )
+
+
+def test_transform_request_drops_provider_specific_fields_from_replayed_assistant_message() -> None:
+    replayed = {
+        "role": "assistant",
+        "content": "391",
+        "provider_specific_fields": {"reasoning_details": [{"type": "reasoning.text", "text": "17 * 23", "index": 0}]},
+    }
+    request = CerebrasConfig().transform_request(
+        model="llama-3.3-70b",
+        messages=[{"role": "user", "content": "17 * 23?"}, replayed, {"role": "user", "content": "plus 1?"}],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert request["messages"] == [
+        {"role": "user", "content": "17 * 23?"},
+        {"role": "assistant", "content": "391"},
+        {"role": "user", "content": "plus 1?"},
+    ]
