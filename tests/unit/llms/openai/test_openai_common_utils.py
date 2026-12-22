@@ -197,6 +197,88 @@ def test_get_openai_client_cache_key(client_type):
     assert "api_key=sk-test" in key
 
 
+def test_get_openai_client_cache_key_includes_ssl_verify():
+    first_key = BaseOpenAILLM.get_openai_client_cache_key(
+        client_initialization_params={"api_key": "sk-test", "ssl_verify": "/tmp/first-ca.pem"},
+        client_type="openai",
+    )
+    second_key = BaseOpenAILLM.get_openai_client_cache_key(
+        client_initialization_params={"api_key": "sk-test", "ssl_verify": "/tmp/second-ca.pem"},
+        client_type="openai",
+    )
+
+    assert first_key != second_key
+
+
+def _assert_tls_verification_disabled(transport: object) -> None:
+    if hasattr(transport, "_ssl_verify"):
+        assert transport._ssl_verify is False
+    else:
+        assert transport._pool._ssl_context.check_hostname is False
+
+
+def test_get_sync_http_client_uses_per_call_ssl_verify(monkeypatch):
+    monkeypatch.setattr(litellm, "client_session", None)
+    monkeypatch.setattr(litellm, "network_mock", False)
+    result = BaseOpenAILLM._get_sync_http_client(ssl_verify=False)
+
+    assert result is not None
+    _assert_tls_verification_disabled(result._transport)
+    result.close()
+
+
+@pytest.mark.asyncio
+async def test_get_async_http_client_uses_per_call_ssl_verify(monkeypatch):
+    monkeypatch.setattr(litellm, "aclient_session", None)
+    monkeypatch.setattr(litellm, "network_mock", False)
+    result = BaseOpenAILLM._get_async_http_client(ssl_verify=False)
+
+    assert result is not None
+    _assert_tls_verification_disabled(result._transport)
+    await result.aclose()
+
+
+def test_openai_client_uses_per_call_ssl_verify(monkeypatch):
+    from litellm.caching.llm_caching_handler import LLMClientCache
+    from litellm.llms.openai.openai import OpenAIChatCompletion
+
+    monkeypatch.setattr(litellm, "client_session", None)
+    monkeypatch.setattr(litellm, "network_mock", False)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    client = OpenAIChatCompletion()._get_openai_client(
+        is_async=False,
+        api_key="sk-test",
+        api_base="https://example.test/v1",
+        max_retries=2,
+        litellm_params={"ssl_verify": False},
+    )
+
+    assert client is not None
+    _assert_tls_verification_disabled(client._client._transport)
+    client.close()
+
+
+@pytest.mark.asyncio
+async def test_async_openai_client_uses_per_call_ssl_verify(monkeypatch):
+    from litellm.caching.llm_caching_handler import LLMClientCache
+    from litellm.llms.openai.openai import OpenAIChatCompletion
+
+    monkeypatch.setattr(litellm, "aclient_session", None)
+    monkeypatch.setattr(litellm, "network_mock", False)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    client = OpenAIChatCompletion()._get_openai_client(
+        is_async=True,
+        api_key="sk-test",
+        api_base="https://example.test/v1",
+        max_retries=2,
+        litellm_params={"ssl_verify": False},
+    )
+
+    assert client is not None
+    _assert_tls_verification_disabled(client._client._transport)
+    await client.close()
+
+
 def test_evicting_a_client_built_on_the_callers_session_leaves_that_session_open(monkeypatch):
     """`litellm.aclient_session` belongs to the caller, who goes on using it.
 
