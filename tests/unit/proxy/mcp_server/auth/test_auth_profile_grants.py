@@ -22,7 +22,6 @@ from litellm.proxy.mcp_server.auth.auth_profile_grants import (
     OmittedCustomAuthGrants,
     caller_auth_profile_grants,
 )
-from litellm.proxy.management_helpers.object_permission_utils import invalidate_cached_object_permissions
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.agents import AgentResponse
@@ -35,6 +34,7 @@ from tests.unit.proxy.rust_auth_stores import (
     RustStoreRows,
     install_rust_auth_stores,
 )
+from tests.unit.redis.stores.auth_cache_double import FakeAuthCache
 
 
 def _permission(permission_id: str, grants: Mapping[str, str] | None = None) -> LiteLLM_ObjectPermissionTable:
@@ -733,15 +733,21 @@ async def test_a_failed_permission_read_is_not_remembered_as_no_saved_row(
 
 
 @pytest.mark.asyncio
-async def test_a_permission_saved_later_is_used_once_its_cache_entries_are_evicted(
+async def test_a_permission_row_added_later_is_used_once_the_remembered_absence_expires(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     rows: Final = _linked_rows(monkeypatch, RustStoreRows())
+    now: Final = [0.0]
+    store: Final = FakeAuthCache(attached=False, clock=lambda: now[0])
+    monkeypatch.setattr(
+        proxy_server, "user_api_key_cache", UserApiKeyCache(default_in_memory_ttl=30, auth_cache=store.store)
+    )
     absent: Final = OmittedCustomAuthGrants(other_carriers=())
     assert await caller_auth_profile_grants(_linked_custom_auth_caller()) == absent
     rows.writer["linked"] = _permission("linked", TEAM)
+    now[0] = 29.0
     assert await caller_auth_profile_grants(_linked_custom_auth_caller()) == absent
-    await invalidate_cached_object_permissions(("linked",), proxy_server.user_api_key_cache)
+    now[0] = 30.0
     assert await caller_auth_profile_grants(_linked_custom_auth_caller()) == (TEAM,)
 
 
