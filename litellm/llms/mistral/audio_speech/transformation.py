@@ -110,24 +110,28 @@ class MistralTextToSpeechConfig(BaseTextToSpeechConfig):
         requested_params: Final = {
             key: value for key in self.FORWARDED_REQUEST_FIELDS if (value := caller_kwargs.get(key)) is not None
         }
-        unsupported_fields: Final = sorted(self._fields_the_cost_map_marks_unsupported(model) & requested_params.keys())
+        unsupported_fields: Final = sorted(
+            self._fields_the_cost_map_does_not_mark_supported(model) & requested_params.keys()
+        )
         if unsupported_fields:
             verbose_logger.warning(
-                "Mistral model %s does not support %s, so LiteLLM is not sending them", model, unsupported_fields
+                "The cost map does not mark Mistral model %s as supporting %s, so LiteLLM is not sending them",
+                model,
+                unsupported_fields,
             )
         forwarded_params: Final = {
             key: value for key, value in requested_params.items() if key not in unsupported_fields
         }
         return mapped_voice, {**mapped_params, **forwarded_params}
 
-    def _fields_the_cost_map_marks_unsupported(self, model: str) -> frozenset[str]:
+    def _fields_the_cost_map_does_not_mark_supported(self, model: str) -> frozenset[str]:
         try:
             row: Final = _JSON_OBJECT.validate_python(
                 model_cost_table.published().get(f"mistral/{model.removeprefix('mistral/')}")
             )
         except ValidationError:
-            return frozenset()
-        return frozenset(field for field, flag in self.COST_MAP_FLAG_BY_FIELD.items() if row.get(flag) is False)
+            return frozenset(self.COST_MAP_FLAG_BY_FIELD)
+        return frozenset(field for field, flag in self.COST_MAP_FLAG_BY_FIELD.items() if row.get(flag) is not True)
 
     def validate_environment(
         self,

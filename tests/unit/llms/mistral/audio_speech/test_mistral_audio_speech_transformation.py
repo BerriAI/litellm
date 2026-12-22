@@ -347,8 +347,10 @@ _ALL_VOICE_OPTIONS: Final = {
 }
 
 
-@pytest.mark.parametrize("model", ["voxtral-mini-tts-2603", "voxtral-mini-tts-latest"])
-def test_speech_leaves_out_the_options_the_cost_map_marks_unsupported(model: str):
+@pytest.mark.parametrize(
+    "model", ["voxtral-mini-tts-2603", "voxtral-mini-tts-latest", "voxtral-mini-tts-not-in-the-cost-map"]
+)
+def test_speech_leaves_out_the_options_the_cost_map_does_not_mark_supported(model: str):
     body: Final = _speech_body_sent_to_mistral(model, **_ALL_VOICE_OPTIONS)
     assert {key: body.get(key) for key in _ALL_VOICE_OPTIONS} == {
         "expressiveness": None,
@@ -358,7 +360,7 @@ def test_speech_leaves_out_the_options_the_cost_map_marks_unsupported(model: str
     }
 
 
-@pytest.mark.parametrize("model", ["voxtral-mini-tts-3-0", "voxtral-mini-tts-not-in-the-cost-map"])
-def test_speech_sends_every_voice_option_unless_the_cost_map_marks_it_unsupported(model: str):
+@pytest.mark.parametrize("model", ["voxtral-mini-tts-3", "voxtral-mini-tts-3-0", "voxtral-mini-tts-3-1"])
+def test_speech_sends_every_voice_option_to_the_models_the_cost_map_marks_as_supporting_them(model: str):
     body: Final = _speech_body_sent_to_mistral(model, **_ALL_VOICE_OPTIONS)
     assert {key: body.get(key) for key in _ALL_VOICE_OPTIONS} == _ALL_VOICE_OPTIONS

@@ -155109,7 +155109,9 @@
         "supported_output_modalities": [
             "audio"
         ],
-        "supports_audio_output": true
+        "supports_audio_output": true,
+        "mistral_supports_expressiveness": true,
+        "mistral_supports_phoneme_hints": true
     },
     "bedrock_mantle/openai.gpt-6.2-cyber": {
         "cache_creation_input_token_cost": 5.5e-05,
