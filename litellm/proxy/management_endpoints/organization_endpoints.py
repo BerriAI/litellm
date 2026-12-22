@@ -1537,17 +1537,21 @@ async def _create_member_budget(max_budget: float, user_api_key_dict: UserAPIKey
 
 
 async def _find_users_by_email(user_email: str, prisma_client: PrismaClient) -> "Sequence[PrismaUserTable]":
-    """Users whose email matches in any letter case, or only the exact matches when there are some
+    """Users whose email matches in any letter case
 
     Several users can have a blank email, so a blank one never identifies anybody. A lagging read replica
     would miss a user who was just created and get them a second account, so this reads the writer"""
     email: Final = user_email.strip()
     if not email:
         return ()
-    users: Final = await _table(UserRepository(prisma_client, use_writer=True)).find_many(
+    return await _table(UserRepository(prisma_client, use_writer=True)).find_many(
         where={"user_email": {"equals": escape_ilike(email), "mode": "insensitive"}}
     )
-    return [user for user in users if user.user_email == email] or users
+
+
+def _prefer_exact_email(user_email: str, users: "Sequence[PrismaUserTable]") -> "Sequence[PrismaUserTable]":
+    """Only the users with this exact email when there are some, or all of them"""
+    return tuple(user for user in users if user.user_email == user_email.strip()) or users
 
 
 async def find_member_if_email(user_email: str, organization_id: str, prisma_client: PrismaClient) -> LiteLLM_UserTable:
@@ -1572,7 +1576,7 @@ async def find_member_if_email(user_email: str, organization_id: str, prisma_cli
         else ()
     )
     member_ids: Final = frozenset(membership.user_id for membership in memberships)
-    members: Final = tuple(user for user in users if user.user_id in member_ids)
+    members: Final = _prefer_exact_email(user_email, tuple(user for user in users if user.user_id in member_ids))
     if len(members) != 1:
         raise not_unique_user_email_error
     return LiteLLM_UserTable.model_validate(members[0].model_dump())
@@ -1860,7 +1864,7 @@ async def add_member_to_organization(
             )
 
         users_with_email: Final = (
-            await _find_users_by_email(member.user_email, prisma_client)
+            _prefer_exact_email(member.user_email, await _find_users_by_email(member.user_email, prisma_client))
             if existing_user_id_row is None and member.user_email is not None
             else ()
         )

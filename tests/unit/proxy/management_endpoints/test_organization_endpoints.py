@@ -2719,3 +2719,18 @@ async def test_find_member_if_email_prefers_the_exact_letter_case() -> None:
     assert (await find_member_if_email("Sam@example.com", "org-1", tables)).user_id == "upper"
     with pytest.raises(HTTPException):
         await find_member_if_email("SAM@example.com", "org-1", tables)
+
+
+@pytest.mark.asyncio
+async def test_find_member_if_email_ignores_an_outsider_with_the_exact_letter_case() -> None:
+    from litellm.proxy.management_endpoints.organization_endpoints import find_member_if_email
+
+    tables: Final = _OrgMemberTables(
+        users=(
+            LiteLLM_UserTable(user_id="member", user_email="Twin@example.com"),
+            LiteLLM_UserTable(user_id="outsider", user_email="twin@example.com"),
+        )
+    )
+    await tables.join("member")
+
+    assert (await find_member_if_email("twin@example.com", "org-1", tables)).user_id == "member"
