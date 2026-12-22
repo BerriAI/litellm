@@ -59778,11 +59778,11 @@
         "supports_vision": true
     },
     "sidehop/deepseek-v4.1-flash-1214": {
-        "input_cost_per_token": 1.1e-07,
+        "input_cost_per_token": 1.5e-07,
         "litellm_provider": "sidehop",
         "max_input_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 4.6e-07,
+        "output_cost_per_token": 6e-07,
         "source": "https://sidehop.com/models/deepseek-v4.1-flash-1214/",
         "supports_function_calling": true,
         "supports_reasoning": true,
@@ -59790,11 +59790,11 @@
         "supports_tool_choice": true
     },
     "sidehop/kimi-k3.1-pro": {
-        "input_cost_per_token": 6e-07,
+        "input_cost_per_token": 8.1e-07,
         "litellm_provider": "sidehop",
         "max_input_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 3e-06,
+        "output_cost_per_token": 4.01e-06,
         "source": "https://sidehop.com/models/kimi-k3.1-pro/",
         "supports_function_calling": true,
         "supports_reasoning": true,
@@ -59802,11 +59802,11 @@
         "supports_tool_choice": true
     },
     "sidehop/deepseek-v4.1-flash": {
-        "input_cost_per_token": 1.1e-07,
+        "input_cost_per_token": 1.2e-07,
         "litellm_provider": "sidehop",
         "max_input_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 4.6e-07,
+        "output_cost_per_token": 5.1e-07,
         "source": "https://sidehop.com/models/deepseek-v4.1-flash/",
         "supports_function_calling": true,
         "supports_reasoning": true,
@@ -59814,11 +59814,11 @@
         "supports_tool_choice": true
     },
     "sidehop/deepseek-v4-pro": {
-        "input_cost_per_token": 7.5e-07,
+        "input_cost_per_token": 1.07e-06,
         "litellm_provider": "sidehop",
         "max_input_tokens": 1000000,
         "mode": "chat",
-        "output_cost_per_token": 1.5e-06,
+        "output_cost_per_token": 2.14e-06,
         "source": "https://sidehop.com/models/deepseek-v4-pro/",
         "supports_function_calling": true,
         "supports_reasoning": true,
@@ -59826,11 +59826,11 @@
         "supports_tool_choice": true
     },
     "sidehop/deepseek-v3.2": {
-        "input_cost_per_token": 1.4e-07,
+        "input_cost_per_token": 2.1e-07,
         "litellm_provider": "sidehop",
         "max_input_tokens": 163840,
         "mode": "chat",
-        "output_cost_per_token": 2.1e-07,
+        "output_cost_per_token": 3e-07,
         "source": "https://sidehop.com/models/deepseek-v3.2/",
         "supports_function_calling": true,
         "supports_reasoning": true,
@@ -59838,11 +59838,11 @@
         "supports_tool_choice": true
     },
     "sidehop/deepseek-v4.1-flash-1017": {
-        "input_cost_per_token": 7e-08,
+        "input_cost_per_token": 1e-07,
         "litellm_provider": "sidehop",
         "max_input_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 2.8e-07,
+        "output_cost_per_token": 3.8e-07,
         "source": "https://sidehop.com/models/deepseek-v4.1-flash-1017/",
         "supports_function_calling": true,
         "supports_reasoning": true,
@@ -59850,11 +59850,11 @@
         "supports_tool_choice": true
     },
     "sidehop/kimi-k3": {
-        "input_cost_per_token": 9e-07,
+        "input_cost_per_token": 1.15e-06,
         "litellm_provider": "sidehop",
         "max_input_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 4.5e-06,
+        "output_cost_per_token": 6.01e-06,
         "source": "https://sidehop.com/models/kimi-k3/",
         "supports_function_calling": true,
         "supports_reasoning": true,
@@ -59862,22 +59862,22 @@
         "supports_tool_choice": true
     },
     "sidehop/glm-5.4": {
-        "input_cost_per_token": 5e-07,
+        "input_cost_per_token": 6.9e-07,
         "litellm_provider": "sidehop",
         "max_input_tokens": 1000000,
         "mode": "chat",
-        "output_cost_per_token": 1.6e-06,
+        "output_cost_per_token": 2.14e-06,
         "source": "https://sidehop.com/models/glm-5.4/",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_response_schema": true
     },
     "sidehop/glm-5.3": {
-        "input_cost_per_token": 3.5e-07,
+        "input_cost_per_token": 4.7e-07,
         "litellm_provider": "sidehop",
         "max_input_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 1.4e-06,
+        "output_cost_per_token": 1.57e-06,
         "source": "https://sidehop.com/models/glm-5.3/",
         "supports_function_calling": true,
         "supports_reasoning": true,
@@ -59885,7 +59885,7 @@
         "supports_tool_choice": true
     },
     "sidehop/glm-5.3-flash": {
-        "input_cost_per_token": 1.1e-07,
+        "input_cost_per_token": 1.2e-07,
         "litellm_provider": "sidehop",
         "max_input_tokens": 262144,
         "mode": "chat",
@@ -59897,11 +59897,11 @@
         "supports_tool_choice": true
     },
     "sidehop/minimax-m3.1-flash": {
-        "input_cost_per_token": 1.1e-07,
+        "input_cost_per_token": 1.5e-07,
         "litellm_provider": "sidehop",
         "max_input_tokens": 1000000,
         "mode": "chat",
-        "output_cost_per_token": 4.3e-07,
+        "output_cost_per_token": 5.9e-07,
         "source": "https://sidehop.com/models/minimax-m3.1-flash/",
         "supports_function_calling": true,
         "supports_reasoning": true,
@@ -59909,11 +59909,11 @@
         "supports_tool_choice": true
     },
     "sidehop/muse-ember-1.1": {
-        "input_cost_per_token": 6e-08,
+        "input_cost_per_token": 7e-08,
         "litellm_provider": "sidehop",
         "max_input_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 2.8e-07,
+        "output_cost_per_token": 3.5e-07,
         "source": "https://sidehop.com/models/muse-ember-1.1/",
         "supports_function_calling": true,
         "supports_reasoning": true,
@@ -59921,11 +59921,11 @@
         "supports_tool_choice": true
     },
     "sidehop/mistral-5-flash": {
-        "input_cost_per_token": 5e-08,
+        "input_cost_per_token": 7e-08,
         "litellm_provider": "sidehop",
         "max_input_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 1.4e-07,
+        "output_cost_per_token": 1.9e-07,
         "source": "https://sidehop.com/models/mistral-5-flash/",
         "supports_function_calling": true,
         "supports_reasoning": true,
@@ -59933,11 +59933,11 @@
         "supports_tool_choice": true
     },
     "sidehop/muse-glimmer-1.5": {
-        "input_cost_per_token": 1.5e-07,
+        "input_cost_per_token": 2.1e-07,
         "litellm_provider": "sidehop",
         "max_input_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 6e-07,
+        "output_cost_per_token": 8.1e-07,
         "source": "https://sidehop.com/models/muse-glimmer-1.5/",
         "supports_function_calling": true,
         "supports_reasoning": true,
@@ -59961,7 +59961,7 @@
         "litellm_provider": "sidehop",
         "max_input_tokens": 131072,
         "mode": "chat",
-        "output_cost_per_token": 1.2e-07,
+        "output_cost_per_token": 1.5e-07,
         "source": "https://sidehop.com/models/gpt-oss-20b/",
         "supports_function_calling": true,
         "supports_reasoning": true,
@@ -59969,11 +59969,11 @@
         "supports_tool_choice": true
     },
     "sidehop/qwen3.5-9b": {
-        "input_cost_per_token": 9e-08,
+        "input_cost_per_token": 1e-07,
         "litellm_provider": "sidehop",
         "max_input_tokens": 262144,
         "mode": "chat",
-        "output_cost_per_token": 1.4e-07,
+        "output_cost_per_token": 1.5e-07,
         "source": "https://sidehop.com/models/qwen3.5-9b/",
         "supports_function_calling": true,
         "supports_reasoning": true,
@@ -59981,11 +59981,11 @@
         "supports_tool_choice": true
     },
     "sidehop/qwen3-235b-a22b-2507": {
-        "input_cost_per_token": 7e-08,
+        "input_cost_per_token": 8e-08,
         "litellm_provider": "sidehop",
         "max_input_tokens": 131072,
         "mode": "chat",
-        "output_cost_per_token": 3.5e-07,
+        "output_cost_per_token": 4.8e-07,
         "source": "https://sidehop.com/models/qwen3-235b-a22b-2507/",
         "supports_function_calling": true,
         "supports_response_schema": true,
@@ -59996,7 +59996,7 @@
         "litellm_provider": "sidehop",
         "max_input_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 2.8e-07,
+        "output_cost_per_token": 3e-07,
         "source": "https://sidehop.com/models/qwen4-35b-a3b/",
         "supports_function_calling": true,
         "supports_reasoning": true,
@@ -60004,11 +60004,11 @@
         "supports_tool_choice": true
     },
     "sidehop/gemma-4-31b": {
-        "input_cost_per_token": 5e-08,
+        "input_cost_per_token": 7e-08,
         "litellm_provider": "sidehop",
         "max_input_tokens": 262144,
         "mode": "chat",
-        "output_cost_per_token": 1.5e-07,
+        "output_cost_per_token": 2.1e-07,
         "source": "https://sidehop.com/models/gemma-4-31b/",
         "supports_function_calling": true,
         "supports_reasoning": true,
@@ -60016,11 +60016,11 @@
         "supports_tool_choice": true
     },
     "sidehop/gemma-4-26b-a4b": {
-        "input_cost_per_token": 6e-08,
+        "input_cost_per_token": 8e-08,
         "litellm_provider": "sidehop",
         "max_input_tokens": 262144,
         "mode": "chat",
-        "output_cost_per_token": 2.2e-07,
+        "output_cost_per_token": 3e-07,
         "source": "https://sidehop.com/models/gemma-4-26b-a4b/",
         "supports_function_calling": true,
         "supports_reasoning": true,
@@ -60028,11 +60028,11 @@
         "supports_tool_choice": true
     },
     "sidehop/deepseek-v4.1-flash-uncensored": {
-        "input_cost_per_token": 1.1e-07,
+        "input_cost_per_token": 1.2e-07,
         "litellm_provider": "sidehop",
         "max_input_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 4.6e-07,
+        "output_cost_per_token": 5.1e-07,
         "source": "https://sidehop.com/models/deepseek-v4.1-flash-uncensored/",
         "supports_function_calling": true,
         "supports_reasoning": true,
@@ -60149,11 +60149,11 @@
         "supports_response_schema": true
     },
     "sidehop/kimi-k3.1-pro-abliterated": {
-        "input_cost_per_token": 1.1e-06,
+        "input_cost_per_token": 1.49e-06,
         "litellm_provider": "sidehop",
         "max_input_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 5.5e-06,
+        "output_cost_per_token": 7.44e-06,
         "source": "https://sidehop.com/models/kimi-k3.1-pro-abliterated/",
         "supports_function_calling": true,
         "supports_reasoning": true,
