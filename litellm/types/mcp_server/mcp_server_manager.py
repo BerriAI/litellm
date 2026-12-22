@@ -607,3 +607,9 @@ class MCPServer(LiteLLMBaseModel):
         if self.oauth_passthrough is not True:
             return False
         return any(h.lower() == "authorization" for h in self.extra_headers)
+
+
+class BuiltinToolServer(MCPServer):
+    """A gateway-hosted, tools-only server with no upstream connection."""
+
+    model_config = ConfigDict(frozen=True)

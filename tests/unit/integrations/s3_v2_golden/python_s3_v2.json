@@ -560,6 +560,8 @@
      "model_map_value": {
       "annotation_cost_per_page": null,
       "annotation_cost_per_page_batches": null,
+      "background_completion_window_discount_multiplier_2h": null,
+      "background_completion_window_discount_multiplier_8h": null,
       "bedrock_converse_supports_strict_tools": null,
       "bedrock_output_config_effort_ceiling": null,
       "cache_creation_input_token_cost": null,
@@ -1093,6 +1095,8 @@
      "model_map_value": {
       "annotation_cost_per_page": null,
       "annotation_cost_per_page_batches": null,
+      "background_completion_window_discount_multiplier_2h": null,
+      "background_completion_window_discount_multiplier_8h": null,
       "bedrock_converse_supports_strict_tools": null,
       "bedrock_output_config_effort_ceiling": null,
       "cache_creation_input_token_cost": null,
@@ -1588,6 +1592,8 @@
      "model_map_value": {
       "annotation_cost_per_page": null,
       "annotation_cost_per_page_batches": null,
+      "background_completion_window_discount_multiplier_2h": null,
+      "background_completion_window_discount_multiplier_8h": null,
       "bedrock_converse_supports_strict_tools": null,
       "bedrock_output_config_effort_ceiling": null,
       "cache_creation_input_token_cost": null,
@@ -2083,6 +2089,8 @@
      "model_map_value": {
       "annotation_cost_per_page": null,
       "annotation_cost_per_page_batches": null,
+      "background_completion_window_discount_multiplier_2h": null,
+      "background_completion_window_discount_multiplier_8h": null,
       "bedrock_converse_supports_strict_tools": null,
       "bedrock_output_config_effort_ceiling": null,
       "cache_creation_input_token_cost": null,
@@ -2578,6 +2586,8 @@
      "model_map_value": {
       "annotation_cost_per_page": null,
       "annotation_cost_per_page_batches": null,
+      "background_completion_window_discount_multiplier_2h": null,
+      "background_completion_window_discount_multiplier_8h": null,
       "bedrock_converse_supports_strict_tools": null,
       "bedrock_output_config_effort_ceiling": null,
       "cache_creation_input_token_cost": null,
@@ -3075,6 +3085,8 @@
      "model_map_value": {
       "annotation_cost_per_page": null,
       "annotation_cost_per_page_batches": null,
+      "background_completion_window_discount_multiplier_2h": null,
+      "background_completion_window_discount_multiplier_8h": null,
       "bedrock_converse_supports_strict_tools": null,
       "bedrock_output_config_effort_ceiling": null,
       "cache_creation_input_token_cost": null,
@@ -3570,6 +3582,8 @@
      "model_map_value": {
       "annotation_cost_per_page": null,
       "annotation_cost_per_page_batches": null,
+      "background_completion_window_discount_multiplier_2h": null,
+      "background_completion_window_discount_multiplier_8h": null,
       "bedrock_converse_supports_strict_tools": null,
       "bedrock_output_config_effort_ceiling": null,
       "cache_creation_input_token_cost": null,
@@ -5331,6 +5345,8 @@
      "model_map_value": {
       "annotation_cost_per_page": null,
       "annotation_cost_per_page_batches": null,
+      "background_completion_window_discount_multiplier_2h": null,
+      "background_completion_window_discount_multiplier_8h": null,
       "bedrock_converse_supports_strict_tools": null,
       "bedrock_output_config_effort_ceiling": null,
       "cache_creation_input_token_cost": null,
