@@ -17,6 +17,9 @@ from pydantic import BaseModel
 import litellm
 from litellm import CustomLLM
 from litellm.caching.caching import Cache
+from litellm.caching.caching_handler import (
+    _PENDING_CACHE_WRITES,  # pyright: ignore[reportPrivateUsage]  # the cache write must land before the turn is asked again
+)
 from litellm.constants import REDACTED_BY_LITELLM, RESPONSE_FORMAT_TOOL_NAME
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging, StandardLoggingPayloadSetup
@@ -2924,27 +2927,29 @@ def _story_turn(content: Sequence[Mapping[str, object]], refused: bool = False) 
     }
 
 
-def _streamed_block(index: int, block: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+def _block_start_and_deltas(
+    block: Mapping[str, object],
+) -> tuple[Mapping[str, object], tuple[Mapping[str, object], ...]]:
     match block:
         case {"type": "thinking", "thinking": str() as thinking, "signature": signature}:
             halves: Final = (thinking[: len(thinking) // 2], thinking[len(thinking) // 2 :])
-            start: Mapping[str, object] = {"type": "thinking", "thinking": "", "signature": ""}
-            deltas: tuple[Mapping[str, object], ...] = (
+            return {"type": "thinking", "thinking": "", "signature": ""}, (
                 *({"type": "thinking_delta", "thinking": half} for half in halves if half),
                 {"type": "signature_delta", "signature": signature},
             )
         case {"type": "text", "text": str() as text}:
-            start = {"type": "text", "text": ""}
-            deltas = (
+            return {"type": "text", "text": ""}, (
                 *({"type": "citations_delta", "citation": citation} for citation in block.get("citations", ())),
                 *({"type": "text_delta", "text": part} for part in (text[:20], text[20:])),
             )
         case {"type": "tool_use" | "server_tool_use", "input": tool_input}:
-            start = {**block, "input": {}}
-            deltas = ({"type": "input_json_delta", "partial_json": json.dumps(tool_input)},)
+            return {**block, "input": {}}, ({"type": "input_json_delta", "partial_json": json.dumps(tool_input)},)
         case _:
-            start = block
-            deltas = ()
+            return block, ()
+
+
+def _streamed_block(index: int, block: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    start, deltas = _block_start_and_deltas(block)
     return (
         {"type": "content_block_start", "index": index, "content_block": start},
         *({"type": "content_block_delta", "index": index, "delta": delta} for delta in deltas),
@@ -3150,6 +3155,12 @@ async def _story_output_asked_again(stream: bool, asynchronous: bool) -> Sequenc
     return events[-1].response.output
 
 
+async def _cache_writes_on_this_loop() -> None:
+    await asyncio.sleep(0)
+    loop: Final = asyncio.get_running_loop()
+    await asyncio.gather(*[write for write in tuple(_PENDING_CACHE_WRITES) if write.get_loop() is loop])
+
+
 @pytest.mark.parametrize(
     "cached_call_types",
     [DEFAULT_CACHING_SUPPORTED_CALL_TYPES, ("completion", "acompletion")],
@@ -3175,7 +3186,7 @@ async def test_an_interleaved_turn_asked_again_with_caching_on_keeps_its_runs_sp
     monkeypatch.setattr(litellm, "cache", Cache(type="local", supported_call_types=list(cached_call_types)))
 
     first: Final = await _story_output_asked_again(stream, asynchronous)
-    await asyncio.sleep(0.1)
+    await _cache_writes_on_this_loop()
     second: Final = await _story_output_asked_again(stream, asynchronous)
 
     assert [[item.type for item in output] for output in (first, second)] == [_runs_as_output_types(content)] * 2
@@ -3868,7 +3879,7 @@ async def test_a_streamed_turn_without_thinking_asked_again_with_caching_on_come
     monkeypatch.setattr(litellm, "cache", Cache(type="local"))
 
     first: Final = await _story_output_asked_again(stream=True, asynchronous=asynchronous)
-    await asyncio.sleep(0.1)
+    await _cache_writes_on_this_loop()
     second: Final = await _story_output_asked_again(stream=True, asynchronous=asynchronous)
 
     assert [item.type for item in second] == [item.type for item in first]
