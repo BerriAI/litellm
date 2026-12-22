@@ -1,0 +1,186 @@
+import asyncio
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Final
+
+import pytest
+from fastapi import Request
+
+from litellm.proxy import proxy_server
+from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
+from litellm.proxy.management.roles.authorize import WITHOUT_ROLES_SCOPE_KEY, permissions_from_roles
+from litellm.proxy.management.roles.permissions import BUILT_IN_ROLES, Permission
+
+VIEWER_ROW: Final = {"role_id": "mcp-viewer", "permissions": None}
+
+
+@pytest.fixture(autouse=True)
+def _roles_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
+
+
+def _refused(code: str) -> Exception:
+    from prisma.errors import RawQueryError
+
+    return RawQueryError({"user_facing_error": {"message": "secret detail", "meta": {"code": code}}})
+
+
+@dataclass(slots=True)
+class FakeDatabase:
+    rows: Sequence[Mapping[str, object]] = ()
+    failure: Exception | None = None
+    reads: list[str] = field(default_factory=list)
+
+    @property
+    def writer_db(self) -> "FakeDatabase":
+        return self
+
+    async def query_raw(self, query: str, user_id: str) -> Sequence[Mapping[str, object]]:
+        self.reads.append(user_id)
+        if self.failure is not None:
+            raise self.failure
+        return self.rows
+
+
+def _caller(**fields: object) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(**{"user_id": "someone", "user_role": LitellmUserRoles.INTERNAL_USER, **fields})
+
+
+def _held(
+    monkeypatch: pytest.MonkeyPatch,
+    database: FakeDatabase | None,
+    caller: UserAPIKeyAuth | None = None,
+    **scope: object,
+) -> frozenset[Permission]:
+    monkeypatch.setattr(proxy_server, "prisma_client", database)
+    request: Final = Request({"type": "http", "headers": [], **scope})
+    return asyncio.run(permissions_from_roles(request, caller or _caller()))
+
+
+@pytest.mark.parametrize(
+    "rows, held",
+    [
+        ([], set()),
+        ([VIEWER_ROW], {Permission.MCP_SERVER_READ}),
+        ([VIEWER_ROW, {"role_id": "mcp-operator", "permissions": None}], BUILT_IN_ROLES["mcp-operator"].permissions),
+        ([{"role_id": "custom", "permissions": ["guardrail.test"]}], {Permission.GUARDRAIL_TEST}),
+        ([{"role_id": "mcp-viewer", "permissions": ["guardrail.test"]}], {Permission.MCP_SERVER_READ}),
+        ([{"role_id": "deleted", "permissions": None}], set()),
+        ([{"role_id": "newer", "permissions": ["from.a.newer.release", "guardrail.read"]}], {Permission.GUARDRAIL_READ}),
+    ],
+    ids=["no_role", "built_in", "overlapping", "custom", "built_in_row_ignored", "deleted", "unknown_name"],
+)
+def test_what_the_stored_roles_grant(
+    monkeypatch: pytest.MonkeyPatch, rows: list[dict[str, object]], held: set[Permission]
+) -> None:
+    assert _held(monkeypatch, FakeDatabase(rows)) == held
+
+
+@pytest.mark.parametrize(
+    "credential, carries_roles",
+    [
+        ({"token": "hash"}, True),
+        ({"token": "hash", "team_id": "litellm-dashboard"}, True),
+        ({"team_id": "team", "jwt_claims": {"sub": "someone"}}, True),
+        ({"token": "hash", "team_id": "team"}, False),
+        ({"token": "hash", "agent_id": "agent"}, False),
+        ({"agent_id": "agent", "jwt_claims": {"sub": "someone"}}, False),
+    ],
+    ids=["personal", "dashboard", "jwt", "team_key", "agent_key", "agent_token"],
+)
+def test_only_a_credential_that_is_the_person_carries_their_roles(
+    monkeypatch: pytest.MonkeyPatch, credential: dict[str, object], carries_roles: bool
+) -> None:
+    database: Final = FakeDatabase([VIEWER_ROW])
+    assert bool(_held(monkeypatch, database, _caller(**credential))) is carries_roles
+    assert bool(database.reads) is carries_roles
+
+
+def test_an_introspected_token_on_a_team_is_the_person(monkeypatch: pytest.MonkeyPatch) -> None:
+    caller: Final = _caller(token="hash", team_id="team")
+    caller.via_oauth2_introspection = True
+    assert _held(monkeypatch, FakeDatabase([VIEWER_ROW]), caller) == {Permission.MCP_SERVER_READ}
+
+
+def test_a_login_session_attributed_to_a_team_keeps_the_persons_roles(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "session-salt-for-this-test")
+    person: Final = LiteLLM_UserTable(user_id="someone", user_role=LitellmUserRoles.INTERNAL_USER.value)
+    session: Final = ExperimentalUIJWTToken.get_key_object_from_ui_hash_key(
+        ExperimentalUIJWTToken.get_cli_jwt_auth_token(person, team_id="team")
+    )
+    assert session is not None and session.team_id == "team"
+    assert _held(monkeypatch, FakeDatabase([VIEWER_ROW]), session) == {Permission.MCP_SERVER_READ}
+
+
+def test_nothing_is_read_while_roles_are_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("LITELLM_ENABLE_ROLES")
+    database: Final = FakeDatabase([VIEWER_ROW])
+    assert (_held(monkeypatch, database), database.reads) == (frozenset(), [])
+
+
+def test_nothing_is_held_without_a_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _held(monkeypatch, None) == frozenset()
+
+
+def test_nothing_is_read_for_a_caller_without_a_user(monkeypatch: pytest.MonkeyPatch) -> None:
+    database: Final = FakeDatabase([VIEWER_ROW])
+    assert (_held(monkeypatch, database, _caller(user_id=None)), database.reads) == (frozenset(), [])
+
+
+def test_nothing_is_read_for_a_request_the_gateway_makes_for_an_mcp_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    database: Final = FakeDatabase([VIEWER_ROW])
+    held: Final = _held(monkeypatch, database, **{WITHOUT_ROLES_SCOPE_KEY: True})
+    assert (held, database.reads) == (frozenset(), [])
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [ConnectionError("secret detail"), _refused("57014"), ValueError("secret detail")],
+    ids=["no_connection", "statement_cancelled", "bad_row"],
+)
+def test_a_failed_read_grants_nothing_and_is_logged_without_its_message(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, failure: Exception
+) -> None:
+    assert _held(monkeypatch, FakeDatabase(failure=failure)) == frozenset()
+    assert f"Could not read the caller's roles ({type(failure).__name__})" in caplog.text
+    assert "secret detail" not in caplog.text
+
+
+@pytest.mark.parametrize("code", ["42P01", "42501"], ids=["no_table", "no_grant"])
+def test_missing_setup_grants_nothing_and_warns_once(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, code: str
+) -> None:
+    from litellm.proxy.management.roles import authorize
+
+    authorize._warn_not_set_up.cache_clear()
+    database: Final = FakeDatabase(failure=_refused(code))
+    assert [_held(monkeypatch, database), _held(monkeypatch, database)] == [frozenset(), frozenset()]
+    assert caplog.text.count("Roles add nothing") == 1
+    assert "secret detail" not in caplog.text
+
+
+def test_a_read_past_the_deadline_grants_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.db import db_lookup_gate
+
+    class Stuck(FakeDatabase):
+        async def query_raw(self, query: str, user_id: str) -> Sequence[Mapping[str, object]]:
+            await asyncio.Event().wait()
+            return ()
+
+    monkeypatch.setattr(db_lookup_gate, "PROXY_DB_LOOKUP_DEADLINE_SECONDS", 0.05)
+    assert _held(monkeypatch, Stuck()) == frozenset()
+
+
+def test_a_route_limited_key_does_not_get_what_would_add_to_a_route_it_can_reach(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database: Final = FakeDatabase([{"role_id": "everything", "permissions": [each.value for each in Permission]}])
+    held: Final = _held(monkeypatch, database, _caller(allowed_routes=["llm_api_routes"]))
+    assert set(Permission) - held == {
+        Permission.MCP_SERVER_READ,
+        Permission.MCP_SERVER_HEALTH_RUN,
+        Permission.MCP_SUBMISSION_READ,
+        Permission.MCP_TOOLSET_READ,
+        Permission.GUARDRAIL_TEST,
+    }
