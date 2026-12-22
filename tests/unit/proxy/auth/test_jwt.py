@@ -437,9 +437,8 @@ async def test_an_assertion_for_another_audience_is_rejected_not_raised(jwt_sett
 
 
 def _spiffe_settings(spiffe_trust_domain: str | None) -> RustAuthSettings:
-    issuer: Final = JWTIssuerConfig(
-        issuer=_ISSUER, jwks_url=_JWKS_URL, audience="litellm", spiffe_trust_domain=spiffe_trust_domain
-    )
+    trust_domain: Final = {} if spiffe_trust_domain is None else {"spiffe_trust_domain": spiffe_trust_domain}
+    issuer: Final = JWTIssuerConfig(issuer=_ISSUER, jwks_url=_JWKS_URL, audience="litellm", **trust_domain)
     return RustAuthSettings(
         {"enable_jwt_auth": True},
         LiteLLM_JWTAuth(issuers=[issuer]),
