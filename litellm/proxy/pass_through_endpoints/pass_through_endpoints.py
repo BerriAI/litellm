@@ -177,7 +177,7 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
     ROUTER_RESERVED_METADATA_FIELDS,
     LiteLLMProxyRequestSetup,
     _get_dynamic_logging_metadata,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
-    _is_proxy_owned_metadata_key,  # pyright: ignore[reportPrivateUsage]  # the LLM routes' own strip list
+    _is_proxy_owned_logged_metadata_key,  # pyright: ignore[reportPrivateUsage]  # the LLM routes' own strip list
     _key_or_team_allows_client_pricing_override,  # pyright: ignore[reportPrivateUsage]  # reuse the proxy's pricing trust policy
     _strip_client_pricing_overrides,  # pyright: ignore[reportPrivateUsage]  # sanitize before trusted hooks add guardrail costs
     check_customer_request_model_access,
@@ -1744,7 +1744,7 @@ def _client_sent_body(
 
 
 def _caller_metadata(metadata: Mapping[str, object]) -> Mapping[str, object]:
-    return {name: value for name, value in metadata.items() if not _is_proxy_owned_metadata_key(name)}
+    return {name: value for name, value in metadata.items() if not _is_proxy_owned_logged_metadata_key(name)}
 
 
 def _without_proxy_owned_metadata(body: Mapping[str, object]) -> Mapping[str, object]:

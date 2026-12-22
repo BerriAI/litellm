@@ -706,7 +706,6 @@ _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
     "_guardrail_pipelines",
     "_pipeline_managed_guardrails",
     "client_disconnected",
-    "status",
     "error_information",
     "_failover_excluded_ids",
     PRE_CALL_EXECUTED_GUARDRAILS_KEY,
@@ -718,6 +717,21 @@ _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
 
 def _is_proxy_owned_metadata_key(key: str) -> bool:
     return key.startswith("user_api_key_") or key in _UNTRUSTED_METADATA_CONTROL_FIELDS
+
+
+_PROXY_OWNED_LOGGED_METADATA_FIELDS: Final = frozenset({"status"})
+
+
+def _is_proxy_owned_logged_metadata_key(key: str) -> bool:
+    return _is_proxy_owned_metadata_key(key) or key in _PROXY_OWNED_LOGGED_METADATA_FIELDS
+
+
+def _is_proxy_owned_request_metadata_key(key: str, bucket: str, logged_bucket: str) -> bool:
+    return (
+        _is_proxy_owned_logged_metadata_key(key)
+        if bucket in ("litellm_metadata", logged_bucket)
+        else _is_proxy_owned_metadata_key(key)
+    )
 
 
 UNTRUSTED_REQUEST_HEADER_CONTROL_FIELDS: Final = frozenset(
@@ -2951,7 +2965,7 @@ class LiteLLMProxyRequestSetup:
         return {
             key: field
             for key, field in _REQUEST_FIELDS.validate_python(value).items()
-            if not _is_proxy_owned_metadata_key(key)
+            if not _is_proxy_owned_logged_metadata_key(key)
         }
 
     @staticmethod
@@ -3944,7 +3958,11 @@ async def add_litellm_data_to_request(
                 _user_meta.get("headers"),
                 allow_client_message_redaction_opt_out=(_allow_client_message_redaction_opt_out),
             )
-            for _k in [k for k in _user_meta if isinstance(k, str) and _is_proxy_owned_metadata_key(k)]:
+            for _k in [
+                k
+                for k in _user_meta
+                if isinstance(k, str) and _is_proxy_owned_request_metadata_key(k, _meta_key, _metadata_variable_name)
+            ]:
                 _user_meta.pop(_k, None)
 
     data[_metadata_variable_name]["used_client_oauth_token"] = used_client_oauth_token
