@@ -533,6 +533,15 @@ def count_tokens_feature_betas(
     )
 
 
+def _declared_base_model(model_info: Mapping[str, object] | None) -> str | None:
+    if model_info is None:
+        return None
+    base_model: Final = model_info.get("base_model")
+    if isinstance(base_model, str) and base_model.strip():
+        return base_model.strip()
+    return None
+
+
 def supports_anthropic_cache_control(
     model: str, custom_llm_provider: str | None, model_info: Mapping[str, object] | None = None
 ) -> bool:
@@ -542,10 +551,14 @@ def supports_anthropic_cache_control(
         provider: Final = custom_llm_provider if custom_llm_provider is not None else get_llm_provider(model=model)[1]
     except Exception:  # noqa: BLE001  # Optional caching must not block an unroutable request
         return False
+    base_model: Final = _declared_base_model(model_info)
+    # Inference profile ARNs (e.g. Bedrock application-inference-profile) omit the
+    # model family name, so fall back to model_info.base_model when present.
+    effective_model: Final = base_model if base_model is not None and "claude" not in model.lower() else model
     return (
         provider in ("anthropic", "anthropic_google_cloud", "bedrock", "vertex_ai", "azure_ai")
-        and "claude" in model.lower()
-        and _deployment_supports_prompt_caching(model, provider, model_info)
+        and "claude" in effective_model.lower()
+        and _deployment_supports_prompt_caching(effective_model, provider, model_info)
     )
 
 
