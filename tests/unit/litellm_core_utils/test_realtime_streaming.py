@@ -4204,6 +4204,44 @@ async def test_deferred_setup_flushes_audio_on_backend_session_created(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_deferred_setup_answers_a_buffered_tools_update_past_the_defs_budget_and_keeps_flushing_audio(
+    monkeypatch,
+):
+    monkeypatch.setattr(litellm, "gemini_live_defer_setup", True, raising=False)
+    from litellm.llms.gemini.realtime.transformation import GeminiRealtimeConfig
+
+    client_ws: Final = MagicMock()
+    client_ws.send_text = AsyncMock()
+    backend_ws: Final = MagicMock()
+    backend_ws.send = AsyncMock()
+    backend_ws.recv = AsyncMock(side_effect=[json.dumps({"setupComplete": {}}).encode(), ConnectionClosed(None, None)])
+    logging_obj: Final = _mock_logging()
+    logging_obj.litellm_trace_id = "trace_defer"
+    logging_obj.async_success_handler = AsyncMock()
+    logging_obj.success_handler = MagicMock()
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        backend_ws,
+        logging_obj,
+        provider_config=GeminiRealtimeConfig(),
+        model="gemini-live-2.5-flash-native-audio",
+    )
+    streaming.session_configuration_request = json.dumps({"setup": {"model": "models/gemini-live-2.5-flash"}})
+    audio: Final = json.dumps({"type": "input_audio_buffer.append", "audio": "AA=="})
+    streaming._pending_messages_until_setup.extend([audio, _tools_update_inlining_past_the_defs_budget(), audio])
+
+    await streaming.backend_to_client_send_messages()
+
+    errors: Final = [event["error"] for event in _events_sent_to_client(streaming) if event["type"] == "error"]
+    assert [(error["code"], error["param"], error["event_id"]) for error in errors] == [
+        ("invalid_value", "session.tools", "evt_late")
+    ]
+    frames: Final = [json.loads(call.args[0]) for call in backend_ws.send.await_args_list]
+    assert [next(iter(frame)) for frame in frames] == ["realtimeInput", "realtimeInput"]
+    assert streaming._pending_messages_until_setup == []
+
+
+@pytest.mark.asyncio
 async def test_deferred_setup_caps_non_audio_buffered_messages(monkeypatch):
     """A client that withholds session.update cannot grow the pre-setup buffer
     without bound by streaming non-audio frames after the first audio frame."""
