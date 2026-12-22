@@ -7,6 +7,7 @@ config:
         api_key: provider-key
         api_base: https://api.anthropic.com
         rpm: 300
+        max_parallel_requests: 20
         tpd: 1000000
         rpd: 10000
         daily_reset_time: "09:00"

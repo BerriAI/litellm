@@ -174,6 +174,11 @@ impl Raised {
             Error::NoDeployments(refused) => {
                 raised_as(ExceptionClass::RouterRateLimit, "429", &refused.to_string())
             }
+            Error::SlotsTaken(taken) => LoggedException {
+                rate_limit_category: Some(RateLimitCategory::LitellmRateLimit),
+                rate_limit_type: Some(RateLimitType::ConcurrentRequests),
+                ..raised_as(ExceptionClass::RateLimit, "429", &taken.to_string())
+            },
             Error::Routing(routing) => routing_failure(routing, provider, report),
             Error::Refused(refusal) => return exception_for_refusal(refusal, provider),
             Error::InvalidBody(_) | Error::BodyTooLarge => raised_as(
@@ -475,7 +480,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::error::NoDeployments;
+    use crate::{SlotsTaken, error::NoDeployments};
 
     fn upstream(status: u16, body: &str, headers: Vec<(String, String)>) -> Error {
         Error::Route(
@@ -618,6 +623,30 @@ mod tests {
                 information.error_code.as_deref()
             ),
             (Some("AuthenticationError"), Some("401"))
+        );
+    }
+
+    #[rstest]
+    fn a_deployment_with_every_slot_taken_is_litellms_own_rate_limit() {
+        let taken = SlotsTaken {
+            model_group: "claude".to_owned(),
+            id: "claude-a".to_owned(),
+            limit: 2,
+        };
+        let message = format!("litellm.RateLimitError: {taken}");
+        assert_eq!(
+            information(&Error::SlotsTaken(taken), Some("anthropic")),
+            ErrorInformation {
+                error_code: Some("429".to_owned()),
+                error_class: Some("RateLimitError".to_owned()),
+                llm_provider: Some(String::new()),
+                traceback: Some(String::new()),
+                error_message: Some(message),
+                error_rate_limit_category: Some("litellm_rate_limit".to_owned()),
+                error_rate_limit_type: Some("concurrent_requests".to_owned()),
+                normalized_error: Some("429_RATE_LIMIT_EXCEEDED".to_owned()),
+                ..ErrorInformation::default()
+            }
         );
     }
 

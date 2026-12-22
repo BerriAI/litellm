@@ -225,7 +225,8 @@ fn signs_itself(params: &LitellmParams) -> bool {
     .is_ok_and(|resolved| CLOUD_CREDENTIAL_PROVIDERS.contains(&resolved.provider))
 }
 
-/// `rpm` and `tpm` are honored as the shuffle's weights, and `tags` as the tags a served call is
+/// `rpm` and `tpm` are honored as the shuffle's weights and, as `max_parallel_requests` is, as the
+/// slots an attempt takes one of, and `tags` as the tags a served call is
 /// logged and charged under. The loader has put the values of a `litellm_credential_name` under
 /// the params, and [`deployment`] names one it could not. A deployment with no `api_key` outside
 /// the cloud credential providers gets its credential from a flow the proxy can host and the
@@ -255,7 +256,7 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
         max_retries,
         itpm,
         otpm,
-        max_parallel_requests,
+        max_parallel_requests: _,
         organization,
         tags: _,
         tag_regex,
@@ -295,7 +296,6 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
             max_retries,
             itpm,
             otpm,
-            max_parallel_requests,
             organization,
             tag_regex,
             max_budget,
