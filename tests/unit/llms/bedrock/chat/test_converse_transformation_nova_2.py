@@ -7,12 +7,15 @@ and model detection for Nova 2 Lite and Nova 2 Pro via the Bedrock Converse API.
 Reference: https://docs.aws.amazon.com/nova/latest/nova2-userguide/using-converse-api.html
 """
 
-import pytest
-
+import json
+from typing import Final
 
 import httpx
+import pytest
+
 import litellm
 from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 
 
 class TestNova15ReasoningTransformation:
@@ -658,3 +661,40 @@ class TestNova2MultiTurnMessageTranslation:
         )
         assistant = next(m for m in bedrock_msgs if m["role"] == "assistant")
         assert assistant["content"] == [{"text": "Hello!"}]
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "us.amazon.nova-2-lite-v1:0",
+        "global.amazon.nova-2-lite-v1:0",
+        "jp.amazon.nova-2-lite-v1:0",
+        "us-east-1/amazon.nova-2-lite-v1:0",
+    ],
+)
+def test_reasoning_effort_reaches_every_nova_2_geo_as_reasoning_config(model: str):
+    sent: Final[list[bytes]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "output": {"message": {"role": "assistant", "content": [{"text": "hi"}]}},
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+            },
+        )
+
+    litellm.completion(
+        model=f"bedrock/converse/{model}",
+        messages=[{"role": "user", "content": "hi"}],
+        reasoning_effort="low",
+        api_key="<API_KEY>",
+        aws_region_name="us-east-1",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(handle))),
+    )
+
+    assert json.loads(sent[0])["additionalModelRequestFields"] == {
+        "reasoningConfig": {"type": "enabled", "maxReasoningEffort": "low"}
+    }
