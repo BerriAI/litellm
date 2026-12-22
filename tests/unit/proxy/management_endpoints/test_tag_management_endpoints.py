@@ -691,19 +691,16 @@ async def test_update_tag_clears_or_sets_only_provided_budget_fields(
     find_models: Final = AsyncMock(return_value=[])
     update_tag_row: Final = AsyncMock(return_value=updated_tag)
     update_budget: Final = AsyncMock()
-    mock_prisma: Final = cast(
-        PrismaClient,
-        SimpleNamespace(
-            db=SimpleNamespace(
-                litellm_tagtable=SimpleNamespace(find_unique=find_tag, update=update_tag_row),
-                litellm_proxymodeltable=SimpleNamespace(find_many=find_models),
-                litellm_budgettable=SimpleNamespace(update=update_budget),
-                litellm_customermembertable=SimpleNamespace(find_many=AsyncMock(return_value=[])),
-                litellm_customerteamtable=SimpleNamespace(find_many=AsyncMock(return_value=[])),
-                litellm_customerorganizationtable=SimpleNamespace(find_many=AsyncMock(return_value=[])),
-            )
-        ),
+    db: Final = SimpleNamespace(
+        litellm_tagtable=SimpleNamespace(find_unique=find_tag, update=update_tag_row),
+        litellm_proxymodeltable=SimpleNamespace(find_many=find_models),
+        litellm_budgettable=SimpleNamespace(update=update_budget),
+        litellm_customermembertable=SimpleNamespace(find_many=AsyncMock(return_value=[])),
+        litellm_customerteamtable=SimpleNamespace(find_many=AsyncMock(return_value=[])),
+        litellm_customerorganizationtable=SimpleNamespace(find_many=AsyncMock(return_value=[])),
+        query_raw=AsyncMock(return_value=[]),
     )
+    mock_prisma: Final = cast(PrismaClient, SimpleNamespace(db=db, writer_db=db))
 
     with (
         patch(  # test-quality-ok: endpoint resolves the fake database through proxy_server
@@ -769,7 +766,7 @@ async def test_update_tag_explicit_null_clears_budget_duration():
     async def transaction() -> AsyncIterator[Mock]:
         yield mock_db
 
-    mock_prisma = SimpleNamespace(db=mock_db, tx=transaction)
+    mock_prisma = SimpleNamespace(db=mock_db, writer_db=mock_db, tx=transaction)
     mock_db.litellm_tagtable.find_unique = AsyncMock(return_value=existing_tag)
     mock_db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
     mock_db.litellm_tagtable.update = AsyncMock(return_value=updated_tag)
