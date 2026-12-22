@@ -37,22 +37,46 @@ func resourceLiteLLMOrganizationMember() *schema.Resource {
 					"internal_user_viewer",
 				}, false),
 			},
+			"max_budget_in_organization": {
+				Type:         schema.TypeFloat,
+				Optional:     true,
+				ValidateFunc: validation.FloatAtLeast(0),
+				Description:  "Maximum budget in USD for the member within this organization",
+			},
 		},
 	}
+}
+
+func orgMemberMaxBudgetConfigured(d *schema.ResourceData) (float64, bool) {
+	if configured, hasRaw := attrConfigured(d, "max_budget_in_organization"); hasRaw {
+		if !configured {
+			return 0, false
+		}
+		return d.Get("max_budget_in_organization").(float64), true
+	}
+	if v, ok := d.GetOk("max_budget_in_organization"); ok {
+		return v.(float64), true
+	}
+	return 0, false
 }
 
 func resourceLiteLLMOrganizationMemberCreate(d *schema.ResourceData, m interface{}) error {
 	client := m.(*Client)
 
+	memberEntry := map[string]interface{}{
+		"role":    d.Get("role").(string),
+		"user_id": d.Get("user_id").(string),
+	}
+	if email := d.Get("user_email").(string); email != "" {
+		memberEntry["user_email"] = email
+	}
+
 	memberData := map[string]interface{}{
-		"member": []map[string]interface{}{
-			{
-				"role":       d.Get("role").(string),
-				"user_id":    d.Get("user_id").(string),
-				"user_email": d.Get("user_email").(string),
-			},
-		},
+		"member":          []map[string]interface{}{memberEntry},
 		"organization_id": d.Get("organization_id").(string),
+	}
+	if budget, ok := orgMemberMaxBudgetConfigured(d); ok {
+		memberData["max_budget_in_organization"] = budget
 	}
 
 	log.Printf("[DEBUG] Create organization member request payload: %+v", memberData)
@@ -84,9 +108,14 @@ func resourceLiteLLMOrganizationMemberUpdate(d *schema.ResourceData, m interface
 
 	updateData := map[string]interface{}{
 		"user_id":         d.Get("user_id").(string),
-		"user_email":      d.Get("user_email").(string),
 		"organization_id": d.Get("organization_id").(string),
 		"role":            d.Get("role").(string),
+	}
+	if email := d.Get("user_email").(string); email != "" {
+		updateData["user_email"] = email
+	}
+	if budget, ok := orgMemberMaxBudgetConfigured(d); ok {
+		updateData["max_budget_in_organization"] = budget
 	}
 
 	log.Printf("[DEBUG] Update organization member request payload: %+v", updateData)
@@ -108,8 +137,10 @@ func resourceLiteLLMOrganizationMemberDelete(d *schema.ResourceData, m interface
 
 	deleteData := map[string]interface{}{
 		"user_id":         d.Get("user_id").(string),
-		"user_email":      d.Get("user_email").(string),
 		"organization_id": d.Get("organization_id").(string),
+	}
+	if email := d.Get("user_email").(string); email != "" {
+		deleteData["user_email"] = email
 	}
 
 	log.Printf("[DEBUG] Delete organization member request payload: %+v", deleteData)

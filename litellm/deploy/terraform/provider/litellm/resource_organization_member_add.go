@@ -46,6 +46,12 @@ func resourceLiteLLMOrganizationMemberAdd() *schema.Resource {
 					},
 				},
 			},
+			"max_budget_in_organization": {
+				Type:         schema.TypeFloat,
+				Optional:     true,
+				ValidateFunc: validation.FloatAtLeast(0),
+				Description:  "Maximum budget in USD for each member within this organization",
+			},
 		},
 	}
 }
@@ -75,6 +81,9 @@ func resourceLiteLLMOrganizationMemberAddCreate(d *schema.ResourceData, m interf
 	memberData := map[string]interface{}{
 		"member":          membersList,
 		"organization_id": orgID,
+	}
+	if budget, ok := orgMemberMaxBudgetConfigured(d); ok {
+		memberData["max_budget_in_organization"] = budget
 	}
 
 	log.Printf("[DEBUG] Create organization members request payload: %+v", memberData)
@@ -150,11 +159,13 @@ func resourceLiteLLMOrganizationMemberAddUpdate(d *schema.ResourceData, m interf
 		}
 	}
 
-	// Find members to update (exist in both but with different attributes)
+	budget, budgetSet := orgMemberMaxBudgetConfigured(d)
+	budgetChanged := d.HasChange("max_budget_in_organization")
+
+	// Find members to update (exist in both but with different attributes or changed budget)
 	for key, newMember := range newMemberMap {
 		if oldMember, exists := oldMemberMap[key]; exists {
-			// Check if member attributes have changed
-			if orgMemberAttributesChanged(oldMember, newMember) {
+			if orgMemberAttributesChanged(oldMember, newMember) || (budgetChanged && budgetSet) {
 				updateData := map[string]interface{}{
 					"organization_id": orgID,
 					"role":            newMember["role"].(string),
@@ -164,6 +175,9 @@ func resourceLiteLLMOrganizationMemberAddUpdate(d *schema.ResourceData, m interf
 				}
 				if userEmail, ok := newMember["user_email"].(string); ok && userEmail != "" {
 					updateData["user_email"] = userEmail
+				}
+				if budgetSet {
+					updateData["max_budget_in_organization"] = budget
 				}
 
 				log.Printf("[DEBUG] Update organization member request payload: %+v", updateData)
@@ -197,6 +211,9 @@ func resourceLiteLLMOrganizationMemberAddUpdate(d *schema.ResourceData, m interf
 		memberData := map[string]interface{}{
 			"member":          membersToAdd,
 			"organization_id": orgID,
+		}
+		if budgetSet {
+			memberData["max_budget_in_organization"] = budget
 		}
 
 		log.Printf("[DEBUG] Adding new organization members request payload: %+v", memberData)
