@@ -8,7 +8,7 @@ import subprocess
 import sys
 import sysconfig
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Final, TextIO
 
@@ -101,6 +101,25 @@ def unusable_upgrade_lock_help(lock: BaseFileLock, error: OSError) -> str:
     return (
         f"lite cannot open its upgrade lock {lock.lock_file} ({error.strerror}). "
         f"If `sudo lite` created it, remove it with `sudo rm {lock.lock_file}` and try again"
+    )
+
+
+def _install_folders(prefix: Path) -> Iterator[Path]:
+    yield prefix
+    for top, names, _ in os.walk(prefix):
+        yield from (Path(top, name) for name in names if not Path(top, name).is_symlink())
+
+
+def folder_the_user_cannot_change(prefix: Path) -> Path | None:
+    """A folder in the install the user cannot change, such as a `__pycache__` an older `sudo lite` left owned by root.
+    uv stops partway through an upgrade that has to replace one, which can leave a package or lite itself removed"""
+    return next((folder for folder in _install_folders(prefix) if not os.access(folder, os.W_OK | os.X_OK)), None)
+
+
+def unchangeable_install_help(prefix: Path, folder: Path) -> str:
+    return (
+        f"lite cannot upgrade, since {folder} in its install belongs to another user, for example after `sudo lite`. "
+        f'Run `sudo chown -R "$(id -un)" {prefix}` and then `lite update` again'
     )
 
 
@@ -395,7 +414,9 @@ def background_update(
         return
     state_dir: Final = state_path.parent
     with upgrade_lock(state_dir):
-        if proxy_running() or run(command, package_manager_env(environ, prefix), state_dir) != 0:
+        if proxy_running() or folder_the_user_cannot_change(prefix) is not None:
+            return
+        if run(command, package_manager_env(environ, prefix), state_dir) != 0:
             return
         compile_files: Final = compile_command(prefix, environ)
         if compile_files is not None:
@@ -413,6 +434,9 @@ def update() -> None:
     state_dir: Final = lite_state_dir()
     if root_runs_another_users_lite(prefix, state_dir, effective_uid()):
         raise click.ClickException(ROOT_UPGRADE_REFUSAL)
+    unchangeable: Final = folder_the_user_cannot_change(prefix)
+    if unchangeable is not None:
+        raise click.ClickException(unchangeable_install_help(prefix, unchangeable))
     lock: Final = upgrade_lock(state_dir)
     try:
         lock.acquire()

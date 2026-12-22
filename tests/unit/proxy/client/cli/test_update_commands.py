@@ -3,8 +3,9 @@ import os
 import subprocess
 import sys
 import sysconfig
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Barrier
 from types import MappingProxyType
@@ -474,15 +475,64 @@ def test_root_never_counts_an_install_it_cannot_read_as_its_own(tmp_path: Path):
     assert root_runs_another_users_lite(tmp_path / "missing", tmp_path / ".litellm", 0) is True
 
 
+def _uv_in_home_recording_upgrades(home: Path) -> Path:
+    upgrades: Final = home / "upgrades"
+    uv: Final = home / ".local" / "bin" / "uv"
+    uv.parent.mkdir(parents=True)
+    uv.write_text(f"#!/bin/sh\necho ran >> {upgrades}\n", encoding="utf-8")
+    uv.chmod(0o755)
+    return upgrades
+
+
+@contextmanager
+def _unchangeable(folder: Path, mode: int) -> Iterator[None]:
+    folder.mkdir(parents=True, exist_ok=True)
+    folder.chmod(mode)
+    try:
+        yield
+    finally:
+        folder.chmod(0o755)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can change every folder")
+def test_the_daily_upgrade_never_starts_while_a_folder_in_the_install_belongs_to_another_user(tmp_path: Path):
+    with _unchangeable(tmp_path / "lib" / "yaml" / "__pycache__", 0o555):
+        ran, state = _background(tmp_path)
+    assert ran == []
+    assert state.latest_version == "1.111.0"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can change every folder")
+def test_a_folder_outside_the_install_that_the_user_cannot_change_never_stops_the_daily_upgrade(tmp_path: Path):
+    (tmp_path / "lib64").symlink_to("/")
+    assert _background(tmp_path)[0] == [UPGRADE]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can change every folder")
+@pytest.mark.parametrize(
+    ("folder", "mode"),
+    [(".", 0o555), ("lib/python3.12/site-packages/yaml/__pycache__", 0o000), ("lib", 0o600)],
+    ids=["the install folder", "a root-only __pycache__", "a folder the user cannot enter"],
+)
+def test_lite_update_gives_the_chown_fix_and_never_upgrades_an_install_with_a_folder_the_user_cannot_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: str, mode: int
+):
+    upgrades: Final = _uv_in_home_recording_upgrades(tmp_path)
+    prefix: Final = tmp_path / "tool"
+    prefix.mkdir()
+    monkeypatch.setattr("sys.prefix", str(_tool_env(prefix, UNPINNED)))
+    with _unchangeable(prefix / folder, mode):
+        result: Final = CliRunner().invoke(cli, ["update"], env={"HOME": str(tmp_path), "PATH": str(tmp_path / "empty")})
+    assert result.exit_code == 1
+    assert f'sudo chown -R "$(id -un)" {prefix}' in result.output
+    assert not upgrades.exists()
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="needs a test folder that root does not own")
 def test_sudo_lite_update_refuses_to_upgrade_another_users_install_and_leaves_no_root_owned_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    upgrades: Final = tmp_path / "upgrades"
-    uv: Final = tmp_path / ".local" / "bin" / "uv"
-    uv.parent.mkdir(parents=True)
-    uv.write_text(f"#!/bin/sh\necho ran >> {upgrades}\n", encoding="utf-8")
-    uv.chmod(0o755)
+    upgrades: Final = _uv_in_home_recording_upgrades(tmp_path)
     monkeypatch.setattr("sys.prefix", str(_tool_env(tmp_path, UNPINNED)))
     monkeypatch.setattr("os.geteuid", lambda: 0)
     result: Final = CliRunner().invoke(cli, ["update"], env={"HOME": str(tmp_path), "PATH": str(tmp_path / "empty")})

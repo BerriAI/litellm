@@ -1,3 +1,4 @@
+import importlib.util
 import logging
 import os
 import sys
@@ -199,3 +200,42 @@ def test_lite_keeps_an_sdk_that_was_already_imported(
     assert "LiteLLM Proxy CLI - Manage your LiteLLM proxy server" in capsys.readouterr().out
     assert sys.modules["litellm"] is litellm
     assert litellm.success_callback == ["kept"]
+
+
+def _imports_write_bytecode(folder: Path) -> bool:
+    module: Final = folder / "lite_bytecode_probe.py"
+    module.write_text("VALUE = 1\n", encoding="utf-8")
+    spec: Final = importlib.util.spec_from_file_location("lite_bytecode_probe", module)
+    assert spec is not None and spec.loader is not None
+    spec.loader.exec_module(importlib.util.module_from_spec(spec))
+    return Path(importlib.util.cache_from_source(str(module))).exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs a test folder that root does not own")
+@pytest.mark.parametrize(
+    ("uid", "install", "writes_bytecode"),
+    [
+        (0, lambda home: home, False),
+        (0, lambda home: home / "missing", False),
+        (0, lambda home: Path("/"), True),
+        (501, lambda home: home, True),
+    ],
+    ids=["root on a user's install", "root on an install it cannot read", "root on its own install", "the user"],
+)
+def test_root_running_another_users_lite_writes_no_bytecode_their_later_upgrades_cannot_remove(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    uid: int,
+    install: Callable[[Path], Path],
+    writes_bytecode: bool,
+):
+    monkeypatch.setattr(sys, "prefix", str(install(tmp_path)))
+    monkeypatch.setattr(os, "geteuid", lambda: uid)
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    monkeypatch.setattr(sys, "argv", ["lite", "--help"])
+
+    with pytest.raises(SystemExit) as exited:
+        cli()
+
+    assert exited.value.code == 0
+    assert _imports_write_bytecode(tmp_path) is writes_bytecode
