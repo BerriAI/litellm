@@ -469,7 +469,21 @@ def _to_dd_tool_definitions(model_parameters: object) -> tuple[ToolDefinition, .
 
 
 _SYNC_INTAKE_TIMEOUT_SECONDS: Final = 5.0
-_MAX_REMEMBERED_ASYNC_QUEUED_CALLS: Final = 10_000
+_MAX_REMEMBERED_CALLS: Final = 10_000
+
+
+class _RememberedCalls:
+    def __init__(self) -> None:
+        self._call_ids: Final[dict[str, None]] = {}  # mutable-ok: bounded dedupe memory
+
+    def remember(self, call_id: str) -> None:
+        self._call_ids[call_id] = None
+        if len(self._call_ids) > _MAX_REMEMBERED_CALLS:
+            del self._call_ids[next(iter(self._call_ids))]
+
+    def forget(self, call_id: str) -> bool:
+        """True when the call was remembered."""
+        return self._call_ids.pop(call_id, "absent") is None
 
 
 class DataDogLLMObsLogger(CustomBatchLogger):
@@ -510,7 +524,8 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             self.flush_lock = asyncio.Lock()
             self.log_queue: list[LLMObsPayload] = []
             self._periodic_flush_task: asyncio.Task[None] | None = None
-            self._async_queued_sync_call_ids: Final[dict[str, None]] = {}  # mutable-ok: bounded dedupe memory
+            self._async_queued_sync_calls: Final = _RememberedCalls()
+            self._sync_sent_calls: Final = _RememberedCalls()
 
             #########################################################
             # Handle datadog_llm_observability_params set as litellm.datadog_llm_observability_params
@@ -602,8 +617,10 @@ class DataDogLLMObsLogger(CustomBatchLogger):
 
         if not Logging.is_sync_litellm_request(_mapping_field(kwargs, "litellm_params")):
             return
-        if self._async_queued_sync_call_ids.pop(str(kwargs.get("litellm_call_id")), "absent") is None:
+        call_id: Final = str(kwargs.get("litellm_call_id"))
+        if self._async_queued_sync_calls.forget(call_id):
             return
+        self._sync_sent_calls.remember(call_id)
         span: Final = self.create_llm_obs_payload(  # pyright: ignore[reportUnknownMemberType]  # bare dict param
             self.redact_standard_logging_payload_from_model_call_details(kwargs), start_time, end_time
         )
@@ -652,14 +669,17 @@ class DataDogLLMObsLogger(CustomBatchLogger):
     ) -> None:
         self._log_sync_event(kwargs, start_time, end_time)
 
-    def _remember_async_queued_sync_call(self, kwargs: Mapping[str, object]) -> None:
+    def _queues_async_span(self, kwargs: Mapping[str, object]) -> bool:
+        """False when the sync hook already sent this call's span, as it does first for a failed MCP tool call."""
         from litellm.litellm_core_utils.litellm_logging import Logging
 
         if not Logging.is_sync_litellm_request(_mapping_field(kwargs, "litellm_params")):
-            return
-        self._async_queued_sync_call_ids[str(kwargs.get("litellm_call_id"))] = None
-        if len(self._async_queued_sync_call_ids) > _MAX_REMEMBERED_ASYNC_QUEUED_CALLS:
-            del self._async_queued_sync_call_ids[next(iter(self._async_queued_sync_call_ids))]
+            return True
+        call_id: Final = str(kwargs.get("litellm_call_id"))
+        if self._sync_sent_calls.forget(call_id):
+            return False
+        self._async_queued_sync_calls.remember(call_id)
+        return True
 
     async def async_log_success_event(
         self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
@@ -667,10 +687,11 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         try:
             self._ensure_periodic_flush()
             verbose_logger.debug("DataDogLLMObs: Logging success event for model %s", kwargs.get("model", "unknown"))
+            if not self._queues_async_span(kwargs):
+                return
             payload: Final = self.create_llm_obs_payload(kwargs, start_time, end_time)
             verbose_logger.debug("DataDogLLMObs: Payload: %s", payload)
             self.log_queue.append(payload)
-            self._remember_async_queued_sync_call(kwargs)
 
             if len(self.log_queue) >= self.batch_size:
                 await self.async_send_batch()
@@ -683,10 +704,11 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         try:
             self._ensure_periodic_flush()
             verbose_logger.debug("DataDogLLMObs: Logging failure event for model %s", kwargs.get("model", "unknown"))
+            if not self._queues_async_span(kwargs):
+                return
             payload: Final = self.create_llm_obs_payload(kwargs, start_time, end_time)
             verbose_logger.debug("DataDogLLMObs: Payload: %s", payload)
             self.log_queue.append(payload)
-            self._remember_async_queued_sync_call(kwargs)
 
             if len(self.log_queue) >= self.batch_size:
                 await self.async_send_batch()

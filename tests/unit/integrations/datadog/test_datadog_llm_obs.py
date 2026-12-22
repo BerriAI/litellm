@@ -1501,3 +1501,27 @@ async def test_sync_stream_read_with_async_for_is_sent_once_when_both_hooks_run(
 
     assert intake.call_count == 1
     assert len(json.loads(intake.calls[0].request.content)["data"]["attributes"]["spans"]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "failure"])
+async def test_call_logged_through_the_sync_hook_first_is_not_sent_again_by_the_async_hook(
+    logger_built_without_event_loop: DataDogLLMObsLogger,
+    respx_mock: respx.MockRouter,
+    outcome: str,
+    sync_sends: ThreadPoolExecutor,
+) -> None:
+    intake: Final = respx_mock.post(INTAKE_URL).respond(202)
+    logger_built_without_event_loop.async_client = httpx.AsyncClient()
+    kwargs: Final = build_payload()
+    kwargs["litellm_call_id"] = "failed-mcp-tool-call"
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+    end: Final = start + timedelta(seconds=2)
+
+    getattr(logger_built_without_event_loop, f"log_{outcome}_event")(kwargs, None, start, end)
+    await getattr(logger_built_without_event_loop, f"async_log_{outcome}_event")(kwargs, None, start, end)
+    sync_sends.shutdown(wait=True)
+    await logger_built_without_event_loop.async_send_batch()
+
+    assert intake.call_count == 1
+    assert len(json.loads(intake.calls[0].request.content)["data"]["attributes"]["spans"]) == 1
