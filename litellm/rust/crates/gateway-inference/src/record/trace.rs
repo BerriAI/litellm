@@ -10,7 +10,9 @@ use axum::http::{HeaderMap, header::USER_AGENT};
 use regex::Regex;
 use serde_json::{Map, Value};
 
-const EXPLICIT: [&str; 2] = ["x-litellm-trace-id", "x-litellm-session-id"];
+pub const TRACE_HEADER: &str = "x-litellm-trace-id";
+pub const SESSION_HEADER: &str = "x-litellm-session-id";
+const EXPLICIT: [&str; 2] = [TRACE_HEADER, SESSION_HEADER];
 /// Codex's own session headers, newest first, read only from Codex.
 const CODEX: [&str; 4] = ["session-id", "session_id", "thread-id", "conversation_id"];
 const BARE: &str = "x-session-id";
@@ -24,7 +26,7 @@ const USER_ID_SESSION: &str = "_session_";
 /// of the spend log row. A longer value names no session, and the next header is read.
 const MAX_TRACE_ID: usize = 256;
 
-static SESSION_HEADER: LazyLock<Regex> =
+static VENDOR_SESSION_HEADER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^x-.+-session-id$").expect("session header pattern compiles"));
 static SESSION_VALUE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9_\-]{8,}$").expect("session value pattern compiles"));
@@ -50,6 +52,18 @@ fn within(value: &str) -> bool {
     value.len() <= MAX_TRACE_ID
 }
 
+/// Whether a LiteLLM trace header names an id this module passes over and Python logs: one over
+/// [`MAX_TRACE_ID`], one that is not visible ASCII, or one of several.
+pub fn holds_unread_trace(headers: &HeaderMap) -> bool {
+    EXPLICIT.iter().any(|name| {
+        let mut values = headers.get_all(*name).iter();
+        values
+            .next()
+            .is_some_and(|value| !value.to_str().is_ok_and(within))
+            || values.next().is_some()
+    })
+}
+
 fn session(value: &str) -> bool {
     within(value) && SESSION_VALUE.is_match(value)
 }
@@ -64,7 +78,7 @@ fn chain(headers: &HeaderMap) -> Option<&str> {
         headers.iter().find_map(|(name, value)| {
             let name = name.as_str();
             let value = value.to_str().ok()?;
-            (!EXPLICIT.contains(&name) && SESSION_HEADER.is_match(name) && session(value))
+            (!EXPLICIT.contains(&name) && VENDOR_SESSION_HEADER.is_match(name) && session(value))
                 .then_some(value)
         })
     };
