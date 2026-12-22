@@ -879,6 +879,41 @@ def test_redaction_hides_typed_text_in_a_computer_call_in_responses_api_output(s
 
 
 @pytest.mark.parametrize("shape", ["object", "dict"])
+def test_redaction_hides_typed_text_in_batched_and_loosely_shaped_computer_calls(shape: str) -> None:
+    response: Final = ResponsesAPIResponse(
+        id="resp_1",
+        created_at=1,
+        model="gpt-5.5",
+        object="response",
+        status="completed",
+        output=[
+            {
+                "type": "computer_call",
+                "id": "cu_1",
+                "call_id": "call_1",
+                "actions": [{"type": "type", "text": SECRET}, {"type": "keypress", "keys": ["ENTER"]}],
+                "pending_safety_checks": [],
+                "status": "completed",
+            },
+            {
+                "type": "computer_call",
+                "id": "cu_2",
+                "call_id": "call_2",
+                "action": {"type": "type", "text": SECRET},
+                "status": "completed",
+            },
+        ],
+    )
+    result: Final = response if shape == "object" else response.model_dump()
+
+    redacted: Final = perform_redaction({}, result)
+
+    assert SECRET not in str(redacted), redacted
+    assert "ENTER" in str(redacted)
+    assert SECRET in str(result)
+
+
+@pytest.mark.parametrize("shape", ["object", "dict"])
 def test_redaction_hides_the_code_and_outputs_of_a_code_interpreter_call_in_responses_api_output(shape: str) -> None:
     response: Final = ResponsesAPIResponse(
         id="resp_1",

@@ -93,6 +93,11 @@ _RESPONSES_RESPONSE: Final = {
         {"type": "code_interpreter_call", "id": "ci_2", "code": None, "outputs": None},
         {"type": "computer_call", "id": "cu_1", "action": {"type": "type", "text": "secret typed text"}},
         {"type": "computer_call", "id": "cu_2", "action": {"type": "click", "button": "left", "x": 1, "y": 2}},
+        {
+            "type": "computer_call",
+            "id": "cu_3",
+            "actions": [{"type": "type", "text": "secret batched text"}, {"type": "keypress", "keys": ["ENTER"]}],
+        },
     ],
 }
 

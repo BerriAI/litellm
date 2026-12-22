@@ -97,6 +97,10 @@ class _HasAction(Protocol):
     action: object
 
 
+class _HasActions(Protocol):
+    actions: object
+
+
 MESSAGE_REDACTION_ENABLE_HEADERS: Final = ("litellm-enable-message-redaction", "x-litellm-enable-message-redaction")
 
 
@@ -785,6 +789,12 @@ def _redacted_computer_action(action: object) -> object:
     return _redacted_action(action, _computer_action_redactions)
 
 
+def _redacted_computer_actions(actions: object) -> object:
+    if not isinstance(actions, list):
+        return actions
+    return [_redacted_computer_action(action) for action in _RESPONSE_ITEMS.validate_python(actions)]
+
+
 _ACTION_REDACTORS: Final[Mapping[str, Callable[[object], object]]] = MappingProxyType(
     {"web_search_call": _redacted_web_search_action, "computer_call": _redacted_computer_action}
 )
@@ -797,7 +807,15 @@ def _action_redactor(output_type: object) -> Callable[[object], object] | None:
 def _redacted_action_field(item_mapping: Mapping[str, object]) -> Mapping[str, object]:
     redacted: Final = _action_redactor(item_mapping.get("type"))
     action: Final = item_mapping.get("action")
-    return {} if redacted is None or action is None else {"action": redacted(action)}
+    actions: Final = item_mapping.get("actions")
+    return {
+        **({} if redacted is None or action is None else {"action": redacted(action)}),
+        **(
+            {"actions": _redacted_computer_actions(actions)}
+            if item_mapping.get("type") == "computer_call" and actions is not None
+            else {}
+        ),
+    }
 
 
 def _redacted_web_search_call(item: object) -> object:
@@ -1003,6 +1021,12 @@ def _redact_responses_api_output(output_items: Iterable[object]) -> None:
             and output_item.action is not None
         ):
             output_item.action = redacted_action(output_item.action)
+        if (
+            output_type == "computer_call"
+            and has_attributes(output_item, _HasActions, "actions")
+            and output_item.actions is not None
+        ):
+            output_item.actions = _redacted_computer_actions(output_item.actions)
 
 
 _RESPONSE_ITEMS: Final = TypeAdapter(tuple[object, ...])
@@ -1529,9 +1553,22 @@ def perform_redaction(
             if typed_result.reasoning is not None:
                 typed_result.reasoning = None
             return typed_result.model_copy(
-                update={"instructions": REDACTED_BY_LITELLM}
-                if redact_streaming_responses and typed_result.instructions is not None
-                else {}
+                update={
+                    **(
+                        {"instructions": REDACTED_BY_LITELLM}
+                        if redact_streaming_responses and typed_result.instructions is not None
+                        else {}
+                    ),
+                    **(
+                        {
+                            "output": _redact_responses_api_output_dict(
+                                _RESPONSE_ITEMS.validate_python(output), REDACTED_BY_LITELLM
+                            )
+                        }
+                        if isinstance(output, list)
+                        else {}
+                    ),
+                }
             )
         elif isinstance(_result, litellm.EmbeddingResponse):
             if hasattr(_result, "data") and _result.data is not None:

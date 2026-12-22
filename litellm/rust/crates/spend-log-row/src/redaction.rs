@@ -472,6 +472,11 @@ fn redacted_output_item(item: &Value) -> Value {
                 redacted_computer_action(get_or_none(source, "action")),
             );
         }
+        if let actions @ Value::List(_) = get_or_none(source, "actions")
+            && kind == "computer_call"
+        {
+            copy.set("actions", map_list(actions, redacted_computer_action));
+        }
     })
 }
 
