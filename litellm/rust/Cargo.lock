@@ -5006,6 +5006,7 @@ dependencies = [
  "litellm-http",
  "litellm-inference",
  "litellm-inference-chat",
+ "litellm-inference-decisions",
  "litellm-inference-messages",
  "litellm-inference-ocr",
  "litellm-inference-responses",

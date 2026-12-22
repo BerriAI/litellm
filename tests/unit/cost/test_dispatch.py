@@ -92,6 +92,8 @@ from litellm.types.utils import (
 from litellm.types.videos.main import VideoObject
 from litellm.utils import cached_get_model_info_helper, supports_prompt_caching
 
+pytestmark = pytest.mark.usefixtures("python_decisions")
+
 
 class ResponseCostCapture(CustomLogger):
     def __init__(self) -> None:

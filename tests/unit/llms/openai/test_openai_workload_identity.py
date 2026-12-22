@@ -42,6 +42,8 @@ from litellm.types.router import GenericLiteLLMParams
 from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 from litellm.types.workload_identity import OPENAI_WIF_KWARGS_KEYS
 
+pytestmark = pytest.mark.usefixtures("python_decisions")
+
 TOKEN_EXCHANGE_URL: Final = "https://auth.openai.com/oauth/token"
 CHAT_COMPLETIONS_URL: Final = "https://api.openai.com/v1/chat/completions"
 EMBEDDINGS_URL: Final = "https://api.openai.com/v1/embeddings"

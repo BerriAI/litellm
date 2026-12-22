@@ -37,6 +37,8 @@ from litellm.types.utils import (
 )
 from tests.test_litellm_rust.support.recording_server import RecordingServer, ResponseSpec, recording_service
 
+pytestmark = pytest.mark.usefixtures("python_decisions")
+
 
 def _png_chunks(png: bytes, offset: int = 8) -> tuple[tuple[bytes, bytes], ...]:
     if offset >= len(png):

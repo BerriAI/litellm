@@ -167,7 +167,7 @@ impl fmt::Debug for PythonWorkloadIdentityError {
     }
 }
 
-fn provider_error(py: Python<'_>, error: PyErr) -> litellm_auth::Error {
+pub(crate) fn provider_error(py: Python<'_>, error: PyErr) -> litellm_auth::Error {
     litellm_auth::Error::provider(PythonWorkloadIdentityError(error.into_value(py)))
 }
 

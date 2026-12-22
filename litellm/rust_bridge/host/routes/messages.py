@@ -16,7 +16,6 @@ import ssl
 import typing
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
-from types import MappingProxyType
 from typing import (
     Final,
     NoReturn,
@@ -24,7 +23,6 @@ from typing import (
     TypeVar,
     cast,  # noqa: TID251  # narrows native payloads to public TypedDicts
 )
-from urllib.parse import SplitResult, urlsplit
 
 import httpx
 from aiohttp import ClientPayloadError
@@ -143,8 +141,11 @@ from litellm.llms.custom_httpx.llm_http_handler import (
 )
 from litellm.responses.mcp.tool_precheck import may_name_litellm_mcp_gateway
 from litellm.rust_bridge import _rust, detectors, execution, failures
+from litellm.rust_bridge.api_base import is_unsendable_api_base
 from litellm.rust_bridge.execution import AsyncStream
 from litellm.rust_bridge.host import cache, callbacks_legacy_python, http_transport
+from litellm.rust_bridge.host.google_login import google_login_failure
+from litellm.rust_bridge.host.timeouts import timeout_text
 from litellm.rust_bridge.messages.entrypoints import MessagesStreamHead
 from litellm.rust_bridge.public_call import NativeCall, known_params, optional_sequence, optional_str
 from litellm.secret_managers.main import get_secret_str
@@ -793,7 +794,6 @@ _INVOCATION_METRICS: Final = "amazon-bedrock-invocationMetrics"
 _CHUNK_JSON: Final = TypeAdapter(object)
 _BODY_CUT: Final = TypeAdapter(tuple[int, int | None, bool])
 _ERROR_CLASS: TypeAlias = Callable[..., Exception]
-_GOOGLE_LOGIN_FAILURE: Final = TypeAdapter(tuple[str, str])
 _validate_metadata: Final = cast(  # cast-ok: the handler's untyped metadata validator
     Callable[[object], object], handler.validate_anthropic_api_metadata
 )
@@ -893,28 +893,6 @@ def _provider_rejection(
     if request_provider == "bedrock" or named_provider is not None:
         return raised
     return _config_error(400, str(raised), (), request, request_provider)
-
-
-def _timeout_text(phase: str, request: Mapping[str, object]) -> str:
-    """`litellm.Timeout`'s text as Python's HTTP client raises it for the same timeout."""
-    seconds: Final = request.get("timeout")
-    logging_obj: Final = request.get("litellm_logging_obj")
-    start_time: Final = getattr(logging_obj, "start_time", None)
-    time_taken: Final = (
-        round(
-            (datetime.datetime.now() - start_time).total_seconds(),  # noqa: DTZ005  # the logger's start_time is naive local time
-            3,
-        )
-        if isinstance(start_time, datetime.datetime)
-        else None
-    )
-    return str(
-        litellm.Timeout(
-            message=f"{phase} timed out. Timeout passed={seconds}, time taken={time_taken} seconds",
-            model="default-model-name",
-            llm_provider="litellm-httpx-handler",
-        )
-    )
 
 
 def _body_cut(received: int, expected: int | None, reset: bool) -> httpx.TransportError:
@@ -1130,37 +1108,6 @@ def _aiohttp_connect_failure(url: httpx.URL, port: int, request: Mapping[str, ob
     return f"Cannot connect to host {url.host}:{port} ssl:{'default' if ssl_config is True else ssl_config} [{reason}]"
 
 
-@functools.cache
-def _google_login_failure_classes() -> Mapping[str, _ERROR_CLASS]:
-    """The classes a Vertex AI login Rust could not complete may raise, by the name Rust gives."""
-    from google.auth import exceptions as google_exceptions
-
-    return MappingProxyType(
-        {
-            "ValueError": ValueError,
-            "OSError": OSError,
-            "google.auth.exceptions.DefaultCredentialsError": google_exceptions.DefaultCredentialsError,
-            "google.auth.exceptions.MalformedError": google_exceptions.MalformedError,
-            "google.auth.exceptions.InvalidValue": google_exceptions.InvalidValue,
-            "google.auth.exceptions.InvalidResource": google_exceptions.InvalidResource,
-            "google.auth.exceptions.RefreshError": google_exceptions.RefreshError,
-            "google.auth.exceptions.TransportError": google_exceptions.TransportError,
-            "google.auth.exceptions.OAuthError": google_exceptions.OAuthError,
-        }
-    )
-
-
-def _google_login_failure(error: Exception) -> Exception | None:
-    """The exception Python's `VertexBase.load_auth` raises for a Vertex AI login Rust could not
-    complete, from the class and text Rust names."""
-    try:
-        name, message = _GOOGLE_LOGIN_FAILURE.validate_python(getattr(error, "messages_google_login_failure", None))
-    except ValidationError:
-        return None
-    login_failure: Final = _google_login_failure_classes().get(name)
-    return None if login_failure is None else login_failure(message)
-
-
 def _transport_failure(
     error: Exception, request: Mapping[str, object], request_provider: str, secrets_read: _SecretsRead
 ) -> str | None:
@@ -1198,7 +1145,7 @@ def _upstream_failure(
     """The status, text and headers Python's HTTP client reports for the same failure."""
     timeout_phase: Final = getattr(error, "messages_timeout", None)
     if isinstance(timeout_phase, str):
-        return 408, _timeout_text(timeout_phase, request), ()
+        return 408, timeout_text(timeout_phase, request), ()
     try:
         status, text = _UPSTREAM_ARGS.validate_python(error.args)
         headers: Final = _UPSTREAM_HEADERS.validate_python(getattr(error, "headers", None))
@@ -1448,9 +1395,9 @@ def map_failure(
             ),
             request_provider,
         )
-    google_login_failure: Final = _google_login_failure(error) if request_provider == "vertex_ai" else None
-    if google_login_failure is not None:
-        return map_token_failure(_raised(google_login_failure), request, request_provider, asynchronous)
+    login_failure: Final = google_login_failure(error) if request_provider == "vertex_ai" else None
+    if login_failure is not None:
+        return map_token_failure(_raised(login_failure), request, request_provider, asynchronous)
     credential_failure: Final = (
         _bedrock_credential_failure(error, request, request_provider)
         if request_provider in ("bedrock", "bedrock_mantle")
@@ -2074,37 +2021,6 @@ class Sent:
     rejection: httpx.HTTPStatusError | None = None
 
 
-def _unsendable_api_base(api_base: object) -> bool:
-    """A caller api_base the native URL parser rejects or reads otherwise than httpx and aiohttp
-    (no http(s) scheme, whitespace, control or non-ASCII characters, credentials, no host or a port
-    Python cannot read): Python's client decides what such a URL does, from a relative-URL error to
-    a request on the host it finds."""
-    if not isinstance(api_base, str) or not api_base:
-        return False
-    return not (
-        api_base.isascii()
-        and api_base.isprintable()
-        and " " not in api_base
-        and api_base.lower().startswith(("http://", "https://"))
-        and _plain_authority(api_base)
-    )
-
-
-def _plain_authority(api_base: str) -> bool:
-    try:
-        parts: Final = urlsplit(api_base)
-    except ValueError:
-        return True
-    return bool(parts.hostname) and parts.username is None and _readable_port(parts)
-
-
-def _readable_port(parts: SplitResult) -> bool:
-    try:
-        return parts.port is None or parts.port >= 0
-    except ValueError:
-        return False
-
-
 def _sent_api_base(request: Mapping[str, object]) -> tuple[object, _SecretsRead]:
     """The base Python's URL builder reads, and the secrets read to find it: azure_ai falls back to
     `AZURE_API_BASE` and anthropic to `ANTHROPIC_API_BASE` then `ANTHROPIC_BASE_URL`, each read
@@ -2138,7 +2054,7 @@ def transport_handler(request: Mapping[str, object]) -> tuple[AsyncHTTPHandler |
     if http_transport.sends_through_python(client, request.get("timeout")):
         return get_async_httpx_client(llm_provider=litellm.LlmProviders.ANTHROPIC), []
     api_base, read = _sent_api_base(request)
-    if not _unsendable_api_base(api_base):
+    if not is_unsendable_api_base(api_base):
         return None, read
     return get_async_httpx_client(llm_provider=litellm.LlmProviders.ANTHROPIC), read
 
@@ -2171,7 +2087,7 @@ def unsendable_url(message: str) -> Exception:
 def _sent_url(request: Mapping[str, object], url: str) -> str:
     """The native URL builder trims the caller's api_base; Python sends it as given."""
     api_base: Final = request.get("api_base")
-    if not isinstance(api_base, str) or api_base == api_base.strip() or not _unsendable_api_base(api_base):
+    if not isinstance(api_base, str) or api_base == api_base.strip() or not is_unsendable_api_base(api_base):
         return url
     provider: Final = _resolved_provider(request)
     if provider not in ("anthropic", "bedrock"):

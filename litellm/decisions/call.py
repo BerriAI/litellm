@@ -526,7 +526,7 @@ def _str_or_none(value: object) -> str | None:
 _DeploymentFlag: TypeAlias = Annotated[bool | None, BeforeValidator(_bool_or_none)]
 
 
-class _DeploymentCapabilities(BaseModel):
+class DeploymentCapabilities(BaseModel):
     model_config = ConfigDict(frozen=True, from_attributes=True)
 
     mode: Annotated[str | None, BeforeValidator(_str_or_none)] = None
@@ -541,6 +541,16 @@ class _DeploymentCapabilities(BaseModel):
         mode: Final = self.mode if self.mode is not None else catalog_mode(model, custom_llm_provider)
         return flag if mode is None or is_decisions_model_mode(normalize_legacy_decisions_mode(mode)) else None
 
+    def as_decisions_deployment(self, model: str, custom_llm_provider: str) -> "DeploymentCapabilities":
+        """These capabilities with the media flags of another mode left out, so the mode need not be read again."""
+        return DeploymentCapabilities(
+            mode="decisions",
+            supports_box_questions=self.supports_box_questions,
+            supports_audio_input=self.decisions_media_flag(self.supports_audio_input, model, custom_llm_provider),
+            supports_video_input=self.decisions_media_flag(self.supports_video_input, model, custom_llm_provider),
+            supports_pdf_input=self.decisions_media_flag(self.supports_pdf_input, model, custom_llm_provider),
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class _ResolvedSupport:
@@ -551,7 +561,7 @@ class _ResolvedSupport:
 
 
 def _takes_audio(
-    provider_config: BaseDecisionsConfig, model: str, custom_llm_provider: str, deployment: _DeploymentCapabilities
+    provider_config: BaseDecisionsConfig, model: str, custom_llm_provider: str, deployment: DeploymentCapabilities
 ) -> bool:
     return provider_config.supports_audio_input(
         model,
@@ -561,7 +571,7 @@ def _takes_audio(
 
 
 def _takes_videos(
-    provider_config: BaseDecisionsConfig, model: str, custom_llm_provider: str, deployment: _DeploymentCapabilities
+    provider_config: BaseDecisionsConfig, model: str, custom_llm_provider: str, deployment: DeploymentCapabilities
 ) -> bool:
     return provider_config.supports_video_input(
         model,
@@ -571,7 +581,7 @@ def _takes_videos(
 
 
 def _takes_pdf(
-    provider_config: BaseDecisionsConfig, model: str, custom_llm_provider: str, deployment: _DeploymentCapabilities
+    provider_config: BaseDecisionsConfig, model: str, custom_llm_provider: str, deployment: DeploymentCapabilities
 ) -> bool:
     return provider_config.supports_pdf_input(
         model,
@@ -598,7 +608,7 @@ def deployment_refuses_media(
         return False
     provider_config: Final = get_decisions_provider_config(model, custom_llm_provider)
     canonical_model: Final = provider_config.canonical_model(model)
-    deployment: Final = _DeploymentCapabilities.model_validate(model_info)
+    deployment: Final = DeploymentCapabilities.model_validate(model_info)
     takes_audio: Final = audio and _takes_audio(provider_config, canonical_model, custom_llm_provider, deployment)
     takes_videos: Final = videos and _takes_videos(provider_config, canonical_model, custom_llm_provider, deployment)
     takes_pdf: Final = _takes_pdf(provider_config, canonical_model, custom_llm_provider, deployment)
@@ -637,7 +647,7 @@ def _resolved_support(
     kwargs: Mapping[str, object],
     fields: RequestFields,
 ) -> _ResolvedSupport:
-    deployment: Final = _DeploymentCapabilities.model_validate(kwargs.get("model_info") or {})
+    deployment: Final = DeploymentCapabilities.model_validate(kwargs.get("model_info") or {})
     return _ResolvedSupport(
         box_questions=provider_config.supports_box_questions(
             model, custom_llm_provider, headers, deployment.supports_box_questions
@@ -926,13 +936,15 @@ def _logged_request_message(caller_request: object, provider_fields: Mapping[str
     return ChatCompletionUserMessage(role="user", content=sent_fields)
 
 
+def caller_provider_fields(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    return _sent_provider_fields(kwargs, _provider_request_fields())
+
+
 def log_caller_request(kwargs: Mapping[str, object], caller_request: object) -> None:
     """Record every request field the caller sent as the logged `messages`, before any validation."""
     logging_obj: Final = kwargs.get("litellm_logging_obj")
     if isinstance(logging_obj, LiteLLMLoggingObj):
-        logging_obj.update_messages(
-            [_logged_request_message(caller_request, _sent_provider_fields(kwargs, _provider_request_fields()))]
-        )
+        logging_obj.update_messages([_logged_request_message(caller_request, caller_provider_fields(kwargs))])
 
 
 def _config_for_shape(provider_config: BaseDecisionsConfig, fields: RequestFields) -> BaseDecisionsConfig:
@@ -943,6 +955,41 @@ def _config_for_shape(provider_config: BaseDecisionsConfig, fields: RequestField
             return provider_config
         case _:
             assert_never(fields)
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionsTarget:
+    model: str
+    custom_llm_provider: str
+    api_base: str | None
+    api_key: str | None = field(repr=False)
+
+
+def resolve_target(
+    *,
+    model: str,
+    api_key: str | None,
+    api_base: str | None,
+    custom_llm_provider: str | None,
+    kwargs: Mapping[str, object],
+) -> DecisionsTarget:
+    base_url_alias: Final = kwargs.get("base_url")
+    call_api_base: Final = (
+        base_url_alias if api_base is None and isinstance(base_url_alias, str) and base_url_alias else api_base
+    )
+    upstream_model, provider, dynamic_api_key, dynamic_api_base = litellm.get_llm_provider(
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        api_base=call_api_base,
+        api_key=api_key,
+        litellm_params=GenericLiteLLMParams(use_litellm_proxy=kwargs.get("use_litellm_proxy") is True),
+    )
+    return DecisionsTarget(
+        model=upstream_model,
+        custom_llm_provider=provider,
+        api_base=dynamic_api_base or call_api_base,
+        api_key=dynamic_api_key or api_key,
+    )
 
 
 def prepare_call(
@@ -957,17 +1004,11 @@ def prepare_call(
     extra_headers: Mapping[str, str] | None,
     kwargs: Mapping[str, object],
 ) -> DecisionsCall:
-    base_url_alias: Final = kwargs.get("base_url")
-    call_api_base: Final = (
-        base_url_alias if api_base is None and isinstance(base_url_alias, str) and base_url_alias else api_base
+    target: Final = resolve_target(
+        model=model, api_key=api_key, api_base=api_base, custom_llm_provider=custom_llm_provider, kwargs=kwargs
     )
-    upstream_model, provider, dynamic_api_key, dynamic_api_base = litellm.get_llm_provider(
-        model=model,
-        custom_llm_provider=custom_llm_provider,
-        api_base=call_api_base,
-        api_key=api_key,
-        litellm_params=GenericLiteLLMParams(use_litellm_proxy=kwargs.get("use_litellm_proxy") is True),
-    )
+    upstream_model: Final = target.model
+    provider: Final = target.custom_llm_provider
     provider_config: Final = _config_for_shape(get_decisions_provider_config(upstream_model, provider), fields)
     if not upstream_model:
         raise litellm.BadRequestError(
@@ -998,9 +1039,7 @@ def prepare_call(
         ) from error
 
     try:
-        connection_api_base, static_api_key = provider_config.resolve_connection(
-            dynamic_api_base or call_api_base, dynamic_api_key or api_key
-        )
+        connection_api_base, static_api_key = provider_config.resolve_connection(target.api_base, target.api_key)
         resolved_api_base: Final = provider_config.resolve_call_api_base(connection_api_base, canonical_model, kwargs)
     except (ValueError, httpx.InvalidURL) as error:
         raise litellm.BadRequestError(message=str(error), model=model, llm_provider=provider) from error
@@ -1303,23 +1342,33 @@ def _logged_request_body(call: DecisionsCall) -> Mapping[str, object]:
     return _request_body(call)
 
 
-def _pricing_model(response: DecisionsIRResponse, call: DecisionsCall) -> str:
-    returned: Final = get_model_cost_key(f"{call.custom_llm_provider}/{response.model}")
+def _pricing_model(custom_llm_provider: str, model: str, response_model: str | None) -> str:
+    returned: Final = get_model_cost_key(f"{custom_llm_provider}/{response_model}")
     if returned is not None and cost_map_key_prices_anything(returned):
         return returned
-    return f"{call.custom_llm_provider}/{call.model}"
+    return f"{custom_llm_provider}/{model}"
+
+
+def response_hidden_params(
+    *, custom_llm_provider: str, model: str, response_model: str | None, provider_cost: float | None
+) -> Mapping[str, object]:
+    return {
+        "model": f"{custom_llm_provider}/{model}",
+        "custom_llm_provider": custom_llm_provider,
+        "provider_response_model": _pricing_model(custom_llm_provider, model, response_model),
+        **({"additional_headers": {RESPONSE_COST_HEADER: provider_cost}} if provider_cost is not None else {}),
+    }
 
 
 def _format_response(response: DecisionsIRResponse, call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionResponse:
     formatted: Final = _formatted_response(response, call)
-    provider_cost: Final = call.provider_config.provider_reported_cost(response)
     formatted.set_hidden_params(
-        {
-            "model": f"{call.custom_llm_provider}/{call.model}",
-            "custom_llm_provider": call.custom_llm_provider,
-            "provider_response_model": _pricing_model(response, call),
-            **({"additional_headers": {RESPONSE_COST_HEADER: provider_cost}} if provider_cost is not None else {}),
-        }
+        response_hidden_params(
+            custom_llm_provider=call.custom_llm_provider,
+            model=call.model,
+            response_model=response.model,
+            provider_cost=call.provider_config.provider_reported_cost(response),
+        )
     )
     return formatted
 
@@ -1348,21 +1397,21 @@ def _formatted_response(
             assert_never(call.request)
 
 
-def _map_upstream_exception(error: Exception, call: DecisionsCall) -> Exception:
-    provider_label: Final = f"{call.custom_llm_provider[0].upper()}{call.custom_llm_provider[1:]}Exception"
-    model: Final = f"{call.custom_llm_provider}/{call.model}"
+def map_upstream_exception(error: Exception, custom_llm_provider: str, upstream_model: str) -> Exception:
+    provider_label: Final = f"{custom_llm_provider[0].upper()}{custom_llm_provider[1:]}Exception"
+    model: Final = f"{custom_llm_provider}/{upstream_model}"
     match error:
         case DecisionsResponseValidationError():
             return litellm.InternalServerError(
-                message=f"{provider_label} - {error.message}", llm_provider=call.custom_llm_provider, model=model
+                message=f"{provider_label} - {error.message}", llm_provider=custom_llm_provider, model=model
             )
         case BaseLLMException(status_code_is_synthesized=True):
             return litellm.APIConnectionError(
-                message=f"{provider_label} - {error.message}", llm_provider=call.custom_llm_provider, model=model
+                message=f"{provider_label} - {error.message}", llm_provider=custom_llm_provider, model=model
             )
         case _:
             return litellm.exception_type(
-                model=model, custom_llm_provider=call.custom_llm_provider, original_exception=error
+                model=model, custom_llm_provider=custom_llm_provider, original_exception=error
             )
 
 
@@ -1386,7 +1435,7 @@ async def asend(call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionRespon
             litellm_params=inlined.litellm_params,
         )
     except Exception as error:
-        raise _map_upstream_exception(error, inlined) from error
+        raise map_upstream_exception(error, inlined.custom_llm_provider, inlined.model) from error
     return _format_response(response, inlined)
 
 
@@ -1410,7 +1459,7 @@ def send(call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionResponse:
             litellm_params=inlined.litellm_params,
         )
     except Exception as error:
-        raise _map_upstream_exception(error, inlined) from error
+        raise map_upstream_exception(error, inlined.custom_llm_provider, inlined.model) from error
     return _format_response(response, inlined)
 
 
