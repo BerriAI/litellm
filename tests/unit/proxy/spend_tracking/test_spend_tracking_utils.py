@@ -9806,6 +9806,49 @@ def test_failure_spend_request_strips_forged_actor_chain_and_stamps_verified_cha
     assert held.get("agent_actor_chain") == expected
 
 
+@pytest.mark.parametrize(
+    ("original_user_id", "app_alias"),
+    [
+        pytest.param(None, None, id="key_without_either"),
+        pytest.param("maria_corp", "billing-app", id="key_with_both"),
+    ],
+)
+def test_failure_spend_request_takes_identity_fields_from_the_key_never_the_body(
+    original_user_id: str | None, app_alias: str | None
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.hooks.proxy_track_cost_callback import _failure_metadata, _failure_spend_request
+
+    auth: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="maria", original_user_id=original_user_id)
+    metadata: Final = {
+        **_failure_metadata(auth, ValueError("model must be a string"), None),
+        **({"user_api_key_app_alias": app_alias} if app_alias else {}),
+    }
+    request_data: Final[dict[str, object]] = {
+        "model": 123,
+        "metadata": {
+            "user_api_key_original_user_id": "sent-by-client",
+            "user_api_key_app_alias": "sent-by-client",
+            "caller_key": "kept",
+        },
+    }
+
+    failure_request: Final = _failure_spend_request(request_data, metadata, "/v1/chat/completions", ())
+
+    params: Final = failure_request["litellm_params"]
+    assert isinstance(params, dict)
+    held: Final = request_data["metadata"]
+    assert isinstance(held, dict)
+    expected: Final = {
+        "user_api_key_original_user_id": original_user_id,
+        "user_api_key_app_alias": app_alias,
+        "caller_key": "kept",
+    }
+    for logged in (params["metadata"], failure_request["metadata"], held):
+        assert isinstance(logged, dict)
+        assert {key: logged.get(key) for key in expected} == expected
+
+
 def _agent_auth(agent: str | None, invoked: str | None, chain: tuple[str, ...]) -> UserAPIKeyAuth:
     from litellm.types.proxy.agent_identity import ManagedAgentContext
 

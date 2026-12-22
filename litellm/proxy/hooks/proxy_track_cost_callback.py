@@ -87,6 +87,7 @@ from litellm.proxy.spend_tracking.spend_log_error_logger import (
     spend_log_error,
 )
 from litellm.proxy.spend_tracking.spend_tracking_utils import (  # noqa: F401  # legacy module exports
+    CUSTOMER_IDENTITY_METADATA_KEYS,
     SNAPSHOTLESS_COST_BREAKDOWN_KEY,
     _sanitize_error_information_for_spend_logs,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     deployment_params_provider,
@@ -613,11 +614,16 @@ def tracks_failure_spend(
     )
 
 
+_PROXY_ONLY_FAILURE_METADATA_KEYS: Final = frozenset(
+    (*PROXY_STAMPED_AGENT_METADATA_KEYS, *CUSTOMER_IDENTITY_METADATA_KEYS)
+)
+
+
 def _apply_failure_metadata(target: object, updates: Mapping[str, object]) -> None:
     if not isinstance(target, dict):
         return
     fields: Final = cast(dict[object, object], target)  # cast-ok: isinstance(target, dict) verified immediately above
-    for key in PROXY_STAMPED_AGENT_METADATA_KEYS:
+    for key in _PROXY_ONLY_FAILURE_METADATA_KEYS:
         fields.pop(key, None)
     fields.update(updates)
 
@@ -653,7 +659,7 @@ def _failure_spend_request(
         **{
             k: v
             for k, v in _str_keyed_fields(request_data.get("metadata")).items()
-            if k not in PROXY_STAMPED_AGENT_METADATA_KEYS
+            if k not in _PROXY_ONLY_FAILURE_METADATA_KEYS
         },
         **_routed_metadata_fallback(request_data),
         **_proxy_stamped_request_fields(request_data, request_route),

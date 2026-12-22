@@ -25448,14 +25448,7 @@ async def _team_admin_generates_member_key(
     find_owner: AsyncMock,
     generate_key: AsyncMock,
     editable_fields: tuple[str, ...] = ("create_member_keys",),
-    member_id: str = "member-1",
-    team_table: LiteLLM_TeamTableCachedObj = _MEMBER_KEY_TEAM,
-    affix_rules: Sequence[Mapping[str, str]] = (),
 ) -> GenerateKeyResponse:
-    from litellm.proxy import proxy_server
-
-    loaded: Final = proxy_server.ProxyConfig()
-    loaded._load_yaml_settings_stores({"general_settings": {"strip_user_id_affixes": list(affix_rules)}})
     prisma_client: Final = MagicMock()
     prisma_client.writer_db.litellm_usertable.find_unique = find_owner
     with (
@@ -25463,7 +25456,6 @@ async def _team_admin_generates_member_key(
         patch("litellm.proxy.proxy_server.llm_router", None),
         patch("litellm.proxy.proxy_server.premium_user", False),
         patch("litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin"),
-        patch("litellm.proxy.proxy_server.proxy_config", loaded),
         patch(
             "litellm.proxy.proxy_server.general_settings",
             {"team_admin_editable_team_fields": list(editable_fields)},
@@ -25474,10 +25466,10 @@ async def _team_admin_generates_member_key(
         ),
     ):
         return await _common_key_generation_helper(
-            data=GenerateKeyRequest(user_id=member_id, team_id="team-1"),
+            data=GenerateKeyRequest(user_id="member-1", team_id="team-1"),
             user_api_key_dict=UserAPIKeyAuth(user_id="team-admin-1", user_role=LitellmUserRoles.INTERNAL_USER),
             litellm_changed_by=None,
-            team_table=team_table,
+            team_table=_MEMBER_KEY_TEAM,
         )
 
 
@@ -25528,72 +25520,6 @@ async def test_team_admin_cannot_create_a_key_owned_by_a_proxy_admin_teammate():
 
     assert exc.value.status_code == 403
     generate_key.assert_not_awaited()
-
-
-_AFFIXED_MEMBER_TEAM: Final = LiteLLM_TeamTableCachedObj(
-    team_id="team-1",
-    members_with_roles=[Member(user_id="team-admin-1", role="admin"), Member(user_id="adm1_example", role="user")],
-)
-
-
-def _stored_roles(roles: Mapping[str, str]) -> AsyncMock:
-    return AsyncMock(
-        side_effect=lambda where: MagicMock(user_role=roles[where["user_id"]]) if where["user_id"] in roles else None
-    )
-
-
-@pytest.mark.asyncio
-async def test_team_admin_cannot_create_a_member_key_for_an_affixed_id_that_runs_as_a_proxy_admin():
-    generate_key: Final = AsyncMock()
-    roles: Final = {
-        "adm1_example": LitellmUserRoles.INTERNAL_USER.value,
-        "adm1": LitellmUserRoles.PROXY_ADMIN.value,
-    }
-
-    with pytest.raises(HTTPException) as exc:
-        await _team_admin_generates_member_key(
-            _stored_roles(roles),
-            generate_key,
-            member_id="adm1_example",
-            team_table=_AFFIXED_MEMBER_TEAM,
-            affix_rules=({"suffix": "_example"},),
-        )
-
-    assert exc.value.status_code == 403
-    assert LitellmUserRoles.PROXY_ADMIN.value in str(exc.value.detail)
-    generate_key.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("affix_rules", "roles"),
-    [
-        (
-            ({"suffix": "_example"},),
-            {"adm1_example": LitellmUserRoles.INTERNAL_USER.value, "adm1": LitellmUserRoles.INTERNAL_USER.value},
-        ),
-        (({"suffix": "_example"},), {"adm1_example": LitellmUserRoles.INTERNAL_USER.value}),
-        (
-            (),
-            {"adm1_example": LitellmUserRoles.INTERNAL_USER.value, "adm1": LitellmUserRoles.PROXY_ADMIN.value},
-        ),
-    ],
-    ids=["runs_as_an_internal_user", "runs_as_an_id_with_no_row", "rule_unset"],
-)
-async def test_team_admin_creates_a_member_key_for_an_affixed_id_that_runs_as_no_proxy_admin(
-    affix_rules: tuple[Mapping[str, str], ...], roles: Mapping[str, str]
-) -> None:
-    generate_key: Final = AsyncMock(return_value={"key": "sk-member", "user_id": "adm1_example", "team_id": "team-1"})
-
-    await _team_admin_generates_member_key(
-        _stored_roles(roles),
-        generate_key,
-        member_id="adm1_example",
-        team_table=_AFFIXED_MEMBER_TEAM,
-        affix_rules=affix_rules,
-    )
-
-    assert generate_key.await_args.kwargs["user_id"] == "adm1_example"
 
 
 @pytest.mark.asyncio
@@ -26616,6 +26542,92 @@ async def test_direct_key_mint_cannot_bypass_customer_binding_authorization(requ
     with pytest.raises(HTTPException) as rejected:
         await generate_key_helper_fn(request_type=request_type, metadata={"customer_org_id": "another-customer"})
     assert rejected.value.status_code == 403
+
+
+def _minting_prisma_client() -> MagicMock:
+    client: Final = MagicMock()
+    client.jsonify_object = lambda data: data
+    client.db.litellm_objectpermissiontable.create = AsyncMock(return_value=MagicMock(object_permission_id=None))
+    client.db.query_raw = AsyncMock(return_value=[])
+    client.insert_data = AsyncMock(
+        return_value=MagicMock(
+            token="hashed-minted-key",
+            models=[],
+            spend=0,
+            litellm_budget_table=None,
+            object_permission=None,
+            created_at=None,
+            updated_at=None,
+        )
+    )
+    return client
+
+
+async def _mint_for(
+    user_id: str,
+    actor: UserAPIKeyAuth | None,
+    affix_rules: Sequence[Mapping[str, str]],
+    request_type: Literal["key", "user"],
+) -> MagicMock:
+    from litellm.proxy import proxy_server
+
+    loaded: Final = proxy_server.ProxyConfig()
+    loaded._load_yaml_settings_stores({"general_settings": {"strip_user_id_affixes": list(affix_rules)}})
+    prisma_client: Final = _minting_prisma_client()
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", prisma_client),
+        patch("litellm.proxy.proxy_server.proxy_config", loaded),
+    ):
+        await generate_key_helper_fn(request_type=request_type, table_name=request_type, user_id=user_id, actor=actor)
+    return prisma_client
+
+
+_SUFFIX_RULE: Final = ({"suffix": "_corp"},)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_type", ("key", "user"))
+@pytest.mark.parametrize(
+    "actor",
+    (
+        None,
+        UserAPIKeyAuth(user_id="org-admin", user_role=LitellmUserRoles.ORG_ADMIN),
+        UserAPIKeyAuth(user_id="team-admin", user_role=LitellmUserRoles.INTERNAL_USER),
+    ),
+    ids=("login_or_invite", "org_admin", "team_admin"),
+)
+async def test_only_a_proxy_admin_can_mint_for_an_id_a_strip_rule_maps_to_another_user(
+    request_type: Literal["key", "user"], actor: UserAPIKeyAuth | None
+) -> None:
+    with pytest.raises(HTTPException) as refused:
+        await _mint_for("boss_corp", actor, _SUFFIX_RULE, request_type)
+
+    assert refused.value.status_code == 403
+    assert "Use 'boss' instead" in str(refused.value.detail)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_type", ("key", "user"))
+@pytest.mark.parametrize(
+    ("user_id", "actor", "affix_rules"),
+    (
+        ("boss_corp", UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN), _SUFFIX_RULE),
+        ("boss_corp", UserAPIKeyAuth(user_id="org-admin", user_role=LitellmUserRoles.ORG_ADMIN), ()),
+        ("boss", UserAPIKeyAuth(user_id="org-admin", user_role=LitellmUserRoles.ORG_ADMIN), _SUFFIX_RULE),
+        ("boss_corp", None, ()),
+    ),
+    ids=("proxy_admin", "rule_unset", "id_the_rule_keeps", "login_with_rule_unset"),
+)
+async def test_minting_for_an_id_no_strip_rule_changes_or_as_a_proxy_admin_keeps_the_id(
+    request_type: Literal["key", "user"],
+    user_id: str,
+    actor: UserAPIKeyAuth | None,
+    affix_rules: Sequence[Mapping[str, str]],
+) -> None:
+    prisma_client: Final = await _mint_for(user_id, actor, affix_rules, request_type)
+
+    assert prisma_client.insert_data.await_args_list
+    assert {written.kwargs["data"]["user_id"] for written in prisma_client.insert_data.await_args_list} == {user_id}
 
 
 @pytest.mark.asyncio

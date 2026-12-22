@@ -179,7 +179,6 @@ from litellm.proxy.management_endpoints.model_management_endpoints import (  # n
 )
 from litellm.proxy.management_endpoints.router_weights import validate_router_settings_weights
 from litellm.proxy.management_endpoints.team_admin_field_permissions import (
-    TEAM_ADMIN_MEMBER_KEY_OWNER_ROLES,
     TEAM_ADMIN_MEMBER_KEY_TYPE,
     team_admin_key_edit_verdict,
     team_admin_key_request_or_raise,
@@ -1777,17 +1776,23 @@ async def _stored_user_role(prisma_client: PrismaClient | None, user_id: str | N
     return user_row.user_role if user_row is not None else None
 
 
-async def _member_key_owner_role(
-    prisma_client: PrismaClient | None,
+def _raise_unless_admin_creates_mapped_owner(
     user_id: str | None,
+    actor: UserAPIKeyAuth | None,
     mapped_user_id: Callable[[str], "MappedUserId"],
-) -> str | None:
-    stored_role: Final = await _stored_user_role(prisma_client, user_id)
-    if user_id is None or stored_role not in TEAM_ADMIN_MEMBER_KEY_OWNER_ROLES:
-        return stored_role
-    runs_as: Final = mapped_user_id(user_id).user_id
-    runs_as_role: Final = None if runs_as == user_id else await _stored_user_role(prisma_client, runs_as)
-    return stored_role if runs_as_role is None else runs_as_role
+) -> None:
+    if user_id is None or (actor is not None and actor.user_role == LitellmUserRoles.PROXY_ADMIN.value):
+        return
+    runs_as: Final = mapped_user_id(user_id)
+    if runs_as.original_user_id is None:
+        return
+    raise HTTPException(
+        status_code=403,
+        detail=(
+            f"Only a proxy admin can create a user or key for '{user_id}', because "
+            f"general_settings.strip_user_id_affixes maps it to '{runs_as.user_id}'. Use '{runs_as.user_id}' instead."
+        ),
+    )
 
 
 def validated_customer_key_metadata(
@@ -1838,7 +1843,7 @@ async def _common_key_generation_helper(
                 general_settings,
                 key_type=data.key_type,
                 owner_role=(
-                    await _member_key_owner_role(prisma_client, data.user_id, proxy_server.proxy_config.mapped_user_id)
+                    await _stored_user_role(prisma_client, data.user_id)
                     if team_admin_may_create_member_keys(general_settings)
                     else None
                 ),
@@ -6376,8 +6381,10 @@ async def generate_key_helper_fn(
     rollover_max_budget: object = None,
     key_writer: KeyWriter | None = None,
 ):
+    from litellm.proxy.proxy_server import premium_user, prisma_client, proxy_config
+
+    _raise_unless_admin_creates_mapped_owner(user_id, actor, proxy_config.mapped_user_id)
     customer_metadata: Final = validated_customer_key_metadata(_DECODED_JSON.validate_python(metadata), None, actor)
-    from litellm.proxy.proxy_server import premium_user, prisma_client
 
     if prisma_client is None:
         raise Exception("Connect Proxy to database to generate keys - https://docs.litellm.ai/docs/proxy/virtual_keys ")

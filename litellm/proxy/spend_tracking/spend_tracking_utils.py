@@ -261,6 +261,7 @@ class _CustomerIdentityMetadata(TypedDict, total=False):
 
 
 _CUSTOMER_IDENTITY_ADAPTER: Final[TypeAdapter[_CustomerIdentityMetadata]] = TypeAdapter(_CustomerIdentityMetadata)
+CUSTOMER_IDENTITY_METADATA_KEYS: Final = frozenset(_CustomerIdentityMetadata.__annotations__)
 
 
 def _stored_customer_identity(metadata: Mapping[object, object]) -> _CustomerIdentityMetadata:

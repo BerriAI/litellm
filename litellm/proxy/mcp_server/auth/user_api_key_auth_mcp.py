@@ -1743,13 +1743,14 @@ class MCPRequestHandler:
     @staticmethod
     async def refresh_catalog_authority(auth: UserAPIKeyAuth | None) -> UserAPIKeyAuth | None:
         from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
+        from litellm.proxy.auth.host.identity import owned_as_mapped_user
         from litellm.proxy.mcp_server.policy_freshness import (
             cached_policy_is_current,
             policy_subject_for,
             recording_writer_refill,
             validated_policy_marks,
         )
-        from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+        from litellm.proxy.proxy_server import prisma_client, proxy_config, user_api_key_cache
 
         if auth is None:
             return None
@@ -1781,7 +1782,11 @@ class MCPRequestHandler:
             refreshed.team_id = key_policy.team_id
             refreshed.org_id = key_policy.org_id
             refreshed.project_id = key_policy.project_id
-            refreshed.user_id = key_policy.user_id
+            owner: Final = owned_as_mapped_user(
+                key_policy, lambda user_id: proxy_config.mapped_user_id(user_id).user_id
+            )
+            refreshed.user_id = owner.user_id
+            refreshed.original_user_id = owner.original_user_id
             refreshed.access_group_ids = key_policy.access_group_ids
         else:
             return refreshed
