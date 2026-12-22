@@ -132,7 +132,7 @@ async def test_prompt_check_scans_text_of_responses_input_items(
                 {"type": "tool_result", "tool_use_id": "call_4", "content": "tool result"},
                 {"role": "user", "content": [{"type": "input_image", "image_url": "https://example.com/cat.png"}]},
                 {"role": "user", "content": [{"type": "input_image", "url": "https://example.com/dog.png"}]},
-                {"role": "user", "content": [{"type": "input_file", "filename": "data:text/plain;base64,aGk="}]},
+                {"role": "user", "content": [{"type": "input_text", "text": "data: starts a sentence"}]},
                 {"type": "image_generation_call", "id": "ig_1", "result": "aW1hZ2U="},
                 {"role": "user", "content": [{"type": "input_json", "data": {"note": "json note"}}]},
                 {"type": "shell_call", "call_id": "call_5", "action": {"commands": ["shell command"]}},
@@ -157,6 +157,7 @@ async def test_prompt_check_scans_text_of_responses_input_items(
         "function output",
         "computer output",
         "tool result",
+        "data: starts a sentence",
         '{"note": "json note"}',
         "shell command",
     ]

@@ -75,7 +75,7 @@ def _iter_input_text(value: object) -> Iterator[str]:
     while pending:
         current = pending.pop()
         if isinstance(current, str):
-            if current and not current.startswith("data:"):
+            if current:
                 yield current
             continue
         fields = object_mapping(current)
