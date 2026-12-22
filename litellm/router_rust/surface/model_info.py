@@ -180,7 +180,7 @@ def _declared_provider(deployment: Mapping[str, object]) -> str | None:
 
 def _bare_model(deployment: Mapping[str, object]) -> str | None:
     """The unprefixed cost map row a deployment reads: its `base_model`, else its model without the provider
-    when that bare row is its provider's own"""
+    when it declares no provider or that bare row is its provider's own"""
     params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
     base_model: Final = _configured_model_info(deployment).get("base_model") or params.get("base_model")
     if isinstance(base_model, str):
@@ -189,8 +189,8 @@ def _bare_model(deployment: Mapping[str, object]) -> str | None:
     if not isinstance(model, str):
         return None
     bare: Final = model.partition("/")[2] or model
-    served_by: Final = (raw_cost_map_entry(bare) or {}).get("litellm_provider")
-    return bare if served_by is not None and served_by == _declared_provider(deployment) else None
+    provider: Final = _declared_provider(deployment)
+    return bare if provider is None or (raw_cost_map_entry(bare) or {}).get("litellm_provider") == provider else None
 
 
 def _provider_base_model_rows(deployments: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, str], ...]:
