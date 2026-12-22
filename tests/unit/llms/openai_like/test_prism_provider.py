@@ -7,6 +7,7 @@ import respx
 
 import litellm
 from litellm.caching.llm_caching_handler import LLMClientCache
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
 
 def test_prism_provider_resolution(monkeypatch: pytest.MonkeyPatch):
@@ -156,6 +157,7 @@ async def test_prism_anthropic_messages_request(monkeypatch: pytest.MonkeyPatch)
             },
         )
         response: Final = await litellm.anthropic.messages.acreate(
+            client=AsyncHTTPHandler(),
             model="prism/deepseek-v4-flash",
             messages=[{"role": "user", "content": "Say hello"}],
             max_tokens=32,

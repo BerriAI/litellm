@@ -163,11 +163,20 @@ pub fn messages_route_capabilities(
     base_model: Option<&str>,
     declared: &dyn Fn(&str) -> Option<bool>,
 ) -> MessagesModelCapabilities {
-    let requested =
-        anthropic_model_capabilities(catalog, model, custom_llm_provider, base_model, declared);
-    let Some(lookup) = get_custom_llm_provider(model, custom_llm_provider)
-        .and_then(|resolved| mantle_capability_lookup(resolved.custom_llm_provider, model))
-    else {
+    let named = get_custom_llm_provider(model, custom_llm_provider);
+    let lookup = named
+        .as_ref()
+        .and_then(|named| mantle_capability_lookup(named.custom_llm_provider, model));
+    // Python's transform reads the model map after the provider prefix came off, except on Bedrock,
+    // whose probes strip its own route prefixes.
+    let (probed, provider) = match &named {
+        Some(named) if lookup.is_none() && !is_bedrock(named.custom_llm_provider) => {
+            (named.model, Some(named.custom_llm_provider))
+        }
+        _ => (model, custom_llm_provider),
+    };
+    let requested = anthropic_model_capabilities(catalog, probed, provider, base_model, declared);
+    let Some(lookup) = lookup else {
         return requested;
     };
     let invoke =
@@ -600,6 +609,20 @@ mod tests {
                 capabilities.bedrock.supports_effort_param,
             ),
             expected
+        );
+    }
+
+    #[rstest]
+    #[case::prefixed("aiand/claude-test-5", None)]
+    #[case::configured_provider("claude-test-5", Some("aiand"))]
+    fn a_host_without_its_own_row_reads_the_models_row(
+        catalog: Catalog,
+        #[case] model: &str,
+        #[case] custom_llm_provider: Option<&str>,
+    ) {
+        assert!(
+            messages_route_capabilities(&catalog, model, custom_llm_provider, None, &|_| None)
+                .supports_reasoning
         );
     }
 

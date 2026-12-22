@@ -16,6 +16,7 @@ on:
     paths:
       - "litellm/rust/**"
       - "model_prices_and_context_window.json"
+      - "litellm/llms/openai_like/providers.json"
       - "litellm/rust_bridge/**"
       - "litellm/scripts/generate_trace_types.py"
       - "litellm/scripts/trace_codegen/**"

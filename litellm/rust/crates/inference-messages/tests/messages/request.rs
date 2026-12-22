@@ -303,6 +303,44 @@ async fn azure_credentials_resolve_in_pythons_order(
     assert_eq!(sent, expected);
 }
 
+#[rstest]
+#[case::call_key(Some("call"), &[("AIAND_API_KEY", "secret")], Some("Bearer call"))]
+#[case::own_secret(None, &[("AIAND_API_KEY", "secret")], Some("Bearer secret"))]
+#[case::blank_own_secret(Some(""), &[("AIAND_API_KEY", "")], Some("Bearer module"))]
+#[case::module_key(None, &[], Some("Bearer module"))]
+#[tokio::test]
+async fn a_registry_host_reads_the_module_key_after_its_own(
+    call: MessagesCall,
+    #[case] api_key: Option<&str>,
+    #[case] secrets: &[(&str, &str)],
+    #[case] expected: Option<&str>,
+) {
+    let upstream = upstream([message_response()]).await;
+    run_with(
+        Arc::new(RecordingSecrets::new(secrets.iter().copied())),
+        MessagesCall {
+            custom_llm_provider: Some("aiand".into()),
+            api_key: api_key.map(Into::into),
+            api_base: Some(upstream.uri()),
+            shaping: MessagesShaping {
+                settings: MessagesSettings {
+                    module_api_key: Some(SecretValue::new("module")),
+                    ..MessagesSettings::default()
+                },
+                ..MessagesShaping::default()
+            },
+            ..call
+        },
+    )
+    .await
+    .expect("messages call succeeds");
+
+    assert_eq!(
+        only_request(&upstream).await.header("authorization"),
+        expected
+    );
+}
+
 /// Without a Python host, as in the Rust gateway, a deployment without a key fails before sending
 /// as in Python, whatever Entra ID settings it holds.
 #[rstest]

@@ -7,6 +7,7 @@ import respx
 
 import litellm
 from litellm.caching.llm_caching_handler import LLMClientCache
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
 
 def test_hostinger_router_provider_resolution(monkeypatch: pytest.MonkeyPatch):
@@ -533,6 +534,7 @@ async def test_hostinger_router_anthropic_messages_request(monkeypatch: pytest.M
             },
         )
         response: Final = await litellm.anthropic.messages.acreate(
+            client=AsyncHTTPHandler(),
             model="hostinger_router/claude-sonnet-5",
             messages=[{"role": "user", "content": "Say hello"}],
             max_tokens=32,

@@ -4,6 +4,7 @@ use litellm_host_python::{PythonHostCalls, PythonOwned};
 use parking_lot::Mutex;
 
 use bytes::Bytes;
+use litellm_cost::candidates::CostProvider;
 use litellm_host::protocol::Reply;
 use litellm_host_python::{
     InvokeError, PythonBinding, effective_py_args, from_py, json_from_py, to_py,
@@ -11,6 +12,7 @@ use litellm_host_python::{
 use litellm_inference_messages::{
     DecodingError, Error, MessagesCall, MessagesHostCall, MessagesSettings, MessagesShaping,
     UnencodableHeader, UnsendableUrl, VertexShaping, litellm_params, messages_body,
+    reads_module_api_key,
     route::{Messages, MessagesStreamHead},
 };
 use litellm_llms::{
@@ -24,6 +26,7 @@ use litellm_llms::{
         is_claude_platform_route, is_missing_region, logged_model as claude_platform_logged_model,
     },
     bedrock_mantle::messages::transformation::{mantle_capability_lookup, mantle_logged_model},
+    openai_like::json_loader,
 };
 use litellm_llms_types::headers::ProviderSpecificHeaders;
 use litellm_router_types::LitellmParams;
@@ -419,6 +422,20 @@ fn request_beta_headers_config() {
     });
 }
 
+/// The model as Python's transform probes the model map for it, after `get_llm_provider` took the
+/// provider prefix off.
+fn without_provider_prefix<'a>(model: &'a str, provider: Option<&str>) -> &'a str {
+    provider
+        .and_then(|provider| model.strip_prefix(provider)?.strip_prefix('/'))
+        .unwrap_or(model)
+}
+
+/// Whether Rust's price table covers the provider. Python prices every other one, streamed cost
+/// included.
+fn is_priced_in_rust(provider: Option<&str>) -> bool {
+    provider.is_none_or(|provider| provider.parse::<CostProvider>().is_ok())
+}
+
 fn module_global<'py>(py: Python<'py>, name: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
     PythonSettings::ProviderDefaults
         .read_or_unset(py)?
@@ -794,11 +811,23 @@ impl MessagesPythonHost {
             arguments,
             custom_llm_provider.as_deref(),
             settled_headers,
+            custom_llm_provider
+                .as_deref()
+                .is_none_or(|provider| json_loader::provider(provider).is_none()),
             &mut unencodable_request_header,
         )?;
         let azure = match custom_llm_provider.as_deref() {
             Some(AZURE_AI_PROVIDER) => Some(azure_module_settings(|name| module_global(py, name))?),
             _ => None,
+        };
+        let module_api_key = match custom_llm_provider.as_deref() {
+            Some(provider) if reads_module_api_key(provider, &model) => {
+                module_global(py, "api_key")?
+                    .and_then(|key| key.extract::<String>().ok())
+                    .filter(|key| !key.is_empty())
+                    .map(SecretValue::new)
+            }
+            _ => azure.as_ref().and_then(|azure| azure.api_key.clone()),
         };
         let bedrock = custom_llm_provider.as_deref() == Some(BEDROCK_PROVIDER) || mantle.is_some();
         let base_model: Option<String> =
@@ -825,7 +854,10 @@ impl MessagesPythonHost {
                     ..requested
                 }
             }
-            None => self.capabilities(py, &model, custom_llm_provider.as_deref())?,
+            None => {
+                let provider = custom_llm_provider.as_deref();
+                self.capabilities(py, without_provider_prefix(&model, provider), provider)?
+            }
         };
         let capabilities = MessagesModelCapabilities {
             supports_per_turn_effort: super::model_catalog::declared_per_turn_effort(argument(
@@ -840,6 +872,10 @@ impl MessagesPythonHost {
             },
             _ => VertexShaping::default(),
         };
+        let pricing = settings
+            .settings
+            .pricing
+            .filter(|_| is_priced_in_rust(custom_llm_provider.as_deref()));
         let shaping = MessagesShaping {
             capabilities,
             vertex,
@@ -847,12 +883,12 @@ impl MessagesPythonHost {
             cache_limits: Default::default(),
             settings: MessagesSettings {
                 whole_sse_frames: settings.stream_cost_model.is_some(),
-                inject_stream_cost: settings.stream_cost_model.is_some()
-                    && settings.settings.pricing.is_some(),
+                inject_stream_cost: settings.stream_cost_model.is_some() && pricing.is_some(),
+                pricing,
                 presanitized,
                 intercepted: self.may_intercept(py)?,
                 unencodable_request_header,
-                module_api_key: azure.as_ref().and_then(|azure| azure.api_key.clone()),
+                module_api_key,
                 global_drop_params: global_drop_params(py)?,
                 base_model,
                 ..settings.settings
@@ -931,6 +967,7 @@ impl MessagesPythonHost {
         arguments: &Bound<'_, PyDict>,
         provider: Option<&str>,
         settled: SettledHeaders,
+        native: bool,
         unencodable: &mut Option<Vec<u8>>,
     ) -> PyResult<Option<ProviderSpecificHeaders>> {
         let Some(value) = self
@@ -939,15 +976,28 @@ impl MessagesPythonHost {
         else {
             return Ok(None);
         };
+        let scoped = |provider: &str| {
+            py.import(PROVIDER_SPECIFIC_HEADERS_MODULE)?
+                .getattr("ProviderSpecificHeaderUtils")?
+                .call_method1("get_provider_specific_headers", (&value, provider, native))
+        };
         if unencodable.is_none()
             && let Some(provider) = provider
-            && let Ok(scoped) = py
-                .import(PROVIDER_SPECIFIC_HEADERS_MODULE)?
-                .getattr("ProviderSpecificHeaderUtils")?
-                .call_method1("get_provider_specific_headers", (&value, provider, true))
+            && let Ok(scoped) = scoped(provider)
         {
             ascii_headers(&scoped, unencodable, settled)?;
         }
+        // The headers a provider takes only on its own Messages route are left out here, since the
+        // route reads every scope as one of its own.
+        let value = match provider.filter(|_| !native) {
+            Some(provider) => {
+                let own = PyDict::new(py);
+                own.set_item("custom_llm_provider", provider)?;
+                own.set_item("extra_headers", scoped(provider)?)?;
+                own.into_any()
+            }
+            None => value,
+        };
         from_py(&ascii_scoped_headers(&value, settled)?).map(Some)
     }
 
@@ -1217,13 +1267,14 @@ impl MessagesPythonHost {
         let settings = self
             .host_settings(py, arguments)
             .map_err(InvokeError::Python)?;
-        self.stream_cost_model = settings
-            .stream_cost_model
-            .clone()
-            .filter(|_| settings.settings.pricing.is_none());
-        self.projection(py, arguments, settings)
+        let stream_cost_model = settings.stream_cost_model.clone();
+        let call = self
+            .projection(py, arguments, settings)
             .map_err(|error| InvokeError::Python(self.map_failure(py, error)))?
-            .map_err(InvokeError::Rust)
+            .map_err(InvokeError::Rust)?;
+        self.stream_cost_model =
+            stream_cost_model.filter(|_| call.shaping.settings.pricing.is_none());
+        Ok(call)
     }
 
     fn begin_pre_request(
@@ -1533,6 +1584,33 @@ mod tests {
 
     fn map(value: Value) -> Map<String, Value> {
         serde_json::from_value(value).unwrap()
+    }
+
+    #[rstest]
+    #[case::anthropic(Some("anthropic"), true)]
+    #[case::registry_host(Some("aiand"), false)]
+    #[case::passthrough_host(Some("openai"), false)]
+    #[case::undecided(None, true)]
+    fn only_the_providers_rust_prices_leave_python_out(
+        #[case] provider: Option<&str>,
+        #[case] priced: bool,
+    ) {
+        assert_eq!(is_priced_in_rust(provider), priced);
+    }
+
+    #[rstest]
+    #[case::prefixed("aiand/claude-sonnet-4-5", Some("aiand"), "claude-sonnet-4-5")]
+    #[case::nested_id("openrouter/openai/gpt-5", Some("openrouter"), "openai/gpt-5")]
+    #[case::bare("claude-sonnet-4-5", Some("aiand"), "claude-sonnet-4-5")]
+    #[case::other_prefix("anthropic/claude", Some("aiand"), "anthropic/claude")]
+    #[case::name_only_starts_like_it("aiandy/claude", Some("aiand"), "aiandy/claude")]
+    #[case::unknown_provider("aiand/claude", None, "aiand/claude")]
+    fn capabilities_are_read_for_the_model_without_its_provider(
+        #[case] model: &str,
+        #[case] provider: Option<&str>,
+        #[case] probed: &str,
+    ) {
+        assert_eq!(without_provider_prefix(model, provider), probed);
     }
 
     #[rstest]

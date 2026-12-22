@@ -230,6 +230,29 @@ def test_native_messages_providers_require_rust_only_for_a_native_messages_targe
     assert catalog.decision(context) is expected
 
 
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    (
+        ("aiand/any-model", Target.MESSAGES),
+        ("coralbricks/any-model", Target.MESSAGES),
+        ("cortecs/any-model", Target.MESSAGES),
+        ("hostinger_router/claude-sonnet-5", Target.MESSAGES),
+        ("hostinger_router/gpt-5.2", Target.CHAT_COMPLETIONS),
+        ("inferenceapis/any-model", Target.MESSAGES),
+        ("meta/any-model", Target.MESSAGES),
+        ("openinfer/any-model", Target.MESSAGES),
+        ("perplexity_orchestrator/any-model", Target.MESSAGES),
+        ("prism/any-model", Target.MESSAGES),
+        ("sail/any-model", Target.MESSAGES),
+        ("publicai/any-model", Target.CHAT_COMPLETIONS),
+    ),
+)
+def test_registry_hosts_target_messages_only_where_they_list_it(model: str, expected: Target) -> None:
+    from litellm.messages.dispatch import messages_target
+
+    assert messages_target(model, None, None, None) is expected
+
+
 def test_vertex_ai_messages_passthrough_stays_on_python() -> None:
     context: Final = RouteContext(Route.MESSAGES, provider="vertex_ai", target=Target.MESSAGES_PASSTHROUGH)
 
