@@ -724,7 +724,7 @@ _PLAIN_CHAT_STREAM_ENDINGS: Final[Mapping[str, tuple[tuple[str, ...], int, tuple
         "full_read": (("success",), 1, ()),
         "blocked_with_http_exception": (("failure",), 0, ("HTTPException",)),
         "blocked_with_guardrail_exception": (("failure",), 0, ("GuardrailRaisedException",)),
-        "blocked_with_value_error": ((), 0, ("ValueError",)),
+        "blocked_with_value_error": (("failure",), 0, ("ValueError",)),
         "blocked_with_custom_code_block": (("failure",), 0, ("HTTPException",)),
         "blocked_with_passthrough_block": ((), 0, ()),
         "left_at_finish": (("success",), 0, ()),
@@ -751,7 +751,14 @@ async def test_a_guarded_chat_stream_bridged_to_the_responses_api_logs_and_runs_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "ending", ["full_read", "left_at_finish", "blocked_with_guardrail_exception", "blocked_with_custom_code_block"]
+    "ending",
+    [
+        "full_read",
+        "left_at_finish",
+        "blocked_with_guardrail_exception",
+        "blocked_with_custom_code_block",
+        "blocked_with_value_error",
+    ],
 )
 @pytest.mark.parametrize(
     ("usage", "billed"),

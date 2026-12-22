@@ -1,5 +1,5 @@
 from collections.abc import Iterable
-from typing import Final
+from typing import Final, Protocol, runtime_checkable
 
 from litellm.constants import VLLM_CHOICE_FIELDS
 from litellm.types.utils import ModelResponseStream, StreamingChoices
@@ -33,3 +33,43 @@ def is_injected_stream_usage_artifact(chunk: object) -> bool:
     if chunk.provider_specific_fields is not None:
         return False
     return all(is_empty_streaming_choice(choice) for choice in chunk.choices or [])
+
+
+@runtime_checkable
+class RecordsPartialStreamUsage(Protocol):
+    @property
+    def has_streamed_usage_to_record(self) -> bool: ...
+
+    def record_streamed_usage_for_failure(self) -> bool: ...
+
+
+@runtime_checkable
+class ReportsStreamCacheHit(Protocol):
+    @property
+    def streamed_from_cache(self) -> bool: ...
+
+
+@runtime_checkable
+class WrapsAStream(Protocol):
+    @property
+    def wrapped_stream(self) -> object: ...
+
+
+def partial_usage_recorder(stream: object) -> RecordsPartialStreamUsage | None:
+    match stream:
+        case RecordsPartialStreamUsage():
+            return stream
+        case WrapsAStream():
+            return partial_usage_recorder(stream.wrapped_stream)
+        case _:
+            return None
+
+
+def stream_served_from_cache(stream: object) -> bool:
+    match stream:
+        case ReportsStreamCacheHit():
+            return stream.streamed_from_cache
+        case WrapsAStream():
+            return stream_served_from_cache(stream.wrapped_stream)
+        case _:
+            return False

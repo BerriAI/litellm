@@ -1,21 +1,24 @@
 import asyncio
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from functools import partial
 from types import MappingProxyType
-from typing import Final, TypeAlias
+from typing import Final, Protocol, TypeAlias
 
 from litellm.litellm_core_utils.asyncify import asyncify, is_event_loop_running
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, served_from_cache, set_hidden_params
-from litellm.litellm_core_utils.litellm_logging import BilledRoundsSpend, UncachedPrice
+from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch, BilledRoundsSpend, UncachedPrice
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.responses.mcp.parked_stream_dispatch import (
     DISPATCH_RELEASE,
     HELD_ROUND_SPEND,
     IN_FLIGHT_ROUND,
+    IN_FLIGHT_ROUNDS_FOR_FAILURE,
     PARKED_DISPATCH,
     SERVED_FROM_CACHE,
     DeferredStreamRelease,
+    InFlightRoundBiller,
     parked_success,
 )
 from litellm.responses.mcp.round_billing import billed_for_every_round, merged_chat_usage, summed_cost_breakdown
@@ -23,7 +26,13 @@ from litellm.responses.streaming_iterator import spawn_logging_task
 from litellm.types.utils import ModelResponse, ModelResponseStream, Usage
 
 Parked: TypeAlias = tuple[object, ...]
-PartialAnswer: TypeAlias = Callable[[], object]
+
+
+class FollowUpStream(Protocol):
+    @property
+    def replays_a_cached_reply(self) -> bool: ...
+
+    def partial_response(self) -> object: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,7 +52,7 @@ class _PricedRound:
 
     @property
     def spend(self) -> BilledRoundsSpend:
-        return BilledRoundsSpend(self.usage, self.price.cost or 0.0, self.price.cost_breakdown)
+        return BilledRoundsSpend(self.usage, self.price.cost or 0.0, self.price.cost_breakdown, self.cache_hit)
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +108,20 @@ def _assembled_round(parked: Parked | None) -> _AssembledRound | None:
             return None
 
 
+async def _assembled_follow_up(follow_up: FollowUpStream) -> _AssembledRound | None:
+    return _assembled_round((await asyncify(follow_up.partial_response)(), follow_up.replays_a_cached_reply))
+
+
+def _close_unassembled_dispatch(parked: Parked | None) -> None:
+    match parked:
+        case (BilledRoundsDispatch() as billed,):
+            billed.dispatch.close()
+        case (dispatch,) if asyncio.iscoroutine(dispatch):
+            dispatch.close()
+        case _:
+            pass
+
+
 def engaged_round_billing(logging_obj: object) -> "ChatStreamRoundBilling | None":
     return ChatStreamRoundBilling(logging_obj) if isinstance(logging_obj, LiteLLMLoggingObj) else None
 
@@ -107,7 +130,7 @@ class ChatStreamRoundBilling:
     def __init__(self, logging_obj: LiteLLMLoggingObj) -> None:
         self._logging_obj: Final = logging_obj
         self._first: _FirstRound | None = None
-        self._partial_follow_up: PartialAnswer | None = None
+        self._follow_up: FollowUpStream | None = None
         self._reading_loop: asyncio.AbstractEventLoop | None = None
 
     @contextmanager
@@ -154,19 +177,39 @@ class ChatStreamRoundBilling:
         setattr(self._logging_obj, PARKED_DISPATCH, None)
         self._log_through_the_release((*first.parked, first.banked.guardrail_scoped_copy()))
 
-    def follow_up_started(self, partial_follow_up: PartialAnswer) -> None:
-        self._partial_follow_up = partial_follow_up
+    def follow_up_started(self, follow_up: FollowUpStream) -> None:
+        self._follow_up = follow_up
         setattr(self._logging_obj, IN_FLIGHT_ROUND, self.bill_in_flight_round)
+        setattr(self._logging_obj, IN_FLIGHT_ROUNDS_FOR_FAILURE, self.take_in_flight_rounds_for_failure)
+
+    def take_in_flight_rounds_for_failure(self) -> InFlightRoundBiller | None:
+        follow_up: Final = self._follow_up
+        first: Final = self._first_round_held_through_the_follow_up()
+        if follow_up is None or first is None:
+            return None
+        self._first = None
+        _close_unassembled_dispatch(self._take_parked())
+        return partial(self._bill_rounds_for_failure, first.priced, follow_up)
+
+    async def _bill_rounds_for_failure(self, first: _PricedRound, follow_up: FollowUpStream) -> None:
+        every_round_cached: Final = first.cache_hit and follow_up.replays_a_cached_reply
+        self._logging_obj.record_billed_rounds_for_failure(replace(first.spend, cache_hit=every_round_cached))
+        final_round: Final = await _assembled_follow_up(follow_up)
+        if final_round is None:
+            return
+        billed, cache_hit = self._billed_for_both_rounds(first, self._priced(final_round))
+        self._logging_obj.record_assembled_response_for_failure(billed, cache_hit=cache_hit)
 
     async def bill_in_flight_round(self) -> None:
-        partial_follow_up: Final = self._partial_follow_up
-        if partial_follow_up is None or self._first_round_held_alone() is None:
+        follow_up: Final = self._follow_up
+        if follow_up is None or self._first_round_held_through_the_follow_up() is None:
             return
-        final_round: Final = _assembled_round((await asyncify(partial_follow_up)(), False))
-        first: Final = self._first_round_held_alone()
+        final_round: Final = await _assembled_follow_up(follow_up)
+        first: Final = self._first_round_held_through_the_follow_up()
         if final_round is None or first is None:
             return
         self._first = None
+        _close_unassembled_dispatch(self._peek_parked())
         setattr(
             self._logging_obj, PARKED_DISPATCH, self._billed_for_both_rounds(first.priced, self._priced(final_round))
         )
@@ -249,6 +292,16 @@ class ChatStreamRoundBilling:
     def _first_round_held_alone(self) -> _FirstRound | None:
         first: Final = self._first
         return first if first is not None and self._holds_round_one_alone(first) else None
+
+    def _first_round_held_through_the_follow_up(self) -> _FirstRound | None:
+        first: Final = self._first
+        if first is None:
+            return None
+        match self._peek_parked():
+            case (_,):
+                return first
+            case _:
+                return first if self._holds_round_one_alone(first) else None
 
     def _held_round_one_spend(self) -> BilledRoundsSpend | None:
         first: Final = self._first_round_held_alone()
