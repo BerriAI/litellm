@@ -1,25 +1,6 @@
-import { createParser, parseAsArrayOf, parseAsString, useQueryStates } from "nuqs";
+import { useQueryStates } from "nuqs";
+import { insightsFilterParsers, insightsSelectionParsers } from "@/components/lens/lensUrlState";
 import { FACETS, type Facet, type FacetFilters, type Period, type RowSelection } from "./insightsTypes";
-
-const parseAsDay = createParser({
-  parse: (value) =>
-    /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`)) ? value : null,
-  serialize: String,
-});
-const parseAsIds = parseAsArrayOf(parseAsString).withDefault([]);
-
-const filterParsers = {
-  date_from: parseAsDay,
-  date_to: parseAsDay,
-  organization: parseAsIds,
-  team: parseAsIds,
-  project: parseAsIds,
-  user: parseAsIds,
-  client: parseAsIds,
-  model: parseAsIds,
-};
-
-const selectionParsers = { selected_team: parseAsString, selected_user: parseAsString, selected_task: parseAsString };
 
 export const NO_FACETS: FacetFilters = {
   organization: [],
@@ -41,7 +22,7 @@ export interface InsightsFilters {
 }
 
 export const useInsightsFilters = (): InsightsFilters => {
-  const [{ date_from: start, date_to: end, ...facets }, setParams] = useQueryStates(filterParsers);
+  const [{ date_from: start, date_to: end, ...facets }, setParams] = useQueryStates(insightsFilterParsers);
   return {
     period: start && end && start <= end ? { start, end } : null,
     facets,
@@ -59,7 +40,7 @@ export interface InsightsSelection {
 }
 
 export const useInsightsSelection = (): InsightsSelection => {
-  const [params, setParams] = useQueryStates(selectionParsers);
+  const [params, setParams] = useQueryStates(insightsSelectionParsers);
   return {
     row: params.selected_team ? { teamId: params.selected_team, personId: params.selected_user } : null,
     task: params.selected_task,

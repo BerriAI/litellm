@@ -1,62 +1,22 @@
-import { parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
+import { parseAsStringLiteral, useQueryStates } from "nuqs";
 import { z } from "zod";
 import { storageKey, useStoredValue } from "@/lib/storage";
+import { insightsFilterParsers, insightsSelectionParsers, workspaceParsers } from "./lensUrlState";
 
-export const LENS_VIEWS = ["insights", "traces"] as const;
-export type LensView = (typeof LENS_VIEWS)[number];
+const LENS_VIEWS = ["insights", "traces"] as const;
+type LensView = (typeof LENS_VIEWS)[number];
 
-export const LENS_WORKSPACE_PARAMETERS = [
-  "tab",
-  "company_scope",
-  "skill_date",
-  "days",
-  "start",
-  "end",
-  "group_by",
-  "match",
-  "from",
-  "to",
-  "trace",
-  "trace_ref",
-  "span",
-  "agent",
-  "signal",
-  "view",
-  "span_tab",
-  "experience",
-  "demo",
-  "demo_view",
-  "prompt",
-  "prompt_version",
-  "prompt_view",
-  "prompt_tab",
-] as const;
-
-const LENS_INSIGHTS_PARAMETERS = [
-  "date_from",
-  "date_to",
-  "organization",
-  "team",
-  "project",
-  "user",
-  "client",
-  "model",
-  "selected_team",
-  "selected_user",
-  "selected_task",
-] as const;
-
-const textParsers = (keys: readonly string[]) => Object.fromEntries(keys.map((key) => [key, parseAsString]));
-const cleared = (keys: readonly string[]) => Object.fromEntries(keys.map((key) => [key, null]));
-
-const workspaceParsers = textParsers(LENS_WORKSPACE_PARAMETERS);
-const insightsParsers = textParsers(LENS_INSIGHTS_PARAMETERS);
+const insightsParsers = { ...insightsFilterParsers, ...insightsSelectionParsers };
 const sectionParsers = { section: parseAsStringLiteral(LENS_VIEWS) };
 const lensViewParsers = { ...workspaceParsers, ...insightsParsers, ...sectionParsers };
 
+const cleared = (parsers: Record<string, unknown>) =>
+  Object.fromEntries(Object.keys(parsers).map((key) => [key, null]));
+
 const rememberedView = storageKey<LensView>("local", "litellm-lens-view", z.enum(LENS_VIEWS), "insights");
 
-const isPresent = (values: Record<string, string | null>) => Object.values(values).some((value) => value !== null);
+const isPresent = (values: Record<string, string | string[] | null>) =>
+  Object.values(values).some((value) => value !== null && value.length > 0);
 
 export const useLensView = (): readonly [LensView, (next: LensView) => void] => {
   const [{ section }, setParams] = useQueryStates(lensViewParsers);
@@ -69,8 +29,8 @@ export const useLensView = (): readonly [LensView, (next: LensView) => void] => 
     remember(next);
     void setParams(
       next === "traces"
-        ? { ...cleared(LENS_INSIGHTS_PARAMETERS), section: next }
-        : { ...cleared(LENS_WORKSPACE_PARAMETERS), section: null },
+        ? { ...cleared(insightsParsers), section: next }
+        : { ...cleared(workspaceParsers), section: null },
     );
   };
   return [view, select] as const;
