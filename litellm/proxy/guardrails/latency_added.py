@@ -109,6 +109,10 @@ class CallBeside:
         return None if math.isinf(counted) else counted
 
 
+def _is_native_coroutine(run: object) -> bool:
+    return isinstance(run, types.CoroutineType)
+
+
 class GuardrailRun:
     """One during guardrail run beside a call: the records it logs, and when its own steps held the event loop. Each
     record is charged the loop time inside its own start and end, so scans logged by one run do not count each other's
@@ -136,7 +140,7 @@ class GuardrailRun:
 
     async def timed(self, run: Awaitable[_T]) -> _T:
         """Await ``run``, timing its steps when it is a native coroutine; any other awaitable runs untimed."""
-        if not isinstance(run, types.CoroutineType):
+        if not _is_native_coroutine(run):
             return await run
         collecting: Final = during_records.set(self)
         try:
