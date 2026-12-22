@@ -3363,9 +3363,14 @@ def test_a_failed_dispatch_is_estimated_as_input_only():
 
 
 @pytest.mark.parametrize(
-    ("base_model", "counted_as"), [("azure/gpt-6.1-sol", "azure/gpt-6.1-sol"), ("claude-sonnet-4-5", "my-gpt-6")]
+    ("base_model", "counted_as"),
+    [
+        ("azure/gpt-6.1-sol", "azure/gpt-6.1-sol"),
+        ("azure_ai/deepseek-r1", "azure_ai/deepseek-r1"),
+        ("claude-sonnet-4-5", "my-gpt-6"),
+    ],
 )
-def test_a_failed_dispatch_to_a_custom_named_deployment_is_counted_with_its_base_model_only_when_it_is_openai(
+def test_a_failed_dispatch_to_a_custom_named_deployment_is_counted_with_its_base_model_only_when_it_is_openai_or_deepseek(
     base_model: str, counted_as: str
 ):
     from litellm.litellm_core_utils.get_litellm_params import get_litellm_params

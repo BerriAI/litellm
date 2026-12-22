@@ -1741,9 +1741,14 @@ def unresolved_tokenizer_model(model: str) -> str:
 
 
 def usage_tokenizer_model(model: str, base_model: str | None) -> str:
-    """The model to estimate missing usage with: a deployment's `base_model` when it names an OpenAI model, since a
-    custom deployment name says nothing about its tokenizer, else `model`."""
-    return base_model if base_model is not None and is_openai_model(base_model) else model
+    """The model to estimate missing usage with: a deployment's `base_model` when it names an OpenAI or DeepSeek
+    model, since a custom deployment name says nothing about its tokenizer, else `model`."""
+    if base_model is None:
+        return model
+    names_known_tokenizer: Final = (
+        is_openai_model(base_model) or litellm.utils.huggingface_tokenizer_kind(base_model) == "deepseek"
+    )
+    return base_model if names_known_tokenizer else model
 
 
 def tokenizer_choice_model(qualified: str | None, stripped: str) -> str:
