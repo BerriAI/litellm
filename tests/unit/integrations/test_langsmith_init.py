@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -762,6 +763,31 @@ def _sync_event(name: str) -> dict[str, object]:
             "request_tags": [],
         },
     }
+
+
+def test_sync_logging_sends_the_last_partial_batch_at_exit(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    sent: Final[list[str]] = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        sent.extend(run["name"] for run in json.loads(request.content)["post"])
+        return httpx.Response(200, json={})
+
+    exit_hooks: Final[list[Callable[[], None]]] = []
+    monkeypatch.setattr("litellm.integrations.langsmith.atexit.register", exit_hooks.append)
+    respx_mock.post("https://langsmith.example/api/v1/runs/batch").mock(side_effect=record)
+    logger: Final = LangsmithLogger(langsmith_api_key="key", langsmith_base_url="https://langsmith.example")
+    logger.batch_size = 2
+
+    for name in ("a", "b", "c"):
+        logger.log_success_event(_sync_event(name), None, None, None)
+    assert sent == ["a", "b"]
+    assert len(exit_hooks) == 1
+    exit_hooks[0]()
+
+    assert sent == ["a", "b", "c"]
+    assert logger.log_queue == []
 
 
 def test_threads_logging_together_send_each_event_once(

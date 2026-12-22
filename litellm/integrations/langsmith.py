@@ -1,6 +1,7 @@
 #### What this does ####
 #    On success, logs events to Langsmith
 import asyncio
+import atexit
 import json
 import os
 import random
@@ -111,6 +112,7 @@ class LangsmithLogger(CustomBatchLogger):
         if _batch_size:
             self.batch_size = int(_batch_size)
         self.log_queue: list[LangsmithQueueObject] = []
+        self._flushes_at_exit = False
         self._flush_task: asyncio.Task[None] | None = self._start_periodic_flush_task()
 
     def _start_periodic_flush_task(self) -> asyncio.Task[None] | None:
@@ -314,6 +316,7 @@ class LangsmithLogger(CustomBatchLogger):
                 )
             )
             verbose_logger.debug("Langsmith, event added to queue. Will flush in %s seconds...", self.flush_interval)
+            self._ensure_flush_at_exit()
 
             if len(self.log_queue) >= self.batch_size:
                 self._send_batch()
@@ -564,6 +567,18 @@ class LangsmithLogger(CustomBatchLogger):
             langsmith_base_url=self._configured_base_url,
             langsmith_tenant_id=tenant_id or self._configured_tenant_id,
         )
+
+    def _ensure_flush_at_exit(self) -> None:
+        """A synchronous script has no periodic flush, so its last partial batch goes out when it exits"""
+        with self._queue_lock:
+            if self._flushes_at_exit:
+                return
+            self._flushes_at_exit = True
+        atexit.register(self._flush_at_exit)
+
+    def _flush_at_exit(self) -> None:
+        if self.log_queue:
+            self._send_batch()
 
     def _send_batch(self):
         """Sends the queued events and removes them from the queue"""
