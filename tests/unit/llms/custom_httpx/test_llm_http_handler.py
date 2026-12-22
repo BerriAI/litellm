@@ -2417,14 +2417,16 @@ _BOUND_THINKING_ERROR: Final = (
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("prefix_mismatch_behavior", "expected_posts"),
-    (("error", 1), ("drop_block", 2)),
+    "thinking",
+    (
+        {"type": "adaptive"},
+        {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}},
+    ),
+    ids=("unpinned", "pinned"),
 )
-async def test_anthropic_post_skips_the_thinking_strip_retry_when_block_binding_errors(
-    prefix_mismatch_behavior: str, expected_posts: int
+async def test_anthropic_post_returns_a_thinking_binding_mismatch_without_stripping_and_retrying(
+    thinking: Mapping[str, object],
 ) -> None:
-    """A caller that pinned ``prefix_mismatch_behavior: error`` asked for the 400,
-    so the handler must surface it instead of stripping the bound blocks and retrying."""
     from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
 
     handler = BaseLLMHTTPHandler()
@@ -2435,7 +2437,7 @@ async def test_anthropic_post_skips_the_thinking_strip_retry_when_block_binding_
             {"role": "user", "content": "hi"},
             {"role": "assistant", "content": [thinking_block, {"type": "text", "text": "hello"}]},
         ],
-        "thinking": {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": prefix_mismatch_behavior}},
+        "thinking": thinking,
     }
     request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
     http_client = Mock()
@@ -2463,15 +2465,13 @@ async def test_anthropic_post_skips_the_thinking_strip_retry_when_block_binding_
             model="claude-opus-5-5",
         )
 
-    if expected_posts == 1:
-        with pytest.raises(BaseLLMException) as raised:
-            await _post()
-        assert raised.value.status_code == 400
-        assert "bound to a different conversation" in raised.value.message
-        assert request_body["messages"][1]["content"][0] == thinking_block
-    else:
-        assert (await _post()).status_code == 200
-    assert http_client.post.await_count == expected_posts
+    with pytest.raises(BaseLLMException) as raised:
+        await _post()
+    assert raised.value.status_code == 400
+    assert "bound to a different conversation" in raised.value.message
+    assert request_body["messages"][1]["content"][0] == thinking_block
+    assert request_body["thinking"] == thinking
+    assert http_client.post.await_count == 1
 
 
 @pytest.mark.asyncio
@@ -2488,7 +2488,8 @@ async def test_anthropic_post_skips_the_thinking_strip_retry_when_block_binding_
     [
         pytest.param(
             "thinking_strip",
-            _BOUND_THINKING_ERROR,
+            '{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: '
+            'Invalid `signature` in `thinking` block"}}',
             {
                 "model": "claude-fable-5-2",
                 "max_tokens": 1024,

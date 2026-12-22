@@ -415,7 +415,7 @@ def test_simple_image_generation():
         prompt="Hello world",
     )
 
-    print(resp)
+    assert [image.url for image in resp.data] == ["https://example.com/image.png"]
 
 
 @pytest.mark.asyncio
@@ -427,7 +427,7 @@ async def test_simple_image_generation_async():
         prompt="Hello world",
     )
 
-    print(resp)
+    assert [image.url for image in resp.data] == ["https://example.com/image.png"]
 
 
 @pytest.mark.asyncio
