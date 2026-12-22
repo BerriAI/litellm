@@ -361,7 +361,7 @@ def generate_feedback_box():
 import contextlib
 from collections import defaultdict
 from contextlib import AsyncExitStack, asynccontextmanager
-from functools import lru_cache, partial
+from functools import cached_property, lru_cache, partial
 
 import litellm
 import litellm._redis
@@ -5429,10 +5429,10 @@ def validate_auto_router_capability_limits(model_list: Sequence[Mapping[str, obj
 def pin_complexity_router_model_id(model: dict) -> None:  # mutable-ok: out-param, model_info is stamped in place
     """
     Stamps `model_info.id` from the raw litellm_params before plugin resolution swaps
-    dotted-path strings for live instances. `_delete_deployment` re-reads the raw config
-    and re-hashes these params to decide which ids the config wants served; an id the
-    Router derived from the resolved params would never match that hash, so the reconcile
-    would evict every plugin-bearing deployment one sync after startup.
+    dotted-path strings for live instances. `_delete_deployment` hashes a re-read entry's
+    params to tell whether its values changed since load; an id the Router derived from
+    the resolved params would never match that hash, so the reconcile would rebuild every
+    plugin-bearing deployment on every sync.
     """
     litellm_params: Final = model.get("litellm_params")
     if not isinstance(litellm_params, dict) or not isinstance(litellm_params.get("complexity_router_config"), dict):
@@ -5446,6 +5446,32 @@ def pin_complexity_router_model_id(model: dict) -> None:  # mutable-ok: out-para
             model_group=model.get("model_name", ""),
             litellm_params=litellm_params,
         )
+
+
+def prepare_config_deployment(
+    model: dict[str, object],  # mutable-ok: out-param, resolved in place
+    config_file_path: str | None,
+) -> None:
+    raw_litellm_params: Final = model.get("litellm_params")
+    if not isinstance(raw_litellm_params, dict):
+        return
+    litellm_params: Final[dict[str, object]] = raw_litellm_params  # mutable-ok: the router reads the resolved values
+    for k, v in litellm_params.items():
+        if isinstance(v, str) and v.startswith("os.environ/") and not holds_secret_pointer(k):
+            litellm_params[k] = get_secret(v)
+    validate_deployment_max_agentic_loops(model)
+    validate_deployment_complexity_router_placement(model)
+    validate_deployment_access_windows(model)
+    pin_complexity_router_model_id(model)
+    complexity_router_config: Final = litellm_params.get("complexity_router_config")
+    if not isinstance(complexity_router_config, dict):
+        return
+    model_name: Final = model.get("model_name")
+    resolve_complexity_router_plugins(
+        model_name=model_name if isinstance(model_name, str) else "",
+        complexity_router_config=complexity_router_config,
+        config_file_path=config_file_path,
+    )
 
 
 def resolve_classifier_plugin(
@@ -5593,10 +5619,10 @@ class _ConfigWithBaseline(dict[str, object]):
         config: Mapping[str, object],
         *,
         custom_guardrail_classes: tuple[str, ...] = (),
-        config_model_keys: tuple[str | None, ...] = (),
+        raw_model_list: object = None,
     ) -> None:
         self.custom_guardrail_classes: Final = custom_guardrail_classes
-        self.config_model_keys: Final = config_model_keys
+        self._raw_model_list: Final = raw_model_list
         super().__init__(config)
         self._baseline: Mapping[str, object] = MappingProxyType(
             {key: copy.deepcopy(value) for key, value in config.items()}
@@ -5605,6 +5631,10 @@ class _ConfigWithBaseline(dict[str, object]):
     @property
     def baseline(self) -> Mapping[str, object]:
         return self._baseline
+
+    @cached_property
+    def config_model_keys(self) -> tuple[str | None, ...]:
+        return _config_model_keys(self._raw_model_list)
 
     def update_baseline(self, config: Mapping[str, object]) -> None:
         self._baseline = MappingProxyType({key: copy.deepcopy(value) for key, value in config.items()})
@@ -5637,6 +5667,20 @@ def _config_model_key(model: object) -> str | None:
     if entry is None or _explicit_config_model_id(entry) is not None:
         return None
     return _config_model_id(entry)
+
+
+_CONFIG_DEPLOYMENT_FIELDS: Final = frozenset(("model_name", "litellm_params", "model_info"))
+
+
+def _config_deployment(model: Mapping[str, object], model_name: str, model_id: str) -> Deployment:
+    model_info: Final = _str_keyed(model.get("model_info")) or {}
+    extras: Final = {key: value for key, value in model.items() if key not in _CONFIG_DEPLOYMENT_FIELDS}
+    return Deployment(
+        model_name=model_name,
+        litellm_params=LiteLLM_Params.model_validate(model.get("litellm_params")),
+        model_info={**model_info, "id": model_id},
+        **extras,
+    )
 
 
 _CONFIG_MODEL_ENTRIES: Final = TypeAdapter(tuple[object, ...])
@@ -6690,7 +6734,7 @@ class ProxyConfig:
 
         self._initialize_secret_manager_from_raw_config(config=config, config_file_path=config_file_path)
 
-        config_model_keys: Final = _config_model_keys(config.get("model_list"))
+        raw_model_list: Final = config.get("model_list")
         config = dict(
             keeping_refreshed_redis_passwords(
                 resolved=self._check_for_os_environ_vars(config=config), raw=_str_keyed(config) or {}
@@ -6701,7 +6745,7 @@ class ProxyConfig:
         self.update_config_state(config=config)
 
         return _ConfigWithBaseline(
-            config, custom_guardrail_classes=custom_guardrail_classes, config_model_keys=config_model_keys
+            config, custom_guardrail_classes=custom_guardrail_classes, raw_model_list=raw_model_list
         )
 
     def update_config_state(self, config: Mapping[str, object]) -> None:
@@ -7593,21 +7637,7 @@ class ProxyConfig:
             validate_auto_router_capability_limits(model_list, limit=_license_check.auto_router_capability_limit())
             print_startup_message("\033[32mLiteLLM: Proxy initialized with Config, Set models:\033[0m")
             for model in model_list:
-                ### LOAD FROM os.environ/ ###
-                for k, v in model["litellm_params"].items():
-                    if isinstance(v, str) and v.startswith("os.environ/") and not holds_secret_pointer(k):
-                        model["litellm_params"][k] = get_secret(v)
-                validate_deployment_max_agentic_loops(model)
-                validate_deployment_complexity_router_placement(model)
-                validate_deployment_access_windows(model)
-                pin_complexity_router_model_id(model)
-                complexity_router_config = model["litellm_params"].get("complexity_router_config")
-                if isinstance(complexity_router_config, dict):
-                    resolve_complexity_router_plugins(
-                        model_name=model.get("model_name", ""),
-                        complexity_router_config=complexity_router_config,
-                        config_file_path=config_file_path,
-                    )
+                prepare_config_deployment(model, config_file_path=config_file_path)
                 print_startup_message(f"\033[32m    {model.get('model_name', '')}\033[0m")
                 litellm_model_name = model["litellm_params"]["model"]
                 litellm_model_api_base = model["litellm_params"].get("api_base", None)
@@ -7985,6 +8015,7 @@ class ProxyConfig:
         (Helper function of add deployment) -> combined to reduce prisma db calls
 
         - Create all up list of model id's (db + config)
+        - Rebuild a config model whose values changed since load (an env var it reads)
         - Compare all up list to router model id's
         - Remove any that are missing
 
@@ -8026,7 +8057,6 @@ class ProxyConfig:
             if isinstance(config, _ConfigWithBaseline)
             else ()
         )
-        reused_config_ids: Final = frozenset(reused_id for reused_id in reused_ids if reused_id is not None)
         next_reused_id: Final = iter(reused_ids)
         if model_list:
             for model in model_list:
@@ -8048,6 +8078,11 @@ class ProxyConfig:
                 else:
                     model_id = str(model_id)
                 combined_id_list.append(model_id)  # ADD CONFIG MODEL TO COMBINED LIST
+
+        served_ids: Final = (
+            self._serve_current_config_models(config, reused_ids) if isinstance(config, _ConfigWithBaseline) else ()
+        )
+        reused_config_ids: Final = frozenset(served_id for served_id in served_ids if served_id is not None)
 
         registry: Final = llm_router.registry()
         router_model_ids: Final = registry.names(kind="ids")
@@ -8074,6 +8109,42 @@ class ProxyConfig:
             if model_id not in combined_id_list and model_id not in kept_ids:
                 llm_router.apply(ChangeSet(delete=[model_id]))
         return frozenset(combined_id_list) | kept_ids
+
+    def _serve_current_config_models(
+        self, config: _ConfigWithBaseline, loaded_ids: Sequence[str | None]
+    ) -> tuple[str | None, ...]:
+        served_ids: Final = tuple(
+            None if loaded_id is None else self._served_config_model_id(entry, loaded_id)
+            for entry, loaded_id in zip(_config_model_entries(config.get("model_list")), loaded_ids)
+        )
+        self._loaded_config_model_ids = MappingProxyType(
+            {
+                key: served_id
+                for key, served_id in zip(_aligned_config_model_keys(config), served_ids)
+                if key is not None and served_id is not None
+            }
+        )
+        return served_ids
+
+    def _served_config_model_id(self, entry: object, loaded_id: str) -> str:
+        current_id: Final = _config_model_id(entry)
+        if current_id is None or current_id == loaded_id or not isinstance(entry, dict):
+            return loaded_id
+        model: Final[dict[str, object]] = entry  # mutable-ok: the re-read entry is resolved in place
+        model_name: Final = model.get("model_name")
+        if llm_router is None or not isinstance(model_name, str):
+            return loaded_id
+        try:
+            prepare_config_deployment(model, config_file_path=user_config_file_path)
+            llm_router.apply(ChangeSet(upsert=[_config_deployment(model, model_name=model_name, model_id=current_id)]))
+        except Exception as e:  # noqa: BLE001  # any secret manager or plugin error must not stop the whole sync
+            verbose_proxy_logger.warning(
+                "Config model %s keeps its previous values, since rebuilding it with the current ones failed: %s",
+                model_name,
+                e,
+            )
+            return loaded_id
+        return current_id if llm_router.registry().deployment(current_id) is not None else loaded_id
 
     def _resolve_db_litellm_param(self, key: str, value: object) -> object:
         if not isinstance(value, str):

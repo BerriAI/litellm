@@ -298,11 +298,97 @@ async def test_a_config_model_survives_the_db_sync_after_an_env_var_it_reads_cha
     config_file.write_text("model_list:\n" + _AZURE_CONFIG_MODEL)
     desired: Final = await proxy_config._delete_deployment(db_models=[])
 
-    assert tuple(registry.names(kind="ids")) == azure_ids
-    assert desired == frozenset(azure_ids)
-    kept: Final = registry.deployment(azure_ids[0])
-    assert kept is not None
-    assert kept.litellm_params.api_version == "2025-04-01-preview"
+    served: Final = tuple(registry.names(kind="ids"))
+    assert served == tuple(registry.names("azure-chat", kind="ids"))
+    assert len(served) == 1
+    assert desired == frozenset(served)
+    rebuilt: Final = registry.deployment(served[0])
+    assert rebuilt is not None
+    assert rebuilt.litellm_params.api_version == "2025-02-01-preview"
+
+
+@pytest.mark.asyncio
+async def test_a_config_model_follows_an_env_var_that_changes_back_across_db_syncs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text("model_list:\n" + _AZURE_CONFIG_MODEL)
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    registry: Final = router.registry()
+    loaded: Final = tuple(registry.names(kind="ids"))
+
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-02-01-preview")
+    await proxy_config._delete_deployment(db_models=[])
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    await proxy_config._delete_deployment(db_models=[])
+
+    assert tuple(registry.names(kind="ids")) == loaded
+    served: Final = registry.deployment(loaded[0])
+    assert served is not None
+    assert served.litellm_params.api_version == "2025-04-01-preview"
+
+
+@pytest.mark.asyncio
+async def test_a_config_model_gets_a_key_set_under_the_config_environment_variables_after_the_db_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "environment_variables:\n"
+        "  QA_CONFIG_ONLY_KEY: key-from-the-config-file\n"
+        "model_list:\n"
+        "  - model_name: luna\n"
+        "    litellm_params:\n"
+        "      model: openai/gpt-chat\n"
+        "      api_key: os.environ/QA_CONFIG_ONLY_KEY\n"
+    )
+    monkeypatch.setenv("QA_CONFIG_ONLY_KEY", "restored-after-the-test")
+    monkeypatch.delenv("QA_CONFIG_ONLY_KEY")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+
+    await proxy_config._delete_deployment(db_models=[])
+
+    (served_id,) = router.registry().names("luna", kind="ids")
+    served: Final = router.registry().deployment(served_id)
+    assert served is not None
+    assert served.litellm_params.api_key == "key-from-the-config-file"
+    assert tuple(router.registry().names(kind="ids")) == (served_id,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("litellm_params", "loaded_value", "rejected_value"),
+    [
+        pytest.param(
+            "      model: openai/gpt-chat\n      max_agentic_loops: os.environ/QA_CHANGED_PARAM\n",
+            "2",
+            "0",
+            id="refused-by-the-proxy",
+        ),
+        pytest.param(
+            "      model: os.environ/QA_CHANGED_PARAM\n",
+            "openai/gpt-chat",
+            "no-such-provider/gpt-chat",
+            id="refused-by-the-router",
+        ),
+    ],
+)
+async def test_a_config_model_keeps_its_values_when_its_changed_ones_are_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, litellm_params: str, loaded_value: str, rejected_value: str
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text("model_list:\n  - model_name: luna\n    litellm_params:\n" + litellm_params)
+    monkeypatch.setenv("QA_CHANGED_PARAM", loaded_value)
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    served: Final = tuple(router.registry().names(kind="ids"))
+    assert len(served) == 1
+
+    monkeypatch.setenv("QA_CHANGED_PARAM", rejected_value)
+    desired: Final = await proxy_config._delete_deployment(db_models=[])
+
+    assert tuple(router.registry().names(kind="ids")) == served
+    assert desired == frozenset(served)
 
 
 @pytest.mark.asyncio
