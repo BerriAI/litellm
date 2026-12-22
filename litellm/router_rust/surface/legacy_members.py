@@ -36,6 +36,7 @@ from litellm.litellm_core_utils.token_counter import served_openai_models as _se
 from litellm.redis.stores.router_cooldowns import ROUTER_COOLDOWNS_TARGET
 from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET, RouterUsage, UsageCounter
 from litellm.router_api import RoutingContext
+from litellm.router_rust.invoke.shaping import stamp_failed_deployment_id
 from litellm.router_rust.invoke.websocket import admit_deployment_turn
 from litellm.router_rust.steps.callbacks import RustOptionalChecks
 from litellm.router_rust.steps.prerouting import TIER_PARAMS_NEVER_DROPPED as _TIER_PARAMS_NEVER_DROPPED
@@ -342,6 +343,7 @@ class RustLegacyMembers(RustRegistryMembers, RustOptionalChecks):
                 try:
                     await callback.async_pre_call_check(deployment, parent_otel_span)  # pyright: ignore[reportUnknownMemberType]  # see above
                 except litellm_exceptions.RateLimitError as e:
+                    stamp_failed_deployment_id(e, deployment.get("model_info"))
                     _dispatch_failure(logging_obj, e)
                     _ = set_cooldown_deployments(
                         ctx=RoutingContext(self),  # pyright: ignore[reportArgumentType]  # the core's RoutingContext
@@ -352,6 +354,7 @@ class RustLegacyMembers(RustRegistryMembers, RustOptionalChecks):
                     )
                     raise
                 except Exception as e:
+                    stamp_failed_deployment_id(e, deployment.get("model_info"))
                     _dispatch_failure(logging_obj, e)
                     raise
 

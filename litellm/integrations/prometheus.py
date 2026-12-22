@@ -3270,6 +3270,35 @@ class PrometheusLogger(CustomLogger):
     ) -> None:
         self.set_llm_deployment_failure_metrics(dict(kwargs))
 
+    @staticmethod
+    def _get_deployment_failure_model_id(
+        request_kwargs: Mapping[str, object],
+        standard_logging_payload: StandardLoggingPayload | Mapping[str, object],
+    ) -> str | None:
+        exception: Final = request_kwargs.get("exception")
+        failed_deployment_id: Final = getattr(exception, "failed_deployment_id", None)
+        if isinstance(failed_deployment_id, str) and failed_deployment_id:
+            return failed_deployment_id
+
+        standard_model_id: Final = standard_logging_payload.get("model_id")
+        if isinstance(standard_model_id, str) and standard_model_id:
+            return standard_model_id
+
+        litellm_params: Final = request_kwargs.get("litellm_params")
+        if not isinstance(litellm_params, Mapping):
+            return None
+        for metadata_key in ("litellm_metadata", "metadata"):
+            metadata = litellm_params.get(metadata_key)
+            if not isinstance(metadata, Mapping):
+                continue
+            model_info = metadata.get("model_info")
+            if not isinstance(model_info, Mapping):
+                continue
+            model_id = model_info.get("id")
+            if isinstance(model_id, str) and model_id:
+                return model_id
+        return None
+
     async def async_log_failure_event(
         self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
@@ -3296,6 +3325,13 @@ class PrometheusLogger(CustomLogger):
         user_api_team: Final = standard_logging_payload["metadata"]["user_api_key_team_id"]
         user_api_team_alias: Final = standard_logging_payload["metadata"]["user_api_key_team_alias"]
         user_api_key_org_id: Final = standard_logging_payload["metadata"].get("user_api_key_org_id")
+        model_id: Final = (
+            self._get_deployment_failure_model_id(
+                request_kwargs=kwargs,
+                standard_logging_payload=standard_logging_payload,
+            )
+            or ""
+        )
 
         project_id, project_alias = _failed_request_project(standard_logging_payload["metadata"])
         try:
@@ -3309,7 +3345,7 @@ class PrometheusLogger(CustomLogger):
                 project_id=project_id,
                 project_alias=project_alias,
                 user=user_id,
-                model_id=standard_logging_payload.get("model_id", ""),
+                model_id=model_id,
                 requested_model=standard_logging_payload.get("model_group"),
                 api_provider=standard_logging_payload.get("custom_llm_provider"),
                 custom_metadata_labels=get_custom_labels_from_metadata(
@@ -3866,17 +3902,11 @@ class PrometheusLogger(CustomLogger):
             litellm_model_name: Final = request_kwargs.get("model", None)
             model_group = standard_logging_payload.get("model_group", None)
             api_base: Final = standard_logging_payload.get("api_base", None)
-            model_id = standard_logging_payload.get("model_id", None)
             exception: Final = request_kwargs.get("exception", None)
-
-            # Fallback: model_id from litellm_metadata.model_info
-            if model_id is None:
-                _model_info: Final = require_get(
-                    require_get(_litellm_params.get("litellm_metadata") or {}).get("model_info")
-                    or require_get(_litellm_params.get("metadata") or {}).get("model_info")
-                    or {}
-                )
-                model_id = _model_info.get("id")
+            model_id: Final = self._get_deployment_failure_model_id(
+                request_kwargs=request_kwargs,
+                standard_logging_payload=standard_logging_payload,
+            )
 
             # Fallback: model_group from litellm_metadata
             if model_group is None:
