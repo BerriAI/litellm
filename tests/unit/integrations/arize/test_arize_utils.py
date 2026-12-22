@@ -1747,8 +1747,9 @@ def test_arize_input_messages_drop_attachments_only_when_strip_base64_files_from
         ({"prompt_tokens": 0, "completion_tokens": 5}, 0, 5, 5),
         ({"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 25}, 7, 3, 25),
         ({"prompt_tokens": 0, "input_tokens": 9, "output_tokens": 1}, 0, 1, 1),
+        ({"input_tokens": 10, "output_tokens": 2, "cache_read_input_tokens": 30, "cache_creation_input_tokens": 5}, 10, 2, 47),
     ],
-    ids=["input_output_only", "zero_prompt", "reported_total_wins", "zero_beats_alias"],
+    ids=["input_output_only", "zero_prompt", "reported_total_wins", "zero_beats_alias", "anthropic_cache_tokens"],
 )
 def test_usage_outputs_keep_zero_counts_and_derive_a_total_the_provider_did_not_report(
     usage: Mapping[str, int], prompt: int, completion: int, total: int

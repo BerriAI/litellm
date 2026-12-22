@@ -34,7 +34,7 @@ from litellm.integrations.opentelemetry import LITELLM_PROXY_REQUEST_SPAN_NAME, 
 from litellm.integrations.otel.model.destination import OtelDestination
 from litellm.integrations.otel.plumbing.context import set_request_destinations
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.types.decisions import DecisionsResponse
+from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
 from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.rerank import RerankResponse
 from litellm.types.utils import Choices, Message, ModelResponse, StandardCallbackDynamicParams
@@ -1916,7 +1916,9 @@ def _exported_calls(
 
     def log() -> None:
         for litellm_params in calls:
-            own_copy: Final = {key: dict(value) if isinstance(value, dict) else value for key, value in litellm_params.items()}
+            own_copy: Final = {
+                key: dict(value) if isinstance(value, dict) else value for key, value in litellm_params.items()
+            }
             logger.log_success_event({**CHAT_KWARGS, "litellm_params": own_copy}, _chat_response("ok"), at, at)  # pyright: ignore[reportUnknownMemberType]  # the v1 logger hooks are untyped
 
     try:
@@ -2059,7 +2061,9 @@ def test_a_call_in_a_named_trace_derives_trace_input_and_output_unless_it_only_c
 def test_calls_are_logged_and_grouped_without_the_langfuse_sdk_installed() -> None:
     named: Final = {"metadata": {"trace_id": "order-1234"}}
     not_installed: Final = {name: None for name in sys.modules if name == "langfuse" or name.startswith("langfuse.")}
-    with patch.dict(sys.modules, {**not_installed, "langfuse": None, "litellm.integrations.langfuse.langfuse_sdk": None}):
+    with patch.dict(
+        sys.modules, {**not_installed, "langfuse": None, "litellm.integrations.langfuse.langfuse_sdk": None}
+    ):
         assert _trace_ids_of_calls(named, named) == (resolve_trace_id("order-1234"),) * 2
         assert len(set(_trace_ids_of_calls({}, {}))) == 2
 
@@ -2121,15 +2125,34 @@ def test_observation_input_messages_drop_attachments_only_when_strip_base64_file
     assert json.loads(str(span.attributes["langfuse.observation.input"])) == {"messages": exported_messages}
 
 
-_DECISION_ANSWERS: Final = {"is_allowed": {"type": "noul", "noul": 0.91}}
+_SYSTEMONE_ANSWERS: Final = {"is_allowed": {"type": "noul", "noul": 0.91}}
+_SYSTEMONE_DECISION: Final = DecisionsResponse.model_validate(
+    {"answers": _SYSTEMONE_ANSWERS, "usage": {"input_tokens": 12, "output_tokens": 0}}
+)
+_OPENAI_ANSWERS: Final = [{"type": "predicate", "name": "is_allowed", "probability": 0.91}]
+_OPENAI_DECISION: Final = OpenAIDecisionResponse.model_validate(
+    {
+        "model": "decision-model",
+        "answers": _OPENAI_ANSWERS,
+        "usage": {"input_tokens": 12, "output_tokens": 0, "total_tokens": 12},
+    }
+)
 
 
 @pytest.mark.parametrize(
-    ("capture_message_content", "exported_output"),
-    [("span_only", _DECISION_ANSWERS), ("span_and_event", _DECISION_ANSWERS), ("event_only", None), ("no_content", None)],
+    ("response", "answers"),
+    [(_SYSTEMONE_DECISION, _SYSTEMONE_ANSWERS), (_OPENAI_DECISION, _OPENAI_ANSWERS)],
+    ids=["systemone_format", "openai_format"],
+)
+@pytest.mark.parametrize(
+    ("capture_message_content", "answers_are_exported"),
+    [("span_only", True), ("span_and_event", True), ("event_only", False), ("no_content", False)],
 )
 def test_a_decisions_response_exports_its_token_counts_and_its_answers_only_when_span_content_is_captured(
-    capture_message_content: str, exported_output: Mapping[str, object] | None
+    response: DecisionsResponse | OpenAIDecisionResponse,
+    answers: object,
+    capture_message_content: str,
+    answers_are_exported: bool,
 ) -> None:
     provider: Final = TracerProvider()
     logger: Final = LangfuseOtelLogger(
@@ -2138,9 +2161,6 @@ def test_a_decisions_response_exports_its_token_counts_and_its_answers_only_when
         tracer_provider=provider,
     )
     span: Final = provider.get_tracer(__name__).start_span("litellm_request")
-    response: Final = DecisionsResponse.model_validate(
-        {"answers": _DECISION_ANSWERS, "usage": {"input_tokens": 12, "output_tokens": 0}}
-    )
 
     logger.set_attributes(span, {"call_type": "adecisions", "standard_logging_object": {"metadata": {}}}, response)
 
@@ -2151,4 +2171,4 @@ def test_a_decisions_response_exports_its_token_counts_and_its_answers_only_when
         attributes.get(SpanAttributes.LLM_TOKEN_COUNT_PROMPT),
         attributes.get(SpanAttributes.LLM_TOKEN_COUNT_COMPLETION),
         attributes.get(SpanAttributes.LLM_TOKEN_COUNT_TOTAL),
-    ) == (exported_output, 12, 0, 12)
+    ) == (answers if answers_are_exported else None, 12, 0, 12)

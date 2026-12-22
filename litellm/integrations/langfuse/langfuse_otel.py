@@ -41,7 +41,7 @@ from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls
 from litellm.secret_managers.main import str_to_bool
-from litellm.types.decisions import DecisionsResponse
+from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
 from litellm.types.integrations.langfuse_otel import (
     LangfuseSpanAttributes,
 )
@@ -403,11 +403,15 @@ class LangfuseOtelLogger(OpenTelemetry):
 
     @staticmethod
     def _observation_output(
-        response_obj: _Gettable | DecisionsResponse | None, *, capture_decision_answers: bool = False
+        response_obj: _Gettable | DecisionsResponse | OpenAIDecisionResponse | None,
+        *,
+        capture_decision_answers: bool = False,
     ) -> str | None:
-        if isinstance(response_obj, DecisionsResponse):
+        if isinstance(response_obj, (DecisionsResponse, OpenAIDecisionResponse)):
             if not capture_decision_answers or not response_obj.answers:
                 return None
+            if isinstance(response_obj, OpenAIDecisionResponse):
+                return safe_dumps([answer.model_dump() for answer in response_obj.answers])
             return safe_dumps({name: answer.model_dump() for name, answer in response_obj.answers.items()})
         if not response_obj or not hasattr(response_obj, "get"):
             return None

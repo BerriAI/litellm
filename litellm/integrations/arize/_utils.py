@@ -329,6 +329,11 @@ def _first_reported(usage: object, *keys: str) -> object:
     return next((value for value in (_safe_get(usage, key) for key in keys) if value is not None), None)
 
 
+def _anthropic_cache_tokens(usage: object) -> int:
+    counts: Final = (_safe_get(usage, key) for key in ("cache_read_input_tokens", "cache_creation_input_tokens"))
+    return sum(count for count in counts if isinstance(count, int))
+
+
 def _set_usage_outputs(span: "Span", response_obj: _SupportsGetWithDefault | None, span_attrs: type[SpanAttributes]):
     usage: Final = response_obj and response_obj.get("usage")
     if not usage:
@@ -340,7 +345,7 @@ def _set_usage_outputs(span: "Span", response_obj: _SupportsGetWithDefault | Non
     safe_set_attribute(
         span,
         span_attrs.LLM_TOKEN_COUNT_TOTAL,
-        prompt_tokens + completion_tokens
+        prompt_tokens + completion_tokens + _anthropic_cache_tokens(usage)
         if reported_total is None and isinstance(prompt_tokens, int) and isinstance(completion_tokens, int)
         else reported_total,
     )
