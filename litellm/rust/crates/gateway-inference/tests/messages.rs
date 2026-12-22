@@ -893,9 +893,9 @@ async fn a_call_waits_for_the_first_timeout_python_reads(
 const FIRST_EVENT: &str = "event: message_start\ndata: {}\n\n";
 
 /// A stream of `public/model`, whose deployment retries `num_retries` times and whose provider
-/// sends one event and then drops the connection, never to answer again.
-async fn broken_stream(num_retries: u32) -> axum::response::Response {
-    let base = support::truncating_upstream(FIRST_EVENT).await;
+/// sends `sent` and then drops the connection, never to answer again.
+async fn broken_stream(sent: &'static str, num_retries: u32) -> axum::response::Response {
+    let base = support::truncating_upstream(sent).await;
     let request = Request::post("/v1/messages")
         .header("content-type", "application/json")
         .body(Body::from(
@@ -914,17 +914,32 @@ async fn broken_stream(num_retries: u32) -> axum::response::Response {
     .unwrap()
 }
 
+#[rstest]
+#[case::between_frames(FIRST_EVENT, "")]
+#[case::between_crlf_frames("event: message_start\r\ndata: {}\r\n\r\n", "")]
+#[case::inside_a_line(
+    "event: message_start\ndata: {\"type\":\"mess",
+    "\nevent: ping\ndata: {\"type\": \"ping\"}\n\n"
+)]
+#[case::after_a_line(
+    "event: message_start\ndata: {}\n",
+    "event: ping\ndata: {\"type\": \"ping\"}\n\n"
+)]
 #[tokio::test]
-async fn a_stream_that_breaks_with_no_attempt_left_to_answer_ends_with_an_sse_error_frame() {
-    let response = broken_stream(0).await;
+async fn a_stream_that_breaks_with_no_attempt_left_to_answer_ends_with_an_sse_error_frame(
+    #[case] sent: &'static str,
+    #[case] seal: &str,
+) {
+    let response = broken_stream(sent, 0).await;
 
     assert_eq!(response.status(), 200);
     let body = to_bytes(response.into_body(), 4096).await.unwrap();
     let text = std::str::from_utf8(&body).unwrap();
     let frame = text
-        .strip_prefix(FIRST_EVENT)
+        .strip_prefix(sent)
+        .and_then(|rest| rest.strip_prefix(seal))
         .and_then(|rest| rest.strip_prefix("event: error\ndata: "))
-        .unwrap_or_else(|| panic!("the delivered event then one error frame, got {text:?}"));
+        .unwrap_or_else(|| panic!("the delivered bytes then one error frame, got {text:?}"));
     let error: serde_json::Value = serde_json::from_str(frame.trim_end()).unwrap();
     assert_eq!(error["type"], "error");
     assert_eq!(error["error"]["type"], "api_error");
@@ -932,7 +947,7 @@ async fn a_stream_that_breaks_with_no_attempt_left_to_answer_ends_with_an_sse_er
 
 #[tokio::test]
 async fn a_stream_that_breaks_before_content_and_is_not_answered_for_ends_on_an_error_answer() {
-    let response = broken_stream(1).await;
+    let response = broken_stream(FIRST_EVENT, 1).await;
 
     let routed: Vec<(&str, &str)> = [
         "x-litellm-model-group",
