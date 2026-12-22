@@ -2571,6 +2571,10 @@ def _complete_aiohttp_openai(
     )
 
 
+def _xinference_api_base(api_base: str | None) -> str:
+    return api_base or litellm.api_base or get_secret_str("XINFERENCE_API_BASE") or "http://127.0.0.1:9997/v1"
+
+
 def _openai_key_fallback(custom_llm_provider: str | None) -> str | None:
     if accepts_openai_key(custom_llm_provider):
         return litellm.openai_key or get_secret_str("OPENAI_API_KEY")
@@ -2579,21 +2583,6 @@ def _openai_key_fallback(custom_llm_provider: str | None) -> str | None:
     if custom_llm_provider == "xinference":
         return get_secret_str("XINFERENCE_API_KEY") or "stub-xinference-key"
     return None
-
-
-def _raise_if_no_embedding_key(
-    custom_llm_provider: str | None,
-    model: str,
-    api_key: str | None,
-    uses_openai_client: bool,
-    headers: Mapping[str, object] | None = None,
-) -> None:
-    if (
-        no_embedding_key_error := missing_openai_compatible_provider_key_error(
-            custom_llm_provider, model, api_key, uses_openai_client, headers
-        )
-    ) is not None:
-        raise no_embedding_key_error
 
 
 def _missing_provider_key_error(ctx: CompletionDispatchContext) -> AuthenticationError | None:
@@ -2674,9 +2663,7 @@ def _complete_custom_openai(
 
     # for deepinfra/perplexity/anyscale/groq/friendliai we check in get_llm_provider and pass in the api base from there
     api_base = (
-        api_base or litellm.api_base or get_secret_str("XINFERENCE_API_BASE") or "http://127.0.0.1:9997/v1"
-        if custom_llm_provider == "xinference"
-        else _resolve_openai_api_base(api_base)
+        _xinference_api_base(api_base) if custom_llm_provider == "xinference" else _resolve_openai_api_base(api_base)
     )
     if oauth_token is None and (missing_key_error := _missing_provider_key_error(ctx)) is not None:
         raise missing_key_error
@@ -6340,9 +6327,12 @@ def embedding(
             )
             # set API KEY
             api_key = api_key or litellm.api_key or _openai_key_fallback(custom_llm_provider)
-            _raise_if_no_embedding_key(
-                custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI), headers
-            )
+            if (
+                no_embedding_key_error := missing_openai_compatible_provider_key_error(
+                    custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI), headers
+                )
+            ) is not None:
+                raise no_embedding_key_error
 
             if headers:
                 optional_params["extra_headers"] = with_canonical_authorization(custom_llm_provider, headers)
@@ -6799,9 +6789,12 @@ def embedding(
             )
         elif custom_llm_provider == "mistral":
             api_key = api_key or litellm.api_key or get_secret_str("MISTRAL_API_KEY")
-            _raise_if_no_embedding_key(
-                custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
-            )
+            if (
+                no_mistral_key_error := missing_openai_compatible_provider_key_error(
+                    custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
+                )
+            ) is not None:
+                raise no_mistral_key_error
             response = openai_chat_completions.embedding(
                 model=model,
                 input=input,
@@ -6816,9 +6809,12 @@ def embedding(
             )
         elif custom_llm_provider == "fireworks_ai":
             api_key = api_key or litellm.api_key or get_secret_str("FIREWORKS_AI_API_KEY")
-            _raise_if_no_embedding_key(
-                custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
-            )
+            if (
+                no_fireworks_key_error := missing_openai_compatible_provider_key_error(
+                    custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
+                )
+            ) is not None:
+                raise no_fireworks_key_error
             response = openai_chat_completions.embedding(
                 model=model,
                 input=input,
@@ -6833,9 +6829,12 @@ def embedding(
             )
         elif custom_llm_provider == "nebius":
             api_key = api_key or litellm.api_key or get_secret_str("NEBIUS_API_KEY")
-            _raise_if_no_embedding_key(
-                custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
-            )
+            if (
+                no_nebius_key_error := missing_openai_compatible_provider_key_error(
+                    custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
+                )
+            ) is not None:
+                raise no_nebius_key_error
             api_base = api_base or litellm.api_base or get_secret_str("NEBIUS_API_BASE") or "api.studio.nebius.ai/v1"
 
             response = openai_chat_completions.embedding(
@@ -6852,9 +6851,12 @@ def embedding(
             )
         elif custom_llm_provider == "wandb":
             api_key = api_key or litellm.api_key or get_secret_str("WANDB_API_KEY")
-            _raise_if_no_embedding_key(
-                custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
-            )
+            if (
+                no_wandb_key_error := missing_openai_compatible_provider_key_error(
+                    custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
+                )
+            ) is not None:
+                raise no_wandb_key_error
             api_base = (
                 api_base or litellm.api_base or get_secret_str("WANDB_API_BASE") or "https://api.inference.wandb.ai/v1"
             )
@@ -6934,9 +6936,7 @@ def embedding(
             api_key = (
                 api_key or litellm.api_key or get_secret_str("XINFERENCE_API_KEY") or "stub-xinference-key"
             )  # xinference does not need an api key, pass a stub key if user did not set one
-            api_base = (
-                api_base or litellm.api_base or get_secret_str("XINFERENCE_API_BASE") or "http://127.0.0.1:9997/v1"
-            )
+            api_base = _xinference_api_base(api_base)
             response = openai_chat_completions.embedding(
                 model=model,
                 input=input,
@@ -6982,9 +6982,12 @@ def embedding(
                 )
                 or get_azure_ai_entra_token(litellm_params=litellm_params_dict)
             )
-            _raise_if_no_embedding_key(
-                custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
-            )
+            if (
+                no_azure_ai_key_error := missing_openai_compatible_provider_key_error(
+                    custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
+                )
+            ) is not None:
+                raise no_azure_ai_key_error
 
             ## EMBEDDING CALL
             response = azure_ai_embedding.embedding(
@@ -8024,7 +8027,9 @@ def transcription(
         ) is not None:
             raise missing_key_error
         api_base = (
-            api_base
+            _xinference_api_base(api_base)
+            if custom_llm_provider == "xinference"
+            else api_base
             or litellm.api_base
             or get_secret("OPENAI_BASE_URL")
             or get_secret("OPENAI_API_BASE")
@@ -8348,7 +8353,9 @@ def speech(
                 llm_provider=custom_llm_provider,
             )
         api_base = (
-            api_base  # for deepinfra/perplexity/anyscale/groq/friendliai we check in get_llm_provider and pass in the api base from there
+            _xinference_api_base(api_base)
+            if custom_llm_provider == "xinference"
+            else api_base  # for deepinfra/perplexity/anyscale/groq/friendliai we check in get_llm_provider and pass in the api base from there
             or litellm.api_base
             or get_secret("OPENAI_BASE_URL")
             or get_secret("OPENAI_API_BASE")

@@ -17681,10 +17681,22 @@ _NON_CHAT_PROVIDERS: Final = {
 }
 
 
+def _endpoint_provider_pairs() -> Iterator[tuple[str, str]]:
+    for endpoint, providers in _NON_CHAT_PROVIDERS.items():
+        yield from ((endpoint, provider) for provider in providers)
+
+
+def _endpoint_route_authorizations() -> Iterator[tuple[str, str, str]]:
+    for endpoint in _NON_CHAT_PROVIDERS:
+        yield (endpoint, "openai", "Bearer openai-only-value")
+        yield (endpoint, "litellm_proxy", "Bearer openai-only-value")
+        yield (endpoint, "xinference", "Bearer stub-xinference-key")
+
+
 @pytest.mark.parametrize("openai_key_source", ["env", "global"])
 @pytest.mark.parametrize(
     ("endpoint", "provider"),
-    [(endpoint, provider) for endpoint, providers in _NON_CHAT_PROVIDERS.items() for provider in providers],
+    list(_endpoint_provider_pairs()),
 )
 def test_provider_without_its_own_key_never_receives_the_openai_key_outside_chat(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, endpoint: str, provider: str, openai_key_source: str
@@ -17705,15 +17717,7 @@ def test_provider_without_its_own_key_never_receives_the_openai_key_outside_chat
 
 @pytest.mark.parametrize(
     ("endpoint", "provider", "sent_authorization"),
-    [
-        (endpoint, provider, sent_authorization)
-        for endpoint in _NON_CHAT_CALLS
-        for provider, sent_authorization in (
-            ("openai", "Bearer openai-only-value"),
-            ("litellm_proxy", "Bearer openai-only-value"),
-            ("xinference", "Bearer stub-xinference-key"),
-        )
-    ],
+    list(_endpoint_route_authorizations()),
 )
 def test_openai_routes_keep_the_openai_key_and_xinference_keeps_its_stub_outside_chat(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, endpoint: str, provider: str, sent_authorization: str
@@ -17725,6 +17729,33 @@ def test_openai_routes_keep_the_openai_key_and_xinference_keeps_its_stub_outside
     _NON_CHAT_CALLS[endpoint](f"{provider}/some-model")
 
     assert [call.request.headers.get_list("authorization") for call in route.calls] == [[sent_authorization]]
+
+
+@pytest.mark.parametrize(
+    "call_xinference",
+    [
+        lambda: litellm.embedding(model="xinference/some-model", input=["ping"]),
+        lambda: litellm.speech(model="xinference/some-model", input="ping", voice="alloy"),
+        lambda: litellm.transcription(
+            model="xinference/some-model", file=("tone.wav", b"RIFF\x00\x00\x00\x00WAVE", "audio/wav")
+        ),
+    ],
+    ids=["embedding", "speech", "transcription"],
+)
+def test_xinference_key_only_goes_to_the_xinference_base_outside_chat(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, call_xinference: Callable[[], object], request
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    monkeypatch.setenv("XINFERENCE_API_KEY", "xinference-only-value")
+    monkeypatch.setenv("XINFERENCE_API_BASE", "https://xinference.internal/v1")
+    route: Final = respx_mock.route().mock(return_value=_NON_CHAT_RESPONSES[request.node.callspec.id])
+
+    call_xinference()
+
+    assert [(call.request.url.host, call.request.headers.get_list("authorization")) for call in route.calls] == [
+        ("xinference.internal", ["Bearer xinference-only-value"])
+    ]
 
 
 @pytest.mark.parametrize("endpoint", ["embedding", "speech", "transcription"])

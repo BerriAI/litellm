@@ -1076,6 +1076,26 @@ def test_image_generation_keeps_the_openai_key_on_openai_routes(
     assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer openai-only-value"]]
 
 
+@pytest.mark.parametrize(
+    ("xinference_key", "sent_authorization"),
+    [(None, "Bearer stub-xinference-key"), ("xinference-only-value", "Bearer xinference-only-value")],
+)
+def test_image_generation_sends_the_xinference_key_or_stub_only_to_the_xinference_base(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, xinference_key: str | None, sent_authorization: str
+) -> None:
+    _only_the_openai_key_is_configured(monkeypatch)
+    monkeypatch.setenv("XINFERENCE_API_BASE", "https://xinference.internal/v1")
+    if xinference_key is not None:
+        monkeypatch.setenv("XINFERENCE_API_KEY", xinference_key)
+    route: Final = respx_mock.route().mock(return_value=httpx.Response(200, json=_IMAGE_BODY))
+
+    litellm.image_generation(model="xinference/some-model", prompt="ping")
+
+    assert [(call.request.url.host, call.request.headers.get_list("authorization")) for call in route.calls] == [
+        ("xinference.internal", [sent_authorization])
+    ]
+
+
 @pytest.mark.parametrize("header_name", ["Authorization", "authorization"])
 def test_image_generation_sends_only_the_caller_authorization_header_to_another_provider(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, header_name: str

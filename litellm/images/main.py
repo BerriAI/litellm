@@ -51,6 +51,7 @@ from litellm.llms.black_forest_labs.image_edit.handler import bfl_image_edit
 from litellm.llms.black_forest_labs.image_generation.handler import bfl_image_generation
 from litellm.llms.openai.workload_identity import resolve_openai_workload_identity_config
 from litellm.llms.openai_like.common_utils import (
+    accepts_openai_key,
     missing_json_provider_key_error,
     missing_openai_compatible_provider_key_error,
     with_canonical_authorization,
@@ -95,6 +96,14 @@ _ASYNC_IMAGE_HANDLER_PROVIDERS: Final = frozenset({LlmProviders.REPLICATE.value,
 _UNSET_IMAGE_GENERATION_TIMEOUT: Final = 600.0
 _TimeoutT = TypeVar("_TimeoutT")
 _UnsetT = TypeVar("_UnsetT")
+
+
+def _own_key_fallback(custom_llm_provider: str | None) -> str | None:
+    if accepts_openai_key(custom_llm_provider):
+        return None
+    if custom_llm_provider == "xinference":
+        return litellm.api_key or get_secret_str("XINFERENCE_API_KEY") or "stub-xinference-key"
+    return litellm.api_key
 
 
 def _seconds_or(timeout: _TimeoutT | str, unset: _UnsetT) -> _TimeoutT | float | _UnsetT:
@@ -682,13 +691,14 @@ def image_generation(
                 )
             ) is not None:
                 raise missing_key_error
+            image_api_key: Final = api_key or dynamic_api_key or _own_key_fallback(custom_llm_provider)
             if (
                 chatgpt_params is None
                 and (
                     no_image_key_error := missing_openai_compatible_provider_key_error(
                         custom_llm_provider,
                         model,
-                        api_key or dynamic_api_key or litellm.api_key,
+                        image_api_key,
                         isinstance(client, openai.OpenAI | openai.AsyncOpenAI),
                         _OBJECT_DICT_ADAPTER.validate_python(headers),
                         _OPTIONAL_OBJECT_DICT_ADAPTER.validate_python(extra_headers),
@@ -708,8 +718,12 @@ def image_generation(
                 model=model,
                 prompt=prompt,
                 timeout=timeout_limit,
-                api_key=api_key or dynamic_api_key,
-                api_base=api_base,
+                api_key=image_api_key,
+                api_base=(
+                    api_base or litellm.api_base or get_secret_str("XINFERENCE_API_BASE") or "http://127.0.0.1:9997/v1"
+                    if custom_llm_provider == "xinference"
+                    else api_base
+                ),
                 logging_obj=litellm_logging_obj,
                 optional_params=(
                     optional_params if sdk_max_retries is None else {**optional_params, "max_retries": sdk_max_retries}
