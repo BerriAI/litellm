@@ -99,8 +99,8 @@ DEFAULT_ADVISORY_MESSAGE: Final = (
 _guardrail_self_recorded: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
     "litellm_guardrail_self_recorded", default=False
 )
-_logged_call_scanner: Final[contextvars.ContextVar["CustomGuardrail | None"]] = contextvars.ContextVar(
-    "litellm_guardrail_logged_call_scanner", default=None
+_scanning_logged_call: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
+    "litellm_guardrail_scanning_logged_call", default=False
 )
 
 ScannedTextScope: TypeAlias = Literal["texts", "tool_calls"]
@@ -1326,13 +1326,13 @@ class CustomGuardrail(CustomLogger):
             if isinstance(response, ModelResponse)
             else translation
         )
-        scanning: Final = _logged_call_scanner.set(self)
+        scanning: Final = _scanning_logged_call.set(True)
         try:
             await self._scan_logged_call(kwargs, response, translation, output_translation, scratch_metadata)
         except Exception as e:
             verbose_logger.warning("Guardrail %s: logging_only scan raised: %s", self.guardrail_name, e)
         finally:
-            _logged_call_scanner.reset(scanning)
+            _scanning_logged_call.reset(scanning)
         recorded: Final = scratch_metadata.get("standard_logging_guardrail_information")
         standard_logging_object: Final = kwargs.get("standard_logging_object")
         if not recorded or not isinstance(standard_logging_object, dict):
@@ -1684,7 +1684,7 @@ class CustomGuardrail(CustomLogger):
 
         event_that_ran: Final = (
             GuardrailEventHooks.logging_only
-            if isinstance(self.event_hook, Mode) and _logged_call_scanner.get() is self
+            if isinstance(self.event_hook, Mode) and _scanning_logged_call.get()
             else event_type
         )
         # Use event_type if provided, otherwise fall back to self.event_hook
