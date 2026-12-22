@@ -1,5 +1,7 @@
 //! The one Decisions model both request formats read into and every provider writes from
 
+use std::collections::BTreeSet;
+
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
 
@@ -95,6 +97,8 @@ pub struct DecisionsIRRequest {
     pub audio: Vec<DecisionsMedia>,
     pub videos: Vec<DecisionsMedia>,
     pub drop_params: bool,
+    /// Where among the caller's images, counted from 1, `drop_params` left one out
+    pub dropped_image_positions: BTreeSet<usize>,
     pub provider_fields: Map<String, Value>,
 }
 
@@ -119,6 +123,13 @@ pub struct DecisionsIRChoiceAnswer {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct DecisionsIRMultiChoiceAnswer {
+    pub choices: Vec<OpenAIChoiceValue>,
+    pub probabilities: Vec<DecisionsIRChoiceProbability>,
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct DecisionsIRScoreProbability {
     pub value: i64,
     pub label: DecisionsJson,
@@ -135,8 +146,10 @@ pub struct DecisionsIRScoreAnswer {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecisionsIRBoxAnswer {
-    pub region: DecisionsBox,
+    /// None when the provider found no such object in the image
+    pub region: Option<DecisionsBox>,
     pub confidence: Option<f64>,
+    pub found: Option<f64>,
     pub extra: Map<String, Value>,
 }
 
@@ -144,6 +157,7 @@ pub struct DecisionsIRBoxAnswer {
 pub enum DecisionsIRAnswer {
     Predicate(DecisionsIRPredicateAnswer),
     Choice(DecisionsIRChoiceAnswer),
+    MultiChoice(DecisionsIRMultiChoiceAnswer),
     Score(DecisionsIRScoreAnswer),
     Box(DecisionsIRBoxAnswer),
     Refusal,

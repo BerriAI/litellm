@@ -18,6 +18,7 @@ pub struct DecisionsBase64Media {
 }
 
 #[macro_rules_attribute::apply(crate::wire_type)]
+#[derive(Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum DecisionsAssetFormat {
     Png,
@@ -25,8 +26,9 @@ pub enum DecisionsAssetFormat {
     Jpeg,
 }
 
-/// A TypeSafe image keyed by the reference the state names it by
+/// An image keyed by the reference the state names it by
 #[macro_rules_attribute::apply(crate::wire_type)]
+#[derive(Eq, Hash)]
 #[serde(deny_unknown_fields)]
 pub struct DecisionsAsset {
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
@@ -36,6 +38,7 @@ pub struct DecisionsAsset {
 }
 
 #[macro_rules_attribute::apply(crate::wire_type)]
+#[derive(Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum DecisionsAssetKind {
     Image,

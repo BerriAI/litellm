@@ -1,5 +1,5 @@
 use indexmap::IndexMap;
-use serde::Deserialize;
+use serde::{Deserialize, de::Error as _};
 use serde_json::{Map, Value};
 
 use super::{
@@ -115,6 +115,16 @@ pub struct ChoiceAnswer {
     pub extra: Map<String, Value>,
 }
 
+/// The answer to a choice question asked with `multiple`, which names every choice picked
+#[macro_rules_attribute::apply(crate::wire_type)]
+pub struct MultiChoiceAnswer {
+    pub multiple: bool,
+    pub choices: Vec<String>,
+    pub probabilities: IndexMap<String, f64>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
 #[macro_rules_attribute::apply(crate::wire_type)]
 pub struct ScoreAnswer {
     pub score: f64,
@@ -129,11 +139,19 @@ pub struct ScoreAnswer {
 
 #[macro_rules_attribute::apply(crate::wire_type)]
 pub struct BoxAnswer {
-    #[serde(rename = "box")]
-    pub region: DecisionsBox,
-    /// Required, though it may be null, as in Python's `BoxAnswer`
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub confidence: Option<f64>,
+    /// Null when the model finds no such object in the image
+    #[serde(rename = "box", deserialize_with = "Option::deserialize")]
+    pub region: Option<DecisionsBox>,
+    /// The key may be missing only beside a null box
+    #[serde(
+        default,
+        deserialize_with = "serde_with::rust::double_option::deserialize",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub confidence: Option<Option<f64>>,
+    /// How likely the object is in the image at all
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found: Option<f64>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -142,9 +160,45 @@ pub struct BoxAnswer {
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum SystemOneAnswer {
     Noul(NoulAnswer),
-    Choice(ChoiceAnswer),
+    #[serde(deserialize_with = "choice_answer")]
+    Choice(SingleOrMultiChoiceAnswer),
     Score(ScoreAnswer),
+    #[serde(deserialize_with = "box_answer")]
     Box(BoxAnswer),
+}
+
+#[macro_rules_attribute::apply(crate::wire_type)]
+#[serde(untagged)]
+pub enum SingleOrMultiChoiceAnswer {
+    Multiple(MultiChoiceAnswer),
+    Single(ChoiceAnswer),
+}
+
+fn choice_answer<'de, D>(deserializer: D) -> Result<SingleOrMultiChoiceAnswer, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let answer = Value::deserialize(deserializer)?;
+    match answer.get("multiple") {
+        Some(Value::Bool(true)) => {
+            serde_json::from_value(answer).map(SingleOrMultiChoiceAnswer::Multiple)
+        }
+        _ => serde_json::from_value(answer).map(SingleOrMultiChoiceAnswer::Single),
+    }
+    .map_err(D::Error::custom)
+}
+
+fn box_answer<'de, D>(deserializer: D) -> Result<BoxAnswer, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let answer = BoxAnswer::deserialize(deserializer)?;
+    if answer.region.is_some() && answer.confidence.is_none() {
+        return Err(D::Error::custom(
+            "a box answer with a box needs a confidence",
+        ));
+    }
+    Ok(answer)
 }
 
 /// A legend given as a list of labels, as Python's `_normalize_answer` reads it: a map keyed by
@@ -341,12 +395,24 @@ mod tests {
     }
 
     #[rstest]
-    #[case::missing(json!({"type": "box", "box": {"top": 0, "bottom": 1, "left": 0, "right": 1}}), false)]
-    #[case::null(json!({"type": "box", "box": {"top": 0, "bottom": 1, "left": 0, "right": 1}, "confidence": null}), true)]
-    fn a_box_answer_needs_its_confidence_key(#[case] answer: Value, #[case] reads: bool) {
-        assert_eq!(
-            serde_json::from_value::<SystemOneAnswer>(answer).is_ok(),
-            reads
-        );
+    #[case::null_confidence(json!({"type": "box", "box": {"top": 0.0, "bottom": 1.0, "left": 0.0, "right": 1.0}, "confidence": null}))]
+    #[case::found(json!({"type": "box", "box": {"top": 0.0, "bottom": 1.0, "left": 0.0, "right": 1.0}, "confidence": 0.5, "found": 0.9}))]
+    #[case::nothing_found(json!({"type": "box", "box": null, "found": 0.03}))]
+    #[case::one_choice(json!({"type": "choice", "choice": "a", "confidence": 0.5, "probabilities": {"a": 1.0}, "multiple": false}))]
+    #[case::many_choices(json!({"type": "choice", "multiple": true, "choices": ["a", "b"], "probabilities": {"a": 0.8, "b": 0.6}, "note": "x"}))]
+    #[case::no_choice(json!({"type": "choice", "multiple": true, "choices": [], "probabilities": {}}))]
+    fn an_answer_reads_and_writes_back_unchanged(#[case] answer: Value) {
+        let read: SystemOneAnswer = serde_json::from_value(answer.clone()).unwrap();
+
+        assert_eq!(serde_json::to_value(read).unwrap(), answer);
+    }
+
+    #[rstest]
+    #[case::box_without_confidence(json!({"type": "box", "box": {"top": 0, "bottom": 1, "left": 0, "right": 1}}))]
+    #[case::no_box_key(json!({"type": "box", "found": 0.9}))]
+    #[case::multiple_without_choices(json!({"type": "choice", "multiple": true, "choice": "a", "confidence": 0.5, "probabilities": {}}))]
+    #[case::multiple_as_text(json!({"type": "choice", "multiple": "true", "choices": ["a"], "probabilities": {}}))]
+    fn an_answer_python_refuses_is_refused(#[case] answer: Value) {
+        assert!(serde_json::from_value::<SystemOneAnswer>(answer).is_err());
     }
 }
