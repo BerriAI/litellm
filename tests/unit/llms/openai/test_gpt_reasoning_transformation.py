@@ -214,6 +214,13 @@ def test_gpt5_name_without_a_cost_map_row_still_rejects_tool_choice_off_the_open
         _forced_tool_call_params("gpt-5.9-preview", custom_llm_provider)
 
 
+def test_gpt5_name_whose_row_does_not_declare_tool_choice_still_rejects_it(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delitem(litellm.model_cost, "openai/gpt-5.9-preview", raising=False)
+    monkeypatch.setitem(litellm.model_cost, "gpt-5.9-preview", {"litellm_provider": "openai", "mode": "chat"})
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match="tool_choice"):
+        _forced_tool_call_params("gpt-5.9-preview")
+
+
 def test_gpt5_name_whose_row_disables_tool_choice_rejects_it(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setitem(
         litellm.model_cost,
