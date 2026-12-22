@@ -748,7 +748,7 @@ async def get_per_user_analytics(
             ut.spend
         FROM user_totals ut
         LEFT JOIN "LiteLLM_UserTable" u ON u.user_id = ut.user_id
-        LEFT JOIN top_tag tt ON tt.user_id = ut.user_id
+        JOIN top_tag tt ON tt.user_id = ut.user_id
         """
 
         db_response: Final = _PER_USER_ROWS.validate_python(await _query_raw(prisma_client, sql_query, *params))

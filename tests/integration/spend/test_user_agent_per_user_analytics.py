@@ -1,6 +1,7 @@
 from hashlib import sha256
 from typing import Final
 
+import httpx
 import pytest
 
 from tests.integration._support.client import Gateway, Scenario, eventually
@@ -66,3 +67,35 @@ def test_per_user_analytics_counts_a_request_with_two_user_agent_tags_once(
     )
     assert one_tag.status_code == 200, one_tag.text
     assert [row for row in one_tag.json()["results"] if row["user_id"] == user_id] == [expected], one_tag.text
+
+
+def test_per_user_analytics_lists_only_users_with_user_agent_activity(
+    gateway: Gateway,
+    scenario: Scenario,
+) -> None:
+    model: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.002)
+    user_id: Final = scenario.user(user_email="no-user-agent@example.com")
+    key: Final = scenario.key(user_id=user_id)
+    response: Final = gateway.client.send(
+        httpx.Request(
+            "POST",
+            gateway.client.base_url.join("/v1/chat/completions"),
+            json={"model": model, "messages": [{"role": "user", "content": "no user agent"}]},
+            headers={"Authorization": f"Bearer {key}"},
+        )
+    )
+    assert response.status_code == 200, response.text
+    eventually(
+        lambda: gateway.rows(USER_ROLLUP, (user_id,)),
+        lambda rollup: rollup == [{"requests": 1}],
+        seconds=70,
+    )
+    assert gateway.rows(TAG_ROLLUP, (sha256(key.encode()).hexdigest(),)) == []
+
+    unfiltered: Final = gateway.request(
+        "GET",
+        "/tag/user-agent/per-user-analytics",
+        params={"page_size": "1000"},
+    )
+    assert unfiltered.status_code == 200, unfiltered.text
+    assert [row for row in unfiltered.json()["results"] if row["user_id"] == user_id] == [], unfiltered.text
