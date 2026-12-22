@@ -17,6 +17,7 @@ unlike 5.5 they cannot turn a disabled thinking request into between-tools think
 
 import json
 import os
+from typing import Final
 
 import pytest
 
@@ -97,10 +98,12 @@ def test_sonnet_5_5_thinking_profile(local_model_cost_map, model, provider):
         ("claude-sonnet-5-6", None),
     ],
 )
-def test_vertex_sonnet_disabled_thinking_follows_between_tools_support(local_model_cost_map, model, expected):
+def test_vertex_sonnet_disabled_thinking_follows_between_tools_support(
+    local_model_cost_map: None, model: str, expected: dict[str, str] | None
+) -> None:
     from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.transformation import VertexAIAnthropicConfig
 
-    request = VertexAIAnthropicConfig().transform_request(
+    request: Final = VertexAIAnthropicConfig().transform_request(
         model=model,
         messages=[{"role": "user", "content": "hi"}],
         optional_params={"max_tokens": 64, "thinking": {"type": "disabled"}, "is_vertex_request": True},
