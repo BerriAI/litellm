@@ -16,7 +16,7 @@ import litellm
 from litellm import verbose_logger
 from litellm._uuid import uuid
 from litellm.constants import OPENAI_STOCK_REALTIME_VOICES
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.model_cost_table import published
 from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts_for_map_key
@@ -326,6 +326,23 @@ def _starts_user_speech(frame: Mapping[str, object]) -> bool:
 def _carries_model_output(frame: Mapping[str, object]) -> bool:
     server_content: Final = as_str_mapping(frame.get("serverContent")) or {}
     return "toolCall" in frame or "modelTurn" in server_content or "outputTranscription" in server_content
+
+
+def _without_thought_parts(frame: object) -> object:
+    message: Final = as_str_mapping(frame) or {}
+    server_content: Final = as_str_mapping(message.get("serverContent")) or {}
+    model_turn: Final = as_str_mapping(server_content.get("modelTurn")) or {}
+    parts: Final = as_object_list(model_turn.get("parts")) or []
+    answer_parts: Final = [part for part in parts if not (as_str_mapping(part) or {}).get("thought")]
+    if len(answer_parts) == len(parts):
+        return frame
+    return {
+        **message,
+        "serverContent": {
+            **{key: value for key, value in server_content.items() if key != "modelTurn"},
+            **({"modelTurn": {**model_turn, "parts": answer_parts}} if answer_parts else {}),
+        },
+    }
 
 
 def _summed_usage_metadata(first: Mapping[str, object], second: Mapping[str, object]) -> Mapping[str, object]:
@@ -2070,8 +2087,8 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         """
         self._discarding_cancelled_turn = self._discarding_cancelled_turn and not self._is_translation_live_model(model)
         try:
-            json_message: Final = json.loads(
-                self._without_cancelled_turn_output(message) if self._discarding_cancelled_turn else message
+            json_message: Final = _without_thought_parts(
+                json.loads(self._without_cancelled_turn_output(message) if self._discarding_cancelled_turn else message)
             )
         except json.JSONDecodeError:
             if isinstance(message, bytes):

@@ -3815,3 +3815,39 @@ def test_text_conversation_item_on_a_live_translate_model_is_refused() -> None:
         GeminiRealtimeConfig().transform_realtime_request(
             item_create, _LIVE_TRANSLATE_MODEL, session_configuration_request=None
         )
+
+
+@pytest.mark.parametrize(
+    "thinking_frames",
+    [
+        [{"serverContent": {"modelTurn": {"parts": [{"text": "**Planning the reply**", "thought": True}]}}}],
+        [
+            {
+                "serverContent": {
+                    "modelTurn": {
+                        "parts": [
+                            {"text": "**Planning the reply**", "thought": True},
+                            {"inlineData": {"mimeType": "audio/pcm", "data": "QUJD"}},
+                        ]
+                    }
+                }
+            }
+        ],
+    ],
+    ids=["thought_in_its_own_frame", "thought_beside_the_audio"],
+)
+def test_gemini_thoughts_stay_out_of_the_spoken_answer(thinking_frames: list[Mapping[str, object]]) -> None:
+    frames: Final = (
+        *thinking_frames,
+        _AUDIO_MODEL_TURN,
+        {"serverContent": {"generationComplete": True}},
+        {"serverContent": {"turnComplete": True}},
+    )
+
+    events: Final = [event for batch in _events_per_frame(GeminiRealtimeConfig(), frames) for event in batch]
+
+    assert "Planning" not in json.dumps(events)
+    assert {event["part"]["type"] for event in events if event["type"] == "response.content_part.added"} == {"audio"}
+    assert {event["delta"] for event in events if event["type"].endswith(".delta")} == {"QUJD"}
+    assert [event["type"] for event in events].count("response.output_audio.done") == 1
+    assert events[-1]["type"] == "response.done"
