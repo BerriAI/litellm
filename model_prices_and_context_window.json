@@ -155070,5 +155070,17 @@
         "supports_tool_choice": true,
         "supports_video_input": true,
         "supports_vision": true
+    },
+    "scalix/scalix-auto/free": {
+        "input_cost_per_token": 0.0,
+        "output_cost_per_token": 0.0,
+        "litellm_provider": "scalix",
+        "max_input_tokens": 128000,
+        "max_output_tokens": 8192,
+        "max_tokens": 8192,
+        "mode": "chat",
+        "source": "https://scalix.world/pricing",
+        "supports_function_calling": true,
+        "supports_tool_choice": true
     }
 }
