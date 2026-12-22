@@ -18,7 +18,6 @@ from openai.types.chat import ChatCompletionChunk
 import litellm
 from litellm._uuid import uuid
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.exceptions import MidStreamFallbackError
 from litellm.constants import NON_LLM_CONNECTION_TIMEOUT, RESPONSE_FORMAT_TOOL_NAME
 from litellm.litellm_core_utils.prompt_templates import image_handling
 from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
@@ -5225,9 +5224,10 @@ async def test_streamed_usage_is_the_last_message_delta_usage_however_the_stream
 
 
 @pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("include_usage", [False, True])
 @pytest.mark.asyncio
-async def test_a_read_timeout_after_a_usage_update_with_no_stop_reason_fails_the_stream(
-    is_async: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+async def test_a_read_timeout_after_a_usage_update_with_no_stop_reason_ends_the_stream_with_that_usage(
+    is_async: bool, include_usage: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     respx_mock.post("https://api.anthropic.com/v1/messages").mock(
@@ -5261,15 +5261,19 @@ async def test_a_read_timeout_after_a_usage_update_with_no_stop_reason_fails_the
         "messages": [{"role": "user", "content": "count these input tokens please"}],
         "stream": True,
         "num_retries": 0,
+        **({"stream_options": {"include_usage": True}} if include_usage else {}),
     }
 
-    async def read_stream() -> list[object]:
-        if is_async:
-            return [chunk async for chunk in await litellm.acompletion(**request)]
-        return list(litellm.completion(**request))
+    recorder: Final = _UsageRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    if is_async:
+        chunks = [chunk async for chunk in await litellm.acompletion(**request)]
+    else:
+        chunks = list(litellm.completion(**request))
 
-    with pytest.raises(MidStreamFallbackError):
-        await read_stream()
+    assert [chunk.choices[0].finish_reason for chunk in chunks if chunk.choices][-1] == "stop"
+    assert await asyncio.to_thread(recorder.logged.wait, 10)
+    assert recorder.logged_tokens == (1234, 10)
 
 
 _STRICT_TOOL_REPLY: Final = {

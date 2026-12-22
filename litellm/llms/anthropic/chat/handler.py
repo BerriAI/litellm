@@ -931,7 +931,7 @@ class ModelResponseIterator:
         self._json_buffer = JSONFragmentAccumulator()
         self.chunk_type: Literal["valid_json", "accumulated_json"] = "valid_json"
         self._received_message_stop: bool = False
-        self._received_stop_reason: bool = False
+        self._sent_finish_reason: bool = False
 
         # Track current content block type to avoid emitting tool calls for non-tool blocks
         # See: https://github.com/BerriAI/litellm/issues/17254
@@ -1638,7 +1638,7 @@ class ModelResponseIterator:
             Tuple of (finish_reason, usage, container)
         """
         message_delta: Final = MessageBlockDelta(**chunk)
-        self._received_stop_reason = self._received_stop_reason or bool(message_delta["delta"].get("stop_reason"))
+        self._sent_finish_reason = True
         provider_finish_reason: Final = map_finish_reason(
             finish_reason=message_delta["delta"].get("stop_reason", "stop") or "stop"
         )
@@ -1750,7 +1750,7 @@ class ModelResponseIterator:
         try:
             return self._parse_sse_data(str_line)
         except AnthropicError:
-            if not self._received_stop_reason:
+            if not self._sent_finish_reason:
                 raise
             self._received_message_stop = True
             return None
@@ -1764,7 +1764,7 @@ class ModelResponseIterator:
                     raise StopIteration
                 line = self.response_iterator.__next__()
             except (StopIteration, httpx.TransportError) as e:
-                if isinstance(e, httpx.TransportError) and not self._received_stop_reason:
+                if isinstance(e, httpx.TransportError) and not self._sent_finish_reason:
                     raise
                 self._received_message_stop = True
                 last_chunk = self._chunk_at_stream_end()
@@ -1790,7 +1790,7 @@ class ModelResponseIterator:
                     raise StopAsyncIteration
                 line = await self.async_response_iterator.__anext__()
             except (StopAsyncIteration, httpx.TransportError) as e:
-                if isinstance(e, httpx.TransportError) and not self._received_stop_reason:
+                if isinstance(e, httpx.TransportError) and not self._sent_finish_reason:
                     raise
                 self._received_message_stop = True
                 last_chunk = self._chunk_at_stream_end()
