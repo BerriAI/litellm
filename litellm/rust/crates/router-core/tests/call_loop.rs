@@ -480,6 +480,7 @@ fn seeded_router(
     let dynamic: RouterDynamicConfig = serde_json::from_value(dynamic).unwrap();
     let router = Router::builder(config, dynamic)
         .randomness(Arc::new(SeededRandomness::new(seed)))
+        .clock(Arc::new(StoppedClock(utc_hour(10))))
         .build()
         .unwrap();
     Hosted { router, host }
@@ -1681,7 +1682,7 @@ async fn a_reported_success_keeps_the_filled_wildcard_model() {
         ..SuccessReport::default()
     };
     router.report_success("w1", 7.0, 0.0, report).await.unwrap();
-    let minute = current_minute(std::time::SystemTime::now());
+    let minute = current_minute(std::time::UNIX_EPOCH + Duration::from_secs(utc_hour(10)));
     let tokens = |model: &str| {
         host.cache
             .usage_counts(&UsageWindow {
@@ -2424,10 +2425,7 @@ async fn an_order_chain_ending_on_an_unhealthy_tier_raises_by_whether_the_check_
         untagged_ids: &["p2", "pb"],
         ..ScriptedHost::failing("primary", vec![failure(FailureKind::Authentication, 401)])
     });
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs_f64();
+    let now = utc_hour(10) as f64;
     host.cache.inner.set_health_states(HashMap::from([(
         unhealthy_id.to_owned(),
         HealthState {
@@ -6318,10 +6316,7 @@ async fn a_chat_call_keeps_an_unhealthy_azure_chat_deployment_as_it_would_alone(
     )
     .unwrap();
     let host = Arc::new(ScriptedHost::default());
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs_f64();
+    let now = utc_hour(10) as f64;
     host.cache.inner.set_health_states(HashMap::from([
         (
             "c1".to_owned(),
@@ -6364,10 +6359,7 @@ async fn health_check_routing_falls_back_to_the_unhealthy_deployments_beside_a_p
     }))
     .unwrap();
     let host = Arc::new(ScriptedHost::default());
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs_f64();
+    let now = utc_hour(10) as f64;
     let active = HealthState {
         is_healthy: false,
         timestamp: now,
