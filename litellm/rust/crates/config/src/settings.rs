@@ -473,7 +473,14 @@ pub struct LiteLlmSettings {
     pub anthropic_beta_headers_url: Option<SecretValue>,
     pub autorouter_presets_url: Option<SecretValue>,
     pub request_timeout: Option<Spelled<f64>>,
-    pub num_retries: Option<u64>,
+    /// Python's router takes each of these where `router_settings` leaves it out.
+    pub num_retries: Option<Lenient<u32>>,
+    pub max_fallbacks: Option<Lenient<u32>>,
+    pub allowed_fails: Option<Lenient<u32>>,
+    pub fallbacks: Option<Lenient<Vec<serde_json::Value>>>,
+    pub context_window_fallbacks: Option<Lenient<Vec<serde_json::Value>>>,
+    pub content_policy_fallbacks: Option<Lenient<Vec<serde_json::Value>>>,
+    pub default_fallbacks: Option<Lenient<Vec<String>>>,
     pub cache: Option<bool>,
     pub cache_params: Option<CacheSettings>,
     #[serde_as(as = "LaxBool")]

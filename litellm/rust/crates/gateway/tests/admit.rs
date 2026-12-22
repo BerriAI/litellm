@@ -423,6 +423,7 @@ impl Sent {
 #[case::jwt_user_id_upsert_with_defaults("jwt_user_id_upsert_with_defaults")]
 #[case::model_info_mode("model_info_mode")]
 #[case::named_credentials("named_credentials")]
+#[case::router_defaults("router_defaults")]
 #[case::model_info_read_elsewhere("model_info_read_elsewhere")]
 #[case::customer_apps("customer_apps")]
 #[case::customer_apps_undefined("customer_apps_undefined")]

@@ -497,6 +497,14 @@ fn unkept(config: &Config) -> bool {
             || config.router_settings.request_timeout.is_some())
 }
 
+/// A router default written as something other than its type, which Python's router coerces or
+/// raises on.
+fn is_malformed<T>(setting: &Option<Lenient<T>>) -> bool {
+    setting
+        .as_ref()
+        .is_some_and(|written| written.valid().is_none())
+}
+
 /// Whether signing in can create a user, whom Python gives the `default_internal_user_params`.
 fn creates_users(general: &GeneralSettings) -> bool {
     general.enable_jwt_auth
@@ -519,7 +527,8 @@ fn borrows(settings: &Option<PriorityReservationSettings>) -> bool {
 
 /// `drop_params` and `reasoning_auto_summary` are honored whichever of the config and its
 /// variable set them, `include_cost_in_streaming_usage` as the config sets it, `request_timeout`
-/// unless it is [`unkept`], and `use_chat_completions_url_for_anthropic_messages` is
+/// unless it is [`unkept`], the retry counts and fallback lists as `boot::router_config` layers
+/// them under `router_settings`, and `use_chat_completions_url_for_anthropic_messages` is
 /// [`messages_only`]. The three callback lists are left to [`registration::unserved`]. The
 /// dynamic rate limiter reads
 /// `priority_reservation` and its settings, and the `s3_callback_params` of `s3_v2` are honored
@@ -566,6 +575,12 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         enable_anthropic_prompt_caching,
         request_timeout,
         num_retries,
+        max_fallbacks,
+        allowed_fails,
+        fallbacks,
+        context_window_fallbacks,
+        content_policy_fallbacks,
+        default_fallbacks,
         cache,
         cache_params,
         callbacks: _,
@@ -580,7 +595,6 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     set!(
         "litellm_settings.",
         [
-            num_retries,
             anthropic_prompt_caching_ttl,
             anthropic_beta_headers_url,
         ],
@@ -588,6 +602,13 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         by: [
             priority_reservation_settings => borrows,
             request_timeout => |_| unkept(config),
+            num_retries => is_malformed,
+            max_fallbacks => is_malformed,
+            allowed_fails => is_malformed,
+            fallbacks => is_malformed,
+            context_window_fallbacks => is_malformed,
+            content_policy_fallbacks => is_malformed,
+            default_fallbacks => is_malformed,
             model_cost_map_url => |url: &Option<_>| url.is_some() && !set_by_its_variable(config),
             prometheus_initialize_budget_metrics => |flag: &Option<Lenient<bool>>| {
                 flag.as_ref().is_some_and(|value| value.valid() != Some(&false))
