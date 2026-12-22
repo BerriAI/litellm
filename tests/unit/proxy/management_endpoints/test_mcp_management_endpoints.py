@@ -824,25 +824,25 @@ class TestListMCPServers:
 
     @pytest.mark.asyncio
     async def test_admin_key_mcp_scope_narrows_the_default_list_but_not_the_expanded_one(self):
-        mock_object_permission = LiteLLM_ObjectPermissionTable(
+        mock_object_permission: Final = LiteLLM_ObjectPermissionTable(
             object_permission_id="test-obj-perm-id",
             mcp_servers=["server-1", "server-2"],
         )
-        mock_user_auth = UserAPIKeyAuth(
+        mock_user_auth: Final = UserAPIKeyAuth(
             user_role=LitellmUserRoles.PROXY_ADMIN,
             user_id="admin_user_id",
             api_key="admin_api_key",
             object_permission=mock_object_permission,
             object_permission_id="test-obj-perm-id",
         )
-        servers = [
+        servers: Final = tuple(
             generate_mock_mcp_server_db_record(server_id=f"server-{idx}", alias=f"Server {idx}") for idx in (1, 2, 3)
-        ]
+        )
         for server in servers:
             server.credentials = {"auth_value": "secret"}
-        mock_manager = MagicMock()
-        mock_manager.get_all_allowed_mcp_servers = AsyncMock(return_value=servers[:2])
-        mock_manager.get_all_mcp_servers_unfiltered = AsyncMock(return_value=servers)
+        mock_manager: Final = MagicMock()
+        mock_manager.get_all_allowed_mcp_servers = AsyncMock(return_value=list(servers[:2]))
+        mock_manager.get_all_mcp_servers_unfiltered = AsyncMock(return_value=list(servers))
 
         with (
             patch(  # test-quality-ok: the route reads a module-global manager with no injection seam
@@ -854,8 +854,8 @@ class TestListMCPServers:
                 AsyncMock(return_value=[mock_user_auth]),
             ),
         ):
-            default = await mgmt_endpoints.fetch_all_mcp_servers(user_api_key_dict=mock_user_auth)
-            expanded = await mgmt_endpoints.fetch_all_mcp_servers(user_api_key_dict=mock_user_auth, scope="expand")
+            default: Final = await mgmt_endpoints.fetch_all_mcp_servers(user_api_key_dict=mock_user_auth)
+            expanded: Final = await mgmt_endpoints.fetch_all_mcp_servers(user_api_key_dict=mock_user_auth, scope="expand")
 
         assert {server.server_id for server in default} == {"server-1", "server-2"}
         assert {server.server_id for server in expanded} == {"server-1", "server-2", "server-3"}
