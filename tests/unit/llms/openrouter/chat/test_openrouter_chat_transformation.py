@@ -16,6 +16,11 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.get_model_cost_map import (
+    GetModelCostMap,
+    ModelCostMapReloaded,
+    install_model_cost_map,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
@@ -600,23 +605,7 @@ def test_openrouter_non_reasoning_models_support_reasoning_params():
     assert "thinking" in supported_params
 
 
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize(
-    ("model", "requested", "sent"),
-    [
-        ("z-ai/glm-5.4", "max", "max"),
-        ("z-ai/glm-5.4", "xhigh", "xhigh"),
-        ("elorian/glimpse", "max", "xhigh"),
-        ("elorian/glimpse:nitro", "max", "xhigh"),
-        ("elorian/glimpse-20261016", "max", "xhigh"),
-        ("Elorian/Glimpse", "max", "xhigh"),
-        ("ELORIAN/GLIMPSE:nitro", "max", "xhigh"),
-        ("elorian/glimpse", "medium", "medium"),
-    ],
-)
-def test_openrouter_lowers_max_only_for_a_model_whose_catalog_levels_leave_it_out(
-    model: str, requested: str, sent: str, stream: bool
-):
+def _effort_sent_to_openrouter(model: str, requested: str, stream: bool, **params: object) -> object:
     sent_bodies: Final[list[dict[str, object]]] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -641,9 +630,56 @@ def test_openrouter_lowers_max_only_for_a_model_whose_catalog_levels_leave_it_ou
         stream=stream,
         api_key="<API_KEY>",
         client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond))),
+        **params,
     )
+    (body,) = sent_bodies
+    return body["reasoning_effort"]
 
-    assert [body["reasoning_effort"] for body in sent_bodies] == [sent]
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("model", "requested", "sent"),
+    [
+        ("z-ai/glm-5.4", "max", "max"),
+        ("z-ai/glm-5.4", "xhigh", "xhigh"),
+        ("elorian/glimpse", "max", "xhigh"),
+        ("elorian/glimpse:nitro", "max", "xhigh"),
+        ("elorian/glimpse-20261016", "max", "xhigh"),
+        ("Elorian/Glimpse", "max", "xhigh"),
+        ("ELORIAN/GLIMPSE:nitro", "max", "xhigh"),
+        ("elorian/glimpse", "medium", "medium"),
+    ],
+)
+def test_openrouter_lowers_max_only_for_a_model_whose_catalog_levels_leave_it_out(
+    model: str, requested: str, sent: str, stream: bool
+):
+    assert _effort_sent_to_openrouter(model, requested, stream) == sent
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("nested_in_extra_body", [False, True])
+@pytest.mark.parametrize(
+    ("fallbacks", "sent"),
+    [
+        (["z-ai/glm-5.4", "elorian/glimpse"], "xhigh"),
+        (["z-ai/glm-5.4", "openai/gpt-5"], "max"),
+    ],
+)
+def test_openrouter_lowers_max_when_a_fallback_model_would_reject_it(
+    fallbacks: list[str], sent: str, nested_in_extra_body: bool, stream: bool
+):
+    params: Final = {"extra_body": {"models": fallbacks}} if nested_in_extra_body else {"models": fallbacks}
+
+    assert _effort_sent_to_openrouter("z-ai/glm-5.4", "max", stream, **params) == sent
+
+
+def test_openrouter_lowers_max_when_the_hosted_cost_map_has_no_row_for_the_model():
+    catalog: Final = {
+        key: row for key, row in GetModelCostMap.load_local_model_cost_map().items() if "elorian/glimpse" not in key
+    }
+    assert isinstance(install_model_cost_map(json.dumps(catalog).encode()), ModelCostMapReloaded)
+
+    assert _effort_sent_to_openrouter("elorian/glimpse", "max", stream=False) == "xhigh"
 
 
 def test_openrouter_reasoning_effort_max_does_not_mutate_caller_dict():

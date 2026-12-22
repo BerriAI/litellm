@@ -9,6 +9,7 @@ Docs: https://openrouter.ai/docs/parameters
 from collections.abc import AsyncIterator, Iterator, Mapping
 from dataclasses import replace
 from enum import Enum
+from itertools import chain
 from typing import TYPE_CHECKING, Final, cast
 
 import httpx
@@ -17,7 +18,10 @@ from pydantic import ConfigDict, TypeAdapter
 import litellm
 from litellm.litellm_core_utils.core_helpers import finite_cost
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, set_hidden_params
-from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts_for_map_key
+from litellm.litellm_core_utils.reasoning_effort_capability import (
+    declared_reasoning_efforts,
+    declared_reasoning_efforts_for_map_key,
+)
 from litellm.litellm_core_utils.reasoning_effort_strength import nearest_declared_reasoning_effort
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget, with_class_defaults
@@ -34,6 +38,9 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
+
+
+_MODEL_LIST: Final = TypeAdapter(tuple[object, ...], config=ConfigDict(hide_input_in_errors=True))
 
 
 _RESPONSE_CHOICES: Final = TypeAdapter(tuple[Mapping[str, object], ...], config=ConfigDict(hide_input_in_errors=True))
@@ -77,6 +84,31 @@ def openrouter_model_supports_cache_control(model: str) -> bool:
     return any(supported_model.value in model_lower for supported_model in CacheControlSupportedModels)
 
 
+def _declared_efforts(model: str) -> tuple[str, ...]:
+    lowered: Final = model.lower()
+    spellings: Final = (model, model.partition(":")[0], lowered, lowered.partition(":")[0])
+    keys: Final = tuple(f"openrouter/{name}" for name in spellings)
+    loaded: Final = (declared_reasoning_efforts_for_map_key(key) for key in keys)
+    bundled: Final = (
+        declared_reasoning_efforts(litellm.utils.get_bundled_model_cost_map().get(key, {})) for key in keys
+    )
+    return next(filter(None, chain(loaded, bundled)), ())
+
+
+def _effort_every_routed_model_accepts(request: Mapping[str, object]) -> Mapping[str, object]:
+    if request.get("reasoning_effort") != "max":
+        return {}
+    fallbacks: Final = request.get("models")
+    routed: Final = (
+        request.get("model"),
+        *(_MODEL_LIST.validate_python(fallbacks) if isinstance(fallbacks, (list, tuple)) else ()),
+    )
+    efforts: Final = (
+        nearest_declared_reasoning_effort("max", _declared_efforts(name)) for name in routed if isinstance(name, str)
+    )
+    return {"reasoning_effort": next((effort for effort in efforts if effort != "max"), "max")}
+
+
 class OpenrouterConfig(OpenAIGPTConfig):
     def get_supported_openai_params(self, model: str) -> list[str]:
         """
@@ -92,16 +124,6 @@ class OpenrouterConfig(OpenAIGPTConfig):
         model: str,
         drop_params: bool,
     ) -> dict[str, object]:
-        if non_default_params.get("reasoning_effort") == "max":
-            lowered: Final = model.lower()
-            spellings: Final = (model, model.partition(":")[0], lowered, lowered.partition(":")[0])
-            declared: Final = (declared_reasoning_efforts_for_map_key(f"openrouter/{name}") for name in spellings)
-            catalog_levels: Final = next(filter(None, declared), ())
-            non_default_params = {
-                **non_default_params,
-                "reasoning_effort": nearest_declared_reasoning_effort("max", catalog_levels),
-            }
-
         mapped_openai_params: Final = super().map_openai_params(non_default_params, optional_params, model, drop_params)
 
         # OpenRouter-only parameters
@@ -206,7 +228,16 @@ class OpenrouterConfig(OpenAIGPTConfig):
         if "usage" not in response:
             response["usage"] = {"include": True}
 
-        return response
+        return {**response, **_effort_every_routed_model_accepts(_JSON_OBJECT.validate_python(response))}
+
+    def transform_extra_body(
+        self,
+        extra_body: Mapping[str, object],
+        request: Mapping[str, object],
+        model: str,
+        litellm_params: Mapping[str, object],
+    ) -> Mapping[str, object]:
+        return {**extra_body, **_effort_every_routed_model_accepts({**request, **extra_body})}
 
     def transform_response(
         self,
