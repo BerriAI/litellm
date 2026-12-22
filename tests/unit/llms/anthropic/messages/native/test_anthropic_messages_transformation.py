@@ -1148,6 +1148,9 @@ TEAM_ADVISOR_ROUTER_MODELS: Final = (
         ("team-b", "both-wild/claude-opus-4-8", "claude-opus-4-6"),
         ("team-a", "both-wild/claude-opus-4-8", "claude-opus-4-8"),
         (None, "both-wild/claude-opus-4-8", "claude-opus-4-8"),
+        (None, "advisor-group", "claude-opus-4-8"),
+        ("team-a", "advisor-group", "claude-opus-4-8"),
+        ("team-a", "advisor-group-alias", "claude-opus-4-8"),
     ],
 )
 def test_an_advisor_tool_reaches_anthropic_with_the_model_the_callers_team_serves_under_that_name(
@@ -1159,7 +1162,13 @@ def test_an_advisor_tool_reaches_anthropic_with_the_model_the_callers_team_serve
     monkeypatch.setattr(
         proxy_server,
         "llm_router",
-        Router(model_list=list(TEAM_ADVISOR_ROUTER_MODELS), model_group_alias={"shared-alias": "shared-advisor"}),
+        Router(
+            model_list=list(TEAM_ADVISOR_ROUTER_MODELS),
+            model_group_alias={"shared-alias": "shared-advisor", "advisor-group-alias": "advisor-group"},
+            routing_groups=[
+                {"group_name": "advisor-group", "models": ["shared-advisor"], "routing_strategy": "simple-shuffle"}
+            ],
+        ),
     )
     advisor_tool: Final = {"type": "advisor_20260301", "name": "advisor", "model": advisor_model}
 
