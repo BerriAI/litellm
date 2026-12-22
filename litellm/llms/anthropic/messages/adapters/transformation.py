@@ -410,7 +410,6 @@ class AnthropicAdapter:
         reasoning_summary: object | None = None,
         drop_params: bool = True,
         translate_bare_output_effort: bool = False,
-        keep_cache_control: bool = False,
         default_effort: str | None = None,
     ) -> tuple[ChatCompletionRequest | None, dict[str, str]]:
         """
@@ -442,7 +441,7 @@ class AnthropicAdapter:
         (
             translated_body,
             tool_name_mapping,
-        ) = LiteLLMAnthropicMessagesAdapter(keep_cache_control=keep_cache_control).translate_anthropic_to_openai(
+        ) = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
             anthropic_message_request=request_body,
             custom_llm_provider=custom_llm_provider,
             api_base=api_base,

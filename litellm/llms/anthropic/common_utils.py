@@ -589,7 +589,7 @@ def _is_claude_code_subagent_billing_system(system: object) -> bool:
 
 
 def is_claude_code_one_shot_subagent_request(
-    messages: Sequence[AllMessageValues],
+    messages: list[AllMessageValues],
     system: object,
     tools: object,
     user_agent: str | None,
