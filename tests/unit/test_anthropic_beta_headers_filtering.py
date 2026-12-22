@@ -555,7 +555,9 @@ class TestAnthropicBetaHeadersFiltering:
 
         assert filtered == []
 
-    @pytest.mark.parametrize("provider", ["anthropic", "azure_ai", "bedrock", "bedrock_converse", "bedrock_mantle", "vertex_ai"]
+    @pytest.mark.parametrize(
+        "provider",
+        ["anthropic", "azure_ai", "bedrock", "bedrock_converse", "bedrock_mantle", "vertex_ai"],
     )
     def test_thinking_display_titles_beta_reaches_the_platforms_that_serve_titles(self, provider: str) -> None:
         """Live calls on 2026-12-22 to the Claude API, Azure AI Foundry, Bedrock InvokeModel, Bedrock Converse, and
