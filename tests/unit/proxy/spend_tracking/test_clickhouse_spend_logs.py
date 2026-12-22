@@ -67,7 +67,6 @@ _UNSET_FILTER: Final[Mapping[str, object]] = {
     "excluded_api_keys": (),
     "span_call_types": (),
     "span_excluded": 0,
-    "session_exact": 0,
     "has_search": 0,
     "search": "",
     "search_all_time": 0,
@@ -134,6 +133,8 @@ class FakeClickHouse:
     session_pages: list[tuple[Mapping[str, object], bool]] = field(default_factory=list)
     session_counts: list[Mapping[str, object]] = field(default_factory=list)
     picked: list[Mapping[str, object]] = field(default_factory=list)
+    drawer_pages: list[Mapping[str, object]] = field(default_factory=list)
+    drawer_counts: list[Mapping[str, object]] = field(default_factory=list)
 
     async def list_spend_log_sessions(
         self, params: Mapping[str, object], *, descending: bool
@@ -169,6 +170,18 @@ class FakeClickHouse:
             raise self.error
         return [{"total": self.total}]
 
+    async def list_session_spend_logs(self, params: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
+        self.drawer_pages.append(params)
+        if self.error is not None:
+            raise self.error
+        return self.rows
+
+    async def count_session_spend_logs(self, params: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
+        self.drawer_counts.append(params)
+        if self.error is not None:
+            raise self.error
+        return [{"total": self.total}]
+
     async def spend_log_payload(self, params: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
         self.lookups.append(params)
         if self.error is not None:
@@ -177,8 +190,19 @@ class FakeClickHouse:
 
     @property
     def calls(self) -> int:
-        return (
-            len(self.pages) + len(self.counts) + len(self.lookups) + len(self.session_pages) + len(self.session_counts)
+        return sum(
+            map(
+                len,
+                (
+                    self.pages,
+                    self.counts,
+                    self.lookups,
+                    self.session_pages,
+                    self.session_counts,
+                    self.drawer_pages,
+                    self.drawer_counts,
+                ),
+            )
         )
 
 
@@ -432,7 +456,6 @@ def test_every_supported_filter_reaches_clickhouse_as_a_parameter(
         "excluded_api_keys": _INTERNAL_HEALTH_CHECK_API_KEYS,
         "span_call_types": _MCP,
         "span_excluded": 0,
-        "session_exact": 0,
         "has_search": 1,
         "search": "needle",
         "search_all_time": 0,
@@ -626,18 +649,15 @@ def test_session_drawer_reads_the_session_from_clickhouse(
         "total_is_capped": False,
     }
     assert body["data"] == [dict(ui_row(_clickhouse_row("req-2"))), dict(ui_row(_clickhouse_row("req-1")))]
-    ((page, descending),), (count,) = clickhouse.pages, clickhouse.counts
-    session: Final = {**_UNSET_FILTER, "session_id": "session-1", "session_exact": 1, "start_ms": 0}
-    assert ({name: value for name, value in page.items() if name != "end_ms"}, descending) == (
-        {**session, "limit": 2, "offset": 2},
-        True,
-    )
+    (page,), (count,) = clickhouse.drawer_pages, clickhouse.drawer_counts
+    session: Final = {"session_id": "session-1", "start_ms": 0}
+    assert {name: value for name, value in page.items() if name != "end_ms"} == {**session, "limit": 2, "offset": 2}
     assert {name: value for name, value in count.items() if name != "end_ms"} == {
         **session,
         "limit": SPEND_LOGS_PAGINATION_COUNT_CAP + 1,
     }
-    assert page["end_ms"] > _WRITTEN_AT_MS
-    assert postgres.statements == []
+    assert page["end_ms"] == count["end_ms"] > _WRITTEN_AT_MS
+    assert (clickhouse.pages, clickhouse.counts, postgres.statements) == ([], [], [])
 
 
 @pytest.mark.usefixtures("reads_from_clickhouse")

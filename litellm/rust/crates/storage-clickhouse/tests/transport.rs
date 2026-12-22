@@ -77,18 +77,36 @@ async fn typed_fetch_encodes_parameters_and_validates_rows(
     use litellm_storage_clickhouse::{fetch, fetch_json};
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
-        matchers::{body_string, query_param},
+        matchers::{body_string_contains, query_param, query_param_is_missing},
     };
 
+    fn field(name: &str, value: &str) -> String {
+        format!("name=\"{name}\"\r\n\r\n{value}\r\n")
+    }
+
     let server = MockServer::start().await;
-    Mock::given(body_string(TypedQuery::SQL))
-        .and(query_param("param_signed", i64::MIN.to_string()))
-        .and(query_param("param_unsigned", u64::MAX.to_string()))
-        .and(query_param("param_float", "12.5"))
-        .and(query_param("param_text", "line\\nbreak"))
-        .and(query_param("param_strings", "['a\\'b','雪']"))
+    Mock::given(body_string_contains(field("query", TypedQuery::SQL)))
+        .and(body_string_contains(field(
+            "param_signed",
+            &i64::MIN.to_string(),
+        )))
+        .and(body_string_contains(field(
+            "param_unsigned",
+            &u64::MAX.to_string(),
+        )))
+        .and(body_string_contains(field("param_float", "12.5")))
+        .and(body_string_contains(field("param_text", "line\\nbreak")))
+        .and(body_string_contains(field(
+            "param_strings",
+            "['a\\'b','雪']",
+        )))
+        .and(query_param_is_missing("param_text"))
         .and(query_param("readonly", "1"))
         .and(query_param("max_result_rows", "1000"))
+        .and(query_param(
+            "cancel_http_readonly_queries_on_client_close",
+            "1",
+        ))
         .respond_with(ResponseTemplate::new(200).set_body_string(body))
         .expect(2)
         .mount(&server)
