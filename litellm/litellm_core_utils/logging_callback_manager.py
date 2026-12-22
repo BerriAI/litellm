@@ -1,5 +1,5 @@
 import threading
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from types import MethodType
 from typing import TYPE_CHECKING, Final
 
@@ -29,6 +29,20 @@ def _v2_companion(callback: object) -> CustomLoggerV2 | None:
 def _with_v2_companions(callbacks: Iterable[object]) -> tuple[object, ...]:
     listed: Final = tuple(callbacks)
     return (*listed, *(companion for callback in listed if (companion := _v2_companion(callback)) is not None))
+
+
+_CONFIG_PATH_ATTRIBUTE: Final = "_litellm_config_path"
+
+
+def remember_config_path(loaded: object, config_path: str) -> object:
+    """Two settings that name one logger file load two instances, and only the path in the config tells they are one"""
+    if isinstance(loaded, CustomLogger | CustomLoggerV2):
+        setattr(loaded, _CONFIG_PATH_ATTRIBUTE, config_path)
+    return loaded
+
+
+def _config_path(logger: object) -> object:
+    return _instance_attributes(logger).get(_CONFIG_PATH_ATTRIBUTE)
 
 
 def _instance_attributes(target: object) -> Mapping[str, object]:
@@ -460,6 +474,32 @@ class LoggingCallbackManager:
             callback
             for callback in callbacks
             if not (isinstance(callback, CustomLogger) and self._get_custom_logger_key(callback) in keys)
+        )
+
+    def unlisted_loggers(
+        self, candidates: Iterable[object], listed: Collection[object]
+    ) -> tuple[CustomLogger | CustomLoggerV2, ...]:
+        """
+        The loggers in `candidates` that `listed` holds neither as the same object nor as another instance of the same
+        custom logger, which is one loaded from the same config path or with an equal logger key
+        """
+        missing: Final = tuple(
+            callback
+            for callback in dict.fromkeys(candidates)
+            if isinstance(callback, CustomLogger | CustomLoggerV2) and callback not in listed
+        )
+        if not missing:
+            return ()
+        keys: Final = frozenset(
+            self._get_custom_logger_key(callback)
+            for callback in listed
+            if isinstance(callback, CustomLogger | CustomLoggerV2)
+        )
+        paths: Final = frozenset(map(_config_path, listed)) - {None}
+        return tuple(
+            callback
+            for callback in missing
+            if _config_path(callback) not in paths and self._get_custom_logger_key(callback) not in keys
         )
 
     def _reset_all_callbacks(self):

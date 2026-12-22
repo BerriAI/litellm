@@ -20,7 +20,7 @@ import ssl
 import sys
 import threading
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -43,6 +43,7 @@ import litellm
 from litellm._logging import turn_on_json
 from litellm.constants import DEFAULT_SSL_CIPHERS
 from litellm.integrations.custom_secret_manager import CustomSecretManager
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.proxy._types import CommonProxyErrors, ConfigGeneralSettings
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
@@ -10150,3 +10151,63 @@ async def test_ProxyConfig_get_config_reads_secrets_with_the_provider_sigv4_hmac
         start_as_fips_build(monkeypatch, False)
 
     assert set(sign_log.read_text().splitlines()) == {f"MY_PROVIDER_KEY {sign_module}"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", (False, True), ids=("stream", "failure"))
+async def test_a_logger_named_under_two_settings_hears_each_async_request_once_as_its_state_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fails: bool
+) -> None:
+    for name in ("callbacks", "success_callback", "failure_callback", "_async_success_callback"):
+        monkeypatch.setattr(litellm, name, [])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    (tmp_path / "counting_logger.py").write_text(
+        "import uuid\n"
+        "from litellm.integrations.custom_logger import CustomLogger\n"
+        "class Counter(CustomLogger):\n"
+        "    def __init__(self):\n"
+        "        super().__init__()\n"
+        "        self.name = str(uuid.uuid4())\n"
+        "        self.total = 0\n"
+        "    async def async_log_success_event(self, *args, **kwargs):\n"
+        "        self.total += 1\n"
+        "    async def async_log_failure_event(self, *args, **kwargs):\n"
+        "        self.total += 1\n"
+        "logger = Counter()\n"
+    )
+    config_file: Final = tmp_path / "callbacks.yaml"
+    config_file.write_text(
+        "model_list: []\n"
+        "litellm_settings:\n"
+        "  callbacks: [counting_logger.logger]\n"
+        "  success_callback: [counting_logger.logger]\n"
+        "  failure_callback: [counting_logger.logger]\n"
+    )
+    await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
+    loaded: Final = tuple(
+        callback
+        for callback in (*litellm.callbacks, *litellm.success_callback, *litellm.failure_callback)
+        if type(callback).__name__ == "Counter"
+    )
+    down: Final = litellm.InternalServerError(message="down", llm_provider="openai", model="gpt-4o-mini")
+
+    async def request() -> None:
+        with suppress(litellm.InternalServerError):
+            async for _ in await litellm.acompletion(
+                model="gpt-4o-mini",
+                messages=[{"role": "user", "content": "hi"}],
+                mock_response=down if fails else "hello there",
+                stream=True,
+            ):
+                pass
+        await GLOBAL_LOGGING_WORKER.flush()
+        await asyncio.sleep(0.05)
+
+    for _ in range(3):
+        await request()
+
+    assert len(set(map(id, loaded))) == 3
+    assert sum(callback.total for callback in loaded) == 3
