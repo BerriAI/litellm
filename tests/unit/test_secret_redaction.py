@@ -289,6 +289,52 @@ def test_a_value_with_an_auth_scheme_is_redacted_whole_under_a_secret_key_name(
     assert redact_string(line) == 'data: "REDACTED", "name": "docs"'
 
 
+_AWS_SESSION_TOKEN: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
+
+
+@pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
+@pytest.mark.parametrize(
+    "echoed, expected",
+    (
+        (
+            f"host:bedrock-runtime.us-west-2.amazonaws.com\\nx-amz-security-token:{_AWS_SESSION_TOKEN}\\n\\n"
+            "content-type;host;x-amz-date;x-amz-security-token\\n",
+            "host:bedrock-runtime.us-west-2.amazonaws.com\\nREDACTED\\n\\n"
+            "content-type;host;x-amz-date;x-amz-security-token\\n",
+        ),
+        (
+            f"<CanonicalRequest>PUT\nhost:s3.us-west-2.amazonaws.com\nx-amz-security-token:{_AWS_SESSION_TOKEN}\n\n"
+            "host;x-amz-security-token\nUNSIGNED-PAYLOAD</CanonicalRequest>",
+            "<CanonicalRequest>PUT\nhost:s3.us-west-2.amazonaws.com\nREDACTED\n\n"
+            "host;x-amz-security-token\nUNSIGNED-PAYLOAD</CanonicalRequest>",
+        ),
+        (
+            "GET /bucket/key?X-Amz-Security-Token=FwoGZXIvYXdzEXAMPLE%2Fsession%2Btoken%3D%3D&X-Amz-Date=20261221T000000Z",
+            "GET /bucket/key?REDACTED&X-Amz-Date=20261221T000000Z",
+        ),
+        (
+            f"{{'X-Amz-Security-Token': '{_AWS_SESSION_TOKEN}', 'Host': 's3.us-west-2.amazonaws.com'}}",
+            "{'REDACTED', 'Host': 's3.us-west-2.amazonaws.com'}",
+        ),
+        (
+            f"<Code>ExpiredToken</Code><Token-0>{_AWS_SESSION_TOKEN}</Token-0><RequestId>R1</RequestId>",
+            "<Code>ExpiredToken</Code>REDACTED<RequestId>R1</RequestId>",
+        ),
+        (
+            "<CanonicalRequestBytes>50 55 54 0a 78 2d 61 6d 7a</CanonicalRequestBytes><RequestId>R1</RequestId>",
+            "REDACTED<RequestId>R1</RequestId>",
+        ),
+    ),
+    ids=("bedrock_canonical_string", "s3_canonical_request", "presigned_url", "header_dict", "s3_token", "s3_hex_dump"),
+)
+def test_an_aws_session_token_a_sigv4_error_echoes_is_redacted(
+    monkeypatch: pytest.MonkeyPatch, native: bool, echoed: str, expected: str
+) -> None:
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+
+    assert redact_string(echoed) == expected
+
+
 @pytest.mark.parametrize(
     "connection_string",
     [

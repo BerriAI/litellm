@@ -7402,12 +7402,13 @@ class BaseLLMHTTPHandler:
             error_headers = dict(error_headers)
         else:
             error_headers = {}
+        error_message: Final = redact_string(error_text)
 
         if provider_config is None:
             raise with_provider_reply(
                 BaseLLMException(
                     status_code=status_code,
-                    message=error_text,
+                    message=error_message,
                     headers=error_headers,
                     status_code_is_synthesized=not isinstance(received_status_code, int),
                 ),
@@ -7416,7 +7417,7 @@ class BaseLLMHTTPHandler:
 
         try:
             provider_error: Final = provider_config.get_error_class(
-                error_message=error_text,
+                error_message=error_message,
                 status_code=status_code,
                 headers=error_headers,
             )

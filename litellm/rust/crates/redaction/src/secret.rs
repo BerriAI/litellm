@@ -49,6 +49,9 @@ fn secret_patterns(minimum_custom_key_length: usize) -> Vec<(Cow<'static, str>, 
         plain(r"\bya29\.[A-Za-z0-9_.~+/-]+"),
         plain(r#"(?:client_secret|azure_password|azure_username)\s+[^\s,'"})\]{}>]+"#),
         plain(r"(?:AKIA|ASIA)[0-9A-Z]{16}"),
+        plain(r#"x-amz-security-token['"]?\s*[:=]\s*['"]?[A-Za-z0-9+/=%]+"#),
+        plain(r"<Token-\d+>[^<]*</Token-\d+>"),
+        plain(r"<CanonicalRequestBytes>[^<]*</CanonicalRequestBytes>"),
         plain(r"Bearer\s+[A-Za-z0-9\-._~+/]{10,}=*"),
         plain(r"Basic\s+[A-Za-z0-9+/]{10,}={0,2}"),
         (
@@ -520,6 +523,22 @@ mod tests {
     #[case::case_insensitive("BEARER ABCDEFGHIJKLMNOP", "REDACTED")]
     #[case::aws_key("AKIAABCDEFGHIJKLMNOP", "REDACTED")]
     #[case::sas_signature("https://x.blob/a?sv=1&sig=abc%2B=", "https://x.blob/a?sv=1&REDACTED")]
+    #[case::aws_session_token_header(
+        r"host:bedrock-runtime.us-west-2.amazonaws.com\nx-amz-security-token:FwoGZXIvYXdz/token+value==\n\nhost;x-amz-security-token",
+        r"host:bedrock-runtime.us-west-2.amazonaws.com\nREDACTED\n\nhost;x-amz-security-token"
+    )]
+    #[case::aws_session_token_query(
+        "GET /k?X-Amz-Security-Token=FwoGZXIvYXdz%2Ftoken&X-Amz-Date=1",
+        "GET /k?REDACTED&X-Amz-Date=1"
+    )]
+    #[case::s3_echoed_token(
+        "<Code>InvalidToken</Code><Token-0>FwoGZXIvYXdz/token==</Token-0><RequestId>",
+        "<Code>InvalidToken</Code>REDACTED<RequestId>"
+    )]
+    #[case::s3_canonical_request_bytes(
+        "<CanonicalRequestBytes>50 55 54 0a</CanonicalRequestBytes><RequestId>",
+        "REDACTED<RequestId>"
+    )]
     #[case::password_needs_word_boundary("db_password=hunter2", "REDACTED")]
     #[case::plain_text_is_kept(r#"{"message": "rejected"}"#, r#"{"message": "rejected"}"#)]
     #[case::mcp_authorization_token(
@@ -698,6 +717,12 @@ mod tests {
         "&key=",
         "&sig=",
         "db_password=",
+        "x-amz-security-token:",
+        "X-Amz-Security-Token=",
+        "<Token-0>",
+        "</Token-0>",
+        "<CanonicalRequestBytes>",
+        "</CanonicalRequestBytes>",
     ];
 
     /// Compiling the patterns takes longer than matching, so the generated cases share one redactor.

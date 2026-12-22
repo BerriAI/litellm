@@ -262,6 +262,34 @@ class TestRaiseMaskedError:
         assert exc_info.value.__cause__ is None
 
 
+_AWS_SESSION_TOKEN = "FwoGZXIvYXdzEXAMPLE/session+token=="
+_S3_INVALID_TOKEN = (
+    "<Error><Code>InvalidToken</Code><Message>The provided token is malformed or otherwise invalid.</Message>"
+    f"<Token-0>{_AWS_SESSION_TOKEN}</Token-0></Error>"
+)
+
+
+@pytest.mark.parametrize("stream", (False, True), ids=("buffered", "streamed"))
+def test_sync_provider_error_drops_an_echoed_aws_session_token(stream):
+    with pytest.raises(MaskedHTTPStatusError) as exc_info:
+        _raise_masked_sync_error(_make_httpx_status_error(body=_S3_INVALID_TOKEN), stream=stream)
+
+    assert "<Code>InvalidToken</Code>" in exc_info.value.text
+    assert _AWS_SESSION_TOKEN not in exc_info.value.text
+    assert exc_info.value.message == exc_info.value.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", (False, True), ids=("buffered", "streamed"))
+async def test_async_provider_error_drops_an_echoed_aws_session_token(stream):
+    with pytest.raises(MaskedHTTPStatusError) as exc_info:
+        await _raise_masked_async_error(_make_httpx_status_error(body=_S3_INVALID_TOKEN), stream=stream)
+
+    assert "<Code>InvalidToken</Code>" in exc_info.value.text
+    assert _AWS_SESSION_TOKEN not in exc_info.value.text
+    assert exc_info.value.message == exc_info.value.text
+
+
 class TestHTTPHandlerErrorPaths:
     """Test that HTTP handler methods raise MaskedHTTPStatusError on HTTPStatusError."""
 

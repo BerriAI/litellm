@@ -30,6 +30,11 @@ def _build_secret_patterns() -> "re.Pattern[str]":
         r"(?:client_secret|azure_password|azure_username)\s+[^\s,'\"})\]{}>]+",
         # AWS access key IDs
         r"(?:AKIA|ASIA)[0-9A-Z]{16}",
+        # AWS session tokens that SigV4 errors echo back: the signed header or presigned query param, S3's
+        # <Token-N> element, and S3's hex dump of a canonical request that carried the header
+        r"x-amz-security-token['\"]?\s*[:=]\s*['\"]?[A-Za-z0-9+/=%]+",
+        r"<Token-\d+>[^<]*</Token-\d+>",
+        r"<CanonicalRequestBytes>[^<]*</CanonicalRequestBytes>",
         # Bearer tokens (OAuth, JWT, etc.)
         r"Bearer\s+[A-Za-z0-9\-._~+/]{10,}=*",
         # Basic auth headers

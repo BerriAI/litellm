@@ -2179,6 +2179,35 @@ class TestBedrockPassthroughAwsErrors:
         assert response.headers["llm_provider-x-amzn-requestid"] == "req-1"
 
     @pytest.mark.asyncio
+    async def test_bedrock_signature_error_reaches_the_caller_without_the_proxys_session_token(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(litellm, "callbacks", [])
+        session_token: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
+        canonical_string: Final = (
+            "POST\n/model/m/converse\n\nhost:bedrock-runtime.us-east-1.amazonaws.com\n"
+            f"x-amz-security-token:{session_token}\n\nhost;x-amz-security-token"
+        )
+        error: Final = _bedrock_status_error(
+            403,
+            json.dumps(
+                {
+                    "message": "The request signature we calculated does not match the signature you provided."
+                    f"\n\nThe Canonical String for this request should have been\n'{canonical_string}'"
+                }
+            ).encode(),
+            {"x-amzn-errortype": "InvalidSignatureException:http://internal.amazon.com/coral/com.amazon.coral.service/"},
+        )
+
+        response: Final = await self._answer(error)
+
+        assert response.status_code == 403
+        assert response.headers["x-amzn-errortype"].startswith("InvalidSignatureException")
+        message: Final = json.loads(response.body)["message"]
+        assert message.startswith("The request signature we calculated does not match")
+        assert session_token not in message
+
+    @pytest.mark.asyncio
     async def test_arn_model_error_reaches_the_caller_as_bedrock_sent_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(litellm, "callbacks", [])
         error: Final = _bedrock_status_error(

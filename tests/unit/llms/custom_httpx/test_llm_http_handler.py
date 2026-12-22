@@ -61,7 +61,7 @@ from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_trans
 from litellm.llms.brave.search.transformation import BraveSearchConfig
 from litellm.llms.chatgpt.authenticator import Authenticator as ChatGPTAuthenticator
 from litellm.llms.chatgpt.responses.transformation import ChatGPTResponsesAPIConfig
-from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, MaskedHTTPStatusError
 from litellm.llms.custom_httpx.llm_http_handler import (
     BaseLLMHTTPHandler,
     _collect_ws_project_quota_callbacks,
@@ -8789,6 +8789,90 @@ def test_handle_error_keeps_the_status_a_provider_config_remapped():
     assert caught.value.status_code == 400
     assert caught.value.response.status_code == 400
     assert caught.value.response.content == wire_body
+
+
+_AWS_SESSION_TOKEN: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
+_S3_CANONICAL_REQUEST: Final = (
+    f"PUT\n/qa-bucket/batch.jsonl\n\nhost:s3.us-west-2.amazonaws.com\nx-amz-security-token:{_AWS_SESSION_TOKEN}\n\n"
+    "host;x-amz-security-token\nUNSIGNED-PAYLOAD"
+)
+
+
+_S3_REJECTIONS: Final = (
+    pytest.param(
+        400,
+        "<Error><Code>InvalidToken</Code><Message>The provided token is malformed or otherwise invalid.</Message>"
+        f"<Token-0>{_AWS_SESSION_TOKEN}</Token-0><RequestId>R1</RequestId></Error>",
+        "<Code>InvalidToken</Code>",
+        id="invalid_token",
+    ),
+    pytest.param(
+        403,
+        "<Error><Code>SignatureDoesNotMatch</Code><Message>The request signature we calculated does not match"
+        f"</Message><CanonicalRequest>{_S3_CANONICAL_REQUEST}</CanonicalRequest><CanonicalRequestBytes>"
+        f"{_S3_CANONICAL_REQUEST.encode().hex(' ')}</CanonicalRequestBytes></Error>",
+        "<Code>SignatureDoesNotMatch</Code>",
+        id="signature_mismatch",
+    ),
+)
+
+
+def _assert_keeps_only_the_aws_error(message: str, kept: str) -> None:
+    assert kept in message
+    assert _AWS_SESSION_TOKEN not in message
+    assert _AWS_SESSION_TOKEN.encode().hex(" ") not in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code, s3_rejection, kept", _S3_REJECTIONS)
+async def test_a_rejected_bedrock_file_upload_keeps_the_aws_session_token_out_of_the_error(
+    status_code: int, s3_rejection: str, kept: str
+) -> None:
+    row: Final = json.dumps(
+        {
+            "custom_id": "r1",
+            "method": "POST",
+            "url": "/v1/chat/completions",
+            "body": {"model": "bedrock/us.anthropic.claude-sonnet-5-6", "messages": [{"role": "user", "content": "hi"}]},
+        }
+    ).encode()
+    client: Final = AsyncHTTPHandler()
+    client.client = httpx.AsyncClient(transport=_replying(status_code, s3_rejection.encode()))
+
+    with pytest.raises(MaskedHTTPStatusError) as caught:
+        await litellm.acreate_file(
+            file=("batch.jsonl", row, "application/jsonl"),
+            purpose="batch",
+            custom_llm_provider="bedrock",
+            s3_bucket_name="qa-bucket",
+            aws_region_name="us-west-2",
+            aws_access_key_id="AKIDEXAMPLE",
+            aws_secret_access_key="wJalrXUtnFEMIEXAMPLEKEY",
+            aws_session_token=_AWS_SESSION_TOKEN,
+            client=client,
+        )
+
+    assert caught.value.status_code == status_code
+    _assert_keeps_only_the_aws_error(caught.value.message, kept)
+
+
+@pytest.mark.parametrize(
+    "provider_config", [pytest.param(None, id="no_provider_config"), pytest.param(BedrockFilesConfig(), id="bedrock")]
+)
+@pytest.mark.parametrize("status_code, s3_rejection, kept", _S3_REJECTIONS)
+def test_handle_error_keeps_the_aws_session_token_out_of_a_bedrock_rejection(
+    status_code: int, s3_rejection: str, kept: str, provider_config: BedrockFilesConfig | None
+) -> None:
+    request: Final = httpx.Request("PUT", "https://s3.us-west-2.amazonaws.com/qa-bucket/batch.jsonl")
+    rejected: Final = httpx.HTTPStatusError(
+        "rejected", request=request, response=httpx.Response(status_code, text=s3_rejection, request=request)
+    )
+
+    with pytest.raises(BaseLLMException) as caught:
+        BaseLLMHTTPHandler()._handle_error(e=rejected, provider_config=provider_config)
+
+    assert caught.value.status_code == status_code
+    _assert_keeps_only_the_aws_error(caught.value.message, kept)
 
 
 _CALL_ID_LIMIT: Final = 64
