@@ -17,7 +17,7 @@ from pydantic import (
     TypeAdapter,
     ValidationError,
 )
-from typing_extensions import ReadOnly, Required, TypedDict
+from typing_extensions import NotRequired, ReadOnly, Required, TypedDict
 
 from litellm import verbose_logger
 from litellm.exceptions import BadRequestError
@@ -70,6 +70,17 @@ class _GenAICompletionRequest(TypedDict, extra_items=object):
 class _ToolCallAccumulator(TypedDict):
     name: ReadOnly[str]
     arguments: ReadOnly[str]
+    id: NotRequired[ReadOnly[str]]
+
+
+def _repeats_sent_call(call: _ToolCallAccumulator, sent: _ToolCallAccumulator | None) -> bool:
+    """Some servers name a finished call again in a last chunk that has no arguments"""
+    return (
+        sent is not None
+        and not call["arguments"].strip()
+        and call["name"] in ("", sent["name"])
+        and call.get("id", "") in ("", sent.get("id", ""))
+    )
 
 
 class _GenAIFunctionCall(TypedDict):
@@ -394,7 +405,7 @@ def _genai_content_messages(content: object) -> tuple[AllMessageValues, ...]:
     parts: Final = _genai_content_parts(fields.get("parts", ()))
     converted: Final = _genai_message_parts(parts)
     role: Final = fields.get("role", "user")
-    if role == "user":
+    if role in ("user", "tool", "function"):
         user_message: Final = (
             (
                 ChatCompletionUserMessage(
@@ -464,6 +475,7 @@ class GoogleGenAIStreamWrapper(AdapterCompletionStreamWrapper):
     def __init__(self, completion_stream: object):
         self.sent_first_chunk = False
         self.accumulated_tool_calls = dict[int, _ToolCallAccumulator]()
+        self.sent_tool_calls: Final = dict[int, _ToolCallAccumulator]()
         self._returned_response = False
         self.finish_chunk_awaiting_usage: Mapping[str, object] | None = None
         super().__init__(completion_stream)
@@ -475,6 +487,29 @@ class GoogleGenAIStreamWrapper(AdapterCompletionStreamWrapper):
         finish_chunk: Final = self.finish_chunk_awaiting_usage
         self.finish_chunk_awaiting_usage = None
         return finish_chunk
+
+    def take_calls_without_arguments(self) -> tuple[_GenAIPart, ...]:
+        self.drop_repeats_of_sent_calls()
+        names: Final = MappingProxyType(
+            {
+                index: call["name"]
+                for index, call in self.accumulated_tool_calls.items()
+                if call["name"] and not call["arguments"].strip()
+            }
+        )
+        for index in names:
+            del self.accumulated_tool_calls[index]
+        return tuple({"functionCall": {"name": name, "args": {}}} for name in names.values())
+
+    def remember_sent_call(self, index: int, call: _ToolCallAccumulator) -> None:
+        self.sent_tool_calls[index] = call
+
+    def drop_repeats_of_sent_calls(self) -> None:
+        self.accumulated_tool_calls = {
+            index: call
+            for index, call in self.accumulated_tool_calls.items()
+            if not _repeats_sent_call(call, self.sent_tool_calls.get(index))
+        }
 
     def close(self) -> None:
         close_if_supported(attribute_or_none(self, "completion_stream"))
@@ -528,6 +563,7 @@ class GoogleGenAIStreamWrapper(AdapterCompletionStreamWrapper):
                 return finish_chunk
 
             # After the stream is exhausted, check for any remaining accumulated tool calls
+            self.drop_repeats_of_sent_calls()
             if self.accumulated_tool_calls:
                 try:
                     parts: Final = list[_GenAIPart]()
@@ -792,10 +828,19 @@ class GoogleGenAIAdapter:
         system_instruction: _GenAISystemInstruction | None = None,
     ) -> list[AllMessageValues]:
         """Transform Google GenAI contents to OpenAI messages format"""
-        system_parts: Final = system_instruction.get("parts", ()) if system_instruction else ()
+        system_parts: Final = _genai_content_parts(system_instruction.get("parts")) if system_instruction else ()
+        system_texts: Final = tuple(
+            ChatCompletionTextObject(type="text", text=text)
+            for part in system_parts
+            if isinstance(text := (as_str_mapping(part) or {}).get("text"), str) and text
+        )
         system_messages: Final = (
-            (ChatCompletionSystemMessage(role="system", content=system_parts[0]["text"]),)
-            if system_parts and "text" in system_parts[0]
+            (
+                ChatCompletionSystemMessage(
+                    role="system", content=system_texts[0]["text"] if len(system_texts) == 1 else list(system_texts)
+                ),
+            )
+            if system_texts
             else ()
         )
         return [
@@ -891,15 +936,17 @@ class GoogleGenAIAdapter:
             parts = [{"text": message_content}] if message_content else []
             finish_reason = getattr(choice, "finish_reason", None)
 
+        sent_parts: Final = [*parts, *wrapper.take_calls_without_arguments()] if finish_reason else parts
+
         # Only create response chunk if we have parts or it's the final chunk
-        if not parts and not finish_reason:
+        if not sent_parts and not finish_reason:
             return self._usage_only_streaming_chunk(response, wrapper)
 
         # Create Google GenAI streaming format response
         streaming_chunk: Final[_JsonDict] = {
             "candidates": [
                 {
-                    "content": {"parts": parts, "role": "model"},
+                    "content": {"parts": sent_parts, "role": "model"},
                     "finishReason": (self._map_finish_reason(finish_reason) if finish_reason else None),
                     "index": 0,
                     "safetyRatings": [],
@@ -1021,6 +1068,7 @@ class GoogleGenAIAdapter:
             wrapper.accumulated_tool_calls[tool_call_index] = _ToolCallAccumulator(
                 name=function_name or previous_data["name"],
                 arguments=previous_data["arguments"] + (args_chunk or ""),
+                id=tool_call.id or previous_data.get("id", ""),
             )
 
             # Attempt to parse and emit a complete tool call
@@ -1041,6 +1089,7 @@ class GoogleGenAIAdapter:
                     parts.append(function_call_part)
 
                     # Remove the completed tool call from the accumulator
+                    wrapper.remember_sent_call(tool_call_index, accumulated_data)
                     del wrapper.accumulated_tool_calls[tool_call_index]
 
             except json.JSONDecodeError:

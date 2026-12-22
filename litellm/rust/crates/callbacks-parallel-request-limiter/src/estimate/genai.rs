@@ -209,7 +209,7 @@ fn content_messages(content: &Value) -> Out<Vec<Value>> {
         Some("user")
     };
     match role {
-        Some("user") => {
+        Some("user" | "tool" | "function") => {
             let mut messages = Vec::new();
             if !converted.is_empty() {
                 let content = if converted.len() == 1 && is_text(&converted[0]) {
@@ -253,28 +253,20 @@ fn system_messages(instruction: Option<&Value>) -> Out<Vec<Value>> {
     let Some(fields) = instruction.as_object() else {
         return Err(PythonServed);
     };
-    let parts = fields.get("parts");
-    let Some(parts) = parts.filter(|parts| truthy(parts).unwrap_or(true)) else {
-        return Ok(Vec::new());
+    let texts: Vec<&str> = content_parts(fields.get("parts"))
+        .into_iter()
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .filter(|text| !text.is_empty())
+        .collect();
+    let content = match texts.as_slice() {
+        [] => return Ok(Vec::new()),
+        [text] => json!(text),
+        texts => texts
+            .iter()
+            .map(|text| json!({"type": "text", "text": text}))
+            .collect(),
     };
-    let first = match py(parts)? {
-        Py::List(items) => &items[0],
-        Py::Str(_) => return Ok(Vec::new()),
-        _ => return Err(PythonServed),
-    };
-    let found = match py(first)? {
-        Py::Dict(fields) => fields.get("text").cloned(),
-        Py::Str(text) if text.contains("text") => return Err(PythonServed),
-        Py::Str(_) => None,
-        Py::List(items) if items.iter().any(|item| text(item) == Ok(Some("text"))) => {
-            return Err(PythonServed);
-        }
-        Py::List(_) => None,
-        _ => return Err(PythonServed),
-    };
-    Ok(found
-        .map(|content| vec![json!({"role": "system", "content": content})])
-        .unwrap_or_default())
+    Ok(vec![json!({"role": "system", "content": content})])
 }
 
 fn first_present<'a>(fields: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
