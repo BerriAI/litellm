@@ -26,6 +26,7 @@ from litellm.litellm_core_utils.core_helpers import iter_items, json_contains, r
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_extra_attribute, set_hidden_param
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     extract_reasoning_content,
+    flatten_content_parts,
 )
 from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
 from litellm.types.llms.databricks import DatabricksTool
@@ -990,9 +991,12 @@ def convert_to_model_response_object(
                     annotations, other_annotations = partition_annotations(choice["message"].get("annotations", None))
                     if other_annotations:
                         provider_specific_fields["annotations"] = list(other_annotations)
+                    flattened_message, references = flatten_content_parts(choice["message"])
+                    if references:
+                        provider_specific_fields["citations"] = list(references)
 
                     # Handle reasoning models that display `reasoning_content` within `content`
-                    reasoning_content, content = extract_reasoning_content(choice["message"])
+                    reasoning_content, content = extract_reasoning_content(flattened_message)
 
                     # Handle thinking models that display `thinking_blocks` within `content`
                     thinking_blocks: list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock] | None = (

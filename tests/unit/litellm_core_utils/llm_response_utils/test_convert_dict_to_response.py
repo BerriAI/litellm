@@ -3610,3 +3610,93 @@ def test_completion_response_without_provider_usage_is_marked_usage_missing(
 
     assert isinstance(result, ModelResponse)
     assert result.hidden_params.get("usage_missing") is expected_usage_missing
+
+
+_CITED_CONTENT: Final = (
+    {"type": "text", "text": "Sunny, high of 17 C"},
+    {"type": "reference", "reference_ids": [1]},
+    {"type": "text", "text": ". No alerts"},
+    {"type": "reference", "reference_ids": [2, 3]},
+    {"type": "text", "text": "."},
+)
+
+
+def _message_from_provider(message: Mapping[str, object]) -> Message:
+    result: Final = convert_to_model_response_object(
+        response_object={
+            "id": "chatcmpl-content-parts",
+            "object": "chat.completion",
+            "created": 1784657740,
+            "model": "mistral-medium-3-5",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", **message}}],
+            "usage": _ZERO_USAGE,
+        },
+        model_response_object=ModelResponse(),
+        response_type="completion",
+    )
+    assert isinstance(result, ModelResponse)
+    return result.choices[0].message
+
+
+def test_cited_content_list_becomes_text_and_keeps_its_references() -> None:
+    """Regression for https://github.com/BerriAI/litellm/issues/46209."""
+    message: Final = _message_from_provider({"content": list(_CITED_CONTENT)})
+
+    assert message.content == "Sunny, high of 17 C. No alerts."
+    assert message.provider_specific_fields["citations"] == [
+        {"type": "reference", "reference_ids": [1]},
+        {"type": "reference", "reference_ids": [2, 3]},
+    ]
+
+
+def test_content_list_thinking_becomes_reasoning_content() -> None:
+    message: Final = _message_from_provider(
+        {
+            "content": [
+                {"type": "thinking", "thinking": [{"type": "text", "text": "Check "}, {"type": "text", "text": "the sky."}]},
+                {"type": "thinking", "thinking": "Then answer."},
+                {"type": "text", "text": "Sunny."},
+            ]
+        }
+    )
+
+    assert message.reasoning_content == "Check the sky.\nThen answer."
+    assert message.content == "Sunny."
+    assert "citations" not in (message.provider_specific_fields or {})
+
+
+@pytest.mark.parametrize("reasoning_field", ["reasoning_content", "reasoning"])
+def test_content_list_without_thinking_keeps_the_reasoning_sent_beside_it(reasoning_field: str) -> None:
+    message: Final = _message_from_provider({"content": list(_CITED_CONTENT), reasoning_field: "Check the sky."})
+
+    assert message.reasoning_content == "Check the sky."
+    assert message.content == "Sunny, high of 17 C. No alerts."
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        pytest.param([], "", id="empty list"),
+        pytest.param([{"type": "text", "text": None}, {"type": "text", "text": "Hi."}], "Hi.", id="null text"),
+        pytest.param([{"type": "reference", "reference_ids": [1]}], "", id="only a reference"),
+        pytest.param("Hi.", "Hi.", id="plain string"),
+        pytest.param(None, None, id="null content"),
+    ],
+)
+def test_message_content_is_always_a_string_or_none(content: object, expected: str | None) -> None:
+    assert _message_from_provider({"content": content}).content == expected
+
+
+def test_content_list_beside_tool_calls_keeps_both() -> None:
+    tool_call: Final = {"id": "call_1", "type": "function", "function": {"name": "web_search", "arguments": "{}"}}
+    message: Final = _message_from_provider({"content": list(_CITED_CONTENT), "tool_calls": [tool_call]})
+
+    assert message.content == "Sunny, high of 17 C. No alerts."
+    assert [call.function.name for call in message.tool_calls] == ["web_search"]
+
+
+def test_references_do_not_replace_citations_the_provider_already_sent() -> None:
+    sent: Final = [{"url": "https://example.com"}]
+    message: Final = _message_from_provider({"content": "Hi.", "citations": sent})
+
+    assert message.provider_specific_fields["citations"] == sent
