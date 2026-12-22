@@ -11,6 +11,7 @@ mod fields;
 mod body;
 mod caller;
 mod config;
+mod end_user;
 mod head;
 mod model;
 mod router;
@@ -22,7 +23,8 @@ use serde_json::{Map, Value};
 use super::{Admit, Refused};
 use crate::host::RustRows;
 
-pub(super) use body::{end_user_id, fields as body_fields};
+pub(super) use body::fields as body_fields;
+pub(super) use end_user::end_user_id;
 pub(super) use head::is_messages;
 pub(super) use model::model;
 
