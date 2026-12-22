@@ -623,6 +623,21 @@ async def test_user_gauge_leaves_out_the_cost_only_of_a_team_request_when_team_s
     assert remaining_user_budget == pytest.approx(user_remaining), "the user is at 5.0 of 50.0 and the request cost 2.0"
 
 
+@pytest.mark.parametrize(("from_header", "user_remaining"), [(True, 43.0), (False, 45.0)])
+@pytest.mark.asyncio
+async def test_user_gauge_keeps_the_cost_of_a_team_named_only_by_the_trusted_mcp_team_header(
+    prometheus_logger, getters, monkeypatch, from_header, user_remaining
+):
+    _stub_gauges(prometheus_logger)
+    monkeypatch.setitem(proxy_server.general_settings, "exclude_team_spend_from_user_spend", True)
+    stamp: Final = {"user_api_key_team_from_mcp_header": True} if from_header else {}
+
+    await _emit(prometheus_logger, {**_request_metadata(_authed_token()), **stamp}, team="mcp-team")
+
+    remaining_user_budget: Final = prometheus_logger.litellm_remaining_user_budget_metric.labels().set.call_args[0][0]
+    assert remaining_user_budget == pytest.approx(user_remaining), "the user is at 5.0 of 50.0 and the request cost 2.0"
+
+
 @pytest.mark.parametrize(("user_committed_now", "user_remaining"), [(9.0, 41.0), (11.0, 39.0)])
 @pytest.mark.asyncio
 async def test_user_gauge_keeps_every_committed_user_charge_when_this_team_request_was_excluded_from_them(

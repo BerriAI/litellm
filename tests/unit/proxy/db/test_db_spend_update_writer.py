@@ -6714,25 +6714,12 @@ async def test_a_row_without_a_caller_session_or_cost_adds_nothing(litellm_param
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("team_id", "exclude", "user_charged"),
-    [
-        ("team-1", True, False),
-        ("team-1", None, True),
-        ("litellm-dashboard", True, True),
-        (None, True, True),
-    ],
-)
+@pytest.mark.parametrize(("exclude_user_spend", "user_charged"), [(True, False), (False, True)])
 async def test_update_user_db_leaves_the_user_row_out_only_for_excluded_team_spend(
-    monkeypatch: pytest.MonkeyPatch, team_id: str | None, exclude: bool | None, user_charged: bool
+    monkeypatch: pytest.MonkeyPatch, exclude_user_spend: bool, user_charged: bool
 ) -> None:
     import litellm
-    import litellm.proxy.proxy_server as ps
 
-    if exclude is None:
-        monkeypatch.delitem(ps.general_settings, "exclude_team_spend_from_user_spend", raising=False)
-    else:
-        monkeypatch.setitem(ps.general_settings, "exclude_team_spend_from_user_spend", exclude)
     monkeypatch.setattr(litellm, "max_budget", 100.0)
     writer: Final = DBSpendUpdateWriter()
 
@@ -6742,7 +6729,7 @@ async def test_update_user_db_leaves_the_user_row_out_only_for_excluded_team_spe
         prisma_client=MagicMock(),
         litellm_proxy_budget_name="litellm-proxy-budget",
         end_user_id="eu-1",
-        team_id=team_id,
+        exclude_user_spend=exclude_user_spend,
     )
 
     queued: Final = await writer.spend_update_queue.flush_all_updates_from_in_memory_queue()
@@ -6754,12 +6741,9 @@ async def test_update_user_db_leaves_the_user_row_out_only_for_excluded_team_spe
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("team_id", "exclude", "user_charged"),
-    [("team-1", True, False), ("team-1", None, True), ("litellm-dashboard", True, True)],
-)
+@pytest.mark.parametrize(("exclude_user_spend", "user_charged"), [(True, False), (False, True)])
 async def test_a_ledger_delivery_projects_no_user_spend_only_for_excluded_team_spend(
-    monkeypatch: pytest.MonkeyPatch, team_id: str, exclude: bool | None, user_charged: bool
+    monkeypatch: pytest.MonkeyPatch, exclude_user_spend: bool, user_charged: bool
 ) -> None:
     from litellm.accounting.projection import project
     from litellm.proxy import proxy_server
@@ -6767,17 +6751,13 @@ async def test_a_ledger_delivery_projects_no_user_spend_only_for_excluded_team_s
     prisma: Final = _tool_usage_prisma()
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
     monkeypatch.setattr(proxy_server, "disable_spend_logs", False)
-    monkeypatch.setattr(
-        proxy_server,
-        "general_settings",
-        {"use_spend_logs_ledger": True, **({} if exclude is None else {"exclude_team_spend_from_user_spend": exclude})},
-    )
+    monkeypatch.setattr(proxy_server, "general_settings", {"use_spend_logs_ledger": True})
     now: Final = datetime(2026, 12, 21, tzinfo=timezone.utc)
     assert await DBSpendUpdateWriter().update_database(
         token="test-token",
         user_id="test-user",
         end_user_id=None,
-        team_id=team_id,
+        team_id="team-1",
         org_id=None,
         kwargs={
             "model": "ledger-model",
@@ -6789,6 +6769,7 @@ async def test_a_ledger_delivery_projects_no_user_spend_only_for_excluded_team_s
         start_time=now,
         end_time=now,
         response_cost=0.5,
+        exclude_user_spend=exclude_user_spend,
     )
     await drain_logging_tasks()
 
@@ -6798,7 +6779,7 @@ async def test_a_ledger_delivery_projects_no_user_spend_only_for_excluded_team_s
     assert {dict(item.key)["user_id"] for item in projected if item.table == "LiteLLM_UserTable"} == (
         {"test-user"} if user_charged else set()
     )
-    assert {dict(item.key)["team_id"] for item in projected if item.table == "LiteLLM_TeamTable"} == {team_id}
+    assert {dict(item.key)["team_id"] for item in projected if item.table == "LiteLLM_TeamTable"} == {"team-1"}
 
 
 _CUSTOMER: Final = CustomerHierarchyIds(customer_org_id="org-1")

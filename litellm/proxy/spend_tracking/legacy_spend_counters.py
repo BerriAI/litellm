@@ -31,11 +31,7 @@ from litellm.proxy.spend_tracking.committed_spend import (
     has_committed_twin,
     seed_committed_spend,
 )
-from litellm.proxy.spend_tracking.spend_counter_batch import (
-    PendingSpendIncrement,
-    bind_spend_counter_keys,
-    excludes_team_spend_from_user,
-)
+from litellm.proxy.spend_tracking.spend_counter_batch import PendingSpendIncrement, bind_spend_counter_keys
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import (
     SPEND_COUNTERS_TARGET,
@@ -72,6 +68,7 @@ async def increment_spend_counters_batched(
     committed_spend_scope: EntitySpendCounterKeys | None = None,
     windows_from_ledger: bool = False,
     customer_counters: Sequence[BudgetCounter] = (),
+    exclude_user_spend: bool = False,
 ) -> None:
     """Runs inside one spend counter batch: the reservation reconcile and the warm checks share a single MGET, and
     the reconcile adjustments go out in the same INCRBYFLOAT pipeline as the counter increments.
@@ -265,7 +262,7 @@ async def increment_spend_counters_batched(
         )
 
     async def _user_scope(scope_user_id: str) -> tuple[_SpendScopeItem, ...]:
-        if excludes_team_spend_from_user(team_id):
+        if exclude_user_spend:
             return ()
         user_counter_key: Final = user_counter(scope_user_id)
         pending: Final = (

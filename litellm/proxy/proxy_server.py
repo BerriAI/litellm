@@ -1109,7 +1109,6 @@ from litellm.proxy.spend_tracking.spend_capture_rate import (
 from litellm.proxy.spend_tracking.spend_counter_batch import (
     PendingSpendIncrement,
     active_spend_counter_batch,
-    excludes_team_spend_from_user,
     forget_spend_counter,
     post_call_counter_keys,
     read_batched_spend_counter,
@@ -3739,6 +3738,7 @@ async def increment_spend_counters(
     windows_from_ledger: bool = False,
     customer_counters: Sequence[BudgetCounter] = (),
     customer_hierarchy: object = None,
+    exclude_user_spend: bool = False,
 ):
     """
     Atomically increment spend counters for budget enforcement.
@@ -3771,6 +3771,7 @@ async def increment_spend_counters(
             committed_spend_scope=committed_spend_scope,
             customer_counters=customer_counters,
             customer_hierarchy=customer_hierarchy,
+            exclude_user_spend=exclude_user_spend,
         )
         return
     with spend_counter_batch_scope(
@@ -3802,6 +3803,7 @@ async def increment_spend_counters(
             committed_spend_scope=committed_spend_scope,
             windows_from_ledger=windows_from_ledger,
             customer_counters=customer_counters,
+            exclude_user_spend=exclude_user_spend,
         )
 
 
@@ -4255,6 +4257,7 @@ async def update_cache(
     parent_otel_span: Span | None,
     tags: list[str] | None = None,
     cache: UserApiKeyCache | None = None,
+    exclude_user_spend: bool = False,
 ):
     """
     Use this to update the cache with new user spend.
@@ -4337,7 +4340,7 @@ async def update_cache(
     if response_cost is None:
         return
 
-    if user_id is not None and not excludes_team_spend_from_user(team_id):
+    if user_id is not None and not exclude_user_spend:
         _add_spend(AuthObject.user(user_id), LiteLLM_UserTable, response_cost)
     if end_user_id is not None:
         _add_spend(AuthObject.end_user(end_user_id), LiteLLM_EndUserTable, response_cost)

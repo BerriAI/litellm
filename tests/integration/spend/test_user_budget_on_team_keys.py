@@ -23,6 +23,7 @@ from integration._support.client import (
     string_value,
 )
 from integration._support.database import read_rows
+from integration._support.mcp import McpCaller, mcp_peer, register_mcp
 from integration._support.process import owned_proxy
 from integration._support.wire import Reply, wire_server
 from pydantic import JsonValue
@@ -41,6 +42,7 @@ _TEAM_SPEND: Final = (
 )
 _DAILY_USER_SPEND: Final = 'SELECT COALESCE(SUM(spend), 0) AS spend FROM "LiteLLM_DailyUserSpend" WHERE user_id=%s'
 _JWT_KEY_ID: Final = "exclude-team-spend-signing-key"
+_MCP_TOOL_COST: Final = 0.25
 
 
 @pytest.mark.covers("spend.user_budget.opted_in_team_key_is_denied_once_owner_budget_is_exhausted")
@@ -101,7 +103,11 @@ def _owned_gateway(
 def excluding_gateway(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
     with _owned_gateway(
         tmp_path_factory.mktemp("exclude-team-spend"),
-        {"exclude_team_spend_from_user_spend": True, "use_spend_logs_ledger": request.param},
+        {
+            "exclude_team_spend_from_user_spend": True,
+            "use_spend_logs_ledger": request.param,
+            "mcp_passthrough_trust_team_header": True,
+        },
         {},
     ) as proxy:
         yield proxy
@@ -273,6 +279,41 @@ def test_a_jwt_team_call_stays_out_of_the_caller_personal_spend_when_excluded(jw
         assert personal_call.status_code == 200, personal_call.text
         personal_cost: Final = _cost(personal_call.json(), _PERSONAL_RATES)
         assert _user_charged(proxy, owner, personal_cost, personal_cost + team_cost) == pytest.approx(personal_cost)
+
+
+def test_a_personal_key_mcp_call_under_a_trusted_team_header_still_charges_the_user_when_excluded(
+    excluding_gateway: Gateway,
+) -> None:
+    proxy: Final = excluding_gateway
+    with mcp_peer() as peer, proxy.scenario() as scenario:
+        alias: Final = "hdr" + uuid.uuid4().hex[:8]
+        identity: Final = register_mcp(
+            scenario,
+            peer,
+            alias,
+            auth_type="true_passthrough",
+            mcp_info={"server_name": alias, "mcp_server_cost_info": {"default_cost_per_query": _MCP_TOOL_COST}},
+        )
+        user: Final = scenario.user(max_budget=_PERSONAL_BUDGET)
+        team: Final = scenario.team()
+        key: Final = scenario.key(user_id=user, object_permission={"mcp_servers": [identity]})
+        caller: Final = McpCaller(proxy, key, "server_mcp", alias, headers={"x-litellm-team-id": team})
+
+        assert caller.call(f"{alias}-add", {"a": 2, "b": 3}).text == "5"
+
+        eventually(
+            lambda: proxy.rows(
+                'SELECT "user", team_id FROM "LiteLLM_SpendLogs" WHERE api_key=%s AND call_type=%s',
+                (sha256(key.encode()).hexdigest(), "call_mcp_tool"),
+            ),
+            lambda rows: rows == [{"user": user, "team_id": team}],
+            seconds=70,
+        )
+        eventually(
+            lambda: _spend(proxy, _USER_SPEND, user),
+            lambda spend: spend == pytest.approx(_MCP_TOOL_COST),
+            seconds=70,
+        )
 
 
 def test_a_ui_session_request_still_charges_the_signed_in_user_when_excluded(excluding_gateway: Gateway) -> None:

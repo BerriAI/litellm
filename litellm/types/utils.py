@@ -3222,6 +3222,7 @@ class StandardLoggingUserAPIKeyMetadata(TypedDict):
     user_api_key_org_id: str | None
     user_api_key_org_alias: str | None
     user_api_key_team_id: str | None
+    user_api_key_team_from_mcp_header: ReadOnly[NotRequired[bool]]
     user_api_key_project_id: str | None
     user_api_key_project_alias: str | None
     user_api_key_user_id: str | None

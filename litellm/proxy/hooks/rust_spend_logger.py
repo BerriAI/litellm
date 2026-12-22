@@ -133,19 +133,16 @@ def _savings(row: Mapping[str, object]) -> Mapping[str, object]:
 async def _committed_tracked(request: Mapping[str, object]) -> Sequence[str]:
     from litellm.proxy.proxy_server import spend_counter_store
     from litellm.proxy.spend_tracking.committed_spend import committed_spend_tracked, warm_committed_counter_keys
-    from litellm.proxy.spend_tracking.spend_counter_batch import excludes_team_spend_from_user
     from litellm.types.proxy.carried_budget_state import EntitySpendCounterKeys
 
     if request.get("warm_committed") is not True or not committed_spend_tracked():
         return []
-    team_id: Final = _text(request.get("team_id"))
-    user_id: Final = None if excludes_team_spend_from_user(team_id) else _text(request.get("user_id"))
     warmed: Final = await warm_committed_counter_keys(
         spend_counter_store,
         EntitySpendCounterKeys.of(
             token=_text(request.get("token")),
-            team_id=team_id,
-            user_id=user_id,
+            team_id=_text(request.get("team_id")),
+            user_id=None if request.get("exclude_user_spend") is True else _text(request.get("user_id")),
             org_id=_text(request.get("org_id")),
             end_user_id=_text(request.get("end_user_id")),
         ),
@@ -191,6 +188,8 @@ class SpendLogHost:
             )
 
     async def enrich_key_identity(self, request: Mapping[str, object]) -> Mapping[str, object]:
+        from litellm.proxy.spend_tracking.spend_counter_batch import excludes_team_spend_from_user
+
         metadata: Final[dict[str, object]] = {  # mutable-ok: the enrichment fills it in place
             "user_api_key": request.get("api_key"),
             **{logged: request.get(member) for member, logged in _KEY_IDENTITY},
@@ -198,7 +197,10 @@ class SpendLogHost:
         _ = await ProxyDBLogger._enrich_failure_metadata_with_key_info(  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType, reportUnknownVariableType]  # the cost callback's own enrichment fills the dict in place
             metadata=metadata, resolve_missing_key_identity=request.get("resolve_missing_key_identity") is True
         )
-        return {member: _text(metadata.get(logged)) for member, logged in _KEY_IDENTITY}
+        return {
+            **{member: _text(metadata.get(logged)) for member, logged in _KEY_IDENTITY},
+            "exclude_user_spend": excludes_team_spend_from_user(metadata.get("user_api_key_team_id")),
+        }
 
     async def accounting_context(self, request: Mapping[str, object]) -> Mapping[str, object]:
         from litellm.proxy.proxy_server import accounting_window_keys, customer_accounting_counters
@@ -284,6 +286,7 @@ class SpendLogHost:
                 team_id=_text(request.get("team_id")),
                 parent_otel_span=get_parent_otel_span_from_kwargs(dict(_row_kwargs(0))),
                 tags=None if tags is None else list(_texts(tags)),
+                exclude_user_spend=request.get("exclude_user_spend") is True,
             ),
             "update cache",
         )

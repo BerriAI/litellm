@@ -13892,6 +13892,7 @@ async def test_passthrough_team_header_plumbs_to_spend_metadata_when_flag_enable
         assert oauth_headers == {"Authorization": upstream_auth}
     metadata: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(auth)
     assert metadata["user_api_key_team_id"] == "network-team"
+    assert metadata.get("user_api_key_team_from_mcp_header") is True
 
 
 @pytest.mark.asyncio

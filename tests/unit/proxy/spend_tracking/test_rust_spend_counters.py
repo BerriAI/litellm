@@ -151,19 +151,15 @@ async def test_warm_counters_take_the_charge_without_reading_stored_spend(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("exclude", "user_spend"), [(None, 1.5), (False, 1.5), (True, 1.0)])
+@pytest.mark.parametrize(("exclude_user_spend", "user_spend"), [(False, 1.5), (True, 1.0)])
 async def test_the_user_counter_skips_the_charge_only_when_team_spend_is_excluded(
-    monkeypatch: pytest.MonkeyPatch, store: SpendCounterStore, exclude: bool | None, user_spend: float
+    monkeypatch: pytest.MonkeyPatch, store: SpendCounterStore, exclude_user_spend: bool, user_spend: float
 ) -> None:
-    if exclude is None:
-        monkeypatch.delitem(ps.general_settings, "exclude_team_spend_from_user_spend", raising=False)
-    else:
-        monkeypatch.setitem(ps.general_settings, "exclude_team_spend_from_user_spend", exclude)
     for counter in _EVERY_BUCKET:
         store.set_local(counter, 1.0)
     _stored_spend(monkeypatch, {})
 
-    await _charge_every_bucket(0.5)
+    await _charge_every_bucket(0.5, exclude_user_spend=exclude_user_spend)
 
     assert store.snapshot() == {**dict.fromkeys(_EVERY_BUCKET, 1.5), "spend:user:user-1": user_spend}
 

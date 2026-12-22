@@ -22,7 +22,6 @@ from litellm.caching.redis_batch import flush_post_call_redis_batches
 from litellm.constants import AUTH_OBJECTS_TARGET
 from litellm.proxy.auth.customer_spend import customer_spend_counter
 from litellm.proxy.db.spend_counter_reseed import SpendCounterReseed
-from litellm.proxy.spend_tracking.spend_counter_batch import excludes_team_spend_from_user
 from litellm.redis.stores._route import post_call_request
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import END_USER_COUNTER_PREFIX
@@ -253,6 +252,7 @@ async def charge_spend_counters(
     committed_spend_scope: EntitySpendCounterKeys | None,
     customer_counters: Sequence[BudgetCounter],
     customer_hierarchy: object,
+    exclude_user_spend: bool = False,
 ) -> None:
     """The ledger's whole post-call counter step for one charge, run by the Rust engine on the proxy's store."""
     from litellm.proxy.proxy_server import spend_counter_store
@@ -272,7 +272,7 @@ async def charge_spend_counters(
         "tags": _names(tags),
         "model_access_groups": _names(model_access_groups),
         "response_cost": response_cost,
-        "exclude_user_spend": excludes_team_spend_from_user(team_id),
+        "exclude_user_spend": exclude_user_spend,
         "committed_tracked": () if committed_spend_scope is None else tuple(committed_spend_scope.tracked()),
         "customer_windows": tuple(
             {

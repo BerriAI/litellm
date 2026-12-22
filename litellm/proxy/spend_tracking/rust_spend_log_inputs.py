@@ -35,7 +35,10 @@ from litellm.proxy.spend_tracking.customer_cost_margin import (
     request_customer_cost_margin,
 )
 from litellm.proxy.spend_tracking.rust_spend_log_rows import spend_log_row_config, spend_log_row_input
-from litellm.proxy.spend_tracking.spend_counter_batch import excludes_team_spend_from_user
+from litellm.proxy.spend_tracking.spend_counter_batch import (
+    excludes_logged_team_spend_from_user,
+    excludes_team_spend_from_user,
+)
 from litellm.proxy.spend_tracking.spend_tracking_utils import (
     configured_spend_logs_metadata_fields,
     get_request_model_access_groups,
@@ -180,7 +183,9 @@ def spend_log_success_input(args: HookArgs) -> SpendLogCall | None:
             "token": _text(metadata.get("user_api_key")),
             "user_id": _text(metadata.get("user_api_key_user_id")),
             "team_id": _text(metadata.get("user_api_key_team_id")),
-            "exclude_user_spend": excludes_team_spend_from_user(metadata.get("user_api_key_team_id")),
+            "exclude_user_spend": excludes_logged_team_spend_from_user(
+                metadata.get("user_api_key_team_id"), metadata.get("user_api_key_team_from_mcp_header")
+            ),
             "org_id": _text(metadata.get("user_api_key_org_id")),
             "project_id": _text(metadata.get("user_api_key_project_id")),
             "end_user_id": get_end_user_id_for_cost_tracking(dict(_mapping(kwargs.get("litellm_params")))),

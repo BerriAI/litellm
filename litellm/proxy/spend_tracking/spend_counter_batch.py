@@ -193,6 +193,10 @@ def excludes_team_spend_from_user(team_id: object) -> bool:
     return isinstance(team_id, str) and team_id not in ("", UI_TEAM_ID) and team_spend_excluded_from_user_spend()
 
 
+def excludes_logged_team_spend_from_user(team_id: object, team_from_mcp_header: object) -> bool:
+    return team_from_mcp_header is not True and excludes_team_spend_from_user(team_id)
+
+
 def _iter_entity_counter_keys(
     token: object,
     team_id: object,

@@ -151,7 +151,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
 from litellm.proxy.spend_tracking.carried_budget_state import carried_budget_metadata
 from litellm.types.caching import ExactCacheScope
 from litellm.types.integrations.anthropic_cache_control_hook import GATEWAY_INJECTED_CACHE_METADATA_KEY
-from litellm.types.proxy.auth.customer_hierarchy import customer_budget_scopes_metadata
+from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth, customer_budget_scopes_metadata
 from litellm.types.semantic_cache import (
     CachePolicyScope,
     SemanticCacheParams,
@@ -2424,6 +2424,24 @@ class TenantLoggingMetadata(TypedDict):
     user_api_key_team_metadata: ReadOnly[Mapping[str, object] | None]
 
 
+class _LoggedAppMetadata(TypedDict, total=False):
+    user_api_key_app_id: ReadOnly[str]
+    user_api_key_app_group_id: ReadOnly[str]
+    user_api_key_app_alias: ReadOnly[str]
+
+
+def _logged_app_metadata(customer: CustomerHierarchyAuth | None) -> _LoggedAppMetadata:
+    if customer is None or customer.app_id is None or customer.app_alias is None:
+        return {}
+    if customer.app_group_id is None:
+        return {"user_api_key_app_id": customer.app_id, "user_api_key_app_alias": customer.app_alias}
+    return {
+        "user_api_key_app_id": customer.app_id,
+        "user_api_key_app_group_id": customer.app_group_id,
+        "user_api_key_app_alias": customer.app_alias,
+    }
+
+
 class LiteLLMProxyRequestSetup:
     @staticmethod
     def get_tenant_logging_metadata(user_api_key_dict: UserAPIKeyAuth) -> TenantLoggingMetadata:
@@ -2893,19 +2911,7 @@ class LiteLLMProxyRequestSetup:
             user_api_key_customer_member_alias=(customer.customer_member_alias if customer else None),
             user_api_key_customer_budget_scopes=customer_budget_scopes_metadata(customer),
             user_api_key_customer_hierarchy=(customer.model_dump(mode="json") if customer else None),
-            **(
-                {
-                    "user_api_key_app_id": customer.app_id,
-                    **(
-                        {"user_api_key_app_group_id": customer.app_group_id}
-                        if customer.app_group_id is not None
-                        else {}
-                    ),
-                    "user_api_key_app_alias": customer.app_alias,
-                }
-                if customer is not None and customer.app_id is not None and customer.app_alias is not None
-                else {}
-            ),
+            **_logged_app_metadata(customer),
             user_api_key_user_email=user_api_key_dict.user_email,
             user_api_key_request_route=user_api_key_dict.request_route,
             user_api_key_budget_reset_at=(
@@ -2913,7 +2919,9 @@ class LiteLLMProxyRequestSetup:
             ),
             user_api_key_auth_metadata=auth_metadata,
         )
-        return user_api_key_logged_metadata
+        if user_api_key_dict.team_id or not user_api_key_dict.mcp_passthrough_team_id:
+            return user_api_key_logged_metadata
+        return {**user_api_key_logged_metadata, "user_api_key_team_from_mcp_header": True}
 
     @staticmethod
     def get_inherited_tags(user_api_key_dict: UserAPIKeyAuth) -> tuple[str, ...]:

@@ -3505,10 +3505,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
             "If True, a request made with a team-scoped key or a JWT that resolves to a team is not added to the "
             "caller's personal spend (LiteLLM_UserTable.spend, the user spend counter, and the user's budget "
             "windows). Team, team-member, key, and organization spend, spend logs, and daily user activity still "
-            "record it. Admin UI session requests still count as personal spend. When "
-            "apply_user_budget_to_team_keys is also on, the personal max_budget still applies to team-scoped keys "
-            "and is judged against personal-only spend. Per-user per-model budgets (model_max_budget) are not "
-            "affected. Defaults to False."
+            "record it. Admin UI session requests and MCP calls that name their team only through the trusted "
+            "x-litellm-team-id header still count as personal spend. When apply_user_budget_to_team_keys is also "
+            "on, the personal max_budget still applies to team-scoped keys and is judged against personal-only "
+            "spend. Per-user per-model budgets (model_max_budget) are not affected. Defaults to False."
         ),
     )
     agent_access_default_deny: bool = Field(

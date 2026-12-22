@@ -2895,6 +2895,7 @@ async def test_api_key_preserved_through_failure_hook_to_database():
         end_time,
         org_id,
         project_id=None,
+        exclude_user_spend=False,
     ):
         """Mock update_database and capture the payload it creates"""
         from litellm.proxy.spend_tracking.spend_tracking_utils import (

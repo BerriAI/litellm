@@ -2028,19 +2028,10 @@ async def test_increment_spend_counters_timeout_invalidates_all_counters_without
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("team_id", "toggle", "expect_user_spend"),
-    [
-        ("team-1", True, False),
-        ("team-1", None, True),
-        ("litellm-dashboard", True, True),
-        (None, True, True),
-    ],
-)
+@pytest.mark.parametrize(("exclude_user_spend", "expect_user_spend"), [(True, False), (False, True)])
 async def test_increment_spend_counters_leaves_the_user_counters_out_only_for_excluded_team_spend(
     monkeypatch: pytest.MonkeyPatch,
-    team_id: str | None,
-    toggle: bool | None,
+    exclude_user_spend: bool,
     expect_user_spend: bool,
 ) -> None:
     from datetime import datetime, timezone
@@ -2048,10 +2039,6 @@ async def test_increment_spend_counters_leaves_the_user_counters_out_only_for_ex
     from litellm.models.user import LiteLLM_UserTable
     from litellm.redis.stores.spend_counters import user_window_counter
 
-    if toggle is None:
-        monkeypatch.delitem(ps.general_settings, "exclude_team_spend_from_user_spend", raising=False)
-    else:
-        monkeypatch.setitem(ps.general_settings, "exclude_team_spend_from_user_spend", toggle)
     window_reset: Final = datetime(2026, 12, 15, 0, 0, tzinfo=timezone.utc)
     user_win_key: Final = user_window_counter("user-1", "7d")
     spend: Final = FakeSpendCounters(
@@ -2085,43 +2072,30 @@ async def test_increment_spend_counters_leaves_the_user_counters_out_only_for_ex
 
     await ps.increment_spend_counters(
         token="hashed",
-        team_id=team_id,
+        team_id="team-1",
         user_id="user-1",
         response_cost=2.5,
+        exclude_user_spend=exclude_user_spend,
     )
 
     assert spend.redis["spend:key:hashed"] == pytest.approx(2.5)
     assert spend.redis["spend:user:user-1"] == pytest.approx(2.5 if expect_user_spend else 0.0)
     assert spend.redis[user_win_key] == pytest.approx(2.5 if expect_user_spend else 0.0)
-    if team_id == "team-1":
-        assert spend.redis["spend:team:team-1"] == pytest.approx(2.5)
-        assert spend.redis["spend:team_member:user-1:team-1"] == pytest.approx(2.5)
+    assert spend.redis["spend:team:team-1"] == pytest.approx(2.5)
+    assert spend.redis["spend:team_member:user-1:team-1"] == pytest.approx(2.5)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("team_id", "toggle", "expect_user_cache_bumped"),
-    [
-        ("team-1", True, False),
-        ("team-1", None, True),
-        ("litellm-dashboard", True, True),
-        (None, True, True),
-    ],
-)
+@pytest.mark.parametrize(("exclude_user_spend", "expect_user_cache_bumped"), [(True, False), (False, True)])
 async def test_update_cache_leaves_the_cached_user_spend_alone_only_for_excluded_team_spend(
     monkeypatch: pytest.MonkeyPatch,
-    team_id: str | None,
-    toggle: bool | None,
+    exclude_user_spend: bool,
     expect_user_cache_bumped: bool,
 ) -> None:
     from litellm.models.end_user import LiteLLM_EndUserTable
     from litellm.models.user import LiteLLM_UserTable
     from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 
-    if toggle is None:
-        monkeypatch.delitem(ps.general_settings, "exclude_team_spend_from_user_spend", raising=False)
-    else:
-        monkeypatch.setitem(ps.general_settings, "exclude_team_spend_from_user_spend", toggle)
     fake_auth: Final = FakeAuthCache()
     cache, _ = shared_cache(fake_auth)
     cache.set_cache(key=AuthObject.user("user-1"), value=LiteLLM_UserTable(user_id="user-1", spend=1.0))
@@ -2140,8 +2114,9 @@ async def test_update_cache_leaves_the_cached_user_spend_alone_only_for_excluded
         user_id="user-1",
         end_user_id="eu-1",
         response_cost=4.0,
-        team_id=team_id,
+        team_id="team-1",
         parent_otel_span=None,
+        exclude_user_spend=exclude_user_spend,
     )
 
     user_row: Final = cache.get_cache(key=AuthObject.user("user-1"), model_type=LiteLLM_UserTable)
@@ -2150,7 +2125,6 @@ async def test_update_cache_leaves_the_cached_user_spend_alone_only_for_excluded
     end_user_row: Final = cache.get_cache(key=AuthObject.end_user("eu-1"), model_type=LiteLLM_EndUserTable)
     assert isinstance(end_user_row, LiteLLM_EndUserTable)
     assert end_user_row.spend == pytest.approx(7.0)
-    if team_id == "team-1":
-        team_row: Final = cache.get_cache(key=AuthObject.team("team-1"), model_type=LiteLLM_TeamTableCachedObj)
-        assert isinstance(team_row, LiteLLM_TeamTableCachedObj)
-        assert team_row.spend == pytest.approx(6.0)
+    team_row: Final = cache.get_cache(key=AuthObject.team("team-1"), model_type=LiteLLM_TeamTableCachedObj)
+    assert isinstance(team_row, LiteLLM_TeamTableCachedObj)
+    assert team_row.spend == pytest.approx(6.0)

@@ -597,16 +597,51 @@ async def test_a_charged_row_leaves_the_user_counter_alone_only_for_excluded_tea
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("exclude", "user_tracked"), [(None, True), (True, False)])
+@pytest.mark.parametrize(
+    ("metadata", "team_id", "user_charged"),
+    [
+        ({"user_api_key": "hashed-key"}, "team-1", False),
+        ({**_KEYED, "user_api_key_team_id": "mcp-team", "user_api_key_team_from_mcp_header": True}, "mcp-team", True),
+    ],
+    ids=("key_only_row_of_a_team_key", "trusted_mcp_header_team"),
+)
+async def test_excluded_team_spend_follows_the_team_the_key_itself_belongs_to(
+    proxy: Proxy,
+    monkeypatch: pytest.MonkeyPatch,
+    metadata: Mapping[str, object],
+    team_id: str,
+    user_charged: bool,
+) -> None:
+    from litellm.proxy.hooks import proxy_track_cost_callback
+
+    async def team_key(**_: object) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key="hashed-key", user_id="user-1", team_id="team-1", key_alias="alias")
+
+    monkeypatch.setattr(proxy_track_cost_callback, "get_key_object", team_key)
+    monkeypatch.setitem(ps.general_settings, "exclude_team_spend_from_user_spend", True)
+
+    await _complete(metadata)
+
+    assert len(await proxy.rows()) == 1
+    counters: Final = ps.spend_counter_store.handle
+    for _ in range(300):
+        if counters.get_local(f"spend:team:{team_id}") is not None:
+            break
+        await asyncio.sleep(0.01)
+    team_spend: Final = counters.get_local(f"spend:team:{team_id}")
+    assert isinstance(team_spend, float) and team_spend > 0
+    assert counters.get_local("spend:user:user-1") == (team_spend if user_charged else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("exclude_user_spend", "user_tracked"), [(False, True), (True, False)])
 async def test_the_user_committed_counter_is_tracked_only_when_team_spend_reaches_the_user(
-    monkeypatch: pytest.MonkeyPatch, exclude: bool | None, user_tracked: bool
+    monkeypatch: pytest.MonkeyPatch, exclude_user_spend: bool, user_tracked: bool
 ) -> None:
     from litellm.proxy.spend_tracking import committed_spend
     from litellm.redis.stores.connection import connect
     from litellm.redis.stores.spend_counters import SpendCounterStore
 
-    if exclude is not None:
-        monkeypatch.setitem(ps.general_settings, "exclude_team_spend_from_user_spend", exclude)
     monkeypatch.setattr(committed_spend, "committed_spend_tracked", lambda: True)
     store: Final = SpendCounterStore(connect(None).spend_counters())
     for twin in ("spend:committed:user:user-1", "spend:committed:team:team-1"):
@@ -614,7 +649,13 @@ async def test_the_user_committed_counter_is_tracked_only_when_team_spend_reache
     monkeypatch.setattr(ps, "spend_counter_store", store)
 
     context: Final = await SpendLogHost().accounting_context(
-        {"warm_committed": True, "token": "hashed-key", "team_id": "team-1", "user_id": "user-1"}
+        {
+            "warm_committed": True,
+            "token": "hashed-key",
+            "team_id": "team-1",
+            "user_id": "user-1",
+            "exclude_user_spend": exclude_user_spend,
+        }
     )
 
     tracked: Final = context["committed_tracked"]

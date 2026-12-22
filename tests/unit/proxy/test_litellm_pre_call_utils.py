@@ -14798,6 +14798,28 @@ def test_exact_cache_partition_isolates_distinct_mcp_passthrough_teams(monkeypat
     assert partition_a != partition_b
 
 
+@pytest.mark.parametrize(
+    ("team_id", "header_team", "logged_team", "from_header"),
+    [
+        (None, "mcp-team", "mcp-team", True),
+        ("own-team", "mcp-team", "own-team", None),
+        ("own-team", None, "own-team", None),
+        (None, None, None, None),
+    ],
+)
+def test_logged_key_metadata_marks_a_team_named_only_by_the_trusted_mcp_team_header(
+    team_id: str | None, header_team: str | None, logged_team: str | None, from_header: bool | None
+) -> None:
+    auth: Final = UserAPIKeyAuth(api_key="key-hash", user_id="member", team_id=team_id).model_copy(
+        update={"mcp_passthrough_team_id": header_team}
+    )
+
+    logged: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(auth)
+
+    assert logged["user_api_key_team_id"] == logged_team
+    assert logged.get("user_api_key_team_from_mcp_header") is from_header
+
+
 def _claude_code_request() -> Request:
     return Request(
         scope={
