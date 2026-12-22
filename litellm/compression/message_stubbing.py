@@ -60,7 +60,7 @@ _RESPONSES_TOOL_OUTPUT_TYPES: Final = frozenset(
         "local_shell_call_output",
     }
 )
-_RESPONSES_TEXT_BLOCK_TYPES: Final = frozenset({"input_text", "output_text"})
+_RESPONSES_STRUCTURED_BLOCK_TYPES: Final = frozenset({"input_text", "output_text", "refusal"})
 
 
 def _flatten_content(raw: object) -> str:
@@ -83,7 +83,7 @@ def _is_responses_structured_content(raw: object) -> bool:
         return False
     for item in raw:
         mapping = as_str_mapping(item)
-        if mapping is not None and mapping.get("type") in _RESPONSES_TEXT_BLOCK_TYPES:
+        if mapping is not None and mapping.get("type") in _RESPONSES_STRUCTURED_BLOCK_TYPES:
             return True
     return False
 

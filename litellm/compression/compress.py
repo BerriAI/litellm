@@ -138,7 +138,11 @@ def _extract_item_text(msg: Mapping[str, object]) -> str:
     if item_type == "reasoning":
         parts: Final = [
             text
-            for text in (_content_to_text(msg.get("summary", "")), _content_to_text(msg.get("content", "")))
+            for text in (
+                _content_to_text(msg.get("summary", "")),
+                _content_to_text(msg.get("content", "")),
+                _content_to_text(msg.get("encrypted_content", "")),
+            )
             if text
         ]
         return " ".join(parts)

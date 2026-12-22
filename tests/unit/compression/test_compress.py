@@ -467,3 +467,71 @@ def test_compress_responses_api_truncates_relevant_function_call_output() -> Non
     assert isinstance(truncated_out["output"], str)
     assert "...[truncated for context window]..." in truncated_out["output"]
     assert result["compressed_tokens"] < result["original_tokens"]
+
+
+def test_compress_responses_api_counts_reasoning_encrypted_content() -> None:
+    encrypted_blob: Final = " ".join(f"enc_block_{i}_payload" for i in range(200))
+    reasoning_item: Final = {
+        "type": "reasoning",
+        "id": "rs_enc",
+        "summary": [],
+        "encrypted_content": encrypted_blob,
+    }
+    history: Final = [
+        {"role": "developer", "content": "Be helpful."},
+        reasoning_item,
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": " ".join(f"garden_note_{i}" for i in range(120))}],
+        },
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Fix auth bug"}]},
+    ]
+
+    result: Final = compress(
+        messages=history,
+        model="gpt-4o",
+        call_type=CallTypes.responses,
+        compression_trigger=800,
+        compression_target=100,
+    )
+
+    assert result.get("compression_skipped_reason") is None
+    assert result["original_tokens"] >= 800
+    assert result["messages"][1] == reasoning_item
+    assert result["compressed_tokens"] < result["original_tokens"]
+
+
+def test_compress_responses_api_preserves_structured_content_for_refusal_only_assistant() -> None:
+    long_refusal: Final = " ".join(f"policy_refusal_detail_{i}" for i in range(200))
+    history: Final = [
+        {"role": "developer", "content": "Be helpful."},
+        {
+            "type": "message",
+            "id": "msg_refusal",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "refusal", "refusal": long_refusal}],
+        },
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "Latest reply", "annotations": []}],
+        },
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Fix auth bug"}]},
+    ]
+
+    result: Final = compress(
+        messages=history,
+        model="gpt-4o",
+        call_type=CallTypes.responses,
+        compression_trigger=200,
+        compression_target=80,
+    )
+
+    stubbed_refusal = result["messages"][1]
+    assert stubbed_refusal["role"] == "assistant"
+    assert isinstance(stubbed_refusal["content"], list)
+    assert stubbed_refusal["content"][0]["type"] == "output_text"
+    assert stubbed_refusal["content"][0]["annotations"] == []
+    assert "litellm_content_retrieve" in stubbed_refusal["content"][0]["text"]
