@@ -599,7 +599,6 @@ CHAT_PROVIDERS_OFF_THE_WIRE: Final = MappingProxyType(
              "watsonx_text"),
             VENDOR_AUTH,
         ),
-        "claude_subscription": "sends only to api.anthropic.com and refuses any other api_base",
         "github_copilot": DEVICE_LOGIN,
         "vllm": "runs the local vllm package instead of calling a server",
     }

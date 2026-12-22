@@ -33,6 +33,7 @@ import { cn } from "@/lib/cva.config";
 
 import { useAgents } from "@/app/(dashboard)/hooks/agents/useAgents";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import { useCurrentUser } from "@/app/(dashboard)/hooks/users/useCurrentUser";
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import useIsOrgAdmin from "@/app/(dashboard)/hooks/useIsOrgAdmin";
@@ -57,6 +58,7 @@ import {
   Organization,
   requestErrorActivityCall,
   tagListCall,
+  type UserInfoV2Response,
   userDailyActivityUserPageCall,
 } from "@/components/networking";
 import AdvancedDatePicker from "@/components/shared/advanced_date_picker";
@@ -131,6 +133,14 @@ import { computePromptCachingAnalytics } from "./promptCaching/promptCachingData
 
 const GATEWAY_ENDPOINT_COLORS = ["#2b3fd6", "#ef4444"];
 
+const ownSpendBudget = (
+  user: Pick<UserInfoV2Response, "effective_max_budget" | "max_budget" | "budget_limits">,
+): number | null | undefined => {
+  const maxBudget = user.effective_max_budget ?? user.max_budget ?? null;
+  if (maxBudget === null && (user.budget_limits?.length ?? 0) > 0) return undefined;
+  return maxBudget;
+};
+
 interface UsagePageProps {
   teams: Team[];
   organizations: Organization[];
@@ -166,6 +176,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
 
   const [fetchedTags, setFetchedTags] = useState<FetchedForRange<EntityList[]> | null>(null);
   const { data: agentsResponse } = useAgents();
+  const { data: currentUser } = useCurrentUser();
   const isAdmin = hasProxyWideSpendView(userRole);
   const controlPlane = useControlPlane();
   const canViewErrors = isAdmin && !controlPlane;
@@ -704,6 +715,11 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       totals={totals}
                       loading={loading}
                       requestCountsPending={requestCountsPending}
+                      ownBudget={
+                        currentUser && effectiveUserId !== null && effectiveUserId === userID
+                          ? ownSpendBudget(currentUser)
+                          : undefined
+                      }
                       onOpenModels={openModels}
                       onOpenKeys={openKeys}
                       onOpenUsers={openUsers}

@@ -70,12 +70,28 @@ def is_serializable(value: object):
     return not isinstance(value, non_serializable_types)
 
 
+def _resolve_sampling_rate(env_value: str | None) -> float:
+    if env_value is None or not env_value.strip():
+        return 1.0
+    try:
+        rate: Final = float(env_value)
+        if 0.0 <= rate <= 1.0:
+            return rate
+    except ValueError:
+        pass
+    verbose_logger.warning(
+        "Ignoring invalid ARGILLA_SAMPLING_RATE=%r, it must be a number from 0 to 1. Logging every request", env_value
+    )
+    return 1.0
+
+
 class ArgillaLogger(CustomBatchLogger):
     def __init__(
         self,
         argilla_api_key: str | None = None,
         argilla_dataset_name: str | None = None,
         argilla_base_url: str | None = None,
+        batch_size: int | None = None,
         **kwargs,
     ):
         if litellm.argilla_transformation_object is None:
@@ -87,20 +103,18 @@ class ArgillaLogger(CustomBatchLogger):
             argilla_dataset_name=argilla_dataset_name,
             argilla_base_url=argilla_base_url,
         )
-        self.sampling_rate: float = (
-            float(os.getenv("ARGILLA_SAMPLING_RATE"))
-            if os.getenv("ARGILLA_SAMPLING_RATE") is not None and os.getenv("ARGILLA_SAMPLING_RATE").strip().isdigit()
-            else 1.0
-        )
+        self.sampling_rate: float = _resolve_sampling_rate(os.getenv("ARGILLA_SAMPLING_RATE"))
 
         self.async_httpx_client = get_async_httpx_client(llm_provider=httpxSpecialProvider.LoggingCallback)
         _batch_size: Final = os.getenv("ARGILLA_BATCH_SIZE", None) or litellm.argilla_batch_size
-        if _batch_size:
-            self.batch_size = int(_batch_size)
         asyncio.create_task(self.periodic_flush())
         self.flush_lock = asyncio.Lock()
         self.log_queue: list[object]  # mutable-ok: the batch logger appends to this queue
-        super().__init__(**kwargs, flush_lock=self.flush_lock)
+        super().__init__(
+            **kwargs,
+            flush_lock=self.flush_lock,
+            batch_size=batch_size or (int(_batch_size) if _batch_size else None),
+        )
 
     def validate_argilla_transformation_object(self, argilla_transformation_object: Mapping[str, object]):
         if not isinstance(argilla_transformation_object, dict):
@@ -237,12 +251,7 @@ class ArgillaLogger(CustomBatchLogger):
         self, kwargs: _ArgillaLoggingKwargs, response_obj: object, start_time: object, end_time: object
     ):
         try:
-            sampling_rate: Final = (
-                float(os.getenv("LANGSMITH_SAMPLING_RATE"))
-                if os.getenv("LANGSMITH_SAMPLING_RATE") is not None
-                and os.getenv("LANGSMITH_SAMPLING_RATE").strip().isdigit()
-                else 1.0
-            )
+            sampling_rate: Final = self.sampling_rate
             random_sample: Final = random.random()
             if random_sample > sampling_rate:
                 verbose_logger.info(
