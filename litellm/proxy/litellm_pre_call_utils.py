@@ -5740,6 +5740,7 @@ _NATIVE_MESSAGES_ANTHROPIC_API_HEADER_PROVIDERS: Final = ",".join(
 )
 _ANTHROPIC_OAUTH_CREDENTIAL_PROVIDERS: Final = ",".join(sorted(ANTHROPIC_OAUTH_FORWARD_PROVIDERS))
 _CHATGPT_OAUTH_CREDENTIAL_PROVIDERS: Final = LlmProviders.CHATGPT.value
+_OPENCODE_PROVIDERS: Final = ",".join((LlmProviders.OPENCODE.value, LlmProviders.OPENCODE_GO.value))
 
 
 def forwarded_client_headers_stamp(
@@ -5780,6 +5781,9 @@ def add_provider_specific_headers_to_request(
         for header, value in headers.items()
         if header.lower().startswith(TYPESAFE_DANGER_ZONE_HEADER_PREFIX)
     }
+    opencode_session_headers: Final = {
+        header: value for header, value in headers.items() if header.lower() == "x-opencode-session" and value.strip()
+    }
 
     scoped_headers: Final = [
         scoped_header
@@ -5804,6 +5808,7 @@ def add_provider_specific_headers_to_request(
             ProviderSpecificHeader(
                 custom_llm_provider=LlmProviders.TYPESAFE.value, extra_headers=typesafe_danger_zone_headers
             ),
+            ProviderSpecificHeader(custom_llm_provider=_OPENCODE_PROVIDERS, extra_headers=opencode_session_headers),
             ProviderSpecificHeader(
                 custom_llm_provider=_CHATGPT_OAUTH_CREDENTIAL_PROVIDERS,
                 extra_headers=chatgpt_oauth_credential_headers,

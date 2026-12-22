@@ -991,6 +991,10 @@ def _get_openai_compatible_provider_info(
         from litellm.llms.opencode.common_utils import go_api_base, go_api_key
 
         return model, custom_llm_provider, go_api_key(api_key), go_api_base(api_base, model)
+    elif custom_llm_provider == "opencode":
+        from litellm.llms.opencode.common_utils import opencode_api_base, opencode_api_key
+
+        return model, custom_llm_provider, opencode_api_key(api_key), opencode_api_base(api_base, model=model)
     elif custom_llm_provider == "lambda_ai":
         (
             api_base,

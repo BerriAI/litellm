@@ -4600,6 +4600,7 @@ _COMPLETION_ROUTE_STAGES: Final[tuple[_CompletionRouteStage, ...]] = (
             "scaledown": _complete_with_provider_config,
             "xai": _complete_with_provider_config,
             "groq": _complete_with_provider_config,
+            "opencode": _complete_with_provider_config,
             "opencode_go": _complete_with_provider_config,
             "bedrock_mantle": _complete_with_provider_config,
             "a2a": _complete_with_provider_config,
@@ -5569,6 +5570,7 @@ def completion(
                             "session_id": kwargs.get("session_id"),
                             "metadata": metadata,
                             "litellm_metadata": kwargs.get("litellm_metadata"),
+                            "proxy_server_request": proxy_server_request,
                         }
                     ),
                     default_header=default_affinity_header,
@@ -6270,6 +6272,22 @@ def embedding(
                 client=client,
                 aembedding=aembedding,
                 litellm_params=litellm_params_dict,
+            )
+        elif custom_llm_provider in ("opencode", "opencode_go"):
+            response = base_llm_http_handler.embedding(  # rebind-ok: shared response is assigned per provider branch  # pyright: ignore[reportUnknownMemberType]  # untyped shared embedding handler
+                model=model,
+                input=input,  # pyright: ignore[reportUnknownArgumentType]  # embedding wrapper takes untyped input
+                custom_llm_provider=custom_llm_provider,
+                api_base=api_base,
+                api_key=api_key,
+                logging_obj=logging,
+                timeout=timeout,
+                model_response=EmbeddingResponse(),
+                optional_params=optional_params,
+                client=client,  # pyright: ignore[reportUnknownArgumentType]  # client comes from untyped request kwargs
+                aembedding=aembedding,  # pyright: ignore[reportUnknownArgumentType]  # request flag comes from untyped kwargs
+                litellm_params=litellm_params_dict,
+                headers=headers or {},
             )
         elif (
             custom_llm_provider == "openai"
@@ -7910,8 +7928,10 @@ def transcription(
         base_model=pricing_model,
     )
 
-    uses_openai_transport: Final = custom_llm_provider in OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS and not (
-        provider_config is not None and provider_config.has_native_transcription_endpoint
+    uses_openai_transport: Final = (
+        custom_llm_provider in OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS
+        and custom_llm_provider not in ("opencode", "opencode_go")
+        and not (provider_config is not None and provider_config.has_native_transcription_endpoint)
     )
 
     if custom_llm_provider in AZURE_OPENAI_AUDIO_PROVIDERS and provider_config is None:
@@ -8268,6 +8288,7 @@ def speech(
     elif custom_llm_provider == "openai" or (
         custom_llm_provider in litellm.openai_compatible_providers
         and custom_llm_provider not in AZURE_OPENAI_AUDIO_PROVIDERS
+        and custom_llm_provider not in ("opencode", "opencode_go")
     ):
         if voice is None or not (isinstance(voice, str)):
             raise litellm.BadRequestError(
@@ -8492,7 +8513,10 @@ def speech(
             _is_async=aspeech or False,
             stream=stream_audio,
         )
-    elif custom_llm_provider in ("gnani", "gradium", "openrouter") and text_to_speech_provider_config is not None:
+    elif (
+        custom_llm_provider in ("gnani", "gradium", "openrouter", "opencode")
+        and text_to_speech_provider_config is not None
+    ):
         if api_base is not None:
             litellm_params_dict["api_base"] = api_base
         if api_key is not None:

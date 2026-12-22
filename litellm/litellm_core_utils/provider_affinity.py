@@ -1,4 +1,5 @@
 import re
+import uuid
 from collections.abc import Mapping
 from typing import Final
 
@@ -141,25 +142,55 @@ def get_caller_session_id(litellm_params: object | None) -> str | None:
 ANTHROPIC_MESSAGES_PROTOCOL_HEADERS: Final = frozenset({"anthropic-beta", "anthropic-version"})
 
 
+_OPENCODE_SESSION_HEADER: Final = "x-opencode-session"
+
+
+def _client_affinity_header_value(litellm_params: object | None, header_name: str) -> str | None:
+    proxy_request: Final = _get_value(litellm_params, "proxy_server_request") if litellm_params is not None else None
+    client_headers: Final = as_str_mapping(_get_value(proxy_request, "headers"))
+    return next(
+        (
+            value.strip()
+            for key, value in (client_headers or {}).items()
+            if key.lower() == header_name.lower() and isinstance(value, str) and value.strip()
+        ),
+        None,
+    )
+
+
 def add_provider_affinity_header(
     headers: Mapping[str, object],
     litellm_params: object | None,
     default_header: str | None = None,
     provider_owned_headers: frozenset[str] = frozenset(),
+    *,
+    generate_session_id: bool = True,
 ) -> dict[str, object]:  # mutable-ok: downstream handlers add auth and signing headers
     header_name: Final = _get_provider_affinity_header_name(litellm_params, default_header)
-    if (
-        header_name is None
-        or header_name.lower() in provider_owned_headers
-        or any(key.lower() == header_name.lower() for key in headers)
-    ):
+    if header_name is None or header_name.lower() in provider_owned_headers:
         return dict(headers)
+    existing_headers: Final = tuple(
+        (key, value) for key, value in headers.items() if key.lower() == header_name.lower()
+    )
+    if any(not isinstance(value, str) or value.strip() for _, value in existing_headers):
+        return dict(headers)
+    filtered_headers: Final[Mapping[str, object]] = (
+        {key: value for key, value in headers.items() if key.lower() != header_name.lower()}
+        if existing_headers
+        else headers
+    )
 
-    session_id: Final = get_stable_session_id(litellm_params)
-    if session_id is None:
-        return dict(headers)
+    is_opencode_session: Final = (
+        default_header == _OPENCODE_SESSION_HEADER and header_name.lower() == _OPENCODE_SESSION_HEADER
+    )
+    provided_session: Final = (
+        _client_affinity_header_value(litellm_params, header_name) if is_opencode_session else None
+    ) or get_stable_session_id(litellm_params)
+    if provided_session is None and (not is_opencode_session or not generate_session_id):
+        return dict(filtered_headers)
+    session_id: Final = provided_session or str(uuid.uuid4())
     if any(character != "\t" and (character < " " or character == "\x7f") for character in session_id):
         raise ValueError("session_id cannot contain HTTP header control characters")
     if not session_id.isascii():
         raise ValueError("session_id must be ASCII to be sent as a provider affinity header")
-    return {**headers, header_name: session_id}
+    return {**filtered_headers, header_name: session_id}

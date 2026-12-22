@@ -1382,7 +1382,7 @@ def chunk_usage(chunk: object) -> object:
     return getattr(chunk, "usage", None)
 
 
-PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS: Final = frozenset({"xai", "perplexity", "opencode_go"})
+PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS: Final = frozenset({"xai", "perplexity", "opencode", "opencode_go"})
 
 
 UPSTREAM_USAGE_COST: Final = "upstream_usage_cost"
@@ -1431,7 +1431,7 @@ def _billed_usage_block(response: object) -> object:
     return response.provider_usage if isinstance(response, RerankResponse) else _usage_field(response, "usage")
 
 
-_MESSAGES_REPORTED_COST_PROVIDERS: Final = frozenset({"opencode_go"})
+_MESSAGES_REPORTED_COST_PROVIDERS: Final = frozenset({"opencode", "opencode_go"})
 
 
 def reports_native_messages_cost(custom_llm_provider: object) -> bool:
@@ -1449,6 +1449,7 @@ def native_messages_reported_cost(usage: object, custom_llm_provider: object) ->
 def provider_reported_usage_cost(usage: object, custom_llm_provider: str | None) -> float | None:
     """The request cost a provider states on its usage block, as a number or a breakdown with ``total_cost``.
 
+    OpenCode Console charges ``usage.cost`` (zero on free requests) and falls back to ``usage.opencode.list_cost``.
     OpenCode Go reports the model's list price (peak hours and long-context tiers included) under
     ``usage.opencode.list_cost``, while its ``usage.cost`` is what hit the prepaid balance, 0 inside the plan.
     EmpirioLabs reports the charge under ``usage.cost_usd``, fees for its built-in tools included, even where it
@@ -1456,6 +1457,13 @@ def provider_reported_usage_cost(usage: object, custom_llm_provider: str | None)
     """
     if custom_llm_provider == "opencode_go":
         return _reported_cost_value(_usage_field(_usage_field(usage, "opencode"), "list_cost"))
+    if custom_llm_provider == "opencode":
+        cost: Final = _reported_cost_value(_usage_field(usage, "cost"))
+        return (
+            cost
+            if cost is not None
+            else _reported_cost_value(_usage_field(_usage_field(usage, "opencode"), "list_cost"))
+        )
     if custom_llm_provider == "empiriolabs":
         return _reported_cost_value(_usage_field(usage, "cost_usd"))
     return _reported_cost_value(_usage_field(usage, "cost"))

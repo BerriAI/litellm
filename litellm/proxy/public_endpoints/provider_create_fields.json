@@ -2411,6 +2411,24 @@
     "default_model_placeholder": "laya/english"
   },
   {
+    "provider": "OPENCODE",
+    "provider_display_name": "OpenCode",
+    "litellm_provider": "opencode",
+    "credential_fields": [
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": "OpenCode Console API key",
+        "tooltip": "Use an OpenCode Console API key for pay-as-you-go inference.",
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "glm-5.3"
+  },
+  {
     "provider": "OPENCODE_GO",
     "provider_display_name": "OpenCode Go",
     "litellm_provider": "opencode_go",

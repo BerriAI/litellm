@@ -751,6 +751,7 @@ zerogpu_models: Final[Set[str]] = set()
 v0_models: Set[str] = set()
 vispark_models: Final[Set[str]] = set()
 morph_models: Set[str] = set()
+opencode_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 opencode_go_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 lambda_ai_models: Set[str] = set()
 inception_models: Set[str] = set()
@@ -946,6 +947,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "v0": v0_models,
             "vispark": vispark_models,
             "morph": morph_models,
+            "opencode": opencode_models,
             "opencode_go": opencode_go_models,
             "lambda_ai": lambda_ai_models,
             "inception": inception_models,
@@ -1294,6 +1296,7 @@ def _known_models() -> frozenset[str]:
         | v0_models
         | vispark_models
         | morph_models
+        | opencode_models
         | opencode_go_models
         | lambda_ai_models
         | inception_models
@@ -1447,6 +1450,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "v0": v0_models,
         "vispark": vispark_models,
         "morph": morph_models,
+        "opencode": opencode_models,
         "opencode_go": opencode_go_models,
         "lambda_ai": lambda_ai_models,
         "inception": inception_models,
@@ -2038,6 +2042,10 @@ if TYPE_CHECKING:
     )
     from .llms.vercel_ai_gateway.decisions.transformation import (
         VercelAIGatewayDecisionsConfig as VercelAIGatewayDecisionsConfig,
+    )
+    from .llms.opencode.decisions.transformation import (
+        OpenCodeDecisionsConfig as OpenCodeDecisionsConfig,
+        OpenCodeGoDecisionsConfig as OpenCodeGoDecisionsConfig,
     )
     from .llms.nvidia_nim.rerank.transformation import (
         NvidiaNimRerankConfig as NvidiaNimRerankConfig,

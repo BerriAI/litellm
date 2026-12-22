@@ -5730,7 +5730,7 @@
         "chat_completions": true,
         "responses": true,
         "text_completion": true,
-        "embeddings": false,
+        "embeddings": true,
         "image_generations": false,
         "image_edits": false,
         "audio_transcriptions": false,
@@ -5744,7 +5744,33 @@
         "batches": false,
         "messages": true,
         "interactions": true,
-        "systemone": false,
+        "systemone": true,
+        "a2a": true,
+        "generateContent": true
+      }
+    },
+    "opencode": {
+      "display_name": "OpenCode Console (`opencode`)",
+      "url": "https://docs.litellm.ai/docs/providers/opencode",
+      "endpoints": {
+        "chat_completions": true,
+        "responses": true,
+        "text_completion": true,
+        "embeddings": true,
+        "image_generations": false,
+        "image_edits": false,
+        "audio_transcriptions": true,
+        "audio_speech": true,
+        "rerank": false,
+        "ocr": false,
+        "search": false,
+        "moderations": false,
+        "realtime": false,
+        "video_generations": false,
+        "batches": false,
+        "messages": true,
+        "interactions": true,
+        "systemone": true,
         "a2a": true,
         "generateContent": true
       }

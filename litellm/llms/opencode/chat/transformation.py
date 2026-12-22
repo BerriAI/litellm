@@ -1,5 +1,5 @@
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, ClassVar, Final
+from typing import TYPE_CHECKING, ClassVar, Final, cast
 
 import httpx
 from pydantic import TypeAdapter
@@ -14,12 +14,15 @@ from litellm.llms.base_llm.chat.transformation import BaseConfig
 from litellm.llms.gemini.chat.transformation import GoogleAIStudioGeminiConfig
 from litellm.llms.openai_like.chat.transformation import OpenAILikeChatConfig
 from litellm.llms.opencode.common_utils import (
-    attach_go_reported_cost,
-    go_api_base,
-    go_api_key,
-    go_endpoint,
-    go_headers,
-    go_model_info,
+    OPENCODE_GO_PROVIDER,
+    OPENCODE_PROVIDER,
+    attach_opencode_reported_cost,
+    opencode_api_base,
+    opencode_api_key,
+    opencode_billing_fields,
+    opencode_endpoint,
+    opencode_headers,
+    opencode_model_info,
 )
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
@@ -27,12 +30,18 @@ from litellm.types.utils import ModelResponse, Usage
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.types.llms.vertex_ai import GenerateContentResponseBody
+    from litellm.types.utils import ModelResponseStream
 
 
-class _GoReportedCostMixin:
-    """Record usage.opencode.list_cost so response_cost reflects OpenCode's price, not the static rows."""
+class _OpenCodeReportedCostMixin:
+    """Record OpenCode's reported cost so response_cost reflects it, not the static rows."""
 
-    go_usage_key: str = "usage"
+    usage_key: str = "usage"
+
+    @property
+    def custom_llm_provider(self) -> str:
+        raise NotImplementedError
 
     def transform_response(
         self,
@@ -62,23 +71,27 @@ class _GoReportedCostMixin:
             json_mode=json_mode,
         )
         priced: Final = TypeAdapter(ModelResponse).validate_python(response)
-        attach_go_reported_cost(
-            priced, TypeAdapter(dict[str, object]).validate_json(raw_response.content).get(self.go_usage_key)
-        )
+        raw_body: Final = TypeAdapter(dict[str, object]).validate_json(raw_response.content)
+        attach_opencode_reported_cost(priced, raw_body.get(self.usage_key), provider=self.custom_llm_provider)
         return priced
 
 
-class OpenCodeGoChatConfig(_GoReportedCostMixin, OpenAILikeChatConfig):
+class OpenCodeChatConfig(_OpenCodeReportedCostMixin, OpenAILikeChatConfig):
+    llm_provider: ClassVar[str] = OPENCODE_PROVIDER
+
     @property
     def custom_llm_provider(self) -> str:
-        return "opencode_go"
+        return self.llm_provider
 
     def _get_openai_compatible_provider_info(
         self,
         api_base: str | None,
         api_key: str | None,
     ) -> tuple[str, str | None]:
-        return go_api_base(api_base), go_api_key(api_key)
+        return (
+            opencode_api_base(api_base, provider=self.llm_provider),
+            opencode_api_key(api_key, self.llm_provider),
+        )
 
     def get_supported_openai_params(self, model: str) -> list[str]:  # mutable-ok: matches OpenAIGPTConfig's list return
         supports_reasoning: Final = litellm.supports_reasoning(
@@ -98,27 +111,40 @@ class OpenCodeGoChatConfig(_GoReportedCostMixin, OpenAILikeChatConfig):
         api_key: str | None = None,
         api_base: str | None = None,
     ) -> dict[str, object]:  # mutable-ok: protocol handlers mutate the returned request and headers
-        return go_headers(headers, litellm_params, api_key, model)
+        return opencode_headers(headers, litellm_params, api_key, model, self.llm_provider)
 
     def get_models(
         self, api_key: str | None = None, api_base: str | None = None
     ) -> list[str]:  # mutable-ok: provider discovery requires a list
+        default_base: Final = (
+            get_secret_str("OPENCODE_GO_API_BASE")
+            or get_secret_str("OPENCODE_API_BASE")
+            or "https://opencode.ai/inference/go"
+            if self.llm_provider == OPENCODE_GO_PROVIDER
+            else get_secret_str("OPENCODE_API_BASE") or "https://opencode.ai/inference"
+        )
         response: Final = litellm.module_level_client.get(  # pyright: ignore[reportUnknownMemberType]  # legacy HTTP wrapper has untyped query parameters
             url=ensure_api_route(
-                (api_base or get_secret_str("OPENCODE_GO_API_BASE") or "https://opencode.ai/inference/go")
-                .rstrip("/")
-                .removesuffix("/v1"),
+                (api_base or default_base).rstrip("/").removesuffix("/v1"),
                 "v1/models",
             ),
-            headers={"Authorization": f"Bearer {go_api_key(api_key)}"} if go_api_key(api_key) else {},
+            headers=(
+                {"Authorization": f"Bearer {resolved_key}"}
+                if (resolved_key := opencode_api_key(api_key, self.llm_provider))
+                else {}
+            ),
         )
         response.raise_for_status()
         data: Final = TypeAdapter(dict[str, object]).validate_json(response.content)
         models: Final = TypeAdapter(tuple[Mapping[str, object], ...]).validate_python(data["data"])
-        return [f"opencode_go/{entry['id']}" for entry in models if isinstance(entry.get("id"), str)]
+        return [f"{self.llm_provider}/{entry['id']}" for entry in models if isinstance(entry.get("id"), str)]
 
 
-class _GoMessagesResponseIterator(AnthropicModelResponseIterator, BaseModelResponseIterator):
+class OpenCodeGoChatConfig(OpenCodeChatConfig):
+    llm_provider: ClassVar[str] = OPENCODE_GO_PROVIDER
+
+
+class _OpenCodeMessagesResponseIterator(AnthropicModelResponseIterator, BaseModelResponseIterator):
     http_response: httpx.Response | None = None
 
     def _handle_usage(self, anthropic_usage_chunk: Mapping[str, object]) -> Usage:
@@ -136,7 +162,9 @@ class _GoMessagesResponseIterator(AnthropicModelResponseIterator, BaseModelRespo
         await BaseModelResponseIterator.aclose(self)
 
 
-class OpenCodeGoMessagesChatConfig(_GoReportedCostMixin, AnthropicConfig):
+class OpenCodeMessagesChatConfig(_OpenCodeReportedCostMixin, AnthropicConfig):
+    llm_provider: ClassVar[str] = OPENCODE_PROVIDER
+
     def get_model_response_iterator_for_request(
         self,
         streaming_response: Iterator[str] | AsyncIterator[str] | ModelResponse,
@@ -146,7 +174,7 @@ class OpenCodeGoMessagesChatConfig(_GoReportedCostMixin, AnthropicConfig):
         logging_obj: "Logging | None" = None,
         litellm_params: Mapping[str, object] | None = None,
     ) -> object:
-        iterator: Final = _GoMessagesResponseIterator(
+        iterator: Final = _OpenCodeMessagesResponseIterator(
             streaming_response=streaming_response,
             sync_stream=sync_stream,
             json_mode=json_mode,
@@ -156,7 +184,7 @@ class OpenCodeGoMessagesChatConfig(_GoReportedCostMixin, AnthropicConfig):
 
     @property
     def custom_llm_provider(self) -> str:
-        return "opencode_go"
+        return self.llm_provider
 
     def translates_prompt_cache_breakpoint(self, model: str) -> bool:
         return "claude" in model.lower()
@@ -170,7 +198,10 @@ class OpenCodeGoMessagesChatConfig(_GoReportedCostMixin, AnthropicConfig):
         litellm_params: Mapping[str, object],
         stream: bool | None = None,
     ) -> str:
-        return ensure_api_route(go_api_base(api_base, model).rstrip("/").removesuffix("/v1"), "v1/messages")
+        return ensure_api_route(
+            opencode_api_base(api_base, model=model, provider=self.llm_provider).rstrip("/").removesuffix("/v1"),
+            "v1/messages",
+        )
 
     def validate_environment(
         self,
@@ -182,7 +213,9 @@ class OpenCodeGoMessagesChatConfig(_GoReportedCostMixin, AnthropicConfig):
         api_key: str | None = None,
         api_base: str | None = None,
     ) -> dict[str, object]:  # mutable-ok: protocol handlers mutate the returned request and headers
-        return go_headers({"anthropic-version": "2023-06-01", **headers}, litellm_params, api_key, model)
+        return opencode_headers(
+            {"anthropic-version": "2023-06-01", **headers}, litellm_params, api_key, model, self.llm_provider
+        )
 
     def transform_request(
         self,
@@ -192,10 +225,11 @@ class OpenCodeGoMessagesChatConfig(_GoReportedCostMixin, AnthropicConfig):
         litellm_params: Mapping[str, object],
         headers: Mapping[str, object],
     ) -> dict[str, object]:  # mutable-ok: protocol handlers mutate the returned request and headers
-        max_output: Final[int | None] = TypeAdapter[int | None](int | None).validate_python(
-            go_model_info(model).get("max_output_tokens")
+        raw_max_output: Final = opencode_model_info(model, self.llm_provider).get("max_output_tokens")
+        max_output: Final[int | None] = (
+            raw_max_output if isinstance(raw_max_output, int) and not isinstance(raw_max_output, bool) else None
         )
-        defaults: Final = {"max_tokens": max_output} if max_output else {}
+        defaults: Final[Mapping[str, int]] = {"max_tokens": max_output} if max_output else {}
         raw: Final[object] = super().transform_request(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # legacy Anthropic transformer accepts untyped mappings
             model,
             list(messages),
@@ -229,9 +263,39 @@ class OpenCodeGoMessagesChatConfig(_GoReportedCostMixin, AnthropicConfig):
         }
 
 
-class OpenCodeGoGeminiChatConfig(_GoReportedCostMixin, GoogleAIStudioGeminiConfig):
-    go_usage_key: str = "usageMetadata"
-    _route: ClassVar[str] = "opencode_go"
+class OpenCodeGoMessagesChatConfig(OpenCodeMessagesChatConfig):
+    llm_provider: ClassVar[str] = OPENCODE_GO_PROVIDER
+
+
+def _gemini_model_response_iterator(
+    streaming_response: Iterator[str] | AsyncIterator[str] | ModelResponse,
+    sync_stream: bool,
+    logging_obj: "Logging",
+) -> object:
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import ModelResponseIterator
+
+    class _OpenCodeGeminiModelResponseIterator(ModelResponseIterator):
+        def _apply_stream_usage_metadata(
+            self,
+            processed_chunk: "GenerateContentResponseBody",
+            model_response: "ModelResponseStream",
+            grounding_metadata: list[dict[str, object]],  # mutable-ok: parent iterator signature
+        ) -> Usage | None:
+            usage: Final = super()._apply_stream_usage_metadata(processed_chunk, model_response, grounding_metadata)
+            billing: Final = opencode_billing_fields(processed_chunk.get("usageMetadata"))
+            if usage is None or not billing:
+                return usage
+            return usage.model_copy(update=dict(billing))
+
+    return _OpenCodeGeminiModelResponseIterator(
+        streaming_response=streaming_response, sync_stream=sync_stream, logging_obj=logging_obj
+    )
+
+
+class OpenCodeGeminiChatConfig(_OpenCodeReportedCostMixin, GoogleAIStudioGeminiConfig):
+    usage_key: str = "usageMetadata"
+    llm_provider: ClassVar[str] = OPENCODE_PROVIDER
+    _route: ClassVar[str] = OPENCODE_PROVIDER
 
     @property
     def supports_stream_param_in_request_body(self) -> bool:
@@ -246,18 +310,22 @@ class OpenCodeGoGeminiChatConfig(_GoReportedCostMixin, GoogleAIStudioGeminiConfi
         logging_obj: "Logging | None" = None,
         litellm_params: Mapping[str, object] | None = None,
     ) -> object:
-        from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import ModelResponseIterator
-
         if logging_obj is None:
-            raise ValueError("OpenCode Go Gemini streaming requires the request logging context")
-        iterator: Final = ModelResponseIterator(
-            streaming_response=streaming_response, sync_stream=sync_stream, logging_obj=logging_obj
+            raise ValueError("OpenCode Gemini streaming requires the request logging context")
+        iterator: Final = _gemini_model_response_iterator(
+            streaming_response=streaming_response,
+            sync_stream=sync_stream,
+            logging_obj=logging_obj,
         )
-        return iter(iterator) if sync_stream else iterator
+        return (
+            iter(cast("Iterator[str]", iterator))  # cast-ok: sync stream iterator
+            if sync_stream
+            else iterator
+        )
 
     @property
     def custom_llm_provider(self) -> str:
-        return "opencode_go"
+        return self.llm_provider
 
     def get_complete_url(
         self,
@@ -269,7 +337,11 @@ class OpenCodeGoGeminiChatConfig(_GoReportedCostMixin, GoogleAIStudioGeminiConfi
         stream: bool | None = None,
     ) -> str:
         base: Final = ensure_api_route(
-            go_api_base(api_base, model).rstrip("/").removesuffix("/v1beta"), "v1beta/models"
+            opencode_api_base(api_base, model=model, provider=self.llm_provider)
+            .rstrip("/")
+            .removesuffix("/v1beta")
+            .removesuffix("/v1"),
+            "v1beta/models",
         )
         action: Final = "streamGenerateContent?alt=sse" if stream else "generateContent"
         return f"{base}/{model}:{action}"
@@ -285,7 +357,13 @@ class OpenCodeGoGeminiChatConfig(_GoReportedCostMixin, GoogleAIStudioGeminiConfi
         api_base: str | None = None,
     ) -> dict[str, str]:  # mutable-ok: Gemini handler requires mutable string headers
         return TypeAdapter(dict[str, str]).validate_python(
-            go_headers(headers or {}, litellm_params, api_key if isinstance(api_key, str) else None, model)
+            opencode_headers(
+                headers or {},
+                litellm_params,
+                api_key if isinstance(api_key, str) else None,
+                model,
+                self.llm_provider,
+            )
         )
 
     def transform_request(
@@ -312,11 +390,20 @@ class OpenCodeGoGeminiChatConfig(_GoReportedCostMixin, GoogleAIStudioGeminiConfi
         return TypeAdapter(dict[str, object]).validate_python(body)
 
 
-def go_chat_config(model: str) -> BaseConfig:
-    match go_endpoint(model):
+class OpenCodeGoGeminiChatConfig(OpenCodeGeminiChatConfig):
+    llm_provider: ClassVar[str] = OPENCODE_GO_PROVIDER
+    _route: ClassVar[str] = OPENCODE_GO_PROVIDER
+
+
+def opencode_chat_config(model: str, provider: str = OPENCODE_PROVIDER) -> BaseConfig:
+    match opencode_endpoint(model, provider):
         case "/v1/messages":
-            return OpenCodeGoMessagesChatConfig()
+            return OpenCodeGoMessagesChatConfig() if provider == OPENCODE_GO_PROVIDER else OpenCodeMessagesChatConfig()
         case "/v1beta/models":
-            return OpenCodeGoGeminiChatConfig()
+            return OpenCodeGoGeminiChatConfig() if provider == OPENCODE_GO_PROVIDER else OpenCodeGeminiChatConfig()
         case _:
-            return OpenCodeGoChatConfig()
+            return OpenCodeGoChatConfig() if provider == OPENCODE_GO_PROVIDER else OpenCodeChatConfig()
+
+
+def go_chat_config(model: str) -> BaseConfig:
+    return opencode_chat_config(model, OPENCODE_GO_PROVIDER)
