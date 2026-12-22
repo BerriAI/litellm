@@ -250,7 +250,7 @@ class _StreamedScanPlan:
     context_chars: int
     holdback_chars: int
     conditional_words: tuple[str, ...]
-    cut_between_words: bool
+    exception_phrases: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -342,9 +342,8 @@ def _contains_exception_phrase(phrase: str, text: str) -> bool:
     return phrase in text and re.search(_exception_pattern(phrase), text) is not None
 
 
-def _word_safe_cut(text: str, end: int, reach: int) -> int | None:
-    start: Final = max(end - reach, 1)
-    return max((start + found.start() for found in re.finditer(r"\W", text[start : end + 1])), default=None)
+def _exception_starts_text(phrase: str, text: str) -> bool:
+    return text.startswith(phrase) and re.match(_exception_pattern(phrase), text) is not None
 
 
 def _exception_ends_text(phrase: str, text: str) -> bool:
@@ -2242,13 +2241,20 @@ class ContentFilterGuardrail(CustomGuardrail):
                 for config in self.conditional_categories.values()
                 for word in (*config["identifier_words"], *config["block_words"])
             ),
-            cut_between_words=any(category.exceptions for category in self.loaded_categories.values()),
+            exception_phrases=tuple(
+                itertools.chain.from_iterable(category.exceptions for category in self.loaded_categories.values())
+            ),
         )
 
     @staticmethod
     def _cut_breaks_wider_context(head: str, tail: str, plan: _StreamedScanPlan) -> bool:
+        tail_lower: Final = tail.lower()
+        if re.match(r"\w", head[-1:]) and any(
+            _exception_starts_text(phrase, tail_lower) for phrase in plan.exception_phrases
+        ):
+            return True
         cut_sentence: Final = (
-            SENTENCE_TERMINATORS.split(head.lower())[-1] + SENTENCE_TERMINATORS.split(tail.lower(), maxsplit=1)[0]
+            SENTENCE_TERMINATORS.split(head.lower())[-1] + SENTENCE_TERMINATORS.split(tail_lower, maxsplit=1)[0]
         )
         return any(word in cut_sentence for word in plan.conditional_words)
 
@@ -2258,10 +2264,11 @@ class ContentFilterGuardrail(CustomGuardrail):
         """
         Bound the per-choice buffer rescanned on every streamed chunk.
 
-        Once the buffer exceeds twice the scan context, drop everything but a context-sized
-        tail, moved back to start at a non-word character when exception phrases are loaded, provided no unfinished conditional sentence would leave the buffer,
-        the two halves mask to the same output as the whole (so no match or phrase straddles
-        the cut), and the dropped prefix has already been yielded. A category an exception
+        Once the buffer exceeds twice the scan context, drop everything but the last
+        context-sized tail, provided no unfinished conditional sentence would leave the buffer,
+        the tail does not open with an exception phrase cut out of a longer word, the two halves
+        mask to the same output as the whole (so no match or phrase straddles the cut), and the
+        dropped prefix has already been yielded. A category an exception
         phrase in the dropped prefix excuses stays excused for the rest of the stream.
         Otherwise keep the buffer and retry once it has grown by another context length.
 
@@ -2270,14 +2277,8 @@ class ContentFilterGuardrail(CustomGuardrail):
         if len(state.buffered_text) <= max(2 * plan.context_chars, state.next_trim_len):
             return state
         deferred: Final = replace(state, next_trim_len=len(state.buffered_text) + plan.context_chars)
-        end: Final = len(state.buffered_text) - plan.context_chars
-        cut: Final = (
-            _word_safe_cut(state.buffered_text, end, plan.context_chars // 2) if plan.cut_between_words else end
-        )
-        if cut is None:
-            return deferred
-        head: Final = state.buffered_text[:cut]
-        tail: Final = state.buffered_text[cut:]
+        head: Final = state.buffered_text[: -plan.context_chars]
+        tail: Final = state.buffered_text[-plan.context_chars :]
         if self._cut_breaks_wider_context(head, tail, plan):
             return deferred
         excused: Final = state.excused_categories | self._categories_excused_before(

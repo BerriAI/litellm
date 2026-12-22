@@ -1208,7 +1208,7 @@ class TestContentFilterGuardrail:
             await self._collect_streamed_text(guardrail, chunks, {})
 
     @pytest.mark.asyncio
-    async def test_streaming_hook_trims_a_long_unbroken_word_when_no_exceptions_are_loaded(self):
+    async def test_streaming_hook_trims_a_long_unbroken_word(self):
         scanned_lengths: Final[list[int]] = []
 
         class RecordingGuardrail(ContentFilterGuardrail):
@@ -1223,7 +1223,7 @@ class TestContentFilterGuardrail:
 
         guardrail: Final = RecordingGuardrail(
             guardrail_name="test-streaming-unbroken-word",
-            blocked_words=[BlockedWord(keyword="kumquat", action=ContentFilterAction.BLOCK)],
+            categories=[{"category": "harmful_illegal_weapons", "enabled": True, "action": "BLOCK"}],
             event_hook=GuardrailEventHooks.post_call,
         )
         chunk: Final = "0123456789" * 4
