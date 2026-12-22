@@ -12,7 +12,7 @@ import httpx
 import pytest
 import respx
 from httpx import Client, Headers
-from openai import AsyncAzureOpenAI, AzureOpenAI
+from openai import AsyncAzureOpenAI, AzureOpenAI, RateLimitError
 
 import litellm
 from litellm import completion
@@ -791,3 +791,90 @@ def test_azure_chat_stream_reassembles_tool_call_arguments():
     assert tool_call.function.name == "get_current_weather"
     assert json.loads(tool_call.function.arguments) == {"city": "Boston"}
     assert response.choices[0].finish_reason == "tool_calls"
+
+
+def _rate_limited_speech() -> httpx.Response:
+    return httpx.Response(429, headers={"retry-after": "0"}, json={"error": {"code": "429", "message": "Rate limit"}})
+
+
+async def _direct_speech(use_async: bool, host: str, call_params: Mapping[str, object]) -> None:
+    params: Final = {
+        "model": "azure/tts-1",
+        "input": "hi",
+        "voice": "alloy",
+        "api_key": "test-key",
+        "api_base": f"https://{host}",
+        "api_version": "2025-03-01-preview",
+        **call_params,
+    }
+    await (litellm.aspeech(**params) if use_async else asyncio.to_thread(litellm.speech, **params))
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_azure_speech_retries_max_retries_times_on_new_and_cached_clients(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, use_async: bool, stream: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    host: Final = f"speech-{'async' if use_async else 'sync'}-{'streamed' if stream else 'buffered'}.openai.azure.com"
+    route: Final = respx_mock.route(host=host).mock(return_value=_rate_limited_speech())
+
+    for max_retries in (0, 1, 0):
+        route.reset()
+        with pytest.raises(RateLimitError):
+            await _direct_speech(use_async, host, {"max_retries": max_retries, "stream": stream})
+        assert route.call_count == max_retries + 1
+
+
+@pytest.mark.parametrize("call_params", [{}, {"max_retries": "abc"}], ids=["unset", "not-an-int"])
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_azure_speech_without_a_usable_max_retries_uses_the_configured_default(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, use_async: bool, call_params: Mapping[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr("litellm.llms.azure.common_utils.DEFAULT_MAX_RETRIES", 1)
+    host: Final = f"speech-default-retries-{'async' if use_async else 'sync'}.openai.azure.com"
+    route: Final = respx_mock.route(host=host).mock(return_value=_rate_limited_speech())
+
+    with pytest.raises(RateLimitError):
+        await _direct_speech(use_async, host, call_params)
+
+    assert route.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("call_params", "expected_requests"),
+    [({}, 1), ({"max_retries": 0}, 1), ({"max_retries": 1}, 2)],
+    ids=["unset", "0", "1"],
+)
+@pytest.mark.asyncio
+async def test_azure_router_speech_with_num_retries_zero_retries_only_when_the_caller_sets_max_retries(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    call_params: dict[str, int],
+    expected_requests: int,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    host: Final = "speech-no-retries.openai.azure.com"
+    route: Final = respx_mock.route(host=host).mock(return_value=_rate_limited_speech())
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "narrator",
+                "litellm_params": {
+                    "model": "azure/tts-1",
+                    "api_key": "test-key",
+                    "api_base": f"https://{host}",
+                    "api_version": "2025-03-01-preview",
+                },
+            }
+        ],
+        num_retries=0,
+    )
+
+    with pytest.raises(litellm.RateLimitError):
+        await router.aspeech(model="narrator", input="hi", voice="alloy", **call_params)
+
+    assert route.call_count == expected_requests

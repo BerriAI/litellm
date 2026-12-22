@@ -1171,7 +1171,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
         api_base: str | None,
         api_version: str | None,
         organization: str | None,
-        max_retries: int,
+        max_retries: int | None,
         timeout: float | httpx.Timeout,
         logging_obj: LiteLLMLoggingObj,
         azure_ad_token: str | None = None,
@@ -1181,8 +1181,6 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
         litellm_params: dict | None = None,
         stream: bool = False,
     ) -> HttpxBinaryResponseContent:
-        max_retries = optional_params.pop("max_retries", 2)
-
         if aspeech is not None and aspeech is True:
             return self.async_audio_speech(
                 model=model,
@@ -1209,7 +1207,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             model=model,
             _is_async=False,
             client=client,
-            litellm_params=litellm_params,
+            litellm_params={**(litellm_params or {}), "max_retries": max_retries},
         )
 
         logging_obj.pre_call(
@@ -1240,7 +1238,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
         api_version: str | None,
         azure_ad_token: str | None,
         azure_ad_token_provider: Callable[..., object] | None,
-        max_retries: int,
+        max_retries: int | None,
         timeout: float | httpx.Timeout,
         logging_obj: LiteLLMLoggingObj,
         client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = None,
@@ -1254,7 +1252,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             model=model,
             _is_async=True,
             client=client,
-            litellm_params=litellm_params,
+            litellm_params={**(litellm_params or {}), "max_retries": max_retries},
         )
 
         logging_obj.pre_call(

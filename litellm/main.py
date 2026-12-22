@@ -8208,8 +8208,9 @@ def speech(
         if isinstance(timeout_or_default, openai.Timeout)
         else timeout_or_default
     )
-    if max_retries is None:
-        max_retries = litellm.num_retries or openai.DEFAULT_MAX_RETRIES
+    resolved_max_retries: Final = (
+        (litellm.num_retries or openai.DEFAULT_MAX_RETRIES) if max_retries is None else max_retries
+    )
     litellm_params_dict: Final = get_litellm_params(
         metadata=metadata,
         api_key=api_key or dynamic_api_key,
@@ -8340,7 +8341,7 @@ def speech(
             api_base=api_base,
             organization=organization,
             project=project,
-            max_retries=max_retries,
+            max_retries=resolved_max_retries,
             timeout=http_timeout,
             logging_obj=logging_obj,
             client=client,  # pass AsyncOpenAI, OpenAI client
@@ -8437,7 +8438,7 @@ def speech(
                 azure_ad_token=azure_ad_token,
                 azure_ad_token_provider=kwargs.get("azure_ad_token_provider", None),
                 organization=organization,
-                max_retries=max_retries,
+                max_retries=max_retries if type(max_retries) is int else None,
                 timeout=http_timeout,
                 logging_obj=logging_obj,
                 client=client,  # pass AsyncOpenAI, OpenAI client
