@@ -79,6 +79,15 @@ async def test_server_whose_prefix_contains_the_separator(granted, kept):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("granted, kept", [("id-slack", True), ("id-github", False)])
+async def test_unprefixed_mcp_tool_with_hyphen_follows_its_server(granted, kept):
+    routes = {"close-account": "slack", "search": "slack"}
+    with patch.dict(global_mcp_server_manager.tool_name_to_mcp_server_name_mapping, routes):
+        survivors = await _surviving_tools(["close-account", "search"], mcp_servers=[granted])
+    assert survivors == (["close-account", "search"] if kept else ["search"])
+
+
+@pytest.mark.asyncio
 async def test_grant_that_matches_no_server_still_removes_mcp_tools():
     assert await _surviving_tools(["github-create_issue", "search"], mcp_servers=["deleted-server"]) == ["search"]
 

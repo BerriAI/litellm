@@ -24,6 +24,7 @@ from litellm.types.utils import GenericGuardrailAPIInputs
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.types.llms.openai import ChatCompletionToolParam
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
     from litellm.types.proxy.guardrails.guardrail_hooks.mcp_end_user_permission import (
         MCPEndUserPermissionGuardrailConfigModel,
     )
@@ -84,8 +85,6 @@ class MCPEndUserPermissionGuardrail(CustomGuardrail):
         if allowed_mcp_servers is None:
             return inputs  # No restrictions → pass through unchanged
 
-        from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
-
         verbose_proxy_logger.debug("MCP guardrail: end user restricted to MCP servers: %s", allowed_mcp_servers)
 
         filtered_tools: Final[list[ChatCompletionToolParam]] = []
@@ -93,7 +92,7 @@ class MCPEndUserPermissionGuardrail(CustomGuardrail):
 
         for tool in tools:
             tool_name = self._get_tool_name_from_definition(tool)
-            server = global_mcp_server_manager.server_owning_tool_name_prefix(tool_name) if tool_name else None
+            server = self._get_mcp_server_for_tool(tool_name) if tool_name else None
 
             if server is None or server.server_id in allowed_mcp_servers:
                 filtered_tools.append(tool)
@@ -221,6 +220,22 @@ class MCPEndUserPermissionGuardrail(CustomGuardrail):
     # ------------------------------------------------------------------
     # Private — tool name extraction
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _get_mcp_server_for_tool(tool_name: str) -> "MCPServer | None":
+        """
+        Return the registered server a tool name belongs to, or None for a client function.
+
+        An unprefixed name is looked up only when it contains the separator, so a client
+        function such as "search" is kept even if some MCP server has a tool with that name.
+        """
+        from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+        from litellm.proxy.mcp_server.utils import MCP_TOOL_PREFIX_SEPARATOR
+
+        owner: Final = global_mcp_server_manager.server_owning_tool_name_prefix(tool_name)
+        if owner is not None or MCP_TOOL_PREFIX_SEPARATOR not in tool_name:
+            return owner
+        return global_mcp_server_manager.get_mcp_server_from_tool_name(tool_name)
 
     @staticmethod
     def _get_tool_name_from_definition(tool: object) -> str | None:
