@@ -4,7 +4,7 @@ from typing import Final
 from uuid import uuid4
 
 import yaml
-from integration._support.client import gateway_from_environment
+from integration._support.client import eventually, gateway_from_environment
 from integration._support.database import write_rows
 from integration._support.mcp import call_tool, mcp_peer, tool_calls
 from integration._support.oauth_server import oauth_server
@@ -47,7 +47,11 @@ def test_custom_auth_permission_without_a_stored_row_keeps_calling_a_plain_serve
             yaml.safe_dump(
                 {
                     **settings,
-                    "general_settings": {**general, "custom_auth": "profile_auth.authenticate"},
+                    "general_settings": {
+                        **general,
+                        "custom_auth": "profile_auth.authenticate",
+                        "user_api_key_cache_ttl": 2,
+                    },
                     "mcp_servers": {"archive": server},
                 }
             )
@@ -75,6 +79,17 @@ def test_custom_auth_permission_without_a_stored_row_keeps_calling_a_plain_serve
                 assert refused.status_code == 500, refused.text
                 assert "Reader" in refused.text and "does not exist" in refused.text
             assert not tool_calls(peer.drain())
+            write_rows(
+                'INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, mcp_servers, mcp_auth_profiles) '
+                "VALUES (%s, ARRAY[%s], %s::jsonb)",
+                (absent, _SERVER, json.dumps({_SERVER: "Reader"})),
+                database_url=gateway.database_url,
+            )
+            used_once_expired: Final = eventually(
+                lambda: call_tool(gateway, absent, _SERVER, "archive-add", {"a": 2, "b": 3}),
+                lambda response: response.status_code == 500,
+            )
+            assert "Reader" in used_once_expired.text and "does not exist" in used_once_expired.text
 
 
 _INLINE_AUTH: Final = f"""

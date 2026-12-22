@@ -8,6 +8,11 @@ from litellm.models.object_permission import LiteLLM_ObjectPermissionTable, Stor
 from litellm.proxy._types import UI_TEAM_ID, LiteLLM_TeamTable, SpecialMCPServerNames, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import ObjectPermissionNotFoundError, TeamNotFoundError, get_object_permission
 from litellm.proxy.auth.jwt import ClaimReading
+from litellm.proxy.common_utils.user_api_key_cache import (
+    NO_SAVED_OBJECT_PERMISSION_SENTINEL,
+    get_management_object_ttl,
+    unsaved_object_permission_key,
+)
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler, is_mcp_admitted_user_subject
 from litellm.types.mcp_server.auth_profile_grants import ProfileGrants, UnreadableGrants
 
@@ -76,7 +81,7 @@ async def _with_grant_column(permission_id: str, *, fresh: bool) -> LiteLLM_Obje
 
 async def _custom_auth_permission(caller: UserAPIKeyAuth, link: str | None) -> LiteLLM_ObjectPermissionTable | None:
     """The row ``link`` names or, with no link or stored row, the supplied permission if it states profile grants."""
-    from litellm.proxy.proxy_server import database_url_configured, prisma_client
+    from litellm.proxy.proxy_server import database_url_configured, prisma_client, user_api_key_cache
 
     supplied: Final = caller.object_permission
     stated: Final = supplied if supplied and "mcp_auth_profiles" in supplied.model_fields_set else None
@@ -87,9 +92,14 @@ async def _custom_auth_permission(caller: UserAPIKeyAuth, link: str | None) -> L
         return stated
     if stated and stated.object_permission_id == link and not fresh:
         return stated
+    unsaved: Final = unsaved_object_permission_key(link)
+    if not fresh and await user_api_key_cache.async_get_cache(key=unsaved) == NO_SAVED_OBJECT_PERMISSION_SENTINEL:
+        return stated
     try:
         return await _with_grant_column(link, fresh=fresh)
     except ObjectPermissionNotFoundError:
+        ttl: Final = get_management_object_ttl(user_api_key_cache)
+        await user_api_key_cache.async_set_cache(key=unsaved, value=NO_SAVED_OBJECT_PERMISSION_SENTINEL, ttl=ttl)
         return stated
 
 

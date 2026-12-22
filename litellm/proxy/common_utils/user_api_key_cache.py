@@ -363,6 +363,14 @@ def _validated(cached: object, key: AuthObject, model_type: type[BaseModel], met
 #: entitlement costs no DB read per request.
 USER_NO_MCP_PERMISSION_SENTINEL: Final = "__user_no_mcp_permission__"
 
+#: Cached under ``unsaved_object_permission_key`` when a permission id has no saved row.
+NO_SAVED_OBJECT_PERMISSION_SENTINEL: Final = "__no_saved_object_permission__"
+
+
+def unsaved_object_permission_key(object_permission_id: str) -> AuthObject:
+    return AuthObject.object_permission(f"{object_permission_id}\0unsaved")  # no saved id can hold a NUL
+
+
 #: Cached under ``AuthObject.tag_registry`` when the table exceeds ``TAG_REGISTRY_MAX_SIZE``: registry unusable, fall
 #: back to the per-tag lookup.
 TAG_REGISTRY_OVERFLOW_SENTINEL: Final = "__tag_registry_overflow__"

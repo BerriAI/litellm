@@ -25114,6 +25114,8 @@ async def test_invalidate_cached_object_permissions_broadcasts_to_other_workers(
     assert [call.kwargs["cache_key"] for call in mock_publish.await_args_list] == [
         "object_permission_id:objperm-old",
         "object_permission_id:objperm-new",
+        "object_permission_id:objperm-old\0unsaved",
+        "object_permission_id:objperm-new\0unsaved",
     ]
 
 
