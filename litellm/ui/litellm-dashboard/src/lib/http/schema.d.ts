@@ -67263,8 +67263,25 @@ export interface operations {
                         content_type: string;
                     })[];
                     /**
+                     * Documents
+                     * @description PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, an http(s) URL, or {content_type, base64}
+                     * @default []
+                     */
+                    documents?: (string | {
+                        /**
+                         * Base64
+                         * @description Base64-encoded PDF bytes
+                         */
+                        base64: string;
+                        /**
+                         * Content Type
+                         * @description A PDF media type (application/pdf)
+                         */
+                        content_type: string;
+                    })[];
+                    /**
                      * Input
-                     * @description The text being judged, or user, developer, and system messages. Developer and system messages are input text. User messages can mix input text, images, and JSON.
+                     * @description The text being judged, or user, developer, and system messages. Developer and system messages are input text. User messages can mix input text, images, files, and JSON.
                      */
                     input: string | {
                         /** Content */
@@ -67308,6 +67325,24 @@ export interface operations {
                              * @constant
                              */
                             type: "input_image";
+                        } | {
+                            /**
+                             * File Data
+                             * @description A base64-encoded application/pdf data URL
+                             */
+                            file_data?: string | null;
+                            /**
+                             * File Url
+                             * @description An http(s) URL pointing to a PDF document
+                             */
+                            file_url?: string | null;
+                            /** Filename */
+                            filename?: string | null;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "input_file";
                         } | {
                             /** Data */
                             data: {
@@ -86491,6 +86526,23 @@ export interface operations {
                         content_type: string;
                     })[];
                     /**
+                     * Documents
+                     * @description PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, an http(s) URL, or {content_type, base64}
+                     * @default []
+                     */
+                    documents?: (string | {
+                        /**
+                         * Base64
+                         * @description Base64-encoded PDF bytes
+                         */
+                        base64: string;
+                        /**
+                         * Content Type
+                         * @description A PDF media type (application/pdf)
+                         */
+                        content_type: string;
+                    })[];
+                    /**
                      * Images
                      * @description Images as data URLs or content_type plus base64, for providers that look at images
                      */
@@ -86681,6 +86733,23 @@ export interface operations {
                             /**
                              * Content Type
                              * @description An audio/* media type, such as audio/wav
+                             */
+                            content_type: string;
+                        })[];
+                        /**
+                         * Documents
+                         * @description PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, an http(s) URL, or {content_type, base64}
+                         * @default []
+                         */
+                        documents?: (string | {
+                            /**
+                             * Base64
+                             * @description Base64-encoded PDF bytes
+                             */
+                            base64: string;
+                            /**
+                             * Content Type
+                             * @description A PDF media type (application/pdf)
                              */
                             content_type: string;
                         })[];
@@ -92027,8 +92096,25 @@ export interface operations {
                         content_type: string;
                     })[];
                     /**
+                     * Documents
+                     * @description PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, an http(s) URL, or {content_type, base64}
+                     * @default []
+                     */
+                    documents?: (string | {
+                        /**
+                         * Base64
+                         * @description Base64-encoded PDF bytes
+                         */
+                        base64: string;
+                        /**
+                         * Content Type
+                         * @description A PDF media type (application/pdf)
+                         */
+                        content_type: string;
+                    })[];
+                    /**
                      * Input
-                     * @description The text being judged, or user, developer, and system messages. Developer and system messages are input text. User messages can mix input text, images, and JSON.
+                     * @description The text being judged, or user, developer, and system messages. Developer and system messages are input text. User messages can mix input text, images, files, and JSON.
                      */
                     input: string | {
                         /** Content */
@@ -92072,6 +92158,24 @@ export interface operations {
                              * @constant
                              */
                             type: "input_image";
+                        } | {
+                            /**
+                             * File Data
+                             * @description A base64-encoded application/pdf data URL
+                             */
+                            file_data?: string | null;
+                            /**
+                             * File Url
+                             * @description An http(s) URL pointing to a PDF document
+                             */
+                            file_url?: string | null;
+                            /** Filename */
+                            filename?: string | null;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "input_file";
                         } | {
                             /** Data */
                             data: {
@@ -96111,6 +96215,23 @@ export interface operations {
                         content_type: string;
                     })[];
                     /**
+                     * Documents
+                     * @description PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, an http(s) URL, or {content_type, base64}
+                     * @default []
+                     */
+                    documents?: (string | {
+                        /**
+                         * Base64
+                         * @description Base64-encoded PDF bytes
+                         */
+                        base64: string;
+                        /**
+                         * Content Type
+                         * @description A PDF media type (application/pdf)
+                         */
+                        content_type: string;
+                    })[];
+                    /**
                      * Images
                      * @description Images as data URLs or content_type plus base64, for providers that look at images
                      */
@@ -96301,6 +96422,23 @@ export interface operations {
                             /**
                              * Content Type
                              * @description An audio/* media type, such as audio/wav
+                             */
+                            content_type: string;
+                        })[];
+                        /**
+                         * Documents
+                         * @description PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, an http(s) URL, or {content_type, base64}
+                         * @default []
+                         */
+                        documents?: (string | {
+                            /**
+                             * Base64
+                             * @description Base64-encoded PDF bytes
+                             */
+                            base64: string;
+                            /**
+                             * Content Type
+                             * @description A PDF media type (application/pdf)
                              */
                             content_type: string;
                         })[];
