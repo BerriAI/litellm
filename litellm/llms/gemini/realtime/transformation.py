@@ -831,6 +831,8 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             )
         except DefsInliningBudgetExceededError as error:
             return RealtimeSessionUpdateRejection(code="invalid_value", message=str(error), param="session.tools")
+        except Exception:  # noqa: BLE001  # the setup build reports any other failure itself, as before
+            return None
         return None
 
     def setup_session_update_rejection(

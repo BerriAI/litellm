@@ -3470,6 +3470,31 @@ async def test_default_mode_rejects_an_output_modality_the_model_cannot_produce(
 
 
 @pytest.mark.asyncio
+async def test_default_mode_answers_a_bad_field_beside_a_malformed_ref_tool_with_the_fields_error(monkeypatch):
+    nameless_ref_tool: Final = {
+        "type": "function",
+        "parameters": {
+            "type": "object",
+            "properties": {"a": {"$ref": "#/$defs/A"}},
+            "$defs": {"A": {"type": "string"}},
+        },
+    }
+    update: Final = json.dumps(
+        {"type": "session.update", "session": {"modalities": ["text"], "tools": [nameless_ref_tool]}}
+    )
+    streaming, backend_ws = _gemini_default_mode_streaming(
+        monkeypatch, [update, _TEXT_ITEM_CREATE], model="gemini-live-2.5-flash-native-audio"
+    )
+
+    await streaming.client_ack_messages()
+
+    errors: Final = [event["error"] for event in _events_sent_to_client(streaming) if event["type"] == "error"]
+    assert [(error["code"], error["param"]) for error in errors] == [("invalid_value", "session.output_modalities")]
+    frames: Final = [json.loads(call.args[0]) for call in backend_ws.send.await_args_list]
+    assert [next(iter(frame)) for frame in frames] == ["setup", "clientContent"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("modalities", "drop_params"),
     [(["text", "audio"], False), (["text"], True)],
