@@ -256,6 +256,7 @@ def test_ocr_drop_params_sends_the_request_without_only_the_invalid_option(
     [
         {"model": DI_MODEL, "outputContentFormat": "html"},
         {"model": DI_MODEL, "pages": [-1]},
+        {"model": DI_MODEL, "pages": "27-"},
         {"model": DI_MODEL, "features": [1]},
         {"model": DI_MODEL, "locale": ["en-US", "fr-FR"]},
         {"model": DI_MODEL, "queryFields": "Total,,Vendor"},
@@ -269,6 +270,7 @@ def test_ocr_drop_params_sends_the_request_without_only_the_invalid_option(
     ids=[
         "azure_di_output_content_format",
         "azure_di_negative_page",
+        "azure_di_open_page_range",
         "azure_di_numeric_feature",
         "azure_di_locale_list",
         "azure_di_blank_query_field",

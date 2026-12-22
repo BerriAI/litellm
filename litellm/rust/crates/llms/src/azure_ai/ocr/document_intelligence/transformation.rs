@@ -463,35 +463,32 @@ fn normalize_pages_param(
             return Err(Error::Pages(PagesFault::Shape));
         }
     };
-    normalized
-        .split(',')
-        .map(normalize_page_token)
-        .collect::<Result<Vec<_>, _>>()
-        .map(|tokens| Some(tokens.join(",")))
-}
-
-fn normalize_page_token(token: &str) -> Result<String, Error> {
-    let Some((start, end)) = token.split_once('-') else {
-        return page_number(token).map(str::to_owned);
-    };
-    let (start, end) = (start.trim(), end.trim());
-    if start.is_empty() && end.is_empty() {
+    if !normalized.split(',').all(valid_page_token) {
         return Err(Error::Pages(PagesFault::Range));
     }
-    for bound in [start, end].into_iter().filter(|bound| !bound.is_empty()) {
-        page_number(bound)?;
-    }
-    Ok(format!("{start}-{end}"))
-}
-
-fn page_number(token: &str) -> Result<&str, Error> {
-    if token.is_empty() || !token.chars().all(|character| character.is_ascii_digit()) {
-        return Err(Error::Pages(PagesFault::Range));
-    }
-    if token.chars().all(|digit| digit == '0') {
+    if normalized
+        .split([',', '-'])
+        .any(|page| page.chars().all(|digit| digit == '0'))
+    {
         return Err(Error::Pages(PagesFault::BelowFirstPage));
     }
-    Ok(token)
+    Ok(Some(normalized))
+}
+
+fn valid_page_token(token: &str) -> bool {
+    let mut parts = token.split('-');
+    let start = parts.next().unwrap_or_default();
+    if start.is_empty() || !start.chars().all(|character| character.is_ascii_digit()) {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(end) => {
+            !end.is_empty()
+                && end.chars().all(|character| character.is_ascii_digit())
+                && parts.next().is_none()
+        }
+    }
 }
 
 fn normalize_features_param(features: Option<&Value>) -> Result<Option<String>, Error> {
@@ -1262,18 +1259,23 @@ mod tests {
     }
 
     #[rstest]
-    #[case::open_end(json!("27-"), "27-")]
-    #[case::open_start(json!("-2"), "-2")]
-    #[case::spaced_range(json!("1 - 3"), "1-3")]
-    #[case::spaced_open_end(json!(["2", "28 -"]), "2,28-")]
-    fn open_and_spaced_page_ranges_reach_azure_as_it_reads_them(
+    #[case::open_end(json!("27-"))]
+    #[case::open_start(json!("-2"))]
+    #[case::last_page_text(json!("-1"))]
+    #[case::last_page_text_list(json!(["-1"]))]
+    #[case::spaced_range(json!("1 - 3"))]
+    #[case::spaced_open_end(json!(["2", "28 -"]))]
+    fn page_text_outside_the_digit_range_grammar_is_a_400_with_the_drop_params_hint(
         #[case] input: Value,
-        #[case] expected: &str,
     ) {
+        let error = map(json!({"pages": input})).unwrap_err();
+
         assert_eq!(
-            map(json!({"pages": input})).unwrap().pages.as_deref(),
-            Some(expected)
+            format!("{error:?}"),
+            format!("{:?}", Error::Pages(PagesFault::Range))
         );
+        assert_eq!(error.http_status_code(), Some(400));
+        assert!(error.to_string().ends_with(DROP_PARAMS_HINT), "{error}");
     }
 
     #[rstest]
@@ -1509,6 +1511,8 @@ mod tests {
     #[rstest]
     #[case::negative_page(json!({"drop_params": true, "pages": [-1]}))]
     #[case::bad_range(json!({"drop_params": true, "pages": "abc"}))]
+    #[case::open_range(json!({"drop_params": true, "pages": "27-"}))]
+    #[case::last_page_text(json!({"drop_params": true, "pages": ["-1"]}))]
     #[case::zero_page(json!({"drop_params": true, "pages": "0"}))]
     #[case::bad_features(json!({"drop_params": true, "features": [1]}))]
     #[case::injected_features(json!({"drop_params": true, "features": "languages&pages=9"}))]
