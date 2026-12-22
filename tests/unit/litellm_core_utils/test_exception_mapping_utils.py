@@ -716,6 +716,19 @@ context_window_test_cases = [
         '{"error": {"message": "Invalid \'user\': string too long.", "code": "string_above_max_length"}}',
         False,
     ),
+    # HTTP 413 body-size rejection that reuses context_length_exceeded code
+    # See: https://github.com/BerriAI/litellm/issues/60584
+    (
+        '{"error": {"type": "invalid_request_error", "code": "context_length_exceeded", '
+        '"message": "Request bodies must be at most 64 MiB. Please reduce the length of '
+        'the messages or attachments, or run compaction."}}',
+        False,
+    ),
+    (
+        'OpenAIException - Error code: 413 - {\'error\': {\'message\': "Request bodies must be at most 64 MiB.", '
+        '\'code\': \'context_length_exceeded\'}}',
+        False,
+    ),
 ]
 
 
