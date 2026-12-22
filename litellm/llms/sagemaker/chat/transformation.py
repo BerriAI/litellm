@@ -176,6 +176,7 @@ class SagemakerChatConfig(OpenAIGPTConfig, BaseAWSLLM):
                 data=signed_json_body if signed_json_body is not None else data,
                 stream=True,
                 logging_obj=logging_obj,
+                timeout=timeout,
             )
         except httpx.HTTPStatusError as e:
             raise SagemakerError(status_code=e.response.status_code, message=e.response.text)
@@ -227,6 +228,7 @@ class SagemakerChatConfig(OpenAIGPTConfig, BaseAWSLLM):
                 data=signed_json_body if signed_json_body is not None else data,
                 stream=True,
                 logging_obj=logging_obj,
+                timeout=timeout,
             )
         except httpx.HTTPStatusError as e:
             raise SagemakerError(status_code=e.response.status_code, message=e.response.text)
