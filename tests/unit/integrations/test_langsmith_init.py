@@ -856,7 +856,7 @@ def test_sync_logging_keeps_runs_only_when_sending_them_again_could_help(
     )
     logger: Final = LangsmithLogger(langsmith_api_key="key", langsmith_base_url="https://langsmith.example")
     logger.batch_size = 2
-    logger._start_sync_flush_timer = MagicMock()
+    logger._start_sync_flusher = MagicMock()
 
     for name in ("a", "b"):
         logger.log_success_event(_sync_event(name), None, None, None)
@@ -899,7 +899,7 @@ def test_exit_upload_shares_one_deadline_between_credentials(
 
     route: Final = respx_mock.post(url__regex=r".*/runs/batch").mock(side_effect=hang)
     logger: Final = LangsmithLogger(langsmith_api_key="key")
-    logger._start_sync_flush_timer = MagicMock()
+    logger._start_sync_flusher = MagicMock()
     for key in ("k1", "k2", "k3"):
         event = {**_sync_event(key), "standard_callback_dynamic_params": {"langsmith_api_key": key}}
         logger.log_success_event(event, None, None, None)
@@ -915,7 +915,7 @@ def test_a_forked_child_leaves_the_parents_runs_to_the_parent(
 ) -> None:
     route: Final = respx_mock.post("https://langsmith.example/api/v1/runs/batch").respond(202)
     logger: Final = LangsmithLogger(langsmith_api_key="key", langsmith_base_url="https://langsmith.example")
-    logger._start_sync_flush_timer = MagicMock()
+    logger._start_sync_flusher = MagicMock()
     logger.log_success_event(_sync_event("parent"), None, None, None)
 
     monkeypatch.setattr("litellm.integrations.langsmith.os.getpid", lambda: -1)
@@ -927,30 +927,34 @@ def test_a_forked_child_leaves_the_parents_runs_to_the_parent(
     assert _sent_names(route) == [["child"]]
 
 
-def test_a_run_logged_during_a_timed_upload_gets_its_own_upload(respx_mock: respx.MockRouter) -> None:
+def test_runs_logged_during_a_slow_timed_upload_follow_it_on_the_same_thread(respx_mock: respx.MockRouter) -> None:
     uploading: Final = threading.Event()
     release: Final = threading.Event()
     second: Final = threading.Event()
+    senders: Final[list[threading.Thread]] = []
 
     def record(request: httpx.Request) -> httpx.Response:
-        if json.loads(request.content)["post"][0]["name"] == "b":
-            second.set()
-        else:
+        senders.append(threading.current_thread())
+        if json.loads(request.content)["post"][0]["name"] == "a":
             uploading.set()
             release.wait(timeout=10)
+        else:
+            second.set()
         return httpx.Response(202)
 
-    respx_mock.post("https://langsmith.example/api/v1/runs/batch").mock(side_effect=record)
+    route: Final = respx_mock.post("https://langsmith.example/api/v1/runs/batch").mock(side_effect=record)
     logger: Final = LangsmithLogger(langsmith_api_key="key", langsmith_base_url="https://langsmith.example")
     logger.flush_interval = 0.05
 
     logger.log_success_event(_sync_event("a"), None, None, None)
     assert uploading.wait(timeout=10)
-    logger.log_success_event(_sync_event("b"), None, None, None)
-    arrived: Final = second.wait(timeout=10)
+    for name in ("b", "c", "d"):
+        logger.log_success_event(_sync_event(name), None, None, None)
     release.set()
 
-    assert arrived
+    assert second.wait(timeout=10)
+    assert _sent_names(route) == [["a"], ["b", "c", "d"]]
+    assert len(set(senders)) == 1
 
 
 def test_exit_sends_the_queue_before_it_waits_for_a_stuck_timed_upload(
@@ -971,7 +975,6 @@ def test_exit_sends_the_queue_before_it_waits_for_a_stuck_timed_upload(
     logger.flush_interval = 0.05
     logger.log_success_event(_sync_event("stuck"), None, None, None)
     assert uploading.wait(timeout=10)
-    logger.flush_interval = 60
     logger.log_success_event(_sync_event("last"), None, None, None)
 
     logger._flush_at_exit()

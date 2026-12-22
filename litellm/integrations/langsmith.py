@@ -115,8 +115,8 @@ class LangsmithLogger(CustomBatchLogger):
             self.batch_size = int(_batch_size)
         self.log_queue: list[LangsmithQueueObject] = []
         self._sync_pid: int | None = None
-        self._sync_flush_timer: threading.Timer | None = None
-        self._timer_uploads: tuple[threading.Thread, ...] = ()
+        self._sync_flusher: threading.Thread | None = None
+        self._exiting = threading.Event()
         self._flush_task: asyncio.Task[None] | None = self._start_periodic_flush_task()
 
     def _start_periodic_flush_task(self) -> asyncio.Task[None] | None:
@@ -325,7 +325,7 @@ class LangsmithLogger(CustomBatchLogger):
             if len(self.log_queue) >= self.batch_size:
                 self._send_batch()
             else:
-                self._start_sync_flush_timer()
+                self._start_sync_flusher()
 
         except Exception:
             verbose_logger.exception("Langsmith Layer Error - log_success_event error")
@@ -599,41 +599,44 @@ class LangsmithLogger(CustomBatchLogger):
                 return
             if self._sync_pid is not None:
                 self.log_queue.clear()
+                self._sync_flusher = None
             self._sync_pid = pid
         atexit.register(self._flush_at_exit)
 
-    def _start_sync_flush_timer(self) -> None:
-        """Sends a partial batch after flush_interval, for services that go quiet or never exit cleanly"""
+    def _start_sync_flusher(self) -> None:
+        """Starts the thread that sends partial batches, unless it is already running"""
         with self._queue_lock:
-            if self._sync_flush_timer is not None and self._sync_flush_timer.is_alive():
+            if self._sync_flusher is not None:
                 return
-            timer: Final = threading.Timer(self.flush_interval, self._send_queue_on_timer)
-            timer.daemon = True
+            flusher: Final = threading.Thread(target=self._flush_until_empty, name="langsmith-flush", daemon=True)
             try:
-                timer.start()
+                flusher.start()
             except RuntimeError:
                 verbose_logger.debug("Langsmith, the interpreter is exiting, so the exit flush sends the queue")
                 return
-            self._sync_flush_timer = timer
+            self._sync_flusher = flusher
 
-    def _send_queue_on_timer(self) -> None:
-        upload: Final = threading.current_thread()
-        with self._queue_lock:
-            # Runs logged from here on miss this upload, so they need a timer of their own
-            self._sync_flush_timer = None
-            self._timer_uploads = (*(other for other in self._timer_uploads if other.is_alive()), upload)
-        self._send_queue_sync()
+    def _flush_until_empty(self) -> None:
+        """Sends what is queued every flush_interval, for services that go quiet or never exit cleanly
+
+        One thread per logger, however long LangSmith takes to answer"""
+        while not self._exiting.wait(self.flush_interval):
+            self._send_queue_sync()
+            with self._queue_lock:
+                # A run is queued before its caller asks for a flusher, so it is either seen here or starts a new one
+                if not self.log_queue:
+                    self._sync_flusher = None
+                    return
 
     def _flush_at_exit(self) -> None:
         if self._sync_pid != os.getpid():
             return
         deadline: Final = time.monotonic() + EXIT_FLUSH_TIMEOUT_SECONDS
-        timer: Final = self._sync_flush_timer
-        if timer is not None:
-            timer.cancel()
+        flusher: Final = self._sync_flusher
+        self._exiting.set()
         self._send_queue_sync(deadline)
-        for upload in self._timer_uploads:
-            upload.join(timeout=max(0.0, deadline - time.monotonic()))
+        if flusher is not None:
+            flusher.join(timeout=max(0.0, deadline - time.monotonic()))
         self._send_queue_sync(deadline)
 
     def _send_batch(self):
@@ -666,7 +669,7 @@ class LangsmithLogger(CustomBatchLogger):
         with self._queue_lock:
             self.log_queue[:0] = queue_objects
             del self.log_queue[: max(0, len(self.log_queue) - self.max_queue_size)]
-        self._start_sync_flush_timer()
+        self._start_sync_flusher()
 
     async def flush_queue(self) -> None:
         async with self.flush_lock:
