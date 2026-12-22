@@ -568,6 +568,7 @@ async def _dispatch_virtual_mcp_tool(
         handle_mcp_tool_call,
         handle_mcp_tool_search,
         handle_skill_search,
+        mcp_tool_search_enabled,
     )
 
     if mcp_proxy_mode and name not in MCP_PROXY_TOOL_NAMES:
@@ -673,16 +674,12 @@ async def _dispatch_virtual_mcp_tool(
     if name not in VIRTUAL_TOOL_NAMES:
         return None
 
-    if not getattr(
-        getattr(user_api_key_auth, "object_permission", None),
-        "mcp_tool_search_enabled",
-        False,
-    ):
+    if not mcp_tool_search_enabled(user_api_key_auth):
         return CallToolResult(
             content=[
                 TextContent(
                     type="text",
-                    text=f"Tool {name} requires mcp_tool_search_enabled on the key",
+                    text=f"Tool {name} requires mcp_tool_search_enabled on the key or its team",
                 )
             ],
             is_error=True,
@@ -3990,17 +3987,14 @@ async def _execute_handle_list_tools(
         from litellm.proxy.mcp_server.tool_search import (
             get_mcp_proxy_tool_definitions,
             get_virtual_tool_definitions,
+            mcp_tool_search_enabled,
         )
 
         if context.mcp_proxy_mode:
             if params.cursor is not None:
                 raise MCPError(code=INVALID_PARAMS, message="Invalid pagination cursor; start a fresh listing")
             return ListToolsResult(tools=[Tool.model_validate(d) for d in get_mcp_proxy_tool_definitions()])
-        if getattr(
-            getattr(user_api_key_auth, "object_permission", None),
-            "mcp_tool_search_enabled",
-            False,
-        ):
+        if mcp_tool_search_enabled(user_api_key_auth):
             if params.cursor is not None:
                 raise MCPError(code=INVALID_PARAMS, message="Invalid pagination cursor; start a fresh listing")
             return ListToolsResult(

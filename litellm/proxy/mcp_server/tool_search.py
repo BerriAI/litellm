@@ -222,6 +222,14 @@ def _permission_layers(user_api_key_dict: UserAPIKeyAuth) -> tuple[LiteLLM_Objec
     )
 
 
+def mcp_tool_search_enabled(user_api_key_dict: UserAPIKeyAuth | None) -> bool:
+    """The key's mcp_tool_search_enabled when it sets one, else its team's, so a team can turn tool search on."""
+    if user_api_key_dict is None:
+        return False
+    choices: Final = (layer.mcp_tool_search_enabled for layer in _permission_layers(user_api_key_dict))
+    return next((choice for choice in choices if choice is not None), False)
+
+
 def _embedding_override(user_api_key_dict: UserAPIKeyAuth) -> str | None:
     return _first_set(layer.mcp_tool_search_embedding_model for layer in _permission_layers(user_api_key_dict))
 

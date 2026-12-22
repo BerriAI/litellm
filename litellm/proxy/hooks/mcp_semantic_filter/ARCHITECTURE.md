@@ -94,3 +94,16 @@ The filter fails gracefully:
 - If filtering fails → Return all tools (no impact on functionality)
 - If query extraction fails → Skip filtering
 - If no matches found → Return all tools
+
+## Agents: prefer MCP tool search
+
+This filter guesses the right tools once per request from the last user message. Agents that run many turns do better with MCP tool search, where the gateway lists a few search tools (`mcp_tool_search` and `mcp_tool_call`) and the agent looks tools up when it needs them. Tool search embeds tools lazily and caches each vector by its text, so nothing is indexed at startup and a changed tool description is simply embedded again the next time it is searched. The tool list the model sees stays the same from turn to turn, which keeps prompt caching working.
+
+Turn it on for every key in a team with the team's `object_permission.mcp_tool_search_enabled`, or for one key with the key's own setting. A key that sets it explicitly wins over its team. Ranking is configured in `litellm_settings.mcp_tool_search`.
+
+```yaml
+litellm_settings:
+  mcp_tool_search:
+    embedding_model: text-embedding-3-small
+    top_k: 5
+```
