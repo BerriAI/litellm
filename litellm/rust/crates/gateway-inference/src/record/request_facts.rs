@@ -49,6 +49,10 @@ pub struct RequestFacts {
     /// caller can put anything in it.
     #[redact(with = "[REDACTED]")]
     pub spend_logs_metadata: Option<Map<String, Value>>,
+    /// Whether the request's own header asks for its logs without prompts and answers, whatever the
+    /// proxy's setting. Python drops the header that asks to keep them, except for a key or team
+    /// whose metadata allows it, which `admit` leaves to Python.
+    pub asks_for_redaction: bool,
 }
 
 /// What a request's `x-litellm-spend-logs-metadata` holds.
@@ -97,9 +101,16 @@ impl RequestFacts {
                 SpendLogsMetadata::Logged(metadata) => Some(metadata),
                 SpendLogsMetadata::Unset | SpendLogsMetadata::Unread => None,
             },
+            asks_for_redaction: headers
+                .iter()
+                .any(|(name, value)| name == ENABLE_MESSAGE_REDACTION && !value.is_empty()),
         }
     }
 }
+
+/// The header that takes a request's prompt and answer out of its logs. Its `x-` spelling is an
+/// `x-litellm-` header, which `admit` sends to Python.
+const ENABLE_MESSAGE_REDACTION: &str = "litellm-enable-message-redaction";
 
 /// The visible ASCII headers of `request` as its client sent them.
 fn sent_headers(request: &Request) -> Vec<(String, String)> {
@@ -299,5 +310,24 @@ mod tests {
         );
         let debug = format!("{facts:?}");
         assert!(!debug.contains("credential-value") && debug.contains("[REDACTED]"));
+    }
+
+    #[rstest]
+    #[case::neither(&[], false)]
+    #[case::enabled(&[("litellm-enable-message-redaction", "true")], true)]
+    #[case::any_text_enables_it(&[("Litellm-Enable-Message-Redaction", "false")], true)]
+    #[case::empty_text_does_not(&[("litellm-enable-message-redaction", "")], false)]
+    #[case::a_caller_cannot_opt_out(
+        &[("litellm-enable-message-redaction", "true"), ("litellm-disable-message-redaction", "1")],
+        true
+    )]
+    fn a_request_header_takes_its_messages_out_of_the_logs(
+        #[case] sent: &[(&str, &str)],
+        #[case] expected: bool,
+    ) {
+        assert_eq!(
+            RequestFacts::of(&request(None, sent), false).asks_for_redaction,
+            expected
+        );
     }
 }
