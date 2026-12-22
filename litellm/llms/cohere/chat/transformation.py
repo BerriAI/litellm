@@ -1,4 +1,5 @@
 import json
+import reprlib
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from dataclasses import replace
@@ -212,6 +213,15 @@ class CohereChatConfig(BaseConfig):
                 optional_params["tools"] = value
             if param == "seed":
                 optional_params["seed"] = value
+            if param == "tool_choice" and value != "auto" and not (drop_params or litellm.drop_params is True):
+                raise litellm.utils.UnsupportedParamsError(
+                    status_code=400,
+                    message=(
+                        f"Cohere's v1 chat API has no tool_choice, so {model} cannot take "
+                        f"tool_choice={reprlib.repr(value)}. Set `litellm.drop_params=True` or pass "
+                        "`drop_params=True` to drop it."
+                    ),
+                )
         return optional_params
 
     def transform_request(
