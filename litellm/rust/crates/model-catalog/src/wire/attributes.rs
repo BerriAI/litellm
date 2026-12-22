@@ -66,6 +66,7 @@ attributes! {
     /// What depends on Amazon Bedrock serving the model.
     bedrock_provider_config: BedrockProviderCostMapConfig,
     comment: String,
+    computer_use_tool_type: ComputerUseToolType,
     /// Reasoning effort the provider applies when the request omits reasoning_effort. Gates whether a non-default temperature or the top_p/logprobs sampling params are accepted, which hold only when the effort resolves to 'none'.
     default_reasoning_effort: EffortLevel,
     /// Date the provider deprecates the model, YYYY-MM-DD.
@@ -782,6 +783,8 @@ mod tests {
     #[case::deprecation_source_not_a_url_string("deprecation_source", json!(7), false)]
     #[case::thinking_on_by_default("thinking_on_by_default", json!(true), true)]
     #[case::thinking_on_by_default_not_a_flag("thinking_on_by_default", json!("yes"), false)]
+    #[case::computer_use_tool_type("computer_use_tool_type", json!("computer_20251124"), true)]
+    #[case::unknown_computer_use_tool_type("computer_use_tool_type", json!("computer_toolset_20260801"), false)]
     #[case::reasoning_contexts("reasoning_contexts", json!(["reasoning", "non_reasoning"]), true)]
     #[case::reasoning_modes("reasoning_modes", json!(["none", "adaptive"]), true)]
     #[case::reasoning_context_not_a_list("reasoning_contexts", json!("reasoning"), false)]
