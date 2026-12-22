@@ -1550,7 +1550,12 @@ class _RejectsBeforeTheCall(CustomLogger):
         self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
     ) -> None:
         rejection: Final = litellm.ServiceUnavailableError(message="budget reached", llm_provider="", model="")
-        rejection.headers = {"Retry-After": "17", "X-Check": "kept", "Set-Cookie": "session=1", "Content-Length": "1"}
+        rejection.headers = {
+            "Retry-After": "17",
+            "X-Check": "kept",
+            "Set-Cookie": "session=1",
+            "X-LiteLLM-Call-Id": "raised",
+        }
         raise rejection
 
 
@@ -1567,11 +1572,13 @@ def test_create_keeps_the_safe_headers_of_a_litellm_error_a_callback_raised(monk
         response: Final = client.post(
             "/v1/batches",
             json={"input_file_id": "file-plain", "endpoint": "/v1/chat/completions", "completion_window": "24h"},
+            headers={"x-litellm-call-id": "call-1"},
         )
 
     assert response.status_code == 503, response.text
     relayed: Final = {name: response.headers.get(name) for name in ("retry-after", "x-check", "set-cookie")}
     assert relayed == {"retry-after": "17", "x-check": "kept", "set-cookie": None}, response.headers
+    assert response.headers.get_list("x-litellm-call-id") == ["call-1"]
 
 
 _UPSTREAM_BATCH_CREATE: Final = httpx.Request("POST", "https://api.openai.com/v1/batches")
