@@ -1332,6 +1332,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_none_reasoning_effort": {"type": "boolean"},
             "supports_xhigh_reasoning_effort": {"type": "boolean"},
             "supports_max_reasoning_effort": {"type": "boolean"},
+            "supports_persistent_reasoning": {"type": "boolean"},
             "reasoning_effort_levels": {
                 "type": "array",
                 "items": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]},

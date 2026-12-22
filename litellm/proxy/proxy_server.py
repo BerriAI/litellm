@@ -633,7 +633,7 @@ from litellm.proxy.common_utils.hook_cache import HookCache
 from litellm.proxy.common_utils.html_forms.default_credentials_hint import should_hide_default_credentials_hint
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF100  # legacy module exports
     check_file_size_under_limit,
-    decode_form_fallbacks,
+    decode_form_routing_fields,
     dispatches_url_model,
     get_form_data,
     parse_json_route_body,
@@ -796,6 +796,7 @@ from litellm.proxy.fine_tuning_endpoints.endpoints import router as fine_tuning_
 from litellm.proxy.fine_tuning_endpoints.endpoints import set_fine_tuning_config
 from litellm.proxy.google_endpoints.endpoints import google_token_count_request
 from litellm.proxy.google_endpoints.endpoints import router as google_router
+from litellm.proxy.granian_respawn import report_worker_failed, report_worker_started
 from litellm.proxy.guardrails.init_guardrails import (
     init_guardrails_v2,
     initialize_guardrails,
@@ -833,6 +834,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     SCHEDULER_PRIORITY_HEADER,
     LiteLLMProxyRequestSetup,
     add_litellm_data_to_request,
+    drop_client_set_user_api_key_fields,
     parse_litellm_settings_drop_params,
     request_routing_metadata,
     request_served_model,
@@ -1805,7 +1807,13 @@ def _forget_prisma_client() -> None:
 @asynccontextmanager
 async def proxy_startup_event(app: FastAPI) -> AsyncGenerator[ProxyLifespanState, None]:
     with GracefulShutdownManager.capture_sigterm():
-        async with AsyncExitStack() as resources, _proxy_lifespan(app, resources) as state:
+        async with AsyncExitStack() as resources:
+            try:
+                state: Final = await resources.enter_async_context(_proxy_lifespan(app, resources))
+            except (Exception, SystemExit):
+                await report_worker_failed()
+                raise
+            report_worker_started()
             yield state
 
 
@@ -14277,7 +14285,7 @@ async def audio_transcriptions(
         # Use meteorjson to parse JSON data, meteorjson speeds up requests significantly
         form_data: Final = await get_form_data(request)
         requested_response_format: Final = form_data.get("response_format")
-        data = {**decode_form_fallbacks(_form_fields_without_file(form_data)), **data}
+        data = {**decode_form_routing_fields(_form_fields_without_file(form_data)), **data}
 
         # Include original request and headers in the data
         data = await add_litellm_data_to_request(
@@ -15088,6 +15096,14 @@ def _count_options_with_defaults(
         {name: defaults[name] for name in COUNT_TOKEN_OPTION_NAMES if defaults.get(name) is not None}
     )
     return MappingProxyType(without_dropped_paths({**default_options, **count_options}, additional_drop_params))
+
+
+def _cleared_reasoning_effort(request: TokenCountRequest) -> Mapping[str, JsonValue]:
+    return (
+        {"reasoning_effort": None}
+        if request.reasoning_effort is None and "reasoning_effort" in request.model_fields_set
+        else {}
+    )
 
 
 def _deployment_with_request_drop_settings(
@@ -16160,13 +16176,17 @@ async def token_counter(
                     call_endpoint=call_endpoint,
                     request_litellm_params=MappingProxyType(
                         {
-                            name: value
-                            for name, value in (
-                                ("drop_params", counted_request.drop_params),
-                                ("additional_drop_params", counted_request.additional_drop_params),
-                                ("instructions", counted_request.instructions),
-                            )
-                            if value is not None
+                            **{
+                                name: value
+                                for name, value in (
+                                    ("drop_params", counted_request.drop_params),
+                                    ("additional_drop_params", counted_request.additional_drop_params),
+                                    ("instructions", counted_request.instructions),
+                                    ("extra_body", counted_request.extra_body),
+                                )
+                                if value is not None
+                            },
+                            **_cleared_reasoning_effort(counted_request),
                         }
                     ),
                     litellm_call_id=call_id,
@@ -19921,6 +19941,7 @@ async def async_queue_request(
         str_keyed_body: Final = as_str_mapping(queued_body)
         data: Final = str_keyed_body if isinstance(str_keyed_body, dict) else {**unpackable_mapping(queued_body)}
         data.pop(STREAM_USAGE_INJECTED_FIELD, None)
+        drop_client_set_user_api_key_fields(data)
         await refuse_s3_media_the_key_may_not_read(
             data, user_api_key_dict, general_settings, proxy_logging_obj.get_proxy_hook("managed_files")
         )
@@ -21913,6 +21934,13 @@ _GENERAL_SETTINGS_UI_LITELLM_FIELDS: Final[dict[str, GeneralSettingsUILiteLLMFie
             "forgiving it. Applies to key, user, team, team member, org, tag and end-user budgets."
         ),
     },
+    "strip_base64_files_from_logs": {
+        "type": "Boolean",
+        "description": (
+            "Drops file, image, audio, and video parts from the request messages that logging callbacks receive, "
+            "keeping the text parts. The request sent to the provider is unchanged."
+        ),
+    },
     "personal_key_model_access_from_teams": {
         "type": "Boolean",
         "description": (
@@ -22578,6 +22606,8 @@ async def get_config(
 
         _data_to_return = _apply_callback_role_gate(_data_to_return, is_full_admin)
 
+        from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
+
         # Check if slack alerting is on
         _alerting: Final = _general_settings.get("alerting", [])
         alerting_data: Final = []
@@ -22587,7 +22617,7 @@ async def get_config(
             )
             _slack_env_vars: Final = _apply_alerting_env_role_gate(_slack_values, is_full_admin)
 
-            _alerting_types: Final = proxy_logging_obj.slack_alerting_instance.alert_types
+            _alerting_types: Final = proxy_logging_obj.slack_alerting_instance.selected_alert_types()
             _all_alert_types: Final = proxy_logging_obj.slack_alerting_instance._all_possible_alert_types()
             _alerts_to_webhook: Final = _apply_webhook_role_gate(
                 proxy_logging_obj.slack_alerting_instance.alert_to_webhook_url, is_full_admin
@@ -22632,6 +22662,7 @@ async def get_config(
             "callbacks": _data_to_return,
             "alerts": alerting_data,
             "active_alerting_destinations": tuple(_alerting),
+            **({"agent_change_alerts": True} if change_requests_enabled() else {}),
             "router_settings": _router_settings,
             "available_callbacks": all_available_callbacks,
         }
@@ -23288,10 +23319,14 @@ async def get_routes():
     """
     Get a list of available routes in the FastAPI application.
     """
+    from litellm.proxy.agent_endpoints.change_request_route import ChangeRequestGatedRoute
     from litellm.proxy.common_utils.get_routes import GetRoutes
+    from litellm.proxy.management.roles.feature_flag import RolesGatedRoute
 
     routes: Final = []
     for route in app.routes:
+        if isinstance(route, (ChangeRequestGatedRoute, RolesGatedRoute)):
+            continue
         endpoint_route = attribute_or_none(route, "endpoint")
         if endpoint_route is not None:
             routes.extend(

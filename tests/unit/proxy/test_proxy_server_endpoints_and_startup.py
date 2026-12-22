@@ -12661,6 +12661,23 @@ def test_log_auth_failure_key_identity_follows_db_config_reload(monkeypatch, wor
     assert litellm.log_auth_failure_key_identity is db_value
 
 
+@pytest.mark.parametrize("worker_value, db_value", [(True, False), (False, True)])
+def test_strip_base64_files_from_logs_follows_db_config_reload(monkeypatch, worker_value, db_value):
+    """A dashboard edit of `strip_base64_files_from_logs` lands on the DB row; every worker must
+    take that value on its next config reload."""
+    import litellm.proxy.proxy_server as ps
+
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", worker_value)
+
+    pc = ps.ProxyConfig()
+    pc._apply_litellm_settings_db_values(
+        pc._prepared_db_settings_values("litellm_settings", {"strip_base64_files_from_logs": db_value})
+    )
+
+    assert litellm.strip_base64_files_from_logs is db_value
+    assert ps._GENERAL_SETTINGS_UI_LITELLM_FIELDS["strip_base64_files_from_logs"]["type"] == "Boolean"
+
+
 @pytest.mark.asyncio
 async def test_db_stored_datadog_redaction_settings_apply_before_logger_init(monkeypatch: pytest.MonkeyPatch):
     """A DB-only litellm_settings row that pairs success_callback: ["datadog"] with

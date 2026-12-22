@@ -74,6 +74,7 @@ from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.integrations.custom_logger_v2.selection import RequestSelection
 from litellm.litellm_core_utils.core_helpers import (
     apply_best_effort_alias,
+    as_object_list,
     as_str_mapping,
     attribute_or_none,
     decoded_json_object,
@@ -508,7 +509,7 @@ from litellm.types.litellm_params import (
     PROMPT_MANAGEMENT_APPLIED_FIELD,
     STREAM_USAGE_INJECTED_FIELD,
 )
-from litellm.types.llms.anthropic import ANTHROPIC_API_HEADERS
+from litellm.types.llms.anthropic import ANTHROPIC_ADVISOR_TOOL_TYPE, ANTHROPIC_API_HEADERS
 from litellm.types.router import (
     BaggageMappedTagsStamp,
     ForwardedClientHeaders,
@@ -669,6 +670,7 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
 )
 
 _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
+    "user_api_key",
     "used_client_oauth_token",
     "claude_subscription_usage",
     "disable_global_guardrails",
@@ -991,6 +993,22 @@ def _key_or_team_allows_client_mock_response(
         user_api_key_dict=user_api_key_dict,
         metadata_key=_ALLOW_CLIENT_MOCK_RESPONSE_METADATA_KEY,
     )
+
+
+def drop_client_set_user_api_key_fields(
+    fields: MutableMapping[str, object],  # mutable-ok: strips the request dict later hooks and logging share
+) -> None:
+    user_api_key_fields: Final = tuple(key for key in fields if key.startswith("user_api_key_"))
+    for key in user_api_key_fields:
+        fields.pop(key)
+
+
+def drop_client_set_user_api_key_metadata_fields(
+    data: MutableMapping[str, object],  # mutable-ok: strips the metadata the request carries on
+) -> None:
+    for slot in ("metadata", "litellm_metadata"):
+        if (raw := data.get(slot)) is not None and _holds_metadata_object(raw):
+            drop_client_set_user_api_key_fields(normalized_metadata_slot(data, slot))
 
 
 def _key_or_team_allows_client_message_redaction_opt_out(
@@ -2486,9 +2504,15 @@ class LiteLLMProxyRequestSetup:
         Workaround for client request from Vercel's AI SDK.
         """
         num_retries_header: Final = headers.get("x-litellm-num-retries", None)
-        if num_retries_header is not None:
+        if num_retries_header is None:
+            return None
+        try:
             return int(num_retries_header)
-        return None
+        except ValueError:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid x-litellm-num-retries header: {num_retries_header!r}. Expected an integer.",
+            ) from None
 
     @staticmethod
     def get_spend_logs_metadata_from_request_headers(headers: Mapping[str, str]) -> object:
@@ -3703,12 +3727,14 @@ async def add_litellm_data_to_request(
     from litellm.proxy.proxy_server import llm_router, premium_user
     from litellm.types.proxy.litellm_pre_call_utils import RedactedDict, SecretFields
 
-    apply_best_effort_alias(cast("dict[str, object]", data))  # cast-ok: JSON request keys are strings
+    _body: Final = cast("dict[str, object]", data)  # cast-ok: JSON request keys are strings
+    apply_best_effort_alias(_body)
     # Strip internal-only keys from user input before the proxy sets its own.
     # These keys are injected by the proxy itself below — user-supplied values
     # must not be trusted.
     _allow_client_mock_response: Final = _key_or_team_allows_client_mock_response(user_api_key_dict)
     _allow_client_message_redaction_opt_out = _key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict)
+    drop_client_set_user_api_key_fields(_body)
     for _internal_key in _UNTRUSTED_ROOT_CONTROL_FIELDS:
         if _allow_client_mock_response and _internal_key in _CLIENT_MOCK_CONTROL_FIELDS:
             continue
@@ -4211,6 +4237,11 @@ async def add_litellm_data_to_request(
     # Team Model Aliases
     _update_model_if_team_alias_exists(
         data=data,
+        user_api_key_dict=user_api_key_dict,
+    )
+
+    _update_advisor_models_if_team_alias_exists(
+        data=cast(dict[str, object], data),  # cast-ok: request body is a str-keyed JSON object
         user_api_key_dict=user_api_key_dict,
     )
 
@@ -4734,6 +4765,29 @@ def _update_model_if_team_alias_exists(
         _warn_stale_team_alias_once(rewrite.warning.key, rewrite.warning.message, *rewrite.warning.args)
     if rewrite.target is not None:
         data["model"] = rewrite.target
+
+
+def _advisor_tool_with_team_alias(tool: object, user_api_key_dict: UserAPIKeyAuth, llm_router: Router | None) -> object:
+    fields: Final = as_str_mapping(tool)
+    if fields is None or fields.get("type") != ANTHROPIC_ADVISOR_TOOL_TYPE:
+        return tool
+    target: Final = team_alias_target(fields.get("model"), user_api_key_dict, llm_router)
+    return tool if target is None else {**fields, "model": target}
+
+
+def _update_advisor_models_if_team_alias_exists(
+    data: dict[str, object],  # mutable-ok: request preparation rewrites the body tools in place
+    user_api_key_dict: UserAPIKeyAuth,
+) -> None:
+    """Point each native advisor tool's model at the team's alias target, as is done for ``model``."""
+    tools: Final = as_object_list(data.get("tools"))
+    if not tools or not user_api_key_dict.team_model_aliases:
+        return
+    from litellm.proxy.proxy_server import llm_router
+
+    data["tools"] = [  # rebind-ok: data is an out-param
+        _advisor_tool_with_team_alias(tool, user_api_key_dict, llm_router) for tool in tools
+    ]
 
 
 @dataclass(frozen=True, slots=True)

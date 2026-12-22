@@ -34233,12 +34233,6 @@ export interface components {
              */
             disable_spend_logs: boolean;
             /**
-             * Enable Change Requests
-             * @description Turn on change requests for agents. Off by default.
-             * @default false
-             */
-            enable_change_requests: boolean;
-            /**
              * Enable Claude Code Gateway
              * @description serve the Claude Code gateway protocol (https://code.claude.com/docs/en/claude-apps-gateway) under /claude_code_gateway: OAuth device-flow sign-in reusing proxy SSO, plus managed settings and OTLP telemetry ingestion. Off by default
              */
@@ -34515,6 +34509,12 @@ export interface components {
              * @description When true, a gateway-managed OAuth2 MCP server whose authorization server advertises Client ID Metadata Document support identifies itself with the gateway's public metadata document URL even when that authorization server also offers dynamic client registration. Requires a public HTTPS PROXY_BASE_URL the authorization server can fetch. Default false: dynamic client registration is used whenever the authorization server offers it, and the metadata document only when it does not.
              */
             mcp_prefer_client_id_metadata_document?: boolean | null;
+            /**
+             * Mcp Remove Single Server Prefix
+             * @description When true, single-server MCP gateway endpoints (/mcp/{server} and /{server}/mcp) omit the LiteLLM server prefix from listed tool, prompt, resource, and resource-template names. Aggregate /mcp, x-mcp-servers header-scoped requests, multi-server selections, access-group endpoints, and /mcp/proxy keep prefixes. Off by default.
+             * @default false
+             */
+            mcp_remove_single_server_prefix: boolean;
             /**
              * Mcp Require Explicit Server Scope
              * @description Require aggregate MCP requests to include x-mcp-servers unless a toolset or gateway OAuth session already scopes the server. Off by default.
@@ -38926,16 +38926,16 @@ export interface components {
              */
             group_search_base: string;
             /**
-             * Interval Minutes
-             * @default 30
-             */
-            interval_minutes: number;
-            /**
              * Litellm Match Field
              * @default user_email
              * @enum {string}
              */
             litellm_match_field: "user_email" | "user_id" | "sso_user_id";
+            /**
+             * Max Run Seconds
+             * @default 600
+             */
+            max_run_seconds: number;
             /**
              * Member Attribute
              * @default member
@@ -38946,6 +38946,11 @@ export interface components {
              * @default uid
              */
             member_lookup_attribute: string;
+            /**
+             * Schedule
+             * @default *\/30 * * * *
+             */
+            schedule: string;
             /**
              * Server Url
              * @default
@@ -54819,6 +54824,7 @@ export interface components {
             }[] | null;
             /** Drop Params */
             drop_params?: boolean | null;
+            extra_body?: components["schemas"]["JsonValue"];
             instructions?: components["schemas"]["JsonValue"];
             /** Messages */
             messages?: {
@@ -70522,7 +70528,7 @@ export interface operations {
         parameters: {
             query?: {
                 /** @description Number of keys to get. Will return Top 'n' keys. */
-                limit?: number;
+                limit?: number | null;
             };
             header?: never;
             path?: never;

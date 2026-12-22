@@ -2,7 +2,7 @@ import json
 import os
 import unittest
 from datetime import datetime
-from typing import Final
+from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
@@ -409,3 +409,45 @@ def test_braintrust_logger_initialization_reuses_instance(monkeypatch: pytest.Mo
 
     assert isinstance(first, BraintrustLogger)
     assert second is first
+
+
+_TEXT_PART: Final = {"type": "text", "text": "What is in this picture?"}
+_IMAGE_PART: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("log_path", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("strip_files", "logged_content"),
+    [(True, [_TEXT_PART]), (False, [_TEXT_PART, _IMAGE_PART])],
+)
+async def test_braintrust_event_input_drops_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+    log_path: Literal["sync", "async"],
+    strip_files: bool,
+    logged_content: list[dict[str, object]],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip_files)
+    logger: Final = BraintrustLogger(api_key="test-key", api_base="https://api.braintrustdata.com/v1")
+    logger.default_project_id = "default-project"
+    kwargs: Final = {
+        "messages": [{"role": "user", "content": [_TEXT_PART, _IMAGE_PART]}],
+        "litellm_params": {"metadata": {}},
+        "litellm_call_id": "call-attachment",
+        "standard_logging_object": {},
+    }
+    call_time: Final = datetime(2026, 1, 1)
+
+    with respx.mock(assert_all_called=True) as router:
+        insert: Final = router.post("https://api.braintrustdata.com/v1/project_logs/default-project/insert").mock(
+            return_value=httpx.Response(200, json={"ok": True})
+        )
+        match log_path:
+            case "sync":
+                logger.log_success_event(kwargs, None, call_time, call_time)
+            case "async":
+                await logger.async_log_success_event(kwargs, None, call_time, call_time)
+
+    event: Final = json.loads(insert.calls[0].request.content)["events"][0]
+    assert event["input"] == [{"role": "user", "content": logged_content}]
