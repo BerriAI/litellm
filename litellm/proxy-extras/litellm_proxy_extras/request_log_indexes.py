@@ -89,9 +89,7 @@ REQUEST_LOG_INDEXES: Final = (
         "LiteLLM_SpendLogDelivery_retry_due_idx",
         '("next_attempt_at", "delivery_id") WHERE ((state = \'pending\'::"AccountingDeliveryState") AND (attempts > 0))',
     ),
-    RequestLogIndex(
-        "LiteLLM_SpendLogDelivery", "LiteLLM_SpendLogDelivery_batch_idx", '("delivery_id") WHERE is_batch'
-    ),
+    RequestLogIndex("LiteLLM_SpendLogDelivery", "LiteLLM_SpendLogDelivery_batch_idx", '("delivery_id") WHERE is_batch'),
     RequestLogIndex(
         "LiteLLM_SpendLogDelivery",
         "LiteLLM_SpendLogDelivery_fresh_due_idx",
