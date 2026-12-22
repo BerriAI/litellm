@@ -1843,6 +1843,7 @@ async def _common_key_generation_helper(
     )
 
     validate_budget_duration(data.budget_duration)
+    _reject_soft_budget_on_budget_tier(data.soft_budget, data.budget_id, "/key/generate")
     if prisma_client is not None:
         await validate_scalar_budget_attachment(prisma_client, data.budget_id)
     requested_metadata: Final = attribute_or_none(data, "metadata")
@@ -3268,6 +3269,14 @@ def _validate_soft_budget_value(soft_budget: float | None) -> None:
         raise HTTPException(
             status_code=400,
             detail={"error": f"soft_budget must be a non-negative finite number. Received: {soft_budget}"},
+        )
+
+
+def _reject_soft_budget_on_budget_tier(soft_budget: float | None, budget_id: str | None, route: str) -> None:
+    if soft_budget is not None and budget_id is not None:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": f"soft_budget and budget_id cannot be set in the same {route} request."},
         )
 
 
@@ -4900,6 +4909,7 @@ async def update_key_fn(
             )
 
         _validate_soft_budget_value(data.soft_budget)
+        _reject_soft_budget_on_budget_tier(data.soft_budget, data.budget_id, "/key/update")
 
         # get the row from db
         existing_key_row: Final = (

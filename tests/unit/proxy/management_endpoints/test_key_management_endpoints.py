@@ -2064,7 +2064,6 @@ async def test_rejected_key_generation_deletes_created_budget_and_default_permis
     with pytest.raises((HTTPException, ProxyException)) as exc:
         await _common_key_generation_helper(
             data=GenerateKeyRequest(
-                budget_id="caller-budget-id",
                 project_id="project-b",
                 key_alias="lens-models-race" if rejection == "alias_conflict" else None,
                 soft_budget=3.5,
@@ -2133,6 +2132,46 @@ async def test_key_generation_does_not_delete_rows_for_other_http_exceptions(
     budget_table.delete.assert_not_awaited()
     object_permission_table.create.assert_awaited_once_with(data={"vector_stores": ["default-vector-store"]})
     object_permission_table.delete.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_key_generation_rejects_a_soft_budget_on_a_budget_tier_before_writing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prisma_client, budget_table, _ = _key_generation_prisma_client(None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_client)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", False)
+
+    with pytest.raises(HTTPException) as exc:
+        await _common_key_generation_helper(
+            data=GenerateKeyRequest(budget_id="paid-tier", soft_budget=3.5),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"),
+            litellm_changed_by=None,
+            team_table=None,
+        )
+
+    assert exc.value.status_code == 400
+    assert "soft_budget and budget_id" in str(exc.value.detail)
+    budget_table.create.assert_not_awaited()
+    prisma_client.insert_data.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_key_update_rejects_a_soft_budget_on_a_budget_tier(monkeypatch: pytest.MonkeyPatch) -> None:
+    prisma_client, _, _ = _key_generation_prisma_client(None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_client)
+
+    with pytest.raises(ProxyException) as exc:
+        await update_key_fn(
+            request=MagicMock(),
+            data=UpdateKeyRequest(key="hashed-key", budget_id="paid-tier", soft_budget=3.5),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"),
+            litellm_changed_by=None,
+        )
+
+    assert exc.value.code == "400"
+    assert "soft_budget and budget_id" in str(exc.value.message)
 
 
 @pytest.mark.asyncio
