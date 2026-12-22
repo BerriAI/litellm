@@ -1385,6 +1385,23 @@ class LLMCachingHandler:
                 logging_obj=logging_obj,
                 kwargs=kwargs,
             )
+        elif call_type in (
+            CallTypes.decisions.value,
+            CallTypes.adecisions.value,
+            CallTypes.systemone.value,
+            CallTypes.asystemone.value,
+        ) and isinstance(cached_result, dict):
+            from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
+
+            decision_response: Final[OpenAIDecisionResponse | DecisionsResponse] = (
+                OpenAIDecisionResponse(**cached_result)
+                if isinstance(cached_result.get("answers"), list)
+                else DecisionsResponse(**cached_result)
+            )
+            _set_cached_hidden_param(decision_response, "cache_hit", True)
+            if stored_model_prefix is not None:
+                _set_cached_hidden_param(decision_response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, stored_model_prefix)
+            cached_result = decision_response
         elif (call_type == "aresponses" or call_type == "responses") and isinstance(cached_result, dict):
             use_chat_completion_cache: Final = _is_chat_completion_cached_dict(cached_result)
             if use_chat_completion_cache:
@@ -1646,7 +1663,11 @@ class LLMCachingHandler:
         if litellm.cache is None or litellm.cache.supported_call_types is None:
             return False
         call_type: Final = str(original_function.__name__)
-        covering_call_types: Final = ("aresponses", "responses") if call_type == "aresponses" else (call_type,)
+        covering_call_types: Final[tuple[str, ...]] = {
+            "aresponses": ("aresponses", "responses"),
+            "adecisions": ("adecisions", "decisions"),
+            "asystemone": ("asystemone", "systemone"),
+        }.get(call_type, (call_type,))
         return any(name in litellm.cache.supported_call_types for name in covering_call_types)
 
     async def add_streaming_response_to_cache(self, processed_chunk: ModelResponse) -> None:

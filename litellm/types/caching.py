@@ -47,6 +47,10 @@ CachingSupportedCallTypes = Literal[
     "aresponses",
     "anthropic_messages",
     "aanthropic_messages",
+    "decisions",
+    "adecisions",
+    "systemone",
+    "asystemone",
 ]
 
 DEFAULT_CACHING_SUPPORTED_CALL_TYPES: tuple[CachingSupportedCallTypes, ...] = (
@@ -64,6 +68,10 @@ DEFAULT_CACHING_SUPPORTED_CALL_TYPES: tuple[CachingSupportedCallTypes, ...] = (
     "aresponses",
     "anthropic_messages",
     "aanthropic_messages",
+    "decisions",
+    "adecisions",
+    "systemone",
+    "asystemone",
 )
 
 
