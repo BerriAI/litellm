@@ -8,7 +8,7 @@ Canonical definition for ``litellm_proxymodeltable``. Re-exported from
 import json
 from datetime import datetime
 
-from pydantic import ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, model_validator
 
 from litellm.types.llms.base import LiteLLMPydanticObjectBase
 
@@ -58,3 +58,20 @@ class LiteLLM_ProxyModelTable(LiteLLMPydanticObjectBase):
         if self.model_info:
             return self.model_info.get("team_public_model_name")
         return None
+
+
+class StoredProxyModel(BaseModel):
+    """One ``litellm_proxymodeltable`` row exactly as stored, so ``litellm_params`` is still encrypted. The JSON
+    columns are not checked, since one unreadable row must not stop the other deployments from loading."""
+
+    model_config = ConfigDict(frozen=True, protected_namespaces=(), hide_input_in_errors=True)
+
+    model_id: str
+    model_name: str
+    litellm_params: object
+    model_info: object = None
+    blocked: bool
+    created_at: datetime
+    created_by: str
+    updated_at: datetime
+    updated_by: str

@@ -39,6 +39,7 @@ from litellm.rust_bridge._rust import (
     RustObjectPermissionRepository,
     RustOrganizationRepository,
     RustProjectRepository,
+    RustProxyModelRepository,
     RustSpendLogRepository,
     RustTagRepository,
     RustTeamMembershipRepository,
@@ -355,6 +356,25 @@ _END_USER_RESTRICTIONS: Sequence[str] = (
     "default_model",
     "object_permission_id",
 )
+
+
+@dataclass
+class FakeProxyModelStore:
+    """``LiteLLM_ProxyModelTable`` rows. A read that does not prefer the writer sees ``replica`` when it is set.
+    ``error`` is raised by the next read."""
+
+    rows: list[Mapping[str, object]] = field(default_factory=list)
+    replica: list[Mapping[str, object]] | None = None
+    error: Exception | None = None
+
+    async def find_all(self, *, prefer_writer: bool = False) -> list[str]:
+        error, self.error = self.error, None
+        if error is not None:
+            raise error
+        return [
+            to_json(row).decode()
+            for row in (self.replica if self.replica is not None and not prefer_writer else self.rows)
+        ]
 
 
 @dataclass
@@ -830,6 +850,26 @@ class FakeKeyOwnersStore:
         )
 
 
+def proxy_model_row(
+    model_id: str,
+    model_name: str = "gpt-4o",
+    litellm_params: object = None,
+    model_info: object = None,
+    created_by: str = "admin",
+) -> Mapping[str, object]:
+    return {
+        "model_id": model_id,
+        "model_name": model_name,
+        "litellm_params": litellm_params if litellm_params is not None else {"model": "openai/gpt-4o"},
+        "model_info": model_info,
+        "blocked": False,
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "created_by": created_by,
+        "updated_at": "2026-01-01T00:00:00+00:00",
+        "updated_by": created_by,
+    }
+
+
 @dataclass
 class RustAuthStores:
     key: FakeKeyStore = field(default_factory=FakeKeyStore)
@@ -846,6 +886,7 @@ class RustAuthStores:
     team_membership: FakeTeamMembershipStore = field(default_factory=FakeTeamMembershipStore)
     organization: FakeOrganizationStore = field(default_factory=FakeOrganizationStore)
     project: RustStoreRows = field(default_factory=RustStoreRows)
+    proxy_model: FakeProxyModelStore = field(default_factory=FakeProxyModelStore)
     tag: TagRows = field(default_factory=TagRows)
     access_group: RustStoreRows = field(default_factory=RustStoreRows)
     object_permission: RustStoreRows = field(default_factory=RustStoreRows)
@@ -867,6 +908,7 @@ class RustAuthStores:
             RustTeamMembershipRepository: self.team_membership,
             RustOrganizationRepository: self.organization,
             RustProjectRepository: FakeProjectStore(self.project),
+            RustProxyModelRepository: self.proxy_model,
             RustTagRepository: FakeTagStore(self.tag),
             RustAccessGroupRepository: FakeAccessGroupStore(self.access_group),
             RustObjectPermissionRepository: FakeObjectPermissionStore(self.object_permission),

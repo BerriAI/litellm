@@ -48,6 +48,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.model_access_group_budget_repository import ModelAccessGroupBudgetRepository
 from litellm.repositories.model_repository import ModelRepository
+from litellm.repositories.proxy_model_repository import ProxyModelRepository
 from litellm.types.proxy.management_endpoints.model_management_endpoints import (
     AccessGroupBudget,
     AccessGroupBudgetRequest,
@@ -527,8 +528,8 @@ def _model_ids_to_lock(
     )
 
 
-async def _raise_404_unless_the_primary_carries(access_group: str, prisma_client: PrismaClient) -> None:
-    if access_group not in _access_groups_of_deployments(await _model_table(prisma_client).find_many()):
+async def _raise_404_unless_the_primary_carries(access_group: str) -> None:
+    if access_group not in _access_groups_of_deployments(await ProxyModelRepository().find_all(prefer_writer=True)):
         raise _http_error(404, f"Access group '{access_group}' not found")
 
 
@@ -775,7 +776,7 @@ async def get_all_access_groups_from_db(
     Returns:
         Dict[str, AccessGroupInfo]: Dictionary mapping access_group name to info
     """
-    return dict(_access_groups_of_deployments(await ModelRepository(prisma_client).table.find_many()))
+    return dict(_access_groups_of_deployments(await ProxyModelRepository().find_all()))
 
 
 def _access_groups_of_deployments(deployments: Sequence[_DeploymentRow]) -> Mapping[str, AccessGroupInfo]:
@@ -1138,7 +1139,7 @@ async def update_access_group(
         )
 
     try:
-        await _raise_404_unless_the_primary_carries(access_group=access_group, prisma_client=prisma_client)
+        await _raise_404_unless_the_primary_carries(access_group=access_group)
     except HTTPException:
         raise
     except Exception as e:
@@ -1255,7 +1256,7 @@ async def delete_access_group(
 
     try:
         # Remove access group from all DB deployments (skip config models)
-        all_deployments: Final = await _model_table(prisma_client).find_many()
+        all_deployments: Final = await ProxyModelRepository().find_all(prefer_writer=True)
 
         removed: Final = [
             await _strip_access_group_from_deployment(

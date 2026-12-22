@@ -66,7 +66,8 @@ from litellm.types.router import Deployment, LiteLLM_Params
 from litellm.types.utils import CredentialItem
 from litellm.utils import get_model_cost_key
 from tests.unit.proxy.conftest import start_as_fips_build
-from tests.unit.proxy.rust_auth_stores import RustAuthStores
+from litellm.models.model import StoredProxyModel
+from tests.unit.proxy.rust_auth_stores import RustAuthStores, proxy_model_row
 
 from .conftest import normalize
 
@@ -6896,10 +6897,10 @@ def test_validate_deployment_access_windows_accepts_valid_and_absent():
 
 
 @pytest.mark.asyncio
-async def test_model_refresh_updates_availability_catalog_and_retains_it_on_db_failure():
+async def test_model_refresh_updates_availability_catalog_and_retains_it_on_db_failure(rust_auth_stores):
     pc = ProxyConfig()
-    row = SimpleNamespace(
-        model_id="gated",
+    row = proxy_model_row(
+        "gated",
         created_by="owner",
         model_info={},
         litellm_params={
@@ -6907,17 +6908,18 @@ async def test_model_refresh_updates_availability_catalog_and_retains_it_on_db_f
             "complexity_router_config": {"classifier_type": "heuristic_v2"},
         },
     )
-    find_many = AsyncMock(side_effect=[[row], RuntimeError("database unavailable"), []])
-    client = SimpleNamespace(db=SimpleNamespace(litellm_proxymodeltable=SimpleNamespace(find_many=find_many)))
+    client = MagicMock()
+    rust_auth_stores.proxy_model.rows = [row]
     assert pc.auto_router_db_catalog is None
-    assert await pc._get_models_from_db(client) == [row]
+    assert await pc._get_models_from_db(client) == [StoredProxyModel.model_validate(row)]
     loaded = pc.auto_router_db_catalog
     assert loaded is not None and loaded[0].model_id == "gated"
+    rust_auth_stores.proxy_model.error = RuntimeError("database unavailable")
     assert await pc._get_models_from_db(client) is None
     assert pc.auto_router_db_catalog == loaded
+    rust_auth_stores.proxy_model.rows = []
     assert await pc._get_models_from_db(client) == []
     assert pc.auto_router_db_catalog == ()
-    assert find_many.await_count == 3
 
 
 @pytest.mark.asyncio
