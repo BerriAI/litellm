@@ -80,7 +80,7 @@ from litellm.types.proxy.guardrails.guardrail_hooks.headroom import (
     HeadroomRequestContext,
     HeadroomRequestField,
 )
-from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs, GuardrailStatus
+from litellm.types.utils import TRUSTED_CALLBACK_VARS_FIELD, CallTypes, GenericGuardrailAPIInputs, GuardrailStatus
 
 if TYPE_CHECKING:
     from litellm import Router
@@ -437,9 +437,9 @@ def _session_affinity(request_data: Mapping[str, object]) -> str | None:
 async def _caller_may_use(request_data: Mapping[str, object], model: str) -> bool:
     """Whether the proxy serves ``model`` to this caller, checked as a per-request model alias target is: as the
     name the router gets, since no alias is applied after this guardrail. The auth, budget and rate-limit hooks
-    already ran on the requested model, so the body is checked as safe for this model (a client ``api_base`` one
-    deployment allows must not carry another's key), and the caller's per-model budgets and limits apply to it too,
-    as for any model the proxy picks in the caller's place."""
+    already ran on the requested model, so the fields the caller sent are checked as safe for this model (a client
+    ``api_base`` one deployment allows must not carry another's key), and the caller's per-model budgets and limits
+    apply to it too, as for any model the proxy picks in the caller's place."""
     from litellm.llms.anthropic.messages.caller_model_checks import caller_model_verdict
     from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
     from litellm.proxy.auth.auth_utils import is_request_body_safe
@@ -463,7 +463,7 @@ async def _caller_may_use(request_data: Mapping[str, object], model: str) -> boo
             llm_router=llm_router,
         )
         _ = is_request_body_safe(
-            request_body=request_data,
+            request_body=_fields_the_caller_sent(request_data),
             general_settings=current_general_settings(),
             llm_router=llm_router,
             model=model,
@@ -477,6 +477,26 @@ async def _caller_may_use(request_data: Mapping[str, object], model: str) -> boo
     if verdict != "allowed":
         verbose_proxy_logger.debug("Headroom: keeping the requested model; %s is %s for this caller", model, verdict)
     return verdict == "allowed"
+
+
+def _fields_the_caller_sent(request_data: Mapping[str, object]) -> Mapping[str, object]:
+    """``request_data`` without what the proxy wrote into it from the key and team: their callback settings and the
+    metadata it stamps. The pre-call pipeline already dropped caller-sent copies of both."""
+    trusted_callback_vars: Final = as_str_mapping(request_data.get(TRUSTED_CALLBACK_VARS_FIELD)) or {}
+    return {
+        key: _without_proxy_owned_keys(value) if key in ("metadata", "litellm_metadata") else value
+        for key, value in request_data.items()
+        if key != TRUSTED_CALLBACK_VARS_FIELD and key not in trusted_callback_vars
+    }
+
+
+def _without_proxy_owned_keys(metadata: object) -> object:
+    from litellm.proxy.litellm_pre_call_utils import is_proxy_owned_metadata_key
+
+    fields: Final = as_str_mapping(metadata)
+    if fields is None:
+        return metadata
+    return {key: value for key, value in fields.items() if not is_proxy_owned_metadata_key(key)}
 
 
 def _model_guardrails_change(request_data: Mapping[str, object], model: str, llm_router: Router) -> bool:

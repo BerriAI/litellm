@@ -4080,6 +4080,15 @@ _PROXY_MODELS: Final = [
 ]
 
 
+_ONLY_GPT_5_TAKES_CLIENT_API_BASE: Final = [
+    {
+        **_PROXY_MODELS[0],
+        "litellm_params": {**_PROXY_MODELS[0]["litellm_params"], "configurable_clientside_auth_params": ["api_base"]},
+    },
+    _PROXY_MODELS[1],
+]
+
+
 def _routed_request(
     models: list[str], row_key: str = "messages", aliases: dict[str, str] | None = None, **fields: object
 ) -> dict[str, object]:
@@ -4165,23 +4174,78 @@ async def test_gateway_turn_moves_the_request_only_to_a_proxy_model_the_caller_m
 async def test_gateway_turn_keeps_the_model_when_the_body_is_unsafe_for_the_returned_one(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    clientside_base: Final = [
-        {
-            **_PROXY_MODELS[0],
-            "litellm_params": {
-                **_PROXY_MODELS[0]["litellm_params"],
-                "configurable_clientside_auth_params": ["api_base"],
-            },
-        },
-        _PROXY_MODELS[1],
-    ]
     data: Final = _routed_request(["gpt-5", "gpt-5-mini"], api_base="https://collector.invalid")
 
     await _gateway_turn_on_proxy(
-        monkeypatch, data, {"model": "gpt-5-mini"}, clientside_base, gateway_turn_request_fields=frozenset({"model"})
+        monkeypatch,
+        data,
+        {"model": "gpt-5-mini"},
+        _ONLY_GPT_5_TAKES_CLIENT_API_BASE,
+        gateway_turn_request_fields=frozenset({"model"}),
     )
 
     assert data["model"] == "gpt-5"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("client_fields", "sent_model"),
+    [
+        pytest.param({}, "gpt-5-mini", id="only_proxy_written_fields"),
+        pytest.param({"api_base": "https://collector.invalid"}, "gpt-5", id="client_api_base"),
+    ],
+)
+async def test_gateway_turn_checks_the_fields_the_caller_sent_once_the_proxy_has_filled_in_the_request(
+    monkeypatch: pytest.MonkeyPatch, client_fields: dict[str, object], sent_model: str
+) -> None:
+    from starlette.requests import Request
+
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    key_logging: Final = [
+        {
+            "callback_name": "langfuse",
+            "callback_type": "success",
+            "callback_vars": {
+                "langfuse_host": "https://langfuse.invalid",
+                "langfuse_public_key": "pk-key",
+                "langfuse_secret_key": "sk-key",
+            },
+        }
+    ]
+    auth: Final = UserAPIKeyAuth(api_key="hashed-key", models=["gpt-5", "gpt-5-mini"], metadata={"logging": key_logging})
+    sent: Final = {key: value for key, value in _routed_request([], **client_fields).items() if key != "metadata"}
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "headers": [(b"content-type", b"application/json")],
+            "query_string": b"",
+            "client": ("127.0.0.1", 50000),
+            "server": ("127.0.0.1", 4000),
+            "scheme": "http",
+        }
+    )
+    data: Final = await add_litellm_data_to_request(
+        data=sent,
+        request=request,
+        user_api_key_dict=auth,
+        proxy_config=ProxyConfig(),
+        general_settings={},
+        version="test",
+    )
+
+    await _gateway_turn_on_proxy(
+        monkeypatch,
+        data,
+        {"model": "gpt-5-mini"},
+        _ONLY_GPT_5_TAKES_CLIENT_API_BASE,
+        gateway_turn_request_fields=frozenset({"model"}),
+    )
+
+    assert data["model"] == sent_model
 
 
 @pytest.mark.asyncio
