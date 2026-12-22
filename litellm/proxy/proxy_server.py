@@ -21421,14 +21421,13 @@ async def update_config(
             incoming_cb: Final = updated_litellm_settings.get("success_callback")
             existing_cb: Final = existing.get("success_callback")
             if isinstance(incoming_cb, list):
-                if isinstance(existing_cb, list):
-                    # Normalize the existing list too — a row written by a
-                    # different code path may still hold mixed-case names,
-                    # which would otherwise dedup-miss against the lowercase
-                    # incoming entries.
-                    merged["success_callback"] = list(set(normalize_callback_names(existing_cb) + incoming_cb))
-                else:
-                    merged["success_callback"] = list(set(incoming_cb))
+                # Normalize the existing names too — a row written by a
+                # different code path may still hold mixed-case names,
+                # which would otherwise dedup-miss against the lowercase
+                # incoming entries.
+                merged["success_callback"] = list(
+                    set(normalize_callback_names(_configured_callback_names(existing_cb)) + incoming_cb)
+                )
 
             await _upsert_section("litellm_settings", merged)
             asyncio.create_task(

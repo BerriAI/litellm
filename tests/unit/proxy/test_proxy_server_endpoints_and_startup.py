@@ -10793,6 +10793,19 @@ def test_update_config_success_callback_normalizes_existing_mixed_case(
         restore()
 
 
+def test_update_config_adding_a_callback_keeps_one_stored_as_a_single_name(
+    _update_config_setup: Callable[..., tuple[TestClient, _FakePrismaClient, Callable[[], None]]],
+):
+    client, prisma, restore = _update_config_setup(initial_rows={"litellm_settings": {"success_callback": "helicone"}})
+    try:
+        resp: Final = client.post("/config/update", json={"litellm_settings": {"success_callback": ["athina"]}})
+        assert resp.status_code == 200, resp.text
+        stored: Final = prisma.db.litellm_config.rows["litellm_settings"]["success_callback"]
+        assert sorted(stored) == ["athina", "helicone"]
+    finally:
+        restore()
+
+
 # ---------------------------------------------------------------------------
 # Lazy feature loading (LazyFeatureMiddleware) — verifies that optional
 # routers are NOT imported at module load and ARE imported on first request
