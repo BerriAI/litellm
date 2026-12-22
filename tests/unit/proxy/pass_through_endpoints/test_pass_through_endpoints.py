@@ -15479,7 +15479,11 @@ async def test_chat_completion_pass_through_endpoint_reads_a_body_only_json_can_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("body", [b"[1, 2]", b'"hello"', b"42", b"null", b"(1, 2)"], ids=["array", "string", "number", "null", "tuple"])
+@pytest.mark.parametrize(
+    "body",
+    [b"[1, 2]", b'"hello"', b"42", b"null", b"(1, 2)"],
+    ids=["array", "string", "number", "null", "tuple"],
+)
 async def test_chat_completion_pass_through_endpoint_refuses_a_body_that_is_not_an_object_as_a_client_error(
     monkeypatch: pytest.MonkeyPatch,
     body: bytes,
@@ -15492,7 +15496,7 @@ async def test_chat_completion_pass_through_endpoint_refuses_a_body_that_is_not_
             fastapi_response=Response(),
             request=_request_with_body("application/json", body),
             adapter_id="anthropic",
-            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+            user_api_key_dict=UserAPIKeyAuth(),
         )
 
     assert (raised.value.code, raised.value.type, raised.value.param) == ("400", "invalid_request_error", "request_body")
