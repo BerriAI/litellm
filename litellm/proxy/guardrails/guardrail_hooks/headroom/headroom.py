@@ -409,11 +409,15 @@ class _Redrive:
         return f"headroom-gateway-turn:{self.turn.turn_id}:{self.turn.round}"
 
 
-def _gateway_turn_of(params: Mapping[str, object], guardrail_name: str | None) -> HeadroomRequestContext | None:
+def _gateway_turn(params: Mapping[str, object]) -> HeadroomRequestContext | None:
     context: Final = params.get(HEADROOM_REQUEST_CONTEXT_KEY)
-    if not isinstance(context, HeadroomRequestContext) or context.gateway_turn is None:
-        return None
-    return context if context.gateway_turn.guardrail_name == guardrail_name else None
+    return context if isinstance(context, HeadroomRequestContext) and context.gateway_turn is not None else None
+
+
+def _gateway_turn_of(params: Mapping[str, object], guardrail_name: str | None) -> HeadroomRequestContext | None:
+    context: Final = _gateway_turn(params)
+    turn: Final = context.gateway_turn if context is not None else None
+    return context if turn is not None and turn.guardrail_name == guardrail_name else None
 
 
 def _inspects_input_after(callback: object, headroom: CustomGuardrail, request_data: Mapping[str, object]) -> bool:
@@ -1202,13 +1206,14 @@ class HeadroomGuardrail(CustomGuardrail):
         custom_llm_provider: str,
         kwargs: object,
     ) -> tuple[bool, dict[str, object]]:
-        context: Final = _gateway_turn_of(_REQUEST_DATA_ADAPTER.validate_python(kwargs), self.guardrail_name)
+        request_data: Final = _REQUEST_DATA_ADAPTER.validate_python(kwargs)
+        context: Final = _gateway_turn_of(request_data, self.guardrail_name)
         if context is not None:
             redrive: Final = await self._answer_gateway_turn(response, tools, stream, context)
             if redrive is None:
                 return False, {}
             return True, {"tool_calls": _extract_headroom_tool_calls(response), "headroom_redrive": redrive}
-        if not has_headroom_retrieve_tool(tools):
+        if _gateway_turn(request_data) is not None or not has_headroom_retrieve_tool(tools):
             return False, {}
 
         tool_calls: Final = _extract_headroom_tool_calls(response)

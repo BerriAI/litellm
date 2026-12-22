@@ -4323,8 +4323,9 @@ async def test_redrive_cannot_add_a_tool_the_turn_was_not_sent_with(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("other_listed_first", [True, False], ids=["other_listed_first", "other_listed_last"])
 async def test_a_gateway_turn_is_answered_only_by_the_guardrail_that_opened_it(
-    openai_upstream: respx.Route, monkeypatch: pytest.MonkeyPatch
+    openai_upstream: respx.Route, monkeypatch: pytest.MonkeyPatch, other_listed_first: bool
 ) -> None:
     openai_upstream.mock(
         side_effect=[
@@ -4332,13 +4333,23 @@ async def test_a_gateway_turn_is_answered_only_by_the_guardrail_that_opened_it(
             httpx.Response(200, json=_openai_text_payload("row 37: NEEDLE-4417")),
         ]
     )
-    other_headroom, received = _redriving_headroom(
-        _redrive(_chat_redrive_rows(), [_retrieve_tool_definition()]), guardrail_name="other-headroom"
+    redrive: Final = _redrive(_chat_redrive_rows(), [_retrieve_tool_definition()])
+    other_headroom, other_received = _redriving_headroom(redrive, guardrail_name="other-headroom")
+    headroom, received = _redriving_headroom(redrive)
+    monkeypatch.setattr(
+        litellm, "callbacks", [other_headroom, headroom] if other_listed_first else [headroom, other_headroom]
     )
 
-    await _ask_chat(other_headroom, monkeypatch)
+    response: Final = await litellm.acompletion(
+        model="openai/gpt-4o",
+        messages=[_chat_redrive_rows()[0]],
+        tools=[_retrieve_tool_definition()],
+        **_gateway_turn_context(),
+    )
 
-    assert received == []
+    assert response.choices[0].message.content == "row 37: NEEDLE-4417"
+    assert other_received == []
+    assert [(sent["turn_id"], sent["round"]) for sent in received] == [("turn-1", 0), ("turn-1", 1)]
 
 
 @pytest.mark.asyncio
