@@ -1,0 +1,410 @@
+FF..                                                                     [100%]
+=================================== FAILURES ===================================
+_ test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses] _
+
+respx_mock = <respx.router.MockRouter object at 0x107724ad0>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x11341ec30>
+recording_logger = <tests.unit.test_router_silent_experiment._RecordingLogger object at 0x1138e9160>
+surface = 'responses', client_no_log = True
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("respx_provider_transport")
+    @pytest.mark.parametrize("surface", ["responses", "messages"])
+    @pytest.mark.parametrize("client_no_log", [True, False], ids=["no-log", "plain"])
+    async def test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log(
+        respx_mock: respx.MockRouter,
+        monkeypatch: pytest.MonkeyPatch,
+        recording_logger: _RecordingLogger,
+        surface: str,
+        client_no_log: bool,
+    ) -> None:
+        from litellm.proxy.spend_tracking.spend_tracking_utils import is_no_log_call
+    
+        monkeypatch.setattr(litellm, "no_log_mode", "redact")
+        path: Final = "/v1/responses" if surface == "responses" else "/v1/messages"
+        model: Final = "openai/gpt-4o-mini" if surface == "responses" else "anthropic/claude-3-5-haiku-latest"
+        suffix: Final = "/v1" if surface == "responses" else ""
+        for name in ("primary", "shadow"):
+            _ = respx_mock.post(f"https://{name}.example.test{path}").mock(
+                return_value=httpx.Response(200, json=_generic_shadow_reply(surface, name))
+            )
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": name,
+                    "litellm_params": {
+                        "model": model,
+                        "api_base": f"https://{name}.example.test{suffix}",
+                        "api_key": "fake-key",
+                        **({"silent_model": "shadow"} if name == "primary" else {}),
+                    },
+                }
+                for name in ("primary", "shadow")
+            ],
+            num_retries=0,
+            disable_cooldowns=True,
+        )
+        client_body: Final = {"model": "primary", **({"no-log": True} if client_no_log else {})}
+        proxy_fields: Final = {
+            "proxy_server_request": {"url": f"http://proxy.test{path}", "body": client_body},
+            **({"no-log": False, "turn_off_message_logging": True} if client_no_log else {}),
+        }
+        if surface == "responses":
+            _ = await router.aresponses(model="primary", input="hello", **proxy_fields)
+        else:
+            _ = await router.aanthropic_messages(
+                model="primary", messages=[{"role": "user", "content": "hello"}], max_tokens=8, **proxy_fields
+            )
+        await _wait_for_all_successes(recording_logger, expected=2)
+    
+>       assert {
+            call["standard_logging_object"]["model_group"]: is_no_log_call(call)
+            for call in recording_logger.success_kwargs
+        } == {"primary": client_no_log, "shadow": client_no_log}
+E       AssertionError: assert {'primary': T...hadow': False} == {'primary': T...shadow': True}
+E         
+E         Omitting 1 identical items, use -vv to show
+E         Differing items:
+E         {'shadow': False} != {'shadow': True}
+E         Use -v to get more diff
+
+../lit11195-qa-h4/tests/unit/test_router_silent_experiment.py:1728: AssertionError
+_ test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-messages] _
+
+respx_mock = <respx.router.MockRouter object at 0x107724ad0>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x115648e50>
+recording_logger = <tests.unit.test_router_silent_experiment._RecordingLogger object at 0x11208b110>
+surface = 'messages', client_no_log = True
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("respx_provider_transport")
+    @pytest.mark.parametrize("surface", ["responses", "messages"])
+    @pytest.mark.parametrize("client_no_log", [True, False], ids=["no-log", "plain"])
+    async def test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log(
+        respx_mock: respx.MockRouter,
+        monkeypatch: pytest.MonkeyPatch,
+        recording_logger: _RecordingLogger,
+        surface: str,
+        client_no_log: bool,
+    ) -> None:
+        from litellm.proxy.spend_tracking.spend_tracking_utils import is_no_log_call
+    
+        monkeypatch.setattr(litellm, "no_log_mode", "redact")
+        path: Final = "/v1/responses" if surface == "responses" else "/v1/messages"
+        model: Final = "openai/gpt-4o-mini" if surface == "responses" else "anthropic/claude-3-5-haiku-latest"
+        suffix: Final = "/v1" if surface == "responses" else ""
+        for name in ("primary", "shadow"):
+            _ = respx_mock.post(f"https://{name}.example.test{path}").mock(
+                return_value=httpx.Response(200, json=_generic_shadow_reply(surface, name))
+            )
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": name,
+                    "litellm_params": {
+                        "model": model,
+                        "api_base": f"https://{name}.example.test{suffix}",
+                        "api_key": "fake-key",
+                        **({"silent_model": "shadow"} if name == "primary" else {}),
+                    },
+                }
+                for name in ("primary", "shadow")
+            ],
+            num_retries=0,
+            disable_cooldowns=True,
+        )
+        client_body: Final = {"model": "primary", **({"no-log": True} if client_no_log else {})}
+        proxy_fields: Final = {
+            "proxy_server_request": {"url": f"http://proxy.test{path}", "body": client_body},
+            **({"no-log": False, "turn_off_message_logging": True} if client_no_log else {}),
+        }
+        if surface == "responses":
+            _ = await router.aresponses(model="primary", input="hello", **proxy_fields)
+        else:
+            _ = await router.aanthropic_messages(
+                model="primary", messages=[{"role": "user", "content": "hello"}], max_tokens=8, **proxy_fields
+            )
+        await _wait_for_all_successes(recording_logger, expected=2)
+    
+>       assert {
+            call["standard_logging_object"]["model_group"]: is_no_log_call(call)
+            for call in recording_logger.success_kwargs
+        } == {"primary": client_no_log, "shadow": client_no_log}
+E       AssertionError: assert {'primary': T...hadow': False} == {'primary': T...shadow': True}
+E         
+E         Omitting 1 identical items, use -vv to show
+E         Differing items:
+E         {'shadow': False} != {'shadow': True}
+E         Use -v to get more diff
+
+../lit11195-qa-h4/tests/unit/test_router_silent_experiment.py:1728: AssertionError
+=============================== warnings summary ===============================
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-messages]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'index' on TypedDict class 'ChatCompletionThinkingBlock' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-messages]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'index' on TypedDict class 'ChatCompletionRedactedThinkingBlock' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'style', 'speaker' on TypedDict class 'ChatCompletionSpeechMetadata' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'speech_metadata' on TypedDict class 'ChatCompletionTextObject' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'video_metadata', 'audio_metadata' on TypedDict class 'ChatCompletionImageUrlObject' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'data', 'format', 'audio_metadata' on TypedDict class 'ChatCompletionInputAudio' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'type', 'input_audio', 'audio_metadata' on TypedDict class 'ChatCompletionAudioObject' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-messages]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'type', 'text' on TypedDict class 'ChatCompletionReasoningTextBlock' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-messages]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'summary', 'content' on TypedDict class 'ChatCompletionReasoningItem' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'eager_input_streaming' on TypedDict class 'ChatCompletionToolParamFunctionChunk' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'eager_input_streaming', 'defer_loading' on TypedDict class 'ChatCompletionToolParam' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'enabled', 'defer_loading' on TypedDict class 'AnthropicMcpToolConfig' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'type', 'mcp_server_name', 'default_config', 'configs' on TypedDict class 'AnthropicMcpToolset' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'enabled' on TypedDict class 'AnthropicMcpServerToolConfiguration' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'id' on TypedDict class '_ModelInfo' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'model_group', 'deployment_model_name', 'model_info' on TypedDict class '_Metadata' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'metadata', 'litellm_metadata', 'model_info' on TypedDict class '_LitellmParams' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'litellm_params' on TypedDict class '_CallKwargs' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'litellm_call_id' on TypedDict class 'CallIdentity' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'id' on TypedDict class '_DeploymentModelInfo' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'model_info', 'model_name' on TypedDict class '_Deployment' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'modality', 'tokenCount' on TypedDict class '_ModalityTokenCount' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'tpd', 'rpd', 'daily_reset_time', 'tpm_counts_cached_tokens', 'weight', 'responses_api_version', 'timeout_by_service_tier', 'stream_timeout_by_service_tier', 'provider_affinity_header', 'kubernetes_pod_discovery', 'check_provider_endpoint', 'cost_per_second', 'input_cost_per_text_message', 'output_cost_per_video', 'output_cost_per_second_480p', 'output_cost_per_second_720p', 'output_cost_per_second_768p', 'output_cost_per_second_2k', 'output_cost_per_video_clip', 'output_cost_per_second_4k' on TypedDict class 'LiteLLMParamsTypedDict' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'device_code', 'user_code', 'verification_uri' on TypedDict class '_DeviceCode' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'access_token', 'error' on TypedDict class '_AccessTokenPoll' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'access_type_sku', 'chat_enabled', 'endpoints' on TypedDict class '_CopilotUserPayload' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'device_code', 'user_code', 'verification_uri', 'expires_in', 'interval' on TypedDict class '_DeviceCodePayload' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'access_token', 'error', 'error_description', 'interval' on TypedDict class '_AccessTokenPollPayload' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'login' on TypedDict class '_GithubUserPayload' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'api' on TypedDict class '_CopilotEndpointsPayload' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'live_workers' on TypedDict class '_LiveWorkerCountRow' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'other_workers', 'unsettled_workers', 'same_workers' on TypedDict class '_Census' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'locked' on TypedDict class '_LockRow' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'migration_name' on TypedDict class '_AppliedRow' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'total', 'before_batch' on TypedDict class '_SeedTotalsRow' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'entity_type', 'entity_id', 'window_duration' on TypedDict class '_ExistingKeyRow' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'name', 'arguments' on TypedDict class 'GuardrailToolCallFunction' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'function' on TypedDict class 'GuardrailToolCall' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'model', 'region', 'litellm_provider' on TypedDict class 'TokenCountModelInfo' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'hours_utc', 'weekdays' on TypedDict class 'OffPeakWindow' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'hours_utc', 'windows', 'weekday_timezone', 'input_cost_per_token', 'output_cost_per_token', 'output_cost_per_reasoning_token', 'cache_read_input_token_cost', 'explicit_cache_read_input_token_cost', 'cache_creation_input_token_cost' on TypedDict class 'OffPeakPricing' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'count', 'period', 'shared_group' on TypedDict class 'SearchFreeRequests' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'supports_prompt_cache_breakpoint', 'supports_openai_prompt_cache_breakpoint', 'supports_bedrock_converse_cache_point', 'supports_thinking_cache_preservation', 'supports_video_input', 'supports_box_questions', 'supports_embedding_dimensions', 'supports_part_media_resolution', 'supports_media_in_tool_response', 'supports_speech_metadata', 'supports_bedrock_native_structured_output', 'supports_bedrock_native_structured_output_by_default', 'supports_service_tier', 'supports_sampling_params', 'supports_legacy_thinking', 'thinking_always_on', 'supports_between_tools_thinking', 'thinking_on_by_default', 'supports_per_turn_control', 'supports_per_turn_effort', 'supports_logprobs', 'supports_server_side_fallback', 'supports_continuation', 'supports_persistent_reasoning', 'reasoning_effort_levels', 'reasoning_modes', 'reasoning_contexts', 'default_reasoning_effort', 'supports_anthropic_thinking_payload', 'supports_anthropic_compaction', 'supported_audio_formats', 'vertex_ai_audio_api', 'supports_regex_lookaround', 'token_count_framing', 'token_count_tool_framing', 'token_count_responses_framing', 'token_count_responses_tool_framing', 'token_count_model', 'token_count_tokenizer', 'input_cost_per_token_balanced', 'input_cost_per_token_ultrafast', 'cache_creation_input_token_cost_above_100k_tokens', 'cache_creation_input_token_cost_above_1hr_above_100k_tokens', 'cache_creation_input_token_cost_above_272k_tokens_ultrafast', 'cache_creation_input_token_cost_above_12hr', 'cache_creation_input_token_cost_above_12hr_flex', 'cache_creation_input_token_cost_above_12hr_priority', 'cache_creation_input_token_cost_above_12hr_above_272k_tokens', 'cache_creation_input_token_cost_above_12hr_above_272k_tokens_flex', 'cache_creation_input_token_cost_above_12hr_above_272k_tokens_priority', 'cache_creation_input_token_cost_above_12hr_batches', 'cache_creation_input_token_cost_above_12hr_ultrafast', 'cache_creation_input_token_cost_above_12hr_above_272k_tokens_batches', 'cache_creation_input_token_cost_above_12hr_above_272k_tokens_ultrafast', 'cache_creation_input_token_cost_ultrafast', 'cache_read_input_audio_token_cost', 'cache_read_input_audio_token_cost_flex', 'cache_read_input_audio_token_cost_priority', 'cache_read_input_image_token_cost', 'cache_read_input_image_token_cost_priority', 'explicit_cache_read_input_token_cost', 'cache_read_input_token_cost_balanced', 'cache_read_input_token_cost_ultrafast', 'cache_read_input_token_cost_above_100k_tokens', 'cache_read_input_token_cost_above_272k_tokens_ultrafast', 'cache_read_input_token_cost_batches', 'cache_read_input_audio_token_cost_batches', 'cache_read_input_image_token_cost_batches', 'cache_read_input_token_cost_above_200k_tokens_batches', 'cache_read_input_token_cost_above_100k_tokens_batches', 'cache_read_input_token_cost_above_272k_tokens_batches', 'cache_creation_input_token_cost_batches', 'cache_creation_input_token_cost_above_200k_tokens_batches', 'cache_creation_input_token_cost_above_100k_tokens_batches', 'cache_creation_input_token_cost_above_272k_tokens_batches', 'off_peak_pricing', 'input_cost_per_audio_token_flex', 'input_cost_per_audio_token_above_200k_tokens', 'input_cost_per_audio_token_above_200k_tokens_flex', 'input_cost_per_audio_token_above_200k_tokens_priority', 'input_cost_per_audio_token_above_200k_tokens_batches', 'input_cost_per_audio_token_priority', 'input_cost_per_token_above_100k_tokens', 'input_cost_per_token_above_272k_tokens_ultrafast', 'input_cost_per_image_token_priority', 'input_cost_per_audio_token_batches', 'input_cost_per_image_token_batches', 'cost_per_second', 'input_cost_per_text_message', 'input_cost_per_video_token_batches', 'input_cost_per_token_above_200k_tokens_batches', 'input_cost_per_token_above_200k_tokens_flex', 'input_cost_per_token_above_100k_tokens_batches', 'input_cost_per_token_above_272k_tokens_batches', 'output_cost_per_token_above_200k_tokens_batches', 'output_cost_per_token_above_200k_tokens_flex', 'output_cost_per_token_above_100k_tokens_batches', 'output_cost_per_token_above_272k_tokens_batches', 'output_cost_per_token_balanced', 'output_cost_per_token_ultrafast', 'fedramp_uplift_multiplier', 'background_completion_window_discount_multiplier_2h', 'background_completion_window_discount_multiplier_8h', 'regional_endpoint_uplift_multiplier', 'output_cost_per_token_above_100k_tokens', 'output_cost_per_token_above_272k_tokens_ultrafast', 'output_cost_per_pixel', 'output_cost_per_image_token_batches', 'output_cost_per_image_token_priority', 'output_cost_per_image_token_flex', 'output_cost_per_video', 'output_cost_per_video_clip', 'output_cost_per_second_480p', 'output_cost_per_second_720p', 'output_cost_per_second_768p', 'output_cost_per_second_2k', 'output_cost_per_second_4k', 'output_cost_per_image_512', 'output_cost_per_image_1024', 'output_cost_per_image_1536', 'output_cost_per_image_1K', 'output_cost_per_image_2K', 'output_cost_per_billable_unit', 'ocr_cost_per_page_batches', 'annotation_cost_per_page_batches', 'search_queries_cost_per_query', 'search_free_requests', 'google_maps_grounding_cost_per_query', 'supported_modalities', 'supported_output_modalities', 'supported_regions', 'supports_all_json_schema_keywords', 'supports_bedrock_chat_completions_minimal_reasoning_effort', 'supports_bedrock_converse_reasoning_effort_block', 'supports_bedrock_converse_tool_result_images', 'supports_bedrock_invoke_messages', 'supports_bedrock_invoke_prompt', 'supports_bedrock_runtime_chat_completions_inline_reasoning', 'supports_bedrock_runtime_chat_completions_response_format', 'supports_bedrock_runtime_chat_completions_tools_with_reasoning', 'supports_bedrock_tool_cache_point', 'supports_continuous_language_detection', 'supports_fast_mode', 'supports_forced_tool_use', 'supports_image_input', 'supports_logit_bias', 'supports_max_completion_tokens', 'supports_multimodal', 'supports_parallel_tool_use_config', 'supports_search_tools_with_functions', 'supports_stream_options', 'supports_speed', 'supports_stop_sequences', 'supports_tool_schema_defs', 'batch_pricing_from_base_model' on TypedDict class 'ModelInfo' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'code' on TypedDict class '_CodeExecutionToolArgs' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'name', 'mime_type', 'content_base64' on TypedDict class '_GeneratedFileEntry' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'langfuse_environment', 'langfuse_span_scope', 'arize_success_sampling_rate', 'arize_error_sampling_rate', 'arize_otlp_protocol', 'arize_project_name' on TypedDict class 'StandardCallbackDynamicParams' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'descriptor_value' on TypedDict class 'RateLimitStatus' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'overall_code', 'statuses' on TypedDict class '_NativeResponse' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'slot_id', 'gauges' on TypedDict class '_NativeSlot' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'tokens', 'scopes', 'windows' on TypedDict class '_NativeIo' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'rate_limit_response', 'parallel_slot', 'reserved_tokens', 'reserved_model', 'reserved_scopes', 'fallback_models', 'reservation_released', 'io_reservation_released', 'tpm_limited_tags', 'ptu_reserved_tokens', 'ptu_windows', 'itpm', 'otpm', 'batch_enqueued_reservation', 'batch_tpd_refunds' on TypedDict class '_NativeStash' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'user_api_key_app_id', 'user_api_key_app_group_id', 'user_api_key_app_alias', 'user_api_key_customer_org_id', 'user_api_key_customer_org_alias', 'user_api_key_customer_team_id', 'user_api_key_customer_team_alias', 'user_api_key_customer_member_id', 'user_api_key_customer_member_alias' on TypedDict class '_CustomerIdentityMetadata' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'customer_margin_percent', 'customer_margin_amount', 'vertex_location', 'total_cost', 'guardrail_cost' on TypedDict class 'CostBreakdown' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'run_id', 'status', 'num_of_steps', 'result', 'error', 'type' on TypedDict class 'TinyfishRun' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'exception_received', 'status_code', 'timestamp', 'cooldown_time' on TypedDict class 'CooldownCacheValue' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'litellm_params' on TypedDict class '_SuccessKwargs' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'prefix_mismatch_behavior' on TypedDict class 'AnthropicThinkingBlockBinding' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+  $HOME/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'type', 'display', 'block_binding' on TypedDict class 'AnthropicThinkingParam' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED ::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-responses]
+FAILED ::test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as_no_log[no-log-messages]
+2 failed, 2 passed, 89 warnings in 1.98s
+litellm from $HOME/wt/lit11195-qa-h3/litellm/__init__.py has marker fn: False
