@@ -1309,6 +1309,10 @@ class ResponsesAPIBackgroundOptions(TypedDict, total=False):
     continuation_id: ReadOnly[str]
 
 
+class ResponsesAPIStorageRouting(TypedDict, total=False):
+    routing_key: ReadOnly[str | None]
+
+
 class ResponsesAPIOptionalRequestParams(TypedDict, total=False):
     """TypedDict for Optional parameters supported by the responses API."""
 
@@ -1320,6 +1324,7 @@ class ResponsesAPIOptionalRequestParams(TypedDict, total=False):
     previous_response_id: str | None
     reasoning: Reasoning | None
     store: bool | None
+    storage_routing: ReadOnly[ResponsesAPIStorageRouting | None]
     background: bool | None
     background_options: ReadOnly[ResponsesAPIBackgroundOptions | None]
     stream: bool | None

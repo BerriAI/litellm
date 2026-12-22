@@ -385,6 +385,43 @@ def test_audio_transcription_routes_json_array_form_fallbacks_as_a_list(
     assert [data[field] for data in routed] == [expected]
 
 
+@pytest.mark.parametrize(
+    ("field", "raw", "expected"),
+    [("num_retries", "1", 1), ("max_retries", "2", 2), ("cooldown_time", "0", 0.0)],
+)
+def test_audio_transcription_routes_numeric_form_routing_fields_as_numbers(
+    client, auth_as, patched_transcription, monkeypatch, field, raw, expected
+):
+    routed: Final[list[Mapping[str, object]]] = []
+
+    async def _llm_call() -> Mapping[str, str]:
+        return {"text": "hello world"}
+
+    async def _capture_route_request(*, data: Mapping[str, object], **_: object) -> Awaitable[Mapping[str, str]]:
+        routed.append(data)
+        return _llm_call()
+
+    monkeypatch.setattr(proxy_server, "route_request", _capture_route_request)
+    _transcription_form_with(monkeypatch, {field: raw})
+    with auth_as():
+        response = client.post("/v1/audio/transcriptions", files={"file": ("audio.mp3", b"\x00", "audio/mpeg")})
+    assert response.status_code == 200, response.text
+    assert [(type(data[field]), data[field]) for data in routed] == [(type(expected), expected)]
+
+
+@pytest.mark.parametrize("field", ["num_retries", "max_retries", "cooldown_time"])
+def test_audio_transcription_rejects_a_non_numeric_form_routing_field_as_a_bad_request(
+    client, auth_as, patched_transcription, monkeypatch, field
+):
+    _transcription_form_with(monkeypatch, {field: "soon"})
+    with auth_as():
+        response = client.post("/v1/audio/transcriptions", files={"file": ("audio.mp3", b"\x00", "audio/mpeg")})
+    assert response.status_code == 400, response.text
+    error: Final = response.json()["error"]
+    assert error["type"] == "invalid_request_error"
+    assert error["param"] == field
+
+
 @pytest.mark.parametrize("path", ["/v1/audio/transcriptions", "/audio/transcriptions"])
 def test_audio_transcription_over_the_file_size_cap_is_rejected_as_a_bad_request(
     client, auth_as, patched_transcription, monkeypatch, path

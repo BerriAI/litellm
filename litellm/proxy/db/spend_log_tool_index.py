@@ -30,7 +30,7 @@ from litellm.constants import SPEND_LOG_WRITE_BATCH_MAX_BYTES, SPEND_LOG_WRITE_B
 from litellm.litellm_core_utils.tool_fields import full_names_by_sent_name, recorded_bridged_tools
 from litellm.proxy._types import DB_RETRY_SAFE_ERROR_TYPES
 from litellm.proxy.db.db_span import db_span
-from litellm.proxy.db.rollup_lock_timeout import ROLLUP_LOCK_TIMEOUT_SQL, rollup_lock_timeout_setting
+from litellm.proxy.db.rollup_lock_timeout import rollup_lock_timeout_sql
 from litellm.proxy.db.spend_log_batching import spend_log_write_batches
 from litellm.repositories.table_repositories import SpendLogToolIndexRepository
 
@@ -279,7 +279,7 @@ async def flush_tool_usage_transactions(
                 db_span("commit_daily_tool_spend", "LiteLLM_DailyToolSpend"),
                 _tool_rollup_batch(prisma_client) as batcher,
             ):
-                batcher.execute_raw(ROLLUP_LOCK_TIMEOUT_SQL, rollup_lock_timeout_setting())
+                batcher.execute_raw(rollup_lock_timeout_sql())
                 for (date_key, tool_name), grouped in groupby(per_tool_day, key=lambda entry: (entry[0], entry[1])):
                     entries = tuple(grouped)
                     spend = sum(entry[2] for entry in entries)

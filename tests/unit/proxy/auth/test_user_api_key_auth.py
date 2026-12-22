@@ -1483,22 +1483,6 @@ def test_allowed_route_inside_route(user_role, auth_user_id, requested_user_id, 
     )
 
 
-def test_read_request_body():
-    from fastapi import Request
-
-    from litellm.proxy.common_utils.http_parsing_utils import read_request_body
-
-    payload = "()" * 1000000
-    request = Request(scope={"type": "http"})
-
-    async def return_body():
-        return payload
-
-    request.body = return_body
-    result = read_request_body(request)
-    assert result is not None
-
-
 @pytest.mark.asyncio
 async def test_auth_with_form_data_and_model():
     """

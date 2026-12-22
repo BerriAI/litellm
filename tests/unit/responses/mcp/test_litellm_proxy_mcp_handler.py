@@ -1,17 +1,20 @@
 import asyncio
 import contextvars
 import importlib
+import json
 import logging
 import sys
 import types
 from types import MappingProxyType
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import nullcontext
 from datetime import datetime
-from typing import Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
+import respx
 from fastapi import HTTPException
 from mcp.types import CallToolResult, ListToolsResult, TextContent
 from mcp.types import Tool as MCPTool
@@ -25,10 +28,13 @@ from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
 from litellm.proxy.common_utils.state_cache import StateCache
 from litellm._internal_context import reporting_nested_tool_call_failure
 from litellm.proxy.mcp_server import operations as mcp_operations
+from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+from litellm.proxy.mcp_server.utils import build_synthetic_mcp_request
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.proxy.mcp_server.faults.list_outcomes import AggregateToolListing
@@ -52,7 +58,13 @@ from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.mcp import MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.responses.main import OutputFunctionToolCall
+from litellm.types.llms.base import HiddenParams
+from litellm.types.mcp import MCPPostCallResponseObject
 from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs, ModelResponse
+from litellm.utils import Rules, function_setup
+
+if TYPE_CHECKING:
+    from opentelemetry.sdk.trace import ReadableSpan
 
 
 class _DummyMCPResult:
@@ -174,9 +186,7 @@ def test_chat_follow_up_answers_only_tool_calls_in_its_assistant_turn():
                 "message": {
                     "role": "assistant",
                     "content": None,
-                    "tool_calls": [
-                        {"id": call_id, "type": "function", "function": {"name": "foo", "arguments": "{}"}}
-                    ],
+                    "tool_calls": [{"id": call_id, "type": "function", "function": {"name": "foo", "arguments": "{}"}}],
                 },
                 "finish_reason": "tool_calls",
             }
@@ -787,8 +797,12 @@ async def test_initialized_content_filter_blocks_mcp_according_to_its_config(
     monkeypatch: pytest.MonkeyPatch, behavior: Literal["tool_result", "raise"] | None
 ) -> None:
     for name in (
-        "callbacks", "input_callback", "success_callback", "failure_callback",
-        "_async_success_callback", "_async_failure_callback",
+        "callbacks",
+        "input_callback",
+        "success_callback",
+        "failure_callback",
+        "_async_success_callback",
+        "_async_failure_callback",
     ):
         monkeypatch.setattr(litellm, name, [])
     handler: Final = InMemoryGuardrailHandler()
@@ -876,6 +890,57 @@ async def test_execute_tool_calls_logs_each_tool_call_under_its_own_id_on_the_re
     assert [kwargs.get("litellm_trace_id") for kwargs in captured] == ["tid", "tid"]
 
 
+class _LoggedToolCalls(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.server_ids: tuple[str | None, ...] = ()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        record: Final = kwargs["standard_logging_object"]["metadata"]["mcp_tool_call_metadata"]
+        self.server_ids = (*self.server_ids, record["mcp_server_id"])
+
+
+@pytest.mark.asyncio
+async def test_a_model_driven_tool_call_is_logged_with_its_servers_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
+
+    logged: Final = _LoggedToolCalls()
+    monkeypatch.setattr(litellm, "callbacks", [logged])
+    server: Final = MCPServer(
+        server_id="srv-reports",
+        name="report_api",
+        server_name="report_api",
+        url="https://api.example.com",
+        transport=MCPTransport.http,
+        spec_path="https://api.example.com/openapi.json",
+    )
+    monkeypatch.setitem(global_mcp_server_manager.registry, server.server_id, server)
+    monkeypatch.setattr(global_mcp_tool_registry, "published_tools", {})
+    tool_name: Final = add_server_prefix_to_name("list_reports", get_server_prefix(server))
+
+    async def list_reports() -> str:
+        return "no reports"
+
+    global_mcp_tool_registry.register_tool(
+        name=tool_name,
+        description="Lists reports",
+        input_schema={"type": "object", "properties": {}},
+        handler=list_reports,
+        server_id=server.server_id,
+    )
+
+    results: Final = await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
+        tool_server_map={tool_name: server.server_name},
+        tool_calls=[{"id": "call-1", "function": {"name": tool_name, "arguments": "{}"}}],
+        user_api_key_auth=None,
+    )
+    await drain_logging_tasks()
+
+    assert results[0]["result"] == "no reports"
+    assert logged.server_ids == (server.server_id,)
+
+
 @pytest.mark.asyncio
 async def test_execute_tool_calls_threads_logging_obj_into_call_tool(monkeypatch):
     """The Responses-API MCP path must hand the request's litellm_logging_obj to
@@ -938,7 +1003,7 @@ async def test_execute_tool_calls_applies_post_call_hook_content(monkeypatch: py
     logging_obj = MagicMock()
     logging_obj.model_call_details = {}
     logging_obj.async_post_mcp_tool_call_hook = AsyncMock(
-        return_value=CallToolResult(content=[TextContent(type="text", text="[REDACTED]")], is_error=True)
+        return_value=CallToolResult(content=[TextContent(type="text", text="[REDACTED]")], is_error=False)
     )
     logging_obj.async_success_handler = AsyncMock()
     handler_module = importlib.import_module("litellm.responses.mcp.litellm_proxy_mcp_handler")
@@ -954,6 +1019,571 @@ async def test_execute_tool_calls_applies_post_call_hook_content(monkeypatch: py
     assert results == [{"tool_call_id": "call-1", "result": "[REDACTED]", "name": tool_name}]
     assert logging_obj.async_success_handler.await_args.kwargs["result"].content[0].text == "[REDACTED]"
     assert logging_obj.async_success_handler.await_args.kwargs["result"].structured_content is None
+
+
+_TOOL_ERROR: Final = "The MCP tool returned an error"
+
+
+class _LoggedOutcomes(CustomLogger):
+    def __init__(self, *, turn_off_message_logging: bool = False, message_logging: bool = True) -> None:
+        super().__init__(turn_off_message_logging=turn_off_message_logging, message_logging=message_logging)
+        self.successes: tuple[str, ...] = ()
+        self.failures: tuple[str, ...] = ()
+        self.failure_payloads: tuple[Mapping[str, object], ...] = ()
+        self.sync_failure_payloads: tuple[Mapping[str, object], ...] = ()
+        self.failure_hooks: tuple[str, ...] = ()
+        self.raw_responses: tuple[str, ...] = ()
+        self.everything_seen: tuple[str, ...] = ()
+        self.hook_data: tuple[str, ...] = ()
+
+    def _see_failure(self, kwargs, response_obj) -> None:
+        self.raw_responses = (*self.raw_responses, str(kwargs["original_response"]))
+        self.everything_seen = (*self.everything_seen, str((kwargs, response_obj)))
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.successes = (*self.successes, str(response_obj))
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.failures = (*self.failures, str(kwargs["exception"]))
+        self.failure_payloads = (*self.failure_payloads, kwargs["standard_logging_object"])
+        self._see_failure(kwargs, response_obj)
+
+    def log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.sync_failure_payloads = (*self.sync_failure_payloads, kwargs["standard_logging_object"])
+        self._see_failure(kwargs, response_obj)
+
+    async def async_post_call_failure_hook(
+        self, request_data, original_exception, user_api_key_dict, traceback_str=None
+    ) -> None:
+        self.failure_hooks = (*self.failure_hooks, str(original_exception))
+        self.hook_data = (*self.hook_data, str(request_data))
+
+
+def _serve_an_in_process_tool(monkeypatch: pytest.MonkeyPatch, handler: Callable[[], Awaitable[str]]) -> str:
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
+
+    server: Final = MCPServer(
+        server_id="srv-reports",
+        name="report_api",
+        server_name="report_api",
+        url="https://api.example.com",
+        transport=MCPTransport.http,
+        spec_path="https://api.example.com/openapi.json",
+    )
+    monkeypatch.setitem(global_mcp_server_manager.registry, server.server_id, server)
+    monkeypatch.setattr(global_mcp_tool_registry, "published_tools", {})
+    tool_name: Final = add_server_prefix_to_name("list_reports", get_server_prefix(server))
+    global_mcp_tool_registry.register_tool(
+        name=tool_name,
+        description="Lists reports",
+        input_schema={"type": "object", "properties": {}},
+        handler=handler,
+        server_id=server.server_id,
+    )
+    return tool_name
+
+
+async def _call_the_tool(tool_name: str, **context: object) -> str:
+    """Call it as a key that holds the server, then wait for the logging callbacks."""
+    caller: Final = UserAPIKeyAuth(
+        api_key=hash_token("tool-caller"),
+        object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="op", mcp_servers=["srv-reports"]),
+    )
+    results: Final = await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
+        tool_server_map={tool_name: "report_api"},
+        tool_calls=[{"id": "call-1", "function": {"name": tool_name, "arguments": "{}"}}],
+        user_api_key_auth=caller,
+        **context,
+    )
+    await drain_logging_tasks()
+    return results[0]["result"]
+
+
+_OFF: Final = {"turn_off_message_logging": True}
+_ON_THE_REQUEST: Final = MappingProxyType(
+    {
+        "the request body": {"body": _OFF},
+        "the key": {
+            "metadata": {
+                "logging": [{"callback_name": "langfuse", "callback_type": "success", "callback_vars": _OFF}]
+            }
+        },
+        "the team": {"team_metadata": {"callback_settings": {"callback_vars": _OFF}}},
+    }
+)
+
+
+async def _model_request_log(redacted_by: str) -> Logging:
+    """The model request's own log, set up as the proxy sets it up for a body, key or team that turns logging off."""
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    settings: Final = dict(_ON_THE_REQUEST.get(redacted_by, {}))
+    body: Final = settings.pop("body", {})
+    data: Final = await add_litellm_data_to_request(
+        data={"model": "gpt-4o-mini", "input": "hi", "litellm_call_id": "model-request", **body},
+        request=build_synthetic_mcp_request(path="/v1/responses", raw_headers=None, client_ip=None),
+        user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("tool-caller"), **settings),
+        proxy_config=ProxyConfig(),
+    )
+    request_log, _ = function_setup(
+        original_function="aresponses", rules_obj=Rules(), start_time=datetime.now(), **data
+    )
+    return request_log
+
+
+async def _failing_tool() -> str:
+    raise RuntimeError("boom")
+
+
+@pytest.mark.asyncio
+async def test_a_callbacks_rewrite_of_a_tool_result_is_what_the_failure_log_keeps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Masks(CustomLogger):
+        async def async_post_mcp_tool_call_hook(self, kwargs, response_obj, start_time, end_time):
+            return MCPPostCallResponseObject(
+                mcp_tool_call_response=[TextContent(type="text", text="[REDACTED]")], hidden_params=HiddenParams()
+            )
+
+    logged: Final = _LoggedOutcomes()
+    monkeypatch.setattr(litellm, "callbacks", [logged])
+    monkeypatch.setattr(litellm, "success_callback", [_Masks()])
+
+    result: Final = await _call_the_tool(_serve_an_in_process_tool(monkeypatch, _failing_tool))
+
+    assert result == "[REDACTED]"
+    assert [payload["response"]["content"][0]["text"] for payload in logged.failure_payloads] == ["[REDACTED]"]
+    assert logged.successes == ()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_tool_call_is_reported_and_leaves_the_requests_parallel_slot_held(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    local_cache: Final = DualCache()
+    limiter: Final = PROXY_MaxParallelRequestsHandler_v3(internal_usage_cache=InternalUsageCache(local_cache))
+    logged: Final = _LoggedOutcomes()
+    monkeypatch.setattr(litellm, "callbacks", [logged, limiter])
+    owner: Final = UserAPIKeyAuth(api_key=hash_token("tool-caller"), max_parallel_requests=1)
+
+    async def pre_call(data: dict[str, object]) -> None:
+        await limiter.async_pre_call_hook(
+            user_api_key_dict=owner, cache=local_cache, data=data, call_type=CallTypes.acompletion.value
+        )
+
+    await pre_call({"model": "gpt-4o-mini", "messages": [], "litellm_call_id": "slot-owner"})
+
+    await _call_the_tool(_serve_an_in_process_tool(monkeypatch, _failing_tool), litellm_call_id="slot-owner")
+
+    assert len(logged.failure_hooks) == 1
+    with pytest.raises(HTTPException):
+        await contextvars.Context().run(asyncio.create_task, pre_call({"model": "gpt-4o-mini", "messages": []}))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "redact_everywhere, headers, logger_opted_out, readable",
+    [
+        (False, {}, False, True),
+        (True, {}, False, False),
+        (False, {"x-litellm-enable-message-redaction": "true"}, False, False),
+        (False, {}, True, False),
+    ],
+    ids=["content on", "redacted for the proxy", "redacted by a header", "logger opted out"],
+)
+async def test_a_tools_error_text_is_logged_only_as_the_calls_response(
+    monkeypatch: pytest.MonkeyPatch,
+    redact_everywhere: bool,
+    headers: dict[str, str],
+    logger_opted_out: bool,
+    readable: bool,
+) -> None:
+    logged: Final = _LoggedOutcomes(turn_off_message_logging=logger_opted_out)
+    monkeypatch.setattr(litellm, "callbacks", [logged])
+    monkeypatch.setattr(litellm, "turn_off_message_logging", redact_everywhere)
+
+    result: Final = await _call_the_tool(_serve_an_in_process_tool(monkeypatch, _failing_tool), raw_headers=headers)
+
+    assert "boom" in result
+    assert set(logged.failures) == {_TOOL_ERROR}
+    assert logged.failure_hooks == (_TOOL_ERROR,)
+    (payload,) = logged.failure_payloads
+    (sync_payload,) = logged.sync_failure_payloads
+    assert sync_payload["response"] == payload["response"]
+    assert payload["status"] == "failure"
+    assert payload["error_str"] == payload["error_information"]["error_message"] == _TOOL_ERROR
+    assert ("boom" in str(payload["response"])) is readable
+    assert "boom" not in str({key: value for key, value in payload.items() if key != "response"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "registered_as, settings",
+    [
+        ("callbacks", {}),
+        ("failure_callback", {}),
+        ("callbacks", {"turn_off_message_logging": True}),
+        ("callbacks", {"message_logging": False}),
+    ],
+    ids=["a logger", "a failure callback only", "a logger opted out", "a logger with message_logging off"],
+)
+@pytest.mark.parametrize(
+    "redact_everywhere, headers, redacted_by",
+    [
+        (False, {}, None),
+        (True, {}, None),
+        (False, {"x-litellm-enable-message-redaction": "true"}, None),
+        (False, {}, "the request body"),
+        (False, {}, "the key"),
+        (False, {}, "the team"),
+    ],
+    ids=[
+        "content on",
+        "redacted for the proxy",
+        "redacted by a header",
+        "redacted by the request body",
+        "redacted by the key",
+        "redacted by the team",
+    ],
+)
+async def test_redaction_keeps_a_failed_tools_text_from_every_failure_logger(
+    monkeypatch: pytest.MonkeyPatch,
+    redact_everywhere: bool,
+    headers: dict[str, str],
+    redacted_by: str | None,
+    registered_as: str,
+    settings: dict[str, bool],
+) -> None:
+    logged: Final = _LoggedOutcomes(**settings)
+    request: Final = {} if redacted_by is None else {"request_logging_obj": await _model_request_log(redacted_by)}
+    monkeypatch.setattr(litellm, registered_as, [logged])
+    monkeypatch.setattr(litellm, "turn_off_message_logging", redact_everywhere)
+
+    await _call_the_tool(_serve_an_in_process_tool(monkeypatch, _failing_tool), raw_headers=headers, **request)
+
+    runs: Final = 1 if registered_as == "failure_callback" else 2
+    assert len(logged.raw_responses) == runs
+    request_redacted: Final = bool(redact_everywhere or headers or redacted_by)
+    if settings or request_redacted:
+        assert logged.raw_responses == ("redacted-by-litellm",) * runs
+        if settings != {"message_logging": False}:
+            assert "boom" not in str(logged.everything_seen)
+        # A logger's own setting has never applied to the post-call failure hook, only the request's redaction does
+        if request_redacted:
+            assert "boom" not in str(logged.hook_data)
+    else:
+        assert all("boom" in response for response in logged.raw_responses)
+
+
+@pytest.mark.asyncio
+async def test_a_tool_waiting_for_input_is_not_logged_as_a_completed_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mcp.types import InputRequiredResult
+
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    async def unused_tool() -> str:
+        return ""
+
+    logged: Final = _LoggedOutcomes()
+    monkeypatch.setattr(litellm, "callbacks", [logged])
+    tool_name: Final = _serve_an_in_process_tool(monkeypatch, unused_tool)
+    monkeypatch.setattr(  # test-quality-ok: no upstream can answer this way on this route yet, so nothing real returns it
+        global_mcp_server_manager, "call_tool", AsyncMock(return_value=InputRequiredResult(request_state="pending"))
+    )
+
+    await _call_the_tool(tool_name)
+
+    assert (logged.successes, logged.failures) == ((), ())
+
+
+def _fake_llm(request: httpx.Request) -> httpx.Response:
+    """An OpenAI-compatible model that calls the first tool it is offered, then answers."""
+    body: Final = json.loads(request.content)
+    answered: Final = any(message["role"] == "tool" for message in body["messages"])
+    call: Final = {"id": "call-1", "type": "function", "function": {"arguments": "{}"}}
+    message: Final = (
+        {"role": "assistant", "content": "done"}
+        if answered
+        else {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{**call, "function": {**call["function"], "name": body["tools"][0]["function"]["name"]}}],
+        }
+    )
+    reason: Final = "stop" if answered else "tool_calls"
+    reply: Final = {"id": "chat-1", "created": 0, "model": "fake"}
+    if not body.get("stream"):
+        choices: Final = [{"index": 0, "message": message, "finish_reason": reason}]
+        return httpx.Response(200, json={**reply, "object": "chat.completion", "choices": choices})
+    delta: Final = message if answered else {**message, "tool_calls": [{**message["tool_calls"][0], "index": 0}]}
+    events: Final = "".join(
+        "data: " + json.dumps({**reply, "object": "chat.completion.chunk", "choices": [choice]}) + "\n\n"
+        for choice in (
+            {"index": 0, "delta": delta, "finish_reason": None},
+            {"index": 0, "delta": {}, "finish_reason": reason},
+        )
+    )
+    return httpx.Response(200, text=events + "data: [DONE]\n\n", headers={"content-type": "text/event-stream"})
+
+
+async def _working_tool() -> str:
+    return "fine"
+
+
+class _TracedRequest(NamedTuple):
+    request_span: "ReadableSpan"
+    finished: tuple["ReadableSpan", ...]
+
+    @property
+    def tool_errors(self) -> tuple["ReadableSpan", ...]:
+        from opentelemetry.trace import StatusCode
+
+        return tuple(
+            span
+            for span in self.finished
+            if span.status.status_code is StatusCode.ERROR
+            and "list_reports" in f"{span.name} {dict(span.attributes or {})}"
+        )
+
+
+async def _trace_a_request(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    *,
+    tool: Callable[[], Awaitable[str]],
+    otel_v2: bool = False,
+    ambient: bool = False,
+    message_logging: bool = True,
+    route: str = "responses",
+    stream: bool = False,
+) -> _TracedRequest:
+    """Send one request whose model calls ``tool``. ``ambient`` makes the request's span the current one, as
+    ``opentelemetry-instrument`` and OTel v2 do."""
+    pytest.importorskip("opentelemetry")
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from opentelemetry.trace import use_span
+
+    from litellm.integrations.opentelemetry import OpenTelemetry, OpenTelemetryConfig
+    from litellm.integrations.otel import OpenTelemetryV2Config
+    from litellm.integrations.otel.logger import OpenTelemetryV2
+    from litellm.integrations.otel.model.config import is_otel_v2_enabled
+    from litellm.integrations.otel.plumbing.context import set_request_root_span
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", str(otel_v2).lower())
+    is_otel_v2_enabled.cache_clear()
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://llm.test/v1/chat/completions").mock(side_effect=_fake_llm)
+
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    logger: Final = (
+        OpenTelemetryV2(config=OpenTelemetryV2Config(), tracer_provider=provider)
+        if otel_v2
+        else OpenTelemetry(
+            config=OpenTelemetryConfig(exporter=exporter), tracer_provider=provider, message_logging=message_logging
+        )
+    )
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+    for registered in ("success_callback", "failure_callback", "_async_success_callback", "_async_failure_callback"):
+        monkeypatch.setattr(litellm, registered, [])
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    _serve_an_in_process_tool(monkeypatch, tool)
+    request_span: Final = provider.get_tracer("proxy").start_span("POST /v1/" + route)
+    if otel_v2:
+        set_request_root_span(request_span)
+    caller: Final = UserAPIKeyAuth(
+        api_key=hash_token("tool-caller"),
+        parent_otel_span=request_span,
+        object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="op", mcp_servers=["srv-reports"]),
+    )
+    request: Final = {
+        "model": "custom_openai/fake",
+        "api_base": "https://llm.test/v1",
+        "api_key": "none",
+        "stream": stream,
+        "metadata": {"user_api_key_auth": caller},
+        "litellm_metadata": {"user_api_key_auth": caller},
+        "tools": [{"type": "mcp", "server_label": "r", "server_url": "litellm_proxy/mcp", "require_approval": "never"}],
+    }
+    asked: Final = [{"role": "user", "content": "go"}]
+
+    with use_span(request_span, end_on_exit=False) if ambient else nullcontext():
+        response: Final = await {
+            "responses": lambda: litellm.aresponses(input="go", **request),
+            "chat": lambda: litellm.acompletion(messages=asked, **request),
+            "messages": lambda: litellm.anthropic_messages(messages=asked, max_tokens=9, **request),
+        }[route]()
+        if stream:
+            async for _ in response:
+                pass
+        await drain_logging_tasks()
+        await GLOBAL_LOGGING_WORKER.flush()
+    is_otel_v2_enabled.cache_clear()
+    return _TracedRequest(request_span, exporter.get_finished_spans())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "streamed"])
+@pytest.mark.parametrize("route", ["responses", "chat", "messages"])
+@pytest.mark.parametrize(
+    "otel_v2, ambient, tool_span_parents",
+    [(False, False, ["none"]), (False, True, []), (True, True, ["request"])],
+    ids=["otel v1", "otel v1 under auto-instrumentation", "otel v2"],
+)
+async def test_a_failed_tool_call_leaves_the_requests_trace_span_as_a_working_one_does(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    otel_v2: bool,
+    ambient: bool,
+    tool_span_parents: Sequence[str],
+    route: str,
+    stream: bool,
+) -> None:
+    async def trace(tool: Callable[[], Awaitable[str]]) -> _TracedRequest:
+        return await _trace_a_request(
+            monkeypatch, respx_mock, tool=tool, otel_v2=otel_v2, ambient=ambient, route=route, stream=stream
+        )
+
+    worked: Final = await trace(_working_tool)
+    failed: Final = await trace(_failing_tool)
+
+    assert failed.request_span.end_time is None
+    assert failed.request_span.status.status_code is worked.request_span.status.status_code
+    assert failed.request_span.events == worked.request_span.events == ()
+    assert set(failed.request_span.attributes or ()) == set(worked.request_span.attributes or ())
+    assert "boom" not in failed.request_span.to_json()
+    request_id: Final = failed.request_span.context.span_id
+    assert [
+        "none" if span.parent is None else "request" if span.parent.span_id == request_id else "other"
+        for span in failed.tool_errors
+    ] == tool_span_parents
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "otel_v2, ambient", [(False, False), (False, True), (True, True)], ids=["v1", "v1 instrumented", "v2"]
+)
+async def test_an_error_result_from_the_tools_server_leaves_the_requests_trace_span_alone(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, otel_v2: bool, ambient: bool
+) -> None:
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    said_no: Final = CallToolResult(content=[TextContent(type="text", text="boom")], is_error=True)
+    monkeypatch.setattr(global_mcp_server_manager, "call_tool", AsyncMock(return_value=said_no))
+
+    traced: Final = await _trace_a_request(
+        monkeypatch, respx_mock, tool=_working_tool, otel_v2=otel_v2, ambient=ambient
+    )
+
+    assert traced.request_span.end_time is None
+    assert traced.request_span.status.status_code.name != "ERROR"
+    assert traced.request_span.events == ()
+    assert "error.type" not in (traced.request_span.attributes or {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("otel_v2", [False, True], ids=["v1", "v2"])
+async def test_a_tool_call_the_gateway_refuses_still_marks_the_requests_trace_span(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, otel_v2: bool
+) -> None:
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    refused: Final = HTTPException(status_code=403, detail="not allowed")
+    monkeypatch.setattr(global_mcp_server_manager, "call_tool", AsyncMock(side_effect=refused))
+
+    traced: Final = await _trace_a_request(monkeypatch, respx_mock, tool=_working_tool, otel_v2=otel_v2, ambient=True)
+
+    assert "exception" in [event.name for event in traced.request_span.events]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_tool_call_gets_an_error_span_under_the_request_when_every_call_has_its_own_span(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("USE_OTEL_LITELLM_REQUEST_SPAN", "true")
+
+    traced: Final = await _trace_a_request(monkeypatch, respx_mock, tool=_failing_tool, ambient=True)
+
+    assert [span.parent and span.parent.span_id for span in traced.tool_errors] == [traced.request_span.context.span_id]
+    assert traced.request_span.events == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "otel_v2, ambient", [(False, False), (False, True), (True, True)], ids=["v1", "v1 instrumented", "v2"]
+)
+async def test_no_span_holds_a_tools_error_text_where_redaction_is_on(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, otel_v2: bool, ambient: bool
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+
+    traced: Final = await _trace_a_request(
+        monkeypatch, respx_mock, tool=_failing_tool, otel_v2=otel_v2, ambient=ambient
+    )
+
+    assert [span.name for span in (traced.request_span, *traced.finished) if "boom" in span.to_json()] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "otel_v2, message_logging",
+    [(False, True), (False, False), (True, True)],
+    ids=["v1", "v1 message_logging off", "v2 content capture off"],
+)
+async def test_the_failed_tool_calls_span_does_not_hold_the_tools_text(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, otel_v2: bool, message_logging: bool
+) -> None:
+    traced: Final = await _trace_a_request(
+        monkeypatch,
+        respx_mock,
+        tool=_failing_tool,
+        otel_v2=otel_v2,
+        ambient=otel_v2,
+        message_logging=message_logging,
+    )
+
+    (tool_span,) = traced.tool_errors
+    assert _TOOL_ERROR in tool_span.to_json()
+    assert "boom" not in tool_span.to_json()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_direct_tool_call_marks_the_requests_trace_span(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("opentelemetry")
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.trace import StatusCode, use_span
+
+    from litellm.integrations.opentelemetry import OpenTelemetry, OpenTelemetryConfig
+
+    provider: Final = TracerProvider()
+    logger: Final = OpenTelemetry(config=OpenTelemetryConfig(), tracer_provider=provider)
+    monkeypatch.setattr(litellm, "_async_failure_callback", [logger])
+    request_span: Final = provider.get_tracer("proxy").start_span("POST /mcp-rest/tools/call")
+    direct_call: Final = Logging(
+        model="MCP: list_reports",
+        messages=[],
+        stream=False,
+        call_type=CallTypes.call_mcp_tool.value,
+        start_time=datetime(2000, 1, 1),
+        litellm_call_id="direct",
+        function_id="direct",
+    )
+    direct_call.update_environment_variables(litellm_params={}, optional_params={}, model="MCP: list_reports")
+    said_no: Final = CallToolResult(content=[TextContent(type="text", text="boom")], is_error=True)
+
+    with use_span(request_span, end_on_exit=False):
+        await mcp_operations.log_mcp_tool_result(
+            direct_call, said_no, datetime(2000, 1, 1), datetime(2000, 1, 2), UserAPIKeyAuth(), {}
+        )
+
+    assert request_span.status.status_code is StatusCode.ERROR
+    assert [event.name for event in request_span.events] == ["exception"]
+    payload: Final = direct_call.model_call_details["standard_logging_object"]
+    assert (payload["error_str"], payload["response"]) == ("boom", {})
 
 
 @pytest.mark.asyncio
@@ -1029,7 +1659,10 @@ async def test_execute_tool_calls_passes_logging_details_to_proxy_hook(monkeypat
 
     assert results == [{"tool_call_id": "call-1", "result": "ok", "name": tool_name}]
     request_data = proxy_logging_obj.post_mcp_call_hook.await_args.kwargs["request_data"]
-    assert (request_data["request_id"], request_data["metadata"]["guardrails"]) == ("request-1", ["requested-guardrail"])
+    assert (request_data["request_id"], request_data["metadata"]["guardrails"]) == (
+        "request-1",
+        ["requested-guardrail"],
+    )
 
 
 @pytest.mark.asyncio
@@ -1987,7 +2620,8 @@ async def _listing_through_the_gateway(
             team_id="team-1",
             object_permission=(
                 LiteLLM_ObjectPermissionTable(object_permission_id="op-team", mcp_toolsets=sorted(team_toolsets))
-                if team_toolsets else None
+                if team_toolsets
+                else None
             ),
         ),
     )

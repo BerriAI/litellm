@@ -65,6 +65,7 @@ from litellm.rust_bridge import _rust
 from litellm.types.router import Deployment, LiteLLM_Params
 from litellm.types.utils import CredentialItem
 from litellm.utils import get_model_cost_key
+from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 from tests.unit.proxy.conftest import start_as_fips_build
 
 from .conftest import normalize
@@ -3670,6 +3671,30 @@ def test_ProxyConfig__load_alerting_settings_noop_when_no_alerting():
         "called": True,
         "no_alerting": True,
     }
+
+
+@pytest.mark.asyncio
+async def test_ProxyConfig_loads_stored_change_alert_names_while_change_requests_are_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy.utils import ProxyLogging
+
+    switch_change_requests(monkeypatch, False)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging)
+    from_file: Final = ["db_exceptions", "agent_change_proposed"]
+    from_database: Final = ["llm_exceptions", "agent_change_decided"]
+    pc: Final = ProxyConfig()
+
+    pc._load_alerting_settings({"alerting": ["slack"], "alert_types": from_file})
+    loaded_from_file: Final = proxy_logging.slack_alerting_instance.alert_types
+    await pc._update_general_settings({"alert_types": from_database})
+
+    assert loaded_from_file == from_file
+    assert proxy_logging.slack_alerting_instance.alert_types == from_database
 
 
 def test_ProxyConfig__load_alerting_settings_invalid_alerting_raises():
