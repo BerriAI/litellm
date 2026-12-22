@@ -44,6 +44,12 @@ config:
     require_key_mcp_access_defined: false
     token_rate_limit_type: output
     disable_budget_reservation: true
+    return_raw_model_name: true
+    infer_model_from_keys: true
+    max_response_size_mb: 100
+    always_include_stream_usage: true
+    max_file_size_mb: 10
+    mcp_events_enabled: true
   environment_variables:
     SOME_KEY: value
   credential_list:

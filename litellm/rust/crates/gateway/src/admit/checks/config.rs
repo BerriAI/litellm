@@ -30,8 +30,10 @@ const STORE_MODEL_IN_DB: &str = "store_model_in_db";
 const UI_SETTINGS: &str = "ui_settings";
 /// The `general_settings` keys the config types do not name that the Rust app honors.
 /// `require_key_mcp_access_defined` only shapes which MCP servers a key reaches, which `admit` never admits.
-/// The spend log cleanup keys only tune the jobs a `PythonEnforced` setting starts.
-const HONORED_GENERAL_SETTINGS: [&str; 10] = [
+/// The spend log cleanup keys only tune the jobs a `PythonEnforced` setting starts. Every key after
+/// them is read by another route or by a job of the Python process, and
+/// `always_include_stream_usage` only adds `stream_options`, which no Messages call sends on.
+const HONORED_GENERAL_SETTINGS: [&str; 23] = [
     "supported_db_objects",
     "encryption_algorithm",
     "require_key_mcp_access_defined",
@@ -42,6 +44,19 @@ const HONORED_GENERAL_SETTINGS: [&str; 10] = [
     "maximum_spend_logs_cleanup_batch_timeout",
     "maximum_spend_logs_cleanup_max_batches",
     "maximum_spend_logs_cleanup_run_budget",
+    "allow_unmanaged_response_ids",
+    "always_include_stream_usage",
+    "max_file_size_mb",
+    "mcp_event_max_events_per_minute",
+    "mcp_event_max_streams",
+    "mcp_event_max_streams_per_caller",
+    "mcp_event_max_subscriptions_per_key",
+    "mcp_events_enabled",
+    "mcp_events_public_base_url",
+    "mcp_require_explicit_server_scope",
+    "meter_webrtc_calls",
+    "performance_alerts_enabled",
+    "skill_scanner",
 ];
 
 /// The `litellm_settings` keys a variable can fill, as `Config::with_environment` layers them.
@@ -275,6 +290,7 @@ fn set_by_its_variable(config: &Config) -> bool {
 /// `end_user`, and `head::end_user_header` names a request whose header only Python reads. The
 /// settings that start the spend log cleanup jobs are
 /// [`unenforced`], and the interval and the `maximum_spend_logs_cleanup_*` keys only tune those jobs.
+/// `infer_model_from_keys` shapes the model listing alone.
 fn general(
     config: &Config,
     companion: Companion,
@@ -335,8 +351,8 @@ fn general(
         maximum_spend_logs_size: _,
         forward_client_headers_to_llm_api: _,
         cancel_on_disconnect,
-        return_raw_model_name,
-        infer_model_from_keys,
+        return_raw_model_name: _,
+        infer_model_from_keys: _,
         dangerously_permit_weak_or_unset_master_key,
         plugins,
         coordination_redis: _,
@@ -372,7 +388,6 @@ fn general(
             tracing,
             max_parallel_requests,
             global_max_parallel_requests,
-            max_response_size_mb,
             disable_error_logs,
             plugins,
             enable_oauth2_auth,
@@ -387,13 +402,12 @@ fn general(
         on: [
             background_health_checks,
             cancel_on_disconnect,
-            return_raw_model_name,
-            infer_model_from_keys,
             dangerously_permit_weak_or_unset_master_key,
         ],
         by: [
             allow_requests_on_db_unavailable => |on: &bool| *on && companion == Companion::Alone,
             proxy_batch_write_at => unschedulable,
+            max_response_size_mb => refuses_every_answer,
             store_prompts_in_spend_logs => stores_prompts,
         ]
     )
@@ -433,6 +447,13 @@ fn unenforced(config: &Config, companion: Companion) -> impl Iterator<Item = Box
 /// or non-finite number of seconds.
 fn unschedulable(set: &Option<Option<f64>>) -> bool {
     set.is_some_and(|seconds| seconds.and_then(crate::periodic::schedulable).is_none())
+}
+
+/// Python measures a Messages answer by `sys.getsizeof` of the dict that holds it, which counts the
+/// dict and none of its values, so an answer is never as large as a megabyte and only a limit of
+/// zero refuses one.
+fn refuses_every_answer(limit: &Option<u64>) -> bool {
+    *limit == Some(0)
 }
 
 /// Python stores prompts only for a `general_settings` value of `True` or `"true"` in any case, which
@@ -910,9 +931,9 @@ mod tests {
         "litellm_settings:\n  model_group_settings:\n    forward_client_headers_to_llm_api: [claude]\n",
         "litellm_settings.model_group_settings"
     )]
-    #[case::the_raw_model_name_opt_out(
-        "general_settings:\n  return_raw_model_name: true\n",
-        "general_settings.return_raw_model_name"
+    #[case::a_response_size_limit_of_zero(
+        "general_settings:\n  max_response_size_mb: 0\n",
+        "general_settings.max_response_size_mb"
     )]
     #[case::a_flag_the_config_spells_as_text(
         "litellm_settings:\n  modify_params: \"true\"\n",
