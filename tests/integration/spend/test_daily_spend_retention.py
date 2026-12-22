@@ -279,7 +279,7 @@ def test_owner_filtered_spend_logs_keep_a_deleted_keys_logs_once_its_daily_rows_
         assert listed_by_each_owner_filter() == both_requests, "the period was unset after the rows were pruned"
 
 
-async def _ptu_rows_written_by_catch_up(database_url: str | None) -> int:
+async def _ptu_rows_written_by_catch_up(database_url: str) -> int:
     from litellm.proxy.spend_tracking.ptu_flat_cost_rollup import run_ptu_flat_cost_backfill
 
     async with connected_proxy_prisma(database_url) as prisma:
@@ -305,12 +305,15 @@ def _seed_late_request_row(team_id: str, day: str, database_url: str | None) -> 
 
 
 def test_ptu_catch_up_never_prices_a_pruned_day_again_even_once_a_late_request_row_lands_on_it(
-    gateway: Gateway, tmp_path: Path
+    gateway: Gateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config: Final = _cleanup_config(tmp_path, {})
     with owned_proxy(
         gateway, tmp_path, {"LITELLM_ENABLE_PTU_COST_ATTRIBUTION": "True"}, config=config, state=OwnedState.PRIVATE
     ) as owned:
+        database_url: Final = string_value(owned.database_url)
+        monkeypatch.setenv("DATABASE_URL", database_url)
+        monkeypatch.delenv("DIRECT_URL", raising=False)
         team: Final = owned.post("/team/new", {"team_alias": f"integration-{uuid.uuid4().hex}"})
         team_id: Final = string_value(team["team_id"])
         created: Final = owned.post(
@@ -333,13 +336,13 @@ def test_ptu_catch_up_never_prices_a_pruned_day_again_even_once_a_late_request_r
             },
         )
         model_id: Final = string_value(object_value(created["model_info"])["id"])
-        assert asyncio.run(_ptu_rows_written_by_catch_up(owned.database_url)) == 60
-        assert _ptu_priced_days(model_id, owned.database_url) == tuple(_day(ago) for ago in range(60, 0, -1))
+        assert asyncio.run(_ptu_rows_written_by_catch_up(database_url)) == 60
+        assert _ptu_priced_days(model_id, database_url) == tuple(_day(ago) for ago in range(60, 0, -1))
 
         owned.post("/config/update", {"general_settings": {RETENTION_SETTING: "30d"}})
         kept: Final = tuple(_day(ago) for ago in range(30, 0, -1))
-        eventually(lambda: _ptu_priced_days(model_id, owned.database_url), lambda days: days == kept, seconds=150)
+        eventually(lambda: _ptu_priced_days(model_id, database_url), lambda days: days == kept, seconds=150)
 
-        _seed_late_request_row(team_id, _day(45), owned.database_url)
-        assert asyncio.run(_ptu_rows_written_by_catch_up(owned.database_url)) == 0
-        assert _ptu_priced_days(model_id, owned.database_url) == kept
+        _seed_late_request_row(team_id, _day(45), database_url)
+        assert asyncio.run(_ptu_rows_written_by_catch_up(database_url)) == 0
+        assert _ptu_priced_days(model_id, database_url) == kept
