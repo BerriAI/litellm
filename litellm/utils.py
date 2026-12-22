@@ -99,6 +99,7 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     parse_allowed_tools_tool_choice_or_refuse,
 )
 from litellm.litellm_core_utils.attempt_settlement import mark_attempt_answered
+from litellm.litellm_core_utils.clientside_credential_handler import is_blank_credential
 from litellm.litellm_core_utils.core_helpers import (
     allowed_openai_param_names,
     apply_best_effort_alias,
@@ -911,7 +912,11 @@ def _stored_credential_values(kwargs: Mapping[str, object]) -> Mapping[str, obje
         else values
     )
     return MappingProxyType(
-        {key: value for key, value in resolved.items() if key not in kwargs and key != "github_copilot_app_private_key"}
+        {
+            key: value
+            for key, value in resolved.items()
+            if is_blank_credential(kwargs.get(key)) and key != "github_copilot_app_private_key"
+        }
     )
 
 
@@ -1094,7 +1099,7 @@ async def acredential_updates(kwargs: Mapping[str, object], call_type: str | Non
 
 
 def _api_key_after_credentials(kwargs: Mapping[str, object], credential_values: Mapping[str, object]) -> object:
-    return kwargs.get("api_key", credential_values.get("api_key"))
+    return credential_values["api_key"] if "api_key" in credential_values else kwargs.get("api_key")
 
 
 def _credential_updates(

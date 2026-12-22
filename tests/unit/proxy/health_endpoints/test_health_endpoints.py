@@ -5584,10 +5584,11 @@ class TestConfigBaseForHealthCheck:
         assert merged["rpm"] == 100
         assert "sk-configured" not in str(merged)
 
-    def test_blank_request_api_key_inherits_config_auth(self):
+    @pytest.mark.parametrize("blank", [None, "", "   "])
+    def test_blank_request_api_key_inherits_config_auth(self, blank):
         base: Final = self._base(
             self.CONFIG,
-            {"model": "openai/gpt-4o", "api_key": ""},
+            {"model": "openai/gpt-4o", "api_key": blank},
             selected_by_id=False,
         )
 

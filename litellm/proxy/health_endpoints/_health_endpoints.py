@@ -195,7 +195,7 @@ def _request_inherits_config_credentials(
     requested_credential: Final = request_params.get("litellm_credential_name")
     if requested_credential and requested_credential != config_params.get("litellm_credential_name"):
         return False
-    if not selected_by_id and request_params.get("api_key"):
+    if not selected_by_id and not is_blank_credential(request_params.get("api_key")):
         return False
     if allow_client_side_credentials:
         return True

@@ -8321,6 +8321,24 @@ def test_load_credentials_from_list_fills_kwargs_from_the_loaded_credential_with
     assert _credential_warnings(caplog) == []
 
 
+@pytest.mark.parametrize("blank", [None, "", "   "])
+def test_load_credentials_from_list_fills_a_blank_request_api_key_from_the_named_credential(
+    monkeypatch: pytest.MonkeyPatch, blank: str | None
+) -> None:
+    from litellm.types.utils import CredentialItem
+    from litellm.utils import load_credentials_from_list
+
+    loaded = CredentialItem(
+        credential_name="openai-cred", credential_values={"api_key": "sk-from-db"}, credential_info={}
+    )
+    monkeypatch.setattr(litellm, "credential_list", [loaded])
+    request_kwargs = {"litellm_credential_name": "openai-cred", "api_key": blank}
+
+    load_credentials_from_list(request_kwargs)
+
+    assert request_kwargs["api_key"] == "sk-from-db"
+
+
 @pytest.mark.asyncio
 async def test_a_call_by_credential_name_leaves_its_headers_intact_for_later_uploads(
     monkeypatch: pytest.MonkeyPatch,
