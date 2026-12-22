@@ -90,6 +90,7 @@ def test_vertex_ai_cancel_batch():
             mock_client.return_value.get.assert_called_once()
             call_args = mock_client.return_value.post.call_args
             assert ":cancel" in call_args.kwargs["url"]
+            assert call_args.kwargs["timeout"] == 600.0
 
 
 def test_vertex_ai_cancel_batch_encodes_batch_id():
@@ -131,14 +132,6 @@ def test_vertex_ai_cancel_batch_encodes_batch_id():
                 in post_url
             )
             assert "/..%2F..%2FbatchPredictionJobs%2Fother%3Fx%3D1%23frag" in get_url
-
-
-def test_vertex_ai_cancel_batch_forwards_timeout():
-    """Test that timeout is forwarded to the POST (cancel) HTTP call.
-
-    Note: the follow-up GET (retrieve) call does not accept a timeout
-    parameter in the underlying HTTP handler, so it is intentionally omitted.
-    """
 
 
 def test_vertex_ai_cancel_batch_custom_proxy_retrieve_url():

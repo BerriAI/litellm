@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 import litellm
+from litellm.cost.shared.batch_rates import DerivedRate, derived_batch_rates, own_batch_rates
 from litellm.cost.shared.model_resolution import (
     base_model_for_pricing,
     base_model_pricing_provider,
@@ -18,10 +19,11 @@ from litellm.cost.shared.model_resolution import (
 )
 from litellm.cost.shared.response_costs import provider_stated_cost_is_overridden
 from litellm.litellm_core_utils.litellm_logging import router_pricing_provider, use_custom_pricing_for_model
+from litellm.litellm_core_utils.llm_response_utils.get_api_base import ModelServer, deployment_server
 from litellm.litellm_core_utils.ptu_pricing import declares_ptu, is_ptu_cost_attribution_enabled, ptu_terms
 from litellm.router_rust.surface.registry import cost_map_backend_model
 from litellm.types.utils import DEPLOYMENT_SCOPED_PRICING_FIELDS, CallTypes, is_server_derived_pricing_key
-from litellm.utils import get_base_model_from_metadata, get_model_info
+from litellm.utils import get_base_model_from_metadata, get_catalog_model_info
 
 if TYPE_CHECKING:
     from litellm.types.router import Deployment
@@ -131,10 +133,8 @@ def _cost_map_mode(model: object, provider: object) -> object:
     if not isinstance(model, str):
         return None
     try:
-        return get_model_info(model=model, custom_llm_provider=provider if isinstance(provider, str) else None).get(
-            "mode"
-        )
-    except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for an unmapped model
+        return get_catalog_model_info(model, provider if isinstance(provider, str) else None).get("mode")
+    except Exception:  # noqa: BLE001  # the lookup raises a bare Exception for an unmapped model
         return None
 
 
@@ -145,7 +145,9 @@ def _serving_provider(model: str | None, provider: object) -> str | None:
     return prefix if prefix in litellm.provider_list else None
 
 
-def _own_model_cost_map_row(model: str | None, provider: str | None) -> tuple[str, Mapping[str, object]] | None:
+def _own_model_cost_map_row(
+    model: str | None, provider: str | None, server: ModelServer
+) -> tuple[str, Mapping[str, object]] | None:
     return pricing_entry_for_cost_calc(
         model=model,
         completion_response=None,
@@ -155,6 +157,8 @@ def _own_model_cost_map_row(model: str | None, provider: str | None) -> tuple[st
         router_model_id=None,
         region_name=None,
         litellm_logging_obj=None,
+        api_base=server.api_base,
+        api_key=server.api_key,
     )
 
 
@@ -165,39 +169,10 @@ def _set_fields(row: Mapping[str, object]) -> Mapping[str, object]:
 _VIDEO_INPUT_IMAGE_RATE_FIELD: Final = "input_cost_per_image"
 
 
-def _video_input_image_rate(model: str | None, provider: str | None) -> Mapping[str, object]:
-    row: Final = _own_model_cost_map_row(model, provider)
+def _video_input_image_rate(model: str | None, provider: str | None, server: ModelServer) -> Mapping[str, object]:
+    row: Final = _own_model_cost_map_row(model, provider, server)
     rate: Final = row[1].get(_VIDEO_INPUT_IMAGE_RATE_FIELD) if row is not None else None
     return {_VIDEO_INPUT_IMAGE_RATE_FIELD: rate} if rate is not None else {}
-
-
-_BATCH_SUFFIX: Final = "_batches"
-_HALVED_WITH_INPUT: Final = ("input_cost_per_token", "cache_read_input_token_cost", "cache_creation_input_token_cost")
-_HALVED_WITH_OUTPUT: Final = ("output_cost_per_token",)
-
-
-def _number(value: object) -> float | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    try:
-        return float(value) if isinstance(value, str) else None
-    except ValueError:
-        return None
-
-
-def _half_rate_batch_fields(entry: Mapping[str, object]) -> Mapping[str, tuple[float, str]]:
-    """The batch rates a row without its own bills at, half the standard rate, each with the field it halves"""
-    halved: Final = (
-        *(_HALVED_WITH_INPUT if entry.get(f"input_cost_per_token{_BATCH_SUFFIX}") is None else ()),
-        *(_HALVED_WITH_OUTPUT if entry.get(f"output_cost_per_token{_BATCH_SUFFIX}") is None else ()),
-    )
-    return {
-        f"{field}{_BATCH_SUFFIX}": (rate / 2, field)
-        for field in halved
-        if entry.get(f"{field}{_BATCH_SUFFIX}") is None and (rate := _number(entry.get(field))) is not None
-    }
 
 
 def runtime_pricing(
@@ -223,6 +198,7 @@ def runtime_pricing(
         else None
     )
     invoked_model_id: Final = litellm_params.get("model_id")
+    server: Final = deployment_server(litellm_params)
 
     resolved: Final = pricing_entry_for_cost_calc(
         model=model_name,
@@ -234,6 +210,8 @@ def runtime_pricing(
         region_name=None,
         litellm_logging_obj=None,
         invoked_model_id=invoked_model_id if isinstance(invoked_model_id, str) and invoked_model_id else None,
+        api_base=server.api_base,
+        api_key=server.api_key,
     )
     is_deployment_row: Final = (
         custom_pricing and resolved is not None and model_id is not None and resolved[0] == model_id
@@ -246,7 +224,7 @@ def runtime_pricing(
     )
     falls_to_cost_map: Final = is_deployment_row and not from_deployment
     billed: Final = (
-        _own_model_cost_map_row(model_name, pricing_provider or provider)
+        _own_model_cost_map_row(model_name, pricing_provider or provider, server)
         if falls_to_cost_map
         else resolved
         if resolved is not None and (from_deployment or not custom_pricing)
@@ -257,7 +235,7 @@ def runtime_pricing(
     entry: Final[Mapping[str, object]] = (
         {}
         if billed is None
-        else {**_video_input_image_rate(model_name, pricing_provider or provider), **_set_fields(billed[1])}
+        else {**_video_input_image_rate(model_name, pricing_provider or provider, server), **_set_fields(billed[1])}
         if is_video_deployment
         else billed[1]
     )
@@ -266,14 +244,25 @@ def runtime_pricing(
     )
     own_params: Final[Mapping[str, object]] = litellm_params if from_deployment else {}
     own_model_info: Final[Mapping[str, object]] = model_info if from_deployment else {}
-    half_rates: Final = _half_rate_batch_fields(entry)
+    published: Final = (
+        _own_model_cost_map_row(model_name, pricing_provider or provider, server) if from_deployment else None
+    )
+    own_batch: Final[Mapping[str, DerivedRate]] = (
+        own_batch_rates(entry, published[1] if published is not None else None) if from_deployment else {}
+    )
+    batch_rates: Final = {
+        **derived_batch_rates({**entry, **{field: own.rate for field, own in own_batch.items()}}),
+        **own_batch,
+    }
     prices: Final = tuple(
         RuntimePrice(
             field=field,
             value=value,
-            source=_price_source(half_rates[field][1] if field in half_rates else field, own_params, own_model_info),
+            source=_price_source(
+                batch_rates[field].discounted_field if field in batch_rates else field, own_params, own_model_info
+            ),
         )
-        for field, value in sorted({**entry, **{field: half[0] for field, half in half_rates.items()}}.items())
+        for field, value in sorted({**entry, **{field: derived.rate for field, derived in batch_rates.items()}}.items())
         if value is not None and is_price_field(field)
     )
     return RuntimePricing(

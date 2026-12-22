@@ -8,11 +8,18 @@ import pytest
 from fastapi import HTTPException
 from mcp.types import CallToolResult, TextContent
 
+import litellm
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.artifacts import limits, service
-from litellm.proxy.mcp_server.artifact_tools import artifact_tool_definitions, dispatch_artifact_tool
+from litellm.proxy.mcp_server.artifact_tools import (
+    ARTIFACTS_MCP_ID,
+    artifact_tool_definitions,
+    dispatch_artifact_tool,
+)
+from litellm.responses.streaming_iterator import drain_logging_tasks
 from tests.unit.proxy.artifacts.fakes import fake_prisma, published_minutes_apart, stored_pages
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
@@ -1743,3 +1750,24 @@ async def test_comment_tools_follow_access_and_keep_feedback_across_republishing
     assert json.loads(_text(await _call_gateway_tool(read, target, OWNER_KEY)))["threads"] == []
     history: Final = await _call_gateway_tool(read, {**target, "include_resolved": True}, OWNER_KEY)
     assert json.loads(_text(history))["threads"][0]["resolved"] is True
+
+
+class _LoggedServerIds(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: tuple[str | None, ...] = ()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        record: Final = kwargs["standard_logging_object"]["metadata"]["mcp_tool_call_metadata"]
+        self.seen = (*self.seen, record["mcp_server_id"])
+
+
+@pytest.mark.asyncio
+async def test_an_artifact_tool_call_is_logged_with_the_artifacts_server_id(prisma, monkeypatch) -> None:
+    logged: Final = _LoggedServerIds()
+    monkeypatch.setattr(litellm, "callbacks", [logged])
+
+    await _call_gateway_tool("litellm_list_artifacts", {}, OWNER_KEY)
+    await drain_logging_tasks()
+
+    assert logged.seen == (ARTIFACTS_MCP_ID,)

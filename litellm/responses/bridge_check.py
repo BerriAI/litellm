@@ -22,6 +22,7 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
     model_group_from_metadata,
     resolve_chat_reasoning,
 )
+from litellm.litellm_core_utils.reasoning_effort_utils import requests_persistent_reasoning
 from litellm.litellm_core_utils.tool_fields import drop_policy
 from litellm.llms.azure_ai.chat.transformation import AzureAIGPT5Config, AzureAIStudioConfig
 from litellm.llms.azure_ai.common_utils import (
@@ -626,6 +627,13 @@ def responses_api_bridge_check(
         and not isinstance(supported_endpoints, str)
         and "/v1/responses" in supported_endpoints
     )
+    chat_rejects_persistent_reasoning: Final = requests_persistent_reasoning(reasoning_effort) and (
+        (deployment_model_info or {}).get("supports_persistent_reasoning") is True
+        or (
+            (on_constraint_enforcing_endpoint or on_foundry_openai_endpoint)
+            and series_row.get("supports_persistent_reasoning") is True
+        )
+    )
     if (
         (custom_llm_provider in ("openai", "azure") or on_foundry_openai_endpoint or on_mantle_responses_endpoint)
         and model_info.get("mode") != "responses"
@@ -639,6 +647,7 @@ def responses_api_bridge_check(
             (reasoning_effort is not None and summary_requested)
             or chat_rejects_function_tools
             or chat_rejects_max_effort
+            or chat_rejects_persistent_reasoning
             or (carries_tool_search and on_constraint_enforcing_endpoint)
             or (web_search_options is not None and on_mantle_responses_endpoint)
         )

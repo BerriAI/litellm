@@ -1972,6 +1972,55 @@ class TestWebSocketErrorHandling:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
+        "buffer_event",
+        [
+            {
+                "type": "content_part_buffer.create",
+                "buffer_id": "buf_1",
+                "content": {"type": "input_audio", "format": {"type": "audio/wav"}},
+            },
+            {"type": "content_part_buffer.append", "buffer_id": "buf_1", "data": "UklGRg=="},
+            {"type": "content_part_buffer.delete", "buffer_id": "buf_1"},
+        ],
+        ids=lambda event: event["type"],
+    )
+    async def test_managed_handler_answers_an_audio_buffer_first_frame_with_an_error_and_keeps_the_socket_open(
+        self, buffer_event: dict[str, object]
+    ) -> None:
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler
+
+        websocket: Final = MagicMock()
+        websocket.send_text = AsyncMock()
+        websocket.receive_text = AsyncMock(side_effect=RuntimeError("client went away"))
+        handler: Final = ManagedResponsesWebSocketHandler(
+            websocket=websocket,
+            model="test-model",
+            first_message=json.dumps(buffer_event),
+            logging_obj=Logging(
+                model="test-model",
+                messages=[],
+                stream=True,
+                call_type="aresponses",
+                start_time=0,
+                litellm_call_id="test-id",
+                function_id="test-func",
+            ),
+        )
+
+        assert await handler.run() is None
+
+        websocket.send_text.assert_called_once()
+        error_event: Final = json.loads(websocket.send_text.call_args[0][0])
+        assert error_event["type"] == "error"
+        assert error_event["status"] == 400
+        assert error_event["error"]["type"] == "invalid_request_error"
+        assert buffer_event["type"] in error_event["error"]["message"]
+        websocket.receive_text.assert_awaited_once()
+        websocket.close.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
         ("provider_answer", "expected_status", "expected_type"),
         [
             (
@@ -2272,6 +2321,59 @@ class TestWebSocketProjectQuotaEnforcement:
             [{"guardrail_name": "turn", "guardrail_cost": pytest.approx(0.2)}],
             [{"guardrail_name": "turn", "guardrail_cost": pytest.approx(0.5)}],
         ]
+
+    @pytest.mark.asyncio
+    async def test_native_handler_relays_an_audio_buffer_first_frame_unguarded_and_opens_no_turn(self):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from litellm.responses.streaming_iterator import GuardedResponsesWsFrame, ResponsesWebSocketStreaming
+
+        guarded_types = []
+
+        async def guard(frame: str) -> GuardedResponsesWsFrame:
+            guarded_types.append(json.loads(frame)["type"])
+            return GuardedResponsesWsFrame(frame=frame)
+
+        create_buffer = json.dumps(
+            {
+                "type": "content_part_buffer.create",
+                "buffer_id": "buf_1",
+                "content": {"type": "input_audio", "format": {"type": "audio/wav"}},
+            }
+        )
+        turn = json.dumps(
+            {
+                "type": "response.create",
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "content_part_buffer_reference", "buffer_id": "buf_1"}],
+                    }
+                ],
+            }
+        )
+        mock_backend_ws = MagicMock()
+        mock_backend_ws.send = AsyncMock()
+        mock_websocket = MagicMock()
+        mock_websocket.send_text = AsyncMock()
+        mock_websocket.receive_text = AsyncMock(side_effect=[turn, RuntimeError("client closed")])
+        logging_obj = MagicMock()
+        logging_obj.copy_for_new_call.return_value = logging_obj
+
+        handler = ResponsesWebSocketStreaming(
+            websocket=mock_websocket,
+            backend_ws=mock_backend_ws,
+            logging_obj=logging_obj,
+            first_message=create_buffer,
+            frame_guard=guard,
+        )
+        await handler.client_to_backend()
+
+        assert [call.args[0] for call in mock_backend_ws.send.call_args_list] == [create_buffer, turn]
+        assert guarded_types == ["response.create"]
+        assert len(handler._open_turns) == 1
+        mock_websocket.send_text.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_native_handler_drops_a_frame_the_guard_rejects_and_keeps_the_socket_open(self):
@@ -4883,6 +4985,80 @@ def _deployment_defaults():
     )
 
 
+_ASK_FOR_THE_DATE: Final = {"role": "user", "content": "Run date"}
+_DATE_CALL: Final = {"type": "function_call", "id": "fc_date", "call_id": "call_date", "name": "shell", "arguments": "{}"}
+_DATE_CALL_OUTPUT: Final = {"type": "function_call_output", "call_id": "call_date", "output": "2026-12-15"}
+_OPENAI_DEADLINE: Final = {
+    "type": "reasoning_deadline",
+    "id": "rd_from_openai",
+    "deadline": "2026-12-16T09:22:30Z",
+    "reason": "activated",
+}
+_OPENAI_TIME_REMINDER: Final = {
+    "type": "current_time_reminder",
+    "id": "ctr_from_openai",
+    "current_time": "2026-12-15T09:22:30Z",
+}
+
+
+def _turn_completed_with(output: tuple[Mapping[str, object], ...]) -> str:
+    return json.dumps(
+        {
+            "type": "response.completed",
+            "response": {
+                "id": "resp_turn",
+                "status": "completed",
+                "output": list(output),
+                "usage": {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7},
+            },
+        }
+    )
+
+
+def _history_resent(*items: Mapping[str, object]) -> Callable[[str], str]:
+    return lambda _completed_id: json.dumps(
+        {"type": "response.create", "model": "astra-persistent", "input": list(items)}
+    )
+
+
+def _timing_items_sent(frame: Mapping[str, object]) -> list[object]:
+    return [item for item in frame["input"] if item.get("type") in ("reasoning_deadline", "current_time_reminder")]
+
+
+async def _relay_on_a_persistent_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+    first_input: list[Mapping[str, object]],
+    provider_outputs: tuple[tuple[Mapping[str, object], ...], ...],
+    *later_turns: Callable[[str], str],
+) -> list[dict[str, object]]:
+    from unittest.mock import patch
+
+    from litellm import Router
+
+    monkeypatch.setenv("LITELLM_RUST", "false")
+    provider: Final = _ProviderResponsesSocket(partial(next, iter(tuple(map(_turn_completed_with, provider_outputs)))))
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "astra-persistent",
+                "litellm_params": {
+                    "model": "openai/gpt-6.3-astra",
+                    "api_key": "<API_KEY>",
+                    "reasoning_effort": {"experimental": {"persistent": {"deadline": "24h"}}},
+                },
+            }
+        ]
+    )
+
+    with patch("websockets.connect", provider.connect):
+        await router._aresponses_websocket(
+            model="astra-persistent",
+            websocket=_ClientChainingOnEachReply(*later_turns),
+            first_message=json.dumps({"type": "response.create", "model": "astra-persistent", "input": first_input}),
+        )
+    return provider.sent
+
+
 class TestNativeWebSocketDeploymentDefaults:
     """The native relay merges deployment litellm_params into every response.create like HTTP does."""
 
@@ -4929,6 +5105,35 @@ class TestNativeWebSocketDeploymentDefaults:
 
         assert dict(defaults.fill_missing) == {"reasoning": {"effort": "xhigh", "summary": "auto"}}
 
+    @pytest.mark.parametrize(
+        ("extra_body", "sends_persistent_setup"),
+        [({}, True), ({"reasoning": {"effort": "low"}}, False)],
+        ids=["persistent-reasoning-effort", "extra-body-reasoning-wins"],
+    )
+    def test_builder_lets_extra_body_reasoning_replace_persistent_reasoning_effort_like_the_http_path(
+        self, extra_body: Mapping[str, object], sends_persistent_setup: bool
+    ):
+        from litellm.responses.main import _build_responses_websocket_request_defaults
+
+        persistent: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
+        defaults = _build_responses_websocket_request_defaults(
+            {"model": "gpt-6.3-astra", "reasoning_effort": persistent, "extra_body": extra_body}
+        )
+        turn = defaults.merged_into(
+            {
+                "type": "response.create",
+                "input": [
+                    {"role": "user", "content": "Run date"},
+                    {"type": "function_call", "call_id": "call_date", "name": "shell", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "call_date", "output": "2026-12-15"},
+                ],
+            }
+        )
+
+        assert turn["reasoning"] == (persistent if sends_persistent_setup else extra_body["reasoning"])
+        assert bool(_timing_items_sent(turn)) is sends_persistent_setup
+        assert ({"type": "clock"} in turn.get("tools", [])) is sends_persistent_setup
+
     @pytest.mark.parametrize("reasoning_effort", [5, ["low"], "hgih"])
     def test_builder_forwards_non_enum_reasoning_effort_like_the_http_path(
         self, reasoning_effort: int | list[str] | str
@@ -4940,6 +5145,255 @@ class TestNativeWebSocketDeploymentDefaults:
         )
 
         assert dict(defaults.fill_missing) == {"reasoning": {"effort": reasoning_effort}}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("turn", "expected_input_types"),
+        [
+            (
+                {
+                    "input": [
+                        {"role": "user", "content": "Run date"},
+                        {"type": "function_call", "call_id": "call_date", "name": "shell", "arguments": "{}"},
+                        {"type": "function_call_output", "call_id": "call_date", "output": "2026-12-15"},
+                    ]
+                },
+                ["message", "reasoning_deadline", "current_time_reminder", "function_call", "function_call_output"],
+            ),
+            (
+                {
+                    "previous_response_id": "resp_stored",
+                    "input": [{"type": "function_call_output", "call_id": "call_date", "output": "2026-12-15"}],
+                },
+                ["function_call_output"],
+            ),
+        ],
+        ids=["history-sent-back", "stored-continuation"],
+    )
+    async def test_persistent_deployment_turn_gets_persistent_reasoning_and_the_clock_like_http(
+        self, turn: dict[str, object], expected_input_types: list[str]
+    ):
+        from litellm.responses.main import _build_responses_websocket_request_defaults
+
+        persistent: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
+        shell_tool: Final = {"type": "function", "name": "shell", "parameters": {"type": "object"}}
+        handler: Final = _make_streaming(
+            authorized_model="gpt-6.3-astra",
+            request_defaults=_build_responses_websocket_request_defaults(
+                {"model": "gpt-6.3-astra", "reasoning_effort": persistent}
+            ),
+        )
+
+        forwarded: Final = json.loads(
+            await handler._mask_response_create(
+                json.dumps(
+                    {
+                        "type": "response.create",
+                        "model": "gpt-6.3-astra",
+                        "reasoning": {"effort": "low", "summary": "auto"},
+                        "tools": [shell_tool],
+                        **turn,
+                    }
+                )
+            )
+        )
+
+        assert forwarded["reasoning"] == {**persistent, "summary": "auto"}
+        assert forwarded["tools"] == [shell_tool, {"type": "clock"}]
+        assert [item.get("type", "message") for item in forwarded["input"]] == expected_input_types
+
+    @pytest.mark.asyncio
+    async def test_persistent_deployment_turn_without_client_reasoning_gets_the_clock(self):
+        from litellm.responses.main import _build_responses_websocket_request_defaults
+
+        persistent: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
+        handler: Final = _make_streaming(
+            authorized_model="gpt-6.3-astra",
+            request_defaults=_build_responses_websocket_request_defaults(
+                {"model": "gpt-6.3-astra", "reasoning_effort": persistent}
+            ),
+        )
+
+        forwarded: Final = json.loads(
+            await handler._mask_response_create(
+                json.dumps({"type": "response.create", "model": "gpt-6.3-astra", "input": "hi"})
+            )
+        )
+
+        assert forwarded == {
+            "type": "response.create",
+            "model": "gpt-6.3-astra",
+            "input": "hi",
+            "reasoning": persistent,
+            "tools": [{"type": "clock"}],
+        }
+
+    @pytest.mark.asyncio
+    async def test_persistent_deployment_leaves_a_client_persistent_turn_as_sent(self):
+        from litellm.responses.main import _build_responses_websocket_request_defaults
+
+        handler: Final = _make_streaming(
+            authorized_model="gpt-6.3-astra",
+            request_defaults=_build_responses_websocket_request_defaults(
+                {"model": "gpt-6.3-astra", "reasoning_effort": {"experimental": {"persistent": {"deadline": "24h"}}}}
+            ),
+        )
+        frame: Final = json.dumps(
+            {
+                "type": "response.create",
+                "model": "gpt-6.3-astra",
+                "input": "hi",
+                "reasoning": {"experimental": {"persistent": {"deadline": "2h"}}},
+            }
+        )
+
+        assert await handler._mask_response_create(frame) is frame
+
+    @pytest.mark.asyncio
+    async def test_persistent_deployment_resends_the_deadline_openai_gave_the_socket(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        sent: Final = await _relay_on_a_persistent_deployment(
+            monkeypatch,
+            [_ASK_FOR_THE_DATE],
+            ((_OPENAI_DEADLINE, _OPENAI_TIME_REMINDER, _DATE_CALL), ()),
+            _history_resent(_ASK_FOR_THE_DATE, _DATE_CALL, _DATE_CALL_OUTPUT),
+        )
+
+        assert [frame["input"] for frame in sent] == [
+            [_ASK_FOR_THE_DATE],
+            [_ASK_FOR_THE_DATE, _OPENAI_DEADLINE, _OPENAI_TIME_REMINDER, _DATE_CALL, _DATE_CALL_OUTPUT],
+        ]
+
+    @pytest.mark.asyncio
+    async def test_persistent_deployment_keeps_the_deadline_it_first_sent_on_the_socket(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        compacted_start: Final = {"role": "user", "content": "Summary of earlier turns: the user asked for the date"}
+
+        first, later = await _relay_on_a_persistent_deployment(
+            monkeypatch,
+            [_ASK_FOR_THE_DATE, _DATE_CALL, _DATE_CALL_OUTPUT],
+            ((_OPENAI_TIME_REMINDER,), ()),
+            _history_resent(compacted_start, _DATE_CALL, _DATE_CALL_OUTPUT),
+        )
+
+        assert [item["type"] for item in _timing_items_sent(first)] == ["reasoning_deadline", "current_time_reminder"]
+        assert _timing_items_sent(later) == _timing_items_sent(first)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("model", "expected_reasoning", "expected_tools"),
+        [
+            ("openai/gpt-6.2-astra", {"effort": "low"}, None),
+            ("openai/gpt-6.3-astra", {"experimental": {"persistent": {"deadline": "24h"}}}, [{"type": "clock"}]),
+        ],
+        ids=["model-without-persistent-reasoning", "model-with-persistent-reasoning"],
+    )
+    async def test_drop_params_persistent_deployment_keeps_the_client_effort_where_the_model_lacks_it(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        model: str,
+        expected_reasoning: dict[str, object],
+        expected_tools: list[dict[str, object]] | None,
+    ):
+        from unittest.mock import patch
+
+        from litellm import Router
+
+        monkeypatch.setenv("LITELLM_RUST", "false")
+        provider: Final = _ProviderResponsesSocket(partial(next, iter((_turn_completed_with(()),))))
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "astra-persistent",
+                    "litellm_params": {
+                        "model": model,
+                        "api_key": "<API_KEY>",
+                        "drop_params": True,
+                        "reasoning_effort": {"experimental": {"persistent": {"deadline": "24h"}}},
+                    },
+                }
+            ]
+        )
+
+        with patch("websockets.connect", provider.connect):
+            await router._aresponses_websocket(
+                model="astra-persistent",
+                websocket=_ClientChainingOnEachReply(),
+                first_message=json.dumps(
+                    {
+                        "type": "response.create",
+                        "model": "astra-persistent",
+                        "input": [_ASK_FOR_THE_DATE],
+                        "reasoning": {"effort": "low"},
+                    }
+                ),
+            )
+
+        [sent] = provider.sent
+        assert sent["reasoning"] == expected_reasoning
+        assert sent.get("tools") == expected_tools
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("deployment_effort", "client_fields", "expected_reasoning"),
+        [
+            ({"effort": "high", "mode": "fast"}, {"reasoning": {"effort": "low"}}, {"effort": "low"}),
+            (
+                {"experimental": {"persistent": {"deadline": "24h"}}},
+                {"reasoning": {"effort": "low"}},
+                {"effort": "low"},
+            ),
+            (
+                {"experimental": {"persistent": {"deadline": "24h"}}},
+                {},
+                {"experimental": {"persistent": {"deadline": "24h"}}},
+            ),
+        ],
+        ids=["reasoning-dict-with-client-effort", "persistent-with-client-effort", "persistent-without-client-reasoning"],
+    )
+    async def test_managed_relay_sends_a_backend_that_ignores_persistence_no_clock_or_deadline(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        respx_mock: respx.MockRouter,
+        deployment_effort: dict[str, object],
+        client_fields: dict[str, object],
+        expected_reasoning: dict[str, object],
+    ):
+        import litellm
+        from litellm import Router
+
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        monkeypatch.delenv("XAI_API_BASE", raising=False)
+        litellm.in_memory_llm_clients_cache.flush_cache()
+        provider: Final = respx_mock.post("https://api.x.ai/v1/responses").mock(side_effect=_provider_turn_stream)
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "grok",
+                    "litellm_params": {
+                        "model": "xai/grok-4.7-latest",
+                        "api_key": "<API_KEY>",
+                        "reasoning_effort": deployment_effort,
+                    },
+                }
+            ]
+        )
+
+        await router._aresponses_websocket(
+            model="grok",
+            websocket=_ClientSocket(),
+            first_message=json.dumps(
+                {"type": "response.create", "model": "grok", "input": [_ASK_FOR_THE_DATE], **client_fields}
+            ),
+        )
+
+        [call] = provider.calls
+        sent: Final = json.loads(call.request.read())
+        assert sent["reasoning"] == expected_reasoning
+        assert sent.get("tools") in (None, [])
+        assert [item.get("type", "message") for item in sent["input"]] == ["message"]
 
     @pytest.mark.asyncio
     async def test_extra_body_type_key_never_replaces_the_frame_type(self):

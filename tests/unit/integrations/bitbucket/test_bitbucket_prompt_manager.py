@@ -1,5 +1,6 @@
 import json
 import re
+from typing import Final
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -433,28 +434,19 @@ def test_bitbucket_prompt_manager_get_available_prompts():
 @patch("litellm.integrations.bitbucket.bitbucket_prompt_manager.BitBucketClient")
 def test_bitbucket_prompt_manager_reload_prompts(mock_client_class):
     """Test reloading prompts from BitBucket."""
-    # Mock the BitBucket client
-    mock_client = MagicMock()
-    mock_client.get_file_content.return_value = """---
-model: gpt-4
-temperature: 0.7
----
-Hello {{name}}!"""
-    mock_client_class.return_value = mock_client
+    client: Final = mock_client_class.return_value
+    client.get_file_content.return_value = "---\nmodel: gpt-4\n---\nHello {{name}}!"
+    manager: Final = BitBucketPromptManager(
+        {"workspace": "test-workspace", "repository": "test-repo", "access_token": "test-token"},
+        prompt_id="test_prompt",
+    )
+    before: Final = manager.get_prompt_template("test_prompt", {"name": "Ada"})[0]
 
-    config = {
-        "workspace": "test-workspace",
-        "repository": "test-repo",
-        "access_token": "test-token",
-    }
+    client.get_file_content.return_value = "---\nmodel: gpt-4\n---\nGoodbye {{name}}!"
+    manager.reload_prompts()
 
-    manager = BitBucketPromptManager(config, prompt_id="test_prompt")
-
-    # Mock the prompt manager to test reload
-    with patch.object(manager, "_prompt_manager", None):
-        manager.reload_prompts()
-        # Should trigger reload by accessing prompt_manager property
-        _ = manager.prompt_manager
+    assert before == "Hello Ada!"
+    assert manager.get_prompt_template("test_prompt", {"name": "Ada"})[0] == "Goodbye Ada!"
 
 
 def test_bitbucket_prompt_manager_yaml_parsing_fallback():

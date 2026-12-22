@@ -34,6 +34,7 @@ from litellm.completion_extras.litellm_responses_transformation.history import (
     output_commentary,
     output_commentary_annotations,
     output_message_text,
+    persistent_reasoning_fields,
     reasoning_input_item,
     replay_fields,
     replay_items,
@@ -71,6 +72,11 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     responses_reasoning_items_from_thinking_blocks,
     thinking_blocks_from_reasoning_items,
 )
+from litellm.litellm_core_utils.reasoning_effort_utils import (
+    requests_persistent_reasoning,
+    with_persistent_reasoning_requirements,
+    without_persistent_reasoning_items,
+)
 from litellm.litellm_core_utils.tool_fields import qualified_member_name
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.bridges.completion_transformation import (
@@ -91,6 +97,7 @@ from litellm.responses.utils import (
     FillsMissingUsageCounts,
     ResponseAPILoggingUtils,
     ResponsesAPIRequestUtils,
+    ignores_persistent_reasoning,
     normalize_responses_api_stream_options,
     opt_in_auto_reasoning_summary,
     responses_api_response_typed_where_valid,
@@ -274,6 +281,14 @@ def _extra_body_params_to_lift(optional_params: Mapping[str, object]) -> Mapping
         for key, value in extra_body.items()
         if key in _LIFTED_EXTRA_BODY_PARAMS
     }
+
+
+def _null_reasoning_replaces_persistent_effort(optional_params: Mapping[str, object]) -> bool:
+    return (
+        "reasoning" in optional_params
+        and optional_params["reasoning"] is None
+        and requests_persistent_reasoning(optional_params.get("reasoning_effort"))
+    )
 
 
 def _last_reasoning_param(optional_params: Mapping[str, object]) -> tuple[str, object] | None:
@@ -965,9 +980,11 @@ def _fold_choices_into_one(
 def _with_replay_fields(
     choice: "Choices", output_items: Sequence[object], *, completed: bool, structured_output: bool
 ) -> "Choices":
+    carried: Final = {**(choice.message.provider_specific_fields or {}), **persistent_reasoning_fields(output_items)}
+    carrying: Final = choice.message.model_copy(update={"provider_specific_fields": carried or None})
     fields: Final = {
-        **(choice.message.provider_specific_fields or {}),
-        **replay_fields(output_items, choice.message, completed=completed, first_message_only=structured_output),
+        **carried,
+        **replay_fields(output_items, carrying, completed=completed, first_message_only=structured_output),
     }
     message: Final = choice.message.model_copy(update={"provider_specific_fields": fields or None})
     return choice.model_copy(update={"message": message})
@@ -990,6 +1007,7 @@ def completed_stream_history(
     annotations: Final = output_commentary_annotations(items) if commentary else ()
     provider_fields: Final = {
         **(tool_search_fields or {}),
+        **persistent_reasoning_fields(items),
         **({"commentary": commentary} if commentary else {}),
         **({"commentary_annotations": list(annotations)} if annotations else {}),
     }
@@ -1644,6 +1662,8 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
     def _responses_reasoning(
         self, optional_params: Mapping[str, object], model: str | None = None, custom_llm_provider: str | None = None
     ) -> Reasoning | None:
+        if _null_reasoning_replaces_persistent_effort(optional_params):
+            return None
         match _last_reasoning_param(optional_params):
             case ("reasoning_effort", reasoning_effort):
                 return self.map_reasoning_effort(reasoning_effort, model, custom_llm_provider)
@@ -1853,7 +1873,13 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         if headers:
             request_data["extra_headers"] = headers
 
-        return dict(with_long_instructions_in_input(request_data))
+        return dict(
+            with_long_instructions_in_input(
+                without_persistent_reasoning_items(request_data)
+                if ignores_persistent_reasoning(model, provider)
+                else with_persistent_reasoning_requirements(request_data)
+            )
+        )
 
     @staticmethod
     def _convert_response_output_to_choices(

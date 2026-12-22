@@ -273,10 +273,6 @@ class TestAdminTeamInfoCells(unittest.TestCase):
             LITELLM_PROXY_REQUEST_SPAN_NAME
         }, f"/team/info 2xx: unexpected child spans {set(spans)}"
 
-    def test_team_info_3xx_not_applicable(self):
-        """Management endpoints return JSON, never a 3xx redirect."""
-        self.skipTest("/team/info has no 3xx redirect path (N/A)")
-
 
 if __name__ == "__main__":
     unittest.main()
