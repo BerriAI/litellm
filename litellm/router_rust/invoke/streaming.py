@@ -2300,8 +2300,8 @@ def _extract_partial_responses_usage(source_iterator: BaseResponsesAPIStreamingI
 
 
 def _combine_responses_fallback_usage(fallback_item: object, partial_usage: "ResponseAPIUsage") -> None:
+    from litellm.responses.mcp.round_billing import merged_round_usage
     from litellm.types.llms.openai import (
-        ResponseAPIUsage,
         ResponseCompletedEvent,
         ResponseFailedEvent,
         ResponseIncompleteEvent,
@@ -2312,12 +2312,7 @@ def _combine_responses_fallback_usage(fallback_item: object, partial_usage: "Res
     response: Final = fallback_item.response
     if response.usage is None:
         return
-    fb: Final = response.usage
-    response.usage = ResponseAPIUsage(
-        input_tokens=(partial_usage.input_tokens or 0) + (fb.input_tokens or 0),
-        output_tokens=(partial_usage.output_tokens or 0) + (fb.output_tokens or 0),
-        total_tokens=(partial_usage.total_tokens or 0) + (fb.total_tokens or 0),
-    )
+    response.usage = merged_round_usage(partial_usage, response.usage)
 
 
 def _stream_logging(stream: object) -> "LiteLLMLogging | None":

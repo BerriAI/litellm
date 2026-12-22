@@ -1547,3 +1547,77 @@ async def test_a_guardrail_block_on_a_messages_stream_retry_reaches_the_caller_i
     litellm.in_memory_llm_clients_cache.flush_cache()
     assert raised.value is block
     assert (guardrail.primary_attempts, primary.call_count, backup.call_count) == (2, 1, 0)
+
+
+def _chat_sse(*frames: Mapping[str, object]) -> httpx.Response:
+    return httpx.Response(
+        200,
+        text="".join(f"data: {json.dumps(frame)}\n\n" for frame in frames) + "data: [DONE]\n\n",
+        headers={"content-type": "text/event-stream"},
+    )
+
+
+def _chat_frame(delta: Mapping[str, object], finish_reason: str | None = None) -> Mapping[str, object]:
+    return {
+        "id": "chatcmpl-1",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "m",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+    }
+
+
+@pytest.mark.parametrize("partial", ["", "Hel"], ids=["cut_before_text", "cut_after_text"])
+@pytest.mark.asyncio
+async def test_a_responses_stream_fallback_reports_the_cached_and_reasoning_tokens_of_the_fallback(
+    partial: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _ = respx_mock.post("https://primary.example.com/chat/completions").mock(
+        return_value=_chat_sse(
+            _chat_frame({"role": "assistant", "content": partial}),
+            {"error": {"message": "overloaded", "type": "server_error", "code": 500}},
+        )
+    )
+    _ = respx_mock.post("https://backup.example.com/chat/completions").mock(
+        return_value=_chat_sse(
+            _chat_frame({"role": "assistant", "content": "lo"}),
+            _chat_frame({}, "stop"),
+            {
+                **_chat_frame({}),
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": 20,
+                    "completion_tokens": 7,
+                    "total_tokens": 27,
+                    "prompt_tokens_details": {"cached_tokens": 11},
+                    "completion_tokens_details": {"reasoning_tokens": 3},
+                },
+            },
+        )
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": f"deepseek/{name}",
+                    "api_key": "<API_KEY>",
+                    "api_base": f"https://{name}.example.com",
+                },
+            }
+            for name in ("primary", "backup")
+        ],
+        fallbacks=[{"primary": ["backup"]}],
+        num_retries=0,
+    )
+    try:
+        stream: Final = await router.aresponses(model="primary", input="hi", stream=True)
+        events: Final = [event async for event in stream]
+    finally:
+        router.retire()
+
+    usage: Final = events[-1].response.usage
+    assert usage.input_tokens_details.cached_tokens == 11
+    assert usage.output_tokens_details.reasoning_tokens == 3
+    assert (usage.input_tokens, usage.output_tokens > 7) == (20, bool(partial))
