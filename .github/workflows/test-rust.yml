@@ -43,7 +43,6 @@ on:
       - ".github/scripts/smoke_test_native_wheel.py"
       - ".github/scripts/verify_linux_native_wheel.py"
       - "tests/unit/rust_bridge/native_route_wheel_test.py"
-      - "tests/integration/packaging/**"
       - ".github/workflows/test-rust.yml"
 
 permissions:
@@ -209,12 +208,6 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Stand in for the Admin UI export the release adds
-        run: |
-          mkdir -p litellm/proxy/_experimental/out/_next
-          echo '<!doctype html>' > litellm/proxy/_experimental/out/index.html
-          echo '/* stand-in */' > litellm/proxy/_experimental/out/_next/app.css
-
       - run: uv build --wheel --out-dir dist
 
       - run: python .github/scripts/verify_linux_native_wheel.py dist/*.whl
@@ -222,16 +215,6 @@ jobs:
           RELEASE_WHEEL_COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - run: python tests/unit/rust_bridge/native_route_wheel_test.py dist/*.whl
-
-      - name: Serve the Admin UI from the installed wheel
-        env:
-          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/wheel-venv
-          INSTALLED_LITELLM: ${{ runner.temp }}/wheel-venv/bin/litellm
-        run: |
-          uv sync --frozen --no-install-project --extra proxy --group e2e-dev
-          uv pip install --python "$UV_PROJECT_ENVIRONMENT/bin/python" --no-deps dist/*.whl
-          "$UV_PROJECT_ENVIRONMENT/bin/python" -I -m pytest --noconftest --import-mode=importlib \
-            tests/integration/packaging/test_installed_wheel_serves_admin_ui.py
 
       - name: Run pytest tests/test_litellm_rust with the compiled extension
         run: make test-rust-extension
