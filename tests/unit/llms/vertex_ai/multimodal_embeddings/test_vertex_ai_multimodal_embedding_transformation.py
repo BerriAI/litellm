@@ -313,3 +313,40 @@ async def test_multimodal_embedding_sends_identity_labels_a_caller_cannot_forge(
 
     assert body["instances"] == TODAYS_INSTANCES
     assert list(SENT_LABELS.validate_python(body["labels"]).items()) == list(expected_labels)
+
+
+@pytest.mark.parametrize(
+    ("media", "media_prediction", "media_vectors"),
+    [
+        ("gs://bucket/cat.png", {"imageEmbedding": [0.2]}, [[0.2]]),
+        (
+            "gs://bucket/cat.mp4",
+            {
+                "videoEmbeddings": [
+                    {"startOffsetSec": 0, "endOffsetSec": 16, "embedding": [0.3]},
+                    {"startOffsetSec": 16, "endOffsetSec": 32, "embedding": [0.4]},
+                ]
+            },
+            [[0.3], [0.4]],
+        ),
+    ],
+    ids=["image", "video"],
+)
+def test_media_sent_after_a_text_keeps_its_own_embedding_and_input_index(
+    media: str, media_prediction: Mapping[str, object], media_vectors: Sequence[Sequence[float]]
+) -> None:
+    reply: Final = {"predictions": [{"textEmbedding": [0.1], **media_prediction}, {"textEmbedding": [0.5]}]}
+    transport: Final = httpx.MockTransport(lambda _: httpx.Response(200, json=reply))
+    with patch.object(litellm.main.vertex_multimodal_embedding, "_ensure_access_token", return_value=("token", "proj")):
+        response: Final = litellm.embedding(
+            model="vertex_ai/multimodalembedding@001",
+            input=["a cat", media, "a dog"],
+            vertex_location="us-central1",
+            client=HTTPHandler(client=httpx.Client(transport=transport)),
+        )
+
+    assert [(item["index"], item["embedding"]) for item in response.data] == [
+        (0, [0.1]),
+        *((1, vector) for vector in media_vectors),
+        (2, [0.5]),
+    ]

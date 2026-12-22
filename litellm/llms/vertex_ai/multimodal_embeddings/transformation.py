@@ -1,4 +1,5 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from itertools import chain
 from typing import Final, cast
 
 from httpx import Headers, Response
@@ -11,6 +12,7 @@ from litellm.types.llms.vertex_ai import (
     Instance,
     InstanceImage,
     InstanceVideo,
+    MultimodalPrediction,
     MultimodalPredictions,
     VertexMultimodalEmbeddingRequest,
 )
@@ -30,6 +32,23 @@ from ...base_llm.embedding.transformation import (
 )
 from ..common_utils import VertexAIError, pop_vertex_request_labels
 from ..request_labels import vertex_request_label_fields
+
+
+def _vectors_by_input(prediction: MultimodalPrediction) -> Iterator[tuple[Sequence[float], ...]]:
+    if not prediction:
+        yield ()
+    if "textEmbedding" in prediction:
+        yield (prediction["textEmbedding"],)
+    if "imageEmbedding" in prediction:
+        yield (prediction["imageEmbedding"],)
+    if "videoEmbeddings" in prediction:
+        yield tuple(video["embedding"] for video in prediction["videoEmbeddings"])
+
+
+def _openai_embeddings(predictions: Sequence[MultimodalPrediction]) -> Iterator[Embedding]:
+    for index, vectors in enumerate(chain.from_iterable(map(_vectors_by_input, predictions))):
+        for vector in vectors:
+            yield Embedding(embedding=[*vector], index=index, object="embedding")
 
 
 class VertexAIMultimodalEmbeddingConfig(BaseEmbeddingConfig):
@@ -298,33 +317,7 @@ class VertexAIMultimodalEmbeddingConfig(BaseEmbeddingConfig):
         )
 
     def transform_embedding_response_to_openai(self, predictions: MultimodalPredictions) -> list[Embedding]:
-        openai_embeddings: Final[list[Embedding]] = []
-        if "predictions" in predictions:
-            for idx, _prediction in enumerate(predictions["predictions"]):
-                if _prediction:
-                    if "textEmbedding" in _prediction:
-                        openai_embedding_object = Embedding(
-                            embedding=_prediction["textEmbedding"],
-                            index=idx,
-                            object="embedding",
-                        )
-                        openai_embeddings.append(openai_embedding_object)
-                    elif "imageEmbedding" in _prediction:
-                        openai_embedding_object = Embedding(
-                            embedding=_prediction["imageEmbedding"],
-                            index=idx,
-                            object="embedding",
-                        )
-                        openai_embeddings.append(openai_embedding_object)
-                    elif "videoEmbeddings" in _prediction:
-                        for video_embedding in _prediction["videoEmbeddings"]:
-                            openai_embedding_object = Embedding(
-                                embedding=video_embedding["embedding"],
-                                index=idx,
-                                object="embedding",
-                            )
-                            openai_embeddings.append(openai_embedding_object)
-        return openai_embeddings
+        return list(_openai_embeddings(predictions.get("predictions", ())))
 
     def get_error_class(self, error_message: str, status_code: int, headers: dict | Headers) -> BaseLLMException:
         return VertexAIError(status_code=status_code, message=error_message, headers=headers)
