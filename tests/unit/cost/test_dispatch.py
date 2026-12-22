@@ -13491,11 +13491,18 @@ async def test_stream_wrapper_charges_the_fixed_margin_with_the_final_cost_not_a
 
 
 @pytest.mark.usefixtures("isolated_pricing_registry")
-@pytest.mark.parametrize("model", [_CUSTOM_PRICING_MODEL, "gpt-4o-mini"])
+@pytest.mark.parametrize(
+    ("model", "free_rates"),
+    [
+        (_CUSTOM_PRICING_MODEL, {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}),
+        ("gpt-4o-mini", {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}),
+        (_CUSTOM_PRICING_MODEL, {"input_cost_per_token": 0.0}),
+    ],
+)
 @pytest.mark.asyncio
 @respx.mock
 async def test_stream_wrapper_keeps_the_fixed_margin_at_stream_start_when_the_model_tokens_are_free(
-    monkeypatch: pytest.MonkeyPatch, model: str
+    monkeypatch: pytest.MonkeyPatch, model: str, free_rates: dict[str, float]
 ) -> None:
     fixed_margin: Final = 0.001
     monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"percentage": 0.1, "fixed_amount": fixed_margin}})
@@ -13506,8 +13513,7 @@ async def test_stream_wrapper_keeps_the_fixed_margin_at_stream_start_when_the_mo
         api_key="unused",
         stream=True,
         stream_options={"include_usage": True},
-        input_cost_per_token=0.0,
-        output_cost_per_token=0.0,
+        **free_rates,
     )
 
     headers_at_start: Final = cost_headers(

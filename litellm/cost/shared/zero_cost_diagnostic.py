@@ -109,7 +109,9 @@ def _is_explicit_zero(value: object) -> bool:
 
 
 def declares_text_tokens_free(pricing_entry: Mapping[str, object]) -> bool:
-    return all(_is_explicit_zero(pricing_entry.get(key)) for key in (_TEXT_INPUT_RATE, _TEXT_OUTPUT_RATE))
+    """Whether the entry sets a text token price to zero and sets neither one above zero."""
+    rates: Final = tuple(pricing_entry.get(key) for key in (_TEXT_INPUT_RATE, _TEXT_OUTPUT_RATE))
+    return any(_is_explicit_zero(rate) for rate in rates) and not any(_is_positive_number(rate) for rate in rates)
 
 
 def _pricing_for_usage(usage: Usage, pricing_entry: Mapping[str, object]) -> Mapping[str, object]:

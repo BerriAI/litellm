@@ -4075,9 +4075,10 @@ class Logging(LiteLLMLoggingBaseClass):
         fee is then the whole bill."""
         if stream_start_cost is None or self.cost_breakdown is None or self.cost_breakdown.get("original_cost"):
             return stream_start_cost
-        if self._tokens_are_declared_free(result, litellm_model_name, router_model_id):
+        fixed_margin: Final = _fixed_margin(self.cost_breakdown)
+        if not fixed_margin or self._tokens_are_declared_free(result, litellm_model_name, router_model_id):
             return stream_start_cost
-        return stream_start_cost - min(_fixed_margin(self.cost_breakdown), stream_start_cost)
+        return stream_start_cost - min(fixed_margin, stream_start_cost)
 
     def record_billed_rounds_for_failure(self, spend: BilledRoundsSpend, served_tier: str | None = None) -> None:
         """Bill every round of a fully streamed request on the failure log when a post-call hook rejects it."""
