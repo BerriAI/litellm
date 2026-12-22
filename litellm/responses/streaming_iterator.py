@@ -465,6 +465,7 @@ _BILLED_TERMINAL_EVENT_TYPES: Final = (
     ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE,
     ResponsesAPIStreamEvents.RESPONSE_FAILED,
 )
+_FAILURE_EVENT_TYPES: Final = (ResponsesAPIStreamEvents.ERROR, ResponsesAPIStreamEvents.RESPONSE_FAILED)
 
 
 @dataclass(frozen=True, slots=True)
@@ -689,6 +690,10 @@ class BaseResponsesAPIStreamingIterator:
                     _created: Final[object] = getattr(openai_responses_api_chunk, "response", None)
                     if isinstance(_created, ResponsesAPIResponse):
                         self._created_response = _created
+
+                if self._completed_response_logged and _chunk_type in _FAILURE_EVENT_TYPES:
+                    self.finished = True
+                    return None
 
                 return openai_responses_api_chunk
 
@@ -963,7 +968,7 @@ class BaseResponsesAPIStreamingIterator:
 
     def _maybe_raise_for_error_event(self, result: object) -> None:
         chunk_type: Final = getattr(result, "type", None)
-        if chunk_type not in ("error", "response.failed"):
+        if chunk_type not in _FAILURE_EVENT_TYPES:
             return
 
         error_obj: Final[object] = (
