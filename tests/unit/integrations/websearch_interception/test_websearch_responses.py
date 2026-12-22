@@ -600,16 +600,29 @@ def _model_obeying_tool_choice(request: httpx.Request) -> httpx.Response:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("tool_choice", "first_tool_choice"),
+    ("tools", "tool_choice", "first_tool_choice"),
     [
-        ("required", "required"),
-        ({"type": "web_search"}, {"type": "function", "name": "litellm_web_search"}),
-        ({"type": "web_search_preview"}, {"type": "function", "name": "litellm_web_search"}),
-        ({"type": "function", "name": "litellm_web_search"}, {"type": "function", "name": "litellm_web_search"}),
+        ([{"type": "web_search"}], "required", "required"),
+        (
+            [{"type": "web_search"}, WEATHER_RESPONSES_TOOL],
+            {"type": "web_search"},
+            {"type": "function", "name": "litellm_web_search"},
+        ),
+        (
+            [{"type": "web_search"}, WEATHER_RESPONSES_TOOL],
+            {"type": "web_search_preview"},
+            {"type": "function", "name": "litellm_web_search"},
+        ),
+        (
+            [{"type": "web_search"}, WEATHER_RESPONSES_TOOL],
+            {"type": "function", "name": "litellm_web_search"},
+            {"type": "function", "name": "litellm_web_search"},
+        ),
     ],
-    ids=["required", "hosted web_search", "hosted web_search_preview", "the search function"],
+    ids=["required with only search", "hosted web_search", "hosted web_search_preview", "the search function"],
 )
 async def test_responses_forced_search_answers_after_one_search(
+    tools: list[dict],
     tool_choice: object,
     first_tool_choice: object,
     monkeypatch: pytest.MonkeyPatch,
@@ -625,13 +638,58 @@ async def test_responses_forced_search_answers_after_one_search(
     response: Final = await litellm.aresponses(
         model="openai/gpt-5.6",
         input="What's the latest AI news?",
-        tools=[{"type": "web_search"}, WEATHER_RESPONSES_TOOL],
+        tools=tools,
         tool_choice=tool_choice,
         api_key="test-openai-key-forced-search-responses",
     )
 
     assert _output_text(response) == [FINAL_ANSWER]
     assert [body.get("tool_choice") for body in request_bodies(model)] == [first_tool_choice, "auto"]
+    assert perplexity_search.call_count == 1
+
+
+def _model_calling_get_weather_once_it_searched(request: httpx.Request) -> httpx.Response:
+    body: Final = json.loads(request.content)
+    items: Final = [item for item in body["input"] if isinstance(item, dict)]
+    if not any(item.get("type") == "function_call_output" for item in items):
+        return httpx.Response(200, json=_openai_responses_reply(body, 1, True, FINAL_ANSWER))
+    if body.get("tool_choice") != "required":
+        return httpx.Response(200, json=_openai_responses_reply(body, 2, False, FINAL_ANSWER))
+    weather_call: Final = {
+        "type": "function_call",
+        "id": "fc_weather",
+        "call_id": "call_weather",
+        "name": "get_weather",
+        "arguments": json.dumps({"city": "Paris"}),
+        "status": "completed",
+    }
+    return httpx.Response(200, json={**_openai_responses_reply(body, 2, False, FINAL_ANSWER), "output": [weather_call]})
+
+
+@pytest.mark.asyncio
+async def test_responses_required_still_forces_the_clients_own_tool_after_the_search(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    fresh_http_clients: None,
+    perplexity_search: respx.Route,
+) -> None:
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+    model: Final = respx_mock.post(OPENAI_RESPONSES_URL).mock(side_effect=_model_calling_get_weather_once_it_searched)
+
+    response: Final = await litellm.aresponses(
+        model="openai/gpt-5.6",
+        input="What's the latest AI news?",
+        tools=[{"type": "web_search"}, WEATHER_RESPONSES_TOOL],
+        tool_choice="required",
+        api_key="test-openai-key-required-second-tool-responses",
+    )
+
+    reported: Final = json.loads(response.model_dump_json())
+    assert [body.get("tool_choice") for body in request_bodies(model)] == ["required", "required"]
+    assert [(item["type"], item.get("name")) for item in reported["output"]] == [("function_call", "get_weather")]
+    assert reported["tool_choice"] == "required"
     assert perplexity_search.call_count == 1
 
 

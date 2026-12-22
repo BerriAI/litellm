@@ -431,8 +431,12 @@ def _kept_allowed_tools_tool_choice(optional_params: Mapping[str, object]) -> Ma
 
 def _responses_tool_choice_once_a_search_ran(optional_params: Mapping[str, object]) -> Mapping[str, object]:
     tool_choice: Final = optional_params.get("tool_choice")
-    if tool_choice == "required" or _forces_responses_web_search(tool_choice):
+    if _forces_responses_web_search(tool_choice):
         return MappingProxyType({"tool_choice": "auto"})
+    if tool_choice == "required":
+        # "required" can still be met by a tool of the client's own; with only the search left it would search forever
+        client_tools: Final = _tools_without_search(optional_params.get("tools"), is_web_search_tool_responses)
+        return MappingProxyType({"tool_choice": "required" if client_tools else "auto"})
     return _kept_allowed_tools_tool_choice(optional_params)
 
 
