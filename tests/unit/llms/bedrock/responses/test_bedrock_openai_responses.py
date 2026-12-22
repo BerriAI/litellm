@@ -972,3 +972,29 @@ def test_top_p_reaches_a_bedrock_responses_model_other_than_kimi_k3() -> None:
         response_api_optional_params={"top_p": 0.5}, model="us.deepseek.v3.2", drop_params=False
     )
     assert mapped == {"top_p": 0.5}
+
+
+def test_the_cost_map_top_p_flag_decides_before_the_kimi_k3_model_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            "bedrock/us.example.fixed-sampler": {"bedrock_responses_fixed_top_p": 0.9},
+            "us.moonshotai.kimi-k3.1": {"bedrock_responses_fixed_top_p": None},
+        },
+    )
+    config: Final = BedrockOpenAIResponsesConfig()
+    with pytest.raises(litellm.UnsupportedParamsError, match=r"only as 0\.9 "):
+        config.map_openai_params(
+            response_api_optional_params={"top_p": 0.95}, model="us.example.fixed-sampler", drop_params=False
+        )
+    dropped: Final = config.map_openai_params(
+        response_api_optional_params={"top_p": 0.95}, model="us.example.fixed-sampler", drop_params=True
+    )
+    kept: Final = config.map_openai_params(
+        response_api_optional_params={"top_p": 0.9}, model="us.example.fixed-sampler", drop_params=False
+    )
+    flag_cleared: Final = config.map_openai_params(
+        response_api_optional_params={"top_p": 0.5}, model="us.moonshotai.kimi-k3.1", drop_params=False
+    )
+    assert (dropped, kept, flag_cleared) == ({}, {"top_p": 0.9}, {"top_p": 0.5})

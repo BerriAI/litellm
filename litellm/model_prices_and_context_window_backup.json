@@ -85657,6 +85657,7 @@
         "supports_vision": true
     },
     "moonshotai.kimi-k3": {
+        "bedrock_responses_fixed_top_p": 0.95,
         "supports_regex_lookaround": false,
         "cache_creation_input_token_cost": 4.125e-06,
         "cache_creation_input_token_cost_flex": 2.0625e-06,
@@ -85689,6 +85690,7 @@
         "supports_vision": true
     },
     "global.moonshotai.kimi-k3": {
+        "bedrock_responses_fixed_top_p": 0.95,
         "supports_regex_lookaround": false,
         "cache_creation_input_token_cost": 3.75e-06,
         "cache_creation_input_token_cost_flex": 1.875e-06,
@@ -85724,6 +85726,7 @@
         "alias_of": "global.moonshotai.kimi-k3"
     },
     "us.moonshotai.kimi-k3": {
+        "bedrock_responses_fixed_top_p": 0.95,
         "supports_regex_lookaround": false,
         "cache_creation_input_token_cost": 4.125e-06,
         "cache_creation_input_token_cost_flex": 2.0625e-06,
@@ -90408,6 +90411,7 @@
         "alias_of": "azure_ai/grok-4.7"
     },
     "in.moonshotai.kimi-k3": {
+        "bedrock_responses_fixed_top_p": 0.95,
         "cache_creation_input_token_cost": 4.125e-06,
         "cache_creation_input_token_cost_flex": 2.0625e-06,
         "cache_creation_input_token_cost_priority": 7.21875e-06,
@@ -100238,6 +100242,7 @@
         "supports_vision": true
     },
     "bedrock/us-gov-east-1/moonshotai.kimi-k3": {
+        "bedrock_responses_fixed_top_p": 0.95,
         "cache_creation_input_token_cost": 4.95e-06,
         "cache_creation_input_token_cost_flex": 2.475e-06,
         "cache_creation_input_token_cost_priority": 8.6625e-06,
@@ -100272,6 +100277,7 @@
         "token_count_tokenizer": "kimi_k3"
     },
     "bedrock/us-gov-west-1/moonshotai.kimi-k3": {
+        "bedrock_responses_fixed_top_p": 0.95,
         "cache_creation_input_token_cost": 4.95e-06,
         "cache_creation_input_token_cost_flex": 2.475e-06,
         "cache_creation_input_token_cost_priority": 8.6625e-06,
@@ -100547,6 +100553,7 @@
         "token_count_framing": 100.0
     },
     "moonshotai.kimi-k3.1": {
+        "bedrock_responses_fixed_top_p": 0.95,
         "cache_creation_input_token_cost": 5.5e-06,
         "cache_creation_input_token_cost_flex": 2.75e-06,
         "cache_creation_input_token_cost_priority": 9.625e-06,
@@ -100586,6 +100593,7 @@
         "supports_vision": true
     },
     "us.moonshotai.kimi-k3.1": {
+        "bedrock_responses_fixed_top_p": 0.95,
         "cache_creation_input_token_cost": 5.5e-06,
         "cache_creation_input_token_cost_flex": 2.75e-06,
         "cache_creation_input_token_cost_priority": 9.625e-06,
@@ -100625,6 +100633,7 @@
         "supports_vision": true
     },
     "global.moonshotai.kimi-k3.1": {
+        "bedrock_responses_fixed_top_p": 0.95,
         "cache_creation_input_token_cost": 5e-06,
         "cache_creation_input_token_cost_flex": 2.5e-06,
         "cache_creation_input_token_cost_priority": 8.75e-06,
@@ -100664,6 +100673,7 @@
         "supports_vision": true
     },
     "in.moonshotai.kimi-k3.1": {
+        "bedrock_responses_fixed_top_p": 0.95,
         "cache_creation_input_token_cost": 5.5e-06,
         "cache_creation_input_token_cost_flex": 2.75e-06,
         "cache_creation_input_token_cost_priority": 9.625e-06,

@@ -57,6 +57,7 @@ from litellm.llms.bedrock.common_utils import (
     BEDROCK_RUNTIME_OPENAI_RESPONSES_ROUTE_SUFFIXES,
     DROP_DISABLED_REASONING_EFFORT_WARNING,
     BedrockError,
+    _model_cost_entry,  # pyright: ignore[reportPrivateUsage]  # the typed cost map entry read
     bedrock_model_encrypts_agent_messages,
     bedrock_reasoning_effort_disabled,
     bedrock_supports_openai_responses,
@@ -186,16 +187,27 @@ def _without_disabled_reasoning_effort(
     return {**without_reasoning, "reasoning": rest} if rest else without_reasoning
 
 
-def _without_top_p_kimi_k3_rejects(
+def _bedrock_responses_fixed_top_p(model: str) -> float | None:
+    flag: Final = "bedrock_responses_fixed_top_p"
+    for key in (model, f"bedrock/{model}"):
+        entry = _model_cost_entry(key)
+        if entry is not None and flag in entry:
+            fixed = entry[flag]
+            return float(fixed) if isinstance(fixed, (int, float)) and not isinstance(fixed, bool) else None
+    return KIMI_K3_TOP_P if re.search(r"moonshotai\.kimi-k3", model) is not None else None
+
+
+def _without_top_p_the_model_rejects(
     params: Mapping[str, object], model: str, drop_params: bool
 ) -> dict[str, object]:  # mutable-ok: becomes the map_openai_params return value
     top_p: Final = params.get("top_p")
-    if top_p is None or top_p == KIMI_K3_TOP_P or re.search(r"moonshotai\.kimi-k3", model) is None:
+    fixed: Final = None if top_p is None else _bedrock_responses_fixed_top_p(model)
+    if fixed is None or top_p == fixed:
         return dict(params)
     if not (drop_params or litellm.drop_params):
         raise litellm.UnsupportedParamsError(
             message=(
-                f"{model} takes top_p only as {KIMI_K3_TOP_P} on the Bedrock Responses API, got top_p={top_p}. "
+                f"{model} takes top_p only as {fixed} on the Bedrock Responses API, got top_p={top_p}. "
                 "To drop unsupported params, set `litellm.drop_params = True`."
             ),
             status_code=400,
@@ -204,7 +216,7 @@ def _without_top_p_kimi_k3_rejects(
         "Dropping top_p=%r for Bedrock model=%r (drop_params=True) because it takes top_p only as %s.",
         top_p,
         model,
-        KIMI_K3_TOP_P,
+        fixed,
     )
     return {key: value for key, value in params.items() if key != "top_p"}
 
@@ -351,7 +363,7 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
                 unsupported,
             )
         supported: Final[dict[str, object]] = {key: value for key, value in mapped.items() if key not in unsupported}
-        params: Final = _without_top_p_kimi_k3_rejects(
+        params: Final = _without_top_p_the_model_rejects(
             _without_disabled_reasoning_effort(supported, model, drop_params), model, drop_params
         )
         tools: Final = params.get("tools")
