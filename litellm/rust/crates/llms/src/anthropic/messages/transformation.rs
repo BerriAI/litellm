@@ -143,6 +143,10 @@ impl MessagesAuth for AnthropicMessagesConfig {
 }
 
 impl MessagesDialect for AnthropicMessagesConfig {
+    fn filters_beta_headers(&self) -> bool {
+        false
+    }
+
     fn without_dropped_thinking(
         &self,
         request: MessagesRequest,
