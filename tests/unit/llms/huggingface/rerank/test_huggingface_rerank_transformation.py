@@ -659,3 +659,29 @@ def test_huggingface_rerank_keeps_hf_token_away_from_a_configured_api_base(
         )
 
     assert sent_authorization == [None]
+
+
+def test_huggingface_rerank_sends_hf_token_wherever_the_request_goes_to_hugging_face(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("HF_API_BASE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_API_BASE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_API_KEY", raising=False)
+    monkeypatch.setattr(litellm, "huggingface_key", None)
+    monkeypatch.setattr(litellm, "api_base", "http://unrelated-global-base.internal")
+    monkeypatch.setenv("HF_TOKEN", "token-from-hf-token")
+    sent: Final[list[tuple[str, str | None]]] = []  # mutable-ok: records what the transport saw
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append((request.url.host, request.headers.get("authorization")))
+        return httpx.Response(200, json=[{"index": 0, "score": 0.9}])
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http_client:
+        litellm.rerank(
+            model="huggingface/cross-encoder/ms-marco-MiniLM-L6-v2",
+            query="hello",
+            documents=["hello"],
+            client=HTTPHandler(client=http_client),
+        )
+
+    assert sent == [("router.huggingface.co", "Bearer token-from-hf-token")]
