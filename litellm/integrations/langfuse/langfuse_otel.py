@@ -45,7 +45,7 @@ from litellm.types.integrations.langfuse_otel import (
     LangfuseSpanAttributes,
 )
 from litellm.types.rerank import RerankResponse
-from litellm.types.utils import StandardCallbackDynamicParams
+from litellm.types.utils import StandardCallbackDynamicParams, TranscriptionResponse
 
 _DECODED_JSON: Final = TypeAdapter(object)
 
@@ -404,6 +404,7 @@ class LangfuseOtelLogger(OpenTelemetry):
             _extract_output_items(response_obj)
             or _extract_choices_output(response_obj)
             or _extract_rerank_results(response_obj)
+            or _extract_transcription_output(response_obj)
         )
 
     @staticmethod
@@ -848,6 +849,12 @@ def _extract_rerank_results(response_obj: _Gettable) -> str | None:
     if not isinstance(response_obj, RerankResponse) or not response_obj.results:
         return None
     return safe_dumps(response_obj.results, ensure_ascii=False)
+
+
+def _extract_transcription_output(response_obj: _Gettable) -> str | None:
+    if not isinstance(response_obj, TranscriptionResponse) or not response_obj.text:
+        return None
+    return safe_dumps({"role": "assistant", "content": response_obj.text}, ensure_ascii=False)
 
 
 def _extract_output_items(response_obj: _Gettable) -> str | None:
