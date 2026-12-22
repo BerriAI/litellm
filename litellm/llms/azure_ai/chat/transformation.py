@@ -215,6 +215,10 @@ class AzureAIGPT5Config(OpenAIGPT5Config):
         prefixed: Final = model if model.startswith("azure_ai/") else f"azure_ai/{model}"
         return prefixed if prefixed in litellm.model_cost else super()._model_map_lookup_name(model)
 
+    @classmethod
+    def _refuses_tool_choice(cls, model: str) -> bool:
+        return not supports_tool_choice(model=model)
+
 
 azureAIGPT5Config: Final = AzureAIGPT5Config()
 

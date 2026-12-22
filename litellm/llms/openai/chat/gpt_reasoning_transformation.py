@@ -352,6 +352,10 @@ class OpenAIGPT5Config(OpenAIGPTConfig):
             return False
         return cls.is_reasoning_effort_level_explicitly_disabled(model, level)
 
+    @classmethod
+    def _refuses_tool_choice(cls, model: str) -> bool:
+        return is_explicitly_disabled_factory(model=model, custom_llm_provider="openai", key="supports_tool_choice")
+
     def get_supported_openai_params(self, model: str) -> list[str]:
         if self.is_model_gpt_5_search_model(model):
             return [
@@ -373,9 +377,7 @@ class OpenAIGPT5Config(OpenAIGPTConfig):
         base_gpt_series_params: Final = super().get_supported_openai_params(model=model)
         gpt_5_only_params: Final = ["reasoning_effort", "verbosity"]
         base_gpt_series_params.extend(gpt_5_only_params)
-        if not is_chat_latest_name(model) and is_explicitly_disabled_factory(
-            model=model, custom_llm_provider="openai", key="supports_tool_choice"
-        ):
+        if not is_chat_latest_name(model) and self._refuses_tool_choice(model):
             base_gpt_series_params.remove("tool_choice")
 
         non_supported_params: Final = [
@@ -515,3 +517,11 @@ class OpenAIGPT5Config(OpenAIGPTConfig):
             model=model,
             drop_params=drop_params,
         )
+
+
+class OpenAICompatibleGPT5Config(OpenAIGPT5Config):
+    @classmethod
+    def _refuses_tool_choice(cls, model: str) -> bool:
+        from litellm.utils import supports_tool_choice
+
+        return not supports_tool_choice(model=model)

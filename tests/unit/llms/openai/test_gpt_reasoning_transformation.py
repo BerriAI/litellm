@@ -183,13 +183,17 @@ def test_gpt_chat_latest_keeps_tool_choice_on_providers_without_a_row_that_flags
     assert params["tool_choice"] == "required"
 
 
-def _forced_tool_call_params(model: str) -> dict[str, object]:
+def _forced_tool_call_params(model: str, custom_llm_provider: str = "openai") -> dict[str, object]:
     function_tool: Final = {
         "type": "function",
         "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}},
     }
     return litellm.get_optional_params(
-        model=model, custom_llm_provider="openai", tools=[function_tool], tool_choice="required", drop_params=False
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        tools=[function_tool],
+        tool_choice="required",
+        drop_params=False,
     )
 
 
@@ -198,6 +202,16 @@ def test_gpt5_name_without_a_cost_map_row_keeps_tool_choice(model: str, monkeypa
     monkeypatch.delitem(litellm.model_cost, model, raising=False)
     monkeypatch.delitem(litellm.model_cost, f"openai/{model}", raising=False)
     assert _forced_tool_call_params(model)["tool_choice"] == "required"
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["github_copilot", "chatgpt", "ragflow", "azure_ai"])
+def test_gpt5_name_without_a_cost_map_row_still_rejects_tool_choice_off_the_openai_provider(
+    custom_llm_provider: str, monkeypatch: pytest.MonkeyPatch
+):
+    for row in ("gpt-5.9-preview", "openai/gpt-5.9-preview", f"{custom_llm_provider}/gpt-5.9-preview"):
+        monkeypatch.delitem(litellm.model_cost, row, raising=False)
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match="tool_choice"):
+        _forced_tool_call_params("gpt-5.9-preview", custom_llm_provider)
 
 
 def test_gpt5_name_whose_row_disables_tool_choice_rejects_it(monkeypatch: pytest.MonkeyPatch):
