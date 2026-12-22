@@ -8,12 +8,8 @@ from collections.abc import Mapping, Sequence
 from itertools import chain
 from typing import Final
 
-from pydantic import TypeAdapter
-
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
-
-_JSON_VALUE: Final = TypeAdapter(object)
 
 
 def _json_object(value: object) -> Mapping[str, object] | None:
@@ -24,6 +20,23 @@ def _json_object(value: object) -> Mapping[str, object] | None:
 def _matched_values(match: object) -> Sequence[object]:
     listed: Final = as_object_list(match)
     return listed if listed is not None else (match,)
+
+
+def _walk(current: object, parts: Sequence[str]) -> object:
+    if not parts:
+        return current
+
+    head, rest = parts[0], parts[1:]
+    if head != "[*]":
+        mapping: Final = _json_object(current)
+        return None if mapping is None else _walk(mapping.get(head), rest)
+
+    items: Final = as_object_list(current)
+    if items is None or not rest:
+        return items
+
+    matches: Final = (_walk(item, rest) for item in items)
+    return list(chain.from_iterable(_matched_values(match) for match in matches if match)) or None
 
 
 class JsonPathExtractor:
@@ -69,36 +82,9 @@ class JsonPathExtractor:
         - Simple key: "query" -> data["query"]
         - Nested key: "foo.bar" -> data["foo"]["bar"]
         - Array wildcard: "items[*].text" -> [item["text"] for item in data["items"]]
+        - Nested array wildcards: "messages[*].content[*].text" -> one flat list of every block's text
         """
         if not expr or not data:
             return None
 
-        parts: Final = expr.replace("[*]", ".[*]").split(".")
-        current: object = _JSON_VALUE.validate_python(data)
-
-        for i, part in enumerate(parts):
-            if current is None:
-                return None
-
-            if part == "[*]":
-                # Wildcard - current should be a list
-                items = as_object_list(current)
-                if items is None:
-                    return None
-
-                # Get remaining path
-                remaining_path = ".".join(parts[i + 1 :])
-                if not remaining_path:
-                    return current
-
-                # Recursively evaluate remaining path for each item
-                matches = (JsonPathExtractor.evaluate(item, remaining_path) for item in items if isinstance(item, dict))
-                results = list(chain.from_iterable(_matched_values(match) for match in matches if match))
-                return results if results else None
-
-            mapping = _json_object(current)
-            if mapping is None:
-                return None
-            current = mapping.get(part)
-
-        return current
+        return _walk(data, expr.replace("[*]", ".[*]").split("."))

@@ -174,6 +174,42 @@ class TestJsonPathExtractorEvaluate:
         result = JsonPathExtractor.evaluate(data, "messages[*].content")
         assert result == ["You are helpful", "Hello"]
 
+    @pytest.mark.parametrize(
+        ("data", "expr", "expected"),
+        [
+            pytest.param(
+                {
+                    "messages": [
+                        {"content": [{"text": "hello"}, {"type": "image"}, {"text": "world"}]},
+                        {"content": "plain string"},
+                        {"content": [{"text": "again"}]},
+                    ]
+                },
+                "messages[*].content[*].text",
+                ["hello", "world", "again"],
+                id="request-content-blocks",
+            ),
+            pytest.param(
+                {"a": {"b": [{"c": ["x", "y"]}, "not a dict", {"c": ["z"]}]}},
+                "a.b[*].c[*]",
+                ["x", "y", "z"],
+                id="trailing-wildcard",
+            ),
+            pytest.param({"rows": [["a", "b"], ["c"]]}, "rows[*][*]", ["a", "b", "c"], id="adjacent-wildcards"),
+            pytest.param(
+                {"a": [{"b": [{"c": [{"d": "x"}]}, {"c": [{"d": "y"}]}]}]},
+                "a[*].b[*].c[*].d",
+                ["x", "y"],
+                id="three-wildcards",
+            ),
+            pytest.param(
+                {"messages": [{"content": "plain string"}]}, "messages[*].content[*].text", None, id="no-match"
+            ),
+        ],
+    )
+    def test_nested_wildcards_collect_every_match(self, data, expr, expected):
+        assert JsonPathExtractor.evaluate(data, expr) == expected
+
     def test_missing_key_returns_none(self):
         """Should return None for missing key."""
         data = {"query": "test"}
