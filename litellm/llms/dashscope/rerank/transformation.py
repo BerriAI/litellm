@@ -33,6 +33,7 @@ import httpx
 from pydantic import ConfigDict, TypeAdapter
 
 from litellm._uuid import uuid
+from litellm.cost.interface import rerank_token_cost
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -253,15 +254,9 @@ class DashScopeRerankConfig(BaseRerankConfig):
         billed_units: RerankBilledUnits | None = None,
         model_info: ModelInfo | None = None,
     ) -> tuple[float, float]:
-        if billed_units is None or model_info is None:
+        if billed_units is None or (billed_units.get("total_tokens") or 0) <= 0:
             return 0.0, 0.0
-
-        total_tokens: Final = billed_units.get("total_tokens")
-        token_rate: Final = model_info.get("input_cost_per_token")
-        if total_tokens is None or total_tokens <= 0 or token_rate is None:
-            return 0.0, 0.0
-
-        return total_tokens * token_rate, 0.0
+        return rerank_token_cost(model_info, billed_units, "total_tokens"), 0.0
 
     def get_error_class(
         self,

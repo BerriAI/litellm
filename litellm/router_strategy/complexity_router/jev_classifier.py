@@ -11,6 +11,7 @@ from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_router_logger
 from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY
+from litellm.cost.interface import MeteredUnits, metered_cost
 from litellm.litellm_core_utils.classifier_logging import masked_originating_request
 from litellm.litellm_core_utils.internal_call_metadata import (
     effective_turn_off_message_logging,
@@ -461,4 +462,7 @@ def jev_classifier_cost(
         )
     except ValidationError:
         return None
-    return usage.input_tokens * pricing.input_cost_per_token + usage.output_tokens * pricing.output_cost_per_token
+    return metered_cost(
+        MeteredUnits(usage.input_tokens, pricing.input_cost_per_token),
+        MeteredUnits(usage.output_tokens, pricing.output_cost_per_token),
+    )

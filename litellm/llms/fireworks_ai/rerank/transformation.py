@@ -12,6 +12,7 @@ import httpx
 from pydantic import ConfigDict, TypeAdapter
 
 from litellm._uuid import uuid
+from litellm.cost.interface import MeteredUnits, metered_cost
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.rerank.transformation import BaseRerankConfig
@@ -113,9 +114,8 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
         billed_tokens: Final = billed_units.get("search_units") if billed_units else None
         if billed_tokens is None or billed_tokens < 0:
             return 0.0, 0.0
-        if prices.per_query is not None:
-            return prices.per_query * billed_tokens, 0.0
-        return (prices.per_token or 0.0) * billed_tokens, 0.0
+        rate: Final = prices.per_query if prices.per_query is not None else prices.per_token
+        return metered_cost(MeteredUnits(billed_tokens, rate)), 0.0
 
     def get_supported_cohere_rerank_params(self, model: str) -> list[str]:
         return [

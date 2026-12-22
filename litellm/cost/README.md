@@ -97,6 +97,7 @@ The rerank, speech, and transcription routes read their billed units off the res
 | --- | --- |
 | `entry.py` | `completion_cost` and `response_cost_calculator` |
 | `routes.py` | `cost_route` and the route types |
+| `interface.py` | `metered_cost`, which prices any units at a rate, and the rerank and image helpers built on it. Provider and proxy code outside this folder calls these |
 | `dispatch.py` | `cost_per_token` |
 | `chat/` | the token route and the per-provider token pricing in `chat/providers/` |
 | `image/`, `video/`, `speech/`, `transcription/`, `rerank/`, `realtime/`, `search/` | one route each, with its calculator and provider files |

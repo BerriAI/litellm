@@ -9,6 +9,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm.constants import RUNWAYML_DEFAULT_API_VERSION
+from litellm.cost.interface import MeteredUnits, metered_cost
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.videos.async_task_utils import unsupported_video_fields
@@ -98,7 +99,7 @@ def _estimated_cost_usd(response_data: _RunwayTaskResponse) -> float | None:
     credits: Final = estimated_cost.get("credits")
     if not isinstance(credits, (int, float)):
         return None
-    return float(credits) * _USD_PER_CREDIT
+    return metered_cost(MeteredUnits(credits, _USD_PER_CREDIT))
 
 
 def _progress_percent(progress: float) -> int:

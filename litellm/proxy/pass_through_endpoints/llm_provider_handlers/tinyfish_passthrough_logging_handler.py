@@ -13,6 +13,7 @@ import httpx
 from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
+from litellm.cost.interface import MeteredUnits, metered_cost
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import (
     get_standard_logging_object_payload,
@@ -128,7 +129,7 @@ def _run_cost(run: TinyfishRun | None) -> float | None:
     num_of_steps: Final = run.get("num_of_steps")
     if num_of_steps is None:
         return None
-    return num_of_steps * resolve_tinyfish_cost_per_step()
+    return metered_cost(MeteredUnits(num_of_steps, resolve_tinyfish_cost_per_step()))
 
 
 class TinyFishPassthroughLoggingHandler:

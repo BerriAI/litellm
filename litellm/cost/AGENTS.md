@@ -24,6 +24,7 @@ Read [README.md](README.md) first. It traces a call from `completion_cost` to th
 - A provider's token pricing rule lives in its file under `chat/providers/`, called from its branch in `cost_per_token`. Do not copy the rule into a route, into `completion_cost`, or into a provider's `litellm/llms/` folder
 - Rust prices completion and Messages calls on `anthropic`, `bedrock`, `vertex_ai`, and `azure_ai` before Python does (`shared/rust_pricing.py`), for every model it accepts. On `bedrock` and `azure_ai` that is more than Claude, and on `vertex_ai` it is only Claude. `completion_cost` bills the Rust number and a direct `cost_per_token` call runs the Python file. A rule change for those providers is made in `litellm/rust/crates/cost` and in the Python fallback together, so both give the same number
 - Code used by more than one route goes in `shared/`
+- Code outside this folder never multiplies units by a rate to get a cost. It passes the units and the rate to `metered_cost` in `interface.py`, or calls the rerank and image helpers beside it
 
 ## Import paths
 

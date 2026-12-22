@@ -28,6 +28,7 @@ from litellm.constants import (
     TRANSCRIBE_MEDIA_FETCH_ATTEMPTS,
     TRANSCRIBE_MEDIA_LAST_MODIFIED_TOLERANCE_SECONDS,
 )
+from litellm.cost.interface import MeteredUnits, metered_cost
 from litellm.litellm_core_utils.audio_utils.utils import LIBSNDFILE_UNKNOWN_FRAME_COUNT
 from litellm.litellm_core_utils.aws_partition import get_aws_dns_suffix
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -344,7 +345,7 @@ async def transcribe_job_access_refusal(
 
 
 def transcription_job_cost(audio_seconds: float, cost_per_second: float) -> float:
-    return math.ceil(audio_seconds) * cost_per_second
+    return metered_cost(MeteredUnits(math.ceil(audio_seconds), cost_per_second))
 
 
 def transcribe_max_job_cost(cost_per_second: float) -> float:

@@ -10,6 +10,7 @@ import httpx
 from pydantic import TypeAdapter, ValidationError
 
 from litellm._uuid import uuid
+from litellm.cost.interface import rerank_token_cost
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.url_utils import join_api_base
@@ -213,16 +214,15 @@ class HostedVLLMRerankConfig(BaseRerankConfig):
         billed_units: RerankBilledUnits | None = None,
         model_info: ModelInfo | None = None,
     ) -> tuple[float, float]:
-        price_per_token: Final = model_info.get("input_cost_per_token") if model_info is not None else None
-        total_tokens: Final = billed_units.get("total_tokens") if billed_units is not None else None
-        if not price_per_token or not total_tokens:
+        token_cost: Final = rerank_token_cost(model_info, billed_units, "total_tokens")
+        if not token_cost:
             return super().calculate_rerank_cost(
                 model=model,
                 custom_llm_provider=custom_llm_provider,
                 billed_units=billed_units,
                 model_info=model_info,
             )
-        return price_per_token * total_tokens, 0.0
+        return token_cost, 0.0
 
     def _transform_response(self, response: dict) -> RerankResponse:
         # Extract usage information

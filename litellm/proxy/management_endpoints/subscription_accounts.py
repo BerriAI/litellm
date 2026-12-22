@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import TypeAdapter
 
 from litellm.constants import LITELLM_PROXY_ADMIN_NAME, SUBSCRIPTION_BACKED_PROVIDERS
+from litellm.cost.interface import MeteredUnits, metered_cost
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 from litellm.llms.subscription_accounts import resolve_subscription_account_id
 from litellm.models.subscription_account import LiteLLM_SubscriptionAccountTable
@@ -156,7 +157,7 @@ def _account_usage(
         deployments=model_names,
         fee=fee_row,
         billing_periods=tuple(BillingPeriod(start=period.start, end=period.end) for period in periods),
-        fixed_cost=len(periods) * fee_row.monthly_fee,
+        fixed_cost=metered_cost(MeteredUnits(len(periods), fee_row.monthly_fee)),
     )
 
 

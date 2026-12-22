@@ -12,6 +12,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm.constants import DEEPGRAM_DEFAULT_API_BASE, DEEPGRAM_LISTEN_DEFAULT_MODEL, DEEPGRAM_SPEAK_DEFAULT_MODEL
+from litellm.cost.interface import MeteredUnits, metered_cost
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.types.passthrough_endpoints.pass_through_endpoints import WebSocketSessionUsage
@@ -272,5 +273,5 @@ class DeepgramSpeakMeter:
         return WebSocketSessionUsage(
             model=deepgram_speak_model(self.upstream_url),
             custom_llm_provider=LlmProviders.DEEPGRAM.value,
-            response_cost=total * self.character_rate,
+            response_cost=metered_cost(MeteredUnits(total, self.character_rate)),
         )

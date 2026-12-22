@@ -12,6 +12,7 @@ from pydantic import ConfigDict, TypeAdapter
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import VERTEX_BATCH_PREDICTION_JOBS_ROUTE
+from litellm.cost.interface import MeteredUnits, metered_cost
 from litellm.cost.rerank.calculator import rerank_cost
 from litellm.cost.shared.usage import InteractionsUsageObjectTransformation
 from litellm.litellm_core_utils.core_helpers import (
@@ -706,7 +707,7 @@ class VertexPassthroughLoggingHandler:
         clip_count: int,
         streaming_response: ModelResponse | TextCompletionResponse | None = None,
     ) -> dict[str, object]:  # mutable-ok: PassThroughEndpointLoggingTypedDict types its kwargs as a dict
-        response_cost: Final = (get_vertex_ai_lyria_generation_cost(model=model) or 0.0) * clip_count
+        response_cost: Final = metered_cost(MeteredUnits(clip_count, get_vertex_ai_lyria_generation_cost(model=model)))
 
         if streaming_response is not None:
             set_hidden_param(streaming_response, "response_cost", response_cost)

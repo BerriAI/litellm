@@ -19,6 +19,7 @@ from pydantic import ConfigDict, Field
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY
+from litellm.cost.interface import MeteredUnits, metered_cost
 from litellm.cost.shared.rate_keys import get_cost_per_unit
 from litellm.cost.shared.token_cost import calculate_prompt_caching_savings, generic_cost_per_token
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
@@ -605,7 +606,7 @@ def compute_savings_spend(
     provider: Final = request_pricing[0]
     pricing: Final = request_pricing[1]
     input_cost: Final = (get_cost_per_unit(pricing, "input_cost_per_token") or 0.0) if pricing else 0.0
-    compression: Final = max(compression_saved_tokens, 0) * input_cost
+    compression: Final = metered_cost(MeteredUnits(max(compression_saved_tokens, 0), input_cost))
     prompt_caching: Final = _prompt_caching_savings(pricing, provider, usage_object, cost_breakdown, billed_at) or 0.0
     gateway_injected_caching: Final = prompt_caching if gateway_injected_cache else 0.0
 

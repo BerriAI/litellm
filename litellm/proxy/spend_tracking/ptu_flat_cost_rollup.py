@@ -33,6 +33,7 @@ from litellm.constants import (
     PTU_ROLLUP_MAX_BACKFILL_DAYS,
     PTU_SENTINEL_API_KEY,
 )
+from litellm.cost.interface import MeteredUnits, metered_cost
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.ptu_pricing import ptu_terms
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import POD_LOCK_TARGET
@@ -247,7 +248,8 @@ def _active_hours_on_day(model: PTUModel, day: date) -> float:
 
 def _compute_daily_flat_cost(model: PTUModel, day: date) -> float:
     """Flat cost for ``day``: ptu_count * cost_per_ptu_per_hour * active_hours."""
-    return float(model.ptu_count) * model.cost_per_ptu_per_hour * _active_hours_on_day(model, day)
+    hourly_cost: Final = metered_cost(MeteredUnits(model.ptu_count, model.cost_per_ptu_per_hour))
+    return metered_cost(MeteredUnits(_active_hours_on_day(model, day), hourly_cost))
 
 
 @dataclass(frozen=True, slots=True)

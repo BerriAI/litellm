@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 import httpx
 
+from litellm.cost.interface import rerank_search_cost, rerank_token_cost
 from litellm.types.rerank import RerankBilledUnits, RerankResponse
 from litellm.types.utils import ModelInfo
 
@@ -118,17 +119,7 @@ class BaseRerankConfig(ABC):
             Tuple[float, float] - prompt_cost_in_usd, completion_cost_in_usd
         """
 
-        if model_info is None or billed_units is None:
-            return 0.0, 0.0
-
-        input_cost_per_query: Final = model_info.get("input_cost_per_query")
-        search_units: Final = billed_units.get("search_units")
-        if input_cost_per_query is not None and search_units is not None:
-            return input_cost_per_query * search_units, 0.0
-
-        input_cost_per_token: Final = model_info.get("input_cost_per_token")
-        input_tokens: Final = billed_units.get("input_tokens")
-        if input_cost_per_token is None or input_tokens is None:
-            return 0.0, 0.0
-
-        return input_cost_per_token * input_tokens, 0.0
+        search_cost: Final = rerank_search_cost(model_info, billed_units)
+        if search_cost is not None:
+            return search_cost, 0.0
+        return rerank_token_cost(model_info, billed_units, "input_tokens"), 0.0

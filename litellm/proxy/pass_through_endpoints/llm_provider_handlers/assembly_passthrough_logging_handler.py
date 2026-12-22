@@ -12,6 +12,7 @@ from typing_extensions import TypedDict
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.cost.interface import MeteredUnits, metered_cost
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import (
@@ -249,7 +250,7 @@ class AssemblyAIPassthroughLoggingHandler:
         )
         if _cost_per_second is None:
             return None
-        return _audio_duration * _cost_per_second
+        return metered_cost(MeteredUnits(_audio_duration, _cost_per_second))
 
     @staticmethod
     def get_cost_per_second_for_assembly_model(speech_model: str) -> float | None:

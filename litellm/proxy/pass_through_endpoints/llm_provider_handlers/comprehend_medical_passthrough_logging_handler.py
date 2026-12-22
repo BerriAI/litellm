@@ -7,6 +7,7 @@ from typing import ClassVar, Final
 import httpx
 
 from litellm._logging import verbose_proxy_logger
+from litellm.cost.interface import MeteredUnits, metered_cost
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import (
     get_standard_logging_object_payload,
@@ -49,7 +50,7 @@ class ComprehendMedicalPassthroughLoggingHandler:
         if cost_per_unit is None:
             return 0.0
         units: Final = max(1, math.ceil(len(text) / COMPREHEND_MEDICAL_CHARS_PER_UNIT))
-        return units * cost_per_unit
+        return metered_cost(MeteredUnits(units, cost_per_unit))
 
     @staticmethod
     def comprehend_medical_passthrough_handler(

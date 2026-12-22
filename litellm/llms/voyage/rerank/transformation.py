@@ -11,6 +11,7 @@ import httpx
 from pydantic import ConfigDict, TypeAdapter
 
 from litellm._uuid import uuid
+from litellm.cost.interface import rerank_token_cost
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import LiteLLMLoggingObj
 from litellm.llms.base_llm.rerank.transformation import BaseRerankConfig
@@ -176,17 +177,7 @@ class VoyageRerankConfig(BaseRerankConfig):
         billed_units: RerankBilledUnits | None = None,
         model_info: ModelInfo | None = None,
     ) -> tuple[float, float]:
-        if (
-            model_info is None
-            or "input_cost_per_token" not in model_info
-            or model_info["input_cost_per_token"] is None
-            or billed_units is None
-        ):
-            return 0.0, 0.0
-        total_tokens: Final = billed_units.get("total_tokens")
-        if total_tokens is None:
-            return 0.0, 0.0
-        return model_info["input_cost_per_token"] * total_tokens, 0.0
+        return rerank_token_cost(model_info, billed_units, "total_tokens"), 0.0
 
     def get_error_class(self, error_message: str, status_code: int, headers: dict | httpx.Headers):
         return VoyageError(message=error_message, status_code=status_code, headers=headers)

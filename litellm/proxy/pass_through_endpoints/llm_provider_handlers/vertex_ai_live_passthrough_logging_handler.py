@@ -15,6 +15,7 @@ from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
 
 from litellm._logging import verbose_proxy_logger
+from litellm.cost.interface import MeteredUnits, metered_cost
 from litellm.cost_calculator import billed_flat_cost
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, loads_json_object
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -529,7 +530,7 @@ class VertexAILivePassthroughLoggingHandler(BasePassthroughLoggingHandler):
             )
             return
         logging_obj.model_call_details["response_cost"] = billed_flat_cost(  # rebind-ok: success logging reads it
-            base_cost=seconds * cost_per_second,
+            base_cost=metered_cost(MeteredUnits(seconds, cost_per_second)),
             custom_llm_provider=self.llm_provider_name.value,
             model=model,
             litellm_logging_obj=logging_obj,

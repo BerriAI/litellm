@@ -20,6 +20,7 @@ from typing import Final
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 import litellm
+from litellm.cost.interface import MeteredUnits, metered_cost
 from litellm.exceptions import ModelNotMappedError
 from litellm.litellm_core_utils.audio_utils.utils import calculate_request_duration
 from litellm.types.utils import (
@@ -425,7 +426,9 @@ class AmazonNovaEmbeddingConfig:
         requests: Final[Sequence[Mapping[str, object]]] = batch_data or ()
         prices: Final = _clip_prices(model)
         estimated_tokens: Final = tuple(_estimated_input_tokens(response) for response in response_list)
-        estimate_costs: Final = tuple(tokens * prices.input_cost_per_token for tokens in estimated_tokens)
+        estimate_costs: Final = tuple(
+            metered_cost(MeteredUnits(tokens, prices.input_cost_per_token)) for tokens in estimated_tokens
+        )
         audio_seconds: Final = tuple(
             _seconds_costing_at_least(_audio_seconds(request_data), prices.input_cost_per_audio_per_second, estimate)
             for request_data, estimate in zip(requests, estimate_costs)

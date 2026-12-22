@@ -6,6 +6,7 @@ import httpx
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
+from litellm.cost.interface import MeteredUnits, metered_cost
 from litellm.cost.shared.decisions_pricing import apply_decisions_pricing
 from litellm.litellm_core_utils.core_helpers import finite_reported_cost
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -105,7 +106,10 @@ class TypeSafePassthroughLoggingHandler:
         response_cost: Final = (
             reported_cost
             if reported_cost is not None
-            else input_tokens * pricing.input_cost_per_token + output_tokens * pricing.output_cost_per_token
+            else metered_cost(
+                MeteredUnits(input_tokens, pricing.input_cost_per_token),
+                MeteredUnits(output_tokens, pricing.output_cost_per_token),
+            )
         )
         usage_object: Final = Usage(
             prompt_tokens=input_tokens,
