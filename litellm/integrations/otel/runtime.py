@@ -134,6 +134,20 @@ def server_span_metadata_keys_listed() -> bool:
     return runtime is not None and runtime[6]()
 
 
+def keep_server_span_metadata(request_data: Mapping[str, object], logging_obj: object) -> None:
+    """Keep the ``spend_logs_metadata`` ``request_data`` holds now for the server span, over a later re-read of the
+    request that replaces it (no-op unless V2 lists ``server_span_metadata_keys``)."""
+    if not server_span_metadata_keys_listed():
+        return
+    from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_metadata_variable_name_from_kwargs
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    metadata: Final = as_str_mapping(request_data.get(get_metadata_variable_name_from_kwargs(request_data))) or {}
+    values: Final = as_str_mapping(metadata.get("spend_logs_metadata"))
+    if isinstance(logging_obj, Logging) and values:
+        logging_obj.overlay_server_span_spend_logs_metadata(values)
+
+
 @contextmanager
 def server_span_overlay_from(logging_obj: object) -> Generator[None]:
     """Let the stamps made inside read ``logging_obj``'s server span overlay (no-op without V2)."""

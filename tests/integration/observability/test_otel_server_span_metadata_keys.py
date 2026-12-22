@@ -58,6 +58,7 @@ RETURNED: Final = "returned-"
 BLANK: Final = "blank-"
 RESULT: Final = "result-"
 FAIL_UPSTREAM: Final = "fail-upstream-"
+FAIL_LATER: Final = "fail-later-"
 STALL: Final = "stall-"
 BAD_JSON: Final = "bad-json-"
 BEDROCK_MODEL: Final = "anthropic.claude-3-haiku-20240307-v1:0"
@@ -186,6 +187,8 @@ def _file_read_reply(request: Request, path: str) -> Reply | None:
     if "/files/" not in path:
         return None
     file_id: Final = path.split("/files/", 1)[1].split("/", 1)[0]
+    if request.method == "DELETE" and FAIL_LATER in file_id:
+        return openai_error(500)
     if request.method == "DELETE":
         return _json_reply({"id": file_id, "object": "file", "deleted": True})
     if path.endswith("/content"):
@@ -246,6 +249,29 @@ def _provider(request: Request) -> Reply:
     if BAD_JSON.encode() in request.body:
         return Reply(body=b"not json")
     path: Final = request.target.split("?", 1)[0]
+    if path.endswith("/files") and FAIL_LATER.encode() in request.body:
+        return _json_reply(_file_object("file-" + FAIL_LATER + uuid.uuid4().hex))
+    if path.endswith("/batches") and FAIL_LATER.encode() in request.body:
+        return _json_reply(
+            {
+                **_BODY.validate_json(_NON_CHAT_REPLIES["/batches"]().body),
+                "id": "batch_" + FAIL_LATER + uuid.uuid4().hex,
+            }
+        )
+    if path.endswith("/cancel") and FAIL_LATER in path:
+        return openai_error(500)
+    if path.endswith("/cancel"):
+        return _json_reply(
+            {
+                "id": path.rsplit("/", 2)[-2],
+                "object": "batch",
+                "endpoint": "/v1/chat/completions",
+                "input_file_id": "file-integration",
+                "completion_window": "24h",
+                "status": "cancelling",
+                "created_at": 1,
+            }
+        )
     file_read: Final = _file_read_reply(request, path)
     if file_read is not None:
         return file_read
@@ -470,6 +496,7 @@ ROUTES: Final = (
     BEDROCK_CONVERSE,
 )
 FILES_ROUTE: Final = next(route for route in ROUTES if route.name == "files")
+BATCHES_ROUTE: Final = next(route for route in ROUTES if route.name == "batches")
 READS: Final = (
     "file retrieve",
     "file content",
@@ -880,6 +907,58 @@ def test_a_route_with_no_post_call_step_stamps_the_values_its_pre_call_guardrail
         (span["name"], sorted(span["attributes"])) for span in spans
     ]
     assert _stamped_off_the_server_span(spans) == []
+
+
+def _forging_headers(key: str, trace_id: str, tag: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {key}",
+        "traceparent": f"00-{trace_id}-{uuid.uuid4().hex[:16]}-01",
+        "x-litellm-spend-logs-metadata": json.dumps({"caller_tag": tag, "gr_decision": "forged:" + tag}),
+    }
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["success", "failure"])
+def test_a_batch_cancel_keeps_the_guardrails_values_over_a_forged_header(rig: Rig, fails: bool) -> None:
+    with rig.proxy.scenario() as scenario:
+        model: Final = scenario.model(**_openai_model("gpt-4o-mini")(rig.upstream.url))
+        key: Final = scenario.key()
+        tag: Final = "tag-" + uuid.uuid4().hex
+        created: Final = rig.send_route(BATCHES_ROUTE, key, model, tag, (FAIL_LATER if fails else "hi ") + tag)
+        assert created.response.status_code == 200, created.response.text
+        trace_id: Final = uuid.uuid4().hex
+        since: Final = recorded_spans(rig.sink)[0]
+        response: Final = rig.proxy.client.post(
+            "/v1/batches/" + str(created.response.json()["id"]) + "/cancel",
+            headers=_forging_headers(key, trace_id, tag),
+        )
+        assert (response.status_code >= 500) == fails, response.text
+        spans: Final = rig.spans(since, trace_id, with_model_call=False)
+
+    assert [_stamped(span) for span in _server_spans(spans)] == [FILES_ROUTE.expected(tag)], [
+        (span["name"], sorted(span["attributes"])) for span in spans
+    ]
+
+
+def test_a_failed_file_delete_keeps_the_guardrails_values_over_a_forged_header(rig: Rig) -> None:
+    with rig.proxy.scenario() as scenario:
+        model: Final = scenario.model(**_openai_model("gpt-4o-mini")(rig.upstream.url))
+        key: Final = scenario.key()
+        tag: Final = "tag-" + uuid.uuid4().hex
+        created: Final = rig.send_route(FILES_ROUTE, key, model, tag, FAIL_LATER + tag)
+        assert created.response.status_code == 200, created.response.text
+        trace_id: Final = uuid.uuid4().hex
+        since: Final = recorded_spans(rig.sink)[0]
+        response: Final = rig.proxy.client.delete(
+            "/v1/files/" + str(created.response.json()["id"]),
+            params={"model": model},
+            headers=_forging_headers(key, trace_id, tag),
+        )
+        assert response.status_code >= 500, response.text
+        spans: Final = rig.spans(since, trace_id, with_model_call=False)
+
+    assert [_stamped(span) for span in _server_spans(spans)] == [FILES_ROUTE.expected(tag)], [
+        (span["name"], sorted(span["attributes"])) for span in spans
+    ]
 
 
 @pytest.mark.parametrize("route", POST_CALL_ROUTES, ids=lambda route: route.name)
