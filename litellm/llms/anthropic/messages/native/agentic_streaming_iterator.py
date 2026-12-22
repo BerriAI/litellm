@@ -300,7 +300,18 @@ def anthropic_message_from_sse(
         block.pop("_partial_json", None)
         content.append(block)
 
-    return response
+    decoded_events: Final = cast(  # cast-ok: _parse_sse_events pairs each event name with its decoded JSON object
+        Sequence[tuple[object, Mapping[str, object]]], events
+    )
+    context_management: Final = next(
+        (
+            data["context_management"]
+            for event_type, data in reversed(decoded_events)
+            if event_type == "message_delta" and data.get("context_management") is not None
+        ),
+        None,
+    )
+    return response if context_management is None else {**response, "context_management": context_management}
 
 
 class AgenticAnthropicStreamingIterator:

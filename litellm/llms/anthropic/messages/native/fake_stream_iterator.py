@@ -189,10 +189,12 @@ class FakeAnthropicMessagesStreamIterator:
             cache_read_input_tokens: Final = usage.get("cache_read_input_tokens")
             if cache_read_input_tokens is not None:
                 delta_usage["cache_read_input_tokens"] = cache_read_input_tokens
+        context_management: Final = response_dict.get("context_management")
         message_delta: Final = {
             "type": "message_delta",
             "delta": anthropic_message_delta(response_dict, self.message_delta_fields),
             "usage": delta_usage,
+            **({"context_management": context_management} if context_management is not None else {}),
         }
         chunks.append(f"event: message_delta\ndata: {json.dumps(message_delta)}\n\n".encode())
 

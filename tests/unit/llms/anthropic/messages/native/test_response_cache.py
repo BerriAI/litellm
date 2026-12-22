@@ -1387,6 +1387,66 @@ async def test_a_reply_replayed_in_the_other_stream_mode_keeps_its_full_usage(
     assert upstream.call_count == 1
 
 
+_CONTEXT_MANAGEMENT: Final = {
+    "applied_edits": [{"type": "clear_tool_uses_20250919", "cleared_tool_uses": 2, "cleared_input_tokens": 50}]
+}
+
+
+def _anthropic_context_management_reply(request: httpx.Request) -> httpx.Response:
+    if json.loads(request.content).get("stream") is True:
+        events: Final = (
+            *STREAM_EVENTS[:4],
+            _sse(
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn"},
+                    "usage": {"output_tokens": 3},
+                    "context_management": _CONTEXT_MANAGEMENT,
+                }
+            ),
+            STREAM_EVENTS[5],
+        )
+        return httpx.Response(200, content=b"".join(events), headers={"content-type": "text/event-stream"})
+    return httpx.Response(
+        200, json={**_anthropic_response("msg_json", "BRAVO"), "context_management": _CONTEXT_MANAGEMENT}
+    )
+
+
+async def _json_context_management(cache_key: str) -> object:
+    return (await _native_json_call(cache_key=cache_key)).get("context_management")
+
+
+async def _streamed_context_management(cache_key: str) -> object:
+    events: Final = _sse_payloads(await _native_stream_call(cache_key=cache_key))
+    return next(event.get("context_management") for event in events if event["type"] == "message_delta")
+
+
+@pytest.mark.parametrize(
+    "first_call, replayed_call",
+    [
+        pytest.param(_streamed_context_management, _json_context_management, id="stream-replayed-as-json"),
+        pytest.param(_json_context_management, _streamed_context_management, id="json-replayed-as-stream"),
+    ],
+)
+@pytest.mark.usefixtures("local_cache")
+@pytest.mark.asyncio
+async def test_a_reply_replayed_in_the_other_stream_mode_keeps_its_context_management(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+    first_call: Callable[[str], Awaitable[object]],
+    replayed_call: Callable[[str], Awaitable[object]],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.post(url__regex=_ANTHROPIC_URL).mock(side_effect=_anthropic_context_management_reply)
+
+    fresh: Final = await first_call(caller_cache_key)
+    replayed: Final = await replayed_call(caller_cache_key)
+
+    assert fresh == replayed == _CONTEXT_MANAGEMENT
+    assert upstream.call_count == 1
+
+
 _MCP_TOOL_USE: Final = {"type": "mcp_tool_use", "id": "mcptoolu_1", "name": "search", "server_name": "docs"}
 _REFUSAL_STOP_DETAILS: Final = {"type": "refusal", "explanation": "declined"}
 _CONTAINER: Final = {"id": "container_1", "expires_at": "2026-12-21T00:00:00Z"}
