@@ -18,6 +18,8 @@ config:
     reasoning_auto_summary: "false"
     include_cost_in_streaming_usage: true
     request_timeout: 60
+    enable_anthropic_prompt_caching: true
+    anthropic_prompt_caching_ttl: 1h
   general_settings:
     master_key: gateway-key
 

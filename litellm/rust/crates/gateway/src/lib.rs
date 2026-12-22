@@ -225,6 +225,9 @@ pub(crate) async fn inference_over(
     .with_body_check(litellm_gateway_inference::BodyCheck::new(
         &config.general_settings,
     ))
+    .with_default_caching(litellm_gateway_inference::DefaultCaching::configured(
+        &config.litellm_settings,
+    ))
     .with_use_x_forwarded_for(config.general_settings.use_x_forwarded_for)
     .with_forward_client_headers_to_llm_api(
         config.general_settings.forward_client_headers_to_llm_api == Some(true),
