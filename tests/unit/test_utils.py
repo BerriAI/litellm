@@ -131,6 +131,7 @@ from litellm.utils import (
     get_valid_models,
     is_cached_message,
     is_prompt_caching_valid_prompt,
+    remove_strict_from_schema,
     trim_messages,
     validate_and_fix_openai_messages,
     validate_chat_completion_tool_choice,
@@ -14024,3 +14025,21 @@ def test_best_effort_and_drop_params_share_one_setting(monkeypatch: pytest.Monke
     assert litellm.drop_params is True
     monkeypatch.setattr(litellm, "drop_params", False)
     assert litellm.best_effort is False
+
+
+def test_remove_strict_from_schema_keeps_a_user_property_named_strict():
+    schema = {
+        "type": "object",
+        "properties": {"strict": {"type": "boolean"}, "query": {"type": "string"}},
+        "required": ["strict", "query"],
+    }
+
+    assert remove_strict_from_schema(schema) == {
+        "type": "object",
+        "properties": {"strict": {"type": "boolean"}, "query": {"type": "string"}},
+        "required": ["strict", "query"],
+    }
+
+
+def test_remove_strict_from_schema_removes_the_boolean_keyword():
+    assert remove_strict_from_schema({"type": "object", "strict": True}) == {"type": "object"}

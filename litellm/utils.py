@@ -6086,18 +6086,25 @@ def remove_additional_properties(schema: _SchemaT) -> _SchemaT:
 _remove_additional_properties = remove_additional_properties
 
 
+_NAMED_SCHEMA_MAPS: Final = frozenset(("properties", "patternProperties", "$defs", "definitions", "dependentSchemas"))
+
+
 def remove_strict_from_schema(schema: _SchemaT) -> _SchemaT:
     """
     Relevant Issues: https://github.com/BerriAI/litellm/issues/6136, https://github.com/BerriAI/litellm/issues/6088
     """
     if isinstance(schema, dict):
-        # Remove the 'additionalProperties' key if it exists and is set to False
         if "strict" in schema:
             del schema["strict"]
 
         # Recursively process all dictionary values
         for key, value in schema.items():
-            remove_strict_from_schema(value)
+            if key in _NAMED_SCHEMA_MAPS and isinstance(value, dict):
+                # the keys of these maps are user-chosen names, not schema keywords
+                for subschema in value.values():
+                    remove_strict_from_schema(subschema)
+            else:
+                remove_strict_from_schema(value)
 
     elif isinstance(schema, list):
         # Recursively process all items in the list
