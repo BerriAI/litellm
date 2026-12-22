@@ -2,7 +2,7 @@ import { getUiConfig, LiteLLMWellKnownUiConfig } from "@/components/networking";
 import { useQuery } from "@tanstack/react-query";
 import { createQueryKeys } from "../common/queryKeysFactory";
 
-const uiConfigKeys = createQueryKeys("uiConfig");
+export const uiConfigKeys = createQueryKeys("uiConfig");
 
 export const useUIConfig = () => {
   return useQuery<LiteLLMWellKnownUiConfig>({

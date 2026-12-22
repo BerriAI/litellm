@@ -36,15 +36,20 @@ describe("PreviewRoleBanner", () => {
     expect(mockSetPreviewRole).toHaveBeenCalledWith(null);
   });
 
-  it("refetches data when the previewed role changes, and not on first render", () => {
-    const invalidate = vi.spyOn(testQueryClient, "invalidateQueries");
+  it("refetches page data when the previewed role changes, and leaves the session queries alone", () => {
+    testQueryClient.setQueryData(["teams", "list"], []);
+    testQueryClient.setQueryData(["currentUser", "detail", "session"], {});
+    testQueryClient.setQueryData(["uiConfig", "list"], {});
+    const isStale = (...key: string[]) => testQueryClient.getQueryState(key)?.isInvalidated;
     mockAuth = { previewRole: "internal_user", userRoleLabel: "Internal User" };
     const { rerender } = renderWithProviders(<PreviewRoleBanner />);
-    expect(invalidate).not.toHaveBeenCalled();
+    expect(isStale("teams", "list")).toBe(false);
 
     mockAuth = { previewRole: null, userRoleLabel: "Admin" };
     rerender(<PreviewRoleBanner />);
 
-    expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(isStale("teams", "list")).toBe(true);
+    expect(isStale("currentUser", "detail", "session")).toBe(false);
+    expect(isStale("uiConfig", "list")).toBe(false);
   });
 });
