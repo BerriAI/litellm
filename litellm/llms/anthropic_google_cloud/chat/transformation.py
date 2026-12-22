@@ -52,6 +52,9 @@ class AnthropicGoogleCloudConfig(AnthropicConfig):
     def custom_llm_provider(self) -> str | None:
         return ANTHROPIC_GOOGLE_CLOUD
 
+    def sends_mcp_toolsets(self) -> bool:
+        return False
+
     def _resolve_chat_auth(
         self,
         headers: Mapping[str, str],

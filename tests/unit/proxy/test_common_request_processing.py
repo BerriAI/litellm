@@ -4046,6 +4046,19 @@ class TestGuardrailBlockErrorPayloadNeverStringifiesNone:
         assert frame["error"]["param"] is None
         assert frame["error"]["code"] == "400"
 
+    def test_a_context_window_overflow_answers_openais_overflow_code_streamed_and_not(self):
+        from litellm.exceptions import ContextWindowExceededError
+        from litellm.proxy.common_request_processing import proxy_exception_from_route_error, sse_error_payload
+
+        overflow: Final = ContextWindowExceededError(
+            message="prompt is too long: 1350057 tokens > 1000000 maximum", model="claude", llm_provider="anthropic"
+        )
+        error_status, streamed = sse_error_payload(overflow)
+
+        assert error_status == 400
+        assert streamed["code"] == "context_length_exceeded"
+        assert proxy_exception_from_route_error(overflow).to_dict()["code"] == streamed["code"]
+
     def test_a_streaming_frame_keeps_the_status_a_proxy_exception_was_raised_with(self):
         """ProxyException stores its status as the string ``code``, so a 429 raised before the
         first chunk used to reach the SSE frame as a 500."""
@@ -4463,6 +4476,65 @@ class TestOverrideOpenAIResponseModel:
 
         # Verify the model was not changed
         assert response_obj.model == fallback_model
+
+    @pytest.mark.parametrize(
+        "requested_model, routed_model, router_settings, expected_model",
+        [
+            pytest.param("group-a", "group-a", {}, "group-a", id="order fallback inside the requested group"),
+            pytest.param(
+                "proxy-alias", "group-a", {}, "proxy-alias", id="order fallback inside the group a proxy alias maps to"
+            ),
+            pytest.param(
+                "group-a-alias",
+                "group-a-alias",
+                {"model_group_alias": {"group-a-alias": "group-a"}},
+                "group-a-alias",
+                id="order fallback inside the group behind the requested alias",
+            ),
+            pytest.param(
+                "group-b",
+                "group-b",
+                {"fallbacks": [{"group-b": ["group-a"]}]},
+                "provider-model-a",
+                id="fallback to another group",
+            ),
+        ],
+    )
+    async def test_fallback_keeps_the_answering_model_name_only_when_another_group_answered(
+        self, requested_model: str, routed_model: str, router_settings: dict[str, object], expected_model: str
+    ) -> None:
+        def deployment(group: str, provider_model: str, order: int, mock_response: object) -> dict[str, object]:
+            return {
+                "model_name": group,
+                "litellm_params": {
+                    "model": f"openai/{provider_model}",
+                    "api_key": "unused",
+                    "mock_response": mock_response,
+                    "order": order,
+                },
+            }
+
+        router: Final = Router(
+            model_list=[
+                deployment("group-a", "provider-model-a", 1, Exception("order 1 is down")),
+                deployment("group-a", "provider-model-a", 2, "ok"),
+                deployment("group-b", "provider-model-b", 1, Exception("group-b is down")),
+            ],
+            disable_cooldowns=True,
+            num_retries=0,
+            **router_settings,
+        )
+        response: Final = await router.acompletion(model=routed_model, messages=[{"role": "user", "content": "hi"}])
+        assert response._hidden_params["additional_headers"]["x-litellm-attempted-fallbacks"] > 0
+
+        stamped: Final = _override_openai_response_model(
+            response_obj=response,
+            requested_model=requested_model,
+            log_context="test_context",
+            routed_model=routed_model,
+        )
+
+        assert stamped.model == expected_model
 
     def test_override_model_preserves_azure_model_router_actual_model(self):
         """
@@ -20174,3 +20246,41 @@ def test_a_refused_total_timeout_on_a_polled_background_response_logs_the_respon
 
     assert response.status_code == 400, response.text
     assert failed_spend_row() == ("failure", "aresponses")
+
+
+async def _block_before_any_frame() -> AsyncGenerator[object, None]:
+    raise ModifyResponseException(
+        message="blocked by policy", model="test-model", request_data={"stream": True}, guardrail_name="g"
+    )
+    yield
+
+
+@pytest.mark.asyncio
+async def test_a_passthrough_block_raised_before_a_messages_stream_sends_a_frame_streams_the_replacement_text():
+    ProxyLogging._callback_capabilities_cache.clear()
+
+    frames: Final = [
+        frame
+        async for frame in ProxyBaseLLMRequestProcessing.async_sse_data_generator(
+            _block_before_any_frame(),
+            ProxyUserAPIKeyAuth(),
+            {"model": "test-model"},
+            ProxyLogging(user_api_key_cache=MagicMock()),
+        )
+    ]
+
+    events: Final = [
+        json.loads(line.removeprefix("data: ")) for line in "".join(frames).splitlines() if line.startswith("data: {")
+    ]
+
+    assert [event["type"] for event in events] == [
+        "message_start",
+        "content_block_start",
+        "content_block_delta",
+        "content_block_stop",
+        "message_delta",
+        "message_stop",
+    ]
+    assert [event["delta"]["text"] for event in events if event["type"] == "content_block_delta"] == [
+        "blocked by policy"
+    ]

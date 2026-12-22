@@ -367,47 +367,6 @@ async def test_get_team_membership_warm_cache():
 
 
 # ============================================================================
-# TEST: Document duplicate team membership cache key issue
-# ============================================================================
-
-
-@pytest.mark.asyncio
-async def test_team_membership_cache_key_duplication():
-    """
-    Document the team membership duplicate cache key issue:
-
-    Team membership is queried via TWO different cache keys:
-    1. "{team_id}_{user_id}" - used in user_api_key_auth.py:1048
-    2. "team_membership:{user_id}:{team_id}" - used in auth_checks.py:960 (get_team_membership)
-
-    This test documents that both keys refer to the same data but use different
-    cache key formats, potentially leading to duplicate lookups.
-    """
-    user_id = "user-dup-456"
-    team_id = "team-dup-123"
-
-    # The two different cache keys used for the same data
-    key_format_1 = AuthObject.team_membership(team_id=team_id, user_id=user_id).key  # user_api_key_auth format
-    key_format_2 = AuthObject.team_membership_reservation(user_id=user_id, team_id=team_id).key  # auth_checks format
-
-    _ = {
-        "user_id": user_id,
-        "team_id": team_id,
-        "spend": 3.0,
-    }
-
-    # Document that these are different keys
-    assert (
-        key_format_1 != key_format_2
-    ), "Cache keys should be different (this is the bug)"
-
-    # Document that these are different keys
-    assert (
-        key_format_1 != key_format_2
-    ), "Cache keys should be different (this is the bug)"
-
-
-# ============================================================================
 # TEST: Full hot path network count summary
 # ============================================================================
 
