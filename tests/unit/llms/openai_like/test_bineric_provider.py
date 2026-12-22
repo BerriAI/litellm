@@ -3,6 +3,7 @@ import json
 from collections.abc import Mapping
 from typing import Final
 
+import httpx
 import pytest
 import respx
 
@@ -29,17 +30,6 @@ _CHAT_COMPLETION: Final = {
     ],
     "usage": {"prompt_tokens": 4, "completion_tokens": 3, "total_tokens": 7},
 }
-_MODELS_THAT_TAKE_REASONING_EFFORT: Final = (
-    "bineric/claude-haiku-5.5",
-    "bineric/claude-opus-4.8",
-    "bineric/claude-opus-5.5",
-    "bineric/claude-sonnet-5",
-    "bineric/claude-sonnet-5.5",
-    "bineric/gemini-4-neon",
-    "bineric/gpt-5.5",
-    "bineric/gpt-oss-120b",
-    "bineric/gpt-oss-20b",
-)
 _MODELS_WITH_A_CACHED_INPUT_PRICE: Final = (
     "bineric/gpt-4o",
     "bineric/gpt-5",
@@ -154,18 +144,24 @@ def test_bineric_model_cost_and_capabilities(model: str):
     assert supports_vision(model) is entry.get("supports_vision", False)
 
 
-@pytest.mark.parametrize("model", _MODELS_THAT_TAKE_REASONING_EFFORT)
-def test_bineric_forwards_reasoning_effort_to_the_models_that_take_it(model: str):
+@pytest.mark.parametrize("model", (*BINERIC_CHAT_MODELS, "bineric/gpt-6.1-sol"))
+def test_bineric_forwards_reasoning_effort_and_verbosity_to_every_chat_model(model: str):
     with respx.mock() as upstream:
         route: Final = upstream.post(_CHAT_COMPLETIONS_URL).respond(200, json=_CHAT_COMPLETION)
         litellm.completion(
             model=model,
             messages=[{"role": "user", "content": "Say hello"}],
             reasoning_effort="low",
+            verbosity="low",
             api_key="bineric-test-key",
         )
 
-    assert json.loads(route.calls.last.request.content)["reasoning_effort"] == "low"
+    body: Final = json.loads(route.calls.last.request.content)
+    assert (body["reasoning_effort"], body["verbosity"]) == ("low", "low")
+
+
+def test_bineric_claude_opus_5_reasons_like_the_same_model_on_anthropic():
+    assert litellm.supports_reasoning("bineric/claude-opus-5") is litellm.supports_reasoning("anthropic/claude-opus-5")
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
@@ -252,6 +248,51 @@ def test_bineric_forwards_tools_for_a_model_without_a_cost_row():
     assert json.loads(route.calls.last.request.content)["tools"] == [weather_tool]
 
 
+def _embed(usage_extra: Mapping[str, float]) -> tuple[respx.Route, litellm.EmbeddingResponse]:
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_DEFAULT_API_BASE}/embeddings").respond(
+            200,
+            json={
+                "object": "list",
+                "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2, 0.3]}],
+                "model": "text-embedding-3-small",
+                "usage": {"prompt_tokens": 5, "total_tokens": 5, **usage_extra},
+            },
+        )
+        response: Final = litellm.embedding(
+            model="bineric/text-embedding-3-small",
+            input=["The quick brown fox"],
+            api_key="bineric-test-key",
+        )
+    return route, response
+
+
+def test_bineric_embeddings_reach_bineric():
+    route, response = _embed({})
+
+    request: Final = route.calls.last.request
+    assert request.headers["authorization"] == "Bearer bineric-test-key"
+    assert json.loads(request.content) == {"model": "text-embedding-3-small", "input": ["The quick brown fox"]}
+    assert response.data[0]["embedding"] == [0.1, 0.2, 0.3]
+
+
+@pytest.mark.parametrize(
+    ("setting", "adjustment", "factor"),
+    (("cost_margin_config", {}, 1.0), ("cost_margin_config", {"bineric": 1.0}, 2.0)),
+    ids=("as_reported", "margin"),
+)
+def test_bineric_embeddings_bill_the_cost_bineric_reports(
+    monkeypatch: pytest.MonkeyPatch, setting: str, adjustment: Mapping[str, float], factor: float
+):
+    monkeypatch.setattr(litellm, setting, dict(adjustment))
+
+    _, response = _embed({"cost": 2.2e-07})
+
+    assert litellm.completion_cost(completion_response=response, model="bineric/text-embedding-3-small") == (
+        pytest.approx(2.2e-07 * factor)
+    )
+
+
 @pytest.mark.parametrize(
     "model", tuple(name for name in BINERIC_MODELS if litellm.model_cost[name]["mode"] == "decisions")
 )
@@ -329,6 +370,75 @@ async def test_bineric_anthropic_messages_bill_the_cost_bineric_reports(monkeypa
         await asyncio.wait_for(recorder.logged.wait(), timeout=10)
 
     assert recorder.response_cost == pytest.approx(0.0123)
+
+
+def _anthropic_message_stream(model: str, final_usage: Mapping[str, float]) -> bytes:
+    events: Final = (
+        (
+            "message_start",
+            {
+                "type": "message_start",
+                "message": {**_anthropic_message(model, {"input_tokens": 5, "output_tokens": 1}), "content": []},
+            },
+        ),
+        ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}}),
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        (
+            "message_delta",
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": dict(final_usage)},
+        ),
+        ("message_stop", {"type": "message_stop"}),
+    )
+    return "".join(f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in events).encode()
+
+
+async def _logged_messages_cost(monkeypatch: pytest.MonkeyPatch, stream: bool) -> float | None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    recorder: Final = _ResponseCostRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    usage: Final = {"input_tokens": 5, "output_tokens": 14, "cost": 0.0123}
+    reply: Final = (
+        httpx.Response(
+            200,
+            content=_anthropic_message_stream("claude-haiku-5.5", usage),
+            headers={"content-type": "text/event-stream"},
+        )
+        if stream
+        else httpx.Response(200, json=_anthropic_message("claude-haiku-5.5", usage))
+    )
+    with respx.mock() as upstream:
+        upstream.post(_MESSAGES_URL).mock(return_value=reply)
+        response: Final = await litellm.anthropic.messages.acreate(
+            model="bineric/claude-haiku-5.5",
+            messages=[{"role": "user", "content": "Say hi"}],
+            max_tokens=64,
+            stream=stream,
+            api_key="bineric-test-key",
+        )
+        if stream:
+            _ = [chunk async for chunk in response]
+        await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+    return recorder.response_cost
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", (False, True), ids=("sync", "stream"))
+@pytest.mark.parametrize(
+    ("setting", "adjustment", "factor"),
+    (
+        ("cost_margin_config", {"bineric": 1.0}, 2.0),
+        ("cost_discount_config", {"bineric": 0.5}, 0.5),
+    ),
+    ids=("margin", "discount"),
+)
+async def test_bineric_anthropic_messages_reported_cost_takes_the_configured_margin_and_discount(
+    monkeypatch: pytest.MonkeyPatch, stream: bool, setting: str, adjustment: Mapping[str, float], factor: float
+):
+    monkeypatch.setattr(litellm, setting, dict(adjustment))
+
+    assert await _logged_messages_cost(monkeypatch, stream) == pytest.approx(0.0123 * factor)
 
 
 def _prompt_cost(model: str, prompt_tokens: int, cached_tokens: int) -> float:

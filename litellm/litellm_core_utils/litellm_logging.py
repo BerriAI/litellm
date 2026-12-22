@@ -182,6 +182,7 @@ from litellm.litellm_core_utils.core_helpers import (
     proxy_stamped_kubernetes_pod_routing,
     proxy_stamped_used_client_oauth_token,
     reconstruct_model_name,
+    record_native_messages_reported_cost,
     reports_native_messages_cost,
     require_attributes,
     set_response_cost_in_hidden_params,
@@ -7581,16 +7582,15 @@ class Logging(LiteLLMLoggingBaseClass):
                 json_mode=None,
                 speed=self.optional_params.get("speed") if self.optional_params else None,
             )
-        set_response_cost_in_hidden_params(result, reported_cost)
+        record_native_messages_reported_cost(result, reported_cost, self.model_call_details.get("custom_llm_provider"))
         return result
 
     def _first_round_row(self, reparsed: ModelResponse, upstream: Response) -> ModelResponse:
         body: Final = _LITELLM_PARAMS.validate_python(upstream.json())
         upstream_id: Final = _provider_response_id(body)
         row: Final = reparsed if upstream_id is None else reparsed.model_copy(update={"id": upstream_id})
-        set_response_cost_in_hidden_params(
-            row, native_messages_reported_cost(body.get("usage"), self.model_call_details.get("custom_llm_provider"))
-        )
+        provider: Final = self.model_call_details.get("custom_llm_provider")
+        record_native_messages_reported_cost(row, native_messages_reported_cost(body.get("usage"), provider), provider)
         return row
 
     def _translate_responses_api_response_to_model_response(

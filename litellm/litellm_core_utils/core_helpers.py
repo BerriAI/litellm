@@ -1446,6 +1446,21 @@ def native_messages_reported_cost(usage: object, custom_llm_provider: object) ->
     return provider_reported_usage_cost(usage, custom_llm_provider)
 
 
+def record_native_messages_reported_cost(
+    response: _CarriesHiddenParams, cost: float | None, custom_llm_provider: object
+) -> None:
+    """Bill a reported Messages cost the way chat bills ``usage.cost``, margins and discounts included, unless the
+    provider is billed from its own usage fields, which keeps the cost it states."""
+    if cost is None:
+        return
+    if custom_llm_provider in PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS:
+        override_stamped_response_cost(response, cost)
+        return
+    hidden_params: Final = response.hidden_params
+    hidden_params.pop("response_cost", None)
+    hidden_params[UPSTREAM_USAGE_COST] = cost
+
+
 def provider_reported_usage_cost(usage: object, custom_llm_provider: str | None) -> float | None:
     """The request cost a provider states on its usage block, as a number or a breakdown with ``total_cost``.
 

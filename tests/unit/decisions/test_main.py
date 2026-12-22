@@ -2588,7 +2588,38 @@ async def test_bineric_zuse_bills_the_cost_bineric_reports(respx_mock: respx.Moc
     )
 
     assert route.called
-    assert get_response_cost_from_hidden_params(response.hidden_params) == 2.5e-4
+    assert litellm.completion_cost(completion_response=response, model="bineric/zuse-27b") == pytest.approx(2.5e-4)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("setting", "adjustment", "factor"),
+    (
+        ("cost_margin_config", {"bineric": 1.0}, 2.0),
+        ("cost_discount_config", {"bineric": 0.5}, 0.5),
+    ),
+    ids=("margin", "discount"),
+)
+async def test_bineric_zuse_reported_cost_takes_the_configured_margin_and_discount(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    setting: str,
+    adjustment: Mapping[str, float],
+    factor: float,
+) -> None:
+    _bineric_zuse_route(respx_mock, {"cost": 2.5e-4})
+    monkeypatch.setattr(litellm, setting, dict(adjustment))
+
+    response: Final = await litellm.asystemone(
+        model="bineric/zuse-27b",
+        state="I was charged twice for order 4411.",
+        questions=_QUESTIONS,
+        api_key="caller-key",
+    )
+
+    assert litellm.completion_cost(completion_response=response, model="bineric/zuse-27b") == pytest.approx(
+        2.5e-4 * factor
+    )
 
 
 @pytest.mark.asyncio

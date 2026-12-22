@@ -19,7 +19,7 @@ from litellm.litellm_core_utils.core_helpers import (
     loads_json_object,
     mark_upstream_bills_refusals,
     native_messages_reported_cost,
-    override_stamped_response_cost,
+    record_native_messages_reported_cost,
     response_cost_in_hidden_params,
     set_provider_response_headers_in_hidden_params,
 )
@@ -128,8 +128,7 @@ def _stamp_reported_stream_cost(
     provider: Final = logging_obj.model_call_details.get("custom_llm_provider")
     costs: Final = (native_messages_reported_cost(usage, provider) for usage in _message_delta_usages(all_chunks))
     reported: Final = next((cost for cost in costs if cost is not None), None)
-    if reported is not None:
-        override_stamped_response_cost(response, reported)
+    record_native_messages_reported_cost(response, reported, provider)
 
 
 def _is_priced_mantle_call(url_route: str | None, request_body: Mapping[str, object] | None) -> bool:
