@@ -20,7 +20,7 @@ from litellm.types.rerank import (
     RerankResponseResult,
 )
 
-from ..common_utils import INFERENCE_COMPONENT_HEADER, SagemakerError
+from ..common_utils import SagemakerError
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -54,6 +54,7 @@ _TEI_RERANK_ITEMS: Final = TypeAdapter(tuple[_TeiRerankItem, ...], config=Config
 _REGION: Final = TypeAdapter(str)
 TEI_MAX_CLIENT_BATCH_SIZE: Final = 32
 _TEI_OPTIONS: Final = frozenset({"truncate", "truncation_direction", "raw_scores"})
+_SAGEMAKER_HEADER_PREFIX: Final = "x-amzn-sagemaker-"
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,11 +153,10 @@ class SagemakerRerankConfig(BaseRerankConfig):
         optional_params: Mapping[str, object] | None = None,
         litellm_params: Mapping[str, object] | None = None,
     ) -> dict[str, object]:  # mutable-ok: BaseRerankConfig contract
-        inference_component: Final = (optional_params or _NO_PARAMS).get("model_id")
-        component_header: Final = (
-            {INFERENCE_COMPONENT_HEADER: inference_component} if isinstance(inference_component, str) else {}
-        )
-        return {"Content-Type": "application/json", **headers, **component_header}
+        return {
+            "Content-Type": "application/json",
+            **{name: value for name, value in headers.items() if not name.lower().startswith(_SAGEMAKER_HEADER_PREFIX)},
+        }
 
     def get_supported_cohere_rerank_params(self, model: str) -> list[str]:  # mutable-ok: BaseRerankConfig contract
         return ["query", "documents", "top_n", "return_documents", *sorted(_TEI_OPTIONS)]

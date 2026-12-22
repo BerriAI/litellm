@@ -151,7 +151,7 @@ def test_bedrock_bearer_token_in_the_environment_does_not_replace_sigv4_for_sage
     assert all(bearer_token not in value for value in request.headers.values()), dict(request.headers)
 
 
-def test_model_id_is_sent_as_the_signed_inference_component_header() -> None:
+def test_neither_model_id_nor_extra_headers_pick_an_inference_component_or_variant() -> None:
     captured: Final[list[httpx.Request]] = []
 
     litellm.rerank(
@@ -159,6 +159,11 @@ def test_model_id_is_sent_as_the_signed_inference_component_header() -> None:
         query=_QUERY,
         documents=_DOCUMENTS,
         model_id="bge-reranker-component",
+        extra_headers={
+            "X-Amzn-SageMaker-Inference-Component": "other-component",
+            "X-Amzn-SageMaker-Target-Variant": "other-variant",
+            "X-Request-Tag": "nightly-eval",
+        },
         aws_region_name="eu-west-1",
         aws_access_key_id=_ACCESS_KEY,
         aws_secret_access_key=_SECRET_KEY,
@@ -166,8 +171,9 @@ def test_model_id_is_sent_as_the_signed_inference_component_header() -> None:
     )
 
     (request,) = captured
-    assert request.headers["x-amzn-sagemaker-inference-component"] == "bge-reranker-component"
-    assert "x-amzn-sagemaker-inference-component" in request.headers["authorization"]
+    assert not [name for name in request.headers if name.lower().startswith("x-amzn-sagemaker-")]
+    assert "x-amzn-sagemaker-" not in request.headers["authorization"]
+    assert request.headers["x-request-tag"] == "nightly-eval"
     assert _verified_sigv4_scope(request) == "eu-west-1/sagemaker"
 
 
