@@ -4,23 +4,28 @@ deployment), batches (create, retrieve across deployments, cancel, list), batch 
 fastest-response completion, the scheduler (priority) and prompt-management model groups.
 """
 
-import re
+import asyncio
 import datetime
 import io
 import json
+import re
 from collections.abc import Callable, Mapping
 from types import SimpleNamespace
 from typing import Final
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 import litellm
-from litellm.router_rust.invoke.endpoints import _covered_targets
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.router_config import RouterConfig
 from litellm.router_core import RouterCore
+from litellm.router_rust.invoke.endpoints import EndpointCore, RustEndpoints, _covered_targets
 from litellm.types.utils import LiteLLMBatch, ModelResponse
 from tests.unit.test_router.core.endpoints_helpers import EndpointHost
 from tests.unit.test_router.core.scripted_host import ScriptedHost, bad_request, deployment, server_error
+from tests.unit.test_router.core.streaming_helpers import request_logging
 
 MESSAGES: Final = [{"role": "user", "content": "hi"}]
 MakeCore = Callable[..., RouterCore]
@@ -515,6 +520,112 @@ async def test_fastest_response_with_an_unknown_model_counts_it_as_failed(make_c
     core: Final = make_core(model_list=[deployment("a", "d1")], num_retries=0)
     response: Final = await core.abatch_completion_fastest_response(model="nope, a", messages=MESSAGES)
     assert response._hidden_params["model_id"] == "d1"
+
+
+async def test_fastest_response_cancels_inflight_calls_when_caller_leaves() -> None:
+    started: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+    calls: Final[set[asyncio.Task[object]]] = set()
+
+    async def block(**_kwargs: object) -> None:
+        call: Final = asyncio.current_task()
+        assert call is not None
+        calls.add(call)
+        if len(calls) == 2:
+            started.set()
+        await release.wait()
+
+    core: Final = Mock(spec=EndpointCore, acompletion=AsyncMock(side_effect=block))
+    endpoints: Final = RustEndpoints(core, RouterConfig())
+    batch: Final = asyncio.create_task(endpoints.abatch_completion_fastest_response(model="a,b", messages=MESSAGES))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        batch.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await batch
+    finally:
+        release.set()
+        await asyncio.gather(*calls, return_exceptions=True)
+    assert all(call.cancelled() for call in calls)
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["same-turn", "returned-after-cancel"])
+async def test_fastest_response_closes_only_the_unclaimed_stream(late: bool) -> None:
+    closing: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+    closed: Final = asyncio.Event()
+
+    async def close_stream() -> None:
+        closing.set()
+        await release.wait()
+        closed.set()
+
+    closers: Final = (AsyncMock(side_effect=close_stream), AsyncMock(side_effect=close_stream))
+    streams: Final = tuple(
+        CustomStreamWrapper(completion_stream=SimpleNamespace(aclose=close), model="a", logging_obj=request_logging())
+        for close in closers
+    )
+    started: Final = asyncio.Event()
+
+    async def respond(*, model: str, **_kwargs: object) -> CustomStreamWrapper:
+        if model == "a":
+            await started.wait()
+            return streams[0]
+        started.set()
+        if late:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return streams[1]
+        return streams[1]
+
+    core: Final = Mock(spec=EndpointCore, acompletion=AsyncMock(side_effect=respond))
+    endpoints: Final = RustEndpoints(core, RouterConfig())
+    batch: Final = asyncio.create_task(
+        endpoints.abatch_completion_fastest_response(model="a,b", messages=MESSAGES, stream=True)
+    )
+    try:
+        await asyncio.wait_for(closing.wait(), timeout=2)
+        winner: Final = await asyncio.wait_for(asyncio.shield(batch), timeout=2)
+    finally:
+        release.set()
+        await asyncio.gather(batch, return_exceptions=True)
+    assert isinstance(winner, CustomStreamWrapper)
+    try:
+        await asyncio.wait_for(closed.wait(), timeout=2)
+        chosen: Final = 0 if winner is streams[0] else 1
+        closers[chosen].assert_not_awaited()
+        closers[1 - chosen].assert_awaited_once()
+    finally:
+        await winner.aclose()
+
+
+async def test_fastest_response_closes_both_streams_if_cancelled_before_handoff() -> None:
+    start: Final = asyncio.Event()
+    closed: Final = (asyncio.Event(), asyncio.Event())
+    closers: Final = tuple(AsyncMock(side_effect=event.set) for event in closed)
+
+    async def respond(*, model: str, **_kwargs: object) -> CustomStreamWrapper:
+        await start.wait()
+        index: Final = 0 if model == "a" else 1
+        stream: Final = CustomStreamWrapper(
+            completion_stream=SimpleNamespace(aclose=closers[index]), model=model, logging_obj=request_logging()
+        )
+        if model == "b":
+            batch.cancel()
+        return stream
+
+    core: Final = Mock(spec=EndpointCore, acompletion=AsyncMock(side_effect=respond))
+    endpoints: Final = RustEndpoints(core, RouterConfig())
+    batch: Final = asyncio.create_task(
+        endpoints.abatch_completion_fastest_response(model="a,b", messages=MESSAGES, stream=True)
+    )
+    start.set()
+    with pytest.raises(asyncio.CancelledError):
+        await batch
+    await asyncio.wait_for(asyncio.gather(*(event.wait() for event in closed)), timeout=2)
+    for close in closers:
+        close.assert_awaited_once()
 
 
 # --- scheduler / priority -------------------------------------------------------------------
