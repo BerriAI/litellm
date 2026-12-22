@@ -330,6 +330,14 @@ def _contains_whole_phrase(phrase: str, text: str) -> bool:
     return re.search(leading_boundary + re.escape(phrase) + trailing_boundary, text) is not None
 
 
+def _contains_exception_phrase(phrase: str, text: str) -> bool:
+    if phrase not in text:
+        return False
+    leading_boundary: Final = r"\b" if re.match(r"\w", phrase) else ""
+    trailing_boundary: Final = r"(?:s|es|d|ed|ing)?\b" if re.search(r"\w$", phrase) else ""
+    return re.search(leading_boundary + re.escape(phrase) + trailing_boundary, text) is not None
+
+
 # Helper data structure for category-based detection
 class CategoryConfig:
     """Configuration for a content category."""
@@ -358,6 +366,7 @@ class CategoryConfig:
         self.always_block_keywords = always_block_keywords or []
         self.inherit_from = inherit_from
         self.match_whole_words = match_whole_words
+        self.enforced_keywords: frozenset[str] = frozenset()
         self.additional_block_words = [w.lower() for w in additional_block_words] if additional_block_words else []
         # Phrase patterns: regex patterns for catching paraphrases
         self.phrase_patterns: list[tuple[str, Pattern[str]]] = []
@@ -724,6 +733,14 @@ class ContentFilterGuardrail(CustomGuardrail):
                             severity,
                             category_action,
                         )
+
+                category_config_obj.enforced_keywords = frozenset(
+                    keyword
+                    for keyword, (owner, _, _) in itertools.chain(
+                        self.category_keywords.items(), self.always_block_category_keywords.items()
+                    )
+                    if owner == category_name
+                )
 
                 verbose_proxy_logger.info(
                     "Loaded category %s: %s keywords, %s always-block keywords, conditional: %s",
@@ -1124,7 +1141,15 @@ class ContentFilterGuardrail(CustomGuardrail):
     def _has_category_exception(self, category_name: str, text_lower: str) -> bool:
         category: Final = self.loaded_categories.get(category_name)
         return category is not None and any(
-            _contains_whole_phrase(exception, text_lower) for exception in category.exceptions
+            _contains_exception_phrase(exception, text_lower) for exception in category.exceptions
+        )
+
+    def _keyword_excused(self, keyword: str, category_name: str, text_lower: str) -> bool:
+        enforcing: Final = (
+            name for name, category in self.loaded_categories.items() if keyword in category.enforced_keywords
+        )
+        return self._has_category_exception(category_name, text_lower) and all(
+            self._has_category_exception(name, text_lower) for name in enforcing
         )
 
     def _check_conditional_categories(self, text: str) -> tuple[str, str, str, ContentFilterAction] | None:
@@ -1261,7 +1286,7 @@ class ContentFilterGuardrail(CustomGuardrail):
             else:
                 keyword_pattern = r"\b" + keyword_pattern_str + r"\b"
                 keyword_found = bool(re.search(keyword_pattern, text_lower))
-            if keyword_found and not self._has_category_exception(category, text_lower):
+            if keyword_found and not self._keyword_excused(keyword, category, text_lower):
                 verbose_proxy_logger.debug("Always-block keyword '%s' found in category '%s'", keyword, category)
                 return (keyword, category, severity, action)
 
@@ -1284,7 +1309,7 @@ class ContentFilterGuardrail(CustomGuardrail):
                 keyword_pattern = r"\b" + keyword_pattern_str + r"\b"
                 keyword_found = bool(re.search(keyword_pattern, text_lower))
 
-            if keyword_found and not self._has_category_exception(category, text_lower):
+            if keyword_found and not self._keyword_excused(keyword, category, text_lower):
                 verbose_proxy_logger.debug(
                     "Category keyword '%s' found in category '%s' with severity %s", keyword, category, severity
                 )
@@ -2175,7 +2200,10 @@ class ContentFilterGuardrail(CustomGuardrail):
     def _cut_breaks_wider_context(buffered_text: str, head: str, tail: str, plan: _StreamedScanPlan) -> bool:
         buffered_lower: Final = buffered_text.lower()
         tail_lower: Final = tail.lower()
-        if any(phrase in buffered_lower and phrase not in tail_lower for phrase in plan.exception_phrases):
+        if any(
+            _contains_exception_phrase(phrase, buffered_lower) and not _contains_exception_phrase(phrase, tail_lower)
+            for phrase in plan.exception_phrases
+        ):
             return True
         cut_sentence: Final = (
             SENTENCE_TERMINATORS.split(head.lower())[-1] + SENTENCE_TERMINATORS.split(tail_lower, maxsplit=1)[0]
