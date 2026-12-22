@@ -811,13 +811,19 @@ def test_langfuse_default_tags_are_added_to_the_request_and_generation(
 
 
 def test_langfuse_default_tags_respect_redact_user_api_key_info(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(litellm, "langfuse_default_tags", ["user_api_key_alias", "environment"])
+    monkeypatch.setattr(
+        litellm, "langfuse_default_tags", ["user_api_key_alias", "team_id", "team_alias", "environment"]
+    )
     monkeypatch.setattr(litellm, "redact_user_api_key_info", True)
     logger, exporter = _logger(capture="no_content")
+    metadata: Final = {
+        "user_api_key_alias": "key-a",
+        "team_id": "team-1",
+        "team_alias": "team-a",
+        "environment": "prod",
+    }
 
-    root_attrs, generation_attrs = _run_named_request(
-        logger, exporter, {"metadata": {"user_api_key_alias": "team-a", "environment": "prod"}}
-    )
+    root_attrs, generation_attrs = _run_named_request(logger, exporter, {"metadata": metadata})
 
     for attrs in (root_attrs, generation_attrs):
         assert tuple(attrs["langfuse.trace.tags"]) == ("environment:prod",)

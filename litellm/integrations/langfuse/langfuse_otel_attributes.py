@@ -36,6 +36,9 @@ def serialize_langfuse_datetime(value: datetime) -> str:
     return json.dumps(value.astimezone().isoformat())
 
 
+_TEAM_IDENTITY_KEYS: Final = frozenset({"team_id", "team_alias"})
+
+
 def default_langfuse_tags(
     kwargs: Mapping[str, object], metadata: Mapping[str, object], *, completed: bool = True
 ) -> tuple[str, ...]:
@@ -43,12 +46,16 @@ def default_langfuse_tags(
     if not isinstance(default_tags, list):
         return ()
 
+    redacts_identity: Final = litellm.redact_user_api_key_info is True
+
     def expand(key: str) -> str | None:
         if key == "cache_hit":
             return f"cache_hit:{kwargs.get('cache_hit', False)}" if completed else None
         if key == "cache_key":
             cache_key: Final = _cache_key(kwargs, metadata)
             return f"cache_key:{cache_key}" if completed or cache_key is not None else None
+        if redacts_identity and (key.startswith("user_api_key") or key in _TEAM_IDENTITY_KEYS):
+            return None
         value: Final = os.environ.get("PROXY_BASE_URL") if key == "proxy_base_url" else metadata.get(key)
         return f"{key}:{value}" if value is not None else None
 

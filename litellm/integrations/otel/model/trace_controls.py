@@ -9,7 +9,6 @@ from typing import Final, Literal
 
 from pydantic import TypeAdapter, ValidationError
 
-import litellm
 from litellm.integrations.langfuse.langfuse_otel_attributes import default_langfuse_tags
 from litellm.integrations.otel.model.utils import as_str, as_str_mapping
 
@@ -63,7 +62,7 @@ def caller_trace_controls(
     default_tags: Final = (
         default_langfuse_tags(
             kwargs,
-            _without_redacted_identity({**user_metadata, **model_metadata}),
+            {**user_metadata, **model_metadata},
             completed=langfuse_defaults == "completed",
         )
         if langfuse_defaults is not None
@@ -79,12 +78,6 @@ def caller_trace_controls(
         mask_input=flag("mask_input"),
         mask_output=flag("mask_output"),
     )
-
-
-def _without_redacted_identity(metadata: Mapping[str, object]) -> Mapping[str, object]:
-    if litellm.redact_user_api_key_info is not True:
-        return metadata
-    return {key: value for key, value in metadata.items() if not key.startswith("user_api_key")}
 
 
 def _is_set(value: object) -> bool:

@@ -1305,6 +1305,16 @@ class TestDerivedTraceFields:
             "user_api_key_alias:k1",
         ]
 
+    def test_default_tags_leave_out_key_and_team_identity_when_redaction_is_on(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(litellm, "langfuse_default_tags", ["user_api_key_alias", "team_alias", "environment"])
+        monkeypatch.setattr(litellm, "redact_user_api_key_info", True)
+        metadata: Final = {"user_api_key_alias": "k1", "team_alias": "team-a", "environment": "prod"}
+        attributes: Final = _emitted({"call_type": "acompletion", "litellm_params": {"metadata": metadata}})
+
+        assert json.loads(str(attributes["langfuse.trace.tags"])) == ["environment:prod"]
+
     @pytest.mark.parametrize(
         ("metadata", "expected"),
         [
@@ -1915,7 +1925,9 @@ def _exported_calls(
 
     def log() -> None:
         for litellm_params in calls:
-            own_copy: Final = {key: dict(value) if isinstance(value, dict) else value for key, value in litellm_params.items()}
+            own_copy: Final = {
+                key: dict(value) if isinstance(value, dict) else value for key, value in litellm_params.items()
+            }
             logger.log_success_event({**CHAT_KWARGS, "litellm_params": own_copy}, _chat_response("ok"), at, at)  # pyright: ignore[reportUnknownMemberType]  # the v1 logger hooks are untyped
 
     try:
@@ -2058,7 +2070,9 @@ def test_a_call_in_a_named_trace_derives_trace_input_and_output_unless_it_only_c
 def test_calls_are_logged_and_grouped_without_the_langfuse_sdk_installed() -> None:
     named: Final = {"metadata": {"trace_id": "order-1234"}}
     not_installed: Final = {name: None for name in sys.modules if name == "langfuse" or name.startswith("langfuse.")}
-    with patch.dict(sys.modules, {**not_installed, "langfuse": None, "litellm.integrations.langfuse.langfuse_sdk": None}):
+    with patch.dict(
+        sys.modules, {**not_installed, "langfuse": None, "litellm.integrations.langfuse.langfuse_sdk": None}
+    ):
         assert _trace_ids_of_calls(named, named) == (resolve_trace_id("order-1234"),) * 2
         assert len(set(_trace_ids_of_calls({}, {}))) == 2
 
