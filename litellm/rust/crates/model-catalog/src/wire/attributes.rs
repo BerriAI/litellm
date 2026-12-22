@@ -9,8 +9,7 @@ use serde_json::Value;
 
 use crate::error::{DateCause, Error, Repr};
 use crate::vocabulary::{
-    AudioFormat, ComputerUseToolType, EffortLevel, Endpoint, InputModality, Mode, OutputModality,
-    VertexAiAudioApi,
+    AudioFormat, EffortLevel, Endpoint, InputModality, Mode, OutputModality, VertexAiAudioApi,
 };
 use crate::wire::blocks::SearchContextCostPerQuery;
 use crate::wire::lax::{Count, NumericCount};
@@ -55,7 +54,7 @@ attributes! {
     aliases: Vec<String>,
     /// What a Claude model does on every API that serves it.
     anthropic_chat_model_config: AnthropicChatModelCostMapConfig,
-    anthropic_computer_use_tool_type: ComputerUseToolType,
+    anthropic_computer_use_tool_type: String,
     /// What depends on the Anthropic API serving the model.
     anthropic_provider_config: AnthropicProviderCostMapConfig,
     audio_transcription_config: String,
@@ -309,7 +308,7 @@ provider_config! {
 chat_model_config! {
     /// A row's `anthropic_chat_model_config`. An absent key leaves that behavior to the row's flat field.
     AnthropicChatModelCostMapConfig {
-        computer_use_tool_type: ComputerUseToolType,
+        computer_use_tool_type: String,
         supports_adaptive_thinking: bool,
         supports_between_tools_thinking: bool,
         supports_forced_tool_use: bool,
@@ -650,7 +649,8 @@ mod tests {
     #[case::anthropic_chat_model_config("anthropic_chat_model_config", json!({"supports_adaptive_thinking": true, "thinking_always_on": false}), true)]
     #[case::anthropic_chat_model_config_empty("anthropic_chat_model_config", json!({}), true)]
     #[case::anthropic_chat_model_config_computer_use_tool_type("anthropic_chat_model_config", json!({"computer_use_tool_type": "computer_20250124"}), true)]
-    #[case::anthropic_chat_model_config_unknown_computer_use_tool_type("anthropic_chat_model_config", json!({"computer_use_tool_type": "computer_toolset_20260801"}), false)]
+    #[case::anthropic_chat_model_config_later_computer_use_tool_type("anthropic_chat_model_config", json!({"computer_use_tool_type": "computer_20260801"}), true)]
+    #[case::anthropic_chat_model_config_computer_use_tool_type_not_text("anthropic_chat_model_config", json!({"computer_use_tool_type": 20250124}), false)]
     #[case::anthropic_chat_model_config_provider_key("anthropic_chat_model_config", json!({"supports_mid_conversation_system": true}), false)]
     #[case::anthropic_chat_model_config_openai_key("anthropic_chat_model_config", json!({"reasoning_modes": ["pro"]}), false)]
     #[case::anthropic_chat_model_config_not_a_flag("anthropic_chat_model_config", json!({"supports_output_config": "yes"}), false)]
@@ -791,7 +791,8 @@ mod tests {
     #[case::thinking_on_by_default("thinking_on_by_default", json!(true), true)]
     #[case::thinking_on_by_default_not_a_flag("thinking_on_by_default", json!("yes"), false)]
     #[case::anthropic_computer_use_tool_type("anthropic_computer_use_tool_type", json!("computer_20251124"), true)]
-    #[case::unknown_anthropic_computer_use_tool_type("anthropic_computer_use_tool_type", json!("computer_toolset_20260801"), false)]
+    #[case::later_anthropic_computer_use_tool_type("anthropic_computer_use_tool_type", json!("computer_20260801"), true)]
+    #[case::anthropic_computer_use_tool_type_not_text("anthropic_computer_use_tool_type", json!(20250124), false)]
     #[case::reasoning_contexts("reasoning_contexts", json!(["reasoning", "non_reasoning"]), true)]
     #[case::reasoning_modes("reasoning_modes", json!(["none", "adaptive"]), true)]
     #[case::reasoning_context_not_a_list("reasoning_contexts", json!("reasoning"), false)]

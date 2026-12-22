@@ -162,6 +162,17 @@ def test_a_config_object_that_does_not_parse_is_ignored_and_the_flat_field_is_re
     ) == (("anthropic_provider_config",), False, False, False)
 
 
+def test_a_computer_tool_version_this_release_does_not_list_keeps_the_rest_of_the_config_object() -> None:
+    row: Final = {
+        "anthropic_chat_model_config": {"computer_use_tool_type": "computer_20260801", "thinking_always_on": True},
+    }
+
+    assert (
+        with_row_configs(row)["anthropic_computer_use_tool_type"],
+        with_row_configs(row)["thinking_always_on"],
+    ) == ("computer_20260801", True)
+
+
 def test_a_config_object_that_writes_a_key_every_chat_model_has_is_ignored_and_the_flat_field_is_read() -> None:
     row: Final = {"supports_vision": False, "anthropic_chat_model_config": {"supports_vision": True}}
 
