@@ -857,7 +857,9 @@ class PrometheusLogger(CustomLogger):
             _custom_buckets: Final = litellm.prometheus_latency_buckets
             self.latency_buckets = tuple(_custom_buckets) if _custom_buckets is not None else LATENCY_BUCKETS
             self._bounded_prometheus_series_tracker = BoundedPrometheusSeriesTracker()
-            self._deployment_state_tracker = DeploymentStateSeriesTracker(write=self.set_litellm_deployment_state)
+            self._deployment_state_tracker = DeploymentStateSeriesTracker(
+                write=self.set_litellm_deployment_state, exported_line=self._deployment_state_line
+            )
             _export_mode: Final = metrics_export_mode(litellm.prometheus_metrics_export_mode)
             # Pushed-only metrics write no multi-process files, so each worker caps and expires its own series
             _multiproc_dir: Final = None if _export_mode == "otlp" else os.environ.get("PROMETHEUS_MULTIPROC_DIR")
@@ -4720,8 +4722,14 @@ class PrometheusLogger(CustomLogger):
         """
         Set the deployment state.
         """
-        ### get labels
-        _labels: Final = prometheus_label_factory(
+        self.litellm_deployment_state.labels(
+            **self._deployment_state_labels(litellm_model_name, model_id, api_base, api_provider)
+        ).set(state)
+
+    def _deployment_state_labels(
+        self, litellm_model_name: object, model_id: object, api_base: object, api_provider: object
+    ) -> Mapping[str, str | None]:
+        return prometheus_label_factory(
             supported_enum_labels=self.get_labels_for_metric(metric_name="litellm_deployment_state"),
             enum_values=UserAPIKeyLabelValues(
                 litellm_model_name=litellm_model_name,
@@ -4730,7 +4738,13 @@ class PrometheusLogger(CustomLogger):
                 api_provider=api_provider,
             ),
         )
-        self.litellm_deployment_state.labels(**_labels).set(state)
+
+    def _deployment_state_line(self, series: DeploymentStateSeries) -> tuple[str, ...]:
+        """The label values ``litellm_deployment_state`` exports the series under, after the configured label filters."""
+        labels: Final = self._deployment_state_labels(
+            series.litellm_model_name, series.model_id, series.api_base, series.api_provider
+        )
+        return tuple(str(value) for value in labels.values())
 
     def set_deployment_healthy(
         self,

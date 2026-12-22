@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Hashable, Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from enum import IntEnum
@@ -48,6 +48,7 @@ class CoolingDown:
 
 
 SeriesHistory: TypeAlias = Serving | CoolingDown
+ExportedLine: TypeAlias = Callable[[DeploymentStateSeries], Hashable]
 
 
 def monotonic_seconds() -> float:
@@ -58,10 +59,22 @@ def wall_seconds() -> float:
     return time.time()
 
 
+def each_series_its_own_line(series: DeploymentStateSeries) -> Hashable:
+    return series
+
+
+def on_one_line(line: ExportedLine, series: DeploymentStateSeries, other: DeploymentStateSeries) -> bool:
+    return series == other or line(series) == line(other)
+
+
+def on_a_line_of(line: ExportedLine, series: DeploymentStateSeries, among: tuple[DeploymentStateSeries, ...]) -> bool:
+    return any(on_one_line(line, series, known) for known in among)
+
+
 def including(
-    written: tuple[DeploymentStateSeries, ...], series: DeploymentStateSeries
+    line: ExportedLine, written: tuple[DeploymentStateSeries, ...], series: DeploymentStateSeries
 ) -> tuple[DeploymentStateSeries, ...]:
-    return (*(known for known in written if known != series), series)
+    return (*(known for known in written if not on_one_line(line, known, series)), series)
 
 
 def marked_by_cooldown(history: SeriesHistory) -> tuple[DeploymentStateSeries, ...]:
@@ -113,13 +126,13 @@ def ends_still_running(history: SeriesHistory, now: float) -> tuple[float, ...]:
 
 
 def written_by_request_sent_after_report(
-    history: SeriesHistory, series: DeploymentStateSeries, sent_at: float | None
+    line: ExportedLine, history: SeriesHistory, series: DeploymentStateSeries, sent_at: float | None
 ) -> bool:
     match history:
         case Serving():
             return False
         case CoolingDown(reported=reported, reported_at=reported_at):
-            return sent_at is not None and sent_at >= reported_at and series not in reported
+            return sent_at is not None and sent_at >= reported_at and not on_a_line_of(line, series, reported)
         case _:
             assert_never(history)
 
@@ -135,7 +148,8 @@ class DeploymentStateSeriesTracker:
     as the router's in-memory cooldown keeps its first deadline, unless its length replaces the earlier ones, as the
     latest cooldown written to Redis does. A cooldown with no known length lasts until the next success. A series
     pushed out of a cooldown's marks reads 1, like a failure outside one. Serving deployments are capped, and a
-    cooling deployment is kept until its next success.
+    cooling deployment is kept until its next success. Series are told apart by ``exported_line``, the line the
+    metric exports each one on, as a label filter can export several series on one line.
     """
 
     def __init__(
@@ -144,8 +158,10 @@ class DeploymentStateSeriesTracker:
         lock: AbstractContextManager[object] | None = None,
         clock: Callable[[], float] | None = None,
         wall_clock: Callable[[], float] | None = None,
+        exported_line: ExportedLine = each_series_its_own_line,
     ) -> None:
         self._write = write
+        self._line: Final = exported_line
         self._clock: Final = monotonic_seconds if clock is None else clock
         self._wall_clock: Final = wall_seconds if wall_clock is None else wall_clock
         self._serving: OrderedDict[object, Serving] = OrderedDict()  # mutable-ok: O(1) LRU
@@ -156,17 +172,21 @@ class DeploymentStateSeriesTracker:
         with self._lock:
             history: Final = self._history(series.model_id)
             if known_cooldown_running(history, self._clock()):
-                if written_by_request_sent_after_report(history, series, sent_at):
+                if written_by_request_sent_after_report(self._line, history, series, sent_at):
                     self._write_all(DeploymentState.HEALTHY, (series,))
                 return
-            self._write_all(DeploymentState.HEALTHY, including(marked_by_cooldown(history), series))
+            self._write_all(DeploymentState.HEALTHY, including(self._line, marked_by_cooldown(history), series))
             self._remember(series.model_id, Serving(written=(series,)))
 
     def partial_outage(self, series: DeploymentStateSeries, sent_at: float | None = None) -> None:
         with self._lock:
             history: Final = self._history(series.model_id)
             reported: Final = reported_series(history)
-            listed: Final = history.written if series in reported else including(history.written, series)
+            listed: Final = (
+                history.written
+                if on_a_line_of(self._line, series, reported)
+                else including(self._line, history.written, series)
+            )
             pushed_out, tracked = latest(listed, MAX_SERIES_PER_DEPLOYMENT - len(reported))
             match history:
                 case Serving():
@@ -176,7 +196,7 @@ class DeploymentStateSeriesTracker:
                     self._write_all(DeploymentState.PARTIAL_OUTAGE, pushed_out)
                     if self._clock() >= history.ends_at:
                         self._write_all(DeploymentState.PARTIAL_OUTAGE, (*tracked, *reported))
-                    elif written_by_request_sent_after_report(history, series, sent_at):
+                    elif written_by_request_sent_after_report(self._line, history, series, sent_at):
                         self._write_all(DeploymentState.PARTIAL_OUTAGE, (series,))
                     else:
                         self._write_all(DeploymentState.COMPLETE_OUTAGE, (series,))
@@ -187,10 +207,10 @@ class DeploymentStateSeriesTracker:
     def complete_outage(self, derived_from_config: DeploymentStateSeries) -> None:
         with self._lock:
             history: Final = self._history(derived_from_config.model_id)
-            reported: Final = including(reported_series(history), derived_from_config)
+            reported: Final = including(self._line, reported_series(history), derived_from_config)
             cooling: Final = CoolingDown(
                 reported=reported,
-                written=tuple(series for series in history.written if series not in reported),
+                written=tuple(series for series in history.written if not on_a_line_of(self._line, series, reported)),
                 ends=ends_still_running(history, self._clock()),
                 reported_at=self._wall_clock(),
             )
