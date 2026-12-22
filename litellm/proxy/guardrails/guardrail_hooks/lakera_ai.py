@@ -32,6 +32,7 @@ from litellm.llms.custom_httpx.http_handler import (
     httpxSpecialProvider,
 )
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.guardrails._content_utils import iter_message_text
 from litellm.proxy.guardrails.guardrail_helpers import should_proceed_based_on_metadata
 from litellm.secret_managers.main import get_secret
 from litellm.types.guardrails import (
@@ -247,7 +248,10 @@ class lakeraAI_Moderation(CustomGuardrail):
                 }
             )
         elif "input" in data and isinstance(data["input"], list):
-            text = "\n".join(data["input"])
+            text = "\n".join(iter_message_text({"input": data["input"]}))
+            if not text:
+                verbose_proxy_logger.debug("Skipping lakera prompt injection, no text found in input")
+                return
             _json_data = json.dumps(
                 {
                     "input": text,

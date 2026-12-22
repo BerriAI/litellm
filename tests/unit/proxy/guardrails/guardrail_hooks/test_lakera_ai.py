@@ -102,6 +102,50 @@ async def test_prompt_check_scans_a_replayed_turn_that_only_has_server_tool_call
     }
 
 
+@pytest.mark.asyncio
+async def test_prompt_check_scans_text_of_responses_input_items(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.lakera.ai/v1/prompt_injection").mock(
+        return_value=httpx.Response(200, json={"results": [{"flagged": False}]})
+    )
+    moderation: Final = lakeraAI_Moderation(api_key="test-key", moderation_check="pre_call")
+
+    await moderation._check(
+        data={
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "first part"}]},
+                {"role": "user", "content": "second part"},
+                "third part",
+            ]
+        },
+        user_api_key_dict=UserAPIKeyAuth(),
+        call_type="responses",
+    )
+
+    assert json.loads(route.calls.last.request.content)["input"] == "first part\nsecond part\nthird part"
+
+
+@pytest.mark.asyncio
+async def test_prompt_check_skips_embedding_token_arrays(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.lakera.ai/v1/prompt_injection").mock(
+        return_value=httpx.Response(200, json={"results": [{"flagged": False}]})
+    )
+    moderation: Final = lakeraAI_Moderation(api_key="test-key", moderation_check="pre_call")
+
+    await moderation._check(
+        data={"input": [[15339, 1917], [2028]]},
+        user_api_key_dict=UserAPIKeyAuth(),
+        call_type="embeddings",
+    )
+
+    assert not route.called
+
+
 class _ThresholdsWithExtraCategory(LakeraCategoryThresholds, total=False):
     moderated_content: ReadOnly[float]
 
