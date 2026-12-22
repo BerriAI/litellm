@@ -14,6 +14,7 @@ vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
 }));
 
+const LENS_TRACES = { searchParams: "?tab=traces" };
 const network = vi.fn<typeof fetch>();
 const logout = vi.fn();
 const usersByBearer = new Map<string, CurrentUser>([
@@ -117,7 +118,7 @@ afterEach(() => {
 
 it("uses the visible Admin account and JWT header for the first service request and handshake", async () => {
   document.cookie = `token=${session("Alice", Math.floor(Date.now() / 1000) + 3600)}; Path=/`;
-  renderWithProviders(dashboard());
+  renderWithProviders(dashboard(), LENS_TRACES);
   expect(await screen.findByRole("button", { name: /Account menu.*Admin.*signed in as Alice/ })).toBeVisible();
   const iframe = await screen.findByTitle<HTMLIFrameElement>("Lens");
   expectLensCredentials(iframe, "sk-alice", "X-Admin-Key");
@@ -131,7 +132,7 @@ it.each(["navigation to Lens", "a shared rerender with Lens open"])(
     const alice = session("Alice", expiresAt);
     document.cookie = `token=${alice}; Path=/`;
     const wasOpen = step === "a shared rerender with Lens open";
-    const { rerender } = renderWithProviders(dashboard(wasOpen));
+    const { rerender } = renderWithProviders(dashboard(wasOpen), LENS_TRACES);
     expect(await screen.findByRole("button", { name: /Account menu.*Admin.*signed in as Alice/ })).toBeVisible();
     const previousFrame = wasOpen ? await screen.findByTitle<HTMLIFrameElement>("Lens") : null;
     if (previousFrame) expectLensCredentials(previousFrame, "sk-alice", "X-Admin-Key");
@@ -158,7 +159,7 @@ it.each(["missing", "another account"])(
     const alice = session("Alice", expiresAt);
     document.cookie = `token=${alice}; Path=/ui`;
     document.cookie = `token=${alice}; Path=/`;
-    const { rerender } = renderWithProviders(dashboard(false));
+    const { rerender } = renderWithProviders(dashboard(false), LENS_TRACES);
     expect(await screen.findByRole("button", { name: /Account menu.*Admin.*signed in as Alice/ })).toBeVisible();
 
     document.cookie =
@@ -175,7 +176,7 @@ it.each(["missing", "another account"])(
 
 it("removes the frame and account identity when dashboard credentials are cleared", async () => {
   document.cookie = `token=${session("Alice", Math.floor(Date.now() / 1000) + 3600)}; Path=/`;
-  const { rerender } = renderWithProviders(dashboard());
+  const { rerender } = renderWithProviders(dashboard(), LENS_TRACES);
   expect(await screen.findByTitle("Lens")).toBeVisible();
 
   vi.stubGlobal("location", { ...window.location, replace: vi.fn() });
@@ -191,10 +192,24 @@ it("redirects an initially expired dashboard session to login without mounting L
   vi.stubGlobal("location", { ...window.location, replace });
   const expiresAt = Math.floor(Date.now() / 1000) - 1;
   document.cookie = `token=${session("Alice", expiresAt)}; Path=/`;
-  renderWithProviders(dashboard());
+  renderWithProviders(dashboard(), LENS_TRACES);
 
   await waitFor(() => expect(replace).toHaveBeenCalledWith(expect.stringContaining("/ui/login/")));
   expect(getCookie("token")).toBeNull();
   expect(screen.queryByTitle("Lens")).not.toBeInTheDocument();
   expect(serviceRequests()).toHaveLength(0);
+});
+
+it("shows a one-line notice on Traces when the Lens service is not configured", async () => {
+  document.cookie = `token=${session("Alice", Math.floor(Date.now() / 1000) + 3600)}; Path=/`;
+  const handler = network.getMockImplementation()!;
+  network.mockImplementation(async (input, init) => {
+    const request = input instanceof Request ? input : new Request(new URL(String(input), window.location.href), init);
+    if (new URL(request.url).pathname === "/lens/service")
+      return Response.json({ configured: false, connected: false });
+    return handler(input, init);
+  });
+  renderWithProviders(dashboard(), LENS_TRACES);
+  expect(await screen.findByText(/Lens service, which is not configured/)).toBeVisible();
+  expect(screen.queryByTitle("Lens")).not.toBeInTheDocument();
 });

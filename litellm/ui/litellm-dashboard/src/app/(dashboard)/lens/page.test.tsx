@@ -1,11 +1,13 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { renderWithProviders } from "../../../../tests/test-utils";
 import { getGlobalLitellmHeaderName, setGlobalLitellmHeaderName } from "@/components/networking";
 import LensPage from "./page";
 
-const { auth, workspace } = vi.hoisted(() => ({
+const { auth, workspace, insights } = vi.hoisted(() => ({
   auth: vi.fn<() => { token: string | null; isLoading: boolean; isAuthorized: boolean }>(),
   workspace: vi.fn(),
+  insights: vi.fn(),
 }));
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({ default: auth }));
 vi.mock("@/components/lens/EmbeddedLens", () => ({
@@ -14,15 +16,33 @@ vi.mock("@/components/lens/EmbeddedLens", () => ({
     return <div>Lens workspace</div>;
   },
 }));
+vi.mock("./_components/spendInsightsApi", () => ({
+  useSpendInsights: insights,
+  useTeamPeople: () => ({ data: [], isLoading: false, isError: false }),
+}));
 
 const session = (claims: Record<string, unknown> = {}) =>
   `header.${btoa(JSON.stringify({ key: "dashboard-key", auth_header_name: "X-Gateway-Key", ...claims }))}.signature`;
+
+const DATA = {
+  total_spend: 1000,
+  labeled_spend: 1000,
+  total_tokens: 1_000_000,
+  sessions: 10,
+  by_task: [{ task: "code_review", spend: 1000 }],
+  by_team: [],
+  by_month: [],
+  optimize: [],
+};
+
+const TRACES = { searchParams: "?section=traces" };
 
 describe("Lens route", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     setGlobalLitellmHeaderName("Authorization");
     auth.mockReturnValue({ token: session(), isLoading: false, isAuthorized: true });
+    insights.mockReturnValue({ data: DATA, isLoading: false, isError: false });
   });
 
   it.each([
@@ -30,26 +50,48 @@ describe("Lens route", () => {
     { token: null, isLoading: false, isAuthorized: false },
   ])("does not mount Lens until the dashboard session is loaded and authorized %j", (state) => {
     auth.mockReturnValue(state);
-    render(<LensPage />);
+    renderWithProviders(<LensPage />, TRACES);
     expect(screen.queryByText("Lens workspace")).not.toBeInTheDocument();
+    expect(screen.queryByText("Lens Spend Insights")).not.toBeInTheDocument();
     expect(workspace).not.toHaveBeenCalled();
+  });
+
+  it("opens on Spend Insights and switches to Traces through the URL", async () => {
+    const onUrlUpdate = vi.fn();
+    renderWithProviders(<LensPage />, { onUrlUpdate });
+    expect(screen.getByText("1 · Where is my AI spend going?")).toBeVisible();
+    expect(workspace).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("radio", { name: "Traces" }));
+    expect(screen.getByText("Lens workspace")).toBeVisible();
+    await waitFor(() => expect(onUrlUpdate.mock.lastCall?.[0].searchParams.toString()).toBe("section=traces"));
+  });
+
+  it("keeps Lens workspace deep links on Traces", () => {
+    renderWithProviders(<LensPage />, { searchParams: "?tab=traces&team_id=team-1" });
+    expect(screen.getByText("Lens workspace")).toBeVisible();
   });
 
   it("uses the authorized token key and custom header while the global header is still Authorization", () => {
     expect(getGlobalLitellmHeaderName()).toBe("Authorization");
-    render(<LensPage />);
+    renderWithProviders(<LensPage />, TRACES);
     expect(screen.getByText("Lens workspace")).toBeVisible();
-    expect(workspace).toHaveBeenCalledWith({ accessToken: "dashboard-key", headerName: "X-Gateway-Key" });
+    expect(workspace).toHaveBeenCalledWith(
+      expect.objectContaining({ accessToken: "dashboard-key", headerName: "X-Gateway-Key" }),
+    );
   });
 
   it("uses Authorization when the dashboard session has no custom header", () => {
-    auth.mockReturnValue({
-      token: session({ auth_header_name: undefined }),
-      isLoading: false,
-      isAuthorized: true,
-    });
-    render(<LensPage />);
-    expect(screen.getByText("Lens workspace")).toBeVisible();
-    expect(workspace).toHaveBeenCalledWith({ accessToken: "dashboard-key", headerName: "Authorization" });
+    auth.mockReturnValue({ token: session({ auth_header_name: undefined }), isLoading: false, isAuthorized: true });
+    renderWithProviders(<LensPage />, TRACES);
+    expect(workspace).toHaveBeenCalledWith(
+      expect.objectContaining({ accessToken: "dashboard-key", headerName: "Authorization" }),
+    );
+  });
+
+  it("shows a one-line notice when Spend Insights cannot load", () => {
+    insights.mockReturnValue({ data: undefined, isLoading: false, isError: true });
+    renderWithProviders(<LensPage />);
+    expect(screen.getByText(/Spend Insights is unavailable/)).toBeVisible();
   });
 });

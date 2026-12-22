@@ -9511,7 +9511,8 @@
         "costTracking": "Cost Tracking",
         "uiTheme": "UI Theme",
         "telemetry": "Telemetry",
-        "customers": "$t(customerPortal.entities.organizations)"
+        "customers": "$t(customerPortal.entities.organizations)",
+        "spendInsights": "Spend Insights"
       },
       "homeLink": "LiteLLM home"
     },
@@ -9682,6 +9683,11 @@
         "trigger": "Notifications",
         "triggerUnread": "Notifications, {{unread}} unread",
         "title": "Notifications"
+      },
+      "lensSpendInsights": {
+        "title": "Lens Spend Insights",
+        "description": "See where your AI spend goes by task and team, what it returns in merged PRs, and how to cut it.",
+        "link": "Open Spend Insights"
       }
     },
     "dashboardCommunityLinks": {
@@ -23057,6 +23063,68 @@
       "infrastructure": "One place, your infrastructure",
       "findProblems": "Find what needs fixing",
       "nextRun": "Insights for the next run"
+    }
+  },
+  "lensSpendInsights": {
+    "title": "Lens Spend Insights",
+    "window": "Last 6 months",
+    "views": {
+      "label": "Lens view",
+      "insights": "Spend Insights",
+      "traces": "Traces"
+    },
+    "unavailable": "Spend Insights is unavailable because the Lens service is not configured on this proxy",
+    "tracesUnconfigured": "Traces needs the Lens service, which is not configured on this proxy",
+    "spend": {
+      "title": "1 · Where is my AI spend going?",
+      "aiSpend": "AI spend",
+      "aiTokens": "AI tokens",
+      "costPerSession": "Cost per session",
+      "costPerMillionTokens": "Cost per 1M tokens",
+      "byTask": "Spend by task",
+      "empty": "No labeled spend in this range yet",
+      "summarySingle": "{{task}} drives all {{spend}} of labeled AI spend",
+      "summaryTopTwo": "{{first}} and {{second}} drive {{share}}% of {{spend}} in labeled AI spend",
+      "footer": "Labeled automatically from gateway traffic · prompts are never stored"
+    },
+    "teams": {
+      "title": "By team and person",
+      "subtitle": "Click a team to see its people",
+      "team": "Team",
+      "spend": "Spend",
+      "loadingPeople": "Loading people…",
+      "peopleError": "Could not load people",
+      "noPeople": "No people with labeled spend",
+      "cell": "{{task}}: {{spend}}"
+    },
+    "roi": {
+      "title": "2 · What is my ROI?",
+      "mergedPrs": "Merged PRs",
+      "costPerMergedPr": "Cost per merged PR",
+      "connectGithub": "Connect GitHub to see merged PRs"
+    },
+    "optimize": {
+      "title": "3 · How do I optimize it?",
+      "save": "Save ~{{amount}}/mo",
+      "routerSettings": "Open router settings",
+      "viewLogs": "View logs"
+    },
+    "teaser": {
+      "question": "What is this {{spend}} doing?",
+      "share": "{{share}}% {{task}}",
+      "open": "Open Lens Spend Insights ->"
+    },
+    "tasks": {
+      "feature": "Feature development",
+      "debugging": "Debugging",
+      "incident": "Incident response",
+      "code_review": "Code review",
+      "testing": "Testing",
+      "refactor": "Refactoring and migration",
+      "infra": "Infra and DevOps",
+      "research": "Research and Q&A",
+      "data": "Data and analytics",
+      "docs": "Docs and communication"
     }
   }
 }

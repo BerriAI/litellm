@@ -639,7 +639,7 @@ describe("Sidebar (leftnav)", () => {
 
       expect(screen.queryByText("Guardrails Monitor")).not.toBeInTheDocument();
       expect(screen.getByText("Usage")).toBeInTheDocument();
-      expect(screen.getByRole("link", { name: "Lens Beta" })).toHaveAttribute("href", "/ui/lens");
+      expect(screen.getByRole("link", { name: "Spend Insights Lens" })).toHaveAttribute("href", "/ui/lens");
       expect(screen.getByText("Cost Optimization")).toBeInTheDocument();
     });
 
@@ -664,7 +664,7 @@ describe("Sidebar (leftnav)", () => {
       mockUseAuthorized.mockReturnValue(authFor("internal"));
       try {
         renderWithProviders(<Sidebar {...defaultProps} />);
-        expect(screen.getByRole("link", { name: "Lens Beta" })).toBeVisible();
+        expect(screen.getByRole("link", { name: "Spend Insights Lens" })).toBeVisible();
         expect(screen.queryByRole("link", { name: "Lens Settings" })).not.toBeInTheDocument();
       } finally {
         lensService.connected = true;
@@ -873,13 +873,23 @@ describe("Sidebar (leftnav)", () => {
     expect(screen.getByRole("link", { name: "Home" })).not.toHaveAttribute("data-active");
   });
 
-  it.each(["/ui/lens", "/ui/lens/"])("shows only the workspace switcher, no gateway pages, at %s", (pathname) => {
-    navState.pathname = pathname;
+  it.each(["?section=traces", "?tab=traces"])(
+    "shows only the Lens workspace nav, no gateway pages, on Traces at %s",
+    (search) => {
+      navState.pathname = "/ui/lens/";
+      renderWithProviders(<Sidebar {...defaultProps} />, { searchParams: search });
+      expect(screen.getByRole("button", { name: "Switch workspace, current: Lens" })).toBeVisible();
+      expect(screen.queryByRole("link", { name: "Virtual Keys" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("link", { name: "Logs" })).not.toBeInTheDocument();
+      expect(screen.queryByText("AI Gateway")).not.toBeInTheDocument();
+    },
+  );
+
+  it("keeps the gateway nav with Spend Insights active on the Lens landing page", () => {
+    navState.pathname = "/ui/lens/";
     renderWithProviders(<Sidebar {...defaultProps} />);
-    expect(screen.getByRole("button", { name: "Switch workspace, current: Lens" })).toBeVisible();
-    expect(screen.queryByRole("link", { name: "Virtual Keys" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("link", { name: "Logs" })).not.toBeInTheDocument();
-    expect(screen.queryByText("AI Gateway")).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Spend Insights Lens" })).toHaveAttribute("data-active");
+    expect(screen.getByRole("link", { name: "Logs" })).toBeVisible();
   });
 
   it("expands the parent group of the current nested route and marks the child active", () => {
@@ -1010,9 +1020,9 @@ describe("getBreadcrumb", () => {
     expect(getBreadcrumb("/ui/router-settings")).toEqual({ section: "Settings", title: "Router Settings" });
   });
 
-  it("resolves the Lens settings page under Settings and the Lens page under Observability", () => {
+  it("resolves the Lens settings page under Settings and Spend Insights under Observability", () => {
     expect(getBreadcrumb("/ui/lens-settings")).toMatchObject({ title: "Lens Settings" });
-    expect(getBreadcrumb("/ui/lens")).toMatchObject({ title: "Lens" });
+    expect(getBreadcrumb("/ui/lens")).toMatchObject({ title: "Spend Insights" });
   });
 
   it("falls back to a prettified title with no section for unknown routes", () => {

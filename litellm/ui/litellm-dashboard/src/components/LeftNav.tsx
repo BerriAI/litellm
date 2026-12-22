@@ -97,6 +97,7 @@ import {
 } from "../utils/roles";
 import { useGrantedApps } from "@/app/(dashboard)/apps/_components/useGrantedApps";
 import { useLensService } from "@/components/lens/useLensService";
+import { useLensView } from "@/components/lens/lensView";
 import type { MenuVisibilityContext } from "@/components/menuVisibilityContext";
 
 export type { MenuVisibilityContext };
@@ -121,6 +122,7 @@ export interface MenuItem {
   route?: string;
   label: React.ReactNode;
   untranslatedLabel?: string;
+  badge?: React.ReactNode;
   roles?: string[];
   children?: MenuItem[];
   icon?: React.ReactNode;
@@ -385,12 +387,8 @@ const menuGroups: MenuGroup[] = [
       {
         key: "lens",
         page: "lens",
-        label: (
-          <span className="flex items-center gap-2">
-            {productNames.lens} <BetaBadge />
-          </span>
-        ),
-        untranslatedLabel: productNames.lens,
+        label: "shell.nav.items.spendInsights",
+        badge: <BetaBadge label={productNames.lens} />,
         icon: <Aperture {...ICON} />,
       },
       {
@@ -649,7 +647,8 @@ const Sidebar_: React.FC<SidebarProps> = ({
           [...menuGroups, ...customerPortalGroups, controlPlaneMenuGroup],
           controlPlane ? [] : [HOME_ROUTE],
         );
-  const inLensWorkspace = currentRoute === LENS_ROUTE;
+  const [lensView] = useLensView();
+  const inLensWorkspace = currentRoute === LENS_ROUTE && lensView === "traces";
 
   const [openGroups, setOpenGroups] = useState<Set<string>>(() => groupsOpenFor(currentRoute));
 
@@ -727,6 +726,12 @@ const Sidebar_: React.FC<SidebarProps> = ({
     <>
       {item.icon}
       <span className="flex-1 truncate group-data-[collapsible=icon]:hidden">{labelOf(item)}</span>
+      {item.badge && (
+        <>
+          {" "}
+          <span className="group-data-[collapsible=icon]:hidden">{item.badge}</span>
+        </>
+      )}
       {item.external_url && (
         <ExternalLink className="size-3.5 shrink-0 opacity-70 group-data-[collapsible=icon]:hidden" />
       )}
