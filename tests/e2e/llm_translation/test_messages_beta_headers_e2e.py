@@ -27,9 +27,7 @@ _VERTEX_PER_MODEL_BETAS: Final = frozenset({"computer-use-2025-01-24", "computer
 _NO_PER_MODEL_BETAS: Final[frozenset[str]] = frozenset()
 # A live Anthropic probe on 2026-12-22: mcp-client-2026-11-21 is refused next to any older mcp-client beta
 _NEWEST_MCP_CLIENT_BETA: Final = frozenset({"mcp-client-2026-11-21"})
-_OLDER_MCP_CLIENT_BETAS: Final = frozenset(
-    {"mcp-client-2025-04-04", "mcp-client-2025-11-20", "mcp-client-2026-09-15"}
-)
+_OLDER_MCP_CLIENT_BETAS: Final = frozenset({"mcp-client-2025-04-04", "mcp-client-2025-11-20", "mcp-client-2026-09-15"})
 
 
 def _mapped_beta_headers(provider: str, left_out: frozenset[str]) -> str:
