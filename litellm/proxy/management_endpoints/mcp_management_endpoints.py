@@ -33,6 +33,7 @@ from typing import (
     Protocol,
     cast,  # noqa: TID251  # validated JSON values need explicit narrowing
 )
+from urllib.parse import urlparse
 
 from fastapi import (
     APIRouter,
@@ -3565,7 +3566,12 @@ if MCP_AVAILABLE:
         mode: Final = server.get("deployment_mode")
         if isinstance(mode, str) and mode:
             return mode
-        return "self_hosted" if server.get("transport") == "stdio" else "remote"
+        if server.get("transport") == "stdio":
+            return "self_hosted"
+        url: Final = server.get("url")
+        if isinstance(url, str) and urlparse(url).hostname in {"localhost", "127.0.0.1", "::1"}:
+            return "self_hosted"
+        return "remote"
 
     @router.get(
         "/discover",
