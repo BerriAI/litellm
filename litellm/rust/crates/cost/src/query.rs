@@ -107,6 +107,8 @@ pub enum Provider {
     VertexAi,
     #[strum(serialize = "azure_ai")]
     AzureAi,
+    #[strum(serialize = "deepseek")]
+    Deepseek,
     #[strum(serialize = "minimax")]
     Minimax,
     #[strum(serialize = "tencent")]
@@ -437,6 +439,7 @@ mod tests {
     #[case::bedrock("bedrock", Provider::Bedrock)]
     #[case::vertex("vertex_ai", Provider::VertexAi)]
     #[case::azure_ai("azure_ai", Provider::AzureAi)]
+    #[case::deepseek("deepseek", Provider::Deepseek)]
     #[case::minimax("minimax", Provider::Minimax)]
     #[case::tencent("tencent", Provider::Tencent)]
     #[case::bedrock_mantle("bedrock_mantle", Provider::BedrockMantle)]
