@@ -16,18 +16,14 @@ pub(crate) const UNKNOWN_MODEL: &str = "unknown-model";
 const IP_ADDRESS_CHARACTERS: &str = "0123456789abcdefABCDEF.:";
 const MAX_IP_ADDRESS_LENGTH: usize = 45;
 
-static PROMPT_LEAK_KEY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?:['"](?:input|messages|prompt)['"]\s*:\s*|\b(?:input_value)\s*=\s*)"#)
-        .expect("prompt leak pattern compiles")
-});
-static PROVIDER_ERROR_PROMPT_KEY: LazyLock<Regex> = LazyLock::new(|| {
+static PROMPT_KEY: LazyLock<Regex> = LazyLock::new(|| {
     let mut keys = PROMPT_BEARING_PROVIDER_ERROR_KEYS.to_vec();
     keys.sort_unstable();
+    let keys = keys.join("|");
     Regex::new(&format!(
-        r#"(?i)(?:['"](?:{})['"]\s*:\s*|\b(?:input_value)\s*=\s*)"#,
-        keys.join("|")
+        r#"\\["'](?i:{keys})\\["']\s*:\s*|["'](?i:{keys})["']\s*:\s*|\b(?i:input_value)\s*=\s*"#
     ))
-    .expect("provider error prompt key pattern compiles")
+    .expect("prompt key pattern compiles")
 });
 static TRUNCATION_MARKER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
@@ -50,100 +46,113 @@ static IPV6_ADDRESS_CANDIDATE: LazyLock<FancyRegex> = LazyLock::new(|| {
     .expect("ipv6 pattern compiles")
 });
 
-fn char_at(text: &str, at: usize) -> Option<char> {
-    text.get(at..).and_then(|rest| rest.chars().next())
+const QUOTES: &[u8] = b"\"'";
+
+struct PromptValue {
+    end: Option<usize>,
+    escaped_quote: Option<u8>,
 }
 
-fn after_char(text: &str, at: usize) -> usize {
-    at + char_at(text, at).map_or(1, char::len_utf8)
-}
-
-fn scan_quoted_string_end(text: &str, start: usize, quote: char) -> Option<usize> {
-    let mut index = after_char(text, start);
-    while index < text.len() {
-        let current = char_at(text, index)?;
-        if current == '\\' {
-            index = after_char(text, after_char(text, index));
-            continue;
-        }
-        if current == quote {
-            return Some(after_char(text, index));
-        }
-        index = after_char(text, index);
+fn string_end(text: &[u8], from: usize, quote: u8) -> Option<usize> {
+    let mut index = from;
+    while let Some(&byte) = text.get(index) {
+        index = match byte {
+            b'\\' => index + 2,
+            _ if byte == quote => return Some(index + 1),
+            _ => index + 1,
+        };
     }
     None
 }
 
-fn scan_balanced_value_end(text: &str, start: usize) -> Option<usize> {
-    let first = char_at(text, start)?;
-    let close = match first {
-        '\'' | '"' => return scan_quoted_string_end(text, start, first),
-        '[' => ']',
-        '{' => '}',
-        _ => return None,
-    };
+fn escaped_string_end(text: &[u8], from: usize, quote: u8) -> Option<usize> {
+    let mut index = from;
+    while let Some(&byte) = text.get(index) {
+        index = match (byte, text.get(index + 1), text.get(index + 2)) {
+            _ if byte == quote => return None,
+            (b'\\', Some(&next), _) if next == quote => return Some(index + 2),
+            (b'\\', Some(b'\\'), Some(b'\\')) if index + 3 < text.len() => index + 4,
+            (b'\\', Some(b'\\'), Some(&after)) if after != quote && after != b'\\' => index + 3,
+            (b'\\', Some(b'\\') | None, _) => return None,
+            (b'\\', Some(_), _) => index + 2,
+            _ => index + 1,
+        };
+    }
+    None
+}
+
+fn bracket_end(text: &[u8], start: usize, opening: u8, escaped_quote: Option<u8>) -> Option<usize> {
+    let closing = if opening == b'[' { b']' } else { b'}' };
     let mut depth = 0usize;
     let mut index = start;
-    while index < text.len() {
-        let current = char_at(text, index)?;
-        if current == '\'' || current == '"' {
-            index = scan_quoted_string_end(text, index, current)?;
-            continue;
-        }
-        if current == first {
-            depth += 1;
-        } else if current == close {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                return Some(after_char(text, index));
+    while let Some(&byte) = text.get(index) {
+        index = match (byte, escaped_quote) {
+            _ if byte == opening => {
+                depth += 1;
+                index + 1
             }
-        }
-        index = after_char(text, index);
+            _ if byte == closing && depth > 1 => {
+                depth -= 1;
+                index + 1
+            }
+            _ if byte == closing => return Some(index + 1),
+            (b'"' | b'\'', None) => string_end(text, index + 1, byte)?,
+            (_, Some(quote)) if byte == quote => return None,
+            (b'\\', Some(quote)) if text.get(index + 1)? == &quote => {
+                escaped_string_end(text, index + 2, quote)?
+            }
+            (b'\\', Some(_)) => index + 2,
+            _ => index + 1,
+        };
     }
     None
 }
 
+fn prompt_value(text: &[u8], key_start: usize, start: usize) -> Option<PromptValue> {
+    let key_quote = (text[key_start] == b'\\').then(|| text[key_start + 1]);
+    match (text.get(start), text.get(start + 1)) {
+        (Some(b'\\'), Some(&quote)) if QUOTES.contains(&quote) => Some(PromptValue {
+            end: escaped_string_end(text, start + 2, quote),
+            escaped_quote: Some(quote),
+        }),
+        (Some(&opening @ (b'[' | b'{')), _) => Some(PromptValue {
+            end: bracket_end(text, start, opening, key_quote),
+            escaped_quote: key_quote,
+        }),
+        (Some(&quote), _) if QUOTES.contains(&quote) && key_quote.is_none() => Some(PromptValue {
+            end: string_end(text, start + 1, quote),
+            escaped_quote: None,
+        }),
+        _ => None,
+    }
+}
+
+fn redaction(escaped_quote: Option<u8>) -> String {
+    match escaped_quote.map(char::from) {
+        Some(quote) => format!("\\{quote}{REDACTED}\\{quote}"),
+        None => format!("\"{REDACTED}\""),
+    }
+}
+
+/// `redact_prompt_leaks_in_error_string(text)`: error text, or a string inside a provider error's
+/// fields such as a raw upstream body, with the value after every prompt-bearing key (any case,
+/// quoted or backslash-escaped) and after `input_value=` redacted in place.
 pub(crate) fn redact_prompt_leaks_in_error_string(text: &str) -> String {
-    redact_values_after_keys(text, &PROMPT_LEAK_KEY)
-}
-
-/// `redact_prompt_keys_in_provider_error_text(text)`: a string inside a provider error's fields,
-/// such as a raw upstream body, with the value after every prompt-bearing key redacted in place.
-pub(crate) fn redact_prompt_keys_in_provider_error_text(text: &str) -> String {
-    redact_values_after_keys(text, &PROVIDER_ERROR_PROMPT_KEY)
-}
-
-fn redact_values_after_keys(text: &str, key_pattern: &Regex) -> String {
-    if text.is_empty() {
-        return String::new();
-    }
-    let redaction = format!("\"{REDACTED}\"");
-    let mut out = String::new();
+    let mut out = String::with_capacity(text.len());
     let mut position = 0;
-    while position < text.len() {
-        let Some(found) = key_pattern.find_at(text, position) else {
-            out.push_str(&text[position..]);
-            break;
+    while let Some(key) = PROMPT_KEY.find_at(text, position) {
+        out.push_str(&text[position..key.end()]);
+        let Some(value) = prompt_value(text.as_bytes(), key.start(), key.end()) else {
+            position = key.end();
+            continue;
         };
-        out.push_str(&text[position..found.end()]);
-        let value_start = found.end();
-        if value_start >= text.len() {
-            break;
-        }
-        match char_at(text, value_start) {
-            Some('[' | '{' | '\'' | '"') => match scan_balanced_value_end(text, value_start) {
-                Some(value_end) => {
-                    out.push_str(&redaction);
-                    position = value_end;
-                }
-                None => {
-                    out.push_str(&redaction);
-                    break;
-                }
-            },
-            _ => position = value_start,
-        }
+        out.push_str(&redaction(value.escaped_quote));
+        let Some(end) = value.end else {
+            return out;
+        };
+        position = end;
     }
+    out.push_str(&text[position..]);
     out
 }
 
@@ -352,6 +361,27 @@ mod tests {
             Value::List(items) => items.iter().map(|item| text(item).to_owned()).collect(),
             other => panic!("{other:?} is not a list"),
         }
+    }
+
+    #[rstest]
+    #[case::every_prompt_key_in_any_case(
+        r#"Error code: 400 - {"Input": "a", "CONTENTS": [{"parts": ["b"]}], 'system': 'c', "Flagged_Input": "d", "model": "m"}"#,
+        r#"Error code: 400 - {"Input": "REDACTED_BY_LITELM", "CONTENTS": "REDACTED_BY_LITELM", 'system': "REDACTED_BY_LITELM", "Flagged_Input": "REDACTED_BY_LITELM", "model": "m"}"#
+    )]
+    #[case::enum_values_named_like_keys(
+        "Input should be <Roles.system: 'system'>, <Roles.user: 'user'> or <Roles.assistant: 'assistant'>",
+        "Input should be <Roles.system: 'system'>, <Roles.user: 'user'> or <Roles.assistant: 'assistant'>"
+    )]
+    #[case::escaped_json_body_inside_error_text(
+        r#"{"error": "upstream said {\"input\": \"secret\", \"messages\": [{\"content\": \"a ] \\\" {\"}], \'system\': \'s\', \"model\": \"m\"}"}"#,
+        r#"{"error": "upstream said {\"input\": \"REDACTED_BY_LITELM\", \"messages\": \"REDACTED_BY_LITELM\", \'system\': \'REDACTED_BY_LITELM\', \"model\": \"m\"}"}"#
+    )]
+    #[case::input_value_in_any_case(
+        "1 validation error, INPUT_VALUE='secret', xinput_value='kept'",
+        "1 validation error, INPUT_VALUE=\"REDACTED_BY_LITELM\", xinput_value='kept'"
+    )]
+    fn redacts_the_value_after_every_prompt_key(#[case] text: &str, #[case] redacted: &str) {
+        assert_eq!(redact_prompt_leaks_in_error_string(text), redacted);
     }
 
     // Each file holds the calls `scripts/record_goldens.py` recorded from the Python helper

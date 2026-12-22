@@ -1,6 +1,8 @@
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
+from itertools import product
 from types import MappingProxyType
 from typing import Final
 
@@ -22,157 +24,130 @@ PROMPT_BEARING_PROVIDER_ERROR_KEYS: Final = frozenset(
 )
 
 
-# Quoted-key form: ``"input"`` / ``'messages'`` / ``"prompt"`` followed by
-# ``:``. Covers JSON bodies and Python dict-reprs in provider error strings.
-# ``prompt`` is included for ``/v1/completions``-style payloads where the user
-# input lives under a top-level ``prompt`` key rather than ``messages``.
-_ERROR_MESSAGE_PROMPT_LEAK_KEYS: Final = ("input", "messages", "prompt")
+_PROMPT_KEYS: Final = "|".join(sorted(PROMPT_BEARING_PROVIDER_ERROR_KEYS))
+_PROMPT_KEY: Final = re.compile(
+    r"\\[\"'](?i:" + _PROMPT_KEYS + r")\\[\"']\s*:\s*"
+    r"|\"(?i:" + _PROMPT_KEYS + r")[\"']\s*:\s*"
+    r"|'(?i:" + _PROMPT_KEYS + r")[\"']\s*:\s*"
+    r"|i(?<!\wi)(?i:nput_value)\s*=\s*"
+    r"|I(?<!\wI)(?i:nput_value)\s*=\s*"
+)
+_QUOTES: Final = ('"', "'")
+_CLOSING_BRACKETS: Final = MappingProxyType({"[": "]", "{": "}"})
 
 
-# Assignment-style keys: Pydantic v2 validation errors render the offending
-# value as ``input_value=<repr>`` inside ``[type=..., input_value=...,
-# input_type=...]``. The same prompt body that would appear under an
-# ``"input"`` JSON key is echoed here as a Python repr, so we redact it
-# under the same store_prompts_in_spend_logs gate.
-_ERROR_MESSAGE_ASSIGN_LEAK_KEYS: Final = ("input_value",)
+def _string_body(quote: str) -> str:
+    return "[^" + quote + r"\\]*(?:\\.[^" + quote + r"\\]*)*"
 
 
-_SENSITIVE_KEY_START_PATTERN: Final = re.compile(
-    r"(?:"
-    r"['\"](?:" + "|".join(_ERROR_MESSAGE_PROMPT_LEAK_KEYS) + r")['\"]\s*:\s*"
-    r"|"
-    r"\b(?:" + "|".join(_ERROR_MESSAGE_ASSIGN_LEAK_KEYS) + r")\s*=\s*"
-    r")"
+def _backslashed(quote: str) -> str:
+    return r"\\" + quote
+
+
+def _escaped_string_body(quote: str) -> str:
+    plain: Final = "[^" + quote + r"\\]"
+    return plain + "*(?:(?:" + r"\\" + plain + r"|\\\\(?:\\.|" + plain + "))" + plain + "*)*"
+
+
+def _bracket_skip(opening: str, escaped_quote: str) -> re.Pattern[str]:
+    brackets: Final = re.escape(opening + _CLOSING_BRACKETS[opening])
+    plain: Final = "[^" + brackets + (_backslashed(escaped_quote) if escaped_quote else "\"'") + "]*"
+    escaped_string: Final = (
+        _backslashed(escaped_quote) + _escaped_string_body(escaped_quote) + _backslashed(escaped_quote)
+    )
+    strings: Final = (
+        escaped_string + r"|\\[^" + escaped_quote + "]"
+        if escaped_quote
+        else "|".join(quote + _string_body(quote) + quote for quote in _QUOTES)
+    )
+    return re.compile(plain + "(?:(?:" + strings + ")" + plain + ")*", re.DOTALL)
+
+
+_STRING_END: Final = MappingProxyType({quote: re.compile(_string_body(quote) + quote, re.DOTALL) for quote in _QUOTES})
+_ESCAPED_STRING_END: Final = MappingProxyType(
+    {quote: re.compile(_escaped_string_body(quote) + _backslashed(quote), re.DOTALL) for quote in _QUOTES}
+)
+_BRACKET_SKIP: Final = MappingProxyType(
+    {
+        (opening, escaped_quote): _bracket_skip(opening, escaped_quote)
+        for opening, escaped_quote in product(_CLOSING_BRACKETS, ("", *_QUOTES))
+    }
 )
 
 
-def _scan_quoted_string_end(text: str, start: int, quote: str) -> int:
-    """
-    Given ``text[start] == quote`` (``'`` or ``"``), return the index just
-    past the matching close quote, honoring backslash escapes. Returns
-    ``-1`` if unterminated.
-    """
-    n: Final = len(text)
-    i = start + 1
-    while i < n:
-        c = text[i]
-        if c == "\\":
-            i += 2
-            continue
-        if c == quote:
-            return i + 1
-        i += 1
-    return -1
-
-
-def _scan_balanced_value_end(text: str, start: int) -> int:
-    """
-    Given ``text[start]`` is ``[``, ``{``, ``'`` or ``"``, return the index
-    just past the matching close, accounting for nested brackets and
-    quoted strings (with escape sequences). Returns ``-1`` if the
-    structure is unterminated.
-
-    Implemented iteratively (no self-recursion): the bracket scanner
-    inlines a quote-skip helper rather than re-entering itself, since
-    JSON-style values cannot contain another bracket *as a first char*
-    inside a quoted string — only the quote-skip case can occur.
-    """
-    n: Final = len(text)
-    first: Final = text[start]
-    if first in ("'", '"'):
-        return _scan_quoted_string_end(text, start, first)
-    close: Final = "]" if first == "[" else "}"
-    depth = 0
-    i = start
-    while i < n:
-        c = text[i]
-        if c in ("'", '"'):
-            end = _scan_quoted_string_end(text, i, c)
-            if end == -1:
-                return -1
-            i = end
-            continue
-        if c == first:
-            depth += 1
-        elif c == close:
-            depth -= 1
-            if depth == 0:
-                return i + 1
-        i += 1
-    return -1
-
-
-_PROVIDER_ERROR_PROMPT_KEY_PATTERN: Final = re.compile(
-    r"(?:"
-    r"['\"](?:" + "|".join(sorted(PROMPT_BEARING_PROVIDER_ERROR_KEYS)) + r")['\"]\s*:\s*"
-    r"|"
-    r"\b(?:" + "|".join(_ERROR_MESSAGE_ASSIGN_LEAK_KEYS) + r")\s*=\s*"
-    r")",
-    re.IGNORECASE,
-)
+@dataclass(frozen=True, slots=True)
+class _PromptValue:
+    end: int
+    escaped_quote: str
 
 
 def redact_prompt_leaks_in_error_string(text: str, marker: str = REDACTED_BY_LITELM_STRING) -> str:
     """
-    Strip echoed request input from provider error strings.
+    Strip echoed request input from provider error strings and from the strings inside a provider error's fields.
 
-    Provider validation errors (e.g. OpenAI ``RateLimitError`` carrying 178
-    pydantic validation errors, each with its own ``'input': [...]`` field)
-    embed the full request body in their message. When prompts must not be
-    stored in spend logs, that echo is a back-door leak.
-
-    Two leak shapes are handled:
-
-    - Quoted-key form — ``"<key>": <value>`` where ``key`` is ``input``,
-      ``messages`` or ``prompt`` (covers JSON bodies, Python dict-reprs,
-      and ``/v1/completions`` payloads).
-    - Assignment form — ``input_value=<value>`` from Pydantic v2 validation
-      errors, which render the offending value as a Python repr inside
-      ``[type=..., input_value=..., input_type=...]``.
-
-    The value scan understands nested ``[]`` / ``{}`` and quoted strings,
-    so multi-modal payloads (``'messages': [{'content': [{...}]}]``) and
-    user text containing brackets (``"secret[123"``) are handled correctly.
+    The value after every quoted prompt-bearing key (``"input": ...``, ``'Messages': [...]``, any case) and after
+    Pydantic's ``input_value=`` is replaced in place. A key written with backslash-escaped quotes (a JSON body
+    embedded in a JSON string) gets a replacement escaped the same way, so the surrounding text stays valid.
     """
-    return _redact_values_after_keys(text, _SENSITIVE_KEY_START_PATTERN, marker)
-
-
-def redact_prompt_keys_in_provider_error_text(text: str, marker: str = REDACTED_BY_LITELM_STRING) -> str:
-    return _redact_values_after_keys(text, _PROVIDER_ERROR_PROMPT_KEY_PATTERN, marker)
-
-
-def _redact_values_after_keys(text: str, key_pattern: re.Pattern[str], marker: str) -> str:
     if not text:
         return text
-    redaction: Final = f'"{marker}"'
-    out: Final[list[str]] = []
-    n: Final = len(text)
-    pos = 0
-    while pos < n:
-        m = key_pattern.search(text, pos)
-        if not m:
-            out.append(text[pos:])
-            break
-        out.append(text[pos : m.end()])
-        v_start = m.end()
-        if v_start >= n:
-            break
-        first = text[v_start]
-        if first in ("[", "{", "'", '"'):
-            v_end = _scan_balanced_value_end(text, v_start)
-            if v_end == -1:
-                # Unterminated value — redact through the rest of the string
-                # so a malformed leak can't slip past.
-                out.append(redaction)
-                pos = n
-                break
-            out.append(redaction)
-            pos = v_end
+    return "".join(_pieces_with_prompt_values_redacted(text, marker))
+
+
+def _pieces_with_prompt_values_redacted(text: str, marker: str) -> Iterator[str]:
+    position = 0  # rebind-ok: scan cursor that moves past each key and redacted value
+    while (key := _PROMPT_KEY.search(text, position)) is not None:
+        value = _prompt_value(text, key)
+        yield text[position : key.end()]
+        if value is not None:
+            yield _redaction(marker, value.escaped_quote)
+        position = key.end() if value is None else value.end
+    yield text[position:]
+
+
+def _redaction(marker: str, escaped_quote: str) -> str:
+    if escaped_quote:
+        return f"\\{escaped_quote}{marker}\\{escaped_quote}"
+    return f'"{marker}"'
+
+
+def _prompt_value(text: str, key: re.Match[str]) -> _PromptValue | None:
+    start: Final = key.end()
+    first: Final = text[start : start + 1]
+    escaped_value_quote: Final = text[start + 1 : start + 2] if first == "\\" else ""
+    key_quote: Final = text[key.start() + 1] if text[key.start()] == "\\" else ""
+    if escaped_value_quote in _QUOTES:
+        string_end: Final = _ESCAPED_STRING_END[escaped_value_quote].match(text, start + 2)
+        return _PromptValue(len(text) if string_end is None else string_end.end(), escaped_value_quote)
+    if first in _CLOSING_BRACKETS:
+        bracket_end: Final = _bracket_value_end(text, start, first, _BRACKET_SKIP[first, key_quote])
+        return _PromptValue(len(text) if bracket_end is None else bracket_end, key_quote)
+    if first in _QUOTES and not key_quote:
+        quoted_end: Final = _STRING_END[first].match(text, start + 1)
+        return _PromptValue(len(text) if quoted_end is None else quoted_end.end(), "")
+    return None
+
+
+def _bracket_value_end(text: str, start: int, opening: str, skip: re.Pattern[str]) -> int | None:
+    closing: Final = _CLOSING_BRACKETS[opening]
+    depth = 0  # rebind-ok: nesting depth of the bracket being matched
+    position = start  # rebind-ok: scan cursor that jumps from one bracket to the next
+    while (stop := _skipped_to(text, position, skip)) < len(text):
+        if text[stop] == opening:
+            depth += 1
+        elif text[stop] == closing and depth > 1:
+            depth -= 1
+        elif text[stop] == closing:
+            return stop + 1
         else:
-            # Unquoted scalar (number, null, bare identifier) — not a leak
-            # carrier, leave intact and resume after the key match.
-            pos = v_start
-    return "".join(out)
+            return None
+        position = stop + 1
+    return None
+
+
+def _skipped_to(text: str, position: int, skip: re.Pattern[str]) -> int:
+    skipped: Final = skip.match(text, position)
+    return position if skipped is None else skipped.end()
 
 
 def _validated_error_dict(value: object) -> dict[str, object] | None:  # mutable-ok: validated dict copy
@@ -243,7 +218,7 @@ def redact_prompt_fields_from_provider_error(
                     target[key] = child_list
                     stack.append((_OBJECT_LIST.validate_python(item), child_list))
                 elif isinstance(item, str):
-                    target[key] = redact_prompt_keys_in_provider_error_text(item, marker)
+                    target[key] = redact_prompt_leaks_in_error_string(item, marker)
                 else:
                     target[key] = item
         elif isinstance(current, list) and isinstance(target, list):
@@ -257,7 +232,7 @@ def redact_prompt_fields_from_provider_error(
                     target.append(child_list_item)
                     stack.append((_OBJECT_LIST.validate_python(item), child_list_item))
                 elif isinstance(item, str):
-                    target.append(redact_prompt_keys_in_provider_error_text(item, marker))
+                    target.append(redact_prompt_leaks_in_error_string(item, marker))
                 else:
                     target.append(item)
     return root

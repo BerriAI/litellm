@@ -61,10 +61,7 @@ from litellm.litellm_core_utils.litellm_logging import (
     request_model_access_groups_from_litellm_params,
 )
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
-from litellm.litellm_core_utils.provider_error_fields import (
-    PROMPT_BEARING_PROVIDER_ERROR_KEYS,
-    redact_prompt_keys_in_provider_error_text,
-)
+from litellm.litellm_core_utils.provider_error_fields import PROMPT_BEARING_PROVIDER_ERROR_KEYS
 from litellm.litellm_core_utils.provider_error_fields import (
     redact_prompt_leaks_in_error_string as _redact_prompt_leaks_in_error_string,
 )
@@ -1192,7 +1189,7 @@ def sanitize_error_information_for_spend_logs(
     - Always: cap ``error_message`` and ``traceback`` with the existing
       ``MAX_STRING_LENGTH_PROMPT_IN_DB`` DB-storage safeguard.
     - When ``store_prompts_in_spend_logs`` is False: additionally redact
-      ``'input'`` / ``'messages'`` / ``'prompt'`` values *and* Pydantic v2
+      the value after every quoted prompt-bearing key *and* Pydantic v2
       ``input_value=...`` assignments inside both ``error_message`` and
       ``traceback`` so prompts cannot leak through either field.
 
@@ -1218,7 +1215,7 @@ def sanitize_error_information_for_spend_logs(
         if isinstance(provider_fields, Mapping):
             sanitized["provider_specific_fields"] = _map_nested_error_strings(
                 _OBJECT_MAPPING.validate_python(provider_fields),
-                redact_prompt_keys_in_provider_error_text,
+                _redact_prompt_leaks_in_error_string,
                 redacted_keys=PROMPT_BEARING_PROVIDER_ERROR_KEYS,
             )
 

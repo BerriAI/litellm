@@ -106,6 +106,10 @@ def opted_out_of_message_logging(custom_logger: CustomLogger) -> bool:
     return hasattr(custom_logger, "message_logging") and custom_logger.message_logging is not True
 
 
+def redacts_message_logging_for(custom_logger: CustomLogger, model_call_details: Mapping[str, object]) -> bool:
+    return opted_out_of_message_logging(custom_logger) or should_redact_message_logging(dict(model_call_details))
+
+
 def redacted_model_call_details_for_custom_logger(
     model_call_details: dict[str, object], custom_logger: CustomLogger
 ) -> dict[str, object]:

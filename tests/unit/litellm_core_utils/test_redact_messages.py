@@ -4788,6 +4788,38 @@ def test_redaction_handles_a_provider_error_cut_off_inside_the_echoed_prompt(ech
     }
 
 
+def test_redact_standard_logging_payload_redacts_every_prompt_key_and_escaped_keys_in_error_text() -> None:
+    upstream_body: Final = json.dumps({"Input": "secret prompt", "contents": ["secret prompt"], "model": "m"})
+    echoed: Final = (
+        "Input should be <Roles.system: 'system'> - "
+        f"{{'system': 'secret prompt', \"flagged_input\": \"secret prompt\", 'body': {json.dumps(upstream_body)}}}"
+    )
+    kept_body: Final = json.dumps({"Input": REDACTED_BY_LITELLM, "contents": REDACTED_BY_LITELLM, "model": "m"})
+    kept: Final = (
+        "Input should be <Roles.system: 'system'> - "
+        f"{{'system': \"{REDACTED_BY_LITELLM}\", \"flagged_input\": \"{REDACTED_BY_LITELLM}\", "
+        f"'body': {json.dumps(kept_body)}}}"
+    )
+    payload: Final[dict[str, object]] = {
+        "error_str": echoed,
+        "error_information": {
+            "error_message": echoed,
+            "traceback": f"Traceback (most recent call last):\nBadRequestError: {echoed}",
+            "provider_specific_fields": {"raw": json.dumps({"error": upstream_body})},
+        },
+    }
+
+    redacted: Final = redacted_standard_logging_payload(payload)
+
+    assert "secret prompt" not in json.dumps(redacted)
+    assert redacted["error_str"] == kept
+    assert redacted["error_information"] == {
+        "error_message": kept,
+        "traceback": f"Traceback (most recent call last):\nBadRequestError: {kept}",
+        "provider_specific_fields": {"raw": json.dumps({"error": kept_body})},
+    }
+
+
 def _failure_payload_with_provider_fields(provider_fields: dict[str, object]) -> dict[str, object]:
     return {
         "messages": [{"role": "user", "content": "secret prompt"}],

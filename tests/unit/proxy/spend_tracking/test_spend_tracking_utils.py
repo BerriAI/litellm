@@ -4957,6 +4957,81 @@ def test_redact_prompt_leaks_combined_quoted_key_and_pydantic_assignment():
     assert redacted.count(REDACTED_BY_LITELM_STRING) >= 2
 
 
+@pytest.mark.parametrize(
+    ("error_text", "redacted"),
+    [
+        (
+            'Error code: 400 - {"Input": "a", "CONTENTS": [{"parts": ["b"]}], \'system\': \'c\', "Flagged_Input": "d", "model": "m"}',
+            'Error code: 400 - {"Input": "REDACTED_BY_LITELM", "CONTENTS": "REDACTED_BY_LITELM", '
+            '\'system\': "REDACTED_BY_LITELM", "Flagged_Input": "REDACTED_BY_LITELM", "model": "m"}',
+        ),
+        (
+            "Input should be <Roles.system: 'system'>, <Roles.user: 'user'> or <Roles.assistant: 'assistant'>",
+            "Input should be <Roles.system: 'system'>, <Roles.user: 'user'> or <Roles.assistant: 'assistant'>",
+        ),
+        (
+            r'{"error": "upstream said {\"input\": \"secret\", \"messages\": [{\"content\": \"a ] \\\" {\"}], '
+            r"\'system\': \'s\', \"model\": \"m\"}" + '"}',
+            r'{"error": "upstream said {\"input\": \"REDACTED_BY_LITELM\", \"messages\": \"REDACTED_BY_LITELM\", '
+            r"\'system\': \'REDACTED_BY_LITELM\', \"model\": \"m\"}" + '"}',
+        ),
+        (
+            "1 validation error, INPUT_VALUE='secret', xinput_value='kept'",
+            "1 validation error, INPUT_VALUE=\"REDACTED_BY_LITELM\", xinput_value='kept'",
+        ),
+    ],
+    ids=["every_prompt_key_in_any_case", "enum_values_named_like_keys", "escaped_json_body", "input_value_in_any_case"],
+)
+def test_redact_prompt_leaks_redacts_the_value_after_every_prompt_key(error_text: str, redacted: str) -> None:
+    assert _redact_prompt_leaks_in_error_string(error_text) == redacted
+
+
+def test_redact_prompt_leaks_keeps_an_escaped_json_body_valid() -> None:
+    upstream_body: Final = json.dumps(
+        {"messages": [{"role": "user", "content": 'secret "quoted" ] prompt'}], "Input": "secret", "model": "m"}
+    )
+    error_text: Final = json.dumps({"error": {"message": "bad request", "body": upstream_body}})
+
+    redacted: Final = json.loads(_redact_prompt_leaks_in_error_string(error_text))
+
+    assert redacted["error"]["message"] == "bad request"
+    assert json.loads(redacted["error"]["body"]) == {
+        "messages": REDACTED_BY_LITELM_STRING,
+        "Input": REDACTED_BY_LITELM_STRING,
+        "model": "m",
+    }
+
+
+def test_sanitize_error_information_redacts_every_prompt_key_in_error_text() -> None:
+    from litellm.proxy.spend_tracking.spend_tracking_utils import sanitize_error_information_for_spend_logs
+
+    echoed: Final = (
+        "MistralException - Input should be <Roles.system: 'system'> or <Roles.user: 'user'> "
+        "{'Contents': [{'parts': ['secret prompt']}], 'system': 'secret system', \"flagged_input\": \"secret prompt\"}"
+    )
+    kept: Final = (
+        "MistralException - Input should be <Roles.system: 'system'> or <Roles.user: 'user'> "
+        "{'Contents': \"REDACTED_BY_LITELM\", 'system': \"REDACTED_BY_LITELM\", \"flagged_input\": \"REDACTED_BY_LITELM\"}"
+    )
+    error_info: Final[StandardLoggingPayloadErrorInformation] = {
+        "error_code": "422",
+        "error_class": "UnprocessableEntityError",
+        "llm_provider": "mistral",
+        "traceback": f"Traceback (most recent call last):\nUnprocessableEntityError: {echoed}",
+        "error_message": echoed,
+        "provider_specific_fields": {"body": json.dumps({"detail": json.dumps({"input": "secret prompt"})})},
+    }
+
+    sanitized: Final = sanitize_error_information_for_spend_logs(error_information=error_info, no_log=True)
+
+    assert sanitized is not None
+    assert sanitized["error_message"] == kept
+    assert sanitized["traceback"] == f"Traceback (most recent call last):\nUnprocessableEntityError: {kept}"
+    assert sanitized["provider_specific_fields"] == {
+        "body": json.dumps({"detail": json.dumps({"input": REDACTED_BY_LITELM_STRING})})
+    }
+
+
 @patch("litellm.proxy.spend_tracking.spend_tracking_utils.should_store_prompts_and_responses_in_spend_logs")
 def test_sanitize_error_information_redacts_pydantic_assignment_form(
     mock_should_store,

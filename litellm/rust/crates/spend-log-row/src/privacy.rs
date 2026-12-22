@@ -13,9 +13,7 @@ use crate::consts::{
 };
 use crate::input::RowInput;
 use crate::py::{Dict, as_str, char_len, entries, get_or_none, has, lookup, slice, text, truthy};
-use crate::text::{
-    masked_ip_text, redact_prompt_keys_in_provider_error_text, redact_prompt_leaks_in_error_string,
-};
+use crate::text::{masked_ip_text, redact_prompt_leaks_in_error_string};
 
 pub(crate) const REDACTED: &str = "REDACTED_BY_LITELM";
 /// The single key of the wrapper `rust_spend_log_rows._request_body` puts around a request body
@@ -207,7 +205,7 @@ impl SpendLogRowBuilder {
                 let redacted = map_nested_error_strings(
                     provider_fields,
                     PROMPT_BEARING_PROVIDER_ERROR_KEYS,
-                    &redact_prompt_keys_in_provider_error_text,
+                    &redact_prompt_leaks_in_error_string,
                 );
                 sanitized.set("provider_specific_fields", redacted);
             }

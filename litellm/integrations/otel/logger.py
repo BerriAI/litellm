@@ -31,7 +31,12 @@ from litellm._internal_context import without_request_parent_otel_span
 from litellm._logging import verbose_logger
 from litellm.constants import REDACTED_BY_LITELLM
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.integrations.otel.emitter import SpanEmitter, stamp_error
+from litellm.integrations.otel.emitter import (
+    SpanEmitter,
+    record_exception_without_prompt_text,
+    stamp_error,
+    without_prompt_text,
+)
 from litellm.integrations.otel.mappers import resolve_mappers
 from litellm.integrations.otel.model.baggage import promoted_baggage
 from litellm.integrations.otel.model.config import (
@@ -145,9 +150,9 @@ def _span_error_from_exception(
     )
     return SpanError(
         error_type=info.get("error_class") or info.get("error_code") or None,
-        message=info.get("error_message") or None,
+        message=without_prompt_text(info.get("error_message") or "") or None,
         code=str(status_code) if status_code is not None else (info.get("error_code") or None),
-        stack_trace=info.get("traceback") or None,
+        stack_trace=without_prompt_text(info.get("traceback") or "") or None,
         llm_provider=info.get("llm_provider") or None,
         provider_specific_fields=serialized_provider_fields,
     )
@@ -895,7 +900,7 @@ class OpenTelemetryV2(CustomLogger):
             return
         span: Final = self._emitter.start_span(SpanRole.SERVICE, name, parent_context=parent_context, links=links)
         with (
-            use_span(span, end_on_exit=True),
+            use_span(span, end_on_exit=True, record_exception=False, set_status_on_exception=False),
             active_phase(span),
             post_response_root(span) if links else nullcontext(),
         ):
@@ -909,6 +914,7 @@ class OpenTelemetryV2(CustomLogger):
                         record_event=False,
                         set_status=False,
                     )
+                    record_exception_without_prompt_text(span, exc)
                 raise
 
     def add_phase_event(self, name: str, attributes: Mapping[str, str | int] | None = None) -> None:
