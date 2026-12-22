@@ -31,6 +31,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_control_plane_base_url,
     strip_bedrock_routing_prefix,
 )
+from litellm.llms.custom_httpx.first_output_deadline import outside_first_output_deadline
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.bedrock import AWS_AUTH_PARAM_KEYS, AwsAuthParams
 from litellm.types.utils import LlmProviders
@@ -324,7 +325,8 @@ class ApplicationProfilePricing:
 
     def _lookup(self) -> ProfileLookup:
         try:
-            response: Final = self._get(self._signed_lookup())
+            with outside_first_output_deadline():
+                response: Final = self._get(self._signed_lookup())
         except Exception as error:  # noqa: BLE001  # a failed price lookup must never fail the call it prices
             return ProfileLookupFailure(repr(error))
         return profile_lookup_from_response(response)

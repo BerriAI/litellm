@@ -48,6 +48,7 @@ from litellm.types.llms.bedrock import BedrockInvokeNovaRequest
 from litellm.types.utils import ModelResponseStream
 from tests.unit.llms.bedrock.slow_upstream import (
     STREAM_TIMEOUT_SECONDS,
+    slow_upstream_answer,
     slow_upstream_async_client,
     slow_upstream_sync_client,
 )
@@ -4047,8 +4048,8 @@ def test_a_profile_lookup_that_answers_after_the_wait_but_before_bedrock_answers
     assert len(lookups) == 1
 
 
-def _router_stream_cost(model: str, transport: httpx.MockTransport, is_async: bool) -> object:
-    router: Final = litellm.Router(
+def _router_with_a_first_output_deadline(model: str) -> litellm.Router:
+    return litellm.Router(
         model_list=[
             {
                 "model_name": "deployment",
@@ -4057,6 +4058,10 @@ def _router_stream_cost(model: str, transport: httpx.MockTransport, is_async: bo
         ],
         num_retries=0,
     )
+
+
+def _router_stream_cost(model: str, transport: httpx.MockTransport, is_async: bool) -> object:
+    router: Final = _router_with_a_first_output_deadline(model)
     request: Final = _chat("deployment", stream=True)
 
     async def async_stream() -> tuple[object, list[ModelResponseStream]]:
@@ -4089,6 +4094,39 @@ def test_a_streamed_profile_call_answers_within_its_stream_ttft_timeout_while_it
 
     assert isinstance(model_id_cost, float) and model_id_cost > 0
     assert cost == pytest.approx(model_id_cost)
+    assert len(lookups) == 1
+
+
+def _streamed_cost(router: litellm.Router) -> object:
+    response: Final = router.completion(**_chat("deployment", stream=True))
+    assert isinstance(response, CustomStreamWrapper)
+    chunks: Final = list(response)
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "hi"
+    return response.logging_obj.response_cost_calculator(litellm.stream_chunk_builder(chunks))
+
+
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
+def test_a_profile_lookup_slower_than_a_sync_streamed_calls_first_output_deadline_still_prices_the_next_call(
+    respx_mock: respx.MockRouter,
+) -> None:
+    arn: Final = _fresh_application_profile_arn()
+    model_id_runtime: Final = httpx.MockTransport(_bedrock_runtime(_PROFILE_MODEL))
+    model_id_cost: Final = _router_stream_cost(f"bedrock/converse/{_PROFILE_MODEL}", model_id_runtime, is_async=False)
+    profile: Final = json.dumps({"models": [{"modelArn": _foundation_model_arn("us-east-1")}], "type": "APPLICATION"})
+    _, lookups = _bedrock_with_control_plane(arn, slow_upstream_answer(profile.encode()), respx_mock)
+    respx_mock.post(path__startswith="/model/").mock(side_effect=_bedrock_runtime(arn))
+    router: Final = _router_with_a_first_output_deadline(f"bedrock/converse/{arn}")
+    pricing: Final = application_profile_pricing(f"bedrock/converse/{arn}", {}, {}, None, None)
+    assert pricing is not None
+
+    _streamed_cost(router)
+    settle_by: Final = time.monotonic() + INFERENCE_PROFILE_LOOKUP_TIMEOUT
+    while pricing.settled_model_id() is None and time.monotonic() < settle_by:
+        time.sleep(0.01)
+    next_cost: Final = _streamed_cost(router)
+
+    assert isinstance(model_id_cost, float) and model_id_cost > 0
+    assert next_cost == pytest.approx(model_id_cost)
     assert len(lookups) == 1
 
 
