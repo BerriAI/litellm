@@ -64,6 +64,7 @@ describe("deployedRouterModels", () => {
   it("recognizes provider-specific Claude names and a declared base model for opaque deployments", () => {
     const models = resolve(
       deployment("small", "vertex_ai/claude-haiku-4-5@20251001"),
+      deployment("gateway", "databricks/system.ai.gpt-6-3-astra"),
       deployment("large", "bedrock/arn:example:inference-profile/us.anthropic.claude-opus-5-5-v1:0"),
       deployment("middle", "azure/private-alias", {
         litellm_params: { model: "azure/private-alias" },
@@ -71,6 +72,7 @@ describe("deployedRouterModels", () => {
       }),
     );
     expect(models.map(({ name, family, provider }) => ({ name, family, provider }))).toEqual([
+      { name: "gateway", family: "openai", provider: "Databricks" },
       { name: "large", family: "claude", provider: "Bedrock" },
       { name: "middle", family: "openai", provider: "Azure" },
       { name: "small", family: "claude", provider: "Vertex AI" },
