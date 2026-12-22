@@ -139,6 +139,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.llm_response_utils.get_headers import (
     get_response_headers,
 )
+from litellm.litellm_core_utils.prompt_templates.file_id_utils import configuration_update_tool_definitions
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.served_output_texts import (
@@ -167,13 +168,22 @@ from litellm.llms.anthropic.messages.utils import MessagesKeyHashStamp, messages
 from litellm.llms.custom_httpx.stream_close import SupportsAclose, SupportsClose, aclose_if_supported
 from litellm.llms.openai.common_utils import NON_IDEMPOTENT_CREATES, CreatedResource, create_may_already_exist
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
-from litellm.proxy._types import LiteLLMRoutes, LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import (
+    LiteLLMRoutes,
+    LitellmUserRoles,
+    ProxyErrorTypes,
+    ProxyException,
+    UserAPIKeyAuth,
+    openai_error_body_code,
+)
 from litellm.proxy.anthropic_endpoints.answered_status import is_provider_overload, with_openai_overload_status
 from litellm.proxy.auth.auth_checks import (
     can_key_call_resolved_model,
     is_model_cost_zero,
+    names_vector_stores,
     request_skips_budget_checks,
     tag_max_budget_check_for_tags,
+    vector_store_access_check_for_request,
 )
 from litellm.proxy.auth.auth_utils import (
     check_response_size_is_safe,
@@ -1439,12 +1449,14 @@ def proxy_exception_from_route_error(exc: Exception) -> ProxyException:
 
 def _collect_response_file_search_vector_store_ids(data: Mapping[str, object]) -> set[str]:
     vector_store_ids: Final[set[str]] = set()
-    tools: Final = data.get("tools")
-    if not isinstance(tools, list):
-        return vector_store_ids
+    top_level_tools: Final = data.get("tools")
+    tools: Final = (
+        *(top_level_tools if isinstance(top_level_tools, list) else ()),
+        *configuration_update_tool_definitions(data.get("input")),
+    )
 
     for tool in tools:
-        if not isinstance(tool, dict) or tool.get("type") != "file_search":
+        if not isinstance(tool, Mapping) or tool.get("type") != "file_search":
             continue
         ids = tool.get("vector_store_ids") or []
         if not isinstance(ids, list):
@@ -1480,6 +1492,23 @@ async def _authorize_response_file_search_vector_stores(
             vector_store_id=vector_store_id,
             user_api_key_dict=user_api_key_dict,
         )
+
+
+@runtime_checkable
+class _ResponsesVectorStoreAccessChecker(Protocol):
+    async def check_responses_vector_store_access(
+        self, data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth
+    ) -> None: ...
+
+
+async def refuse_response_vector_stores_the_key_may_not_use(
+    data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth, managed_files: object
+) -> None:
+    if names_vector_stores(data):
+        await vector_store_access_check_for_request(data, user_api_key_dict)
+    await _authorize_response_file_search_vector_stores(data, user_api_key_dict)
+    if isinstance(managed_files, _ResponsesVectorStoreAccessChecker):
+        await managed_files.check_responses_vector_store_access(data, user_api_key_dict)
 
 
 async def resolve_per_request_model_group_alias(
@@ -2012,7 +2041,7 @@ def sse_error_payload(exc: BaseException) -> tuple[int, Mapping[str, object]]:
         "message": message,
         "type": openai_error_type(exc, error_status),
         "param": openai_error_param(exc) or detail_error_param(raw_detail),
-        "code": str(error_status),
+        "code": openai_error_body_code(getattr(exc, "code", None), str(error_status)),
     }
     if not merged_fields:
         return error_status, error_obj

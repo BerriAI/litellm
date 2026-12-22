@@ -4,6 +4,7 @@ OpenAI Token Counter implementation using the Responses API /input_tokens endpoi
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from types import MappingProxyType
 from typing import Final
 
@@ -14,8 +15,19 @@ from typing_extensions import assert_never
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.asyncify import asyncify
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
-from litellm.litellm_core_utils.tool_fields import DropPolicy
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, drops_unsupported_params, str_param
+from litellm.litellm_core_utils.reasoning_effort_utils import (
+    ReasoningSource,
+    extra_body_sets_reasoning,
+    is_hosted_clock_tool,
+    persistent_reasoning_setting,
+    requests_persistent_reasoning,
+    responses_reasoning_drops,
+    with_deployment_persistent_reasoning,
+    with_persistent_reasoning_requirements,
+    without_dropped_reasoning_fields,
+)
+from litellm.litellm_core_utils.tool_fields import DropPolicy, drop_policy
 from litellm.llms.anthropic.messages.context_management import AnthropicContextManagementError
 from litellm.llms.anthropic.messages.convertible_blocks import deployment_drops_params, unconvertible_blocks_error
 from litellm.llms.anthropic.messages.responses_adapters.handler import (
@@ -45,7 +57,10 @@ from litellm.llms.openai.workload_identity import (
     resolve_openai_workload_identity_config,
 )
 from litellm.responses.instructions_length import with_long_instructions_in_input
+from litellm.responses.utils import bridged_effort_after_drops
 from litellm.rust_bridge.catalog import Target
+from litellm.types.llms.openai import AllMessageValues
+from litellm.types.proxy.guardrails.guardrail_hooks.generic_guardrail_api import structured_messages_from_response
 from litellm.types.utils import CountContextManagement, LlmProviders, TokenCountMessagesFormat, TokenCountResponse
 
 # Global handler instance - reuse across all token counting requests
@@ -104,6 +119,87 @@ def _generation_kwargs(deployment: Mapping[str, object] | None) -> Mapping[str, 
         "custom_llm_provider": LlmProviders.OPENAI.value,
         "model_info": None if deployment is None else deployment.get("model_info"),
     }
+
+
+def _reasoning_inference_keeps(
+    requested: Mapping[str, object], params: Mapping[str, object], model: str, drop_params: bool
+) -> Mapping[str, object] | None:
+    from litellm.responses.bridge_check import is_openai_compatible_backend
+    from litellm.responses.utils import RefusedReasoningFields, native_reasoning
+    from litellm.utils import ProviderConfigManager
+
+    api_base: Final = str_param(params, "api_base")
+    if is_openai_compatible_backend(LlmProviders.OPENAI.value, api_base):
+        return requested
+    model_info: Final = as_str_mapping(params.get("model_info"))
+    checked: Final = native_reasoning(
+        requested,
+        model=model,
+        base_model=str_param(params, "base_model") or str_param(model_info or {}, "base_model"),
+        custom_llm_provider=LlmProviders.OPENAI.value,
+        responses_config=ProviderConfigManager.get_provider_responses_api_config(
+            provider=LlmProviders.OPENAI, model=model, api_base=api_base
+        ),
+        deployment_model_info=model_info,
+        drop_params=drop_params,
+    )
+    return None if isinstance(checked, RefusedReasoningFields) else checked
+
+
+def _chat_reasoning_drops(dropped: frozenset[str], reasoning: object, source: ReasoningSource) -> object:
+    requested: Final = as_str_mapping(reasoning)
+    if source != "reasoning_effort" or requested is None:
+        return responses_reasoning_drops(dropped, reasoning, source)
+    return bridged_effort_after_drops(requested, list(dropped))
+
+
+def _persistent_reasoning_inference_sends(
+    params: Mapping[str, object], model: str, policy: DropPolicy, *, chat: bool = False
+) -> Mapping[str, object] | None:
+    persistent: Final = persistent_reasoning_setting(
+        params,
+        partial(_chat_reasoning_drops if chat else responses_reasoning_drops, policy.additional_drop_params),
+    )
+    kept: Final = (
+        None if persistent is None else _reasoning_inference_keeps(persistent, params, model, policy.drop_params)
+    )
+    if kept is None or not requests_persistent_reasoning(kept):
+        return None
+    return kept
+
+
+def _native_body_inference_sends(
+    body: Mapping[str, object], params: Mapping[str, object], model: str, policy: DropPolicy
+) -> Mapping[str, object]:
+    after_drops: Final = without_dropped_reasoning_fields(body, policy.additional_drop_params)
+    requested: Final = as_str_mapping(after_drops.get("reasoning"))
+    kept: Final = (
+        None if requested is None else _reasoning_inference_keeps(requested, params, model, policy.drop_params)
+    )
+    if kept is None or kept is requested:
+        return after_drops
+    rest: Final = {field: value for field, value in after_drops.items() if field != "reasoning"}
+    sent: Final = {**rest, "reasoning": kept} if kept else rest
+    tools: Final = as_object_list(sent.get("tools"))
+    if tools is None or not requests_persistent_reasoning(requested) or requests_persistent_reasoning(kept):
+        return sent
+    return {**sent, "tools": [tool for tool in tools if not is_hosted_clock_tool(tool)]}
+
+
+def _with_sent_persistent_reasoning(
+    parts: ResponsesCountRequestParts, persistent: Mapping[str, object] | None
+) -> tuple[ResponsesCountRequestParts, Mapping[str, object] | None]:
+    input_items, instructions, tools, text = parts
+    request: Final = {"input": list(input_items), "tools": None if tools is None else list(tools)}
+    sent: Final = (
+        with_persistent_reasoning_requirements(request)
+        if persistent is None
+        else with_deployment_persistent_reasoning(persistent, request)
+    )
+    return (
+        OpenAICountTokensConfig.count_request_parts(sent.get("input"), instructions, sent.get("tools"), text),
+        as_str_mapping(sent.get("reasoning")),
+    )
 
 
 def _sent_request_parts(parts: ResponsesCountRequestParts, keeps_instructions: bool) -> ResponsesCountRequestParts:
@@ -180,6 +276,57 @@ def _chat_bridge_request_parts(
     return OpenAICountTokensConfig.count_request_parts([system_item, *input_items], caller, tools, text)
 
 
+def _inference_roles(
+    messages: Sequence[AllMessageValues], model: str, request_params: Mapping[str, object]
+) -> Sequence[AllMessageValues]:
+    from litellm.utils import ProviderConfigManager
+
+    base_model: Final = request_params.get("base_model")
+    api_base: Final = request_params.get("api_base")
+    config: Final = ProviderConfigManager.get_provider_chat_config(
+        model=model, provider=LlmProviders.OPENAI, base_model=base_model if isinstance(base_model, str) else None
+    )
+    if config is None:
+        return messages
+    return config.translate_developer_role_to_system_role(
+        messages,
+        model=model,
+        custom_llm_provider=LlmProviders.OPENAI.value,
+        api_base=api_base if isinstance(api_base, str) else None,
+        model_info=request_params.get("model_info"),
+    )
+
+
+def _bridged_chat_request_parts(
+    model: str,
+    messages: Sequence[AllMessageValues],
+    system: object,
+    tools: Sequence[Mapping[str, object]] | None,
+    request_params: Mapping[str, object],
+) -> ResponsesCountRequestParts:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler,
+        replays_responses_history,
+    )
+
+    input_items, instructions = (
+        LiteLLMResponsesTransformationHandler().convert_chat_completion_messages_to_responses_api(
+            list(_inference_roles(messages, model, request_params)),
+            drop_params=True,
+            target_trims_breakpoints=drops_unsupported_params(request_params.get("drop_params")),
+            preserve_system_instructions=_chat_bridge_keeps_system_in_instructions(request_params),
+            include_namespace=True,
+            replay_openai_history=replays_responses_history(LlmProviders.OPENAI.value),
+        )
+    )
+    sends_system: Final = any(message["role"] in ("system", "developer") for message in messages)
+    return OpenAICountTokensConfig.count_request_parts(
+        input_items,
+        instructions if sends_system else LiteLLMAnthropicToResponsesAPIAdapter.system_instructions(system),
+        tools,
+    )
+
+
 def _count_error(model_to_use: str, request_model: str, message: str, status_code: int) -> TokenCountResponse:
     return TokenCountResponse(
         total_tokens=0,
@@ -249,20 +396,27 @@ class OpenAITokenCounter(BaseTokenCounter):
                     (sent_input, joined_instructions(system_instructions, request_params), sent_tools, text),
                     keeps_instructions=instructions_survive_drop(request_params),
                 )
+            case "openai" if (
+                chat_messages := structured_messages_from_response(list(messages))
+            ) is not None and chat_ends_in_responses(
+                "openai", chat_request_params, tools, chat_params, count_options, output_format
+            ):
+                return _sent_request_parts(
+                    _chat_bridge_request_parts(
+                        _bridged_chat_request_parts(model_to_use, chat_messages, system, tools, request_params),
+                        request_params,
+                        True,
+                    ),
+                    keeps_instructions=True,
+                )
             case "openai":
                 input_items, instructions = OpenAICountTokensConfig.messages_to_responses_input(
                     [dict(message) for message in messages]
                 )
                 fallback_instructions: Final = LiteLLMAnthropicToResponsesAPIAdapter.system_instructions(system)
                 return _sent_request_parts(
-                    _chat_bridge_request_parts(
-                        OpenAICountTokensConfig.count_request_parts(
-                            input_items, instructions if instructions is not None else fallback_instructions, tools
-                        ),
-                        request_params,
-                        chat_ends_in_responses(
-                            "openai", chat_request_params, tools, chat_params, count_options, output_format
-                        ),
+                    OpenAICountTokensConfig.count_request_parts(
+                        input_items, instructions if instructions is not None else fallback_instructions, tools
                     ),
                     keeps_instructions=True,
                 )
@@ -334,21 +488,32 @@ class OpenAITokenCounter(BaseTokenCounter):
         if isinstance(resolved, OpenAIError):
             return _count_error(model_to_use, request_model, resolved.message, resolved.status_code)
 
-        input_items, instructions, counted_tools, text = self._responses_request_parts(
+        generation_kwargs: Final = _generation_kwargs(deployment)
+        request_parts: Final = self._responses_request_parts(
             model_to_use=model_to_use,
             messages=sent_messages,
             tools=tools,
             system=system,
             messages_format=messages_format,
             output_format=output_format,
-            request_params=_generation_kwargs(deployment),
+            request_params=generation_kwargs,
             chat_params=chat_params,
             count_options=count_options,
         )
 
         # If no input items were produced (e.g., system-only messages), fall back to local counting
-        if not input_items:
+        if not request_parts[0]:
             return None
+        sent_params: Final = {**generation_kwargs, **chat_params}
+        generate_content_sends_no_deployment_reasoning: Final = contents is not None
+        (input_items, instructions, counted_tools, text), reasoning = _with_sent_persistent_reasoning(
+            request_parts,
+            None
+            if generate_content_sends_no_deployment_reasoning
+            else _persistent_reasoning_inference_sends(
+                sent_params, model_to_use, drop_policy(sent_params), chat=messages_format == "openai"
+            ),
+        )
 
         return await self._counted(
             resolved,
@@ -360,6 +525,7 @@ class OpenAITokenCounter(BaseTokenCounter):
                 tools=counted_tools,
                 instructions=instructions,
                 text=text,
+                reasoning=reasoning,
                 timeout=resolved.timeout,
             ),
             model_to_use,
@@ -377,7 +543,25 @@ class OpenAITokenCounter(BaseTokenCounter):
         resolved: Final = _count_credential(deployment, request_model or model_to_use)
         if isinstance(resolved, OpenAIError):
             return _count_error(model_to_use, request_model, resolved.message, resolved.status_code)
-        body: Final = native_count_request(request, model_to_use, policy)
+        generation_kwargs: Final = _generation_kwargs(deployment)
+        native_body: Final = _native_body_inference_sends(
+            native_count_request(request, model_to_use, policy), generation_kwargs, model_to_use, policy
+        )
+        persistent: Final = (
+            None
+            if extra_body_sets_reasoning(request)
+            else _persistent_reasoning_inference_sends(
+                {
+                    **generation_kwargs,
+                    **{name: request[name] for name in ("reasoning_effort", "extra_body") if name in request},
+                },
+                model_to_use,
+                policy,
+            )
+        )
+        body: Final = (
+            native_body if persistent is None else with_deployment_persistent_reasoning(persistent, native_body)
+        )
         return await self._counted(
             resolved,
             lambda api_key, api_base: openai_count_tokens_handler.post_count_request(

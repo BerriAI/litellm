@@ -33,6 +33,7 @@ inference profile, so the model is named ``us.openai.gpt-5.6-sol`` or
 """
 
 import asyncio
+import re
 from collections.abc import Awaitable, Callable, Mapping
 from types import MappingProxyType
 from typing import Final
@@ -82,6 +83,7 @@ BEDROCK_RUNTIME_UNSUPPORTED_RESPONSE_PARAMS: Final = frozenset({"background"})
 REMOTE_IMAGE_URL_SCHEMES: Final = ("http://", "https://")
 IMAGE_BLOCK_KEYS: Final = ("content", "output")
 IMAGE_BLOCK_TYPES: Final = frozenset({"input_image", "computer_screenshot"})
+KIMI_K3_TOP_P: Final = 0.95
 
 
 def _without_chat_completions_route(model: str) -> str:
@@ -182,6 +184,29 @@ def _without_disabled_reasoning_effort(
     rest: Final = {key: value for key, value in reasoning.items() if key != "effort"}
     without_reasoning: Final = {key: value for key, value in params.items() if key != "reasoning"}
     return {**without_reasoning, "reasoning": rest} if rest else without_reasoning
+
+
+def _without_top_p_kimi_k3_rejects(
+    params: Mapping[str, object], model: str, drop_params: bool
+) -> dict[str, object]:  # mutable-ok: becomes the map_openai_params return value
+    top_p: Final = params.get("top_p")
+    if top_p is None or top_p == KIMI_K3_TOP_P or re.search(r"moonshotai\.kimi-k3", model) is None:
+        return dict(params)
+    if not (drop_params or litellm.drop_params):
+        raise litellm.UnsupportedParamsError(
+            message=(
+                f"{model} takes top_p only as {KIMI_K3_TOP_P} on the Bedrock Responses API, got top_p={top_p}. "
+                "To drop unsupported params, set `litellm.drop_params = True`."
+            ),
+            status_code=400,
+        )
+    verbose_logger.warning(
+        "Dropping top_p=%r for Bedrock model=%r (drop_params=True) because it takes top_p only as %s.",
+        top_p,
+        model,
+        KIMI_K3_TOP_P,
+    )
+    return {key: value for key, value in params.items() if key != "top_p"}
 
 
 class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
@@ -326,7 +351,9 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
                 unsupported,
             )
         supported: Final[dict[str, object]] = {key: value for key, value in mapped.items() if key not in unsupported}
-        params: Final = _without_disabled_reasoning_effort(supported, model, drop_params)
+        params: Final = _without_top_p_kimi_k3_rejects(
+            _without_disabled_reasoning_effort(supported, model, drop_params), model, drop_params
+        )
         tools: Final = params.get("tools")
         if not isinstance(tools, list):
             return params

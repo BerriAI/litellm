@@ -13337,8 +13337,10 @@ def jwt_oauth_identity(monkeypatch: pytest.MonkeyPatch) -> tuple[_JwtOAuthConfig
     from litellm.models.user import LiteLLM_UserTable
     from litellm.proxy import proxy_server
     from litellm.proxy._types import LiteLLM_JWTAuth
+    from litellm.proxy.auth import auth_checks
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 
+    auth_checks.forget_missing_user("jwt-owner")
     signing_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     cache: Final = UserApiKeyCache()
     jwks_cache: Final = DualCache()

@@ -9,7 +9,6 @@ import itertools
 import json
 import math
 import os
-import pickle
 import re
 import subprocess
 import sys
@@ -75,6 +74,7 @@ from litellm.cost.realtime.calculator import (
     RealtimeAPITokenUsageProcessor,
     ResponsesWebSocketTokenUsageProcessor,
 )
+from litellm.cost.shared.batch_rates import own_batch_rates
 from litellm.cost.shared.finalization import FinalizedCost, PreparedCost
 from litellm.cost.shared.guardrail_cost import (
     bedrock_guardrail_trace,
@@ -211,6 +211,7 @@ from litellm.litellm_core_utils.per_call_pricing import without_request_price_ma
 from litellm.litellm_core_utils.provider_error_fields import relayed_provider_specific_fields
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
+    DEEPCOPY_REFUSALS,
     fully_redacted_response_obj_for_custom_logger,
     logged_content_fingerprint,
     logs_without_prompt_fields_once_masked,
@@ -239,6 +240,7 @@ from litellm.litellm_core_utils.tool_fields import (
 from litellm.llms.anthropic.messages.native.fake_stream_iterator import FakeAnthropicMessagesStreamIterator
 from litellm.llms.base_llm.ocr.transformation import OCRResponse
 from litellm.llms.base_llm.search.transformation import SearchResponse
+from litellm.llms.custom_httpx.first_output_deadline import outside_first_output_deadline
 from litellm.llms.vertex_ai.request_labels import is_vertex_labels_header
 from litellm.responses.utils import ResponseAPILoggingUtils, ResponsesAPIRequestUtils
 from litellm.types.agents import LiteLLMSendMessageResponse
@@ -643,7 +645,7 @@ def registered_model_info(model_id: str) -> ModelInfo:
     read as another provider's model name, and the lookup would otherwise infer that provider and miss the row."""
     registered: Final = as_str_mapping(model_cost_table.published().get(model_id))
     provider: Final = registered.get("litellm_provider") if registered is not None else None
-    return litellm.get_model_info(model=model_id, custom_llm_provider=provider if isinstance(provider, str) else None)
+    return litellm.utils.get_model_info_for_call(model_id, provider if isinstance(provider, str) else None, None, None)
 
 
 def deployment_pricing_model_info(model_id: str | None, deployment_model: str | None) -> ModelInfo | None:
@@ -675,8 +677,10 @@ def deployment_pricing_model_info(model_id: str | None, deployment_model: str | 
     except Exception:  # noqa: BLE001  # get_model_info raises for ids it cannot resolve a provider for
         return None
     published: Final = _published_pricing(deployment_model)
+    own_prices: Final = as_str_mapping(model_cost_table.published().get(model_id)) or {}
+    own_batch: Final = {field: rate.rate for field, rate in own_batch_rates(own_prices, published).items()}
     if published is None:
-        return merged
+        return {**merged, **own_batch}  # pyright: ignore[reportReturnType]  # batch rate fields of ModelInfo
     declares_input: Final = (
         registered.get("input_cost_per_token") is not None or registered.get("input_cost_per_token_batches") is not None
     )
@@ -698,6 +702,7 @@ def deployment_pricing_model_info(model_id: str | None, deployment_model: str | 
         **merged,
         **carried_input,
         **carried_output,
+        **own_batch,
     }
     return priced
 
@@ -735,9 +740,8 @@ def _batch_base_model_pricing(
             if deployment_model
             else custom_llm_provider
         )
-        return litellm.get_model_info(
-            model=priced_base_model,
-            custom_llm_provider=base_model_pricing_provider(priced_base_model, provider) or provider,
+        return litellm.utils.get_model_info_for_call(
+            priced_base_model, base_model_pricing_provider(priced_base_model, provider) or provider, None, None
         )
     except Exception:  # noqa: BLE001  # no row for the base model under the deployment's provider
         return _published_pricing(priced_base_model)
@@ -748,7 +752,7 @@ def _published_pricing(deployment_model: str | None) -> ModelInfo | None:
     if deployment_model is None:
         return None
     try:
-        return litellm.get_model_info(model=deployment_model)
+        return litellm.utils.get_model_info_for_call(deployment_model, None, None, None)
     except Exception:  # noqa: BLE001  # no published entry to layer the declared rates over
         return None
 
@@ -1051,14 +1055,7 @@ def _isolated_copy(value: _Isolated) -> _Isolated:
 def try_deepcopy_for_retry(value: _Isolated) -> _Isolated | None:
     try:
         return copy.deepcopy(value)
-    except (
-        TypeError,
-        copy.Error,
-        pickle.PickleError,
-        AttributeError,
-        RecursionError,
-        NotImplementedError,
-    ) as exc:
+    except DEEPCOPY_REFUSALS as exc:
         verbose_logger.debug("Skipping deep copy before retry for uncopyable request value: %s", exc)
         return None
 
@@ -6665,7 +6662,12 @@ class Logging(LiteLLMLoggingBaseClass):
         ``for_async_request`` marks the sync run of a failure whose async run also logs it, so a
         CustomLogger that gets ``async_log_failure_event`` from that async run skips its sync hook."""
         try:
-            with outside_mirrored_call(), self._parent_otel_span_anchored(), self._failure_logging_context():
+            with (
+                outside_first_output_deadline(),
+                outside_mirrored_call(),
+                self._parent_otel_span_anchored(),
+                self._failure_logging_context(),
+            ):
                 return self._failure_handler_body(
                     exception=exception,
                     traceback_exception=traceback_exception,

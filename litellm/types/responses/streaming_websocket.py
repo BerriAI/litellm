@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol, TypeAlias, runtime_checkable
 
 from litellm.types.guardrails import PresidioPerRequestConfig
@@ -72,12 +72,23 @@ class PresidioGuardrailCallback(Protocol):
     ) -> str: ...
 
 
+def _unshaped_turn(
+    turn: Mapping[str, object], _connection_timing: Sequence[Mapping[str, object]]
+) -> Mapping[str, object]:
+    return turn
+
+
 @dataclass(frozen=True, slots=True)
 class ResponsesWebSocketRequestDefaults:
     """Deployment-level request parameters merged into every ``response.create`` frame relayed over a native websocket."""
 
     fill_missing: Mapping[str, object]
     overrides: Mapping[str, object]
+    shape_turn: Callable[[Mapping[str, object], Sequence[Mapping[str, object]]], Mapping[str, object]] = field(
+        default=_unshaped_turn
+    )
 
-    def merged_into(self, request: Mapping[str, object]) -> dict[str, object]:
-        return {**self.fill_missing, **request, **self.overrides}
+    def merged_into(
+        self, request: Mapping[str, object], connection_timing: Sequence[Mapping[str, object]] = ()
+    ) -> dict[str, object]:
+        return dict(self.shape_turn({**self.fill_missing, **request, **self.overrides}, connection_timing))

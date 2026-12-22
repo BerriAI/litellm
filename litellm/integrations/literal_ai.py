@@ -2,6 +2,8 @@
 # This file contains the LiteralAILogger class which is used to log steps to the LiteralAI observability platform.
 import asyncio
 import os
+import threading
+import time
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Final
@@ -73,6 +75,8 @@ class LiteralAILogger(CustomBatchLogger):
         self.sync_http_handler = HTTPHandler()
         batch_size: Final = os.getenv("LITERAL_BATCH_SIZE", None)
         self.flush_lock = asyncio.Lock()
+        self._queue_lock = threading.Lock()
+        self.log_queue: list[Mapping[str, object]]  # mutable-ok: the batch logger appends to this queue
         super().__init__(
             **kwargs,
             flush_lock=self.flush_lock,
@@ -117,13 +121,26 @@ class LiteralAILogger(CustomBatchLogger):
         except Exception:
             verbose_logger.exception("Literal AI Layer Error - error logging failure event.")
 
+    def _take_steps(self) -> tuple[Mapping[str, object], ...]:
+        with self._queue_lock:
+            taken: Final = tuple(self.log_queue)
+            del self.log_queue[: len(taken)]
+            return taken
+
+    async def flush_queue(self) -> None:
+        async with self.flush_lock:
+            if self.log_queue:
+                await self.async_send_batch()
+            self.last_flush_time = time.time()
+
     def _send_batch(self):
-        if not self.log_queue:
+        steps: Final = self._take_steps()
+        if not steps:
             return
 
         url: Final = f"{self.literalai_api_url}/api/graphql"
-        query: Final = self._steps_query_builder(self.log_queue)
-        variables: Final = self._steps_variables_builder(self.log_queue)
+        query: Final = self._steps_query_builder(steps)
+        variables: Final = self._steps_variables_builder(steps)
         try:
             response: Final = self.sync_http_handler.post(
                 url=url,
@@ -137,7 +154,7 @@ class LiteralAILogger(CustomBatchLogger):
             if response.status_code >= 300:
                 verbose_logger.error("Literal AI Error: %s - %s", response.status_code, response.text)
             else:
-                verbose_logger.debug("Batch of %s runs successfully created", len(self.log_queue))
+                verbose_logger.debug("Batch of %s runs successfully created", len(steps))
         except Exception:
             verbose_logger.exception("Literal AI Layer Error")
 
@@ -180,12 +197,13 @@ class LiteralAILogger(CustomBatchLogger):
             verbose_logger.exception("Literal AI Layer Error - error logging async failure event.")
 
     async def async_send_batch(self):
-        if not self.log_queue:
+        steps: Final = self._take_steps()
+        if not steps:
             return
 
         url: Final = f"{self.literalai_api_url}/api/graphql"
-        query: Final = self._steps_query_builder(self.log_queue)
-        variables: Final = self._steps_variables_builder(self.log_queue)
+        query: Final = self._steps_query_builder(steps)
+        variables: Final = self._steps_variables_builder(steps)
 
         try:
             response: Final = await self.async_httpx_client.post(
@@ -199,7 +217,7 @@ class LiteralAILogger(CustomBatchLogger):
             if response.status_code >= 300:
                 verbose_logger.error("Literal AI Error: %s - %s", response.status_code, response.text)
             else:
-                verbose_logger.debug("Batch of %s runs successfully created", len(self.log_queue))
+                verbose_logger.debug("Batch of %s runs successfully created", len(steps))
         except httpx.HTTPStatusError as e:
             verbose_logger.exception("Literal AI HTTP Error: %s - %s", e.response.status_code, e.response.text)
         except Exception:
@@ -215,7 +233,9 @@ class LiteralAILogger(CustomBatchLogger):
         clean_metadata: Final = logging_payload["metadata"]
         raw_metadata: Final = require_get(kwargs.get("litellm_params", {})).get("metadata", {})
 
-        settings: Final = logging_payload["model_parameters"]
+        model_parameters: Final = logging_payload["model_parameters"]
+        tools: Final = model_parameters.get("tools")
+        settings: Final = {name: value for name, value in model_parameters.items() if name != "tools"}
         messages: Final = logging_payload["messages"]
         response: Final = logging_payload["response"]
         message_completion: Final = _first_message(response)
@@ -231,7 +251,6 @@ class LiteralAILogger(CustomBatchLogger):
                     message["uuid"] = literal_prompt.get("uuid")
                     message["templated"] = True
 
-        tools: Final = settings.pop("tools", None)
         metadata: Final = require_get(raw_metadata)
 
         step: Final[dict[str, object]] = {
