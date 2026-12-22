@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/hashicorp/go-cty/cty"
@@ -855,7 +856,7 @@ func TestResourceLiteLLMModel_ModeValidation(t *testing.T) {
 	valid := []string{
 		"completion", "embedding", "image_generation", "chat", "moderation",
 		"audio_transcription", "audio_speech", "rerank",
-		"responses", "realtime", "image_edit", "ocr", "search", "video_generation", "evaluation",
+		"responses", "realtime", "image_edit", "ocr", "search", "video_generation",
 		"decisions", "extraction",
 	}
 	for _, mode := range valid {
@@ -1516,5 +1517,187 @@ func TestResourceLiteLLMModelHighPrecisionTokenCostNoSpuriousDiff(t *testing.T) 
 	}
 	if tokenCostDiffSuppress("", "0.29", "0.9", nil) {
 		t.Errorf("expected real price drift 0.29 vs 0.9 not to be suppressed")
+	}
+}
+
+func modelInfoBodyWithGroups(groups []string) string {
+	var body map[string]interface{}
+	_ = json.Unmarshal([]byte(modelInfoBody("")), &body)
+	body["model_info"].(map[string]interface{})["access_groups"] = groups
+	b, _ := json.Marshal(body)
+	return string(b)
+}
+
+func TestResourceLiteLLMModelCreateAccessGroups(t *testing.T) {
+	cases := map[string]struct {
+		config  map[string]interface{}
+		want    []interface{}
+		present bool
+	}{
+		"configured groups are sent": {config: map[string]interface{}{"access_groups": []interface{}{"team-a", "team-b"}}, want: []interface{}{"team-a", "team-b"}, present: true},
+		"unset sends nothing":        {config: map[string]interface{}{}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			var createPayload map[string]interface{}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/model/new":
+					_ = json.NewDecoder(r.Body).Decode(&createPayload)
+					w.Write([]byte(modelInfoBody("")))
+				case "/model/info":
+					w.Write([]byte(modelInfoBodyWithGroups([]string{"team-b", "team-a"})))
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+				}
+			}))
+			defer srv.Close()
+
+			cfg := map[string]interface{}{
+				"model_name":          "sonnet-4-5-anthropic",
+				"custom_llm_provider": "anthropic",
+				"base_model":          "claude-sonnet-4-5",
+				"model_api_key":       "<API_KEY>",
+			}
+			maps.Copy(cfg, tc.config)
+			d := schema.TestResourceDataRaw(t, resourceLiteLLMModel().Schema, cfg)
+			if err := resourceLiteLLMModelCreate(d, NewClient(srv.URL, "test-key", true)); err != nil {
+				t.Fatalf("create failed: %v", err)
+			}
+			modelInfo := createPayload["model_info"].(map[string]interface{})
+			got, present := modelInfo["access_groups"]
+			if present != tc.present {
+				t.Fatalf("access_groups present=%v, want %v (%v)", present, tc.present, got)
+			}
+			if present {
+				sent := got.([]interface{})
+				slices.SortFunc(sent, func(a, b interface{}) int { return compareStrings(a.(string), b.(string)) })
+				if !reflect.DeepEqual(sent, tc.want) {
+					t.Errorf("sent %v, want %v", sent, tc.want)
+				}
+			}
+			if n := d.Get("access_groups").(*schema.Set).Len(); n != 2 {
+				t.Errorf("expected 2 groups read back into state regardless of order, got %d", n)
+			}
+		})
+	}
+}
+
+func compareStrings(a, b string) int {
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
+func updateResourceDataWithGroups(t *testing.T, oldGroups, newGroups []interface{}) *schema.ResourceData {
+	t.Helper()
+	res := resourceLiteLLMModel()
+	attrs := map[string]string{
+		"model_name":          "sonnet-4-5-anthropic",
+		"custom_llm_provider": "anthropic",
+		"base_model":          "claude-sonnet-4-5",
+		"access_groups.#":     "0",
+	}
+	for _, g := range oldGroups {
+		attrs["access_groups.#"] = "1"
+		attrs["access_groups."+strconv.Itoa(schema.HashSchema(&schema.Schema{Type: schema.TypeString})(g))] = g.(string)
+	}
+	state := &terraform.InstanceState{ID: "model-123", Attributes: attrs}
+	cfg := map[string]interface{}{
+		"model_name":          "sonnet-4-5-anthropic",
+		"custom_llm_provider": "anthropic",
+		"base_model":          "claude-sonnet-4-5",
+	}
+	if newGroups != nil {
+		cfg["access_groups"] = newGroups
+	}
+	diff, err := res.Diff(context.Background(), state, &terraform.ResourceConfig{Config: cfg}, nil)
+	if err != nil {
+		t.Fatalf("diff failed: %v", err)
+	}
+	d, err := schema.InternalMap(res.Schema).Data(state, diff)
+	if err != nil {
+		t.Fatalf("data failed: %v", err)
+	}
+	return d
+}
+
+func TestResourceLiteLLMModelUpdateAccessGroups(t *testing.T) {
+	var patches []map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPatch:
+			var p map[string]interface{}
+			_ = json.NewDecoder(r.Body).Decode(&p)
+			patches = append(patches, p)
+			w.Write([]byte(modelInfoBody("")))
+		case r.URL.Path == "/model/update":
+			w.Write([]byte(modelInfoBody("")))
+		case r.URL.Path == "/model/info":
+			w.Write([]byte(modelInfoDataEnvelope("")))
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	client := NewClient(srv.URL, "test-key", true)
+
+	d := updateResourceDataWithGroups(t, []interface{}{"old"}, []interface{}{"new"})
+	if err := resourceLiteLLMModelUpdate(d, client); err != nil {
+		t.Fatalf("update failed: %v", err)
+	}
+	if len(patches) != 1 {
+		t.Fatalf("expected 1 PATCH, got %d", len(patches))
+	}
+	mi := patches[0]["model_info"].(map[string]interface{})
+	if !reflect.DeepEqual(mi["access_groups"], []interface{}{"new"}) {
+		t.Errorf("patched access_groups %v, want [new]", mi["access_groups"])
+	}
+	if _, has := mi["display_name"]; has {
+		t.Errorf("access_groups patch must not carry display_name, got %v", mi["display_name"])
+	}
+
+	patches = nil
+	d = updateResourceDataWithGroups(t, []interface{}{"old"}, []interface{}{})
+	if err := resourceLiteLLMModelUpdate(d, client); err != nil {
+		t.Fatalf("update failed: %v", err)
+	}
+	mi = patches[0]["model_info"].(map[string]interface{})
+	if !reflect.DeepEqual(mi["access_groups"], []interface{}{}) {
+		t.Errorf("expected explicit [] to clear groups, got %v", mi["access_groups"])
+	}
+}
+
+func TestResourceLiteLLMModelUpdateOmittedAccessGroupsNoPatchNoDiff(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPatch {
+			t.Errorf("unexpected PATCH %s", r.URL.Path)
+		}
+		if r.URL.Path == "/model/update" {
+			var p map[string]interface{}
+			_ = json.NewDecoder(r.Body).Decode(&p)
+			if _, has := p["model_info"].(map[string]interface{})["access_groups"]; has {
+				t.Errorf("access_groups must not be sent when omitted from config")
+			}
+			w.Write([]byte(modelInfoBody("")))
+			return
+		}
+		w.Write([]byte(`{"data": [` + modelInfoBodyWithGroups([]string{"from-access-group-resource"}) + `]}`))
+	}))
+	defer srv.Close()
+
+	d := updateResourceDataWithGroups(t, []interface{}{"from-access-group-resource"}, nil)
+	if d.HasChange("access_groups") {
+		t.Fatalf("omitted access_groups must not plan a change when the server reports groups")
+	}
+	if err := resourceLiteLLMModelUpdate(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("update failed: %v", err)
+	}
+	if got := d.Get("access_groups").(*schema.Set).List(); !reflect.DeepEqual(got, []interface{}{"from-access-group-resource"}) {
+		t.Errorf("state groups %v", got)
 	}
 }

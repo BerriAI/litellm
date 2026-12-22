@@ -41,7 +41,7 @@ def rust_spend_log_queue_size(prisma_client: object) -> int:
 
 
 def spend_log_writer_runs_in_rust(general_settings: Mapping[str, object]) -> bool:
-    return general_settings.get("use_spend_logs_ledger", True) is not False
+    return general_settings.get("use_spend_logs_ledger", False) is True
 
 
 def _json_default(value: object) -> str:

@@ -2,7 +2,8 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from functools import partial
+from functools import cache, partial
+from itertools import chain
 from types import MappingProxyType
 from typing import Annotated, Final, Literal, TypeAlias
 
@@ -22,6 +23,7 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
     async_convert_urls_to_base64,
     convert_url_to_base64,
 )
+from litellm.litellm_core_utils.routing_common_utils import provider_for_generic_call
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.decisions.transformation import (
     BaseDecisionsConfig,
@@ -43,6 +45,7 @@ from litellm.llms.base_llm.decisions.transformation import (
     without_raw_prompt_cache_breakpoints,
 )
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+from litellm.llms.gemini.decisions.transformation import GeminiDecisionsConfig
 from litellm.llms.openai.decisions.transformation import (
     ir_to_openai_response,
     openai_input_to_ir,
@@ -79,7 +82,12 @@ from litellm.types.decisions import (
 )
 from litellm.types.llms.openai import ChatCompletionUserMessage
 from litellm.types.router import GenericLiteLLMParams
-from litellm.types.utils import LlmProviders, ProviderSpecificHeader, is_decisions_model_mode
+from litellm.types.utils import (
+    LlmProviders,
+    ProviderSpecificHeader,
+    is_decisions_model_mode,
+    normalize_legacy_decisions_mode,
+)
 from litellm.utils import ProviderConfigManager, get_model_cost_key
 
 SystemOneQuestions: TypeAlias = Mapping[str, DecisionQuestion | Mapping[str, object]]
@@ -314,15 +322,21 @@ def supported_decisions_providers() -> tuple[str, ...]:
     )
 
 
-def get_decisions_provider_config(model: str, custom_llm_provider: str) -> BaseDecisionsConfig:
+def _decisions_provider_config(model: str, custom_llm_provider: str) -> BaseDecisionsConfig | None:
     provider: Final = next((member for member in LlmProviders if member.value == custom_llm_provider), None)
-    provider_config: Final = (
-        None if provider is None else ProviderConfigManager.get_provider_decisions_config(model, provider)
-    )
+    return None if provider is None else ProviderConfigManager.get_provider_decisions_config(model, provider)
+
+
+def get_decisions_provider_config(model: str, custom_llm_provider: str) -> BaseDecisionsConfig:
+    provider_config: Final = _decisions_provider_config(model, custom_llm_provider)
     if provider_config is None:
-        supported: Final = ", ".join(supported_decisions_providers())
+        supported: Final = supported_decisions_providers()
         raise litellm.BadRequestError(
-            message=f"Unknown Decisions provider '{custom_llm_provider}'. Supported providers: {supported}",
+            message=(
+                f"'{model}' is not a Decisions model on '{custom_llm_provider}'"
+                if custom_llm_provider in supported
+                else f"Unknown Decisions provider '{custom_llm_provider}'. Supported providers: {', '.join(supported)}"
+            ),
             model=model,
             llm_provider=custom_llm_provider,
         )
@@ -341,16 +355,97 @@ def validate_router_connection(model: str, provider: str | None, request: Mappin
         raise litellm.BadRequestError(message=str(error), model=model, llm_provider=provider) from error
 
 
+@cache
+def _provider_request_fields() -> tuple[str, ...]:
+    return tuple(
+        sorted(
+            frozenset(
+                chain.from_iterable(
+                    get_decisions_provider_config("", provider).provider_request_fields
+                    for provider in supported_decisions_providers()
+                )
+            )
+        )
+    )
+
+
+def _sent_provider_fields(kwargs: Mapping[str, object], names: Sequence[str]) -> Mapping[str, object]:
+    return MappingProxyType({name: kwargs[name] for name in names if kwargs.get(name) is not None})
+
+
+class _UserConfigDeployment(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    model_name: str | None = None
+    litellm_params: Mapping[str, object] = Field(default_factory=dict)
+
+
+class _UserConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="allow")
+    model_list: tuple[Mapping[str, object], ...] = ()
+    default_litellm_params: Mapping[str, object] = Field(default_factory=dict)
+
+
+def user_config_for_decisions(user_config: object, model: object) -> Mapping[str, object]:
+    """The user_config without the deployments whose api_base would get the proxy's credentials, refusing the request
+    when only such deployments carry the model name it asks for."""
+    try:
+        config: Final = _UserConfig.model_validate(user_config)
+        deployments: Final = tuple(map(_UserConfigDeployment.model_validate, config.model_list))
+    except ValidationError as error:
+        raise litellm.BadRequestError(message=f"Invalid user_config: {error}", model="", llm_provider="") from error
+    refusals: Final = tuple(
+        _connection_refusal(MappingProxyType({**config.default_litellm_params, **deployment.litellm_params}))
+        for deployment in deployments
+    )
+    kept_names: Final = frozenset(
+        deployment.model_name for deployment, refusal in zip(deployments, refusals) if refusal is None
+    )
+    refused_for_model: Final = next(
+        (refusal for deployment, refusal in zip(deployments, refusals) if refusal and deployment.model_name == model),
+        None,
+    )
+    if refused_for_model is not None and model not in kept_names:
+        raise refused_for_model
+    return MappingProxyType(
+        {
+            **config.model_dump(exclude_unset=True),
+            "model_list": [entry for entry, refusal in zip(config.model_list, refusals) if refusal is None],
+        }
+    )
+
+
+def _connection_refusal(litellm_params: Mapping[str, object]) -> litellm.BadRequestError | None:
+    try:
+        _validate_deployment_connection(litellm_params)
+    except litellm.BadRequestError as error:
+        return error
+    return None
+
+
+def _validate_deployment_connection(litellm_params: Mapping[str, object]) -> None:
+    model: Final = litellm_params.get("model")
+    provider: Final = provider_for_generic_call(litellm_params)
+    if not isinstance(model, str) or provider is None or _decisions_provider_config(model, provider) is None:
+        return
+    validate_router_connection(model, provider, litellm_params)
+
+
 def _ir_request(
-    request: DecisionsRequestFormat, safety_identifier: str | None, drop_params: bool
+    request: DecisionsRequestFormat,
+    safety_identifier: str | None,
+    drop_params: bool,
+    provider_fields: Mapping[str, object],
 ) -> DecisionsIRRequest:
     match request:
         case DecisionsRequestBody():
             return replace(
-                systemone_request_to_ir(request), safety_identifier=safety_identifier, drop_params=drop_params
+                systemone_request_to_ir(request),
+                safety_identifier=safety_identifier,
+                drop_params=drop_params,
+                provider_fields=provider_fields,
             )
         case OpenAIDecisionRequestBody():
-            return replace(openai_request_to_ir(request), drop_params=drop_params)
+            return replace(openai_request_to_ir(request), drop_params=drop_params, provider_fields=provider_fields)
         case _:
             assert_never(request)
 
@@ -396,7 +491,7 @@ class _DeploymentCapabilities(BaseModel):
         if flag is None:
             return None
         mode: Final = self.mode if self.mode is not None else catalog_mode(model, custom_llm_provider)
-        return flag if mode is None or is_decisions_model_mode(mode) else None
+        return flag if mode is None or is_decisions_model_mode(normalize_legacy_decisions_mode(mode)) else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -732,10 +827,14 @@ def _jsonable_fallback(value: object) -> object:
     return dict(_LOGGED_FIELDS_ADAPTER.validate_python(value)) if isinstance(value, Mapping) else str(value)
 
 
-def _logged_request_message(caller_request: object) -> ChatCompletionUserMessage:
-    caller_fields: Final = _LOGGED_FIELDS_ADAPTER.validate_python(
-        to_jsonable_python(caller_request, fallback=_jsonable_fallback, bytes_mode="base64")
+def _jsonable_fields(fields: object) -> Mapping[str, object]:
+    return _LOGGED_FIELDS_ADAPTER.validate_python(
+        to_jsonable_python(fields, fallback=_jsonable_fallback, bytes_mode="base64")
     )
+
+
+def _logged_request_message(caller_request: object, provider_fields: Mapping[str, object]) -> ChatCompletionUserMessage:
+    caller_fields: Final = {**_jsonable_fields(caller_request), **_jsonable_fields(dict(provider_fields))}
     sent_fields: Final = json.dumps(
         dict((name, value) for name, value in caller_fields.items() if value not in (None, [], {}))
     )
@@ -746,7 +845,9 @@ def log_caller_request(kwargs: Mapping[str, object], caller_request: object) -> 
     """Record every request field the caller sent as the logged `messages`, before any validation."""
     logging_obj: Final = kwargs.get("litellm_logging_obj")
     if isinstance(logging_obj, LiteLLMLoggingObj):
-        logging_obj.update_messages([_logged_request_message(caller_request)])
+        logging_obj.update_messages(
+            [_logged_request_message(caller_request, _sent_provider_fields(kwargs, _provider_request_fields()))]
+        )
 
 
 def _config_for_shape(provider_config: BaseDecisionsConfig, fields: RequestFields) -> BaseDecisionsConfig:
@@ -808,9 +909,10 @@ def prepare_call(
         ) from error
 
     try:
-        resolved_api_base, static_api_key = provider_config.resolve_connection(
+        connection_api_base, static_api_key = provider_config.resolve_connection(
             dynamic_api_base or call_api_base, dynamic_api_key or api_key
         )
+        resolved_api_base: Final = provider_config.resolve_call_api_base(connection_api_base, canonical_model, kwargs)
     except (ValueError, httpx.InvalidURL) as error:
         raise litellm.BadRequestError(message=str(error), model=model, llm_provider=provider) from error
     if resolved_api_base is None:
@@ -829,7 +931,13 @@ def prepare_call(
 
     caller_ir_request: Final = _without_malformed_images(
         _without_unsupported_breakpoints(
-            _ir_request(request, request_safety_identifier, _caller_drops_params(kwargs)), provider_config
+            _ir_request(
+                request,
+                request_safety_identifier,
+                _caller_drops_params(kwargs),
+                _sent_provider_fields(kwargs, provider_config.provider_request_fields),
+            ),
+            provider_config,
         ),
         _drops_params(kwargs),
     )
@@ -865,6 +973,7 @@ def prepare_call(
             llm_provider=provider,
         )
     logging_obj: Final = kwargs.get("litellm_logging_obj")
+    served_location: Final = provider_config.served_location(canonical_model, kwargs)
     if isinstance(logging_obj, LiteLLMLoggingObj):
         logging_obj.update_from_kwargs(
             kwargs=dict(kwargs),
@@ -875,6 +984,7 @@ def prepare_call(
                 "input_cost_per_query": (
                     kwargs.get("input_cost_per_query") if provider in QUERY_PRICED_DECISIONS_PROVIDERS else None
                 ),
+                **({"vertex_location": served_location} if served_location is not None else {}),
             },
             custom_llm_provider=provider,
         )
@@ -909,7 +1019,7 @@ def _with_data_urls(call: DecisionsCall, data_urls: Mapping[str, str]) -> Decisi
 
 def _remaining_image_bytes(call: DecisionsCall) -> int | None:
     total: Final = call.provider_config.max_total_image_bytes
-    if call.custom_llm_provider != "gemini" or total is None:
+    if not isinstance(call.provider_config, GeminiDecisionsConfig) or total is None:
         return None
     _checked_image_sizes(call)
     return total - sum(_decoded_image_bytes(image) for image in input_images(call.ir_request.input))
@@ -1008,7 +1118,7 @@ def _checked_image_types(call: DecisionsCall) -> DecisionsCall:
 
 def _checked_image_count(call: DecisionsCall) -> DecisionsCall:
     max_images: Final = call.provider_config.max_images
-    image_count: Final = len(input_images(call.ir_request.input))
+    image_count: Final = len(input_images(call.ir_request.input)) + len(call.ir_request.assets)
     if max_images is None or image_count <= max_images:
         return call
     raise litellm.BadRequestError(
@@ -1018,11 +1128,22 @@ def _checked_image_count(call: DecisionsCall) -> DecisionsCall:
     )
 
 
+def _decoded_base64_bytes(data: str) -> int:
+    return len(data.rstrip("=")) * 3 // 4
+
+
 def _decoded_image_bytes(image: DecisionsImage) -> int:
     if isinstance(image, DecisionsBase64Image):
-        return len(image.base64.rstrip("=")) * 3 // 4
+        return _decoded_base64_bytes(image.base64)
     marker_at: Final = image.lower().find(_BASE64_MARKER)
-    return 0 if marker_at < 0 else len(image[marker_at + len(_BASE64_MARKER) :].rstrip("=")) * 3 // 4
+    return 0 if marker_at < 0 else _decoded_base64_bytes(image[marker_at + len(_BASE64_MARKER) :])
+
+
+def _image_sizes(request: DecisionsIRRequest) -> tuple[int, ...]:
+    return (
+        *(_decoded_image_bytes(image) for image in input_images(request.input)),
+        *(_decoded_base64_bytes(asset.data_base64) for asset in request.assets.values()),
+    )
 
 
 def _byte_limit(limit: int) -> str:
@@ -1030,7 +1151,7 @@ def _byte_limit(limit: int) -> str:
 
 
 def _image_size_error(call: DecisionsCall) -> str | None:
-    sizes: Final = tuple(_decoded_image_bytes(image) for image in input_images(call.ir_request.input))
+    sizes: Final = _image_sizes(call.ir_request)
     largest: Final = max(sizes, default=0)
     per_image: Final = call.provider_config.max_image_bytes
     total: Final = call.provider_config.max_total_image_bytes
@@ -1066,7 +1187,7 @@ def _request_body(call: DecisionsCall) -> Mapping[str, object]:
 
 
 def _logged_request_body(call: DecisionsCall) -> Mapping[str, object]:
-    if call.custom_llm_provider == "gemini":
+    if isinstance(call.provider_config, GeminiDecisionsConfig):
         return ir_to_systemone_request(call.model, call.ir_request)
     return _request_body(call)
 

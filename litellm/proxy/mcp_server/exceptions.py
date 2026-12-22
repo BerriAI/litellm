@@ -27,6 +27,12 @@ class MCPServerURLCredentialsError(HTTPException):
         )
 
 
+class MCPOAuthEndpointRefused(HTTPException):
+    def __init__(self, field: str) -> None:
+        self.field = field
+        super().__init__(status_code=503, detail=f"OAuth {field} was refused")
+
+
 class MCPUpstreamAuthError(Exception):
     """Raised when an upstream MCP server returns an authentication failure
     (typically HTTP 401) and the gateway should surface it transparently to
@@ -92,7 +98,8 @@ class MCPUpstreamAuthError(Exception):
         ``get_passthrough_resource_metadata_url`` in ``oauth_utils.py``.
         """
         use_aggregate_metadata: Final = (
-            (self.required_scope is not None or self.managed_reauth)
+            not self.local_challenge
+            and (self.required_scope is not None or self.managed_reauth)
             and request_path is not None
             and (
                 request_path.rstrip("/") == "/mcp"
