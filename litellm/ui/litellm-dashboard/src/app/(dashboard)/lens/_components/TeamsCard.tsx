@@ -5,8 +5,8 @@ import { ChevronRight } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { formatUsd } from "@/app/(dashboard)/usage/_components/components/overview/overviewData";
 import { cn } from "@/lib/cva.config";
-import { CacheFooter, CardColumns, InsightsCard, Kpi, KpiStrip, SectionTitle, TaskBars } from "./CardParts";
-import { exactUsd, formatCount, formatTokens, headlineUsd, wholeUsd } from "./insightsFormat";
+import { CacheFooter, CardColumns, InsightsCard, KpiStrip, NotAvailable, SectionTitle, TaskBars } from "./CardParts";
+import { exactUsd, formatCount, formatTokens, wholeUsd } from "./insightsFormat";
 import type { InsightsReport, RowSelection, SpendRow, TeamRow } from "./insightsTypes";
 import { periodLabel } from "./periods";
 
@@ -17,12 +17,14 @@ export interface ResolvedRow {
 
 export function TeamsCard({
   report,
+  isDemo,
   row,
   selectedTask,
   onSelectRow,
   onSelectTask,
 }: {
   report: InsightsReport;
+  isDemo: boolean;
   row: ResolvedRow;
   selectedTask: string | null;
   onSelectRow: (row: RowSelection) => void;
@@ -33,44 +35,45 @@ export function TeamsCard({
   const { gatewaySpend } = company;
   const dates = periodLabel(period, i18n.language);
   const sources = t(
-    gatewaySpend === null ? "lensSpendInsights.outcomes.gatewaySource" : "lensSpendInsights.teams.sources",
+    gatewaySpend === null ? "lensSpendInsights.outcomes.sources.gateway" : "lensSpendInsights.teams.sources",
   );
   const gatewayOnly = t("lensSpendInsights.kpis.gatewayOnly");
   return (
     <InsightsCard title={t("lensSpendInsights.teams.title")} subtitle={`${dates} · ${sources}`}>
-      <KpiStrip>
-        <Kpi
-          label={t("lensSpendInsights.kpis.aiSpend")}
-          measure={{ kind: "value", value: company.spend, previous: null }}
-          format={headlineUsd}
-          hint={
-            gatewaySpend === null ? null : t("lensSpendInsights.kpis.viaGateway", { spend: wholeUsd(gatewaySpend) })
-          }
-        />
-        <Kpi
-          label={t("lensSpendInsights.kpis.aiTokens")}
-          measure={{ kind: "value", value: company.tokens, previous: null }}
-          format={formatTokens}
-          hint={t("lensSpendInsights.teams.sessionCount", {
-            count: company.sessions,
-            total: formatCount(company.sessions),
-          })}
-        />
-        <Kpi
-          label={t("lensSpendInsights.kpis.costPerSession")}
-          measure={company.costPerSession}
-          format={exactUsd}
-          hint={gatewayOnly}
-        />
-        <Kpi
-          label={t("lensSpendInsights.kpis.costPerMillionTokens")}
-          measure={company.costPerMillionTokens}
-          format={exactUsd}
-          hint={gatewayOnly}
-        />
-      </KpiStrip>
+      <KpiStrip
+        items={[
+          {
+            label: t("lensSpendInsights.kpis.aiSpend"),
+            measure: { kind: "value", value: company.spend, previous: null },
+            format: wholeUsd,
+            hint:
+              gatewaySpend === null ? null : t("lensSpendInsights.kpis.viaGateway", { spend: wholeUsd(gatewaySpend) }),
+          },
+          {
+            label: t("lensSpendInsights.kpis.aiTokens"),
+            measure: { kind: "value", value: company.tokens, previous: null },
+            format: formatTokens,
+            hint: t("lensSpendInsights.teams.sessionCount", {
+              count: company.sessions,
+              total: formatCount(company.sessions),
+            }),
+          },
+          {
+            label: t("lensSpendInsights.kpis.costPerSession"),
+            measure: company.costPerSession,
+            format: exactUsd,
+            hint: gatewayOnly,
+          },
+          {
+            label: t("lensSpendInsights.kpis.costPerMillionTokens"),
+            measure: company.costPerMillionTokens,
+            format: exactUsd,
+            hint: gatewayOnly,
+          },
+        ]}
+      />
       <CardColumns
-        main={<TeamTable teams={report.teams} row={row} onSelectRow={onSelectRow} />}
+        main={<TeamTable teams={report.teams} isDemo={isDemo} row={row} onSelectRow={onSelectRow} />}
         side={<RowDetail row={row.person ?? row.team} selectedTask={selectedTask} onSelectTask={onSelectTask} />}
       />
       <CacheFooter cache={company.cache} />
@@ -83,10 +86,12 @@ const NAME_BUTTON =
 
 function TeamTable({
   teams,
+  isDemo,
   row,
   onSelectRow,
 }: {
   teams: readonly TeamRow[];
+  isDemo: boolean;
   row: ResolvedRow;
   onSelectRow: (row: RowSelection) => void;
 }) {
@@ -94,6 +99,11 @@ function TeamTable({
   const [collapsed, setCollapsed] = useState(false);
   const maxSpend = Math.max(...teams.map(({ spend }) => spend));
   const maxPrs = Math.max(0, ...teams.map(({ mergedPrs }) => (mergedPrs.kind === "value" ? mergedPrs.value : 0)));
+  const splitByModel = teams.some(
+    ({ mergedPrs }) => mergedPrs.kind === "unavailable" && mergedPrs.reason === "notByModel",
+  );
+  const liveFootnote = isDemo ? "demo" : "live";
+  const footnote = splitByModel ? "byModel" : liveFootnote;
   const selectTeam = (team: TeamRow) => {
     setCollapsed(!collapsed && team.id === row.team.id && row.person === null);
     onSelectRow({ teamId: team.id, personId: null });
@@ -190,7 +200,7 @@ function TeamTable({
         </table>
       </div>
       <p className="mt-2 max-w-prose text-sm leading-5 text-muted-foreground">
-        {t("lensSpendInsights.teams.footnote")}
+        {t(`lensSpendInsights.teams.footnote.${footnote}`)}
       </p>
     </>
   );
@@ -256,8 +266,12 @@ function RowCells({ row, maxSpend, maxPrs }: { row: SpendRow; maxSpend: number; 
       </HeatCell>
       {prs === null ? (
         <td className="px-0.5 py-0">
-          <div className="flex h-9 items-center justify-end rounded-[4px] bg-muted px-3 text-muted-foreground">
-            {t("lensSpendInsights.teams.noPrData")}
+          <div className="flex h-9 items-center justify-end rounded-[4px] bg-muted px-3 whitespace-nowrap text-muted-foreground">
+            {row.mergedPrs.kind === "unavailable" && row.mergedPrs.reason === "notByModel" ? (
+              <NotAvailable reason={row.mergedPrs.reason} />
+            ) : (
+              t("lensSpendInsights.teams.noPrData")
+            )}
           </div>
         </td>
       ) : (
@@ -285,7 +299,8 @@ function RowDetail({
   const facts = [
     t("lensSpendInsights.teams.spent", { spend: exactUsd(row.spend) }),
     sessions !== null && t("lensSpendInsights.teams.sessionCount", { count: sessions, total: formatCount(sessions) }),
-    mergedPrs.kind === "value" && t("lensSpendInsights.teams.prCount", { count: mergedPrs.value }),
+    mergedPrs.kind === "value" &&
+      t("lensSpendInsights.teams.prCount", { count: mergedPrs.value, total: formatCount(mergedPrs.value) }),
   ].filter(Boolean);
   return (
     <section aria-label={row.name} aria-live="polite">

@@ -1,5 +1,5 @@
 import type { Period } from "../insightsTypes";
-import { daysIn } from "../periods";
+import { addDays, daysIn } from "../periods";
 import {
   ASTRA,
   DECEMBER_DAY_SHAPE,
@@ -10,6 +10,7 @@ import {
   DEMO_PEOPLE,
   type DemoBlock,
   type DemoPerson,
+  CACHE_LIFT_BY_CLIENT,
   DEVELOPER,
   DEVELOPER_DAILY_ASTRA,
   DEVELOPER_DAILY_SESSIONS,
@@ -37,6 +38,7 @@ export interface DemoPullRequest {
   day: string;
   user: string;
   project: string;
+  client: string | null;
   cycleHours: number;
 }
 
@@ -51,6 +53,8 @@ export interface DemoDeployment extends DemoDefect {
 }
 
 const INPUT_SHARE = 0.93;
+const UNLINKED_PR_SHARE = 0.08;
+const LINK_WINDOW_DAYS = 14;
 const ENGINEERING_PROJECTS = ["web-app", "public-api", "mobile-app", "infrastructure"];
 
 const sum = (values: readonly number[]): number => values.reduce((total, value) => total + value, 0);
@@ -155,7 +159,7 @@ const groupSessions = (block: DemoBlock, people: readonly DemoPerson[], totals: 
   );
 
   const inputTokens = tokens.map((count) => Math.round(count * INPUT_SHARE));
-  const rawShare = priced.map(({ seed }) => 0.12 * (noise(seed + 6) - 0.5));
+  const rawShare = priced.map(({ client, seed }) => CACHE_LIFT_BY_CLIENT[client] + 0.08 * (noise(seed + 6) - 0.5));
   const drift = sum(rawShare.map((share, i) => share * inputTokens[i])) / sum(inputTokens);
   const cachedShare = rawShare.map((share) => share - drift + totals.cachedShare);
   const byShare = cachedShare.map((_, i) => i).sort((a, b) => cachedShare[a] - cachedShare[b]);
@@ -190,7 +194,23 @@ const eventDays = (block: DemoBlock, count: number, seed: number): string[] => {
   return daysIn(block).flatMap((day, i) => Array.from({ length: perDay[i] }, () => day));
 };
 
-const pullRequests = (block: DemoBlock): DemoPullRequest[] => {
+const linkedClient = (
+  sessions: readonly DemoSession[],
+  { day, project }: { day: string; project: string },
+  seed: number,
+): string | null => {
+  if (noise(seed) < UNLINKED_PR_SHARE) return null;
+  const earliest = addDays(day, -LINK_WINDOW_DAYS);
+  const recent = sessions.filter((session) => session.day <= day && session.day >= earliest);
+  const sameProject = recent.filter((session) => session.project === project);
+  const candidates = sameProject.length > 0 ? sameProject : recent;
+  return candidates.length > 0 ? pick(candidates, seed + 1).client : null;
+};
+
+const pullRequests = (
+  block: DemoBlock,
+  sessionsByUser: ReadonlyMap<string, readonly DemoSession[]>,
+): DemoPullRequest[] => {
   const seed = Number(block.start.replaceAll("-", "")) + 500;
   const perPerson = apportion(
     block.mergedPrs,
@@ -199,12 +219,15 @@ const pullRequests = (block: DemoBlock): DemoPullRequest[] => {
   const authors = engineers.flatMap((person, i) => Array.from({ length: perPerson[i] }, () => person));
   const days = eventDays(block, block.mergedPrs, seed);
   const shuffled = authors.map((_, i) => i).sort((a, b) => noise(seed + a) - noise(seed + b));
-  return authors.map((person, i) => ({
-    day: days[shuffled[i]],
-    user: person.id,
-    project: pick(person.projects, seed + i * 7),
-    cycleHours: spreadAround(block.cycleHours, shuffled[i], 1, 7),
-  }));
+  return authors.map((person, i) => {
+    const opened = { day: days[shuffled[i]], project: pick(person.projects, seed + i * 7) };
+    return {
+      ...opened,
+      user: person.id,
+      client: linkedClient(sessionsByUser.get(person.id) ?? [], opened, seed + i * 11),
+      cycleHours: spreadAround(block.cycleHours, shuffled[i], 1, 7),
+    };
+  });
 };
 
 const defects = (block: DemoBlock): DemoDefect[] =>
@@ -234,15 +257,19 @@ export interface DemoRecords {
   deployments: readonly DemoDeployment[];
 }
 
-const buildRecords = (): DemoRecords => ({
-  sessions: DEMO_BLOCKS.flatMap((block) => [
+const buildRecords = (): DemoRecords => {
+  const sessions = DEMO_BLOCKS.flatMap((block) => [
     ...groupSessions(block, engineers, block.engineering),
     ...groupSessions(block, others, block.others),
-  ]),
-  pullRequests: DEMO_BLOCKS.flatMap(pullRequests),
-  defects: DEMO_BLOCKS.flatMap(defects),
-  deployments: DEMO_BLOCKS.flatMap(deployments),
-});
+  ]);
+  const sessionsByUser = Map.groupBy(sessions, ({ user }) => user);
+  return {
+    sessions,
+    pullRequests: DEMO_BLOCKS.flatMap((block) => pullRequests(block, sessionsByUser)),
+    defects: DEMO_BLOCKS.flatMap(defects),
+    deployments: DEMO_BLOCKS.flatMap(deployments),
+  };
+};
 
 const cache = new Map<"records", DemoRecords>();
 

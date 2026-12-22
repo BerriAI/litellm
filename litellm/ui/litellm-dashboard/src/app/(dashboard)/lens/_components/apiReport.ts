@@ -71,6 +71,8 @@ export const reportFromApi = (
         recoveryMinutes: NOT_CONNECTED,
       },
       cache: null,
+      isNarrowed: false,
+      unlinkedPrs: 0,
     },
     company: {
       spend: data.total_spend,

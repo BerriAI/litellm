@@ -15,7 +15,7 @@ import type {
   TaskSpend,
   UnavailableReason,
 } from "../insightsTypes";
-import { CLIENTS } from "../clientCatalog";
+import { CLIENTS, OTHER_CLIENT } from "../clientCatalog";
 import {
   chartPeriods,
   dayCount,
@@ -85,19 +85,18 @@ const sliceRecords = (filters: FacetFilters, people: readonly DemoPerson[], peri
   const inProject = ({ project }: { project: string }) => allows(filters.project, project);
   const splitsGateway = filters.project.length + filters.client.length + filters.model.length > 0;
   const days = period ? dayCount(period) : 0;
+  const byClientAndModel = ({ client, model }: { client: string; model: string }) =>
+    allows(filters.client, client) && allows(filters.model, model);
   const engineering = people.some(({ team }) => team === DEMO_ENGINEERING);
   return {
     people,
     days,
     sessions: records.sessions.filter(
-      (session) =>
-        inPeriod(session) &&
-        ids.has(session.user) &&
-        inProject(session) &&
-        allows(filters.client, session.client) &&
-        allows(filters.model, session.model),
+      (session) => inPeriod(session) && ids.has(session.user) && inProject(session) && byClientAndModel(session),
     ),
-    pullRequests: records.pullRequests.filter((pr) => inPeriod(pr) && ids.has(pr.user) && inProject(pr)),
+    pullRequests: records.pullRequests.filter(
+      (pr) => inPeriod(pr) && ids.has(pr.user) && inProject(pr) && allows(filters.client, pr.client ?? OTHER_CLIENT),
+    ),
     defects: records.defects.filter((defect) => engineering && inPeriod(defect) && inProject(defect)),
     deployments: records.deployments.filter((deploy) => engineering && inPeriod(deploy) && inProject(deploy)),
     subscriptionCents: splitsGateway
@@ -125,12 +124,13 @@ const cacheUse = ({ sessions }: Slice): CacheUse | null => {
 };
 
 const mergedPrs = (filters: FacetFilters, now: Slice, before: Slice | null): Measure =>
-  filters.client.length + filters.model.length > 0
-    ? unavailable("notByClientOrModel")
+  filters.model.length > 0
+    ? unavailable("notByModel")
     : measure(now.pullRequests.length, before && before.pullRequests.length);
 
 const serviceMeasure = (filters: FacetFilters, value: () => Measure): Measure => {
-  if (filters.client.length + filters.model.length > 0) return unavailable("notByClientOrModel");
+  if (filters.model.length > 0) return unavailable("notByModel");
+  if (filters.client.length > 0) return unavailable("notByClient");
   return filters.user.length > 0 ? unavailable("notByPerson") : value();
 };
 
@@ -170,12 +170,12 @@ const outcomesReport = (
   if (engineers.length === 0 || (now.sessions.length === 0 && now.pullRequests.length === 0)) return null;
   const before = previous && sliceRecords(filters, engineers, previous);
   const prs = mergedPrs(filters, now, before);
-  const splitByUsage = prs.kind === "unavailable";
+  const splitByModel = prs.kind === "unavailable";
   const months = chartPeriods(period).flatMap(({ month, period: window }) => {
     const covered = overlap(window, DEMO_COVERAGE);
     if (!covered) return [];
     const slice = sliceRecords(filters, engineers, covered);
-    return [{ month, usage: tokensIn(slice), mergedPrs: splitByUsage ? null : slice.pullRequests.length }];
+    return [{ month, usage: tokensIn(slice), mergedPrs: splitByModel ? null : slice.pullRequests.length }];
   });
   const cycle = (slice: Slice) => median(slice.pullRequests.map(({ cycleHours }) => cycleHours));
   const perPr = (slice: Slice) => ratio(dollars(totalCents(slice)), slice.pullRequests.length);
@@ -185,9 +185,9 @@ const outcomesReport = (
     tokens: measure(tokensIn(now), before && tokensIn(before)),
     costPerMillionTokens: measure(costPerMillion(now), before && costPerMillion(before)),
     mergedPrs: prs,
-    cycleHours: splitByUsage ? prs : measure(cycle(now), before && cycle(before)),
+    cycleHours: splitByModel ? prs : measure(cycle(now), before && cycle(before)),
     defects: serviceMeasure(filters, () => measure(now.defects.length, before && before.defects.length)),
-    costPerPr: splitByUsage ? prs : measure(perPr(now), before && perPr(before)),
+    costPerPr: splitByModel ? prs : measure(perPr(now), before && perPr(before)),
     usageUnit: "tokens",
     months,
     sameDaysEachMonth: isSingleMonth(period),
@@ -196,6 +196,8 @@ const outcomesReport = (
     subscriptionSpend: now.subscriptionCents === null ? null : dollars(now.subscriptionCents),
     delivery: deliveryHealth(filters, now),
     cache: cacheUse(now),
+    isNarrowed: filters.project.length + filters.client.length > 0,
+    unlinkedPrs: filters.client.includes(OTHER_CLIENT) ? now.pullRequests.filter((pr) => pr.client === null).length : 0,
   };
 };
 
@@ -255,7 +257,7 @@ export const createDemoSource = (filters: FacetFilters, requested: Period | null
     outcomes: outcomesReport(filters, people, { period: shown, data, previous }),
     company: {
       spend: dollars(totalCents(company)),
-      gatewaySpend: dollars(gatewayCents(company)),
+      gatewaySpend: company.subscriptionCents === null ? null : dollars(gatewayCents(company)),
       tokens: tokensIn(company),
       sessions: company.sessions.length,
       costPerSession: measure(ratio(dollars(gatewayCents(company)), company.sessions.length), null),

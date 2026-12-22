@@ -23062,13 +23062,11 @@
   },
   "lensSpendInsights": {
     "title": "Lens Spend Insights",
-    "description": "What your AI spend delivered, which teams spent it, and the work behind it.",
+    "beta": "Spend Insights is new and in beta. The old Lens is one click away.",
     "views": {
-      "label": "Lens view",
-      "insights": "Spend Insights",
-      "traces": "Traces"
+      "goToOld": "Go back to old mode",
+      "tryInsights": "Try Spend Insights"
     },
-    "tracesUnconfigured": "Traces needs the Lens service, which is not configured on this proxy",
     "demo": {
       "badge": "Demo data",
       "notice": "Real numbers appear once Lens spend labeling is enabled on the proxy."
@@ -23091,6 +23089,7 @@
       "activeLabel": "{{label}}: {{names}}",
       "otherClient": "Other clients",
       "outsideGateway": "Runs outside the gateway, so its use is not measured",
+      "unlinkedPrs": "Includes merged PRs with no linked session",
       "copilotExcluded": "GitHub Copilot runs outside the gateway, so its use is not in these numbers.",
       "ignored": "Only the date filter works with live data so far. The other filters in this link are not applied.",
       "clear": "Clear",
@@ -23105,9 +23104,11 @@
     "unavailable": {
       "title": "Not available",
       "notConnected": "Not connected yet",
-      "notByClientOrModel": "Not tracked by client or model",
+      "notByClient": "Not tracked by client",
+      "notByModel": "Not tracked by model",
       "notByPerson": "Not tracked per person",
-      "noData": "No data in this selection"
+      "noData": "No data in this selection",
+      "note": "{{reason}}: {{names}}."
     },
     "kpis": {
       "aiSpend": "AI spend",
@@ -23129,18 +23130,25 @@
     "outcomes": {
       "title": "Engineering outcomes",
       "compared": "{{current}} vs {{previous}}",
-      "sources": "GitHub, Jira, and billing data",
-      "gatewaySource": "Gateway data",
+      "sources": {
+        "all": "GitHub, Jira, and billing data",
+        "deliveryAndGateway": "GitHub, Jira, and gateway data",
+        "gateway": "Gateway data"
+      },
       "chartTitle": "AI usage and delivery",
       "sameDays": "Days {{from}}–{{to}} of each month",
       "month": "Month",
       "spendByTask": "Spend by task",
       "classified": "{{spend}} classified gateway spend",
       "classifiedAndSubscriptions": "{{spend}} classified gateway spend · {{subscriptions}} in subscriptions",
+      "unlinkedPrs_one": "Other clients includes {{count}} merged PR with no linked session.",
+      "unlinkedPrs_other": "Other clients includes {{count}} merged PRs with no linked session.",
       "noDelivery": "Outcomes cover teams with linked GitHub and Jira data. None of them match these filters."
     },
     "takeaway": {
       "selection": "The selected people",
+      "selectionInSentence": "the selected people",
+      "narrowed": "With these filters, {{takeaway}}",
       "noPrs": "Merged PRs: {{reason}}.",
       "prs": {
         "up_one": "{{name}} merged {{count}} more PR.",
@@ -23185,13 +23193,17 @@
       "costPerPr": "Cost / PR",
       "sessions": "Sessions",
       "noPrData": "No PR data",
-      "footnote": "Expand a team to see its people. Only Engineering has linked GitHub data. Reviews, support, and research can deliver value without a merge.",
+      "footnote": {
+        "live": "Expand a team to see its people. Reviews, support, and research can deliver value without a merge.",
+        "demo": "Expand a team to see its people. Only Engineering has linked GitHub data. Reviews, support, and research can deliver value without a merge.",
+        "byModel": "Expand a team to see its people. Merged PRs are linked to a client, not to a model."
+      },
       "gatewayByTask": "Gateway spend by task",
       "spent": "{{spend}} spent",
       "sessionCount_one": "{{total}} session",
       "sessionCount_other": "{{total}} sessions",
-      "prCount_one": "{{count}} merged PR",
-      "prCount_other": "{{count}} merged PRs",
+      "prCount_one": "{{total}} merged PR",
+      "prCount_other": "{{total}} merged PRs",
       "viaGateway": "{{gateway}} via LiteLLM",
       "viaGatewayAndSubscriptions": "{{gateway}} via LiteLLM · {{subscriptions}} in direct subscriptions",
       "people": {

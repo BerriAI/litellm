@@ -7,7 +7,7 @@ import { OTHER_COLOR } from "@/app/(dashboard)/usage/_components/components/over
 import { cn } from "@/lib/cva.config";
 import { UNLABELED } from "./apiReport";
 import { formatPercent, signedChange, wholeUsd } from "./insightsFormat";
-import type { CacheUse, Measure, TaskSpend } from "./insightsTypes";
+import type { CacheUse, Measure, TaskSpend, UnavailableReason } from "./insightsTypes";
 import { useTaskLabel } from "./useTaskLabel";
 
 export function InsightsCard({
@@ -30,24 +30,44 @@ export function InsightsCard({
   );
 }
 
-export function KpiStrip({ children }: { children: ReactNode }) {
-  return <div className="flex flex-wrap gap-px border-y bg-border">{children}</div>;
-}
-
-export function Kpi({
-  label,
-  measure,
-  format,
-  hint,
-  tinted = false,
-}: {
+export interface KpiItem {
   label: string;
   measure: Measure;
   format: (value: number) => string;
   hint?: string | null;
   tinted?: boolean;
-}) {
-  const { t } = useTranslation();
+}
+
+export function KpiStrip({ items, note }: { items: readonly KpiItem[]; note?: string }) {
+  const { t, i18n } = useTranslation();
+  const missing = Map.groupBy(
+    items.filter(({ measure }) => measure.kind === "unavailable"),
+    ({ measure }) => (measure.kind === "unavailable" ? measure.reason : "noData"),
+  );
+  const list = new Intl.ListFormat(i18n.language, { type: "conjunction" });
+  const notes = [...missing].map(([reason, group]) =>
+    t("lensSpendInsights.unavailable.note", {
+      reason: t(`lensSpendInsights.unavailable.${reason}`),
+      names: list.format(group.map(({ label }) => label)),
+    }),
+  );
+  return (
+    <div className="border-y">
+      <div className="flex flex-wrap gap-px bg-border xl:flex-nowrap">
+        {items.map((item) => (
+          <Kpi key={item.label} {...item} />
+        ))}
+      </div>
+      {(notes.length > 0 || note) && (
+        <p className="border-t px-5 py-2.5 text-sm leading-5 text-muted-foreground">
+          {[...notes, note].filter(Boolean).join(" ")}
+        </p>
+      )}
+    </div>
+  );
+}
+
+function Kpi({ label, measure, format, hint, tinted = false }: KpiItem) {
   const change =
     measure.kind === "value" && measure.previous ? signedChange(measure.value, measure.previous) : undefined;
   return (
@@ -64,22 +84,21 @@ export function Kpi({
       >
         {label}
       </p>
-      {measure.kind === "value" ? (
-        <>
-          <p className="text-[1.65rem] leading-9 font-bold tracking-tight">{format(measure.value)}</p>
-          <p className="min-h-5 text-sm leading-5 text-muted-foreground">{hint ?? change}</p>
-        </>
-      ) : (
-        <>
-          <p className="text-base leading-9 font-semibold text-muted-foreground">
-            {t("lensSpendInsights.unavailable.title")}
-          </p>
-          <p className="min-h-5 max-w-36 text-xs leading-4 text-muted-foreground">
-            {t(`lensSpendInsights.unavailable.${measure.reason}`)}
-          </p>
-        </>
-      )}
+      <p className="text-[1.65rem] leading-9 font-bold tracking-tight">
+        {measure.kind === "value" ? format(measure.value) : <NotAvailable reason={measure.reason} />}
+      </p>
+      <p className="min-h-5 text-sm leading-5 text-muted-foreground">{measure.kind === "value" && (hint ?? change)}</p>
     </div>
+  );
+}
+
+export function NotAvailable({ reason }: { reason: UnavailableReason }) {
+  const { t } = useTranslation();
+  return (
+    <span title={t(`lensSpendInsights.unavailable.${reason}`)} className="font-normal text-muted-foreground">
+      <span aria-hidden="true">—</span>
+      <span className="sr-only">{t("lensSpendInsights.unavailable.title")}</span>
+    </span>
   );
 }
 

@@ -1,4 +1,5 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderWithProviders } from "../../../../tests/test-utils";
 import { getGlobalLitellmHeaderName, setGlobalLitellmHeaderName } from "@/components/networking";
@@ -17,13 +18,22 @@ vi.mock("@/components/lens/EmbeddedLens", () => ({
     return <div>Lens workspace</div>;
   },
 }));
+vi.mock("next/font/google", () => ({ Hanken_Grotesk: () => ({ className: "hanken-grotesk" }) }));
 vi.mock("./_components/spendInsightsApi", () => ({
-  useSpendInsights: insights,
-  useTeamPeople: people,
+  useApiInsights: insights,
+  useApiTeamPeople: people,
 }));
 
 const session = (claims: Record<string, unknown> = {}) =>
   `header.${btoa(JSON.stringify({ key: "dashboard-key", auth_header_name: "X-Gateway-Key", ...claims }))}.signature`;
+
+const team = (team_id: string, team_alias: string, spend: number, merged_prs: number | null = null) => ({
+  team_id,
+  team_alias,
+  spend,
+  merged_prs,
+  by_task: { code_review: spend },
+});
 
 const DATA = {
   total_spend: 1000,
@@ -31,10 +41,14 @@ const DATA = {
   total_tokens: 1_000_000,
   sessions: 10,
   by_task: [{ task: "code_review", spend: 1000 }],
-  by_team: [],
-  by_month: [],
-  optimize: [],
+  by_team: [] as ReturnType<typeof team>[],
+  by_month: [] as { month: string; spend: number; merged_prs: number | null }[],
 };
+
+const live = (data: Partial<typeof DATA> = {}) =>
+  insights.mockReturnValue({ data: { ...DATA, ...data }, isError: false, refetch: vi.fn() });
+
+const kpi = (name: string) => screen.getAllByRole("group", { name })[0];
 
 const TRACES = { searchParams: "?section=traces" };
 
@@ -42,9 +56,10 @@ describe("Lens route", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     setGlobalLitellmHeaderName("Authorization");
-    auth.mockReturnValue({ token: session(), isLoading: false, isAuthorized: true, userRole: "Admin" });
-    insights.mockReturnValue({ data: DATA, isLoading: false, isDemo: false });
-    people.mockReturnValue({ data: [], isLoading: false, isError: false });
+    auth.mockReturnValue({ token: session(), isLoading: false, isAuthorized: true });
+    window.localStorage.clear();
+    live();
+    people.mockReturnValue({ data: [], isError: false });
   });
 
   it.each([
@@ -58,66 +73,113 @@ describe("Lens route", () => {
     expect(workspace).not.toHaveBeenCalled();
   });
 
-  it("opens on Spend Insights and switches to Traces through the URL", async () => {
+  const oldMode = () => screen.getByRole("button", { name: "Go back to old mode" });
+  const insightsHeading = () => screen.queryByRole("heading", { name: "Engineering outcomes" });
+
+  it("opens on Spend Insights, goes back to old mode, and returns, clearing each mode's URL state", async () => {
     const onUrlUpdate = vi.fn();
-    renderWithProviders(<LensPage />, { onUrlUpdate });
-    expect(screen.getByRole("heading", { name: "Engineering outcomes" })).toBeVisible();
+    const url = () => onUrlUpdate.mock.lastCall?.[0].searchParams.toString();
+    renderWithProviders(<LensPage />, { searchParams: "?date_from=2026-12-02&date_to=2026-12-09", onUrlUpdate });
+    expect(insightsHeading()).toBeVisible();
     expect(workspace).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole("radio", { name: "Traces" }));
+    fireEvent.click(oldMode());
     expect(screen.getByText("Lens workspace")).toBeVisible();
-    await waitFor(() => expect(onUrlUpdate.mock.lastCall?.[0].searchParams.toString()).toBe("section=traces"));
+    expect(insightsHeading()).not.toBeInTheDocument();
+    await waitFor(() => expect(url()).toBe("section=traces"));
 
-    fireEvent.click(screen.getByRole("radio", { name: "Spend Insights" }));
-    expect(screen.getByRole("heading", { name: "Engineering outcomes" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Try Spend Insights Beta" }));
+    expect(insightsHeading()).toBeVisible();
     expect(screen.queryByText("Lens workspace")).not.toBeInTheDocument();
-    await waitFor(() => expect(onUrlUpdate.mock.lastCall?.[0].searchParams.toString()).toBe(""));
+    await waitFor(() => expect(url()).toBe(""));
+  });
+
+  it("remembers the chosen mode for the next plain visit until the other one is chosen", () => {
+    const first = renderWithProviders(<LensPage />);
+    fireEvent.click(oldMode());
+    first.unmount();
+
+    const second = renderWithProviders(<LensPage />);
+    expect(screen.getByText("Lens workspace")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: /Try Spend Insights/ }));
+    second.unmount();
+
+    renderWithProviders(<LensPage />);
+    expect(insightsHeading()).toBeVisible();
+  });
+
+  it.each(["?section=insights", "?client=codex", "?date_from=2026-12-02&date_to=2026-12-09"])(
+    "opens the Spend Insights link %s for someone who chose old mode",
+    (searchParams) => {
+      const chosen = renderWithProviders(<LensPage />);
+      fireEvent.click(oldMode());
+      chosen.unmount();
+      renderWithProviders(<LensPage />, { searchParams });
+      expect(insightsHeading()).toBeVisible();
+    },
+  );
+
+  it("does not remember old mode just because a link opened it", () => {
+    renderWithProviders(<LensPage />, TRACES).unmount();
+    renderWithProviders(<LensPage />);
+    expect(insightsHeading()).toBeVisible();
+  });
+
+  it("marks Spend Insights as beta even when new badges are turned off", () => {
+    window.localStorage.setItem("disableShowNewBadge", "true");
+    renderWithProviders(<LensPage />);
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Lens Spend Insights Beta");
+    expect(screen.getByText(/new and in beta. The old Lens is one click away/)).toBeVisible();
   });
 
   it("shows unlabeled spend so task rows add up to the headline total", () => {
-    insights.mockReturnValue({ data: { ...DATA, total_spend: 1250 }, isLoading: false, isDemo: false });
+    live({ total_spend: 1250 });
     renderWithProviders(<LensPage />);
-    expect(screen.getByText("Unlabeled")).toBeVisible();
-    expect(screen.getByText("$250")).toBeVisible();
+    expect(screen.getByRole("button", { name: /Unlabeled/ })).toHaveTextContent("$250");
   });
 
-  it("shows no merged PR count or cost per PR until GitHub is connected", () => {
-    const byMonth = [{ month: "2026-12", spend: 1000, merged_prs: null }];
-    insights.mockReturnValue({ data: { ...DATA, by_month: byMonth }, isLoading: false, isDemo: false });
+  it("says what is not connected yet instead of filling real data with demo numbers", () => {
+    live({
+      by_month: [{ month: "2026-12", spend: 1000, merged_prs: null }],
+      by_team: [team("ops", "Operations", 1000)],
+    });
     renderWithProviders(<LensPage />);
-    expect(screen.getByRole("link", { name: "Connect GitHub to see merged PRs" })).toBeVisible();
-    expect(screen.queryByText("Cost per PR")).not.toBeInTheDocument();
-    expect(screen.queryByText("Merged PRs")).not.toBeInTheDocument();
+    expect(kpi("Merged PRs")).toHaveTextContent("Not available");
+    const note = "Not connected yet: Merged PRs, Median cycle time, Post-release defects, and Cost per PR.";
+    expect(screen.getByText(note)).toBeVisible();
+    expect(screen.getByText("Daily work by task and model is not connected yet.")).toBeVisible();
+    expect(screen.queryByText("Demo data")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Only Engineering has linked/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/came from cache/)).not.toBeInTheDocument();
   });
 
-  const team = (team_id: string, team_alias: string, spend: number, merged_prs: number | null = null) => ({
-    team_id,
-    team_alias,
-    spend,
-    merged_prs,
-    by_task: { code_review: spend },
-  });
-  it("loads the open team's people for the page's date range and follows the team you select", () => {
-    const byTeam = [team("team-ops", "Operations", 200), team("team-eng", "Engineering", 800)];
-    insights.mockReturnValue({ data: { ...DATA, by_team: byTeam }, isLoading: false, isDemo: false });
+  it("keeps real totals on the page when no team has spend", () => {
     renderWithProviders(<LensPage />);
-    const [[pageRange]] = insights.mock.calls;
-    expect(pageRange).toEqual({ start_date: expect.any(String), end_date: expect.any(String) });
-    expect(people).toHaveBeenLastCalledWith("team-eng", pageRange, false);
+    expect(kpi("AI spend")).toHaveTextContent("$1,000");
+    expect(screen.queryByText("Nothing matches these filters")).not.toBeInTheDocument();
+  });
+
+  it("disables the filters real data cannot answer and says a shared link's filters are not applied", () => {
+    renderWithProviders(<LensPage />, { searchParams: "?client=codex" });
+    expect(screen.getByRole("combobox", { name: "Team" })).toBeDisabled();
+    expect(screen.getByRole("status")).toHaveTextContent("Only the date filter works with live data so far");
+  });
+
+  it("loads people for the selected team over the dates in the URL", async () => {
+    const period = { start: "2026-12-02", end: "2026-12-09" };
+    live({ by_team: [team("team-ops", "Operations", 200), team("team-eng", "Engineering", 800)] });
+    renderWithProviders(<LensPage />, { searchParams: `?date_from=${period.start}&date_to=${period.end}` });
+    expect(insights).toHaveBeenLastCalledWith(period, true);
+    expect(people).toHaveBeenLastCalledWith("team-eng", period);
     fireEvent.click(screen.getByRole("button", { name: "Operations" }));
-    expect(people).toHaveBeenLastCalledWith("team-ops", pageRange, false);
+    await waitFor(() => expect(people).toHaveBeenLastCalledWith("team-ops", period));
     expect(screen.getByRole("region", { name: "Operations" })).toHaveTextContent("$200.00 spent");
   });
 
   it("collapses the open team when it is selected again", () => {
-    insights.mockReturnValue({
-      data: { ...DATA, by_team: [team("team-eng", "Engineering", 1000)] },
-      isLoading: false,
-      isDemo: false,
-    });
+    live({ by_team: [team("team-eng", "Engineering", 1000)] });
     people.mockReturnValue({
       data: [{ user_id: "u1", user_email: "dev@example.com", spend: 900, merged_prs: 3, by_task: {} }],
-      isLoading: false,
       isError: false,
     });
     renderWithProviders(<LensPage />);
@@ -127,62 +189,31 @@ describe("Lens route", () => {
   });
 
   it("says a team has no PR data instead of showing zero PRs", () => {
-    const byTeam = [team("team-eng", "Engineering", 800, 4), team("team-ops", "Operations", 200)];
-    insights.mockReturnValue({ data: { ...DATA, by_team: byTeam }, isLoading: false, isDemo: false });
+    live({ by_team: [team("team-eng", "Engineering", 800, 4), team("team-ops", "Operations", 200)] });
     renderWithProviders(<LensPage />);
     expect(screen.getByRole("row", { name: /Engineering/ })).toHaveTextContent("$200.00");
-    const operations = screen.getByRole("row", { name: /Operations/ });
-    expect(within(operations).getByText("No PR data")).toBeVisible();
-    expect(screen.queryByRole("columnheader", { name: "Sessions" })).not.toBeInTheDocument();
+    expect(within(screen.getByRole("row", { name: /Operations/ })).getByText("No PR data")).toBeVisible();
   });
 
-  it("leaves out measures real data does not have yet", () => {
-    renderWithProviders(<LensPage />);
-    for (const label of ["Median cycle time", "Post-release defects", "Delivery health"])
-      expect(screen.queryByText(label)).not.toBeInTheDocument();
-    expect(screen.queryByText(/came from cache/)).not.toBeInTheDocument();
-  });
-
-  it("shows gateway activity as unavailable for real data and still opens Traces", () => {
-    renderWithProviders(<LensPage />);
-    expect(screen.getByText(/not available from this proxy yet/)).toBeVisible();
-    expect(screen.queryByRole("radio", { name: "Sessions" })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Open traces" }));
-    expect(screen.getByText("Lens workspace")).toBeVisible();
-  });
-
-  it.each(["", "?insight=outcomes", "?insight=teams", "?insight=work&insight_team=gone"])(
-    "answers everything on one page at %j",
-    (searchParams) => {
-      renderWithProviders(<LensPage />, { searchParams });
-      const sections = screen.getAllByRole("heading", { level: 2 }).map((heading) => heading.textContent);
-      expect(sections).toEqual(["Engineering outcomes", "AI spend by team", "Gateway activity"]);
-      expect(screen.queryByRole("tab")).not.toBeInTheDocument();
-      expect(screen.getAllByRole("link", { name: /Find savings/ })).toHaveLength(1);
-      expect(screen.getAllByRole("button", { name: "Export report" })).toHaveLength(1);
-    },
-  );
-
-  it.each([
-    ["Admin", 1],
-    ["Internal User", 0],
-  ])("links %s to budgets only when they can open that page", (userRole, links) => {
-    auth.mockReturnValue({ token: session(), isLoading: false, isAuthorized: true, userRole });
-    renderWithProviders(<LensPage />);
-    expect(screen.queryAllByRole("link", { name: "Review budget" })).toHaveLength(links);
-    expect(screen.getByRole("link", { name: /Find savings/ })).toHaveAttribute(
-      "href",
-      expect.stringMatching(/cost-optimization$/),
+  it("offers a retry, not demo data, when real data stops loading", () => {
+    const refetch = vi.fn();
+    insights.mockImplementation(({ start }: { start: string }) =>
+      start === "2026-12-02" ? { data: undefined, isError: true, refetch } : { data: DATA, isError: false },
     );
+    renderWithProviders(<LensPage />, { searchParams: "?date_from=2026-12-02&date_to=2026-12-09" });
+    expect(screen.queryByText("Demo data")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /retry|try again/i }));
+    expect(refetch).toHaveBeenCalledOnce();
   });
 
   it.each([
+    "?section=traces",
     "?tab=traces&team_id=team-1",
     "?trace=trace-1",
     "?trace_ref=ref-1&span=span-1",
     "?view=sessions",
     "?days=7",
-  ])("keeps the Lens workspace deep link %s on Traces", (search) => {
+  ])("opens the old Lens link %s in old mode", (search) => {
     renderWithProviders(<LensPage />, { searchParams: search });
     expect(screen.getByText("Lens workspace")).toBeVisible();
     expect(screen.queryByRole("heading", { name: "Engineering outcomes" })).not.toBeInTheDocument();
@@ -204,17 +235,73 @@ describe("Lens route", () => {
       expect.objectContaining({ accessToken: "dashboard-key", headerName: "Authorization" }),
     );
   });
+});
 
-  it("marks demo data with a badge and asks the people hook for demo people", () => {
-    const byTeam = [team("team-eng", "Engineering", 1000, 9)];
-    insights.mockReturnValue({ data: { ...DATA, by_team: byTeam }, isLoading: false, isDemo: true });
-    renderWithProviders(<LensPage />);
-    expect(screen.getByText("Demo data")).toBeVisible();
-    expect(people).toHaveBeenCalledWith("team-eng", expect.anything(), true);
+describe("Spend Insights filters on demo data", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    auth.mockReturnValue({ token: session(), isLoading: false, isAuthorized: true });
+    window.localStorage.clear();
+    insights.mockReturnValue({ data: undefined, isError: true, refetch: vi.fn() });
+    people.mockReturnValue({ data: undefined, isError: false });
   });
 
-  it("shows no demo badge for real data", () => {
-    renderWithProviders(<LensPage />);
-    expect(screen.queryByText("Demo data")).not.toBeInTheDocument();
+  const open = (searchParams = "") => {
+    const onUrlUpdate = vi.fn();
+    renderWithProviders(<LensPage />, { searchParams, onUrlUpdate });
+    return { url: () => onUrlUpdate.mock.lastCall?.[0].searchParams.toString() };
+  };
+
+  it("restores a filtered view from its link and says which measures cannot be split", () => {
+    open("?team=engineering&client=claude-code,codex");
+    expect(screen.getByRole("combobox", { name: "Client: Claude Code, Codex" })).toBeVisible();
+    expect(screen.getByRole("combobox", { name: "Team: Engineering" })).toBeVisible();
+    expect(kpi("Merged PRs")).toHaveTextContent(/PRs\d+/);
+    expect(kpi("Cost per PR")).toHaveTextContent(/PR\$\d+\.\d\d/);
+    expect(screen.getByText("Not tracked by client: Post-release defects.")).toBeVisible();
+    expect(kpi("AI spend")).not.toHaveTextContent("$18,122");
+    expect(screen.queryByRole("button", { name: "Operations" })).not.toBeInTheDocument();
+  });
+
+  it("explains missing PRs the same way in both cards when a model is picked", () => {
+    open("?model=gpt-6.2-sol");
+    expect(screen.getByText(/^Not tracked by model: Merged PRs/)).toBeVisible();
+    expect(screen.getByText(/Merged PRs are linked to a client, not to a model/)).toBeVisible();
+    expect(screen.queryByText(/Only Engineering has linked/)).not.toBeInTheDocument();
+    const engineering = screen.getByRole("row", { name: /Engineering/ });
+    expect(within(engineering).queryByText("No PR data")).not.toBeInTheDocument();
+  });
+
+  it("writes a picked client to the URL and clears every filter at once", async () => {
+    const user = userEvent.setup();
+    const { url } = open("?team=engineering");
+    await user.click(screen.getByRole("combobox", { name: "Client" }));
+    await user.click(await screen.findByRole("option", { name: "Codex" }));
+    await waitFor(() => expect(url()).toBe("team=engineering&client=codex"));
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", { name: "Clear" }));
+    await waitFor(() => expect(url()).toBe(""));
+    expect(kpi("AI spend")).toHaveTextContent("$18,122");
+  });
+
+  it("explains that GitHub Copilot is not measured and offers a way back", async () => {
+    open("?client=copilot");
+    expect(screen.getByText(/Copilot runs outside the gateway/)).toBeVisible();
+    expect(screen.getByText("Nothing matches these filters")).toBeVisible();
+    expect(screen.queryByText("$0")).not.toBeInTheDocument();
+    fireEvent.click(screen.getAllByRole("button", { name: "Clear" })[1]);
+    expect(await screen.findByRole("heading", { name: "Engineering outcomes" })).toBeVisible();
+  });
+
+  it("shares the current view with its dates fixed", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const clipboard = { writeText } as unknown as Clipboard;
+    vi.spyOn(navigator, "clipboard", "get").mockReturnValue(clipboard);
+    window.history.replaceState(null, "", "/ui/lens/?client=codex");
+    open("?client=codex");
+    fireEvent.click(screen.getByRole("button", { name: "Share" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledOnce());
+    expect(new URL(writeText.mock.lastCall?.[0]).search).toBe("?client=codex&date_from=2026-12-01&date_to=2026-12-16");
+    vi.restoreAllMocks();
   });
 });

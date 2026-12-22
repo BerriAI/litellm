@@ -1,6 +1,6 @@
 "use client";
 
-import { Bot, Link2 } from "lucide-react";
+import { Bot } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { providerForModel } from "@/app/(dashboard)/usage/_components/components/overview/modelProvider";
 import { Logo } from "@/components/molecules/logo/Logo";
@@ -8,10 +8,9 @@ import { ProviderLogo } from "@/components/molecules/models/ProviderLogo";
 import AdvancedDatePicker from "@/components/shared/advanced_date_picker";
 import type { RelativeTimeOption } from "@/components/shared/date_range_presets";
 import { Button } from "@/components/ui/button";
-import { copyToClipboard } from "@/utils/dataUtils";
 import { clientEntry, OTHER_CLIENT, OUTSIDE_GATEWAY_CLIENT } from "./clientCatalog";
 import { FilterMenu, type FilterOption } from "./FilterMenu";
-import { hasFacets, type InsightsFilters, shareLink } from "./insightsFilters";
+import { hasFacets, type InsightsFilters } from "./insightsFilters";
 import { type Facet, type FacetOption, FACETS, type InsightsSource, type Period } from "./insightsTypes";
 import { addDays, monthToDate } from "./periods";
 
@@ -75,6 +74,7 @@ export function FilterBar({ source, filters }: { source: InsightsSource; filters
         disabled: true,
         note: t("lensSpendInsights.filters.outsideGateway"),
       }),
+      ...(option.value === OTHER_CLIENT && { note: t("lensSpendInsights.filters.unlinkedPrs") }),
     };
   };
 
@@ -85,7 +85,7 @@ export function FilterBar({ source, filters }: { source: InsightsSource; filters
         label=""
         align="left"
         showTimeRange={false}
-        className="w-full sm:w-64"
+        className="w-full sm:w-60"
         value={{ from: localDate(period.start), to: localDate(period.end) }}
         presets={presetsEnding(source.today)}
         onValueChange={({ from, to }) => {
@@ -107,17 +107,6 @@ export function FilterBar({ source, filters }: { source: InsightsSource; filters
           {t("lensSpendInsights.filters.clear")}
         </Button>
       )}
-      <Button
-        variant="outline"
-        className="sm:ml-auto"
-        title={t("lensSpendInsights.filters.shareHint")}
-        onClick={() =>
-          void copyToClipboard(shareLink(window.location.href, period), t("lensSpendInsights.filters.linkCopied"))
-        }
-      >
-        <Link2 aria-hidden="true" />
-        {t("lensSpendInsights.filters.share")}
-      </Button>
     </div>
   );
 }

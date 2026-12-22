@@ -14,7 +14,7 @@ export interface FacetOption {
 
 export type FacetOptions = Readonly<Record<Facet, readonly FacetOption[]>>;
 
-export type UnavailableReason = "notConnected" | "notByClientOrModel" | "notByPerson" | "noData";
+export type UnavailableReason = "notConnected" | "notByClient" | "notByModel" | "notByPerson" | "noData";
 
 export type Measure =
   | { kind: "value"; value: number; previous: number | null }
@@ -60,6 +60,8 @@ export interface OutcomesReport {
   subscriptionSpend: number | null;
   delivery: DeliveryHealth;
   cache: CacheUse | null;
+  isNarrowed: boolean;
+  unlinkedPrs: number;
 }
 
 export interface CompanyReport {

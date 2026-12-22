@@ -7,8 +7,6 @@ const signedNumber = Intl.NumberFormat("en-US", { ...SIGNED, style: "percent" })
 export const exactUsd = (value: number): string =>
   value > 0 && value < 0.01 ? `$${value.toPrecision(3)}` : formatUsd(value);
 
-export const headlineUsd = (value: number): string => (value >= 10_000 ? formatUsd(value, 0) : exactUsd(value));
-
 export const wholeUsd = (value: number): string => (value > 0 && value < 10 ? exactUsd(value) : formatUsd(value, 0));
 
 export const formatTokens = (value: number): string => compactNumber.format(value);

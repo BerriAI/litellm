@@ -37,6 +37,9 @@ describe("unfiltered demo", () => {
       "2.8",
     ]);
     expect(outcomes?.months.map(({ mergedPrs }) => mergedPrs)).toEqual([168, 180, 177, 202, 216, 238]);
+  });
+
+  it("matches the approved spend by task, delivery health, and cache design", () => {
     expect(outcomes?.tasks.map(({ task, spend }) => [task, Math.round(spend)])).toEqual([
       ["code_review", 6191],
       ["debugging", 4924],
@@ -132,22 +135,32 @@ describe.each(COMBINATIONS)("filters %j over %j", (values, period) => {
 });
 
 it.each(FACETS.map((facet) => [facet]))("splits every session across the %s options exactly once", (facet: Facet) => {
-  const parts = DEMO_FACET_OPTIONS[facet].map(({ value }) => report({ [facet]: [value] }).company);
-  expect(sum(parts.map(({ sessions }) => sessions))).toBe(930);
-  expect(sum(parts.map(({ gatewaySpend }) => gatewaySpend ?? 0))).toBeCloseTo(20_760.12);
+  const parts = DEMO_FACET_OPTIONS[facet].map(({ value }) => report({ [facet]: [value] }));
+  expect(sum(parts.map(({ company }) => company.sessions))).toBe(930);
+  expect(sum(parts.flatMap(({ teams }) => teams.map(({ gatewaySpend }) => gatewaySpend ?? 0)))).toBeCloseTo(20_760.12);
 });
 
 describe("measures that cannot be split", () => {
-  it("marks PR and delivery measures unavailable by client or model instead of guessing", () => {
-    for (const values of [{ client: ["claude-code"] }, { model: ["gpt-6.2-sol"] }]) {
-      const { outcomes, teams } = report(values);
-      const measures = [outcomes?.mergedPrs, outcomes?.cycleHours, outcomes?.defects, outcomes?.costPerPr];
-      const delivery = Object.values(outcomes?.delivery ?? {});
-      for (const measure of [...measures, ...delivery, teams[0].mergedPrs])
-        expect(measure).toEqual({ kind: "unavailable", reason: "notByClientOrModel" });
-      expect(outcomes?.months.every(({ mergedPrs }) => mergedPrs === null)).toBe(true);
-      expect(outcomes?.subscriptionSpend).toBeNull();
-    }
+  it("marks PR and delivery measures unavailable by model instead of guessing", () => {
+    const { outcomes, teams } = report({ model: ["gpt-6.2-sol"], client: ["codex"] });
+    const measures = [outcomes?.mergedPrs, outcomes?.cycleHours, outcomes?.defects, outcomes?.costPerPr];
+    const delivery = Object.values(outcomes?.delivery ?? {});
+    for (const measure of [...measures, ...delivery, teams[0].mergedPrs])
+      expect(measure).toEqual({ kind: "unavailable", reason: "notByModel" });
+    expect(outcomes?.months.every(({ mergedPrs }) => mergedPrs === null)).toBe(true);
+    expect(outcomes?.subscriptionSpend).toBeNull();
+  });
+
+  it("keeps merged PRs, cycle time, and cost per PR by client, but not defects or delivery health", () => {
+    const { outcomes, teams } = report({ client: ["claude-code", "codex"] });
+    const prs = valueOf(outcomes?.mergedPrs) ?? 0;
+    expect(prs).toBeGreaterThan(0);
+    expect(valueOf(outcomes?.cycleHours)).toBeGreaterThan(0);
+    expect(valueOf(outcomes?.costPerPr)).toBeCloseTo((valueOf(outcomes?.spend) ?? 0) / prs);
+    expect(outcomes?.months.at(-1)?.mergedPrs).toBe(prs);
+    expect(valueOf(teams[0].mergedPrs)).toBe(prs);
+    for (const measure of [outcomes?.defects, ...Object.values(outcomes?.delivery ?? {})])
+      expect(measure).toEqual({ kind: "unavailable", reason: "notByClient" });
   });
 
   it("keeps a person's PRs but not service defects or deployments", () => {
@@ -183,4 +196,29 @@ describe("previous period", () => {
 
 it("finds nothing for GitHub Copilot, which never reaches the gateway", () => {
   expect(report({ client: ["copilot"] }).company.sessions).toBe(0);
+});
+
+it("credits every merged PR to exactly one client, with unlinked PRs under other clients", () => {
+  const byClient = DEMO_FACET_OPTIONS.client.map(({ value }) => report({ client: [value] }).outcomes);
+  expect(sum(byClient.map((outcomes) => valueOf(outcomes?.mergedPrs) ?? 0))).toBe(238);
+  const other = report({ client: ["other"] }).outcomes;
+  expect(other?.unlinkedPrs).toBeGreaterThan(0);
+  expect(other?.unlinkedPrs).toBeLessThanOrEqual(valueOf(other?.mergedPrs) ?? 0);
+  expect(report({ client: ["claude-code"] }).outcomes?.unlinkedPrs).toBe(0);
+});
+
+describe("cache share", () => {
+  it("is recomputed for the selected clients in both cards", () => {
+    const shares = ["claude-code", "cursor", "gemini-cli"].map((client) => {
+      const { outcomes, company } = report({ team: ["engineering"], client: [client] });
+      expect(outcomes?.cache).toEqual(company.cache);
+      return company.cache?.readShare ?? 0;
+    });
+    expect(new Set(shares.map((share) => share.toFixed(3))).size).toBe(3);
+  });
+
+  it("differs between the cards once other teams are in view", () => {
+    const { outcomes, company } = report({ client: ["claude-code", "codex"] });
+    expect(outcomes?.cache?.readShare).not.toBe(company.cache?.readShare);
+  });
 });

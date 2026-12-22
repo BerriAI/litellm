@@ -50,6 +50,17 @@ export const MODELS_BY_CLIENT: Readonly<Record<string, readonly string[]>> = {
   other: [SOL, SONNET, FLASH],
 };
 
+export const CACHE_LIFT_BY_CLIENT: Readonly<Record<string, number>> = {
+  "claude-code": 0.06,
+  "claude-desktop": 0.02,
+  codex: 0.03,
+  cursor: -0.05,
+  opencode: -0.02,
+  antigravity: -0.08,
+  "gemini-cli": -0.1,
+  other: -0.12,
+};
+
 export interface DemoPerson {
   id: string;
   name: string;

@@ -110,20 +110,13 @@ function LensFrame({ credentials, onRetry }: { credentials: LensCredentials | nu
   );
 }
 
-type EmbeddedLensProps = LensCredentials & { unconfigured?: React.ReactNode };
-
-export function EmbeddedLens({ accessToken, headerName, unconfigured }: EmbeddedLensProps) {
+export function EmbeddedLens({ accessToken, headerName }: LensCredentials) {
   return (
-    <LensConnection
-      key={JSON.stringify([accessToken, headerName])}
-      accessToken={accessToken}
-      headerName={headerName}
-      unconfigured={unconfigured}
-    />
+    <LensConnection key={JSON.stringify([accessToken, headerName])} accessToken={accessToken} headerName={headerName} />
   );
 }
 
-function LensConnection({ accessToken, headerName, unconfigured }: EmbeddedLensProps) {
+function LensConnection({ accessToken, headerName }: LensCredentials) {
   const { t } = useTranslation();
   const [workspace, setWorkspace] = useState<Workspace>({ state: "checking" });
   const [attempt, setAttempt] = useState(0);
@@ -165,7 +158,7 @@ function LensConnection({ accessToken, headerName, unconfigured }: EmbeddedLensP
     );
   if (workspace.state === "served")
     return <LensFrame onRetry={retry} credentials={workspace.auth === "bearer" ? { accessToken, headerName } : null} />;
-  if (workspace.state === "unconfigured") return unconfigured ?? <LensIntroduction onRetry={retry} />;
+  if (workspace.state === "unconfigured") return <LensIntroduction onRetry={retry} />;
   const message = workspace.state === "reconnecting" ? "unavailable" : workspace.state;
   return (
     <div className="flex min-h-96 flex-1 items-center justify-center px-6 py-16 sm:px-10">

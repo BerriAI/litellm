@@ -63,6 +63,7 @@ function InsightsPage({
   const activityRef = useRef<HTMLElement>(null);
   const { report } = source;
   const row = resolveRow(source, selection.row);
+  const hasSpend = report.company.spend > 0;
   const outsideGateway = filters.facets.client.includes(OUTSIDE_GATEWAY_CLIENT);
   const ignoresFacets = source.facetOptions === null && hasFacets(filters.facets);
   const toggleTask = (task: string) => selection.selectTask(task === selection.task ? null : task);
@@ -83,11 +84,12 @@ function InsightsPage({
           </p>
         )}
       </div>
-      {row ? (
+      {hasSpend && <OutcomesCard report={report} selectedTask={selection.task} onSelectTask={showTask} />}
+      {row && (
         <>
-          <OutcomesCard report={report} isDemo={source.isDemo} selectedTask={selection.task} onSelectTask={showTask} />
           <TeamsCard
             report={report}
+            isDemo={source.isDemo}
             row={row}
             selectedTask={selection.task}
             onSelectRow={selection.selectRow}
@@ -102,7 +104,8 @@ function InsightsPage({
             sectionRef={activityRef}
           />
         </>
-      ) : (
+      )}
+      {!hasSpend && (
         <div className="flex flex-col items-center gap-3 rounded-xl border bg-card px-5 py-16 text-center">
           <p className="text-lg font-bold">{t("lensSpendInsights.noMatches.title")}</p>
           <p className="text-sm text-muted-foreground">{t("lensSpendInsights.noMatches.detail")}</p>

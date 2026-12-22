@@ -1,4 +1,4 @@
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { renderWithProviders, testQueryClient } from "../../../../tests/test-utils";
 import { AuthProvider } from "@/contexts/AuthContext";
@@ -10,6 +10,7 @@ import type { CurrentUser } from "@/app/(dashboard)/hooks/currentUser/useCurrent
 import LensPage from "./page";
 
 vi.unmock("@/app/(dashboard)/hooks/useAuthorized");
+vi.mock("next/font/google", () => ({ Hanken_Grotesk: () => ({ className: "hanken-grotesk" }) }));
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
 }));
@@ -74,6 +75,7 @@ beforeEach(() => {
   testQueryClient.clear();
   window.history.replaceState(null, "", "/ui/lens/?tab=traces");
   clearTokenCookies();
+  window.localStorage.clear();
   setGlobalLitellmHeaderName("Authorization");
   vi.stubGlobal("fetch", network);
   network.mockImplementation(async (input, init) => {
@@ -202,7 +204,7 @@ it("redirects an initially expired dashboard session to login without mounting L
   expect(serviceRequests()).toHaveLength(0);
 });
 
-it("shows a one-line notice on Traces when the Lens service is not configured", async () => {
+it("shows the original setup screen in old mode when Lens is not configured", async () => {
   document.cookie = `token=${session("Alice", Math.floor(Date.now() / 1000) + 3600)}; Path=/`;
   const handler = network.getMockImplementation()!;
   network.mockImplementation(async (input, init) => {
@@ -212,7 +214,8 @@ it("shows a one-line notice on Traces when the Lens service is not configured", 
     return handler(input, init);
   });
   renderWithProviders(dashboard(), LENS_TRACES);
-  expect(await screen.findByText(/Lens service, which is not configured/)).toBeVisible();
+  expect(await screen.findByRole("heading", { name: "The gateway that helps your agents improve" })).toBeVisible();
+  expect(screen.getByRole("button", { name: /Try Spend Insights/ })).toBeVisible();
   expect(screen.queryByTitle("Lens")).not.toBeInTheDocument();
 });
 
@@ -224,7 +227,6 @@ const REAL_INSIGHTS = {
   by_task: [{ task: "debugging", spend: 1234.5 }],
   by_team: [],
   by_month: [{ month: "2026-12", spend: 1234.5, merged_prs: null }],
-  optimize: [],
 };
 
 const NO_SPEND = { ...REAL_INSIGHTS, total_spend: 0, labeled_spend: 0, by_task: [] };
@@ -270,24 +272,26 @@ it("keeps one selection across the team table, the detail panel, and the work ch
     await waitFor(() => expect(onUrlUpdate.mock.lastCall?.[0].searchParams.toString()).toBe(search));
   };
 
-  expect(await screen.findByText("$21,616.12 spent · 930 sessions · 238 merged PRs")).toBeVisible();
-  expect(screen.getAllByText("All teams · 930 sessions")).toHaveLength(2);
+  expect(await screen.findByText("$2,532.08 spent · 93 sessions · 32 merged PRs")).toBeVisible();
+  expect(screen.getAllByText("93 sessions")).toHaveLength(2);
 
-  const person = "insight_team=team-engineering&insight_person=developer";
-  await clickThrough(screen.getByText("Developer"), person);
-  expect(screen.getByText("$2,532.08 spent · 93 sessions · 32 merged PRs")).toBeVisible();
-  expect(screen.getAllByText("Developer · 93 sessions")).toHaveLength(2);
+  const person = "selected_team=engineering&selected_user=developer-2";
+  await clickThrough(screen.getByRole("button", { name: "Developer 2" }), person);
+  expect(screen.getByText("$4,567.42 spent · 110 sessions · 63 merged PRs")).toBeVisible();
+  expect(screen.getAllByText("110 sessions")).toHaveLength(2);
   expect(scrolledTo).not.toHaveBeenCalled();
 
-  fireEvent.click(screen.getByText("Spend"));
-  expect(await screen.findAllByText("Developer · $2,393.08")).toHaveLength(2);
+  const activity = screen.getByRole("region", { name: "Gateway activity" });
+  const detail = screen.getByRole("region", { name: "Developer 2" });
+  await clickThrough(
+    within(detail).getByRole("button", { name: /Code review/ }),
+    `${person}&selected_task=code_review`,
+  );
+  expect(within(activity).getByRole("button", { name: /Code review/ })).toHaveAttribute("aria-pressed", "true");
+  expect(scrolledTo.mock.contexts.at(-1)).toBe(activity);
 
-  await clickThrough(screen.getAllByText("Code review")[1], `${person}&insight_task=code_review`);
-  expect(screen.getByText("Code review is $755.02 of $2,393.08 for Developer")).toBeVisible();
-  expect(scrolledTo.mock.contexts.at(-1)).toBe(screen.getByLabelText("Gateway activity"));
-
-  await clickThrough(screen.getByText("Show all teams"), "insight_team=all");
-  expect(screen.getByText("$21,616.12 spent · 930 sessions · 238 merged PRs")).toBeVisible();
+  await clickThrough(screen.getByRole("button", { name: "Operations" }), "selected_team=operations");
+  expect(screen.getByRole("region", { name: "Operations" })).toHaveTextContent("194 sessions");
 });
 
 it("shows real spend without the demo badge once the proxy returns labeled spend", async () => {
@@ -300,7 +304,7 @@ it("shows real spend without the demo badge once the proxy returns labeled spend
       : Response.json({ detail: "Invalid bearer" }, { status: 401 }),
   );
   renderWithProviders(dashboard());
-  expect(await screen.findByText("$1,234.50")).toBeVisible();
+  expect(await screen.findByRole("group", { name: "AI spend" })).toHaveTextContent("$1,235");
   expect(screen.queryByText("Demo data")).not.toBeInTheDocument();
-  expect(screen.getByRole("link", { name: "Connect GitHub to see merged PRs" })).toBeVisible();
+  expect(screen.getByRole("group", { name: "Merged PRs" })).toHaveTextContent("Not available");
 });

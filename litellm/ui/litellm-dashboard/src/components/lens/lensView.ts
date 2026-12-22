@@ -1,4 +1,6 @@
 import { parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
+import { z } from "zod";
+import { storageKey, useStoredValue } from "@/lib/storage";
 
 export const LENS_VIEWS = ["insights", "traces"] as const;
 export type LensView = (typeof LENS_VIEWS)[number];
@@ -30,21 +32,46 @@ export const LENS_WORKSPACE_PARAMETERS = [
   "prompt_tab",
 ] as const;
 
-const lensViewParsers = {
-  section: parseAsStringLiteral(LENS_VIEWS),
-  ...Object.fromEntries(LENS_WORKSPACE_PARAMETERS.map((key) => [key, parseAsString])),
-};
+const LENS_INSIGHTS_PARAMETERS = [
+  "date_from",
+  "date_to",
+  "organization",
+  "team",
+  "project",
+  "user",
+  "client",
+  "model",
+  "selected_team",
+  "selected_user",
+  "selected_task",
+] as const;
 
-export const resolveLensView = (section: LensView | null, hasWorkspaceLocation: boolean): LensView =>
-  section ?? (hasWorkspaceLocation ? "traces" : "insights");
+const textParsers = (keys: readonly string[]) => Object.fromEntries(keys.map((key) => [key, parseAsString]));
+const cleared = (keys: readonly string[]) => Object.fromEntries(keys.map((key) => [key, null]));
+
+const workspaceParsers = textParsers(LENS_WORKSPACE_PARAMETERS);
+const insightsParsers = textParsers(LENS_INSIGHTS_PARAMETERS);
+const sectionParsers = { section: parseAsStringLiteral(LENS_VIEWS) };
+const lensViewParsers = { ...workspaceParsers, ...insightsParsers, ...sectionParsers };
+
+const rememberedView = storageKey<LensView>("local", "litellm-lens-view", z.enum(LENS_VIEWS), "insights");
+
+const isPresent = (values: Record<string, string | null>) => Object.values(values).some((value) => value !== null);
 
 export const useLensView = (): readonly [LensView, (next: LensView) => void] => {
-  const [{ section, ...workspace }, setParams] = useQueryStates(lensViewParsers);
-  const hasWorkspaceLocation = Object.values(workspace).some((value) => value !== null);
-  const select = (next: LensView) =>
+  const [{ section }, setParams] = useQueryStates(lensViewParsers);
+  const [workspace] = useQueryStates(workspaceParsers);
+  const [insights] = useQueryStates(insightsParsers);
+  const [remembered, remember] = useStoredValue(rememberedView);
+  const fromInsightsLink = isPresent(insights) ? "insights" : remembered;
+  const view = section ?? (isPresent(workspace) ? "traces" : fromInsightsLink);
+  const select = (next: LensView) => {
+    remember(next);
     void setParams(
-      { section: next === resolveLensView(null, hasWorkspaceLocation) ? null : next },
-      { history: "push" },
+      next === "traces"
+        ? { ...cleared(LENS_INSIGHTS_PARAMETERS), section: next }
+        : { ...cleared(LENS_WORKSPACE_PARAMETERS), section: null },
     );
-  return [resolveLensView(section, hasWorkspaceLocation), select] as const;
+  };
+  return [view, select] as const;
 };

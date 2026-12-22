@@ -880,7 +880,7 @@ describe("Sidebar (leftnav)", () => {
   });
 
   it.each(["?section=traces", "?tab=traces"])(
-    "shows only the Lens workspace nav, no gateway pages, on Traces at %s",
+    "shows only the Lens workspace nav, no gateway pages, in old mode at %s",
     (search) => {
       navState.pathname = "/ui/lens/";
       renderWithProviders(<Sidebar {...defaultProps} />, { searchParams: search });
@@ -891,7 +891,15 @@ describe("Sidebar (leftnav)", () => {
     },
   );
 
-  it("sends a Spend Insights click from another page to the Lens landing, not Traces", () => {
+  it("shows the Lens workspace nav on a plain visit once old mode is remembered", () => {
+    window.localStorage.setItem("litellm-lens-view", JSON.stringify("traces"));
+    navState.pathname = "/ui/lens/";
+    renderWithProviders(<Sidebar {...defaultProps} />);
+    expect(screen.queryByRole("link", { name: "Logs" })).not.toBeInTheDocument();
+    window.localStorage.removeItem("litellm-lens-view");
+  });
+
+  it("sends a Spend Insights click from another page to the Lens landing, not a deep link", () => {
     navState.pathname = "/ui/usage/";
     renderWithProviders(<Sidebar {...defaultProps} />);
     const link = screen.getByRole("link", { name: "Lens Spend Insights" });

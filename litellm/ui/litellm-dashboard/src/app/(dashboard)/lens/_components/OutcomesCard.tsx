@@ -4,19 +4,31 @@ import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { formatUsd } from "@/app/(dashboard)/usage/_components/components/overview/overviewData";
 import { BarLineChart } from "@/components/shared/charts";
-import { CacheFooter, CardColumns, ChartTable, InsightsCard, Kpi, KpiStrip, SectionTitle, TaskBars } from "./CardParts";
-import { exactUsd, formatCount, formatPercent, formatTokens, headlineUsd, wholeUsd } from "./insightsFormat";
+import {
+  CacheFooter,
+  CardColumns,
+  ChartTable,
+  InsightsCard,
+  KpiStrip,
+  NotAvailable,
+  SectionTitle,
+  TaskBars,
+} from "./CardParts";
+import { exactUsd, formatCount, formatPercent, formatTokens, wholeUsd } from "./insightsFormat";
 import type { InsightsReport, Measure, OutcomesReport, Period } from "./insightsTypes";
 import { monthLabel, periodLabel } from "./periods";
 
+const sourcesOf = ({ cycleHours, subscriptionSpend }: OutcomesReport) => {
+  if (cycleHours.kind === "unavailable") return "gateway";
+  return subscriptionSpend === null ? "deliveryAndGateway" : "all";
+};
+
 export function OutcomesCard({
   report,
-  isDemo,
   selectedTask,
   onSelectTask,
 }: {
   report: InsightsReport;
-  isDemo: boolean;
   selectedTask: string | null;
   onSelectTask: (task: string) => void;
 }) {
@@ -33,9 +45,9 @@ export function OutcomesCard({
         ),
       })
     : current;
-  const sources = t(isDemo ? "lensSpendInsights.outcomes.sources" : "lensSpendInsights.outcomes.gatewaySource");
+  const sources = outcomes && t(`lensSpendInsights.outcomes.sources.${sourcesOf(outcomes)}`);
   return (
-    <InsightsCard title={t("lensSpendInsights.outcomes.title")} subtitle={`${dates} · ${sources}`}>
+    <InsightsCard title={t("lensSpendInsights.outcomes.title")} subtitle={[dates, sources].filter(Boolean).join(" · ")}>
       {outcomes ? (
         <>
           <OutcomeKpis outcomes={outcomes} />
@@ -72,20 +84,32 @@ function OutcomeKpis({ outcomes }: { outcomes: OutcomesReport }) {
   const { t } = useTranslation();
   const hours = (value: number) => t("lensSpendInsights.units.hours", { value: Number(value.toFixed(1)) });
   return (
-    <KpiStrip>
-      <Kpi label={t("lensSpendInsights.kpis.aiSpend")} measure={outcomes.spend} format={headlineUsd} />
-      <Kpi label={t("lensSpendInsights.kpis.aiTokens")} measure={outcomes.tokens} format={formatTokens} />
-      <Kpi
-        label={t("lensSpendInsights.kpis.costPerMillionTokens")}
-        measure={outcomes.costPerMillionTokens}
-        format={exactUsd}
-        hint={t("lensSpendInsights.kpis.gatewayOnly")}
-      />
-      <Kpi label={t("lensSpendInsights.kpis.mergedPrs")} measure={outcomes.mergedPrs} format={formatCount} tinted />
-      <Kpi label={t("lensSpendInsights.kpis.cycleTime")} measure={outcomes.cycleHours} format={hours} />
-      <Kpi label={t("lensSpendInsights.kpis.defects")} measure={outcomes.defects} format={formatCount} />
-      <Kpi label={t("lensSpendInsights.kpis.costPerPr")} measure={outcomes.costPerPr} format={formatUsd} />
-    </KpiStrip>
+    <KpiStrip
+      items={[
+        { label: t("lensSpendInsights.kpis.aiSpend"), measure: outcomes.spend, format: wholeUsd },
+        { label: t("lensSpendInsights.kpis.aiTokens"), measure: outcomes.tokens, format: formatTokens },
+        {
+          label: t("lensSpendInsights.kpis.costPerMillionTokens"),
+          measure: outcomes.costPerMillionTokens,
+          format: exactUsd,
+          hint: t("lensSpendInsights.kpis.gatewayOnly"),
+        },
+        {
+          label: t("lensSpendInsights.kpis.mergedPrs"),
+          measure: outcomes.mergedPrs,
+          format: formatCount,
+          tinted: true,
+        },
+        { label: t("lensSpendInsights.kpis.cycleTime"), measure: outcomes.cycleHours, format: hours },
+        { label: t("lensSpendInsights.kpis.defects"), measure: outcomes.defects, format: formatCount },
+        { label: t("lensSpendInsights.kpis.costPerPr"), measure: outcomes.costPerPr, format: exactUsd },
+      ]}
+      note={
+        outcomes.unlinkedPrs > 0
+          ? t("lensSpendInsights.outcomes.unlinkedPrs", { count: outcomes.unlinkedPrs })
+          : undefined
+      }
+    />
   );
 }
 
@@ -148,8 +172,10 @@ function Takeaway({ outcomes }: { outcomes: OutcomesReport }) {
   const cycle = difference(cycleHours);
   const perPr = difference(costPerPr);
   const spendChange = difference(spend);
-  const name = scopeName ?? t("lensSpendInsights.takeaway.selection");
-  const costKey = perPr !== null && perPr > 0 && (spendChange ?? 0) > 0 && (prs ?? 0) > 0 ? "outpaced" : "changed";
+  const name =
+    scopeName ?? t(`lensSpendInsights.takeaway.${outcomes.isNarrowed ? "selectionInSentence" : "selection"}`);
+  const spendAndOutputRose = (spendChange ?? 0) > 0 && (prs ?? 0) > 0;
+  const costDirection = (change: number) => (change > 0 && spendAndOutputRose ? "outpaced" : direction(change));
   const sentences = [
     prs !== null && prs !== 0 && t(`lensSpendInsights.takeaway.prs.${direction(prs)}`, { name, count: Math.abs(prs) }),
     cycle !== null &&
@@ -157,14 +183,18 @@ function Takeaway({ outcomes }: { outcomes: OutcomesReport }) {
       t(`lensSpendInsights.takeaway.cycle.${direction(cycle)}`, { count: Number(Math.abs(cycle).toFixed(1)) }),
     perPr !== null &&
       Math.abs(perPr) >= 0.005 &&
-      t(`lensSpendInsights.takeaway.cost.${costKey === "outpaced" ? "outpaced" : direction(perPr)}`, {
+      t(`lensSpendInsights.takeaway.cost.${costDirection(perPr)}`, {
         amount: formatUsd(Math.abs(perPr)),
       }),
   ].filter(Boolean);
   if (sentences.length === 0) return null;
   return (
     <div className="mt-4">
-      <p className="text-[0.95rem] leading-6 text-pretty">{sentences.join(" ")}</p>
+      <p className="text-[0.95rem] leading-6 text-pretty">
+        {outcomes.isNarrowed
+          ? t("lensSpendInsights.takeaway.narrowed", { takeaway: sentences.join(" ") })
+          : sentences.join(" ")}
+      </p>
       <p className="mt-1 text-sm leading-5 text-muted-foreground">
         {t(
           outcomes.subscriptionSpend === null
@@ -179,11 +209,7 @@ function Takeaway({ outcomes }: { outcomes: OutcomesReport }) {
 function Delivery({ delivery }: { delivery: OutcomesReport["delivery"] }) {
   const { t } = useTranslation();
   const show = (measure: Measure, format: (value: number) => string): ReactNode =>
-    measure.kind === "value" ? (
-      format(measure.value)
-    ) : (
-      <span className="font-normal text-muted-foreground">{t("lensSpendInsights.unavailable.title")}</span>
-    );
+    measure.kind === "value" ? format(measure.value) : <NotAvailable reason={measure.reason} />;
   const tidy = (value: number) => Number(value.toFixed(1));
   const rows = [
     [
