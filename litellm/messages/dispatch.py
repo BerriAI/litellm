@@ -3,7 +3,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Itera
 from types import MappingProxyType
 from typing import Final, TypeAlias, cast  # noqa: TID251  # native binding selects a sync result or an async awaitable
 
-from litellm.exceptions import BadRequestError, UnsupportedParamsError
+from litellm.exceptions import AuthenticationError, BadRequestError, UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import apply_best_effort_alias
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.llms.anthropic.messages.deferred_tools import usable_deferred_tools_mode
@@ -31,7 +31,7 @@ from litellm.rust_bridge.public_call import (
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse
 from litellm.types.router import GenericLiteLLMParams
 
-__all__ = ("anthropic_messages", "anthropic_messages_handler")
+__all__ = ("anthropic_messages", "anthropic_messages_handler", "refuse_unusable_subscription")
 
 MessagesResult: TypeAlias = AnthropicMessagesResponse | Iterator[bytes] | AsyncIterator[object]
 PythonMessages: TypeAlias = Callable[..., MessagesResult | Coroutine[object, object, MessagesResult]]
@@ -258,6 +258,20 @@ def _positionals_as_keywords(
 
 
 def _subscription_credentials(request: Mapping[str, object], *, refused_by_logged_call: bool) -> Mapping[str, object]:
+    try:
+        return _subscription_request(request)
+    except (BadRequestError, AuthenticationError):
+        if not refused_by_logged_call:
+            raise
+        # The logged call refuses it with refuse_unusable_subscription, so the failure is recorded
+        return request
+
+
+def refuse_unusable_subscription(request: Mapping[str, object]) -> None:
+    _subscription_request(request)
+
+
+def _subscription_request(request: Mapping[str, object]) -> Mapping[str, object]:
     if not request.get("litellm_credential_name") and request.get("anthropic_auth_type") is None:
         return request
     from litellm.litellm_core_utils.core_helpers import as_str_mapping
@@ -265,13 +279,7 @@ def _subscription_credentials(request: Mapping[str, object], *, refused_by_logge
     from litellm.llms.claude_subscription import subscription_token, subscription_url, validate_anthropic_auth_type
     from litellm.utils import with_named_credential
 
-    try:
-        params: Final = with_named_credential(request) if request.get("litellm_credential_name") else request
-    except BadRequestError:
-        if not refused_by_logged_call:
-            raise
-        # An unavailable named credential is left for the logged call to refuse, so the failure is recorded
-        return request
+    params: Final = with_named_credential(request) if request.get("litellm_credential_name") else request
     mode: Final = params.get("anthropic_auth_type")
     if mode is None:
         return request

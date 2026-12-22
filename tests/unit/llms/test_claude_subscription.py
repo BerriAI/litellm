@@ -573,7 +573,11 @@ def saved_subscriptions(monkeypatch: pytest.MonkeyPatch) -> None:
                 credential_values={"anthropic_auth_type": "claude_subscription", "api_key": token},
                 credential_info={"custom_llm_provider": "anthropic"},
             )
-            for name, token in [("primary", "os.environ/CLAUDE_SUBSCRIPTION_PRIMARY"), ("secondary", OTHER_TOKEN)]
+            for name, token in [
+                ("primary", "os.environ/CLAUDE_SUBSCRIPTION_PRIMARY"),
+                ("secondary", OTHER_TOKEN),
+                ("malformed", "api-key"),
+            ]
         ],
     )
 
@@ -682,19 +686,54 @@ class _FailureRecorder(CustomLogger):
 
 
 @pytest.mark.usefixtures("saved_subscriptions")
-@pytest.mark.parametrize("auth_type", [{}, {"anthropic_auth_type": "claude_subscription"}])
+@pytest.mark.parametrize(
+    ("model", "params", "error", "message"),
+    [
+        (f"anthropic/{MODEL}", {"litellm_credential_name": "unavailable"}, litellm.BadRequestError, "credential is unavailable"),
+        (
+            f"anthropic/{MODEL}",
+            {"litellm_credential_name": "unavailable", "anthropic_auth_type": "claude_subscription"},
+            litellm.BadRequestError,
+            "credential is unavailable",
+        ),
+        (f"anthropic/{MODEL}", {"litellm_credential_name": "malformed"}, litellm.AuthenticationError, "OAuth token"),
+        (
+            f"anthropic/{MODEL}",
+            {"anthropic_auth_type": "claude_subscription", "api_key": "api-key"},
+            litellm.AuthenticationError,
+            "OAuth token",
+        ),
+        (
+            f"anthropic/{MODEL}",
+            {"anthropic_auth_type": "claude_subscription", "api_key": TOKEN, "api_base": "https://example.invalid"},
+            litellm.BadRequestError,
+            "can only be sent to",
+        ),
+        (f"anthropic/{MODEL}", {"anthropic_auth_type": "invalid"}, litellm.BadRequestError, "anthropic_auth_type"),
+        (
+            "openai/gpt-5.6",
+            {"anthropic_auth_type": "claude_subscription", "api_key": TOKEN},
+            litellm.BadRequestError,
+            "anthropic_auth_type",
+        ),
+    ],
+)
 @pytest.mark.asyncio
-async def test_native_messages_reports_an_unavailable_saved_credential_to_failure_callbacks(
-    monkeypatch: pytest.MonkeyPatch, auth_type: dict[str, str]
+async def test_native_messages_reports_a_refused_credential_to_failure_callbacks(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    params: dict[str, str],
+    error: type[litellm.BadRequestError | litellm.AuthenticationError],
+    message: str,
 ) -> None:
     recorder: Final = _FailureRecorder()
     monkeypatch.setattr(litellm, "callbacks", [recorder])
-    with respx.mock as transport, pytest.raises(litellm.BadRequestError, match="credential is unavailable"):
+    monkeypatch.setenv("OPENAI_API_KEY", "unrelated-api-key")
+    with respx.mock as transport, pytest.raises(error, match=message):
         await litellm.anthropic.messages.acreate(
-            model=f"anthropic/{MODEL}",
-            litellm_credential_name="unavailable",
+            model=model,
             max_tokens=16,
-            **auth_type,
+            **params,
             messages=[{"role": "user", "content": "ping"}],
         )
     assert not transport.calls
