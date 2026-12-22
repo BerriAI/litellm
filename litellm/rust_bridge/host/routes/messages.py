@@ -219,9 +219,10 @@ def _without_unthought_edits(
     if "thinking" not in dropped or request.get("thinking") is None:
         return params
     kept: Final = {**params}
-    drop_clear_thinking_edits_for_dropped_thinking(
-        kept, str(request["model"]), optional_str(request.get("custom_llm_provider")) or "anthropic"
+    model, provider, _, _ = _requested_provider(
+        str(request["model"]), optional_str(request.get("custom_llm_provider")), _handler_params(request)
     )
+    drop_clear_thinking_edits_for_dropped_thinking(kept, model, provider)
     return kept
 
 

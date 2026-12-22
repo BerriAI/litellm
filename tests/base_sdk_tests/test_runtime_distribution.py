@@ -18,6 +18,7 @@ else:
 
 ROOT: Final = Path(__file__).resolve().parents[2]
 PACKAGE: Final = "litellm/packaging/litellm-runtime"
+REGISTRY: Final = "litellm/llms/openai_like/providers.json"
 
 
 @pytest.fixture
@@ -34,7 +35,7 @@ def source(tmp_path: Path) -> Path:
     source.mkdir()
     subprocess.run(["git", "init", "--quiet", str(source)], check=True)
     paths: Final = subprocess.check_output(
-        ["git", "ls-files", "-z", "litellm/rust", PACKAGE, "LICENSE", "model_prices_and_context_window.json"],
+        ["git", "ls-files", "-z", "litellm/rust", PACKAGE, "LICENSE", "model_prices_and_context_window.json", REGISTRY],
         cwd=ROOT,
         text=True,
     )
@@ -94,6 +95,7 @@ def test_runtime_source_build_preserves_locked_workspace(tmp_path: Path) -> None
     for archived, tracked in (
         ("LICENSE", "LICENSE"),
         ("model_prices_and_context_window.json", "model_prices_and_context_window.json"),
+        (REGISTRY, REGISTRY),
         ("litellm/rust/Cargo.lock", "litellm/rust/Cargo.lock"),
         ("rust-toolchain.toml", "litellm/rust/rust-toolchain.toml"),
         (".cargo/config.toml", "litellm/rust/.cargo/config.toml"),
@@ -143,6 +145,7 @@ sys.stdout.buffer.write(_rust.bundled_model_cost_map())
         ("rust-toolchain.toml", "litellm/rust/rust-toolchain.toml"),
         (".cargo/config.toml", "litellm/rust/.cargo/config.toml"),
         ("model_prices_and_context_window.json", "model_prices_and_context_window.json"),
+        (REGISTRY, REGISTRY),
     ],
 )
 def test_runtime_sdist_preserves_native_build_configuration(
