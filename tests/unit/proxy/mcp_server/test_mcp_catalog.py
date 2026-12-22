@@ -83,7 +83,7 @@ def test_an_unusable_url_has_no_key(url: str | None) -> None:
     ],
 )
 def test_only_a_vendor_hosted_http_server_is_added_by_name(changes: dict[str, object], reason: str | None) -> None:
-    preset = cast(CatalogPreset, {"url": "https://mcp.example.com/mcp", "transport": "http", **changes})
-    refusal = one_click_refusal(preset)
+    preset: Final = cast(CatalogPreset, {"url": "https://mcp.example.com/mcp", "transport": "http", **changes})
+    refusal: Final = one_click_refusal(preset)
     assert refusal is None if reason is None else reason in refusal
 
