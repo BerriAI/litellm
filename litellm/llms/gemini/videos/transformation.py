@@ -86,6 +86,15 @@ def _usage_video_resolution_from_parameters(
     return str(res).strip().lower()
 
 
+def _failed_operation_error(operation: GeminiLongRunningOperationResponse) -> dict[str, object] | None:
+    if operation.error:
+        return operation.error
+    if operation.response is None or operation.response.generateVideoResponse.generatedSamples:
+        return None
+    reasons: Final = operation.response.generateVideoResponse.raiMediaFilteredReasons
+    return {"message": " ".join(reasons) or "Veo finished the operation without generating a video"}
+
+
 class GeminiVideoConfig(BaseVideoConfig):
     """
     Configuration class for Gemini (Veo) video generation.
@@ -448,10 +457,12 @@ class GeminiVideoConfig(BaseVideoConfig):
         else:
             video_id = operation_name
 
+        error: Final = _failed_operation_error(operation_response) if is_done else None
         video_obj: Final = VideoObject(
             id=video_id,
             object="video",
-            status="processing" if not is_done else "completed",
+            status="processing" if not is_done else "failed" if error else "completed",
+            error=error,
         )
         return video_obj
 
@@ -484,6 +495,9 @@ class GeminiVideoConfig(BaseVideoConfig):
             raise ValueError(
                 "Video generation is not complete yet. Please check status with video_status() before downloading."
             )
+
+        if error := _failed_operation_error(operation_response):
+            raise ValueError(f"Video generation failed: {error.get('message') or error}")
 
         if not operation_response.response:
             raise ValueError("No response data in completed operation")

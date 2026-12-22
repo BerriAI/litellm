@@ -250,8 +250,11 @@ class GeminiGeneratedVideoSample(LiteLLMBaseModel):
 class GeminiGenerateVideoResponse(LiteLLMBaseModel):
     """Generate video response containing the samples"""
 
-    generatedSamples: list[GeminiGeneratedVideoSample]
-    """List of generated video samples"""
+    generatedSamples: list[GeminiGeneratedVideoSample] = []
+    """List of generated video samples, absent when every sample was filtered"""
+
+    raiMediaFilteredReasons: list[str] = []
+    """Why Google's safety filters withheld samples"""
 
 
 class GeminiOperationResponse(LiteLLMBaseModel):

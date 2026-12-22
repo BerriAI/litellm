@@ -578,6 +578,36 @@ class TestGeminiVideoConfig:
 
         assert isinstance(result, VideoObject)
         assert result.status == "completed"
+        assert result.error is None
+
+    @pytest.mark.parametrize(
+        ("outcome", "message"),
+        (
+            ({"error": {"code": 13, "message": "Video generation failed"}}, "Video generation failed"),
+            (
+                {
+                    "response": {
+                        "generateVideoResponse": {
+                            "raiMediaFilteredCount": 1,
+                            "raiMediaFilteredReasons": ["The prompt was blocked by the safety filters."],
+                        }
+                    }
+                },
+                "The prompt was blocked by the safety filters.",
+            ),
+        ),
+    )
+    def test_a_finished_operation_without_a_video_reports_failed(self, outcome, message):
+        operation = {"name": "operations/generate_1234567890", "done": True, **outcome}
+
+        result = self.config.transform_video_status_retrieve_response(
+            raw_response=httpx.Response(200, json=operation),
+            logging_obj=self.mock_logging_obj,
+            custom_llm_provider="gemini",
+        )
+
+        assert result.status == "failed"
+        assert result.error["message"] == message
 
     @patch("litellm.module_level_client")
     def test_transform_video_content_request(self, mock_client):
