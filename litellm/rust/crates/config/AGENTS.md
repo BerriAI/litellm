@@ -4,8 +4,8 @@
 
 ## Redis settings
 
-- This crate only deserializes YAML. `RedisSettings` is the raw `coordination_redis` or `cache_params` map and `CacheSettings` tells a `type: redis` cache apart from the rest. Reading those maps the way `litellm/_redis.py` does and turning the merged kwargs into a `Resolution` both belong to `redis-resolve`
-- `RedisSettings::response_cache` reads the keys of a `type: redis` `cache_params` that `litellm.Cache` keeps for itself (`supported_call_types`, `excluded_call_types`, `mode`, the TTLs, `max_messages`) into `ResponseCacheSettings`, with Python's defaults. A value `Cache` would read some other way, such as a TTL written as text, is `Unread`, never a guess
+- This crate only deserializes YAML. `RedisSettings` is the raw `coordination_redis` or `cache_params` map and `CacheSettings` tells a `type: redis` and a `type: local` cache apart from the rest. `LiteLlmSettings::response_cache` is the cache the proxy builds from `cache` and `cache_params` together. Reading those maps the way `litellm/_redis.py` does and turning the merged kwargs into a `Resolution` both belong to `redis-resolve`
+- `RedisSettings::response_cache` and `LocalCacheSettings::response_cache` read the keys of a `cache_params` that `litellm.Cache` keeps for itself (`supported_call_types`, `excluded_call_types`, `mode`, the TTLs, `max_messages`) into `ResponseCacheSettings`, with Python's defaults. A value `Cache` would read some other way, such as a TTL written as text, is `Unread`, never a guess
 
 ## Route settings
 

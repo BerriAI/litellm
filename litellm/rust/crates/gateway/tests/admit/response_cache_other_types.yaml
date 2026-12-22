@@ -1,4 +1,4 @@
-# Only a type: redis cache is served natively. Every other cache type is Python's.
+# Only a type: redis or type: local cache is served in Rust. Every other cache type is Python's.
 config:
   model_list:
     - model_name: claude
@@ -8,7 +8,8 @@ config:
   litellm_settings:
     cache: true
     cache_params:
-      type: local
+      type: s3
+      s3_bucket_name: bucket
   general_settings:
     master_key: gateway-key
 

@@ -68,7 +68,7 @@ fn resolve_cache_in(yaml: &str, environment: &[(&str, &str)]) -> Result<Resoluti
     let config = Config::from_yaml(yaml).unwrap();
     let configured = match config.litellm_settings.cache_params.unwrap() {
         CacheSettings::Redis(settings) => ConfiguredRedis::cache_params(&settings),
-        CacheSettings::Other(_) => panic!("expected a Redis cache"),
+        CacheSettings::Local(_) | CacheSettings::Other(_) => panic!("expected a Redis cache"),
     };
     configured.resolve(
         &SecretSnapshot::from_environment(configured.secret_names(), &lookup),

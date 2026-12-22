@@ -562,8 +562,8 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         enable_anthropic_prompt_caching: _,
         request_timeout,
         num_retries,
-        cache,
-        cache_params,
+        cache: _,
+        cache_params: _,
         callbacks: _,
         success_callback: _,
         failure_callback: _,
@@ -595,7 +595,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             }
         ]
     )
-    .chain(response_cache(*cache, cache_params.as_ref()))
+    .chain(response_cache(&config.litellm_settings))
     .chain(other(
         "litellm_settings.",
         additional_fields.keys(),
@@ -604,20 +604,17 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     .map(|key| to_origin_name(config, key))
 }
 
-/// A `type: redis` `cache_params` is served from its Redis (see `redis::response_caching`), with
-/// `cache: true` or alone, unless a value in it is not read as `litellm.Cache` reads it. Any other
-/// cache type, and `cache: true` with no `cache_params`, which Python points at `REDIS_*`, is
-/// Python's.
-fn response_cache(cache: Option<bool>, params: Option<&CacheSettings>) -> Option<Box<str>> {
-    match (cache, params) {
-        (_, Some(CacheSettings::Redis(redis))) => redis
-            .response_cache()
-            .err()
-            .map(|Unread(key)| format!("litellm_settings.cache_params.{key}").into()),
-        (_, Some(CacheSettings::Other(_))) => Some("litellm_settings.cache_params".into()),
-        (Some(true), None) => Some("litellm_settings.cache".into()),
-        (_, None) => None,
-    }
+/// A `type: redis` cache, which `cache: true` alone is too, and a `type: local` one are served by
+/// `redis::response_caching`, unless a value in `cache_params` is not read as `litellm.Cache`
+/// reads it. Any other cache type is Python's.
+fn response_cache(settings: &LiteLlmSettings) -> Option<Box<str>> {
+    let read = match &*settings.response_cache()? {
+        CacheSettings::Redis(redis) => redis.response_cache(),
+        CacheSettings::Local(local) => local.response_cache(),
+        CacheSettings::Other(_) => return Some("litellm_settings.cache_params".into()),
+    };
+    read.err()
+        .map(|Unread(key)| format!("litellm_settings.cache_params.{key}").into())
 }
 
 fn sections(config: &Config, companion: Companion) -> impl Iterator<Item = Box<str>> + '_ {

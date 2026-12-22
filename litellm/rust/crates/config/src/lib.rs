@@ -34,7 +34,7 @@ pub use priority::{
     BorrowingEntity, ClassShareEntity, ModelLimitBorrowingConfig, PriorityClassShareConfig,
     PriorityReservation, PriorityReservationSettings, ReservationUnit,
 };
-pub use redis::{CacheSettings, RedisSettings};
+pub use redis::{CacheSettings, LocalCacheSettings, RedisSettings};
 pub use response_cache::{CacheMode, ResponseCacheSettings, Unread};
 pub use routes::{AddressList, RouteList};
 pub use settings::{

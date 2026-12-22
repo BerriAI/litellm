@@ -336,6 +336,8 @@ impl Sent {
 #[case::response_cache_redis("response_cache_redis")]
 #[case::response_cache_redis_unread("response_cache_redis_unread")]
 #[case::response_cache_other_types("response_cache_other_types")]
+#[case::response_cache_local("response_cache_local")]
+#[case::response_cache_local_unread("response_cache_local_unread")]
 #[case::response_cache_from_environment("response_cache_from_environment")]
 #[case::fallback_shapes("fallback_shapes")]
 #[case::drop_params_set("drop_params_set")]

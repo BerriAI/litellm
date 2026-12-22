@@ -376,9 +376,9 @@ fn inactive_redis_cache_keeps_malformed_known_inputs_deferred() {
 }
 
 #[rstest]
-fn non_redis_cache_settings_remain_opaque() {
+fn cache_settings_of_other_types_remain_opaque() {
     let config = Config::from_yaml(
-        "litellm_settings:\n  cache_params:\n    type: local\n    custom_option:\n      nested: true",
+        "litellm_settings:\n  cache_params:\n    type: s3\n    custom_option:\n      nested: true",
     )
     .unwrap();
 
