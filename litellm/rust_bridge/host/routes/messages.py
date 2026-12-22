@@ -113,6 +113,12 @@ from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import (
     _merge_messages_header_sources as _merged_headers,  # pyright: ignore[reportPrivateUsage]  # the handler's own header merge
 )
+from litellm.llms.dashscope.messages.transformation import MISSING_API_KEY_MESSAGE as MISSING_DASHSCOPE_API_KEY_MESSAGE
+from litellm.llms.opencode.common_utils import (
+    MISSING_GO_API_KEY_MESSAGE,
+    OPENCODE_GO_PROVIDER,
+    OPENCODE_SESSION_HEADER,
+)
 from litellm.responses.mcp.tool_precheck import may_name_litellm_mcp_gateway
 from litellm.rust_bridge import _rust, detectors, execution, failures
 from litellm.rust_bridge.execution import AsyncStream
@@ -682,8 +688,10 @@ _MISSING_KEY: Final = (
     "or `ANTHROPIC_AUTH_TOKEN` in your environment vars"
 )
 _PROVIDER_MISSING_KEY: Final[Mapping[str, str]] = {
+    "dashscope": MISSING_DASHSCOPE_API_KEY_MESSAGE,
     "edenai": "Missing Eden AI API key: set EDENAI_API_KEY or pass api_key",
     "minimax": "Missing MiniMax API key: set MINIMAX_API_KEY or pass api_key",
+    OPENCODE_GO_PROVIDER: MISSING_GO_API_KEY_MESSAGE,
     "tencent": "Missing Tencent API key: set TENCENT_API_KEY or pass api_key",
 }
 
@@ -1293,10 +1301,13 @@ def _affinity_extra_headers(
     anthropic_header: Final = get_provider_affinity_header(AnthropicModelInfo.get_api_base(api_base))
     other_header: Final = get_provider_affinity_header(api_base)
     configured: Final = request.get("provider_affinity_header") is not None
-    if not configured and anthropic_header is None and other_header is None:
+    opencode: Final = (explicit_provider or model.partition("/")[0]) == OPENCODE_GO_PROVIDER
+    if not any((configured, opencode, anthropic_header, other_header)):
         return None
     provider: Final = explicit_provider or inferred_provider(model, api_base)
-    default_header: Final = anthropic_header if provider == "anthropic" else other_header
+    default_header: Final = (
+        OPENCODE_SESSION_HEADER if opencode else anthropic_header if provider == "anthropic" else other_header
+    )
     if not configured and default_header is None:
         return None
     headers: Final = as_str_mapping(request.get("headers"))

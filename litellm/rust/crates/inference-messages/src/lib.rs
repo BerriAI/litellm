@@ -408,6 +408,9 @@ mod tests {
     #[case::bedrock_mantle("bedrock_mantle/anthropic.claude-opus-5-5", None, false)]
     #[case::vertex_ai("vertex_ai/claude-opus-5-5", None, true)]
     #[case::deepseek("deepseek/deepseek-chat", None, true)]
+    #[case::dashscope("dashscope/qwen-flash", None, true)]
+    #[case::opencode_go("opencode_go/minimax-m3", None, false)]
+    #[case::registry_host("aiand/any-model", None, false)]
     #[case::edenai("edenai/anthropic/claude-opus-5-5", None, false)]
     #[case::a_model_the_route_does_not_serve("openai/gpt-5.5", None, false)]
     fn a_provider_that_takes_only_listed_betas_filters_them(
@@ -427,6 +430,8 @@ mod tests {
     #[case::minimax("minimax", "MiniMax-M2.1", true)]
     #[case::tencent("tencent", "hy3", true)]
     #[case::edenai("edenai", "openai/gpt-5", true)]
+    #[case::dashscope("dashscope", "qwen-flash", true)]
+    #[case::opencode_go("opencode_go", "minimax-m3", false)]
     #[case::deepseek("deepseek", "deepseek-chat", true)]
     #[case::anthropic("anthropic", "claude-opus-5-5", false)]
     #[case::unknown_provider("nowhere", "claude-opus-5-5", false)]

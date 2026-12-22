@@ -18,6 +18,11 @@ from ..common_utils import (
     resolve_dashscope_anthropic_api_base,
 )
 
+MISSING_API_KEY_MESSAGE: Final = (
+    "Missing DashScope API key. Set DASHSCOPE_API_KEY or pass api_key explicitly. "
+    "Anthropic credentials are never sent to a DashScope endpoint."
+)
+
 
 class DashScopeAnthropicMessagesConfig(AnthropicMessagesConfig):
     """
@@ -66,10 +71,7 @@ class DashScopeAnthropicMessagesConfig(AnthropicMessagesConfig):
             present_headers: Final = {name.lower() for name in headers}
             if "x-api-key" not in present_headers and "authorization" not in present_headers:
                 raise AuthenticationError(
-                    message=(
-                        "Missing DashScope API key. Set DASHSCOPE_API_KEY or pass api_key explicitly. "
-                        "Anthropic credentials are never sent to a DashScope endpoint."
-                    ),
+                    message=MISSING_API_KEY_MESSAGE,
                     llm_provider="dashscope",
                     model=model,
                 )

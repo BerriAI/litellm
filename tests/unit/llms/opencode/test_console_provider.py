@@ -15,6 +15,7 @@ from litellm.google_genai import agenerate_content, agenerate_content_stream, ge
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import RESPONSE_COST_HEADER
 from litellm.litellm_core_utils.get_provider_specific_headers import ProviderSpecificHeaderUtils
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.opencode.audio_speech.transformation import OpenCodeTextToSpeechConfig
 from litellm.llms.opencode.audio_transcription.transformation import OpenCodeAudioTranscriptionConfig
 from litellm.llms.opencode.chat.transformation import OpenCodeGoChatConfig
@@ -2349,5 +2350,6 @@ async def test_native_messages_sends_the_callers_anthropic_beta_to_opencode(
             max_tokens=128,
             messages=[{"role": "user", "content": "hello"}],
             extra_headers={"anthropic-beta": "client-beta-1", "x-opencode-session": "conversation-1"},
+            client=AsyncHTTPHandler(),
         )
     assert "client-beta-1" in route.calls.last.request.headers["anthropic-beta"]

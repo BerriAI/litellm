@@ -14,6 +14,8 @@ from litellm.types.utils import ModelResponse
 
 OPENCODE_PROVIDER: Final = "opencode"
 OPENCODE_GO_PROVIDER: Final = "opencode_go"
+OPENCODE_SESSION_HEADER: Final = "x-opencode-session"
+MISSING_GO_API_KEY_MESSAGE: Final = "Set OPENCODE_API_KEY or OPENCODE_GO_API_KEY or pass api_key for OpenCode Go."
 
 
 class OpenCodeError(BaseLLMException):
@@ -92,7 +94,7 @@ def opencode_headers(
     resolved_key: Final = opencode_api_key(api_key, provider)
     if not resolved_key:
         error_message: Final = (
-            "Set OPENCODE_API_KEY or OPENCODE_GO_API_KEY or pass api_key for OpenCode Go."
+            MISSING_GO_API_KEY_MESSAGE
             if provider == OPENCODE_GO_PROVIDER
             else "Set OPENCODE_API_KEY or pass api_key for OpenCode."
         )
@@ -104,7 +106,7 @@ def opencode_headers(
     return add_provider_affinity_header(
         {"Content-Type": "application/json", **headers, "Authorization": f"Bearer {resolved_key}"},
         params,
-        "x-opencode-session",
+        OPENCODE_SESSION_HEADER,
     )
 
 

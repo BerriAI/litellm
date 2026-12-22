@@ -76,6 +76,8 @@ fn provider(name: &str, upstream: &MockServer) -> Provider {
         "anthropic" => keyed(Some("anthropic"), MODEL, json!({})),
         "azure_ai" => keyed(Some("azure_ai"), MODEL, json!({})),
         "aiand" => keyed(Some("aiand"), MODEL, json!({})),
+        "dashscope" => keyed(Some("dashscope"), MODEL, json!({})),
+        "opencode_go" => keyed(Some("opencode_go"), MODEL, json!({})),
         "deepseek" => keyed(Some("deepseek"), MODEL, json!({})),
         "edenai" => keyed(Some("edenai"), MODEL, json!({})),
         "minimax" => keyed(Some("minimax"), MODEL, json!({})),
@@ -390,7 +392,9 @@ async fn every_provider_sends_and_decodes_each_case_as_main_does(
         "minimax",
         "openrouter",
         "edenai",
-        "aiand"
+        "aiand",
+        "dashscope",
+        "opencode_go"
     )]
     provider_name: &str,
     #[values(

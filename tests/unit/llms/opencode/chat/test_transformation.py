@@ -13,6 +13,7 @@ import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import RESPONSE_COST_HEADER
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.opencode.chat.transformation import OpenCodeGoMessagesChatConfig
 from litellm.llms.opencode.common_utils import go_headers
@@ -526,6 +527,7 @@ async def test_all_routes_use_model_protocol_and_preserve_session(
             assert response_api.usage.total_tokens == 15
         else:
             message: Final = await litellm.anthropic.messages.acreate(
+                client=AsyncHTTPHandler(),
                 messages=[{"role": "user", "content": "hello"}],
                 max_tokens=128000,
                 **kwargs,
