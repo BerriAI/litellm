@@ -286,6 +286,29 @@ class TestMCPDiscoverEndpoint:
         response: Final = client.get("/v1/mcp/discover", params={"deployment_mode": "invalid"})
         assert response.status_code == 422, response.text
 
+    def test_shipped_registry_partitions_cleanly_by_deployment_mode(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from litellm.proxy.management_endpoints import mcp_management_endpoints
+
+        client: Final = self._build_client(monkeypatch)
+        monkeypatch.setattr(mcp_management_endpoints, "_mcp_registry_cache", None)
+
+        all_resp: Final = client.get("/v1/mcp/discover")
+        remote_resp: Final = client.get("/v1/mcp/discover", params={"deployment_mode": "remote"})
+        self_hosted_resp: Final = client.get("/v1/mcp/discover", params={"deployment_mode": "self_hosted"})
+
+        assert all_resp.status_code == 200, all_resp.text
+        assert remote_resp.status_code == 200, remote_resp.text
+        assert self_hosted_resp.status_code == 200, self_hosted_resp.text
+
+        all_names: Final = {s["name"] for s in all_resp.json()["servers"]}
+        remote_names: Final = {s["name"] for s in remote_resp.json()["servers"]}
+        self_hosted_names: Final = {s["name"] for s in self_hosted_resp.json()["servers"]}
+
+        assert remote_names, "expected non-empty remote catalog from shipped registry"
+        assert self_hosted_names, "expected non-empty self_hosted catalog from shipped registry"
+        assert remote_names.isdisjoint(self_hosted_names)
+        assert remote_names | self_hosted_names == all_names
+
     def test_route_checks_allow_get_discover_for_llm_api_routes_and_non_admins(self) -> None:
         from fastapi import HTTPException
         from starlette.requests import Request

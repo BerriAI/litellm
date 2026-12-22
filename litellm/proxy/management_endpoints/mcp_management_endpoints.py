@@ -3561,6 +3561,12 @@ if MCP_AVAILABLE:
         _mcp_registry_cache = data
         return data
 
+    def _server_deployment_mode(server: Mapping[str, object]) -> str:
+        mode: Final = server.get("deployment_mode")
+        if isinstance(mode, str) and mode:
+            return mode
+        return "self_hosted" if server.get("transport") == "stdio" else "remote"
+
     @router.get(
         "/discover",
         description="Returns a curated list of well-known MCP servers for discovery UI",
@@ -3583,7 +3589,7 @@ if MCP_AVAILABLE:
         all_servers: Final = registry.get("servers", [])
 
         mode_servers: Final = (
-            [s for s in all_servers if s.get("deployment_mode") == deployment_mode]
+            [s for s in all_servers if _server_deployment_mode(s) == deployment_mode]
             if deployment_mode
             else list(all_servers)
         )
