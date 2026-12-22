@@ -160,12 +160,12 @@ mod tests {
     #[rstest]
     #[case::decisions(
         Api::Decisions,
-        r#"{"model":"judge","input":"s","questions":[{"type":"predicate","instructions":"i"}],"safety_identifier":"u","prompt_cache_key":"k","prompt_cache_options":null,"audio":[],"videos":[],"drop_params":true,"extra_headers":{}}"#,
+        r#"{"model":"judge","input":"s","questions":[{"type":"predicate","instructions":"i"}],"safety_identifier":"u","prompt_cache_key":"k","prompt_cache_options":null,"audio":[],"videos":[],"documents":[],"drop_params":true,"extra_headers":{}}"#,
         None
     )]
     #[case::systemone(
         Api::SystemOne,
-        r#"{"model":"judge","state":"s","questions":{"q":{"type":"noul","instructions":"i"}},"images":[],"assets":{},"audio":null,"videos":[],"drop_params":true,"extra_headers":{}}"#,
+        r#"{"model":"judge","state":"s","questions":{"q":{"type":"noul","instructions":"i"}},"images":[],"assets":{},"audio":null,"videos":[],"documents":null,"drop_params":true,"extra_headers":{}}"#,
         None
     )]
     #[case::decisions_with_a_system_one_field(

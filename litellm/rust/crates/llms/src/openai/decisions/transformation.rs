@@ -81,6 +81,10 @@ impl BaseDecisionsConfig for OpenAiDecisionsConfig {
         false
     }
 
+    fn supports_pdf_input(&self, _deployment_flag: Option<bool>, _in_catalog: bool) -> bool {
+        false
+    }
+
     fn transform_decisions_request(
         &self,
         model: &str,
@@ -118,6 +122,7 @@ pub fn openai_request_to_ir(request: OpenAIDecisionRequest) -> DecisionsIRReques
         assets: Default::default(),
         audio: request.audio,
         videos: request.videos,
+        documents: Vec::new(),
         drop_params: false,
         dropped_image_positions: BTreeSet::new(),
         provider_fields: request.extra,
@@ -144,6 +149,7 @@ pub fn ir_to_openai_request(
         prompt_cache_options: request.prompt_cache_options.clone(),
         audio: Vec::new(),
         videos: Vec::new(),
+        documents: None,
         extra: Map::new(),
     })
 }

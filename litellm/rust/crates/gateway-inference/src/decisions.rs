@@ -23,6 +23,7 @@ use litellm_llms_types::formats::decisions::{
 };
 use litellm_llms_types::headers::{ProviderSpecificHeader, ProviderSpecificHeaders};
 use litellm_model_catalog::Catalog;
+use litellm_python_compat::truthy::json_truthy;
 use litellm_router_core::{Attempt, Deployment, FailureKind, Op};
 use serde_json::{Map, Value};
 
@@ -45,7 +46,7 @@ use crate::{
 /// never sends on
 pub const REQUEST_SETTINGS: [&str; 3] = ["drop_params", "extra_headers", "stream"];
 /// The keys of an OpenAI-format body the route reads
-pub const OPENAI_FIELDS: [&str; 8] = [
+pub const OPENAI_FIELDS: [&str; 9] = [
     "model",
     "input",
     "questions",
@@ -54,9 +55,10 @@ pub const OPENAI_FIELDS: [&str; 8] = [
     "prompt_cache_options",
     "audio",
     "videos",
+    "documents",
 ];
 /// The keys of a System One body the route reads
-pub const SYSTEMONE_FIELDS: [&str; 7] = [
+pub const SYSTEMONE_FIELDS: [&str; 8] = [
     "model",
     "state",
     "questions",
@@ -64,6 +66,7 @@ pub const SYSTEMONE_FIELDS: [&str; 7] = [
     "assets",
     "audio",
     "videos",
+    "documents",
 ];
 
 /// The request options some providers read and the others are not sent
@@ -127,12 +130,13 @@ struct DecisionsAttempt<'a, H, F> {
 }
 
 /// The `adecisions` params a deployment's `litellm_params` can set for every call to it
-pub const DEPLOYMENT_BODY_PARAMS: [&str; 5] = [
+pub const DEPLOYMENT_BODY_PARAMS: [&str; 6] = [
     "safety_identifier",
     "prompt_cache_key",
     "prompt_cache_options",
     "audio",
     "videos",
+    "documents",
 ];
 
 /// The call's body as the route reads it, with the two kwargs Python takes out of it beside it
@@ -298,8 +302,20 @@ pub fn serves(catalog: Option<&Catalog>, deployment: &Deployment) -> bool {
     )
 }
 
-/// Whether the body carries what a deployment can refuse to take: audio, videos or an `input_json`
-/// part
+/// Whether the route reads the call's `documents`, the deployment's own when the body has none, as
+/// Python does for `deployment`
+pub fn reads_documents(body: &Map<String, Value>, deployment: &Deployment) -> bool {
+    let params = &deployment.params;
+    litellm_inference_decisions::reads_documents(
+        &params.model,
+        params.custom_llm_provider.as_deref(),
+        body.get("documents")
+            .or_else(|| params.extra.get("documents")),
+    )
+}
+
+/// Whether the body carries what a deployment can refuse to take: audio, videos, documents or
+/// an `input_json` or `input_file` part
 pub fn carries_media(body: &Map<String, Value>) -> bool {
     let entries = |key: &str| {
         body.get(key)
@@ -307,12 +323,16 @@ pub fn carries_media(body: &Map<String, Value>) -> bool {
             .into_iter()
             .flatten()
     };
-    let is_json = |part: &Value| part.get("type").is_some_and(|kind| kind == "input_json");
+    let is_refusable = |part: &Value| {
+        part.get("type")
+            .is_some_and(|kind| kind == "input_json" || kind == "input_file")
+    };
     entries("audio").chain(entries("videos")).next().is_some()
+        || body.get("documents").is_some_and(json_truthy)
         || entries("input")
             .filter_map(|message| message.get("content")?.as_array())
             .flatten()
-            .any(is_json)
+            .any(is_refusable)
 }
 
 /// Whether `headers`, a request's or a deployment's `extra_headers`, is sent as Python sends it:
@@ -383,6 +403,7 @@ fn deployment_capabilities(deployment: &Deployment) -> DeploymentCapabilities {
         supports_box_questions: flag("supports_box_questions"),
         supports_audio_input: flag("supports_audio_input"),
         supports_video_input: flag("supports_video_input"),
+        supports_pdf_input: flag("supports_pdf_input"),
     }
 }
 
@@ -407,15 +428,19 @@ fn catalog_facts(catalog: &Catalog, model: &str, provider: Option<&str>) -> Cata
     let Some(fields) = catalog_row(catalog, model, provider) else {
         return CatalogFacts::default();
     };
-    let flag = |name: &str| fields.get(name).and_then(Value::as_bool).unwrap_or(false);
+    let decisions_mode = fields
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(|mode| matches!(mode, "decisions" | "evaluation"));
+    let flag = |name: &str| {
+        decisions_mode == Some(true) && fields.get(name).and_then(Value::as_bool).unwrap_or(false)
+    };
     CatalogFacts {
-        decisions_mode: fields
-            .get("mode")
-            .and_then(Value::as_str)
-            .map(|mode| matches!(mode, "decisions" | "evaluation")),
+        decisions_mode,
         supports_box_questions: flag("supports_box_questions"),
         supports_audio_input: flag("supports_audio_input"),
         supports_video_input: flag("supports_video_input"),
+        supports_pdf_input: flag("supports_pdf_input"),
         supported_regions: fields
             .get("supported_regions")
             .and_then(Value::as_array)
@@ -585,13 +610,13 @@ mod tests {
         &OPENAI_FIELDS,
         json!({"model": "m", "input": "s", "questions": [{"type": "predicate", "instructions": "?"}],
             "safety_identifier": "u", "prompt_cache_key": "k", "prompt_cache_options": {"ttl": "30m"},
-            "audio": [], "videos": []})
+            "audio": [], "videos": [], "documents": []})
     )]
     #[case::systemone(
         SystemOne::body as Parse,
         &SYSTEMONE_FIELDS,
         json!({"model": "m", "state": "s", "questions": {"q": {"type": "noul", "instructions": "?"}},
-            "images": [], "assets": {}, "audio": [], "videos": []})
+            "images": [], "assets": {}, "audio": [], "videos": [], "documents": []})
     )]
     fn the_fields_the_route_reads_are_the_ones_its_types_name(
         #[case] parse: Parse,
@@ -672,17 +697,20 @@ mod tests {
         #[case] model: &str,
         #[case] provider: Option<&str>,
         #[case] decisions_mode: Option<bool>,
-        #[case] supports_box_questions: bool,
+        #[case] supported: bool,
     ) {
         let catalog = catalog(json!({
-            "hosted_vllm/judge": {"litellm_provider": "hosted_vllm", "mode": "decisions", "supports_box_questions": true},
-            "bare-judge": {"litellm_provider": "openai", "mode": "chat"},
+            "hosted_vllm/judge": {"litellm_provider": "hosted_vllm", "mode": "decisions", "supports_box_questions": true, "supports_pdf_input": true},
+            "bare-judge": {"litellm_provider": "openai", "mode": "chat", "supports_pdf_input": true},
         }));
 
         let facts = catalog_facts(&catalog, model, provider);
 
         assert_eq!(facts.decisions_mode, decisions_mode);
-        assert_eq!(facts.supports_box_questions, supports_box_questions);
+        assert_eq!(
+            (facts.supports_box_questions, facts.supports_pdf_input),
+            (supported, supported)
+        );
     }
 
     #[rstest]

@@ -26,6 +26,7 @@ pub struct DeploymentCapabilities {
     pub supports_box_questions: Option<bool>,
     pub supports_audio_input: Option<bool>,
     pub supports_video_input: Option<bool>,
+    pub supports_pdf_input: Option<bool>,
 }
 
 /// What the model catalog says about the deployment's model
@@ -36,6 +37,7 @@ pub struct CatalogFacts {
     pub supports_box_questions: bool,
     pub supports_audio_input: bool,
     pub supports_video_input: bool,
+    pub supports_pdf_input: bool,
     /// The Vertex AI locations the model is served in
     pub supported_regions: Vec<String>,
 }

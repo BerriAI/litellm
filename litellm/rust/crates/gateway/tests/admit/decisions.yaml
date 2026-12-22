@@ -48,6 +48,13 @@ config:
       litellm_params:
         model: openai/luna
         api_key: provider-key
+    - model_name: bivia-judge
+      litellm_params:
+        model: bivia/bivia-1
+        api_key: provider-key
+      model_info:
+        mode: decisions
+        supports_pdf_input: false
     - model_name: judge-backed-by-several
       litellm_params:
         model: hosted_vllm/judge-1
@@ -149,6 +156,58 @@ requests:
     expect: python
     reason: model
     over: media in a group of several deployments
+
+  - name: an input file for a group of several deployments
+    path: /v1/decisions
+    headers: {authorization: Bearer gateway-key}
+    body: {model: mixed-judge, input: [{role: user, content: [{type: input_file, file_url: "https://example.com/a.pdf"}]}], questions: [{type: predicate, instructions: "?"}]}
+    expect: python
+    reason: model
+    over: media in a group of several deployments
+
+  - name: documents for a group of several deployments
+    path: /v1/systemone
+    headers: {authorization: Bearer gateway-key}
+    body: {model: mixed-judge, state: s, questions: {q: {type: noul, instructions: "?"}}, documents: ["https://example.com/a.pdf"]}
+    expect: python
+    reason: model
+    over: media in a group of several deployments
+
+  - name: documents and an input file for a group of one deployment, which answers for itself
+    path: /v1/decisions
+    headers: {authorization: Bearer gateway-key}
+    body: {model: judge, input: [{role: user, content: [{type: input_file, file_url: "https://example.com/a.pdf"}]}], questions: [{type: predicate, instructions: "?"}], documents: ["data:application/pdf;base64,JVBERi0="]}
+    expect: rust
+
+  - name: documents that are not pdfs
+    path: /v1/systemone
+    headers: {authorization: Bearer gateway-key}
+    body: {model: judge, state: s, questions: {q: {type: noul, instructions: "?"}}, documents: [{b64: SGVsbG8=, mime: text/plain}]}
+    expect: python
+    reason: model
+    over: documents that are not PDFs
+
+  - name: documents of its own shape for bivia
+    path: /v1/systemone
+    headers: {authorization: Bearer gateway-key}
+    body: {model: bivia-judge, state: s, questions: {q: {type: noul, instructions: "?"}}, documents: [{b64: SGVsbG8=, mime: text/plain}]}
+    expect: rust
+
+  - name: an input file that names two sources
+    path: /v1/decisions
+    headers: {authorization: Bearer gateway-key}
+    body: {model: judge, input: [{role: user, content: [{type: input_file, file_url: "https://example.com/a.pdf", file_data: "data:application/pdf;base64,JVBERi0="}]}], questions: [{type: predicate, instructions: "?"}]}
+    expect: python
+    reason: body
+    over: unreadable
+
+  - name: a prompt cache breakpoint on an input file
+    path: /v1/decisions
+    headers: {authorization: Bearer gateway-key}
+    body: {model: luna, input: [{role: user, content: [{type: input_file, file_url: "https://example.com/a.pdf", prompt_cache_breakpoint: {mode: explicit}}]}], questions: [{type: predicate, instructions: "?"}], drop_params: true}
+    expect: python
+    reason: body
+    over: unreadable
 
   - name: text and images for a group of several deployments
     path: /v1/systemone
