@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from openai.types.responses.response_function_web_search import ResponseFunctionWebSearch
 from pydantic import BaseModel, TypeAdapter, ValidationError
-from typing_extensions import NotRequired, ReadOnly, TypedDict
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm.integrations.otel.model.metadata import (
     RequestContext,
@@ -854,7 +854,6 @@ class _ToolCall(TypedDict):
     id: ReadOnly[str]
     type: ReadOnly[Literal["function"]]
     function: ReadOnly[_ToolFunction]
-    namespace: NotRequired[ReadOnly[str]]
 
 
 class _AssistantMessage(TypedDict):
@@ -1047,8 +1046,7 @@ def _responses_tool_call(item: Mapping[str, object]) -> _ToolCall:
         "type": "function",
         "function": function,
     }
-    namespace: Final = as_str(item.get("namespace"))
-    return tool_call if namespace is None else {**tool_call, "namespace": namespace}
+    return tool_call
 
 
 def _claude_web_search_tool_call(item: Mapping[str, object]) -> _ToolCall | None:

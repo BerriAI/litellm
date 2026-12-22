@@ -820,25 +820,6 @@ def test_responses_tool_calls_fold_into_the_assistant_message_with_tool_calls_fi
     assert data.finish_reasons == ("tool_calls",)
 
 
-@pytest.mark.parametrize(
-    ("item_namespace", "expected_namespace"),
-    [({"namespace": "diagnostics"}, {"namespace": "diagnostics"}), ({"namespace": ""}, {"namespace": ""}), ({}, {})],
-)
-def test_responses_tool_call_keeps_its_namespace(
-    item_namespace: dict[str, str], expected_namespace: dict[str, str]
-) -> None:
-    data: Final = LLMCallSpanData.from_standard_logging_payload(
-        _responses_payload(
-            [{"type": "function_call", "call_id": "call_1", "name": "echo", "arguments": "{}", **item_namespace}]
-        ),
-        capture_content=True,
-    )
-
-    assert json.loads(json.dumps(data.choices_out[0]["message"]["tool_calls"])) == [
-        {"id": "call_1", "type": "function", "function": {"name": "echo", "arguments": "{}"}, **expected_namespace}
-    ]
-
-
 def test_responses_claude_web_calls_lead_the_tool_calls_without_ending_the_turn_on_tool_calls():
     claude_fetch: Final = build_web_search_call(
         "srvtoolu_01", {"url": "https://example.com/"}, None, tool_name="web_fetch"
