@@ -318,7 +318,9 @@ class HuggingFaceRerankConfig(BaseRerankConfig):
             api_base: API base provided directly to this function, takes precedence over all other sources
         """
         # Get API key from multiple sources
-        final_api_key: Final = api_key or litellm.huggingface_key or get_secret_str("HUGGINGFACE_API_KEY")
+        final_api_key: Final = (
+            api_key or litellm.huggingface_key or get_secret_str("HUGGINGFACE_API_KEY") or get_secret_str("HF_TOKEN")
+        )
 
         # Get API base from multiple sources
         final_api_base: Final = (
