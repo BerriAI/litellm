@@ -296,7 +296,7 @@ async def test_vector_store_file_list_resolves_credentials_from_model_query_para
     )
 
 
-@pytest.mark.parametrize("blank", [None, "", "   "])
+@pytest.mark.parametrize("blank", [None, ""])
 @pytest.mark.asyncio
 async def test_vector_store_file_list_treats_a_blank_api_key_as_no_caller_credential(blank):
     request = MagicMock(spec=Request)

@@ -21,7 +21,7 @@ def _deployment(**litellm_params: object) -> Mapping[str, object]:  # kwargs-ok:
     }
 
 
-@pytest.mark.parametrize("blank", [None, "", "   "])
+@pytest.mark.parametrize("blank", [None, ""])
 @pytest.mark.parametrize("key", ["api_key", "api_base", "base_url", "organization"])
 @pytest.mark.asyncio
 async def test_a_blank_request_credential_keeps_the_deployments_own(key: str, blank: str | None) -> None:
@@ -35,7 +35,7 @@ async def test_a_blank_request_credential_keeps_the_deployments_own(key: str, bl
     assert metadata_of(call.kwargs)["model_info"]["id"] == "a"
 
 
-@pytest.mark.parametrize("blank", [None, "", "   "])
+@pytest.mark.parametrize("blank", [None, ""])
 @pytest.mark.parametrize(("configured", "sent"), [("api_base", "base_url"), ("base_url", "api_base")])
 @pytest.mark.asyncio
 async def test_a_blank_request_endpoint_keeps_the_deployments_endpoint_under_its_other_name(
@@ -81,7 +81,7 @@ async def test_a_blank_request_api_key_keeps_the_named_credentials_key(
     assert with_named_credential(call.kwargs)["api_key"] == _CONFIGURED
 
 
-@pytest.mark.parametrize("blank", [None, "", "   "])
+@pytest.mark.parametrize("blank", [None, ""])
 @pytest.mark.asyncio
 async def test_a_blank_request_credential_name_keeps_the_deployments_credential(
     monkeypatch: pytest.MonkeyPatch, blank: str | None
@@ -115,6 +115,7 @@ async def test_a_null_request_api_key_keeps_the_router_default() -> None:
 @pytest.mark.parametrize(
     ("configured", "sent"),
     [
+        pytest.param({"api_key": _CONFIGURED}, "   ", id="a whitespace caller key is the caller's own"),
         pytest.param({"api_key": _CONFIGURED}, "sk-caller", id="a real caller key replaces the deployment's"),
         pytest.param({}, "", id="a blank key reaches a deployment that sets none"),
     ],

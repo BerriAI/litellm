@@ -1184,7 +1184,7 @@ async def test_a_congested_deployment_reached_on_a_forwarded_authorization_goes_
     assert "served" in str(outcome) if forwarded else isinstance(outcome, DynamicQueueTimeoutError)
 
 
-@pytest.mark.parametrize("blank", [None, "", "   "])
+@pytest.mark.parametrize("blank", [None, ""])
 async def test_an_empty_api_key_field_still_waits_in_its_configured_deployments_queue(blank: str | None) -> None:
     timer: Final = ManualTimer()
     host: Final = _QueueHost(timer)

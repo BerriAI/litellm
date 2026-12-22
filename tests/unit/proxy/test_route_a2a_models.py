@@ -350,7 +350,7 @@ async def test_route_a2a_bridge_agent_lets_the_request_win_except_for_the_agent_
     assert sent["model"] == "databricks_agent/my-agent"
 
 
-@pytest.mark.parametrize("blank", [None, "", "   "])
+@pytest.mark.parametrize("blank", [None, ""])
 async def test_route_a2a_bridge_agent_keeps_its_credential_name_and_organization_over_a_blank_request_value(
     blank: str | None,
 ) -> None:

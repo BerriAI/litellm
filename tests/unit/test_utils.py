@@ -8321,7 +8321,7 @@ def test_load_credentials_from_list_fills_kwargs_from_the_loaded_credential_with
     assert _credential_warnings(caplog) == []
 
 
-@pytest.mark.parametrize("blank", [None, "", "   "])
+@pytest.mark.parametrize("blank", [None, ""])
 def test_load_credentials_from_list_fills_a_blank_request_api_key_from_the_named_credential(
     monkeypatch: pytest.MonkeyPatch, blank: str | None
 ) -> None:

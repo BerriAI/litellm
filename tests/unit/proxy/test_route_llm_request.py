@@ -2890,7 +2890,7 @@ async def test_missing_vector_store_files_do_not_cool_down_the_team_deployment(
     assert chat_route.calls.last.request.headers["Authorization"] == "Bearer team-openai-key"
 
 
-@pytest.mark.parametrize("blank", [None, "", "   "])
+@pytest.mark.parametrize("blank", [None, ""])
 @pytest.mark.asyncio
 async def test_an_eval_with_a_blank_api_key_runs_on_the_deployments_named_credential(
     monkeypatch: pytest.MonkeyPatch, blank: str | None

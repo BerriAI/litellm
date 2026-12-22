@@ -98,7 +98,7 @@ _ENDPOINT_KEYS: Final = ("api_base", "base_url")
 
 
 def is_blank_credential(value: object) -> bool:
-    return value is None or (isinstance(value, str) and not value.strip())
+    return value is None or value == ""
 
 
 def _named_credential_values(

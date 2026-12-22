@@ -5584,7 +5584,7 @@ class TestConfigBaseForHealthCheck:
         assert merged["rpm"] == 100
         assert "sk-configured" not in str(merged)
 
-    @pytest.mark.parametrize("blank", [None, "", "   "])
+    @pytest.mark.parametrize("blank", [None, ""])
     def test_blank_request_api_key_inherits_config_auth(self, blank):
         base: Final = self._base(
             self.CONFIG,

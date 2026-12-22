@@ -206,7 +206,7 @@ async def test_route_request_returns_403_when_model_is_fully_blocked(monkeypatch
     assert "Model is blocked" in exc_info.value.message
 
 
-@pytest.mark.parametrize("blank", [None, "", "   "])
+@pytest.mark.parametrize("blank", [None, ""])
 @pytest.mark.asyncio
 async def test_route_request_returns_403_for_a_blocked_model_when_the_api_key_is_blank(monkeypatch, blank):
     from litellm.proxy.route_llm_request import route_request

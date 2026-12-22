@@ -1170,7 +1170,7 @@ async def test_caller_credential_fields_name_every_field_that_carries_a_caller_h
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("blank", [None, "", "   "])
+@pytest.mark.parametrize("blank", [None, ""])
 async def test_caller_credential_fields_leave_out_a_blank_api_key_or_organization(blank: str | None) -> None:
     updated: Final = await _request_data_added_by_the_proxy({"api_key": blank, "organization": blank}, {}, {})
 
@@ -7068,7 +7068,7 @@ def test_apply_overrides_clientside_credentials_take_precedence(
     assert data["api_key"] == "my-custom-key"
 
 
-@pytest.mark.parametrize("blank", [None, "", "   "])
+@pytest.mark.parametrize("blank", [None, ""])
 def test_apply_overrides_treats_a_blank_clientside_credential_as_absent(setup_test_credentials, blank):
     data = {"model": "gpt-3.5", "api_key": blank, "api_base": blank}
     user_api_key_dict = UserAPIKeyAuth(
