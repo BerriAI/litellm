@@ -1229,3 +1229,136 @@ async def test_billed_call_type_without_standard_logging_payload_raises_value_er
 
     with pytest.raises(ValueError, match="standard_logging_payload is required"):
         await _log_success(limiter, kwargs)
+
+
+@pytest.mark.parametrize("spend", [0.0, 100.0])
+def test_provider_zero_max_budget_blocks_deployment(disable_budget_sync: None, spend: float) -> None:
+    deployment: Final[dict[str, object]] = {
+        "model_name": "gpt-4o",
+        "litellm_params": {"model": "openai/gpt-4o"},
+        "model_info": {"id": "dep-1"},
+    }
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=DualCache(),
+        provider_budget_config={"openai": {"budget_limit": 0.0, "time_period": "1d"}},
+    )
+    provider_cfg: Final = {"openai": BudgetConfig(max_budget=0.0, budget_duration="1d")}
+
+    kept, info = limiter._filter_out_deployments_above_budget(
+        potential_deployments=[],
+        healthy_deployments=[deployment],
+        provider_configs=provider_cfg,
+        deployment_configs={},
+        deployment_providers=["openai"],
+        spend_map={"provider_spend:openai:1d": spend},
+        request_tags=[],
+    )
+
+    assert kept == []
+    assert f"Exceeded budget for provider openai: {spend} >= 0.0" in info
+
+
+@pytest.mark.parametrize("spend", [0.0, 5.0])
+def test_deployment_zero_max_budget_blocks_deployment(disable_budget_sync: None, spend: float) -> None:
+    deployment: Final[dict[str, object]] = {
+        "model_name": "gpt-4o",
+        "litellm_params": {"model": "openai/gpt-4o", "max_budget": 0.0, "budget_duration": "1d"},
+        "model_info": {"id": "dep-1"},
+    }
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=DualCache(),
+        provider_budget_config=None,
+        model_list=[deployment],
+    )
+    deployment_cfg: Final = {"dep-1": BudgetConfig(max_budget=0.0, budget_duration="1d")}
+
+    kept, info = limiter._filter_out_deployments_above_budget(
+        potential_deployments=[],
+        healthy_deployments=[deployment],
+        provider_configs={},
+        deployment_configs=deployment_cfg,
+        deployment_providers=["openai"],
+        spend_map={"deployment_spend:dep-1:1d": spend},
+        request_tags=[],
+    )
+
+    assert kept == []
+    assert f"model_id: dep-1: {spend} >= 0.0" in info
+
+
+@pytest.mark.parametrize("spend", [0.0, 5.0])
+def test_tag_zero_max_budget_blocks_deployment(
+    disable_budget_sync: None, monkeypatch: pytest.MonkeyPatch, spend: float
+) -> None:
+    deployment: Final[dict[str, object]] = {
+        "model_name": "gpt-4o",
+        "litellm_params": {"model": "openai/gpt-4o"},
+        "model_info": {"id": "dep-1"},
+    }
+    monkeypatch.setattr(
+        litellm,
+        "tag_budget_config",
+        {"free": {"budget_limit": 0.0, "time_period": "1d"}},
+    )
+    limiter: Final = RouterBudgetLimiting(dual_cache=DualCache(), provider_budget_config=None)
+
+    kept, info = limiter._filter_out_deployments_above_budget(
+        potential_deployments=[],
+        healthy_deployments=[deployment],
+        provider_configs={},
+        deployment_configs={},
+        deployment_providers=["openai"],
+        spend_map={"tag_spend:free:1d": spend},
+        request_tags=["free"],
+    )
+
+    assert kept == []
+    assert f"Exceeded budget for tag='free', tag_spend={spend}, tag_budget_limit=0.0" in info
+
+
+def test_provider_none_max_budget_keeps_deployment_and_checks_deployment_budget(
+    disable_budget_sync: None,
+) -> None:
+    deployment: Final[dict[str, object]] = {
+        "model_name": "gpt-4o",
+        "litellm_params": {"model": "openai/gpt-4o", "max_budget": 10.0, "budget_duration": "1d"},
+        "model_info": {"id": "dep-1"},
+    }
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=DualCache(),
+        provider_budget_config={"openai": {"budget_limit": None, "time_period": "1d"}},
+        model_list=[deployment],
+    )
+    provider_cfg: Final = {"openai": BudgetConfig(max_budget=None, budget_duration="1d")}
+
+    kept, info = limiter._filter_out_deployments_above_budget(
+        potential_deployments=[],
+        healthy_deployments=[deployment],
+        provider_configs=provider_cfg,
+        deployment_configs={},
+        deployment_providers=["openai"],
+        spend_map={"provider_spend:openai:1d": 0.0},
+        request_tags=[],
+    )
+    assert kept == [deployment]
+    assert info == ""
+
+    deployment_cfg: Final = {"dep-1": BudgetConfig(max_budget=10.0, budget_duration="1d")}
+    blocked, blocked_info = limiter._filter_out_deployments_above_budget(
+        potential_deployments=[],
+        healthy_deployments=[deployment],
+        provider_configs=provider_cfg,
+        deployment_configs=deployment_cfg,
+        deployment_providers=["openai"],
+        spend_map={"deployment_spend:dep-1:1d": 20.0},
+        request_tags=[],
+    )
+    assert blocked == []
+    assert "model_id: dep-1: 20.0 >= 10.0" in blocked_info
+
+
+def test_should_init_router_budget_limiter_accepts_zero_max_budget() -> None:
+    assert RouterBudgetLimiting.should_init_router_budget_limiter(
+        provider_budget_config=None,
+        model_list=[{"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o", "max_budget": 0}}],
+    )
