@@ -1,0 +1,10 @@
+# no_log_mode: Redact (invalid value), proxy startup, 2 workers
+## After a85174a3768
+pydantic_core._pydantic_core.ValidationError: 1 validation error for literal['skip','redact']
+  Input should be 'skip' or 'redact' [type=literal_error, input_value='Redact', input_type=str]
+pydantic_core._pydantic_core.ValidationError: 1 validation error for literal['skip','redact']
+  Input should be 'skip' or 'redact' [type=literal_error, input_value='Redact', input_type=str]
+ERROR:    Child process [217] failed to start, stopping the parent process.
+## Before e1505c736c7
+INFO:     Application startup complete.
+INFO:     Application startup complete.
