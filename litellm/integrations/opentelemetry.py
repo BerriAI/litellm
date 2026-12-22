@@ -2707,7 +2707,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     LangfuseOtelLogger,
                 )
 
-                LangfuseOtelLogger.set_langfuse_otel_attributes(span, kwargs, response_obj)
+                LangfuseOtelLogger.set_langfuse_otel_attributes(
+                    span, kwargs, response_obj, capture_decision_answers=self._capture_in_span()
+                )
                 return
             elif self.callback_name == "weave_otel":
                 from litellm.integrations.weave.weave_otel import (
