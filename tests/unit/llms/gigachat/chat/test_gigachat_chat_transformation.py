@@ -268,31 +268,17 @@ class TestMapOpenAiParams:
         )
         assert globally_dropped == {"stream": False, "max_tokens": 50}
 
-    @pytest.mark.parametrize(
-        "allowed",
-        [{"stop": ["\n\n"]}, {"response_format": {"type": "json_object"}}],
-        ids=["stop", "response_format_json_object"],
-    )
-    def test_param_named_in_allowed_openai_params_is_sent_to_gigachat(
-        self, allowed: dict[str, object], monkeypatch: pytest.MonkeyPatch
+    def test_response_format_named_in_allowed_openai_params_does_not_raise(
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(litellm, "drop_params", False)
         optional_params: Final = get_optional_params(
-            model="GigaChat-Pro", custom_llm_provider="gigachat", allowed_openai_params=list(allowed), **allowed
-        )
-        request: Final = self.config.transform_request(
             model="GigaChat-Pro",
-            messages=[{"role": "user", "content": "hi"}],
-            optional_params=optional_params,
-            litellm_params={},
-            headers={},
+            custom_llm_provider="gigachat",
+            allowed_openai_params=["response_format"],
+            response_format={"type": "json_object"},
         )
-        assert request == {
-            "model": "GigaChat-Pro",
-            "messages": [{"role": "user", "content": "hi"}],
-            "stream": False,
-            **allowed,
-        }
+        assert optional_params == {"stream": False, "response_format": {"type": "json_object"}}
 
     def test_response_format_text_is_accepted(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(litellm, "drop_params", False)

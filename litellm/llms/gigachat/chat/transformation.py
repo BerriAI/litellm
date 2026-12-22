@@ -430,11 +430,6 @@ class GigaChatConfig(BaseConfig, MapsAllowedOpenAIParams):
             if key in optional_params:
                 request_data[key] = optional_params[key]
 
-        if "stop" in optional_params:
-            request_data["stop"] = optional_params["stop"]
-        if "response_format" in optional_params and not optional_params.get("_structured_output"):
-            request_data["response_format"] = optional_params["response_format"]
-
         if "functions" in optional_params:
             request_data["functions"] = optional_params["functions"]
         if "function_call" in optional_params:
