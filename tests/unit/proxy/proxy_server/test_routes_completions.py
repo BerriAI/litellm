@@ -10,12 +10,23 @@ Pins (PR2):
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from http.client import HTTPMessage
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 
+import litellm
+from litellm.caching.dual_cache import DualCache
+from litellm.exceptions import ServiceUnavailableError
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy import common_request_processing, proxy_server
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.utils import ProxyLogging
 from litellm.types.router import RouterErrors
 
 from .conftest import normalize  # type: ignore[import-not-found]
@@ -127,6 +138,93 @@ def test_completion_pipeline_error(client, auth_as, completion_pipeline_raises, 
         response = client.post(path, json=payload)
     assert response.status_code == 500
     assert response.headers.get("content-type", "").startswith("application/json")
+
+
+class _RejectsWithHeaders(CustomLogger):
+    def __init__(self, headers: object) -> None:
+        super().__init__()
+        self._headers: Final = headers
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> None:
+        rejection: Final = ServiceUnavailableError(message="budget reached", llm_provider="", model="")
+        rejection.headers = self._headers
+        raise rejection
+
+
+@pytest.mark.parametrize(
+    ("headers", "retry_after"),
+    [
+        ([("Retry-After", "17")], None),
+        ("Retry-After: 17", None),
+        (17, None),
+        ({1: "x", ("a", "b"): "y", "Retry-After": "17"}, "17"),
+    ],
+)
+def test_completion_answers_a_callbacks_litellm_error_with_its_own_status_whatever_its_headers_hold(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    monkeypatch: pytest.MonkeyPatch,
+    headers: object,
+    retry_after: str | None,
+) -> None:
+    monkeypatch.setattr(proxy_server, "llm_router", MagicMock())
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=MagicMock()))
+    monkeypatch.setattr(litellm, "callbacks", [_RejectsWithHeaders(headers)])
+    with auth_as():
+        response: Final = client.post("/v1/completions", json={"model": "gpt-3.5-turbo-instruct", "prompt": "hi"})
+    assert response.status_code == 503, response.text
+    assert response.headers.get("retry-after") == retry_after, response.headers
+
+
+class _RejectsWithAnHttpMessage(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> None:
+        headers: Final = HTTPMessage()
+        headers["Retry-After"] = "17"
+        raise HTTPException(status_code=503, detail="budget reached", headers=headers)
+
+
+def test_completion_keeps_the_retry_after_of_an_http_exception_whose_headers_are_an_http_message(
+    client: TestClient, auth_as: Callable[..., AbstractContextManager[None]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(proxy_server, "llm_router", MagicMock())
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=MagicMock()))
+    monkeypatch.setattr(litellm, "callbacks", [_RejectsWithAnHttpMessage()])
+    with auth_as():
+        response: Final = client.post("/v1/completions", json={"model": "gpt-3.5-turbo-instruct", "prompt": "hi"})
+    assert (response.status_code, response.headers.get("retry-after")) == (503, "17"), response.text
+
+
+class _RejectsBeforeTheCall(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> None:
+        rejection: Final = ServiceUnavailableError(message="budget reached", llm_provider="", model="")
+        rejection.headers = {"Retry-After": "17", "X-Check": "kept", "Set-Cookie": "session=1", "Content-Length": "1"}
+        raise rejection
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_completion_keeps_the_safe_headers_of_a_litellm_error_a_callback_raised(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+) -> None:
+    monkeypatch.setattr(proxy_server, "llm_router", MagicMock())
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=MagicMock()))
+    monkeypatch.setattr(litellm, "callbacks", [_RejectsBeforeTheCall()])
+    with auth_as():
+        response: Final = client.post(
+            "/v1/completions", json={"model": "gpt-3.5-turbo-instruct", "prompt": "hi", "stream": stream}
+        )
+    assert response.status_code == 503, response.text
+    relayed: Final = {name: response.headers.get(name) for name in ("retry-after", "x-check", "set-cookie")}
+    assert relayed == {"retry-after": "17", "x-check": "kept", "set-cookie": None}, response.headers
+    assert response.headers["content-length"] == str(len(response.content))
 
 
 def test_an_azure_text_stream_cut_answers_the_client_with_the_error_line_alone(client, auth_as, azure_stream_cut):

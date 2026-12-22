@@ -44,7 +44,7 @@ def validate_budget_duration(budget_duration: str | None, status_code: int = 400
 
 import litellm
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import SEMANTIC_CACHE_PARAMS_KEY
+from litellm.constants import LITELLM_PROXY_ADMIN_NAME, SEMANTIC_CACHE_PARAMS_KEY
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.models.budget import active_rollover_credit
 from litellm.proxy._types import (  # re-exported
@@ -588,7 +588,7 @@ async def admin_can_invite_user(
     - Org admins: can only invite users in their org(s)
     - Team admins: can only invite users in their team(s)
 
-    Uses get_user_object for caching of both admin and target user objects.
+    Check the current target role before granting access through a team or organization.
 
     Args:
         target_user_id: The user_id of the user to invite
@@ -602,6 +602,9 @@ async def admin_can_invite_user(
     """
     if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
         return True
+
+    if target_user_id == LITELLM_PROXY_ADMIN_NAME:
+        return False
 
     if prisma_client is None or user_api_key_dict.user_id is None:
         return False
@@ -625,9 +628,13 @@ async def admin_can_invite_user(
             prisma_client=prisma_client,
             user_api_key_cache=cache,
             user_id_upsert=False,
+            check_db_only=True,
             proxy_logging_obj=proxy_logging_obj,
         )
-        if target_user_obj is None:
+        if target_user_obj is None or target_user_obj.user_role in (
+            LitellmUserRoles.PROXY_ADMIN,
+            LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
+        ):
             return False
 
         if _org_admin_can_invite_user(admin_user_obj, target_user_obj):

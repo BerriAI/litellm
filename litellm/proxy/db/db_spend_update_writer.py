@@ -60,6 +60,7 @@ from litellm.proxy._types import (
     ToolDiscoveryQueueItem,
 )
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
+from litellm.proxy.db.column_types import conform_spend_log_columns
 from litellm.proxy.db.daily_spend_bulk_upsert import (
     DAILY_SPEND_TABLES,
     build_bulk_upsert,
@@ -910,7 +911,6 @@ class DBSpendUpdateWriter:
         self.session_spend_totals: Final = session_spend_totals
         self.accounting_storage_checks = Cadence(accounting_clock)
         self.accounting_delay_alerts = Cadence(accounting_clock)
-        self.expired_applied_checks = Cadence(accounting_clock)
         self.redis_update_buffer = RedisUpdateBuffer(
             buffer=None if redis_cache is None else TransactionBufferStore(connect(redis_cache).transaction_buffer())
         )
@@ -991,27 +991,31 @@ class DBSpendUpdateWriter:
             )
 
             llm_router: Final = get_llm_router()
-            payload: Final = await get_logging_payload_async(
+            raw_payload: Final = await get_logging_payload_async(
                 kwargs=_SPEND_METADATA_ADAPTER.validate_python(kwargs) if kwargs is not None else None,
                 response_obj=completion_response,
                 start_time=start_time,
                 end_time=end_time,
                 llm_router=llm_router,
             )
-            billable_cost: Final = _billable_cost(response_cost, payload)
+            billable_cost: Final = _billable_cost(response_cost, raw_payload)
             reuses_creation_row_id: Final = (
                 proxy_settings.get("disable_responses_id_security") is True
-                and payload["call_type"] in {"aget_responses", "acancel_responses"}
-                and payload["status"] == "success"
+                and raw_payload["call_type"] in {"aget_responses", "acancel_responses"}
+                and raw_payload["status"] == "success"
                 and not billable_cost
             )
-            payload["spend"] = billable_cost or 0.0
-            payload["startTime"] = _iso_timestamp(payload["startTime"])
-            payload["endTime"] = _iso_timestamp(payload["endTime"])
+            raw_payload["spend"] = billable_cost or 0.0
+            raw_payload["startTime"] = _iso_timestamp(raw_payload["startTime"])
+            raw_payload["endTime"] = _iso_timestamp(raw_payload["endTime"])
             if org_id:
-                payload["organization_id"] = org_id
+                raw_payload["organization_id"] = org_id
             if team_id:
-                payload["team_id"] = team_id
+                raw_payload["team_id"] = team_id
+
+            payload: Final = cast(  # cast-ok: the conformed copy has the payload's keys
+                SpendLogsPayload, conform_spend_log_columns(raw_payload, containers_only=True)
+            )
 
             if use_ledger:
                 from litellm.proxy.spend_tracking.rust_spend_log_rows import LedgerRowInput, ledger_columns
@@ -1225,7 +1229,8 @@ class DBSpendUpdateWriter:
         )
 
         row: Final = spend_log_row_with_retained_metadata(
-            _cost_row_to_write(payload, disable_spend_logs), configured_spend_logs_metadata_fields()
+            conform_spend_log_columns(_cost_row_to_write(payload, disable_spend_logs)),
+            configured_spend_logs_metadata_fields(),
         )
         repository: Final = SpendLogsRepository(prisma_client)
         try:
@@ -1945,9 +1950,9 @@ class DBSpendUpdateWriter:
         response_cost: float | None,
         agent_id: str | None,
         prisma_client: PrismaClient | None,
-    ):
+    ) -> None:
         try:
-            if agent_id is None or prisma_client is None:
+            if not isinstance(agent_id, str) or prisma_client is None:
                 return
 
             await self.spend_update_queue.add_update(
@@ -2084,8 +2089,6 @@ class DBSpendUpdateWriter:
         prisma_client: PrismaClient,
         n_retry_times: int,
         proxy_logging_obj: ProxyLogging,
-        *,
-        on_shutdown: bool = False,
     ):
         """
         Handles commiting update spend transactions to db
@@ -2096,8 +2099,6 @@ class DBSpendUpdateWriter:
             prisma_client: PrismaClient object
             n_retry_times: int, number of retry times
             proxy_logging_obj: ProxyLogging object
-            on_shutdown: the proxy is shutting down, so a pod with no reason to apply deliveries leaves them to the
-                pods that keep running
 
         How this works:
         - Check `general_settings.use_redis_transaction_buffer`
@@ -2106,23 +2107,15 @@ class DBSpendUpdateWriter:
         else:
             - Regular flow of this method
         """
-        from litellm.accounting.worker import flush_accounting_deliveries
-        from litellm.proxy.spend_tracking.rust_spend_log_rows import (
-            drains_spend_logs_ledger,
-            turns_spend_logs_ledger_off,
-        )
+        from litellm.proxy.spend_tracking.rust_spend_log_rows import drains_spend_logs_ledger
 
-        async def flush_deliveries(*, only_when_needed: bool) -> None:
+        if drains_spend_logs_ledger():
+            from litellm.accounting.worker import flush_accounting_deliveries
+
             try:
-                await flush_accounting_deliveries(
-                    self, prisma_client, proxy_logging_obj, only_when_needed=only_when_needed
-                )
+                await flush_accounting_deliveries(self, prisma_client, proxy_logging_obj)
             except Exception:  # noqa: BLE001  # pending deliveries survive outages while legacy queues must still drain
                 verbose_proxy_logger.exception("Accounting delivery flush failed; pending work will retry")
-
-        drains_ledger: Final = drains_spend_logs_ledger()
-        if drains_ledger:
-            await flush_deliveries(only_when_needed=False)
 
         if RedisUpdateBuffer.should_commit_spend_updates_to_redis():
             await self._commit_spend_updates_to_db_with_redis(
@@ -2137,9 +2130,6 @@ class DBSpendUpdateWriter:
                 n_retry_times=n_retry_times,
                 proxy_logging_obj=proxy_logging_obj,
             )
-
-        if not (drains_ledger or on_shutdown or turns_spend_logs_ledger_off()):
-            await flush_deliveries(only_when_needed=True)
 
     async def _commit_spend_updates_to_db_with_redis(
         self,

@@ -10,6 +10,9 @@ from typing import Final
 
 from litellm._logging import verbose_logger
 
+GEN_AI_LATEST_EXPERIMENTAL: Final = "gen_ai_latest_experimental"
+"""The ``OTEL_SEMCONV_STABILITY_OPT_IN`` token for the experimental GenAI conventions."""
+
 
 class GenAIOperation(str, Enum):
     """Values for ``gen_ai.operation.name``.
@@ -220,6 +223,7 @@ class LiteLLMError:
     CODE: Final = "litellm.provider.error.code"
     STACK_TRACE: Final = "litellm.provider.error.stack_trace"
     LLM_PROVIDER: Final = "litellm.provider.error.llm_provider"
+    PROVIDER_SPECIFIC_FIELDS: Final = "litellm.provider.error.provider_specific_fields"
 
 
 class ExceptionEvent:

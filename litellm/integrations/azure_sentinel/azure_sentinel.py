@@ -432,7 +432,9 @@ class AzureSentinelLogger(CustomBatchLogger):
         try:
             bearer_token: Final = await self._get_oauth_token()
         except MaskedHTTPStatusError as e:
-            return undelivered_after_http_error(log_queue, e.status_code, "Azure Sentinel OAuth token", str(e))
+            return undelivered_after_http_error(
+                log_queue, e.status_code, "Azure Sentinel OAuth token", e.text or str(e)
+            )
         except Exception as e:
             verbose_logger.exception("Azure Sentinel Error getting OAuth token - %s", e)
             return tuple(log_queue)
