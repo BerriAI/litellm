@@ -662,7 +662,7 @@ from litellm.proxy.common_utils.model_listing_utils import (
     configured_display_names,
     dispatched_model,
     label_entries,
-    team_alias_target_lookup_id,
+    team_alias_lookup_id,
     unlisted_alias_targets,
 )
 from litellm.proxy.common_utils.openai_endpoint_utils import (
@@ -12918,6 +12918,7 @@ async def _key_model_listing(
         return_wildcard_routes=include_wildcard_routes,
         user_api_key_cache=user_api_key_cache,
         healthy_only=healthy_only,
+        served_model=partial(dispatched_model, aliases=caller_aliases),
     )
     names: Final = (*available.names, *(name for name in offered_model_names if name not in available.names))
     excluded: Final = hidden_names | undiscoverable_model_names(
@@ -12933,8 +12934,8 @@ async def _key_model_listing(
         TeamModelNameTranslator.build_internal_to_public_map(llm_router, general_settings_view()),
     )
     listed_entries: Final = tuple(entry for entry in translated_entries if entry[0] not in verdict.hidden)
-    target_lookup_id: Final = partial(team_alias_target_lookup_id, aliases=caller_aliases, entries=listed_entries)
-    entries: Final = available.described_by_targets(
+    alias_lookup_id: Final = partial(team_alias_lookup_id, aliases=caller_aliases, entries=listed_entries)
+    entries: Final = available.described_by_served_models(
         (
             entry
             for entry in alias_listing_entries(
@@ -12946,7 +12947,7 @@ async def _key_model_listing(
             )
             if entry[0] not in verdict.hid
         ),
-        target_lookup_id,
+        alias_lookup_id,
     )
     return _KeyModelListing(
         rows=tuple(
@@ -12956,7 +12957,7 @@ async def _key_model_listing(
             for response_id, lookup_id in entries
         ),
         entries=entries,
-        labels=label_entries(available.described_by_targets(listed_entries, target_lookup_id), entries),
+        labels=label_entries(available.described_by_served_models(listed_entries, alias_lookup_id), entries),
     )
 
 
@@ -13285,6 +13286,7 @@ async def model_info(
         validate_model_access,
     )
 
+    caller_aliases: Final = await request_caller_aliases(user_api_key_dict, team_id)
     available: Final = await get_available_model_listing_for_user(
         user_api_key_dict=user_api_key_dict,
         llm_router=llm_router,
@@ -13299,6 +13301,7 @@ async def model_info(
         user_api_key_cache=user_api_key_cache,
         healthy_only=healthy_only,
         include_undiscoverable=True,
+        served_model=partial(dispatched_model, aliases=caller_aliases),
     )
     all_models = list(available.names)
 
@@ -13313,7 +13316,6 @@ async def model_info(
     )
     hidden_names: Final = blocked_names | unhealthy_names
     internal_to_public: Final = TeamModelNameTranslator.build_internal_to_public_map(llm_router, settings)
-    caller_aliases: Final = await request_caller_aliases(user_api_key_dict, team_id)
     offered_entries: Final = TeamModelNameTranslator.listing_entries(
         tuple(m for m in all_models if m not in hidden_names), llm_router, settings
     )
@@ -13338,7 +13340,7 @@ async def model_info(
         None
         if model_id in verdict.hid
         else available.lookup_id_of(
-            model_id, partial(team_alias_target_lookup_id, aliases=caller_aliases, entries=listed_entries)
+            model_id, partial(team_alias_lookup_id, aliases=caller_aliases, entries=listed_entries)
         )
         or alias_target(
             model_id,
@@ -19604,6 +19606,7 @@ async def model_group_info(
     from litellm.proxy.utils import get_available_model_listing_for_user
 
     requested_team_id: Final = team_id or None
+    caller_aliases: Final = await request_caller_aliases(user_api_key_dict, requested_team_id)
 
     # Get available models for the user
     is_proxy_admin: Final = user_api_key_dict.user_role in (
@@ -19640,6 +19643,7 @@ async def model_group_info(
             only_model_access_groups=False,
             return_wildcard_routes=False,
             user_api_key_cache=user_api_key_cache,
+            served_model=partial(dispatched_model, aliases=caller_aliases),
         )
     )
     all_models_str: Final = available.names
@@ -19647,7 +19651,6 @@ async def model_group_info(
     undiscoverable_group_names: Final = undiscoverable_model_names(
         all_models_str, llm_router, user_api_key_dict, effective_team_id
     )
-    caller_aliases: Final = await request_caller_aliases(user_api_key_dict, requested_team_id)
     requested_names: Final = (
         None
         if model_group is None
@@ -19687,7 +19690,7 @@ async def model_group_info(
         (name, name) for name in listed_group_names if internal_to_public.get(name, name) not in verdict.hidden
     )
     blocked_names: Final = llm_router.health().fully_blocked_model_names()
-    requested_entries: Final = available.described_by_targets(
+    requested_entries: Final = available.described_by_served_models(
         (
             entry
             for entry in _listing_with_aliases_to_unpaused_models(
@@ -19703,7 +19706,7 @@ async def model_group_info(
             if (model_group is None or entry[0] == model_group) and entry[0] not in verdict.hid
         ),
         partial(
-            team_alias_target_lookup_id,
+            team_alias_lookup_id,
             aliases=caller_aliases,
             entries=TeamModelNameTranslator.public_name_entries(listed_group_names, internal_to_public),
         ),

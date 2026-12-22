@@ -12010,6 +12010,7 @@ async def get_available_model_listing_for_user(
     resolve_agent_ceiling: CeilingResolver = resolve_agent_access_group_ceiling,
     healthy_only: bool | None = None,
     include_undiscoverable: bool = False,
+    served_model: Callable[[str], str] | None = None,
 ) -> "AvailableModels":
     """
     Get the list of models available to a user based on their API key and team permissions.
@@ -12027,6 +12028,7 @@ async def get_available_model_listing_for_user(
         return_wildcard_routes: Whether to return wildcard routes
         healthy_only: Whether the request asked to hide unhealthy models
         include_undiscoverable: Whether to list a team alias whose target is undiscoverable
+        served_model: The model chat sends a name to, so a team alias drops out when the listing hides that model
 
     Returns:
         The model names available to the user, and the target of each team alias listed in place of it
@@ -12207,26 +12209,33 @@ async def get_available_model_listing_for_user(
     team_alias_targets: Final = tuple(model for model in visible_models if model in listing.team_aliases_by_target)
     if not team_alias_targets:
         return AvailableModels(tuple(visible_models))
+    alias_targets: Final = listing.with_team_aliases(visible_models).team_alias_targets
+    served_by_alias: Final = MappingProxyType(
+        {alias: target if served_model is None else served_model(alias) for alias, target in alias_targets.items()}
+    )
+    checked_models: Final = tuple(dict.fromkeys((*team_alias_targets, *served_by_alias.values())))
+    hidden_models: Final = await _models_the_listing_hides(
+        checked_models,
+        (
+            frozenset[str]()
+            if include_undiscoverable
+            else undiscoverable_model_names(checked_models, llm_router, user_api_key_dict, effective_team_id)
+        ),
+        user_api_key_dict=user_api_key_dict,
+        llm_router=llm_router,
+        general_settings=general_settings,
+        proxy_logging_obj=proxy_logging_obj,
+        healthy_only=healthy_only,
+    )
     return listing.with_team_aliases(
         visible_models,
-        await _team_alias_targets_the_listing_hides(
-            team_alias_targets,
-            (
-                frozenset[str]()
-                if include_undiscoverable
-                else undiscoverable_model_names(team_alias_targets, llm_router, user_api_key_dict, effective_team_id)
-            ),
-            user_api_key_dict=user_api_key_dict,
-            llm_router=llm_router,
-            general_settings=general_settings,
-            proxy_logging_obj=proxy_logging_obj,
-            healthy_only=healthy_only,
-        ),
+        frozenset(target for target in team_alias_targets if target in hidden_models),
+        frozenset(alias for alias, served in served_by_alias.items() if served in hidden_models),
     )
 
 
-async def _team_alias_targets_the_listing_hides(
-    targets: Sequence[str],
+async def _models_the_listing_hides(
+    models: Sequence[str],
     undiscoverable: frozenset[str],
     *,
     user_api_key_dict: "UserAPIKeyAuth",
@@ -12245,18 +12254,18 @@ async def _team_alias_targets_the_listing_hides(
     internal_to_public: Final = TeamModelNameTranslator.build_internal_to_public_map(llm_router, general_settings)
     hidden_by_callbacks: Final = (
         await proxy_logging_obj.hidden_by_listing_callbacks(
-            user_api_key_dict, tuple(internal_to_public.get(target, target) for target in targets)
+            user_api_key_dict, tuple(internal_to_public.get(model, model) for model in models)
         )
         if proxy_logging_obj is not None
         else frozenset[str]()
     )
     return frozenset(
-        target
-        for target in targets
-        if target in blocked
-        or target in unhealthy
-        or target in undiscoverable
-        or internal_to_public.get(target, target) in hidden_by_callbacks
+        model
+        for model in models
+        if model in blocked
+        or model in unhealthy
+        or model in undiscoverable
+        or internal_to_public.get(model, model) in hidden_by_callbacks
     )
 
 

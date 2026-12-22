@@ -411,14 +411,13 @@ class AvailableModels:
     names: tuple[str, ...]
     team_alias_targets: Mapping[str, str] = field(default_factory=lambda: MappingProxyType[str, str]({}))
 
-    def lookup_id_of(self, name: str, target_lookup_id: Callable[[str], str]) -> str | None:
-        target: Final = self.team_alias_targets.get(name)
-        return None if target is None else target_lookup_id(target)
+    def lookup_id_of(self, name: str, alias_lookup_id: Callable[[str], str]) -> str | None:
+        return alias_lookup_id(name) if name in self.team_alias_targets else None
 
-    def described_by_targets(
-        self, entries: Iterable[tuple[str, str]], target_lookup_id: Callable[[str], str]
+    def described_by_served_models(
+        self, entries: Iterable[tuple[str, str]], alias_lookup_id: Callable[[str], str]
     ) -> tuple[tuple[str, str], ...]:
-        return tuple((name, self.lookup_id_of(name, target_lookup_id) or lookup_id) for name, lookup_id in entries)
+        return tuple((name, self.lookup_id_of(name, alias_lookup_id) or lookup_id) for name, lookup_id in entries)
 
 
 @dataclass(frozen=True, slots=True)
@@ -428,16 +427,25 @@ class ModelListing:
         default_factory=lambda: MappingProxyType[str, tuple[str, ...]]({})
     )
 
-    def _listed_as(self, name: str, hidden_targets: Container[str]) -> tuple[tuple[str, str], ...]:
+    def _listed_as(
+        self, name: str, hidden_targets: Container[str], hidden_aliases: Container[str]
+    ) -> tuple[tuple[str, str], ...]:
         aliases: Final = self.team_aliases_by_target.get(name)
         if aliases is None:
             return ((name, name),)
-        return () if name in hidden_targets else tuple((alias, name) for alias in aliases)
+        if name in hidden_targets:
+            return ()
+        return tuple((alias, name) for alias in aliases if alias not in hidden_aliases)
 
     def with_team_aliases(
-        self, names: Iterable[str], hidden_targets: Container[str] = frozenset[str]()
+        self,
+        names: Iterable[str],
+        hidden_targets: Container[str] = frozenset[str](),
+        hidden_aliases: Container[str] = frozenset[str](),
     ) -> AvailableModels:
-        listed: Final = tuple(itertools.chain.from_iterable(self._listed_as(name, hidden_targets) for name in names))
+        listed: Final = tuple(
+            itertools.chain.from_iterable(self._listed_as(name, hidden_targets, hidden_aliases) for name in names)
+        )
         own_names: Final = frozenset(name for name, target in listed if name == target)
         return AvailableModels(
             tuple(dict.fromkeys(name for name, _ in listed)),

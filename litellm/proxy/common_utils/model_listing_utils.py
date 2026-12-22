@@ -252,30 +252,16 @@ class _AliasLayer:
 def _alias_layers(aliases: CallerAliases) -> tuple[_AliasLayer, ...]:
     """The maps `/chat/completions` rewrites its model through, in order, each marked when auth
     checks the caller's access to the model it rewrites to instead of the requested one."""
-    return (
-        _router_alias_layer(aliases),
-        _AliasLayer(alias_map(aliases.team), checks_target=False),
-        *_alias_layers_after_the_team_s(aliases),
-    )
-
-
-def _router_alias_layer(aliases: CallerAliases) -> _AliasLayer:
-    return _AliasLayer(_router_alias_map(aliases.router), checks_target=True)
-
-
-def _alias_layers_after_the_team_s(aliases: CallerAliases) -> tuple[_AliasLayer, ...]:
+    router: Final = _AliasLayer(_router_alias_map(aliases.router), checks_target=True)
     key: Final = _AliasLayer(alias_map(aliases.key), checks_target=True)
     return (
+        router,
+        _AliasLayer(alias_map(aliases.team), checks_target=False),
         key,
         _AliasLayer(alias_map(litellm.model_alias_map), checks_target=False),
         key,
-        _router_alias_layer(aliases),
+        router,
     )
-
-
-def team_alias_target_lookup_id(target: str, aliases: CallerAliases, entries: Sequence[tuple[str, str]]) -> str:
-    served, _ = _dispatch(target, _alias_layers_after_the_team_s(aliases))
-    return MappingProxyType(dict(entries)).get(served, served)
 
 
 def _through_layer(state: tuple[str, bool], layer: _AliasLayer) -> tuple[str, bool]:
@@ -293,6 +279,11 @@ def _dispatch(model_id: str, layers: Sequence[_AliasLayer]) -> tuple[str, bool]:
 def dispatched_model(model_id: str, aliases: CallerAliases) -> str:
     target, _ = _dispatch(model_id, _alias_layers(aliases))
     return target
+
+
+def team_alias_lookup_id(alias: str, aliases: CallerAliases, entries: Sequence[tuple[str, str]]) -> str:
+    served: Final = dispatched_model(alias, aliases)
+    return MappingProxyType(dict(entries)).get(served, served)
 
 
 def requestable_alias_names(aliases: CallerAliases) -> frozenset[str]:

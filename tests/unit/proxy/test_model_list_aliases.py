@@ -508,9 +508,22 @@ async def test_a_key_lists_a_team_alias_to_a_model_its_team_does_not_list(router
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("alias", ["fast", "model-c"])
-async def test_a_team_alias_listed_in_place_of_its_target_reads_like_the_model_the_key_alias_sends_it_to(
-    router: Router, monkeypatch: pytest.MonkeyPatch, alias: str
+@pytest.mark.parametrize(
+    ("alias", "chain", "global_aliases"),
+    [
+        ("fast", {"aliases": {"model-a": "model-d"}}, {}),
+        ("model-c", {"aliases": {"model-a": "model-d"}}, {}),
+        ("fast", {}, {"model-a": "model-d"}),
+        ("fast", {"router_settings": {"model_group_alias": {"fast": "model-d"}}}, {}),
+        ("model-c", {"router_settings": {"model_group_alias": {"model-c": "model-d"}}}, {}),
+    ],
+)
+async def test_a_team_alias_listed_in_place_of_its_target_reads_like_the_model_chat_sends_it_to(
+    router: Router,
+    monkeypatch: pytest.MonkeyPatch,
+    alias: str,
+    chain: dict[str, object],
+    global_aliases: dict[str, str],
 ) -> None:
     chained_router: Final = Router(
         model_list=[
@@ -521,18 +534,16 @@ async def test_a_team_alias_listed_in_place_of_its_target_reads_like_the_model_t
     )
     monkeypatch.setattr(proxy_server, "llm_router", chained_router)
     monkeypatch.setattr(proxy_server, "llm_model_list", chained_router.model_list)
-    caller: Final = _team_member(
-        models=["model-a", "model-d"],
-        team_models=["model-d"],
-        team_model_aliases={alias: "model-a"},
-        aliases={"model-a": "model-d"},
-    )
     served_holder: Final = _team_member(models=["model-d"])
     served: Final = await proxy_server.model_info(model_id="model-d", user_api_key_dict=served_holder)
     raw_target: Final = await proxy_server.model_info(
         model_id="model-a", user_api_key_dict=_team_member(models=["model-a"])
     )
     assert {**raw_target, "id": "model-d"} != served
+    monkeypatch.setattr(litellm, "model_alias_map", global_aliases)
+    caller: Final = _team_member(
+        models=["model-a", "model-d"], team_models=["model-d"], team_model_aliases={alias: "model-a"}
+    ).model_copy(update=chain)
 
     assert alias in await _v1_models(caller)
     assert (await _rows_by_id(caller))[alias] == {**(await _rows_by_id(served_holder))["model-d"], "id": alias}
@@ -542,6 +553,26 @@ async def test_a_team_alias_listed_in_place_of_its_target_reads_like_the_model_t
     assert (await _model_group_rows(caller))[alias] == {**served_group, "model_group": alias}
     assert await _model_group_rows(caller, model_group=alias) == {alias: {**served_group, "model_group": alias}}
     assert await proxy_server.model_info(model_id=alias, user_api_key_dict=caller) == {**served, "id": alias}
+
+
+@pytest.mark.asyncio
+async def test_a_team_alias_a_key_alias_sends_to_a_team_s_public_model_name_reads_like_that_team_model(
+    router: Router,
+) -> None:
+    caller: Final = _team_member(
+        models=["gpt-4.1", "model_name_team1_abc"],
+        team_models=["model_name_team1_abc"],
+        team_model_aliases={"fast": "gpt-4.1"},
+        aliases={"gpt-4.1": "team-chat"},
+    )
+    raw_target_group: Final = (await _model_group_rows(_team_member(models=["gpt-4.1"])))["gpt-4.1"]
+    groups: Final = await _model_group_rows(caller)
+    team_group: Final = groups["model_name_team1_abc"]
+    assert {**raw_target_group, "model_group": "model_name_team1_abc"} != team_group
+
+    assert groups["fast"] == {**team_group, "model_group": "fast"}
+    rows: Final = await _rows_by_id(caller)
+    assert rows["fast"] == {**rows["team-chat"], "id": "fast"}
 
 
 @pytest.mark.asyncio
@@ -681,6 +712,52 @@ async def test_a_key_lists_no_team_alias_to_a_model_its_team_does_not_list_when_
         await proxy_server.model_info(model_id="fast", user_api_key_dict=caller, healthy_only=True)
     assert retrieval.value.status_code == 404
     assert sorted(await _v1_models(caller)) == ["fast", "gpt-4.1-mini"]
+    assert (await proxy_server.model_info(model_id="fast", user_api_key_dict=caller))["id"] == "fast"
+
+
+def _key_holding_a_team_alias_target_its_key_alias_sends_to(served: str) -> UserAPIKeyAuth:
+    return _key_holding_a_team_alias_target("gpt-4.1").model_copy(update={"aliases": {"gpt-4.1": served}})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("served", "gated", "listed"),
+    [
+        ("paused", "unrelated", ["gpt-4.1-mini"]),
+        ("hidden", "unrelated", ["gpt-4.1-mini"]),
+        ("gpt-4.1-mini", "gpt-4.1-mini", []),
+    ],
+)
+@_LISTING_GATES
+async def test_a_key_lists_no_team_alias_its_key_alias_sends_to_a_model_the_listing_hides(
+    router: Router,
+    monkeypatch: pytest.MonkeyPatch,
+    served: str,
+    gated: str,
+    listed: list[str],
+    gate: type[_ListingGate | _V2ListingGate],
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [gate(frozenset({gated}))])
+    ProxyLogging._callback_capabilities_cache.clear()
+    caller: Final = _key_holding_a_team_alias_target_its_key_alias_sends_to(served)
+
+    assert await _v1_models(caller) == listed
+    assert list(await _model_group_rows(caller)) == listed
+
+
+@pytest.mark.asyncio
+async def test_a_key_lists_no_team_alias_its_key_alias_sends_to_a_model_healthy_only_hides(router: Router) -> None:
+    router.health().health_checks.set_deployment_health_states(
+        {"gpt-4.1-mini-id": {"is_healthy": False, "timestamp": time.time(), "reason": "down"}}
+    )
+    caller: Final = _key_holding_a_team_alias_target_its_key_alias_sends_to("gpt-4.1-mini")
+
+    healthy: Final = await proxy_server.model_list(user_api_key_dict=caller, request=None, healthy_only=True)
+    assert healthy["data"] == []
+    with pytest.raises(HTTPException) as retrieval:
+        await proxy_server.model_info(model_id="fast", user_api_key_dict=caller, healthy_only=True)
+    assert retrieval.value.status_code == 404
+    assert "fast" in await _v1_models(caller)
     assert (await proxy_server.model_info(model_id="fast", user_api_key_dict=caller))["id"] == "fast"
 
 
