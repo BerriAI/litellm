@@ -1141,11 +1141,10 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
 
     def get_models(self, api_key: str | None = None, api_base: str | None = None) -> list[str]:
         """
-        Calls OpenAI's `/v1/models` endpoint and returns the list of models.
+        Calls the provider's `/models` endpoint and returns the list of models.
         """
-        return self._fetch_model_ids(
-            api_base=api_base, bearer_token=get_secret_str("OPENAI_API_KEY") if api_key is None else api_key
-        )
+        bearer_token: Final = self.get_api_key() if api_key is None else api_key
+        return self._fetch_model_ids(api_base=self.get_api_base(api_base), bearer_token=bearer_token)
 
     def discover_models(
         self, litellm_params: Mapping[str, object] | None = None
