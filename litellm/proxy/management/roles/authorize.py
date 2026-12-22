@@ -6,7 +6,7 @@ from functools import cache
 from itertools import chain
 from typing import Final, TypeVar
 
-from fastapi import HTTPException, Request
+from fastapi import HTTPException, Request, status
 from typing_extensions import ParamSpec
 
 from litellm._logging import verbose_proxy_logger
@@ -17,7 +17,13 @@ from litellm.proxy.auth.auth_utils import get_request_route
 from litellm.proxy.db.db_lookup_gate import DBLookupStallTracker, bounded_db_lookup
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.management.roles.feature_flag import roles_enabled
-from litellm.proxy.management.roles.permissions import BUILT_IN_ROLES, Permission, known_permissions
+from litellm.proxy.management.roles.permissions import (
+    BUILT_IN_ROLES,
+    Needs,
+    NeedsPermissions,
+    Permission,
+    known_permissions,
+)
 from litellm.repositories.role_repository import RoleRepository
 
 # Set on requests the gateway makes for an MCP client, which never use roles.
@@ -27,6 +33,8 @@ _NOT_FOR_LIMITED_KEYS: Final = frozenset(
     {
         Permission.MCP_SERVER_READ,
         Permission.MCP_SERVER_HEALTH_RUN,
+        Permission.MCP_SERVER_LIMITS_UPDATE,
+        Permission.MCP_SERVER_METADATA_UPDATE,
         Permission.MCP_SUBMISSION_READ,
         Permission.MCP_TOOLSET_READ,
         Permission.GUARDRAIL_TEST,
@@ -164,3 +172,18 @@ def held(caller: UserAPIKeyAuth) -> frozenset[Permission]:
 def may(caller: UserAPIKeyAuth, permission: Permission) -> bool:
     """Whether the caller is a proxy admin, or holds the permission through a role on this endpoint."""
     return caller.user_role == LitellmUserRoles.PROXY_ADMIN or permission in caller.role_permissions
+
+
+def require(caller: UserAPIKeyAuth, needs: Needs) -> None:
+    """403 unless the caller is a proxy admin, or holds through roles everything ``needs`` names."""
+    if caller.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return
+    if isinstance(needs, NeedsPermissions):
+        missing: Final = needs.permissions - held(caller)
+        if not missing:
+            return
+        names: Final = ", ".join(sorted(permission.value for permission in missing))
+        refusal = f"Your roles do not include this. Missing: {names}"  # rebind-ok: one refusal per branch
+    else:
+        refusal = "Only a proxy admin can do this. No role includes it."  # rebind-ok: one refusal per branch
+    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail={"error": refusal})

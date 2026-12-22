@@ -21,8 +21,8 @@ from litellm.proxy.management.roles.authorize import held
 from litellm.proxy.management.roles.permissions import Permission
 from litellm.proxy.management_endpoints import mcp_management_endpoints as endpoints
 from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
-from litellm.types.mcp import MCPTransport
 from litellm.proxy.mcp_server.memory_tools import MEMORY_ID, BuiltinMemoryServer
+from litellm.types.mcp import MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 SECRET: Final = "zq-stored-secret"
@@ -134,6 +134,23 @@ def _get(caller: UserAPIKeyAuth, path: str, **where: tuple[str, int]) -> tuple[i
 def test_each_route_answers_by_what_the_role_holds(path: str, without: int, reads: int, runs_health: int) -> None:
     callers: Final = (_caller(), _caller(Permission.MCP_SERVER_READ), _caller(Permission.MCP_SERVER_HEALTH_RUN))
     assert tuple(_get(caller, path)[0] for caller in callers) == (without, reads, runs_health)
+
+
+def test_the_marked_mcp_endpoints() -> None:
+    marked: Final = {
+        (*route.methods, route.path): sorted(
+            permission.value for permission in route.endpoint.litellm_opened_by.permissions
+        )
+        for route in endpoints.router.routes
+        if hasattr(route.endpoint, "litellm_opened_by")
+    }
+    assert marked == {
+        ("PUT", "/v1/mcp/server"): ["mcp.server.limits.update", "mcp.server.metadata.update"],
+        ("GET", "/v1/mcp/server"): ["mcp.server.read"],
+        ("GET", "/v1/mcp/server/health"): ["mcp.server.health.run"],
+        ("GET", "/v1/mcp/server/{server_id}"): ["mcp.server.read"],
+        ("GET", "/v1/mcp/server/{server_id}/tools"): ["mcp.server.read"],
+    }
 
 
 def test_held_is_only_what_roles_gave() -> None:
