@@ -26,6 +26,13 @@ use tower::{Layer, Service};
 
 mod process;
 
+/// jemalloc uses less CPU than glibc's allocator for the gateway's many short-lived allocations and holds less
+/// memory per open request. Only x86_64 Linux, since elsewhere it is unmeasured, and on arm64 a build aborts at startup
+/// on a kernel with larger pages than the build machine's.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 use process::{Mode, Process, Standalone};
 
 struct StderrSink {
