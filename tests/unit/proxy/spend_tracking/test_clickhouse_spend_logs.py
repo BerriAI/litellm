@@ -1051,7 +1051,16 @@ def test_next_session_cursor_starts_the_following_page_after_that_session(
 
 @pytest.mark.parametrize(
     "session_cursor",
-    ["2023-11-14 22:13:20.123|key|chat", "1700|key|", "1700|key", "1700", "|key|chat", str(2**63) + "|key|chat"],
+    [
+        "2023-11-14 22:13:20.123|key|chat",
+        "1700|key|",
+        "1700|key",
+        "1700",
+        "|key|chat",
+        str(2**63) + "|key|chat",
+        "--1|key|chat",
+        "\u00b2|key|chat",
+    ],
 )
 @pytest.mark.usefixtures("reads_from_clickhouse", "postgres")
 def test_cursor_clickhouse_did_not_write_pages_by_number(
