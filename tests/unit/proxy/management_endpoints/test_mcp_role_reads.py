@@ -1,12 +1,14 @@
+import json
 from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Final
 
+import httpx2
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from mcp.types import Tool
 
+import litellm
 from litellm.proxy import proxy_server
 from litellm.proxy._types import (
     LiteLLM_MCPServerTable,
@@ -18,10 +20,9 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.management.roles.authorize import held
 from litellm.proxy.management.roles.permissions import Permission
 from litellm.proxy.management_endpoints import mcp_management_endpoints as endpoints
-from litellm.proxy.mcp_server import rest_endpoints
-from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
 from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
 from litellm.types.mcp import MCPTransport
+from litellm.proxy.mcp_server.memory_tools import MEMORY_ID, BuiltinMemoryServer
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 SECRET: Final = "zq-stored-secret"
@@ -37,7 +38,7 @@ class NoRows:
         return None
 
 
-def _server(server_id: str, url: str = "http://127.0.0.1:1/mcp") -> MCPServer:
+def _server(server_id: str, url: str = "https://upstream.example/mcp", **fields: object) -> MCPServer:
     return MCPServer(
         server_id=server_id,
         name=server_id,
@@ -46,7 +47,46 @@ def _server(server_id: str, url: str = "http://127.0.0.1:1/mcp") -> MCPServer:
         transport=MCPTransport.http,
         static_headers={"X-Token": SECRET},
         mcp_info={"server_name": server_id, "private_note": SECRET},
+        **fields,
     )
+
+
+class Upstream:
+    """The MCP server behind the gateway, faked at the network. It serves two tools and records what it was asked."""
+
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+        self.refuses: int | None = None
+        self.times_out = False
+
+    async def respond(self, request: httpx2.Request) -> httpx2.Response:
+        if self.times_out:
+            raise httpx2.ReadTimeout("timed out", request=request)
+        if self.refuses is not None:
+            return httpx2.Response(self.refuses, text=SECRET)
+        if request.method != "POST":
+            return httpx2.Response(200 if request.method == "DELETE" else 405)
+        payload: Final = json.loads(request.content)
+        if "id" not in payload:
+            return httpx2.Response(202)
+        self.asked.append(payload["method"])
+        result: Final = (
+            {"tools": [{"name": name, "inputSchema": {"type": "object"}} for name in ("kept", "off")]}
+            if payload["method"] == "tools/list"
+            else {
+                "protocolVersion": "2025-03-26",
+                "serverInfo": {"name": "upstream", "version": "1"},
+                "capabilities": {"tools": {}},
+            }
+        )
+        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result})
+
+
+@pytest.fixture(autouse=True)
+def upstream(monkeypatch: pytest.MonkeyPatch) -> Upstream:
+    fake: Final = Upstream()
+    monkeypatch.setattr(global_mcp_server_manager, "_upstream_transport", httpx2.MockTransport(fake.respond))
+    return fake
 
 
 @pytest.fixture(autouse=True)
@@ -67,33 +107,33 @@ def _caller(*permissions: Permission, **fields: object) -> UserAPIKeyAuth:
     return caller.with_role_permissions(frozenset(permissions))
 
 
-def _as(caller: UserAPIKeyAuth) -> Iterator[TestClient]:
+def _as(caller: UserAPIKeyAuth, client: tuple[str, int] = ("testclient", 50000)) -> Iterator[TestClient]:
     app: Final = FastAPI()
     app.include_router(endpoints.router)
     app.dependency_overrides[user_api_key_auth] = lambda: caller
-    with TestClient(app) as client:
-        yield client
+    with TestClient(app, client=client) as test_client:
+        yield test_client
 
 
-def _get(caller: UserAPIKeyAuth, path: str) -> tuple[int, object]:
-    for client in _as(caller):
+def _get(caller: UserAPIKeyAuth, path: str, **where: tuple[str, int]) -> tuple[int, object]:
+    for client in _as(caller, **where):
         response: Final = client.get(path)
         return response.status_code, response.json()
     raise AssertionError("no client")
 
 
-def test_the_four_read_endpoints_are_the_marked_mcp_ones() -> None:
-    marked: Final = {
-        route.path: sorted(permission.value for permission in route.endpoint.litellm_opened_by.permissions)
-        for route in endpoints.router.routes
-        if hasattr(route.endpoint, "litellm_opened_by")
-    }
-    assert marked == {
-        "/v1/mcp/server": ["mcp.server.read"],
-        "/v1/mcp/server/health": ["mcp.server.health.run"],
-        "/v1/mcp/server/{server_id}": ["mcp.server.read"],
-        "/v1/mcp/server/{server_id}/tools": ["mcp.server.read"],
-    }
+@pytest.mark.parametrize(
+    "path, without, reads, runs_health",
+    [
+        ("/v1/mcp/server/other", 403, 200, 403),
+        (TOOLS, 403, 200, 403),
+        ("/v1/mcp/server", 200, 200, 200),
+        ("/v1/mcp/server/health", 200, 200, 200),
+    ],
+)
+def test_each_route_answers_by_what_the_role_holds(path: str, without: int, reads: int, runs_health: int) -> None:
+    callers: Final = (_caller(), _caller(Permission.MCP_SERVER_READ), _caller(Permission.MCP_SERVER_HEALTH_RUN))
+    assert tuple(_get(caller, path)[0] for caller in callers) == (without, reads, runs_health)
 
 
 def test_held_is_only_what_roles_gave() -> None:
@@ -128,7 +168,7 @@ def test_a_filtered_list_is_the_same_with_and_without_the_role(query: str, monke
     [
         ((), []),
         ((Permission.MCP_SERVER_READ,), []),
-        ((Permission.MCP_SERVER_HEALTH_RUN,), [{"server_id": "other", "status": "unhealthy"}]),
+        ((Permission.MCP_SERVER_HEALTH_RUN,), [{"server_id": "other", "status": "healthy"}]),
     ],
 )
 def test_health_checks_every_server_only_for_health_run(
@@ -143,25 +183,24 @@ def test_health_run_keeps_a_granted_server_that_is_not_loaded() -> None:
     status, statuses = _get(_caller(Permission.MCP_SERVER_HEALTH_RUN, object_permission=grant), "/v1/mcp/server/health")
     assert status == 200
     assert {each["server_id"]: each["status"] for each in statuses if each["server_id"] != BUILT_IN} == {
-        "other": "unhealthy",
+        "other": "healthy",
         "ghost": "unknown",
     }
 
 
-def test_a_server_opened_by_a_role_is_checked_only_with_health_run() -> None:
+def test_a_server_opened_by_a_role_is_checked_only_with_health_run(upstream: Upstream) -> None:
     assert _get(_caller(), "/v1/mcp/server/other") == (403, {"detail": {"error": NOT_HERS}})
 
     status, server = _get(_caller(Permission.MCP_SERVER_READ), "/v1/mcp/server/other")
     assert status == 200
     assert (server["status"], server["last_health_check"], server["health_check_error"]) == ("unknown", None, None)
-    assert SECRET not in str(server)
+    assert (SECRET not in str(server), upstream.asked) == (True, [])
 
+    upstream.refuses = 500
     status, server = _get(_caller(Permission.MCP_SERVER_READ, Permission.MCP_SERVER_HEALTH_RUN), "/v1/mcp/server/other")
     assert (status, server["status"]) == (200, "unhealthy")
-    assert server["health_check_error"] in {
-        "The server could not be reached.",
-        "Something went wrong with this server. A proxy admin can see the details.",
-    }
+    assert server["health_check_error"] == "The server answered with HTTP status 500."
+    assert server["last_health_check"] is not None
     assert SECRET not in str(server)
 
 
@@ -192,7 +231,8 @@ def test_the_tools_route_refuses(
     ],
     ids=["viewer-role", "view-only-admin", "proxy-admin"],
 )
-def test_an_upstream_that_does_not_list_answers_in_our_words(caller: UserAPIKeyAuth) -> None:
+def test_an_upstream_that_does_not_list_answers_in_our_words(caller: UserAPIKeyAuth, upstream: Upstream) -> None:
+    upstream.refuses = 500
     status, body = _get(caller, TOOLS)
     assert status == 502
     assert SECRET not in str(body)
@@ -212,17 +252,8 @@ def test_the_tools_route_does_not_exist_while_roles_are_off(monkeypatch: pytest.
 
 
 @pytest.fixture
-def upstream(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, object]]:
-    """The server answers with two tools, one of which its allowlist turns off. Returns how it was asked."""
-    asked: Final[list[dict[str, object]]] = []
-
-    async def listing(*args: object, **options: object) -> list[Tool]:  # kwargs-ok: records how listing was asked
-        asked.append({"server": args[0], "caller": args[3], **options})
-        return [Tool(name=name, inputSchema={"type": "object"}) for name in ("kept", "off")]
-
-    monkeypatch.setattr(rest_endpoints, "_list_server_tools", listing)
+def _allowlist(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(global_mcp_server_manager.registry["other"], "allowed_tools", ["kept"])
-    return asked
 
 
 @pytest.mark.parametrize(
@@ -233,49 +264,94 @@ def upstream(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, object]]:
         (_caller(user_role=LitellmUserRoles.PROXY_ADMIN), True),
     ],
 )
+@pytest.mark.usefixtures("_allowlist")
 def test_tools_are_listed_with_server_info_cut_down_for_all_but_a_proxy_admin(
-    caller: UserAPIKeyAuth, info_is_whole: bool, upstream: list[dict[str, object]]
+    caller: UserAPIKeyAuth, info_is_whole: bool, upstream: Upstream
 ) -> None:
     status, body = _get(caller, TOOLS)
 
     assert (status, [tool["name"] for tool in body["tools"]]) == (200, ["kept"])
     assert (SECRET in str(body)) is info_is_whole
     assert body["tools"][0]["mcp_info"]["server_name"] == "other"
-    assert [(each["caller"], each["record_listing"], each["use_tool_list_cache"]) for each in upstream] == [
-        (caller, False, False)
-    ]
+    assert "tools/list" in upstream.asked
 
 
-def test_turned_off_tools_are_listed_on_request(upstream: list[dict[str, object]]) -> None:
+@pytest.mark.usefixtures("_allowlist")
+def test_turned_off_tools_are_listed_on_request() -> None:
     status, body = _get(_caller(Permission.MCP_SERVER_READ), f"{TOOLS}?include_disabled_tools=true")
     assert (status, [tool["name"] for tool in body["tools"]]) == (200, ["kept", "off"])
 
 
 @pytest.mark.parametrize(
-    "failure, expected",
+    "refuses, times_out, expected",
     [
-        (
-            MCPUpstreamAuthError(status_code=401, www_authenticate=None, server_name="other"),
-            (401, "The MCP server did not authorize the tool listing."),
-        ),
-        (TimeoutError(), (504, "The MCP server did not list its tools.")),
+        (401, False, (401, "The MCP server did not authorize the tool listing.")),
+        (None, True, (504, "The MCP server did not list its tools.")),
     ],
 )
 def test_a_listing_that_fails_keeps_the_faults_status(
-    failure: Exception, expected: tuple[int, str], monkeypatch: pytest.MonkeyPatch
+    refuses: int | None, times_out: bool, expected: tuple[int, str], upstream: Upstream
 ) -> None:
-    async def listing(*_args: object, **_options: object) -> list[Tool]:  # kwargs-ok: stands in for listing
-        raise failure
-
-    monkeypatch.setattr(rest_endpoints, "_list_server_tools", listing)
+    upstream.refuses, upstream.times_out = refuses, times_out
     status, body = _get(_caller(Permission.MCP_SERVER_READ), TOOLS)
-    assert (status, body["detail"]["error"]) == expected
+    assert (status, body["detail"]["error"].startswith(expected[1])) == (expected[0], True)
 
 
-def test_a_health_runner_sees_the_checked_status_of_a_server_a_role_opened() -> None:
-    status, server = _get(_caller(Permission.MCP_SERVER_READ, Permission.MCP_SERVER_HEALTH_RUN), "/v1/mcp/server/other")
-    assert (status, server["status"]) == (200, "unhealthy")
-    assert server["last_health_check"] is not None
+def test_listing_a_server_for_management_leaves_tool_routing_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    routes: Final = {"kept": "first", "first-kept": "first"}
+    monkeypatch.setattr(global_mcp_server_manager, "tool_name_to_mcp_server_name_mapping", dict(routes))
+
+    status, _ = _get(_caller(Permission.MCP_SERVER_READ), TOOLS)
+
+    assert (status, global_mcp_server_manager.tool_name_to_mcp_server_name_mapping) == (200, routes)
+
+
+def test_the_knowledge_server_lists_every_definition_whatever_the_caller_may_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    knowledge: Final = BuiltinMemoryServer(server_id=MEMORY_ID, name="knowledge", transport=MCPTransport.http)
+    monkeypatch.setattr(global_mcp_server_manager, "registry", {MEMORY_ID: knowledge})
+    monkeypatch.setattr(litellm, "beta_memory_features_enabled", True)
+    grant: Final = LiteLLM_ObjectPermissionTable(
+        object_permission_id="p", mcp_tool_permissions={MEMORY_ID: ["search_knowledge"]}
+    )
+
+    status, body = _get(
+        _caller(Permission.MCP_SERVER_READ, object_permission=grant), f"/v1/mcp/server/{MEMORY_ID}/tools"
+    )
+
+    assert (status, sorted(tool["name"] for tool in body["tools"])) == (
+        200,
+        ["delete_knowledge", "save_knowledge", "search_knowledge", "update_knowledge"],
+    )
+
+
+@pytest.mark.parametrize(
+    "loaded_from, path, status",
+    [
+        ("registry", TOOLS, 200),
+        ("registry", "/v1/mcp/server/other", 200),
+        ("config_mcp_servers", TOOLS, 404),
+        ("config_mcp_servers", "/v1/mcp/server/other", 404),
+    ],
+)
+def test_an_outside_address_gets_the_tools_of_exactly_the_servers_it_can_open(
+    loaded_from: str, path: str, status: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inside_only: Final = _server("other", available_on_public_internet=False)
+    stored: Final = loaded_from == "registry"
+    monkeypatch.setattr(global_mcp_server_manager, "registry", {"other": inside_only} if stored else {})
+    monkeypatch.setattr(global_mcp_server_manager, "config_mcp_servers", {} if stored else {"other": inside_only})
+
+    class Row:
+        async def find_unique(self, **_query: object) -> LiteLLM_MCPServerTable | None:  # kwargs-ok: Prisma's query
+            return global_mcp_server_manager.build_mcp_server_table(inside_only) if stored else None
+
+    monkeypatch.setattr(
+        proxy_server, "prisma_client", SimpleNamespace(db=SimpleNamespace(litellm_mcpservertable=Row()))
+    )
+
+    assert _get(_caller(Permission.MCP_SERVER_READ), path, client=("8.8.8.8", 40000))[0] == status
 
 
 class PendingRow:

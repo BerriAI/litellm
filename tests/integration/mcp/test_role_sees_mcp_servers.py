@@ -7,10 +7,11 @@ from typing import Final
 import pytest
 from integration._support.client import Gateway, Scenario
 from integration._support.database import write_rows
-from integration._support.mcp import mcp_peer, register_mcp
+from integration._support.mcp import McpCaller, mcp_peer, register_mcp
 from integration._support.process import OwnedState, owned_proxy
 from integration._support.sign_in import signed_in
 from integration._support.wire import Reply, wire_server
+from mcp.server.mcpserver import MCPServer
 
 ASSIGN: Final = 'INSERT INTO "LiteLLM_RoleAssignment" (user_id, role_id, assigned_by) VALUES (%s, %s, %s)'
 UNASSIGN: Final = 'DELETE FROM "LiteLLM_RoleAssignment" WHERE user_id = %s'
@@ -280,3 +281,36 @@ def test_a_role_changes_nothing_while_roles_are_off(scenario: Scenario, gateway:
         assert _answers(gateway, key, server_id) == before
         assert before[3] == (404, {"detail": "Not Found"})
         assert "/tools" not in str([path for path in gateway.get("/routes")["routes"] if "v1/mcp/server" in str(path)])
+
+
+def _searches(answer: str, tool: str) -> MCPServer:
+    service: Final = MCPServer(answer)
+    service.add_tool(lambda: answer, name=tool)
+    return service
+
+
+def test_listing_a_server_for_management_does_not_move_a_call_by_bare_name(
+    scenario: Scenario, two_proxies: tuple[Gateway, ...]
+) -> None:
+    first, second = two_proxies
+    tool: Final = f"search_{uuid.uuid4().hex[:8]}"
+    user_id: Final = scenario.user(user_role="internal_user")
+    reader: Final = signed_in(first, scenario, user_id)
+    scenario.cleanups.callback(write_rows, UNASSIGN, (user_id,))
+    write_rows(ASSIGN, (user_id, "mcp-viewer", "admin"))
+    with (
+        mcp_peer(hosting=_searches("from-first", tool)) as first_peer,
+        mcp_peer(hosting=_searches("from-second", tool)) as second_peer,
+        first.scenario() as servers,
+    ):
+        granted: Final = register_mcp(servers, first_peer, "rolecalled" + uuid.uuid4().hex[:8])
+        looked_at: Final = register_mcp(servers, second_peer, "rolelooked" + uuid.uuid4().hex[:8])
+        caller: Final = McpCaller(second, scenario.key(object_permission={"mcp_servers": [granted]}), "mcp")
+        assert caller.list_tools().ok
+        assert caller.call(tool, {}).text == "from-first"
+
+        listed: Final = second.request("GET", f"/v1/mcp/server/{looked_at}/tools", key=reader)
+        assert [each["name"] for each in listed.json()["tools"]] == [tool], listed.text
+
+        answer: Final = caller.call(tool, {})
+        assert (answer.text, answer.error) == ("from-first", None)

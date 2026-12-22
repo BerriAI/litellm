@@ -263,6 +263,57 @@ def test_the_tools_listing_gets_only_the_info_a_role_may_see() -> None:
     assert info_for_role(_server(mcp_info=None)) == {}
 
 
+_URL: Final = "https://mcp.example.com/mcp/zq-path-secret"
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        _URL,
+        "mcp.example.com/mcp/zq-path-secret",
+        "https://elsewhere.example.org",
+        "mcp.example.com",
+        "gateway:8080/mcp",
+        "localhost:9000",
+        "10.0.0.5",
+        "[::1]:80",
+        "user@internal",
+    ],
+)
+@pytest.mark.parametrize("held", [READ, READ_CONFIG])
+def test_an_address_saved_as_a_name_is_never_shown(address: str, held: frozenset[Permission]) -> None:
+    server: Final = _server(url=_URL, server_name="weather", mcp_info={"server_name": address})
+
+    assert info_for_role(server) == {"server_name": "weather"}
+    assert server_shown(server, held).mcp_info == {"server_name": "weather"}
+
+
+@pytest.mark.parametrize("name", ["weather", "Weather tools", "weather.v2", "v1.2", "CI/CD", "docs_search"])
+def test_a_name_that_is_not_an_address_is_kept(name: str) -> None:
+    assert info_for_role(_server(url=_URL, mcp_info={"server_name": name})) == {"server_name": name}
+
+
+@pytest.mark.parametrize(
+    "server_name, alias, shown",
+    [(_URL, "weather", "weather"), (None, _URL, "server"), (_URL, "mcp.example.com/mcp/zq-path-secret", "server")],
+)
+def test_a_name_falls_back_past_every_address(server_name: str | None, alias: str, shown: str) -> None:
+    server: Final = _server(url=_URL, server_name=server_name, alias=alias, mcp_info={"server_name": _URL})
+
+    view: Final = server_shown(server, READ_CONFIG)
+
+    assert (view.mcp_info, view.url) == ({"server_name": shown}, "https://mcp.example.com")
+    assert "zq-path-secret" not in str((view.server_name, view.alias))
+
+
+def test_a_role_holders_own_view_does_not_bring_the_address_back() -> None:
+    server: Final = _server(url=_URL, server_name="weather", mcp_info={"server_name": _URL})
+    today: Final = server.model_copy(update={"url": None, "static_headers": None, "credentials": None})
+
+    assert server_shown(server, READ, today=today).mcp_info["server_name"] == "weather"
+    assert "zq-path-secret" not in str(servers_shown([today], [], READ)[0].mcp_info)
+
+
 _STATUS_LINE: Final = "The server answered with HTTP status {}."
 _TIMED_OUT: Final = "The server did not answer in time."
 _UNREACHABLE: Final = "The server could not be reached."

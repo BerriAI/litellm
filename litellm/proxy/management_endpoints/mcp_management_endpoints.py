@@ -2023,9 +2023,11 @@ if MCP_AVAILABLE:
             )
         from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 
-        server: Final = global_mcp_server_manager.get_mcp_server_by_id(
-            server_id, client_ip=IPAddressUtils.get_mcp_client_ip(request)
+        # As on the detail route, the address check is for servers from the config file, not ones saved in the database.
+        client_ip: Final = (
+            None if server_id in global_mcp_server_manager.registry else IPAddressUtils.get_mcp_client_ip(request)
         )
+        server: Final = global_mcp_server_manager.get_mcp_server_by_id(server_id, client_ip=client_ip)
         if server is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail={"error": f"MCP server '{server_id}' not found."}

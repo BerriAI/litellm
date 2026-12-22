@@ -84,6 +84,8 @@ _SHOWN_INFO: Final = frozenset(
 
 
 _HOST: Final = re.compile(r"[\w.-]+|[0-9a-f:.]+")
+# A host written without a scheme: a domain ending in letters, or an IPv4 address.
+_BARE_HOST: Final = re.compile(r"(?:[\w-]+\.)+[^\W\d_]{2,}\.?|(?:[0-9]{1,3}\.){3}[0-9]{1,3}|localhost")
 
 _SERVER_ERROR: Final = "Something went wrong with this server. A proxy admin can see the details."
 _TIMED_OUT: Final = "The server did not answer in time."
@@ -153,8 +155,53 @@ def _config_value(server: LiteLLM_MCPServerTable, name: str) -> object:
     return getattr(server, name)
 
 
+def _is_address(name: str, server: LiteLLM_MCPServerTable | MCPServer) -> bool:
+    """Whether a name is the server's address, or reads as any address, with or without a scheme."""
+    text: Final = name.strip().rstrip("/")
+    stored: Final = tuple(address.rstrip("/") for address in (server.url, server.spec_path) if address)
+    if "://" in text or any(text in (address, address.partition("://")[2]) for address in stored):
+        return True
+    if not text or any(character.isspace() for character in text):
+        return False
+    try:
+        parts: Final = urlsplit(f"//{text}")
+        port: Final = parts.port
+    except ValueError:
+        return False
+    if port is not None or "@" in parts.netloc or "[" in parts.netloc:
+        return True
+    return bool(_BARE_HOST.fullmatch(parts.hostname or ""))
+
+
+def name_for_role(name: str | None, server: LiteLLM_MCPServerTable | MCPServer) -> str | None:
+    """A name field as a role reads it. An address saved as a name is left out."""
+    return None if name is None or _is_address(name, server) else name
+
+
+def _named(info: Mapping[str, object], server: LiteLLM_MCPServerTable | MCPServer) -> Mapping[str, object]:
+    """The dashboard saves the address as ``mcp_info.server_name`` when a server is given no name."""
+    saved: Final = info.get("server_name")
+    if not isinstance(saved, str) or not _is_address(saved, server):
+        return info
+    names: Final = (server.server_name, server.alias, server.server_id)
+    name: Final = next((each for each in names if each and not _is_address(each, server)), None)
+    rest: Final = {key: value for key, value in info.items() if key != "server_name"}
+    return rest if name is None else {**rest, "server_name": name}
+
+
 def info_for_role(server: LiteLLM_MCPServerTable | MCPServer) -> Mapping[str, object]:
-    return {key: value for key, value in (server.mcp_info or {}).items() if key in _SHOWN_INFO}
+    return _named({key: value for key, value in (server.mcp_info or {}).items() if key in _SHOWN_INFO}, server)
+
+
+def _without_address_names(view: LiteLLM_MCPServerTable, server: LiteLLM_MCPServerTable) -> LiteLLM_MCPServerTable:
+    """Applied last, so that today's view does not bring an address back to someone who reads through a role."""
+    return view.model_copy(
+        update={
+            "server_name": name_for_role(view.server_name, server),
+            "alias": name_for_role(view.alias, server),
+            "mcp_info": None if view.mcp_info is None else _named(view.mcp_info, server),
+        }
+    )
 
 
 def server_for_role(server: LiteLLM_MCPServerTable, held: frozenset[Permission]) -> LiteLLM_MCPServerTable:
@@ -201,9 +248,9 @@ def server_shown(
         update={"health_check_error": upstream_reason(server.health_check_error)}
     )
     if today is None:
-        return role
+        return _without_address_names(role, server)
     reasoned: Final = today.model_copy(update={"health_check_error": upstream_reason(today.health_check_error)})
-    return _union_of_views(reasoned, role)
+    return _without_address_names(_union_of_views(reasoned, role), server)
 
 
 def servers_shown(
@@ -212,7 +259,10 @@ def servers_shown(
     held: frozenset[Permission],
 ) -> Sequence[LiteLLM_MCPServerTable]:
     """``every_server`` as a role shows it, joined with what the caller sees today. Nothing seen today is dropped."""
-    seen: Final = {server.server_id: server for server in todays}
+    seen: Final = {
+        server.server_id: _without_address_names(server, server) if Permission.MCP_SERVER_READ in held else server
+        for server in todays
+    }
     widened: Final = {
         server.server_id: server_shown(server, held, today=seen.get(server.server_id)) for server in every_server
     }
