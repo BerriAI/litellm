@@ -431,6 +431,7 @@ class RedisSemanticCache(BaseCache):
                     model=self.embedding_model,
                     input=embedding_input,
                     cache={"no-store": True, "no-cache": True},
+                    metadata=build_router_embedding_metadata(request_kwargs),
                     timeout=self.embedding_timeout,
                     num_retries=0,
                 ),
@@ -582,7 +583,7 @@ class RedisSemanticCache(BaseCache):
 
         Args:
             prompt: The text to generate an embedding for
-            request_kwargs: The request's kwargs, whose proxy-stamped identity the Router embedding is charged to
+            request_kwargs: The request's kwargs, whose proxy-stamped identity the embedding is charged to
 
         Returns:
             List[float]: The embedding vector
@@ -609,6 +610,7 @@ class RedisSemanticCache(BaseCache):
                 model=self.embedding_model,
                 input=embedding_input,
                 cache={"no-store": True, "no-cache": True},
+                metadata=build_router_embedding_metadata(request_kwargs),
                 timeout=self.embedding_timeout,
                 num_retries=0,
             )

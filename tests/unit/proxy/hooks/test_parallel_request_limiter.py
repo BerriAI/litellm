@@ -4,7 +4,7 @@ Unit Tests for the max parallel request limiter v1 for the proxy
 
 import contextlib
 import itertools
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Coroutine, Iterator, Mapping
 from datetime import datetime
 from typing import Final
 
@@ -15,6 +15,7 @@ from litellm.constants import (
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
     REALTIME_SESSION_SLOT_RELEASED_KEY,
+    SEMANTIC_CACHE_EMBEDDING_METADATA_KEY,
     USAGE_ONLY_SETTLEMENT_KEY,
 )
 from litellm.interactions.background_cost_polling import rebuild_logging_obj
@@ -921,3 +922,79 @@ async def test_a_rejected_realtime_attempt_does_not_free_a_slot_it_never_took():
     await proxy_logging_obj.arelease_responses_websocket_slot(auth)
     after_socket_close = await handler.internal_usage_cache.async_get_cache(key=bucket, litellm_parent_otel_span=None)
     assert after_socket_close["current_requests"] == 0, after_socket_close
+
+
+def _semantic_cache_embedding_row(api_key: str) -> dict[str, object]:
+    return {
+        "call_type": CallTypes.aembedding.value,
+        "litellm_params": {
+            "metadata": {
+                "user_api_key": api_key,
+                "global_max_parallel_requests": 10,
+                SEMANTIC_CACHE_EMBEDDING_METADATA_KEY: True,
+            }
+        },
+    }
+
+
+def _admit_with_one_parallel_slot(
+    handler: PROXY_MaxParallelRequestsHandler, api_key: str
+) -> Callable[[], Coroutine[object, object, None]]:
+    async def admit() -> None:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key=api_key, max_parallel_requests=1),
+            cache=DualCache(),
+            data={"model": "gpt-5.4-mini", "metadata": {"global_max_parallel_requests": 10}},
+            call_type="completion",
+        )
+
+    return admit
+
+
+@pytest.mark.asyncio
+async def test_a_semantic_cache_embedding_inside_a_request_keeps_that_requests_parallel_slot():
+    api_key: Final = hash_token("sk-semantic-cache-embedding")
+    handler: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
+    )
+    admit: Final = _admit_with_one_parallel_slot(handler, api_key)
+
+    await admit()
+    await handler.async_log_success_event(
+        kwargs=_semantic_cache_embedding_row(api_key),
+        response_obj=EmbeddingResponse(usage=Usage(prompt_tokens=9, completion_tokens=0, total_tokens=9)),
+        start_time=FROZEN_INSTANT,
+        end_time=FROZEN_INSTANT,
+    )
+
+    assert await handler.internal_usage_cache.async_get_cache(
+        key=_minute_bucket(api_key), litellm_parent_otel_span=None
+    ) == {"current_requests": 1, "current_tpm": 9, "current_rpm": 1}
+    assert (
+        await handler.internal_usage_cache.async_get_cache(
+            key="global_max_parallel_requests", local_only=True, litellm_parent_otel_span=None
+        )
+        == 1
+    )
+    with pytest.raises(ProxyRateLimitError):
+        await admit()
+
+
+@pytest.mark.asyncio
+async def test_a_semantic_cache_embedding_logged_in_an_uncounted_minute_takes_no_parallel_slot():
+    api_key: Final = hash_token("sk-semantic-cache-embedding-new-minute")
+    handler: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
+    )
+
+    await handler.async_log_success_event(
+        kwargs=_semantic_cache_embedding_row(api_key),
+        response_obj=EmbeddingResponse(usage=Usage(prompt_tokens=9, completion_tokens=0, total_tokens=9)),
+        start_time=FROZEN_INSTANT,
+        end_time=FROZEN_INSTANT,
+    )
+
+    assert await handler.internal_usage_cache.async_get_cache(
+        key=_minute_bucket(api_key), litellm_parent_otel_span=None
+    ) == {"current_requests": 0, "current_tpm": 9, "current_rpm": 0}
+    await _admit_with_one_parallel_slot(handler, api_key)()

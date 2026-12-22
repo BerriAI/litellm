@@ -266,6 +266,7 @@ class QdrantSemanticCache(BaseCache):
             model=self.embedding_model,
             input=embedding_input,
             cache={"no-store": True, "no-cache": True},
+            metadata=build_router_embedding_metadata(request_kwargs),
             timeout=self.embedding_timeout,
             num_retries=0,
         )
@@ -295,6 +296,7 @@ class QdrantSemanticCache(BaseCache):
                 model=self.embedding_model,
                 input=embedding_input,
                 cache={"no-store": True, "no-cache": True},
+                metadata=build_router_embedding_metadata(request_kwargs),
                 timeout=self.embedding_timeout,
                 num_retries=0,
             )

@@ -934,6 +934,55 @@ async def test_qdrant_async_set_cache_charges_the_embedding_to_the_proxy_stamped
     cache.async_client.put.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_qdrant_set_cache_charges_a_direct_embedding_to_the_proxy_stamped_key(monkeypatch, use_async: bool):
+    from litellm.caching.qdrant_semantic_cache import QdrantSemanticCache
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    cache = QdrantSemanticCache.__new__(QdrantSemanticCache)
+    cache.embedding_model = "text-embedding-3-small"
+    cache.qdrant_api_base = "http://test.qdrant.local"
+    cache.collection_name = "test_collection"
+    cache.headers = {"Content-Type": "application/json", "api-key": "test_key"}
+    cache.sync_client = MagicMock()
+    cache.sync_client.put.return_value = MagicMock(status_code=200)
+    cache.async_client = AsyncMock()
+
+    fake_proxy = types.ModuleType("litellm.proxy.proxy_server")
+    fake_proxy.llm_router = None
+    fake_proxy.llm_model_list = None
+    monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", fake_proxy)
+    embedding = {"data": [{"embedding": [0.1, 0.1, 0.1]}]}
+    request_kwargs = {
+        "key": "test_key",
+        "value": {"content": "Paris"},
+        "messages": [{"role": "user", "content": "What is the capital of France?"}],
+        "metadata": {"user_api_key": "hashed-key-b", "user_id": "caller-label"},
+        "litellm_metadata": {
+            "user_api_key": "hashed-key-a",
+            "user_api_key_hash": "hashed-key-a",
+            "user_api_key_team_id": "team-a",
+            "user_api_key_auth": UserAPIKeyAuth(api_key="hashed-key-a", team_id="team-a"),
+        },
+    }
+
+    with (
+        patch("litellm.embedding", return_value=embedding) as direct_embed,
+        patch("litellm.aembedding", AsyncMock(return_value=embedding)) as direct_aembed,
+    ):
+        if use_async:
+            await cache.async_set_cache(**request_kwargs)
+        else:
+            cache.set_cache(**request_kwargs)
+
+    md = (direct_aembed if use_async else direct_embed).call_args.kwargs["metadata"]
+    assert md["user_api_key"] == "hashed-key-a"
+    assert md["user_api_key_team_id"] == "team-a"
+    assert "hashed-key-b" not in md.values()
+    assert md["semantic-cache-embedding"] is True
+
+
 LONG_PROMPT = " ".join(f"token{i}" for i in range(300))
 
 

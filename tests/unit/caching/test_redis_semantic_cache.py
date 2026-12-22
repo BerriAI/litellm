@@ -1409,6 +1409,50 @@ def _proxy_with_router(monkeypatch: pytest.MonkeyPatch, router: MagicMock, model
     monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", fake_proxy)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_redis_get_cache_charges_a_direct_embedding_to_the_proxy_stamped_key(monkeypatch, use_async: bool):
+    import types
+
+    fake_proxy = types.ModuleType("litellm.proxy.proxy_server")
+    fake_proxy.llm_router = None
+    fake_proxy.llm_model_list = None
+    monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", fake_proxy)
+    embedding = {"data": [{"embedding": [0.1, 0.2]}]}
+    request_kwargs = {
+        "messages": [{"role": "user", "content": "What is the capital of France?"}],
+        "metadata": {"user_api_key": "hashed-key-b", "user_api_key_team_id": "team-b"},
+        "litellm_metadata": _proxy_stamp(),
+    }
+
+    with _fake_redisvl_modules(MagicMock(), MagicMock()):
+        from litellm.caching.redis_semantic_cache import RedisSemanticCache
+
+        cache = RedisSemanticCache(
+            redis_url="redis://localhost:6379", similarity_threshold=0.8, embedding_model="text-embedding-3-small"
+        )
+        cache.llmcache.check = MagicMock(return_value=[])
+        cache.llmcache.acheck = AsyncMock(return_value=[])
+
+        with (
+            patch("litellm.embedding", return_value=embedding) as direct_embed,
+            patch("litellm.aembedding", AsyncMock(return_value=embedding)) as direct_aembed,
+            patch.object(cache, "_get_cache_key_filter_expression", return_value="cache-key-filter"),
+        ):
+            result = (
+                await cache.async_get_cache(key="test_key", **request_kwargs)
+                if use_async
+                else cache.get_cache(key="test_key", **request_kwargs)
+            )
+
+    assert result is None
+    md = (direct_aembed if use_async else direct_embed).call_args.kwargs["metadata"]
+    assert md["user_api_key"] == "hashed-key-a"
+    assert md["user_api_key_team_id"] == "team-a"
+    assert "hashed-key-b" not in md.values()
+    assert md["semantic-cache-embedding"] is True
+
+
 def _token_count(model: str, text: str) -> int:
     import litellm
 

@@ -14,7 +14,11 @@ import litellm
 from litellm import DualCache, EmbeddingResponse, ModelResponse, TextCompletionResponse
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import REALTIME_SESSION_SLOT_RELEASED_KEY, USAGE_ONLY_SETTLEMENT_KEY
+from litellm.constants import (
+    REALTIME_SESSION_SLOT_RELEASED_KEY,
+    SEMANTIC_CACHE_EMBEDDING_METADATA_KEY,
+    USAGE_ONLY_SETTLEMENT_KEY,
+)
 from litellm.exceptions import RateLimitType
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import (
@@ -98,14 +102,25 @@ def _is_websocket_passthrough_row(kwargs: Mapping[str, object]) -> bool:
 def _slots_released(kwargs: Mapping[str, object]) -> int:
     """A websocket turn callback releases nothing; the socket's slot is released once at disconnect.
     A background usage settlement releases nothing either, since its request released its slot when it returned.
-    A row whose slot was released before it logged releases nothing again."""
+    A row whose slot was released before it logged releases nothing again.
+    A semantic cache embedding releases nothing, since the request it runs inside holds the slot."""
     if (
         kwargs.get("call_type") in _CONNECTION_SCOPED_CALL_TYPES
         or _is_websocket_passthrough_row(kwargs)
-        or _released_by_its_request(kwargs)
+        or _holds_no_slot(kwargs)
     ):
         return 0
     return 1
+
+
+def _holds_no_slot(kwargs: Mapping[str, object]) -> bool:
+    return _released_by_its_request(kwargs) or _is_semantic_cache_embedding(kwargs)
+
+
+def _is_semantic_cache_embedding(kwargs: Mapping[str, object]) -> bool:
+    litellm_params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
+    metadata: Final = as_str_mapping(litellm_params.get("metadata")) or {}
+    return metadata.get(SEMANTIC_CACHE_EMBEDDING_METADATA_KEY) is True
 
 
 def _released_by_its_request(kwargs: Mapping[str, object]) -> bool:
@@ -117,7 +132,7 @@ def _released_by_its_request(kwargs: Mapping[str, object]) -> bool:
 
 
 def _request_count_for_an_uncounted_minute(kwargs: Mapping[str, object]) -> int:
-    return 0 if _released_by_its_request(kwargs) else 1
+    return 0 if _holds_no_slot(kwargs) else 1
 
 
 _RateLimitScopeType: TypeAlias = Literal["key", "model_per_key", "user", "customer", "team"]

@@ -16,7 +16,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 import litellm
-from litellm.constants import SEMANTIC_CACHE_EMBEDDING_TIMEOUT_SECONDS
+from litellm.constants import SEMANTIC_CACHE_EMBEDDING_METADATA_KEY, SEMANTIC_CACHE_EMBEDDING_TIMEOUT_SECONDS
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.internal_call_metadata import (
     IO_TOKEN_RESERVATION_KEYS,
@@ -64,7 +64,7 @@ def build_router_embedding_metadata(request_kwargs: Mapping[str, object]) -> Map
     """
     forwarded: Final = without_budget_reservation(_proxy_stamped_metadata(request_kwargs))
     return {k: v for k, v in forwarded.items() if k not in _PARENT_CALL_RESERVATION_KEYS} | {
-        "semantic-cache-embedding": True
+        SEMANTIC_CACHE_EMBEDDING_METADATA_KEY: True
     }
 
 
