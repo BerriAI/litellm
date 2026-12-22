@@ -11980,6 +11980,212 @@ def test_routes_with_the_mcp_connector_send_a_hosted_mcp_tool_as_an_mcp_server(m
     assert [tool["name"] for tool in mapped["tools"]] == ["get_weather"]
 
 
+_MCP_CONNECTOR_CHAT_ROUTES: Final = (
+    pytest.param(
+        "anthropic/claude-haiku-4-5",
+        "https://api.anthropic.com",
+        "https://api.anthropic.com/v1/messages",
+        id="anthropic",
+    ),
+    pytest.param(
+        "azure_ai/claude-haiku-4-5",
+        "https://example.services.ai.azure.com/anthropic",
+        "https://example.services.ai.azure.com/anthropic/v1/messages",
+        id="azure_ai",
+    ),
+)
+
+
+def _sent_mcp_request(
+    respx_mock: respx.MockRouter,
+    model: str,
+    api_base: str,
+    url: str,
+    headers: dict[str, str],
+    allowed_tools: object = ("read_wiki_structure",),
+    **params: object,
+) -> tuple[list[str], dict[str, object]]:
+    route: Final = respx_mock.post(url).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "msg_mcp",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Overview"}],
+                "model": "claude-haiku-4-5",
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 12, "output_tokens": 2},
+            },
+        )
+    )
+    litellm.completion(
+        model=model,
+        api_base=api_base,
+        api_key="mock_api_key",
+        headers=headers,
+        messages=[{"role": "user", "content": "List the wiki topics"}],
+        tools=[
+            _WEATHER_FUNCTION_TOOL,
+            {
+                **_HOSTED_MCP_TOOL,
+                "allowed_tools": list(allowed_tools) if isinstance(allowed_tools, tuple) else allowed_tools,
+            },
+        ],
+        **params,
+    )
+    request: Final = route.calls.last.request
+    return request.headers["anthropic-beta"].split(","), json.loads(request.content)
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
+@pytest.mark.parametrize("mcp_beta", ["mcp-client-2026-11-21", "mcp-client-2026-09-15"])
+@pytest.mark.parametrize(("model", "api_base", "url"), _MCP_CONNECTOR_CHAT_ROUTES)
+def test_completion_sends_the_caller_mcp_client_beta_alone_with_a_toolset_per_server(
+    respx_mock: respx.MockRouter, model: str, api_base: str, url: str, mcp_beta: str
+):
+    betas, body = _sent_mcp_request(respx_mock, model, api_base, url, {"anthropic-beta": mcp_beta})
+
+    assert betas == [mcp_beta]
+    assert body["mcp_servers"] == [{"type": "url", "url": _HOSTED_MCP_TOOL["server_url"], "name": "deepwiki"}]
+    assert body["tools"][1:] == [
+        {
+            "type": "mcp_toolset",
+            "mcp_server_name": "deepwiki",
+            "default_config": {"enabled": False},
+            "configs": {"read_wiki_structure": {"enabled": True}},
+        }
+    ]
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
+def test_completion_keeps_the_legacy_mcp_beta_and_shape_when_the_caller_mcp_client_beta_is_not_forwarded(
+    respx_mock: respx.MockRouter,
+):
+    betas, body = _sent_mcp_request(
+        respx_mock,
+        "anthropic/claude-haiku-4-5",
+        "https://api.anthropic.com",
+        "https://api.anthropic.com/v1/messages",
+        {"anthropic-beta": "mcp-client-not-in-the-allowlist"},
+    )
+
+    assert betas == ["mcp-client-2025-04-04"]
+    assert body["mcp_servers"] == [
+        {
+            "type": "url",
+            "url": _HOSTED_MCP_TOOL["server_url"],
+            "name": "deepwiki",
+            "tool_configuration": {"allowed_tools": ["read_wiki_structure"]},
+        }
+    ]
+    assert [tool["name"] for tool in body["tools"]] == ["get_weather"]
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
+@pytest.mark.parametrize(("model", "api_base", "url"), _MCP_CONNECTOR_CHAT_ROUTES)
+def test_completion_without_a_caller_mcp_client_beta_keeps_the_tool_configuration_shape(
+    respx_mock: respx.MockRouter, model: str, api_base: str, url: str
+):
+    betas, body = _sent_mcp_request(respx_mock, model, api_base, url, {})
+
+    assert betas == ["mcp-client-2025-04-04"]
+    assert body["mcp_servers"] == [
+        {
+            "type": "url",
+            "url": _HOSTED_MCP_TOOL["server_url"],
+            "name": "deepwiki",
+            "tool_configuration": {"allowed_tools": ["read_wiki_structure"]},
+        }
+    ]
+    assert [tool["name"] for tool in body["tools"]] == ["get_weather"]
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
+@pytest.mark.parametrize(
+    "allowed_tools",
+    [{"tool_names": ["read_wiki_structure"], "read_only": True}, "read_wiki_structure", [1]],
+)
+def test_completion_never_widens_an_mcp_allowlist_it_cannot_translate_into_a_toolset(
+    respx_mock: respx.MockRouter, allowed_tools: object
+):
+    _, body = _sent_mcp_request(
+        respx_mock,
+        "anthropic/claude-haiku-4-5",
+        "https://api.anthropic.com",
+        "https://api.anthropic.com/v1/messages",
+        {"anthropic-beta": "mcp-client-2026-11-21"},
+        allowed_tools,
+    )
+
+    assert body["mcp_servers"][0]["tool_configuration"] == {"allowed_tools": allowed_tools}
+    assert [tool.get("type") for tool in body["tools"]].count("mcp_toolset") == 0
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
+@pytest.mark.parametrize("enabled", ["no", 0])
+def test_completion_never_enables_an_mcp_server_whose_enabled_flag_it_cannot_translate_into_a_toolset(
+    respx_mock: respx.MockRouter, enabled: object
+):
+    server: Final = {
+        "type": "url",
+        "url": "https://mcp.example.com/mcp",
+        "name": "switched_off",
+        "tool_configuration": {"enabled": enabled},
+    }
+    _, body = _sent_mcp_request(
+        respx_mock,
+        "anthropic/claude-haiku-4-5",
+        "https://api.anthropic.com",
+        "https://api.anthropic.com/v1/messages",
+        {"anthropic-beta": "mcp-client-2026-11-21"},
+        mcp_servers=[server],
+    )
+
+    assert server in body["mcp_servers"]
+    assert [tool.get("type") for tool in body["tools"]].count("mcp_toolset") == 0
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
+@pytest.mark.parametrize("headers", [{}, {"anthropic-beta": "mcp-client-2026-11-21"}])
+def test_completion_forwards_mcp_servers_it_cannot_read_for_the_provider_to_reject(
+    respx_mock: respx.MockRouter, headers: dict[str, str]
+):
+    _, body = _sent_mcp_request(
+        respx_mock,
+        "anthropic/claude-haiku-4-5",
+        "https://api.anthropic.com",
+        "https://api.anthropic.com/v1/messages",
+        headers,
+        mcp_servers=["oops"],
+    )
+
+    assert "oops" in body["mcp_servers"]
+
+
+@pytest.mark.parametrize(("config_class", "route"), _ROUTES_WITHOUT_THE_MCP_CONNECTOR)
+def test_claude_routes_without_the_mcp_connector_send_mcp_servers_as_given_under_a_newer_mcp_client_beta(
+    config_class, route
+):
+    server: Final = {
+        "type": "url",
+        "url": "https://mcp.example.com/mcp",
+        "name": "wiki",
+        "tool_configuration": {"allowed_tools": ["read_wiki_structure"]},
+    }
+    body: Final = config_class().transform_request(
+        model="claude-haiku-4-5",
+        messages=[{"role": "user", "content": "List the wiki topics"}],
+        optional_params={"mcp_servers": [dict(server)], "max_tokens": 10},
+        litellm_params={},
+        headers={"anthropic-beta": "mcp-client-2026-11-21"},
+    )
+
+    assert body["mcp_servers"] == [server], route
+    assert body.get("tools") is None, route
+
+
 @pytest.mark.parametrize(("config_class", "route"), _ROUTES_WITHOUT_THE_MCP_CONNECTOR)
 def test_a_hosted_mcp_tool_answers_400_on_claude_routes_without_the_mcp_connector(monkeypatch, config_class, route):
     monkeypatch.setattr(litellm, "drop_params", False)

@@ -16,6 +16,7 @@ from typing import Final, TypeAlias, TypeVar
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.cost.shared.batch_rates import with_batch_rates
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.litellm_logging import use_custom_pricing_for_model
@@ -1123,7 +1124,7 @@ def deployment_model_info(model: str, litellm_params: Mapping[str, object]) -> M
     """``get_model_info`` for a deployment, asking the server it is served from when the provider has to be asked."""
     if not looks_up_model_info_at_runtime(model, None):
         return litellm.get_model_info(model)
-    return get_model_info_for_call(model, None, *deployment_server(litellm_params))
+    return with_batch_rates(get_model_info_for_call(model, None, *deployment_server(litellm_params)))
 
 
 def _get_wildcard_models(
