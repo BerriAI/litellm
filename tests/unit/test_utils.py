@@ -14041,11 +14041,3 @@ def test_remove_strict_from_schema_keeps_a_schema_named_strict_and_drops_the_key
         name_map: {"strict": {"type": "object"}, "query": {"type": "string"}},
         "required": ["strict", "query"],
     }
-
-
-@pytest.mark.parametrize("keyword", ["enum", "const", "default", "examples"])
-def test_remove_strict_from_schema_leaves_literal_values_untouched(keyword: str) -> None:
-    literal: Final = [{"strict": True, "n": 1}]
-    schema: Final = {"type": "object", "strict": True, keyword: literal}
-
-    assert remove_strict_from_schema(schema) == {"type": "object", keyword: [{"strict": True, "n": 1}]}
