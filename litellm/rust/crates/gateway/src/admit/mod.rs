@@ -383,7 +383,8 @@ impl Admit {
         headers: &HeaderMap,
         fields: &Fields,
     ) -> Result<Authenticated<RustRows>, EndUserError> {
-        let Some(end_user_id) = checks::end_user_id(headers, fields) else {
+        let Some(end_user_id) = checks::end_user_id(&self.config.general_settings, headers, fields)
+        else {
             return Ok(caller);
         };
         let store = match &self.end_users {
@@ -584,6 +585,11 @@ impl Admit {
             }
             parts.extensions.insert(Preauthenticated(Ok(caller)));
         }
+        fields.extend(checks::user_from_header(
+            &self.config.general_settings,
+            &parts.headers,
+            &fields,
+        ));
         parts.extensions.insert(JsonObject(fields));
         Ok(Request::from_parts(parts, body))
     }

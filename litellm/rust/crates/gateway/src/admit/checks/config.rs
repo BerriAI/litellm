@@ -272,7 +272,9 @@ fn set_by_its_variable(config: &Config) -> bool {
 /// crate reads either format. The JWT settings shape only a caller whose token is a JWT, and the public routes only one
 /// who sends no key. `allowed_ips`, `use_x_forwarded_for` and `allowed_routes` are
 /// `middleware::request_allowlist`, and `head::forwarded_for` names the address the Rust app
-/// cannot resolve as Python does. The settings that start the spend log cleanup jobs are
+/// cannot resolve as Python does. `user_header_name` and `user_header_mappings` are read by
+/// `end_user`, and `head::end_user_header` names a request whose header only Python reads. The
+/// settings that start the spend log cleanup jobs are
 /// [`unenforced`], and the interval and the `maximum_spend_logs_cleanup_*` keys only tune those jobs.
 fn general(
     config: &Config,
@@ -349,8 +351,8 @@ fn general(
         required_customer_headers,
         role_permissions,
         enforce_rbac,
-        user_header_name,
-        user_header_mappings,
+        user_header_name: _,
+        user_header_mappings: _,
         additional_fields,
         database_url: _,
     } = &config.general_settings;
@@ -382,8 +384,6 @@ fn general(
             required_customer_headers,
             role_permissions,
             enforce_rbac,
-            user_header_name,
-            user_header_mappings,
         ],
         on: [
             background_health_checks,
