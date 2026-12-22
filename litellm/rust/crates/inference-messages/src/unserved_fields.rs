@@ -222,7 +222,9 @@ mod tests {
     #[case::bedrock_invoke("bedrock/anthropic.claude-opus-5-5-v1:0", (false, false))]
     #[case::bedrock_mantle("bedrock_mantle/anthropic.claude-opus-5-5", (false, false))]
     #[case::vertex_ai("vertex_ai/claude-opus-5-5", (false, false))]
+    #[case::aiand("aiand/any-model", (false, true))]
     #[case::deepseek("deepseek/deepseek-chat", (false, true))]
+    #[case::opencode_go("opencode_go/minimax-m3", (false, true))]
     fn drop_params_leaves_a_provider_the_fields_it_serves(
         call: MessagesCall,
         #[case] model: &str,
