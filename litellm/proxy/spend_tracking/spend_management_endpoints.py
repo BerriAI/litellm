@@ -5,7 +5,7 @@ import json
 import os
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from functools import partial, reduce
 from itertools import groupby
 from types import MappingProxyType
@@ -384,7 +384,7 @@ def _team_table(prisma_client: PrismaClient) -> _TeamTable:
 def _spend_logs_daily_summary_sql(
     *,
     start_date_iso: str,
-    end_date_iso: str,
+    last_instant_of_end_date_iso: str,
     api_key: str | None,
     request_id: str | None,
     user_id: str | None,
@@ -423,7 +423,7 @@ ORDER BY 1
 """
     params: Final[tuple[object, ...]] = (
         start_date_iso,
-        end_date_iso,
+        last_instant_of_end_date_iso,
         *(value for _, value in filter_params),
         *((organization_ids,) if organization_ids is not None else ()),
     )
@@ -3551,7 +3551,7 @@ async def view_spend_logs(
     ),
     end_date: str | None = fastapi.Query(
         default=None,
-        description="Time till which to view key spend",
+        description="Last UTC day, in YYYY-MM-DD, to view key spend for. The whole day is included",
     ),
     summarize: bool = fastapi.Query(
         default=True,
@@ -3632,15 +3632,16 @@ async def view_spend_logs(
             start_date_obj: Final = datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
             end_date_obj: Final = datetime.strptime(end_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
 
-            # Convert to ISO format strings for Prisma
             start_date_iso: Final = start_date_obj.isoformat()
-            end_date_iso: Final = end_date_obj.isoformat()
+            last_instant_of_end_date_iso: Final = datetime.combine(
+                end_date_obj, time.max, tzinfo=timezone.utc
+            ).isoformat()
 
             filter_query: Final[dict[str, object]] = {
                 **organization_filter,
                 "startTime": {
-                    "gte": start_date_iso,  # Greater than or equal to Start Date
-                    "lte": end_date_iso,  # Less than or equal to End Date
+                    "gte": start_date_iso,
+                    "lte": last_instant_of_end_date_iso,
                 },
             }
 
@@ -3671,7 +3672,7 @@ async def view_spend_logs(
             # Legacy behavior: return summarized data (when summarize=true)
             summary_sql_and_params: Final = _spend_logs_daily_summary_sql(
                 start_date_iso=start_date_iso,
-                end_date_iso=end_date_iso,
+                last_instant_of_end_date_iso=last_instant_of_end_date_iso,
                 api_key=summary_api_key,
                 request_id=request_id,
                 user_id=user_id,
