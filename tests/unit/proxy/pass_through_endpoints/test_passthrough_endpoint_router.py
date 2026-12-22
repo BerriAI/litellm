@@ -213,8 +213,8 @@ def test_assemblyai_region_matching():
 
 
 @pytest.mark.parametrize("api_base", ["https://api.assemblyai.com", None])
-def test_assemblyai_eu_uses_the_only_configured_key(api_base: str | None):
-    llm_router = litellm.Router(
+def test_assemblyai_eu_uses_the_only_configured_key(api_base: str | None) -> None:
+    llm_router: Final = litellm.Router(
         model_list=[_flagged_deployment("assemblyai/best", api_key="only-key", api_base=api_base)]
     )
 
@@ -224,9 +224,9 @@ def test_assemblyai_eu_uses_the_only_configured_key(api_base: str | None):
     )
 
 
-def test_assemblyai_eu_prefers_env_key_over_us_deployment(monkeypatch):
+def test_assemblyai_eu_prefers_env_key_over_us_deployment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ASSEMBLYAI_API_KEY", "env-key")
-    llm_router = litellm.Router(
+    llm_router: Final = litellm.Router(
         model_list=[
             _flagged_deployment("assemblyai/best", api_key="us-key", api_base="https://api.assemblyai.com")
         ]
