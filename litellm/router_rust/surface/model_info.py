@@ -187,9 +187,7 @@ def _provider_base_model_rows(deployments: Sequence[Mapping[str, object]]) -> tu
     same bare model: the group reports one answer for both, and only the bare row describes them both"""
     named: Final = [(_declared_provider(deployment), _bare_model(deployment)) for deployment in deployments]
     return tuple(
-        {}
-        if any(other != provider and model in row for other, model in named)
-        else row
+        {} if any(other != provider and model in row for other, model in named) else row
         for row, (provider, _) in zip(map(_provider_base_model_row, deployments), named, strict=True)
     )
 
