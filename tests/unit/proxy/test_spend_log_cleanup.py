@@ -14,6 +14,7 @@ from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import time_machine
 
 from litellm.constants import (
     SPEND_LOG_CLEANUP_BATCH_SIZE,
@@ -762,14 +763,13 @@ def _daily_rollup_deletes(db: MagicMock) -> list[tuple[str, object]]:
 async def test_daily_spend_retention_alone_prunes_six_entity_rollups_by_calendar_day_and_never_the_customer_one():
     client = _mock_prisma_for_retention([1] + [0] * 6)
     cleaner = SpendLogCleanup(general_settings={"maximum_daily_spend_retention_period": "90d"})
-    cutoff_day_before_the_run = (datetime.now(timezone.utc) - timedelta(days=90)).date().isoformat()
-    await cleaner.cleanup_old_spend_logs(client)
-    cutoff_day_after_the_run = (datetime.now(timezone.utc) - timedelta(days=90)).date().isoformat()
+    with time_machine.travel("2026-03-01T00:00:30Z", tick=False):
+        await cleaner.cleanup_old_spend_logs(client)
     calls = client.db.execute_raw.call_args_list
     deletes = _daily_rollup_deletes(client.db)
     assert tuple(table for table, _ in deletes) == _DAILY_SPEND_ROLLUPS
     assert all('WHERE "date" < $1' in call[0][0] for call in calls[1:])
-    assert {day for _, day in deletes} <= {cutoff_day_before_the_run, cutoff_day_after_the_run}
+    assert {day for _, day in deletes} == {"2025-12-01"}
     assert {call[0][0].split('"')[1] for call in calls[1:]} == set(_DAILY_SPEND_ROLLUPS)
 
 
