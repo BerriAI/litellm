@@ -3335,7 +3335,7 @@ async def ui_view_users(
             where=where,
             skip=skip,
             take=page_size,
-            order={"created_at": "desc"},
+            order=({"created_at": "desc"}, {"user_id": "asc"}),
         )
 
         if not users:
