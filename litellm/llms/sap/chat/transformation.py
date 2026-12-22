@@ -203,8 +203,8 @@ class GenAIHubOrchestrationConfig(OpenAIGPTConfig):
     def _get_from_ai_core(self, path: str) -> httpx.Response:
         first_try: Final = self._get_with_current_token(path)
         response: Final = self._get_with_current_token(path) if first_try.status_code == 401 else first_try
-        if response.is_error:
-            raise GenAIHubOrchestrationError(status_code=response.status_code, message=response.text)
+        if response.status_code == 401:
+            raise GenAIHubOrchestrationError(status_code=401, message=response.text)
         return response
 
     def _is_orchestration_configuration(self, configuration_id: str) -> bool:
@@ -215,7 +215,10 @@ class GenAIHubOrchestrationConfig(OpenAIGPTConfig):
 
     @cached_property
     def deployment_url(self) -> str:
-        deployments: Final[AICoreDeploymentList] = self._get_from_ai_core("lm/deployments").json()
+        response: Final = self._get_from_ai_core("lm/deployments")
+        if response.is_error:
+            raise GenAIHubOrchestrationError(status_code=response.status_code, message=response.text)
+        deployments: Final[AICoreDeploymentList] = response.json()
         orchestration_deployments: Final = tuple(
             (dep["deploymentUrl"], dep["createdAt"])
             for dep in deployments.get("resources", [])

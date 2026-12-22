@@ -113,17 +113,18 @@ class GenAIHubEmbeddingConfig(BaseEmbeddingConfig):
     def _get_from_ai_core(self, client: httpx.Client, path: str) -> httpx.Response:
         first_try: Final = self._get_with_current_token(client, path)
         response: Final = self._get_with_current_token(client, path) if first_try.status_code == 401 else first_try
-        if response.is_error:
-            raise GenAIHubOrchestrationError(status_code=response.status_code, message=response.text)
+        if response.status_code == 401:
+            raise GenAIHubOrchestrationError(status_code=401, message=response.text)
         return response
 
     @cached_property
     def deployment_url(self) -> str:
         with httpx.Client(timeout=30) as client:
             valid_deployments: Final = []
-            deployments: Final = require_get(
-                _DECODED_JSON.validate_python(self._get_from_ai_core(client, "lm/deployments").json())
-            )
+            response: Final = self._get_from_ai_core(client, "lm/deployments")
+            if response.is_error:
+                raise GenAIHubOrchestrationError(status_code=response.status_code, message=response.text)
+            deployments: Final = require_get(_DECODED_JSON.validate_python(response.json()))
             for deployment in iter_items(deployments.get("resources", [])):
                 if subscript(deployment, "scenarioId") == "orchestration":
                     config_details = _DECODED_JSON.validate_python(
