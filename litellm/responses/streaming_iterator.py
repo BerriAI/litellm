@@ -4595,13 +4595,25 @@ class ManagedResponsesWebSocketHandler:
     # Main entry point
     # ------------------------------------------------------------------
 
+    async def _reject_buffer_first_frame(self, raw_message: str) -> bool:
+        with contextlib.suppress(json.JSONDecodeError):
+            msg_type: Final = _load_json_object(raw_message).get("type")
+            if isinstance(msg_type, str) and msg_type.startswith("content_part_buffer."):
+                await self._send_error(
+                    400,
+                    f"{msg_type} is not supported for this model. It has no native Responses WebSocket.",
+                    "invalid_request_error",
+                )
+                return True
+        return False
+
     async def run(self) -> Exception | None:
         """
         Main loop: accept ``response.create`` events sequentially and handle
         each one before waiting for the next message.
         """
         try:
-            if self.first_message is not None:
+            if self.first_message is not None and not await self._reject_buffer_first_frame(self.first_message):
                 await self._process_response_create(self.first_message)
 
             while True:

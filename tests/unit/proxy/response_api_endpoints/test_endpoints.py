@@ -2977,13 +2977,24 @@ class TestWSModelExtraction:
 
 class TestResponsesWSFirstFrameValidation:
     @pytest.mark.asyncio
-    async def test_rejects_non_response_create_first_frame(self):
+    @pytest.mark.parametrize(
+        "first_frame",
+        [
+            {"type": "session.update", "model": "gpt-4o"},
+            {"type": [], "model": "gpt-4o"},
+            {"type": {}, "model": "gpt-4o"},
+            {"type": ["response.create"], "model": "gpt-4o"},
+            {"model": "gpt-4o"},
+        ],
+        ids=["other_event", "list_type", "object_type", "wrapped_type", "missing_type"],
+    )
+    async def test_rejects_non_response_create_first_frame(self, first_frame):
         from litellm.proxy.response_api_endpoints.endpoints import (
             _read_ws_model_from_first_frame,
         )
 
         ws = MagicMock()
-        ws.receive_text = AsyncMock(return_value=json.dumps({"type": "session.update", "model": "gpt-4o"}))
+        ws.receive_text = AsyncMock(return_value=json.dumps(first_frame))
         ws.send_text = AsyncMock()
         ws.close = AsyncMock()
 
@@ -2993,7 +3004,66 @@ class TestResponsesWSFirstFrameValidation:
         ws.send_text.assert_awaited_once()
         ws.close.assert_awaited_once_with(code=1008, reason="Invalid first message")
         error_payload = json.loads(ws.send_text.await_args.args[0])
-        assert error_payload["error"]["message"] == "First message must be a response.create JSON object."
+        assert (
+            error_payload["error"]["message"]
+            == "First message must be a response.create or content_part_buffer JSON object."
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "buffer_event",
+        [
+            {
+                "type": "content_part_buffer.create",
+                "buffer_id": "buf_1",
+                "content": {"type": "input_audio", "format": {"type": "audio/wav"}},
+            },
+            {"type": "content_part_buffer.append", "buffer_id": "buf_1", "data": "UklGRg=="},
+            {"type": "content_part_buffer.delete", "buffer_id": "buf_1"},
+        ],
+        ids=lambda event: event["type"],
+    )
+    async def test_audio_buffer_first_frame_opens_the_socket_on_the_query_model(self, buffer_event):
+        from litellm.proxy.response_api_endpoints.endpoints import (
+            _read_ws_model_from_first_frame,
+        )
+
+        raw = json.dumps(buffer_event)
+        ws = MagicMock()
+        ws.receive_text = AsyncMock(return_value=raw)
+        ws.send_text = AsyncMock()
+        ws.close = AsyncMock()
+
+        result = await _read_ws_model_from_first_frame(ws, query_model="gpt-audio-group")
+
+        assert result == ("gpt-audio-group", raw)
+        ws.send_text.assert_not_awaited()
+        ws.close.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_audio_buffer_first_frame_without_a_query_model_is_refused_for_the_missing_model(self):
+        from litellm.proxy.response_api_endpoints.endpoints import (
+            _read_ws_model_from_first_frame,
+        )
+
+        ws = MagicMock()
+        ws.receive_text = AsyncMock(
+            return_value=json.dumps(
+                {
+                    "type": "content_part_buffer.create",
+                    "buffer_id": "buf_1",
+                    "content": {"type": "input_audio", "format": {"type": "audio/wav"}},
+                }
+            )
+        )
+        ws.send_text = AsyncMock()
+        ws.close = AsyncMock()
+
+        result = await _read_ws_model_from_first_frame(ws)
+
+        assert result is None
+        ws.close.assert_awaited_once_with(code=1008, reason="No model provided")
+        assert json.loads(ws.send_text.await_args.args[0])["error"]["message"].startswith("No model provided")
 
     @pytest.mark.asyncio
     async def test_rejects_non_object_json_first_frame(self):
