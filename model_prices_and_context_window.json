@@ -149255,8 +149255,7 @@
             "/v1/responses"
         ],
         "supported_modalities": [
-            "text",
-            "image"
+            "text"
         ],
         "supported_output_modalities": [
             "text"
@@ -149269,7 +149268,7 @@
         "supports_reasoning": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
-        "supports_vision": true,
+        "supports_vision": false,
         "supports_xhigh_reasoning_effort": true
     },
     "global.openai.gpt-6-cyber": {
@@ -149302,8 +149301,7 @@
             "/v1/responses"
         ],
         "supported_modalities": [
-            "text",
-            "image"
+            "text"
         ],
         "supported_output_modalities": [
             "text"
@@ -149316,7 +149314,7 @@
         "supports_reasoning": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
-        "supports_vision": true,
+        "supports_vision": false,
         "supports_xhigh_reasoning_effort": true
     },
     "bedrock_mantle/openai.gpt-6-cyber": {
@@ -149338,8 +149336,7 @@
             "/v1/responses"
         ],
         "supported_modalities": [
-            "text",
-            "image"
+            "text"
         ],
         "supported_output_modalities": [
             "text"
@@ -149351,7 +149348,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true,
+        "supports_vision": false,
         "supports_xhigh_reasoning_effort": true,
         "use_openai_responses_path": true
     },
@@ -154601,5 +154598,122 @@
             "audio"
         ],
         "supports_audio_output": true
+    },
+    "bedrock_mantle/openai.gpt-6.2-cyber": {
+        "cache_creation_input_token_cost": 5.5e-05,
+        "cache_creation_input_token_cost_above_272k_tokens": 0.00011,
+        "cache_read_input_token_cost": 2.2e-06,
+        "cache_read_input_token_cost_above_272k_tokens": 4.4e-06,
+        "input_cost_per_token": 4.4e-05,
+        "input_cost_per_token_above_272k_tokens": 8.8e-05,
+        "litellm_provider": "bedrock_mantle",
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "mode": "responses",
+        "output_cost_per_token": 0.00022,
+        "output_cost_per_token_above_272k_tokens": 0.00033,
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-cyber.html",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses"
+        ],
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_max_reasoning_effort": true,
+        "supports_minimal_reasoning_effort": false,
+        "supports_none_reasoning_effort": false,
+        "supports_prompt_cache_breakpoint": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": false,
+        "supports_xhigh_reasoning_effort": true,
+        "use_openai_responses_path": true
+    },
+    "us.openai.gpt-6.2-cyber": {
+        "bedrock_provider_config": {"supports_converse_tool_result_images":false,"supports_openai_prompt_cache_breakpoint":true,"supports_runtime_chat_completions_response_format":true},
+        "cache_creation_input_token_cost": 5.5e-05,
+        "cache_creation_input_token_cost_above_272k_tokens": 0.00011,
+        "cache_read_input_token_cost": 2.2e-06,
+        "cache_read_input_token_cost_above_272k_tokens": 4.4e-06,
+        "input_cost_per_token": 4.4e-05,
+        "input_cost_per_token_above_272k_tokens": 8.8e-05,
+        "litellm_provider": "bedrock_converse",
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "openai_chat_model_config": {"cache_creation_input_token_cost_above_272k_tokens":0.00011,"cache_read_input_token_cost_above_272k_tokens":0.0000044,"input_cost_per_token_above_272k_tokens":0.000088,"output_cost_per_token_above_272k_tokens":0.00033},
+        "output_cost_per_token": 0.00022,
+        "output_cost_per_token_above_272k_tokens": 0.00033,
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-cyber.html",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses"
+        ],
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_bedrock_converse_tool_result_images": false,
+        "supports_bedrock_runtime_chat_completions_response_format": true,
+        "supports_function_calling": true,
+        "supports_max_reasoning_effort": true,
+        "supports_minimal_reasoning_effort": false,
+        "supports_none_reasoning_effort": false,
+        "supports_openai_prompt_cache_breakpoint": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_sampling_params": false,
+        "supports_tool_choice": true,
+        "supports_vision": false,
+        "supports_xhigh_reasoning_effort": true
+    },
+    "global.openai.gpt-6.2-cyber": {
+        "bedrock_provider_config": {"supports_converse_tool_result_images":false,"supports_openai_prompt_cache_breakpoint":true,"supports_runtime_chat_completions_response_format":true},
+        "cache_creation_input_token_cost": 5e-05,
+        "cache_creation_input_token_cost_above_272k_tokens": 0.0001,
+        "cache_read_input_token_cost": 2e-06,
+        "cache_read_input_token_cost_above_272k_tokens": 4e-06,
+        "input_cost_per_token": 4e-05,
+        "input_cost_per_token_above_272k_tokens": 8e-05,
+        "litellm_provider": "bedrock_converse",
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "openai_chat_model_config": {"cache_creation_input_token_cost_above_272k_tokens":0.0001,"cache_read_input_token_cost_above_272k_tokens":0.000004,"input_cost_per_token_above_272k_tokens":0.00008,"output_cost_per_token_above_272k_tokens":0.0003},
+        "output_cost_per_token": 0.0002,
+        "output_cost_per_token_above_272k_tokens": 0.0003,
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-cyber.html",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses"
+        ],
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_bedrock_converse_tool_result_images": false,
+        "supports_bedrock_runtime_chat_completions_response_format": true,
+        "supports_function_calling": true,
+        "supports_max_reasoning_effort": true,
+        "supports_minimal_reasoning_effort": false,
+        "supports_none_reasoning_effort": false,
+        "supports_openai_prompt_cache_breakpoint": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_sampling_params": false,
+        "supports_tool_choice": true,
+        "supports_vision": false,
+        "supports_xhigh_reasoning_effort": true
     }
 }
