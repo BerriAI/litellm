@@ -20,7 +20,7 @@ from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import AllEmbeddingInputValues
 from litellm.types.utils import EmbeddingResponse
 
-from ..chat.handler import GenAIHubOrchestrationError
+from ..chat.handler import GenAIHubOrchestrationError, newest_orchestration_deployment_url
 from ..credentials import get_token_creator
 
 _DECODED_JSON: Final = TypeAdapter(object)
@@ -135,7 +135,7 @@ class GenAIHubEmbeddingConfig(BaseEmbeddingConfig):
                         valid_deployments.append(
                             (subscript(deployment, "deploymentUrl"), subscript(deployment, "createdAt"))
                         )
-            return sorted(valid_deployments, key=lambda x: x[1], reverse=True)[0][0]
+            return newest_orchestration_deployment_url(valid_deployments)
 
     def get_error_class(self, error_message: str, status_code: int, headers: dict[str, object] | httpx.Headers):
         if status_code == 401 and self._request_authorization is not None:

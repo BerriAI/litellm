@@ -268,3 +268,13 @@ def test_sap_chat_fetches_a_new_token_after_the_completion_rejects_the_cached_on
 
     assert response.choices[0].message.content == "Hello from SAP!"
     assert aicore.token.call_count == 2
+
+
+def test_sap_chat_without_an_orchestration_deployment_names_the_missing_deployment(aicore: MockAICore) -> None:
+    import litellm
+
+    aicore.token.respond(json={"access_token": "mock-token", "expires_in": 43200})
+    aicore.deployments.respond(json={"resources": []})
+
+    with pytest.raises(litellm.NotFoundError, match="No orchestration deployment was found"):
+        litellm.completion(model="sap/gpt-4o", messages=[{"role": "user", "content": "Hello"}])

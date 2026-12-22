@@ -33,6 +33,7 @@ from .handler import (
     AsyncSAPStreamIterator,
     GenAIHubOrchestrationError,
     SAPStreamIterator,
+    newest_orchestration_deployment_url,
 )
 from .models import (
     ChatCompletionTool,
@@ -220,7 +221,7 @@ class GenAIHubOrchestrationConfig(OpenAIGPTConfig):
             for dep in deployments.get("resources", [])
             if dep.get("scenarioId") == "orchestration" and self._is_orchestration_configuration(dep["configurationId"])
         )
-        return sorted(orchestration_deployments, key=lambda x: x[1], reverse=True)[0][0]
+        return newest_orchestration_deployment_url(orchestration_deployments)
 
     def get_error_class(
         self, error_message: str, status_code: int, headers: dict[str, str] | httpx.Headers

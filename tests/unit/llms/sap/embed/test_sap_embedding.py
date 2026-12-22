@@ -1729,3 +1729,13 @@ def test_sap_embedding_fetches_a_new_token_after_the_embedding_call_rejects_the_
 
     assert len(response.data) == 1
     assert aicore.token.call_count == 2
+
+
+def test_sap_embedding_without_an_orchestration_deployment_names_the_missing_deployment(aicore: MockAICore) -> None:
+    import litellm
+
+    aicore.token.respond(json={"access_token": "mock-token", "expires_in": 43200})
+    aicore.deployments.respond(json={"resources": []})
+
+    with pytest.raises(litellm.NotFoundError, match="No orchestration deployment was found"):
+        litellm.embedding(model="sap/text-embedding-3-small", input=["Hello"])

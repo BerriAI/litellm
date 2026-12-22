@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Sequence
 from typing import Final
 
 import httpx
@@ -24,6 +24,18 @@ class GenAIHubOrchestrationError(BaseLLMException):
         super().__init__(status_code=status_code, message=message)
         self.status_code = status_code
         self.message = message
+
+
+def newest_orchestration_deployment_url(deployments: Sequence[tuple[str, str]]) -> str:
+    if not deployments:
+        raise GenAIHubOrchestrationError(
+            status_code=404,
+            message=(
+                "No orchestration deployment was found in the configured SAP AI Core resource group. "
+                "Create one there, or point AICORE_RESOURCE_GROUP at a resource group that has one."
+            ),
+        )
+    return max(deployments, key=lambda deployment: deployment[1])[0]
 
 
 # -------------------------------
