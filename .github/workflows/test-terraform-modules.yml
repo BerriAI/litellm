@@ -24,13 +24,20 @@ concurrency:
 
 jobs:
   module:
-    name: fmt, validate, test (${{ matrix.module }})
+    name: fmt, validate, test (${{ matrix.module }}, terraform ${{ matrix.terraform }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         module: [aws, gcp]
+        terraform: ["1.13.3"]
+        include:
+          - module: aws
+            terraform: "1.9.0"
+          - module: gcp
+            terraform: "1.11.4"
+            test_args: -filter=tests/deps_only.tftest.hcl
     defaults:
       run:
         working-directory: litellm/deploy/terraform/litellm/${{ matrix.module }}
@@ -41,7 +48,7 @@ jobs:
 
       - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
         with:
-          terraform_version: 1.13.3
+          terraform_version: ${{ matrix.terraform }}
           terraform_wrapper: false
 
       - name: fmt
@@ -55,5 +62,7 @@ jobs:
 
       # Plan-only, mock_provider-backed: no cloud credentials, no API calls.
       - name: test
-        run: terraform test
+        env:
+          TEST_ARGS: ${{ matrix.test_args }}
+        run: terraform test $TEST_ARGS
 
