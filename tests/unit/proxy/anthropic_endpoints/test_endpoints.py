@@ -1462,16 +1462,9 @@ def test_count_tokens_rejected_before_counting_logs_the_400_it_answers(
     )
 
 
-def test_count_tokens_on_bedrock_answers_400_for_a_message_without_content_without_calling_bedrock(
-    monkeypatch: pytest.MonkeyPatch, httpx_transport: None, respx_mock: respx.MockRouter
-) -> None:
-    from fastapi import FastAPI
-
-    import litellm.proxy.proxy_server as proxy_server
-    from litellm.proxy._types import UserAPIKeyAuth
-    from litellm.proxy.anthropic_endpoints.endpoints import router
-    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-
+def _bedrock_count_client(
+    monkeypatch: pytest.MonkeyPatch, deployment_model: str, model_info: Mapping[str, object]
+) -> TestClient:
     monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
     monkeypatch.setattr(
         proxy_server,
@@ -1479,30 +1472,178 @@ def test_count_tokens_on_bedrock_answers_400_for_a_message_without_content_witho
         Router(
             model_list=[
                 {
-                    "model_name": "count-bedrock-claude",
+                    "model_name": "count-bedrock",
                     "litellm_params": {
-                        "model": "bedrock/us.anthropic.claude-zeta-9",
+                        "model": deployment_model,
                         "aws_region_name": "us-east-1",
                         "aws_access_key_id": "AKIATESTACCESSKEY",
                         "aws_secret_access_key": "test-secret",
                     },
-                    "model_info": {"id": "count-bedrock-claude-deployment", "token_count_framing": 3},
+                    "model_info": {"id": "count-bedrock-deployment", **model_info},
                 }
             ]
         ),
     )
     app: Final = FastAPI()
-    app.include_router(router)
+    app.include_router(messages_router)
     app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth()
+    return TestClient(app)
 
-    response: Final = TestClient(app).post(
-        "/v1/messages/count_tokens", json={"model": "count-bedrock-claude", "messages": [{"role": "user"}]}
-    )
+
+@pytest.mark.parametrize(
+    ("body", "problem"),
+    [
+        ({"messages": [{"role": "user"}]}, "Message 0 must have a 'content' field"),
+        ({"messages": [{"role": "user", "content": [None]}]}, "Message 0 content block 0 must be an object"),
+        (
+            {
+                "messages": [
+                    {"role": "user", "content": "Hello"},
+                    {"role": "assistant", "content": [{"type": "text", "text": "Hi"}]},
+                    {"role": "user", "content": [{"type": "text", "text": "Again"}, 42]},
+                ]
+            },
+            "Message 2 content block 1 must be an object",
+        ),
+        (
+            {"messages": [{"role": "user", "content": [{"text": "Hello"}, "Again"]}]},
+            "Message 0 content block 1 must be an object",
+        ),
+        (
+            {"system": [{"type": "text", "text": "Be brief"}, None], "messages": [{"role": "user", "content": "Hello"}]},
+            "System block 1 must be an object",
+        ),
+        (
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "Hello"},
+                            {"type": "tool_result", "tool_use_id": "toolu_1", "content": [None]},
+                        ],
+                    }
+                ]
+            },
+            "Message 0 content block 1 is a tool result whose content block 0 must be an object",
+        ),
+        (
+            {"messages": [{"role": "user", "content": [{"toolResult": {"toolUseId": "t1", "content": [None]}}]}]},
+            "Message 0 content block 0 is a tool result whose content block 0 must be an object",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "model_info",
+    [{}, {"token_count_framing": 3}],
+    ids=["counted_by_bedrock", "locally_estimated"],
+)
+def test_count_tokens_on_bedrock_claude_answers_400_for_a_malformed_message_without_calling_bedrock(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    body: dict[str, object],
+    problem: str,
+    model_info: dict[str, object],
+) -> None:
+    client: Final = _bedrock_count_client(monkeypatch, "bedrock/us.anthropic.claude-zeta-9", model_info)
+
+    response: Final = client.post("/v1/messages/count_tokens", json={"model": "count-bedrock", **body})
 
     assert response.status_code == 400, response.text
     assert response.json()["error"]["type"] == "invalid_request_error"
-    assert response.json()["error"]["message"] == "Message 0 must have a 'content' field"
+    assert response.json()["error"]["message"] == problem
     assert len(respx_mock.calls) == 0
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {
+            "messages": [
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "content": ["Hi there"]},
+                {"role": "user", "content": "Again"},
+            ]
+        },
+        {
+            "messages": [
+                {"role": "user", "content": "Weather?"},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "toolu_1", "name": "weather", "input": {}}],
+                },
+                {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": ["18C, cloudy"]}],
+                },
+            ]
+        },
+    ],
+    ids=["assistant_string_block", "tool_result_string_block"],
+)
+def test_count_tokens_on_a_non_claude_bedrock_model_estimates_bodies_its_chat_accepts(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    body: dict[str, object],
+) -> None:
+    respx_mock.post(url__regex=r".*/count-tokens$").mock(
+        return_value=httpx.Response(400, json={"message": "The provided model doesn't support counting tokens."})
+    )
+    client: Final = _bedrock_count_client(
+        monkeypatch, "bedrock/us.meta.llama4-maverick-17b-instruct-v1:0", {"token_count_framing": 3}
+    )
+
+    response: Final = client.post("/v1/messages/count_tokens", json={"model": "count-bedrock", **body})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["litellm_count_source"] == "local_estimate"
+    assert response.json()["input_tokens"] > 3
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"system": ["Be brief"], "messages": [{"role": "user", "content": "Hello"}]},
+        {"system": [None], "messages": [{"role": "user", "content": "Hello"}]},
+        {
+            "messages": [
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "content": ["Hi there"]},
+                {"role": "user", "content": "Again"},
+            ]
+        },
+        {
+            "messages": [
+                {"role": "user", "content": "Weather?"},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "toolu_1", "name": "weather", "input": {}}],
+                },
+                {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": ["18C, cloudy"]}],
+                },
+            ]
+        },
+    ],
+    ids=["system_string_item", "system_null_item", "assistant_string_block", "tool_result_string_block"],
+)
+def test_count_tokens_on_a_bedrock_converse_claude_deployment_counts_bodies_its_chat_accepts(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    body: dict[str, object],
+) -> None:
+    respx_mock.post(url__regex=r".*/count-tokens$").mock(return_value=httpx.Response(200, json={"inputTokens": 12}))
+    client: Final = _bedrock_count_client(monkeypatch, "bedrock/converse/us.anthropic.claude-zeta-9", {})
+
+    response: Final = client.post("/v1/messages/count_tokens", json={"model": "count-bedrock", **body})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["input_tokens"] == 12
+    assert len(respx_mock.calls) == 1
 
 
 def _claude_count_reply(status_code: int) -> Callable[[httpx.Request], httpx.Response]:

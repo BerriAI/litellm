@@ -9881,6 +9881,14 @@ def _default_handler_stream(record: logging.LogRecord, capsys: pytest.CaptureFix
         ({"model": _BEDROCK_COUNT_ALIAS, "messages": []}, "messages parameter is required for Converse input"),
         ({"model": _BEDROCK_COUNT_ALIAS, "messages": [{"role": "user"}]}, "Message 0 must have a 'content' field"),
         ({"model": _BEDROCK_COUNT_ALIAS, "messages": [{"content": "hi"}]}, "Message 0 must have a 'role' field"),
+        (
+            {"model": _BEDROCK_COUNT_ALIAS, "messages": [{"role": "user", "content": [None]}]},
+            "Message 0 content block 0 must be an object",
+        ),
+        (
+            {"model": _BEDROCK_COUNT_ALIAS, "system": [None], "messages": [{"role": "user", "content": "hi"}]},
+            "System block 0 must be an object",
+        ),
     ],
 )
 @pytest.mark.asyncio
@@ -9903,6 +9911,25 @@ async def test_bedrock_native_count_tokens_answers_400_for_a_malformed_body_with
     alerts: Final = _proxy_alerts(caplog)
     assert [(record.name, record.levelno) for record in alerts] == [("LiteLLM Proxy", logging.WARNING)]
     assert _default_handler_stream(alerts[0], capsys) == "stdout"
+
+
+@pytest.mark.asyncio
+async def test_bedrock_native_count_tokens_leaves_a_null_block_to_bedrock_on_a_claude_named_group_serving_nova(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+) -> None:
+    result: Final = await _bedrock_native_count(
+        monkeypatch,
+        respx_mock,
+        httpx.Response(200, json={"inputTokens": 7}),
+        Response(),
+        {"model": "claude-cheap", "system": [None], "messages": [{"role": "user", "content": "hi"}]},
+        (_bedrock_count_deployment("claude-cheap", "bedrock/us.amazon.nova-2-lite-v1:0", {"id": "nova-deployment"}),),
+    )
+
+    assert result == {"input_tokens": 7}
+    assert len(respx_mock.calls) == 1
 
 
 @pytest.mark.parametrize(
