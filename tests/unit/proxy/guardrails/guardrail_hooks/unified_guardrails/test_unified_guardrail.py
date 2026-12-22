@@ -3849,6 +3849,7 @@ class TestTokenMapReplies:
                 "aresponses",
                 UserAPIKeyAuth(api_key="test-key", request_route="/v1/responses"),
             ),
+            ({}, {"input": f"My email is {EMAIL}"}, "aresponses", CHAT_KEY),
         ],
         ids=[
             "stream_without_incremental_diff",
@@ -3863,6 +3864,7 @@ class TestTokenMapReplies:
             "post_call_policy_pipeline_step",
             "pre_call_policy_pipeline_step",
             "responses_api",
+            "another_call_made_during_a_chat_request",
         ],
     )
     async def test_a_request_whose_reply_cannot_be_restored_is_refused_before_it_reaches_the_model(

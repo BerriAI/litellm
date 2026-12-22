@@ -5336,8 +5336,8 @@ class ProxyLogging:
         """
 
         logging_obj: Final[object] = request_data.get("litellm_logging_obj")  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # legacy request data is narrowed to Logging below
-        token_maps_of(logging_obj).drop()
         if isinstance(logging_obj, Logging):
+            token_maps_of(logging_obj).drop()
             await logging_obj.stream_success_logged()
         if isinstance(logging_obj, Logging) and logging_obj.baseline_cache_context is not None:
             await logging_obj.invalidate_baseline_cache_estimate("failed_request", completed=True)

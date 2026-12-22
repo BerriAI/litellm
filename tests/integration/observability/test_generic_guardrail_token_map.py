@@ -31,7 +31,6 @@ REPLY_MODERATION: Final = "reply-moderation"
 MODEL: Final = "token-map-model"
 DOWN_MODEL: Final = "token-map-down"
 GUARDED_MODEL: Final = "token-map-guarded"
-ALWAYS_STREAMS_MODEL: Final = "token-map-always-streams"
 SLOW_READER: Final = "reads-a-slow-stream"
 ARGUMENTLESS_TOOLS: Final[list[JsonValue]] = [{"type": "function", "function": {"name": "list_contacts"}}]
 TOOLS: Final[list[JsonValue]] = [
@@ -265,7 +264,6 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                         _model(MODEL, provider.url),
                         _model(DOWN_MODEL, provider.url, model=f"openai/{DOWN_MODEL}"),
                         _model(GUARDED_MODEL, provider.url, guardrails=[TOKEN_MAP]),
-                        _model(ALWAYS_STREAMS_MODEL, provider.url, stream=True),
                     ],
                     "general_settings": {**config["general_settings"], "store_prompts_in_spend_logs": True},
                     "litellm_settings": {
@@ -465,8 +463,11 @@ def test_a_guardrail_attached_to_the_model_restores_the_reply_and_keeps_the_logs
     _assert_the_logs_keep_the_placeholders(rig, marker, EMAIL)
 
 
-def test_a_reply_that_streams_although_only_the_model_asks_for_it_is_restored(rig: Rig) -> None:
-    served: Final = _chat(rig, _marker(), f"Email {EMAIL}", [TOKEN_MAP_BLOCK_ONLY], model=ALWAYS_STREAMS_MODEL)
+def test_a_reply_that_streams_although_only_a_fallback_asks_for_it_is_restored(rig: Rig) -> None:
+    fallback: Final[JsonValue] = {"model": MODEL, "stream": True}
+    served: Final = _chat(
+        rig, _marker(), f"Email {EMAIL}", [TOKEN_MAP_BLOCK_ONLY], model=DOWN_MODEL, fallbacks=[fallback]
+    )
 
     assert served.status == 200 and served.raw.startswith("data: "), served.raw
     assert served.text == f"Writing to {EMAIL}."

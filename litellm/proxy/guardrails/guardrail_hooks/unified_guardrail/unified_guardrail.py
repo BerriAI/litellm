@@ -29,7 +29,12 @@ from litellm.integrations.custom_guardrail import (
 )
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_or_create_metadata_bucket, loads_json_object
+from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
+    get_or_create_metadata_bucket,
+    loads_json_object,
+)
 from litellm.litellm_core_utils.guardrail_token_map import token_maps_of
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.safe_json_dumps import jsonable_or_str
@@ -189,15 +194,21 @@ def _with_tool_calls_of(held: ModelResponseStream, restored: object) -> ModelRes
 
 
 def _can_be_answered_with_an_unrewritable_call(data: Mapping[str, object]) -> bool:
-    tools: Final = data.get("tools")
-    custom: Final = isinstance(tools, list) and any(
-        (as_str_mapping(tool) or {}).get("type") == "custom" for tool in tools
-    )
+    tools: Final = as_object_list(data.get("tools")) or ()
+    custom: Final = any((as_str_mapping(tool) or {}).get("type") == "custom" for tool in tools)
     return custom or bool(data.get("functions") or data.get("function_call"))
 
 
-def _forget_reply(request_data: _RequestData) -> None:
-    """Take the reply a translation handler left on the request back off it, so failure callbacks never get it."""
+def _restores_reply(guardrail: CustomGuardrail, request_data: _RequestData) -> bool:
+    return token_maps_of(request_data.get("litellm_logging_obj")).parked(guardrail.guardrail_name) is not None
+
+
+def _forget_real_values(guardrail: CustomGuardrail, request_data: _RequestData) -> None:
+    """Once a restored reply is over, drop the token_map and the reply a translation handler left on the request,
+    so failure callbacks never get either."""
+    if not _restores_reply(guardrail, request_data):
+        return
+    token_maps_of(request_data.get("litellm_logging_obj")).drop(guardrail.guardrail_name)
     for key in ("response", "responses"):
         request_data.pop(key, None)
 
@@ -507,7 +518,7 @@ class UnifiedLLMGuardrails(CustomLogger):
 
     async def async_post_call_success_hook(
         self,
-        data: dict,
+        data: _RequestData,
         user_api_key_dict: UserAPIKeyAuth,
         response: object,
     ) -> object:
@@ -526,7 +537,9 @@ class UnifiedLLMGuardrails(CustomLogger):
         )
         from litellm.types.guardrails import GuardrailEventHooks
 
-        guardrail_to_apply: Final[CustomGuardrail] = data.pop("guardrail_to_apply", None)
+        guardrail_to_apply: Final = cast(  # cast-ok: ProxyLogging puts the guardrail it is running here
+            CustomGuardrail | None, data.pop("guardrail_to_apply", None)
+        )
 
         if guardrail_to_apply is None:
             return
@@ -580,12 +593,9 @@ class UnifiedLLMGuardrails(CustomLogger):
 
         endpoint_translation: Final = _as_endpoint_translation(mappings[CallTypes(call_type)]())
 
-        request: Final[_RequestData] = data
-        token_maps: Final = token_maps_of(request.get("litellm_logging_obj"))
-        restores_reply: Final = token_maps.parked(guardrail_to_apply.guardrail_name) is not None
         # The success log and the response cache hold the provider's response object, so the restored
         # reply is a copy and the placeholders stay in both.
-        served: Final = copy.deepcopy(response) if restores_reply else response
+        served: Final = copy.deepcopy(response) if _restores_reply(guardrail_to_apply, data) else response
         try:
             response = await endpoint_translation.process_output_response(
                 response=served,
@@ -603,9 +613,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                 e.original_response = response
             raise
         finally:
-            if restores_reply:
-                token_maps.drop(guardrail_to_apply.guardrail_name)
-                _forget_reply(request)
+            _forget_real_values(guardrail_to_apply, data)
         if not guardrail_to_apply.records_own_guardrail_information:
             add_guardrail_to_applied_guardrails_header(
                 request_data=data, guardrail_name=guardrail_to_apply.guardrail_name
@@ -954,8 +962,7 @@ class UnifiedLLMGuardrails(CustomLogger):
         saw_tool_calls = False
         saw_text_content = False
         tool_calls_released = False  # rebind-ok: set once a raw tool call reaches the client unscanned
-        token_maps: Final = token_maps_of(request_data.get("litellm_logging_obj"))
-        restores_reply: Final = token_maps.parked(guardrail_to_apply.guardrail_name) is not None
+        restores_reply: Final = _restores_reply(guardrail_to_apply, request_data)
         # With hold_tool_calls, the raw tool-call chunks wait here for the end-of-stream block inspection.
         held_tool_call_chunks: Final[list[ModelResponseStream]] = []  # mutable-ok: released or dropped at stream end
         end_of_stream_inspection_started = False  # rebind-ok: set once the end-of-stream inspection owns the verdict
@@ -1074,9 +1081,7 @@ class UnifiedLLMGuardrails(CustomLogger):
             )
             raise
         finally:
-            if restores_reply:
-                token_maps.drop(guardrail_to_apply.guardrail_name)
-                _forget_reply(request_data)
+            _forget_real_values(guardrail_to_apply, request_data)
 
     @staticmethod
     async def _scan_uninspected_tool_calls_after_disconnect(
@@ -1477,9 +1482,7 @@ class UnifiedLLMGuardrails(CustomLogger):
         # block_only path that it runs as its own iterator. It requires a route we
         # can resolve up front to an OpenAI-chat handler (the only supported v1
         # surface); anything else falls back to the block_only behavior below.
-        token_maps: Final = token_maps_of(typed_request_data.get("litellm_logging_obj"))
-        restores_reply: Final = token_maps.parked(guardrail_to_apply.guardrail_name) is not None
-        if streaming_transform_mode == "incremental_diff" or restores_reply:
+        if streaming_transform_mode == "incremental_diff" or _restores_reply(guardrail_to_apply, typed_request_data):
             transform_call_type: Final = self._resolve_transform_call_type(
                 user_api_key_dict=user_api_key_dict,
                 mappings=mappings,
