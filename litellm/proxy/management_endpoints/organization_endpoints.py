@@ -1566,7 +1566,10 @@ async def find_member_if_email(user_email: str, organization_id: str, prisma_cli
     users: Final = await _find_users_by_email(user_email, prisma_client)
     memberships: Final = (
         await _table(OrganizationMembershipRepository(prisma_client, use_writer=True)).find_many(
-            where={"organization_id": organization_id, "user_id": {"in": [user.user_id for user in users]}}
+            where={
+                "organization_id": organization_id,
+                "user_id": {"in": [user.user_id for user in users]},  # bounded-ok: accounts sharing one email
+            }
         )
         if users
         else ()
