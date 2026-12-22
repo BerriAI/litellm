@@ -14024,3 +14024,82 @@ def test_best_effort_and_drop_params_share_one_setting(monkeypatch: pytest.Monke
     assert litellm.drop_params is True
     monkeypatch.setattr(litellm, "drop_params", False)
     assert litellm.best_effort is False
+
+
+class _FailureListener(CustomLogger):
+    def __init__(self, deliver: Callable[[], None]) -> None:
+        super().__init__()
+        self._deliver: Final = deliver
+
+    async def async_log_failure_event(
+        self, kwargs: object, response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self._deliver()
+
+
+class _FailureListenerV2(CustomLoggerV2):
+    def __init__(self, deliver: Callable[[], None]) -> None:
+        self._deliver: Final = deliver
+
+    @on(Hook.attempt_ended)
+    async def ended(self, view: object, ctx: CallContext[object]) -> None:
+        self._deliver()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("per_request", [True, False])
+@pytest.mark.parametrize("kind", ["logger", "v2_logger", "function"])
+async def test_failure_callback_receives_a_failed_async_call_once(
+    kind: str, per_request: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deliveries: Final[list[str]] = []
+    delivered: Final = asyncio.Event()
+
+    def deliver() -> None:
+        deliveries.append(kind)
+        delivered.set()
+
+    async def failure_function(kwargs: object, response_obj: object, start_time: object, end_time: object) -> None:
+        deliver()
+
+    callback: Final = {
+        "logger": _FailureListener(deliver),
+        "v2_logger": _FailureListenerV2(deliver),
+        "function": failure_function,
+    }[kind]
+    for name in ("callbacks", "success_callback", "_async_success_callback", "_async_failure_callback"):
+        monkeypatch.setattr(litellm, name, [])
+    monkeypatch.setattr(litellm, "failure_callback", [] if per_request else [callback])
+
+    with pytest.raises(litellm.InternalServerError):
+        await litellm.acompletion(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": "hi"}],
+            mock_response=litellm.InternalServerError(message="down", llm_provider="openai", model="gpt-4o-mini"),
+            **({"failure_callback": [callback]} if per_request else {}),
+        )
+
+    await asyncio.wait_for(delivered.wait(), timeout=5)
+    assert deliveries == [kind]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("listener_type", [_FailureListener, _FailureListenerV2])
+async def test_a_logger_loaded_for_callbacks_and_failure_callback_hears_a_failure_once(
+    listener_type: type[_FailureListener] | type[_FailureListenerV2], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deliveries: Final[list[str]] = []
+    for name in ("success_callback", "_async_success_callback", "_async_failure_callback"):
+        monkeypatch.setattr(litellm, name, [])
+    monkeypatch.setattr(litellm, "callbacks", [listener_type(lambda: deliveries.append("callbacks"))])
+    monkeypatch.setattr(litellm, "failure_callback", [listener_type(lambda: deliveries.append("failure_callback"))])
+
+    with pytest.raises(litellm.InternalServerError):
+        await litellm.acompletion(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": "hi"}],
+            mock_response=litellm.InternalServerError(message="down", llm_provider="openai", model="gpt-4o-mini"),
+        )
+    await asyncio.sleep(0.05)
+
+    assert deliveries == ["callbacks"]

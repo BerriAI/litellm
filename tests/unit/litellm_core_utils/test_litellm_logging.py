@@ -19663,6 +19663,38 @@ async def test_a_v2_callback_in_litellm_callbacks_gets_attempt_ended_after_an_ac
     ]
 
 
+@pytest.mark.parametrize("lists", [("success_callback",), ("success_callback", "callbacks")])
+async def test_a_v2_callback_in_the_success_list_gets_attempt_ended_once_after_an_acompletion(
+    monkeypatch: pytest.MonkeyPatch, lists: tuple[str, ...]
+) -> None:
+    journal: Final[list[object]] = []
+    recorder: Final = _EndedRecorder(journal)
+    _plane_lists(monkeypatch)
+    for name in lists:
+        monkeypatch.setattr(litellm, name, [recorder])
+
+    _ = await litellm.acompletion(model="gpt-4o", messages=[{"role": "user", "content": "hi"}], mock_response="ok")
+    await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=30)
+    await asyncio.sleep(0.1)
+
+    assert journal == ["v2"]
+
+
+async def test_a_v2_callback_loaded_for_callbacks_and_success_callback_gets_attempt_ended_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    journal: Final[list[object]] = []
+    _plane_lists(monkeypatch)
+    monkeypatch.setattr(litellm, "callbacks", [_EndedRecorder(journal)])
+    monkeypatch.setattr(litellm, "success_callback", [_EndedRecorder(journal)])
+
+    _ = await litellm.acompletion(model="gpt-4o", messages=[{"role": "user", "content": "hi"}], mock_response="ok")
+    await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=30)
+    await asyncio.sleep(0.1)
+
+    assert journal == ["v2"]
+
+
 class _AttemptReader(CustomLoggerV2):
     def __init__(self) -> None:
         self.seen: list[tuple[CallFacts | None, object, object, object, object]] = []
@@ -20754,3 +20786,80 @@ def test_error_information_tolerates_non_string_keys_and_non_dict_mapping_body()
         original_exception=_MappingProxyBodyError()
     )
     assert fallback_info.get("provider_specific_fields") == {"innererror": {"code": "ContentFiltered"}}
+
+
+class _StreamSuccessListener(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.costs: Final[list[object]] = []
+        self.logged: Final = asyncio.Event()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.costs.append(kwargs.get("response_cost"))
+        self.logged.set()
+
+
+class _StreamSuccessListenerV2(CustomLoggerV2):
+    def __init__(self) -> None:
+        self.costs: Final[list[object]] = []
+        self.logged: Final = asyncio.Event()
+
+    @on(Hook.attempt_ended, reads={Field.standard_logging_payload_ref})
+    async def ended(self, view: object, ctx: CallContext[object]) -> None:
+        payload: Final = getattr(view, "standard_logging_payload_ref", None)
+        self.costs.append(None if payload is None else payload["response_cost"])
+        self.logged.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("per_request", [True, False])
+@pytest.mark.parametrize("listener_type", [_StreamSuccessListener, _StreamSuccessListenerV2])
+@pytest.mark.usefixtures("no_global_callbacks")
+async def test_custom_logger_in_success_callback_gets_one_event_for_an_async_stream(
+    listener_type: type[_StreamSuccessListener] | type[_StreamSuccessListenerV2],
+    per_request: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    listener: Final = listener_type()
+    monkeypatch.setattr(litellm, "success_callback", [] if per_request else [listener])
+
+    response: Final = await litellm.acompletion(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response="hello there",
+        stream=True,
+        **({"success_callback": [listener]} if per_request else {}),
+    )
+    async for _ in response:
+        pass
+
+    await asyncio.wait_for(listener.logged.wait(), timeout=5)
+    assert len(listener.costs) == 1
+    assert isinstance(listener.costs[0], float) and listener.costs[0] > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("listener_type", [_StreamSuccessListener, _StreamSuccessListenerV2])
+@pytest.mark.usefixtures("no_global_callbacks")
+async def test_a_logger_loaded_for_callbacks_and_success_callback_hears_an_async_stream_once(
+    listener_type: type[_StreamSuccessListener] | type[_StreamSuccessListenerV2], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from_callbacks: Final = listener_type()
+    from_success_callback: Final = listener_type()
+    monkeypatch.setattr(litellm, "callbacks", [from_callbacks])
+    monkeypatch.setattr(litellm, "success_callback", [from_success_callback])
+
+    response: Final = await litellm.acompletion(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response="hello there",
+        stream=True,
+    )
+    async for _ in response:
+        pass
+
+    await asyncio.wait_for(from_callbacks.logged.wait(), timeout=5)
+    await asyncio.sleep(0.05)
+    assert (len(from_callbacks.costs), len(from_success_callback.costs)) == (1, 0)
