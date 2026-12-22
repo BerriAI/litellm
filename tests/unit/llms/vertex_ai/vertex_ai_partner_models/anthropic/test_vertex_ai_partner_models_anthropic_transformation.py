@@ -178,6 +178,7 @@ async def test_vertex_anthropic_small_cached_prompt_fills_the_routing_prefix(
     ]
 
     assert first[:16_384] == second[:16_384]
+    assert first.startswith(b" ") and first.lstrip(b" ").startswith(b'{"tools"')
     assert tuple(json.loads(first))[:3] == ("tools", "system", "messages")
     assert json.loads(first)["system"][0]["text"] == "Très bref."
     assert json.loads(second)["messages"] == [{"role": "user", "content": [{"type": "text", "text": "Turn 2"}]}]

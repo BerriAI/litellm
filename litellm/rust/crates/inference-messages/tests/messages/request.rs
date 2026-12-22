@@ -1752,6 +1752,7 @@ async fn small_cached_vertex_prompts_fill_the_routing_prefix(
     let second = sent_to_vertex(second_call, VertexShaping::default(), caching_turn(2)).await;
 
     assert_eq!(first[..16_384], second[..16_384]);
+    assert!(first.starts_with(b" ") && first.trim_ascii_start().starts_with(br#"{"tools""#));
     assert!(second[16_384..].starts_with(br#","messages":[{"role":"user","content":"Turn 2"}]"#));
     let body: Value = serde_json::from_slice(&second).expect("padded body is json");
     assert_eq!(body["system"], caching_turn(2)["system"]);

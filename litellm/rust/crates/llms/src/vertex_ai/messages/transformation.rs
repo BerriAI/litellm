@@ -501,18 +501,15 @@ fn lead_with_prompt_cache_prefix(body: Value) -> Value {
     }
 }
 
-/// Pads `tools` and `system` with whitespace up to `min_bytes`. According to Google's Vertex AI
-/// support, Vertex picks the serving region from a hash of the first 16,384 body bytes, and each
-/// region has its own prompt cache. Without padding, each new message of a small prompt changes
-/// that hash.
+/// Puts whitespace in front of the body until `tools` and `system` end at `min_bytes`. According to
+/// Google's Vertex AI support, Vertex picks the serving region from a hash of the first 16,384 body
+/// bytes, and each region has its own prompt cache. Without padding, each new message of a small
+/// prompt changes that hash.
 fn with_padded_static_prefix(body: &Value, min_bytes: usize) -> serde_json::Result<Vec<u8>> {
     let serialized = raw_json::to_vec(body)?;
-    let static_fields: BTreeMap<&str, &Value> = body
-        .as_object()
+    let static_fields: BTreeMap<&str, &Value> = FIELDS_STATIC_ACROSS_TURNS
         .into_iter()
-        .flatten()
-        .map(|(field, value)| (field.as_str(), value))
-        .take_while(|(field, _)| FIELDS_STATIC_ACROSS_TURNS.contains(field))
+        .filter_map(|field| Some((field, body.get(field)?)))
         .collect();
     let static_end = raw_json::to_vec(&static_fields)?.len() - 1;
     if static_fields.is_empty()
@@ -521,8 +518,7 @@ fn with_padded_static_prefix(body: &Value, min_bytes: usize) -> serde_json::Resu
     {
         return Ok(serialized);
     }
-    let (static_prefix, rest) = serialized.split_at(static_end);
-    Ok([static_prefix, &b" ".repeat(min_bytes - static_end), rest].concat())
+    Ok([b" ".repeat(min_bytes - static_end), serialized].concat())
 }
 
 fn contains(bytes: &[u8], needle: &[u8]) -> bool {

@@ -203,7 +203,7 @@ pub trait MessagesDialect {
     fn wire_body(&self, body: Value) -> Value {
         body
     }
-    /// The bytes of `body`, for a host where the whitespace between fields matters.
+    /// The bytes of `body`, for a host where whitespace around the JSON matters.
     fn wire_bytes(
         &self,
         body: &Value,

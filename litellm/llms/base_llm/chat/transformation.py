@@ -409,7 +409,7 @@ class BaseConfig(ABC):
         """
         OPTIONAL
 
-        The exact body to send, for providers where whitespace between fields matters. None sends `request_data` as usual
+        The exact body to send, for providers where whitespace around the JSON matters. None sends `request_data` as usual
         """
         return None
 
