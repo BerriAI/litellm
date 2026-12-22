@@ -118,13 +118,39 @@ async def test_prompt_check_scans_text_of_responses_input_items(
                 {"role": "user", "content": [{"type": "input_text", "text": "first part"}]},
                 {"role": "user", "content": "second part"},
                 "third part",
+                {"role": "user", "text": "item text", "content": "item content"},
+                {"role": "assistant", "content": [{"type": "refusal", "refusal": "refusal text"}]},
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "reasoning summary"}]},
+                {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": '{"q": "call arguments"}'},
+                {"type": "custom_tool_call", "call_id": "call_2", "name": "shell", "input": "custom tool input"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "function output"},
+                {
+                    "type": "computer_call_output",
+                    "call_id": "call_3",
+                    "output": [{"type": "input_text", "text": "computer output"}],
+                },
+                {"type": "tool_result", "tool_use_id": "call_4", "content": "tool result"},
+                {"role": "user", "content": [{"type": "input_image", "image_url": "https://example.com/cat.png"}]},
             ]
         },
         user_api_key_dict=UserAPIKeyAuth(),
         call_type="responses",
     )
 
-    assert json.loads(route.calls.last.request.content)["input"] == "first part\nsecond part\nthird part"
+    assert json.loads(route.calls.last.request.content)["input"].split("\n") == [
+        "first part",
+        "second part",
+        "third part",
+        "item text",
+        "item content",
+        "refusal text",
+        "reasoning summary",
+        '{"q": "call arguments"}',
+        "custom tool input",
+        "function output",
+        "computer output",
+        "tool result",
+    ]
 
 
 @pytest.mark.asyncio

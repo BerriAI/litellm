@@ -11,7 +11,7 @@ import sys
 sys.path.insert(0, os.path.abspath("../.."))  # Adds the parent directory to the system path
 import json
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Final, Literal
 
 import httpx
@@ -32,8 +32,8 @@ from litellm.llms.custom_httpx.http_handler import (
     httpxSpecialProvider,
 )
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.guardrails._content_utils import iter_message_text
 from litellm.proxy.guardrails.guardrail_helpers import should_proceed_based_on_metadata
+from litellm.responses.litellm_completion_transformation.compaction_items import compaction_summary
 from litellm.secret_managers.main import get_secret
 from litellm.types.guardrails import (
     GuardrailEventHooks,
@@ -46,6 +46,26 @@ from litellm.types.guardrails import (
 GUARDRAIL_NAME: Final = "lakera_prompt_injection"
 _DECODED_JSON: Final = TypeAdapter(object)
 THRESHOLD_CATEGORIES: Final[tuple[Literal["jailbreak", "prompt_injection"], ...]] = ("jailbreak", "prompt_injection")
+
+
+_INPUT_TEXT_FIELDS: Final = ("text", "content", "output", "arguments", "input", "summary", "refusal")
+
+
+def _iter_input_text(value: object) -> Iterator[str]:
+    if isinstance(value, str):
+        if value:
+            yield value
+        return
+    for item in object_items(value):
+        yield from _iter_input_text(item)
+    fields: Final = object_mapping(value)
+    if fields is None:
+        return
+    summary: Final = compaction_summary(fields)
+    if summary:
+        yield summary
+    for field in _INPUT_TEXT_FIELDS:
+        yield from _iter_input_text(fields.get(field))
 
 
 def _category_score(scores: Mapping[str, object], category: str) -> float | None:
@@ -248,7 +268,7 @@ class lakeraAI_Moderation(CustomGuardrail):
                 }
             )
         elif "input" in data and isinstance(data["input"], list):
-            text = "\n".join(iter_message_text({"input": data["input"]}))
+            text = "\n".join(_iter_input_text(data.get("input")))
             if not text:
                 verbose_proxy_logger.debug("Skipping lakera prompt injection, no text found in input")
                 return
