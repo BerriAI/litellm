@@ -31,6 +31,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     blank_request_credentials_over_configured,
     clientside_credential_keys,
     get_dynamic_litellm_params,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
+    is_blank_credential,
     is_clientside_credential,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     uses_claude_subscription,
 )
@@ -762,9 +763,10 @@ def forwarded_caller_authorization(kwargs: Mapping[str, object], deployment_para
 
 def serves_caller_credentials(kwargs: Mapping[str, object], deployment: Mapping[str, object]) -> bool:
     """Whether the attempt authenticates with what its caller sent: a client-side credential field that carries a
-    value (``api_key: null`` leaves the deployment's own auth in use), or a forwarded ``Authorization``."""
+    value (a null, empty or whitespace ``api_key`` leaves the deployment's own auth in use), or a forwarded
+    ``Authorization``."""
     return (
-        any(kwargs.get(key) is not None for key in clientside_credential_keys)
+        any(not is_blank_credential(kwargs.get(key)) for key in clientside_credential_keys)
         or forwarded_caller_authorization(kwargs, as_dict(deployment.get("litellm_params"))) is not None
     )
 

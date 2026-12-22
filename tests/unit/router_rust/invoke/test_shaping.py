@@ -22,7 +22,7 @@ def _deployment(**litellm_params: object) -> Mapping[str, object]:  # kwargs-ok:
 
 
 @pytest.mark.parametrize("blank", [None, "", "   "])
-@pytest.mark.parametrize("key", ["api_key", "api_base", "base_url"])
+@pytest.mark.parametrize("key", ["api_key", "api_base", "base_url", "organization"])
 @pytest.mark.asyncio
 async def test_a_blank_request_credential_keeps_the_deployments_own(key: str, blank: str | None) -> None:
     host: Final = ScriptedHost()
@@ -59,6 +59,24 @@ async def test_a_blank_request_api_key_keeps_the_named_credentials_key(
     core: Final = rust_core(host, model_list=[_deployment(litellm_credential_name="stored")], num_retries=0)
 
     await complete(core, api_key=blank)
+
+    (call,) = host.calls_to("acompletion")
+    assert with_named_credential(call.kwargs)["api_key"] == _CONFIGURED
+
+
+@pytest.mark.parametrize("blank", [None, "", "   "])
+@pytest.mark.asyncio
+async def test_a_blank_request_credential_name_keeps_the_deployments_credential(
+    monkeypatch: pytest.MonkeyPatch, blank: str | None
+) -> None:
+    stored: Final = CredentialItem(
+        credential_name="stored", credential_values={"api_key": _CONFIGURED}, credential_info={}
+    )
+    monkeypatch.setattr(litellm, "credential_list", [stored])
+    host: Final = ScriptedHost()
+    core: Final = rust_core(host, model_list=[_deployment(litellm_credential_name="stored")], num_retries=0)
+
+    await complete(core, litellm_credential_name=blank)
 
     (call,) = host.calls_to("acompletion")
     assert with_named_credential(call.kwargs)["api_key"] == _CONFIGURED

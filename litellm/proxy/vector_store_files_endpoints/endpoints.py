@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, Request, Response
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.litellm_core_utils.clientside_credential_handler import is_blank_credential
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.llms.base_llm.managed_resources.utils import (
     extract_target_model_names_from_unified_id,
@@ -518,7 +519,7 @@ async def _update_request_data_with_model_routing_hint(
     llm_router: Optional["Router"] = None,
     user_api_key_dict: UserAPIKeyAuth | None = None,
 ) -> dict[str, object]:
-    if data.get("api_key") is not None or data.get("api_base") is not None:
+    if not is_blank_credential(data.get("api_key")) or not is_blank_credential(data.get("api_base")):
         return data
 
     user_controlled_model_hint: Final = request.query_params.get("model") or request.headers.get("x-litellm-model")
