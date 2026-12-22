@@ -9,6 +9,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from litellm.models.budget import LiteLLM_BudgetTable
 from tests.unit.proxy.management_endpoints.jwt_key_mapping_doubles import (
     CascadingJWTMappingTable,
     JWTMappingRow,
@@ -808,6 +809,13 @@ class _FakeTxContext:
         return False
 
 
+def _put_budget_on(db: AsyncMock, tx: MagicMock, shared_budget: LiteLLM_BudgetTable | None) -> None:
+    tx.query_raw = AsyncMock(return_value=[])
+    db.litellm_budgettable.count = AsyncMock(return_value=1 if shared_budget is None else 0)
+    db.litellm_budgettable.find_unique = AsyncMock(return_value=shared_budget)
+    db.litellm_budgettable.create = AsyncMock(return_value=SimpleNamespace(budget_id="own-budget"))
+
+
 async def _run_update_organization_v2(
     monkeypatch,
     *,
@@ -816,6 +824,7 @@ async def _run_update_organization_v2(
     existing_metadata,
     existing_object_permission_id=None,
     existing_object_permission_row=None,
+    shared_budget: LiteLLM_BudgetTable | None = None,
 ):
     from litellm.proxy._types import (
         LitellmUserRoles,
@@ -845,6 +854,7 @@ async def _run_update_organization_v2(
     mock_prisma_client.db.litellm_objectpermissiontable.upsert = AsyncMock()
 
     tx = MagicMock()
+    _put_budget_on(mock_prisma_client.db, tx, shared_budget)
     tx.litellm_organizationtable = mock_prisma_client.db.litellm_organizationtable
     tx.litellm_budgettable = mock_prisma_client.db.litellm_budgettable
     tx.litellm_objectpermissiontable.upsert = AsyncMock()
@@ -1164,7 +1174,11 @@ async def test_v2_serializes_model_max_budget_on_budget_write(monkeypatch):
 
 
 async def _run_legacy_update_organization(
-    monkeypatch: pytest.MonkeyPatch, *, body: dict[str, object], existing_budget_id: str
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    body: dict[str, object],
+    existing_budget_id: str,
+    shared_budget: LiteLLM_BudgetTable | None = None,
 ) -> AsyncMock:
     from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
     from litellm.proxy.management_endpoints import organization_endpoints
@@ -1180,6 +1194,11 @@ async def _run_legacy_update_organization(
     mock_prisma_client.db.litellm_organizationtable.find_unique = AsyncMock(return_value=existing_org)
     mock_prisma_client.db.litellm_organizationtable.update = AsyncMock(return_value=MagicMock())
     mock_prisma_client.db.litellm_budgettable.update = AsyncMock()
+
+    tx = MagicMock()
+    _put_budget_on(mock_prisma_client.db, tx, shared_budget)
+    tx.litellm_budgettable = mock_prisma_client.db.litellm_budgettable
+    mock_prisma_client.tx = MagicMock(return_value=_FakeTxContext(tx))
 
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
     monkeypatch.setattr(organization_endpoints, "verify_org_access", AsyncMock())
@@ -1229,6 +1248,36 @@ async def test_legacy_update_clears_tpm_limit_when_sent_null(monkeypatch, body):
     assert budget_write.kwargs["data"]["tpm_limit"] is None
     assert "rpm_limit" not in budget_write.kwargs["data"]
     assert "tpm_limit" not in prisma.db.litellm_organizationtable.update.await_args.kwargs["data"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["legacy", "v2"])
+async def test_update_gives_the_organization_its_own_copy_of_a_budget_others_share(monkeypatch, route):
+    shared: Final = LiteLLM_BudgetTable(budget_id="tier", max_budget=50, rpm_limit=7)
+    prisma = (
+        await _run_legacy_update_organization(
+            monkeypatch,
+            body={"organization_id": "org-1", "max_budget": 100},
+            existing_budget_id="tier",
+            shared_budget=shared,
+        )
+        if route == "legacy"
+        else await _run_update_organization_v2(
+            monkeypatch,
+            body={"max_budget": 100},
+            existing_budget_id="tier",
+            existing_metadata={},
+            shared_budget=shared,
+        )
+    )
+
+    copy = prisma.db.litellm_budgettable.create.await_args.kwargs["data"]
+    assert (copy["max_budget"], copy["rpm_limit"]) == (50, 7)
+    assert "budget_id" not in copy
+    assert len(copy["organization"]["connect"]) == 1
+    writes = [call.kwargs for call in prisma.db.litellm_budgettable.update.await_args_list]
+    assert [write["where"]["budget_id"] for write in writes] == ["own-budget"]
+    assert writes[0]["data"]["max_budget"] == 100
 
 
 @pytest.mark.asyncio

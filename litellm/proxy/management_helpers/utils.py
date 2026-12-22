@@ -6,7 +6,7 @@ from collections.abc import Set as AbstractSet
 from datetime import datetime
 from functools import wraps
 from types import MappingProxyType
-from typing import Final, NoReturn, ParamSpec, Protocol, TypeVar
+from typing import TYPE_CHECKING, Final, NoReturn, ParamSpec, Protocol, TypeVar
 
 from fastapi import HTTPException, Request, Response
 from pydantic import BaseModel, TypeAdapter
@@ -61,6 +61,9 @@ from litellm.proxy.utils import PrismaClient, jsonify_object
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.team_membership_repository import TeamMembershipRepository
 from litellm.repositories.user_repository import UserRepository
+
+if TYPE_CHECKING:
+    from litellm.proxy.management_helpers.shared_budgets import BudgetHolder
 
 _BUDGET_DATA_MAPPING: Final = TypeAdapter(Mapping[str, object])
 
@@ -337,13 +340,15 @@ async def handle_budget_for_entity(
     prisma_client: PrismaClient,
     litellm_proxy_admin_name: str,
     cleared_budget_fields: AbstractSet[str] = frozenset(),
+    holder: "BudgetHolder | None" = None,
 ) -> str | None:
     """
     Common helper to handle budget creation/updates for entities (organizations, tags, etc).
 
     This function:
     1. Creates a new budget if budget_id is None but budget fields are provided
-    2. Updates an existing budget if budget fields are provided and budget_id exists
+    2. Updates an existing budget if budget fields are provided and budget_id exists. When ``holder`` is given
+       and other entities use that budget too, the holder gets its own copy and the shared row stays as it is
     3. Returns the budget_id to use (existing or newly created)
 
     Args:
@@ -358,6 +363,7 @@ async def handle_budget_for_entity(
     """
     from litellm.proxy.management_endpoints.budget_management_endpoints import (
         update_budget,
+        update_held_budget,
     )
 
     # Get all budget field names
@@ -409,6 +415,13 @@ async def handle_budget_for_entity(
 
     # Case 2: Updating existing entity - has existing budget_id
     else:
+        if _budget_data and holder is not None:
+            return await update_held_budget(
+                budget_obj=BudgetNewRequest.model_validate(dict(_budget_data)),
+                budget_id=data_budget_id or existing_budget_id,
+                holder=holder,
+                user_api_key_dict=user_api_key_dict,
+            )
         # If budget fields are provided, update the existing budget
         if _budget_data:
             await update_budget(

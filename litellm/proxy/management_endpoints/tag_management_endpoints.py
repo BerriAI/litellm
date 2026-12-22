@@ -37,6 +37,7 @@ from litellm.proxy.management_endpoints.common_daily_activity import (
     get_daily_activity,
 )
 from litellm.proxy.management_endpoints.common_utils import validate_budget_duration, validate_finite_spend
+from litellm.proxy.management_helpers.shared_budgets import tag_budget_holder
 from litellm.proxy.management_helpers.utils import handle_budget_for_entity
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import (
@@ -528,6 +529,7 @@ async def update_tag(
             prisma_client=prisma_client,
             litellm_proxy_admin_name=litellm_proxy_admin_name,
             cleared_budget_fields=frozenset(field for field in tag.model_fields_set if getattr(tag, field) is None),
+            holder=tag_budget_holder(tag.name, existing_tag.budget_id),
         )
 
         models: Final = (tag.models or []) if "models" in tag.model_fields_set else (existing_tag.models or [])

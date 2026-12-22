@@ -3,7 +3,7 @@ Test access group management endpoints
 """
 
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import AbstractAsyncContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from types import SimpleNamespace
@@ -605,6 +605,9 @@ class _FakeBudgetTable:
     async def find_unique(self, where: Mapping[str, str]) -> _FakeBudgetRow | None:
         return self.rows.get(where["budget_id"])
 
+    async def count(self, where: Mapping[str, object]) -> int:
+        return int(where["budget_id"] in self.rows)
+
     async def create(self, data, include=None):
         self._sequence += 1
         budget_id = str(data.get("budget_id") or f"budget-{self._sequence}")
@@ -838,6 +841,11 @@ class _FakePrismaClient:
             tx=lambda timeout=None: _FakeModelTableTx(journal, self.model_table),
         )
         self.writer_db = self.db
+
+    def tx(self) -> AbstractAsyncContextManager[SimpleNamespace]:
+        return nullcontext(
+            SimpleNamespace(litellm_budgettable=self.budget_table, query_raw=AsyncMock(return_value=[]))
+        )
 
     def jsonify_object(self, data):
         return dict(data)

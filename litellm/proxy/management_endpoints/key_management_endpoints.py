@@ -207,6 +207,7 @@ from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: 
     validate_key_search_tools_against_team,
     validate_key_vector_stores_against_team,
 )
+from litellm.proxy.management_helpers.shared_budgets import budget_id_to_edit, key_budget_holder
 from litellm.proxy.management_helpers.team_member_permission_checks import (
     TeamMemberPermissionChecks,
 )
@@ -3280,9 +3281,16 @@ async def _update_key_soft_budget(
     existing_budget_id: Final = existing_key_row.budget_id
     if existing_budget_id is not None:
         budget_update: Final[_BudgetRowSoftBudgetUpdate] = {"soft_budget": soft_budget, "updated_by": changed_by}
-        budget_where: Final[_BudgetRowWhere] = {"budget_id": existing_budget_id}
+        own_budget_id: Final = await budget_id_to_edit(
+            db,
+            key_budget_holder(existing_key_row.token or "", existing_budget_id),
+            existing_budget_id,
+            changes={"soft_budget": soft_budget},
+            actor=changed_by,
+        )
+        budget_where: Final[_BudgetRowWhere] = {"budget_id": own_budget_id}
         await db.litellm_budgettable.update(where=budget_where, data=budget_update)
-        return existing_budget_id
+        return own_budget_id
     if soft_budget is None:
         return None
     budget_create: Final[_BudgetRowSoftBudgetCreate] = {
@@ -3308,7 +3316,7 @@ async def _apply_soft_budget_update(
         soft_budget=data.soft_budget,
         changed_by=changed_by,
     )
-    if updated_budget_id is not None and existing_key_row.budget_id is None:
+    if updated_budget_id != existing_key_row.budget_id:
         return MappingProxyType({**remaining, "budget_id": updated_budget_id})
     return remaining
 
@@ -3510,7 +3518,7 @@ async def _key_row_after_soft_budget_write(
     )
     return {
         **{field: value for field, value in data.items() if field != "soft_budget"},
-        **({"budget_id": budget_id} if budget_id is not None and existing_key_row.budget_id is None else {}),
+        **({"budget_id": budget_id} if budget_id != existing_key_row.budget_id else {}),
     }
 
 

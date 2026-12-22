@@ -21286,6 +21286,8 @@ async def test_regenerate_key_writes_soft_budget_to_the_budget_row_not_the_key_r
     tx.litellm_verificationtoken.update = AsyncMock(return_value={"token": "new-hashed-token"})
     tx.litellm_budgettable.create = AsyncMock(return_value=SimpleNamespace(budget_id="new-budget"))
     tx.litellm_budgettable.update = AsyncMock()
+    tx.litellm_budgettable.count = AsyncMock(return_value=1)
+    tx.query_raw = AsyncMock(return_value=[])
 
     with _patch_regenerate_side_effects():
         response: Final = await _execute_virtual_key_regeneration(
@@ -22783,6 +22785,8 @@ async def test_update_key_soft_budget_updates_existing_budget_row():
     mock_db = MagicMock()
     mock_db.litellm_budgettable.update = AsyncMock()
     mock_db.litellm_budgettable.create = AsyncMock()
+    mock_db.litellm_budgettable.count = AsyncMock(return_value=1)
+    mock_db.query_raw = AsyncMock(return_value=[])
 
     result = await _update_key_soft_budget(
         db=mock_db,
@@ -22808,6 +22812,8 @@ async def test_update_key_soft_budget_clears_existing_budget_row():
     mock_db = MagicMock()
     mock_db.litellm_budgettable.update = AsyncMock()
     mock_db.litellm_budgettable.create = AsyncMock()
+    mock_db.litellm_budgettable.count = AsyncMock(return_value=1)
+    mock_db.query_raw = AsyncMock(return_value=[])
 
     result = await _update_key_soft_budget(
         db=mock_db,
@@ -22934,6 +22940,8 @@ async def test_apply_soft_budget_update_keeps_existing_budget_id_out_of_token_up
     mock_db = MagicMock()
     mock_db.litellm_budgettable.update = AsyncMock()
     mock_db.litellm_budgettable.create = AsyncMock()
+    mock_db.litellm_budgettable.count = AsyncMock(return_value=1)
+    mock_db.query_raw = AsyncMock(return_value=[])
 
     result = await _apply_soft_budget_update(
         data=UpdateKeyRequest(key="sk-test", soft_budget=40.0),

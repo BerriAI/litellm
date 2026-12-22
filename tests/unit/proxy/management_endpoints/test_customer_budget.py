@@ -10,6 +10,9 @@ Tests customer update functionality related to budget management:
 """
 
 
+from contextlib import nullcontext
+from types import SimpleNamespace
+
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -343,6 +346,42 @@ async def test_update_customer_with_budget_id_and_creation_fields(
     # The update data should contain budget_id from the created budget, not the original budget_id
     update_data = call_args[1]["data"]
     assert update_data["budget_id"] == "new-budget-combo"  # From created budget
+
+
+@pytest.mark.asyncio
+async def test_update_customer_budget_leaves_the_tier_other_customers_share_unchanged(monkeypatch):
+    tier = LiteLLM_BudgetTable(budget_id="free-tier", max_budget=0.03, rpm_limit=7)
+    customer = LiteLLM_EndUserTable(
+        user_id="customer-a", blocked=False, budget_id="free-tier", litellm_budget_table=tier
+    )
+    budgets = SimpleNamespace(
+        count=AsyncMock(return_value=0),
+        find_unique=AsyncMock(return_value=tier),
+        create=AsyncMock(return_value=SimpleNamespace(budget_id="own-budget")),
+        update=AsyncMock(),
+    )
+    customers = SimpleNamespace(
+        find_first=AsyncMock(return_value=customer),
+        update=AsyncMock(return_value=customer.model_copy(update={"litellm_budget_table": None})),
+    )
+    db = SimpleNamespace(
+        litellm_budgettable=budgets,
+        litellm_endusertable=customers,
+        query_raw=AsyncMock(return_value=[{"budget_id": "free-tier"}]),
+    )
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=db, writer_db=db, tx=lambda: nullcontext(db))
+    )
+
+    await update_end_user(
+        UpdateCustomerRequest(user_id="customer-a", max_budget=100), UserAPIKeyAuth(user_id="admin")
+    )
+
+    copied = budgets.create.await_args.kwargs["data"]
+    assert (copied["max_budget"], copied["rpm_limit"]) == (0.03, 7)
+    assert copied["end_users"] == {"connect": [{"user_id": "customer-a"}]}
+    budgets.update.assert_awaited_once_with(where={"budget_id": "own-budget"}, data={"max_budget": 100.0})
+    assert customers.update.await_args.kwargs["data"]["budget_id"] == "own-budget"
 
 
 @pytest.mark.parametrize("budget_duration", ["12mo", "1mo", "30d", "7d", "1d"])

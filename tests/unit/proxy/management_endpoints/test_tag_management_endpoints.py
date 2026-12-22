@@ -2,7 +2,7 @@ import asyncio
 import inspect
 import json
 from collections.abc import AsyncIterator, Mapping, Sequence
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from datetime import datetime
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, cast
@@ -691,19 +691,16 @@ async def test_update_tag_clears_or_sets_only_provided_budget_fields(
     find_models: Final = AsyncMock(return_value=[])
     update_tag_row: Final = AsyncMock(return_value=updated_tag)
     update_budget: Final = AsyncMock()
-    mock_prisma: Final = cast(
-        PrismaClient,
-        SimpleNamespace(
-            db=SimpleNamespace(
-                litellm_tagtable=SimpleNamespace(find_unique=find_tag, update=update_tag_row),
-                litellm_proxymodeltable=SimpleNamespace(find_many=find_models),
-                litellm_budgettable=SimpleNamespace(update=update_budget),
-                litellm_customermembertable=SimpleNamespace(find_many=AsyncMock(return_value=[])),
-                litellm_customerteamtable=SimpleNamespace(find_many=AsyncMock(return_value=[])),
-                litellm_customerorganizationtable=SimpleNamespace(find_many=AsyncMock(return_value=[])),
-            )
-        ),
+    db: Final = SimpleNamespace(
+        litellm_tagtable=SimpleNamespace(find_unique=find_tag, update=update_tag_row),
+        litellm_proxymodeltable=SimpleNamespace(find_many=find_models),
+        litellm_budgettable=SimpleNamespace(update=update_budget, count=AsyncMock(return_value=1)),
+        litellm_customermembertable=SimpleNamespace(find_many=AsyncMock(return_value=[])),
+        litellm_customerteamtable=SimpleNamespace(find_many=AsyncMock(return_value=[])),
+        litellm_customerorganizationtable=SimpleNamespace(find_many=AsyncMock(return_value=[])),
+        query_raw=AsyncMock(return_value=[]),
     )
+    mock_prisma: Final = cast(PrismaClient, SimpleNamespace(db=db, tx=lambda: nullcontext(db)))
 
     with (
         patch(  # test-quality-ok: endpoint resolves the fake database through proxy_server
@@ -764,6 +761,7 @@ async def test_update_tag_explicit_null_clears_budget_duration():
     mock_db.litellm_customerteamtable.find_many = AsyncMock(return_value=[])
     mock_db.litellm_customerorganizationtable.find_many = AsyncMock(return_value=[])
     mock_db.query_raw = AsyncMock(return_value=[{"budget_limits": None}])
+    mock_db.litellm_budgettable.count = AsyncMock(return_value=1)
 
     @asynccontextmanager
     async def transaction() -> AsyncIterator[Mock]:

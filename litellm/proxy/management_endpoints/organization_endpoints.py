@@ -51,6 +51,7 @@ from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.management_endpoints.budget_management_endpoints import (
     new_budget,
     update_budget,
+    update_held_budget,
 )
 from litellm.proxy.management_endpoints.common_daily_activity import get_daily_activity, unless_database_fails
 from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # legacy module exports
@@ -68,6 +69,11 @@ from litellm.proxy.management_helpers.object_permission_utils import (
     reject_clearing_app_grants,
 )
 from litellm.proxy.management_helpers.ptu_share_guard import raise_if_teams_hold_ptu_shares
+from litellm.proxy.management_helpers.shared_budgets import (
+    SharedBudgetTx,
+    budget_id_to_edit,
+    organization_budget_holder,
+)
 from litellm.proxy.management_helpers.utils import (
     get_new_internal_user_defaults,
     management_endpoint_wrapper,
@@ -210,12 +216,6 @@ class _ObjectPermissionTxClient(Protocol):
     ) -> "PrismaObjectPermissionTable": ...
 
 
-class _BudgetTxClient(Protocol):
-    async def update(
-        self, *, where: Mapping[str, object], data: Mapping[str, object]
-    ) -> "PrismaBudgetTable | None": ...
-
-
 class _OrganizationTxClient(Protocol):
     async def update(
         self,
@@ -226,12 +226,9 @@ class _OrganizationTxClient(Protocol):
     ) -> "PrismaOrganizationTable | None": ...
 
 
-class _TransactionTables(Protocol):
+class _TransactionTables(SharedBudgetTx, Protocol):
     @property
     def litellm_objectpermissiontable(self) -> "_ObjectPermissionTxClient": ...
-
-    @property
-    def litellm_budgettable(self) -> "_BudgetTxClient": ...
 
     @property
     def litellm_organizationtable(self) -> "_OrganizationTxClient": ...
@@ -868,16 +865,21 @@ async def update_organization(
     }
 
     target_budget_id: Final = reassigned_budget_id or existing_organization_row.budget_id
-    if budget_fields and target_budget_id:
-        await update_budget(
-            budget_obj=BudgetNewRequest.model_validate({"budget_id": target_budget_id, **budget_fields}),
+    own_budget_id: Final = (
+        await update_held_budget(
+            budget_obj=BudgetNewRequest.model_validate(budget_fields),
+            budget_id=target_budget_id,
+            holder=organization_budget_holder(data.organization_id, existing_organization_row.budget_id),
             user_api_key_dict=user_api_key_dict,
         )
+        if budget_fields and target_budget_id
+        else target_budget_id
+    )
 
     for field in LiteLLM_BudgetTable.model_fields:
         updated_organization_row.pop(field, None)
-    if reassigned_budget_id is not None:
-        updated_organization_row["budget_id"] = reassigned_budget_id
+    if own_budget_id != existing_organization_row.budget_id:
+        updated_organization_row["budget_id"] = own_budget_id
 
     response: Final = await _table(OrganizationRepository(prisma_client)).update(
         where={"organization_id": data.organization_id},
@@ -1080,10 +1082,14 @@ async def update_organization_v2(
             budget_write_data: Final = _STR_OBJECT_DICT_ADAPTER.validate_python(
                 prisma_client.jsonify_object(dict(build_budget_write_data(budget_updates, user_api_key_dict.user_id)))
             )
-            await tx.litellm_budgettable.update(
-                where={"budget_id": existing_organization_row.budget_id},
-                data=budget_write_data,
+            own_budget_id: Final = await budget_id_to_edit(
+                tx,
+                organization_budget_holder(organization_id, existing_organization_row.budget_id),
+                existing_organization_row.budget_id,
+                changes=budget_updates,
+                actor=user_api_key_dict.user_id,
             )
+            await tx.litellm_budgettable.update(where={"budget_id": own_budget_id}, data=budget_write_data)
         response: Final = await tx.litellm_organizationtable.update(
             where={"organization_id": organization_id},
             data=organization_write_data,
