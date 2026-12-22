@@ -1,3 +1,5 @@
+import json
+
 import httpx
 from typing import Final
 from unittest.mock import patch, PropertyMock
@@ -1729,3 +1731,39 @@ def test_sap_embedding_fetches_a_new_token_after_the_embedding_call_rejects_the_
 
     assert len(response.data) == 1
     assert aicore.token.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("extra_params", "expected_params"),
+    [
+        ({"dimensions": 256}, {"dimensions": 256}),
+        ({"dimensions": 256, "parameters": {"truncate": "END"}}, {"dimensions": 256, "truncate": "END"}),
+        ({}, {}),
+    ],
+)
+async def test_sap_embedding_sends_the_requested_dimensions(
+    respx_mock,
+    monkeypatch,
+    sap_api_response,
+    fake_token_creator,
+    fake_deployment_url,
+    extra_params,
+    expected_params,
+):
+    import litellm
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route = respx_mock.post(f"{fake_deployment_url}/v2/embeddings")
+    route.respond(json=sap_api_response)
+    with (
+        patch(
+            "litellm.llms.sap.embed.transformation.GenAIHubEmbeddingConfig.deployment_url",
+            new_callable=PropertyMock,
+            return_value=fake_deployment_url,
+        ),
+        patch("litellm.llms.sap.embed.transformation.get_token_creator", return_value=fake_token_creator),
+    ):
+        await litellm.aembedding(model="sap/text-embedding-3-large", input=["Hi"], **extra_params)
+
+    sent = json.loads(route.calls.last.request.content)
+    assert sent["config"]["modules"]["embeddings"]["model"]["params"] == expected_params

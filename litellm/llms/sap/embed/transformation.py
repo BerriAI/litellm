@@ -9,7 +9,7 @@ from typing import Final, Literal
 import httpx
 from pydantic import Field, TypeAdapter
 
-from litellm.litellm_core_utils.core_helpers import iter_items, require_get, subscript
+from litellm.litellm_core_utils.core_helpers import decoded_json_object, iter_items, require_get, subscript
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.embedding.transformation import (
     BaseEmbeddingConfig,
@@ -157,7 +157,8 @@ class GenAIHubEmbeddingConfig(BaseEmbeddingConfig):
         model: str,
         drop_params: bool,
     ) -> dict[str, object]:
-        return optional_params
+        dimensions: Final = non_default_params.get("dimensions")
+        return optional_params if dimensions is None else {**optional_params, "dimensions": dimensions}
 
     def validate_environment(self, headers: Mapping[str, object], *args: object, **kwargs: object) -> dict[str, str]:
         return self.headers
@@ -199,7 +200,9 @@ class GenAIHubEmbeddingConfig(BaseEmbeddingConfig):
         model_dict: Final[dict[str, object]] = {}
         model_dict["name"] = model
         model_dict["version"] = optional_params.get("version", "latest")
-        model_dict["params"] = optional_params.get("parameters", {})
+        dimensions: Final = optional_params.get("dimensions")
+        openai_params: Final[Mapping[str, object]] = {} if dimensions is None else {"dimensions": dimensions}
+        model_dict["params"] = {**openai_params, **decoded_json_object(optional_params.get("parameters") or {})}
         timeout: Final = optional_params.get("timeout", None)
         if timeout is not None:
             model_dict["timeout"] = timeout
