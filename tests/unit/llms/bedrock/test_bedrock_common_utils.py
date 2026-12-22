@@ -30,7 +30,7 @@ from collections.abc import Iterator
 from litellm import completion
 from litellm.llms.bedrock.count_tokens.bedrock_token_counter import BedrockTokenCounter
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 # --------------------------------------------------------------------------- #
 # get_bedrock_response_stream_shape lazy-load tests                           #
@@ -2108,32 +2108,6 @@ class TestBedrockGovCloudSupport:
 
         base_model = BedrockModelInfo.get_base_model("bedrock/us-gov-west-1/meta.llama3-8b-instruct-v1:0")
         assert base_model == "meta.llama3-8b-instruct-v1:0"
-
-    @patch("litellm.llms.bedrock.common_utils.init_bedrock_client")
-    def test_govcloud_client_initialization(self, mock_init_client):
-        """Test that Bedrock client can be initialized with GovCloud regions"""
-        mock_client = Mock()
-        mock_init_client.return_value = mock_client
-
-        # Test that init_bedrock_client accepts GovCloud regions
-        from litellm.llms.bedrock.common_utils import init_bedrock_client
-
-        # This should not raise an error
-        client = init_bedrock_client(
-            region_name="us-gov-east-1",
-            aws_access_key_id=None,
-            aws_secret_access_key=None,
-            aws_region_name="us-gov-east-1",
-            aws_bedrock_runtime_endpoint=None,
-            aws_session_name=None,
-            aws_profile_name=None,
-            aws_role_name=None,
-            aws_web_identity_token=None,
-            extra_headers=None,
-            timeout=None,
-        )
-
-        assert mock_init_client.called
 
     def test_govcloud_model_in_bedrock_models_list(self):
         """Test that GovCloud models are NOT included in bedrock_models list (they are pricing-only)"""

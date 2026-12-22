@@ -183,7 +183,8 @@ def test_per_call_free_prices_override_catalog_unless_pricing_failed(
                 **litellm.get_model_info(model=model, custom_llm_provider="openai"),
                 "input_cost_per_token": rate,
                 "output_cost_per_token": rate,
-            }
+            },
+            False,
         )
     else:
         obj.custom_cost_per_token = {"input_cost_per_token": rate, "output_cost_per_token": rate}
@@ -2579,7 +2580,9 @@ class TestGetRouterDeploymentModelInfo:
                     "id": "chatcmpl-1",
                     "object": "chat.completion",
                     "model": "acme-batch-served",
-                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                    "choices": [
+                        {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+                    ],
                     "usage": {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
                 },
             },
@@ -2646,6 +2649,92 @@ class TestGetRouterDeploymentModelInfo:
             assert unprefixed["input_cost_per_token"] == azure_rate
         finally:
             for key in ("acme-batch-shared", "azure/acme-batch-shared", deployment_id):
+                litellm.model_cost.pop(key, None)
+
+    def test_a_deployment_audio_price_bills_a_batch_at_half_of_it_over_the_cost_map_batch_rate(self) -> None:
+        from litellm.cost.batch.calculator import batch_cost_calculator
+        from litellm.litellm_core_utils.litellm_logging import deployment_pricing_model_info
+        from litellm.types.utils import PromptTokensDetailsWrapper, Usage
+
+        deployment_id: Final = "deploy-own-audio-price"
+        audio: Final = 0.005
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "batch-own-audio",
+                    "litellm_params": {
+                        "model": "openai/gpt-4o-audio-preview",
+                        "api_key": "fake-key",
+                        "output_cost_per_token": 0.002,
+                        "input_cost_per_audio_token": audio,
+                    },
+                    "model_info": {"id": deployment_id},
+                }
+            ]
+        )
+        try:
+            priced: Final = deployment_pricing_model_info(
+                model_id=deployment_id, deployment_model="openai/gpt-4o-audio-preview"
+            )
+            assert priced is not None
+            prompt_cost, _ = batch_cost_calculator(
+                usage=Usage(
+                    prompt_tokens=1000,
+                    completion_tokens=0,
+                    total_tokens=1000,
+                    prompt_tokens_details=PromptTokensDetailsWrapper(audio_tokens=300),
+                ),
+                model="openai/gpt-4o-audio-preview",
+                model_info=priced,
+            )
+            assert prompt_cost == pytest.approx(700 * priced["input_cost_per_token"] / 2 + 300 * audio / 2)
+        finally:
+            litellm.model_cost.pop(deployment_id, None)
+
+    def test_a_base_model_batch_above_its_long_context_batch_rate_keeps_the_standard_cache_rate(self) -> None:
+        from litellm.cost.batch.calculator import batch_cost_calculator
+        from litellm.litellm_core_utils.litellm_logging import batch_pricing_model_info
+        from litellm.types.utils import PromptTokensDetailsWrapper, Usage
+
+        tier_batch_input: Final = 3e-6
+        cache_read: Final = 1e-6
+        litellm.register_model(
+            model_cost={
+                "acme-batch-long-context": {
+                    "litellm_provider": "openai",
+                    "mode": "chat",
+                    "input_cost_per_token": 4e-6,
+                    "output_cost_per_token": 8e-6,
+                    "cache_read_input_token_cost": cache_read,
+                    "input_cost_per_token_above_200k_tokens_batches": tier_batch_input,
+                }
+            },
+            persist_across_reloads=False,
+        )
+        deployment_id: Final = "deploy-long-context-base-model"
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "batch-long-context",
+                    "litellm_params": {"model": "openai/acme-deployment", "api_key": "fake-key"},
+                    "model_info": {"id": deployment_id, "base_model": "acme-batch-long-context"},
+                }
+            ]
+        )
+        try:
+            prompt_cost, _ = batch_cost_calculator(
+                usage=Usage(
+                    prompt_tokens=250_000,
+                    completion_tokens=0,
+                    total_tokens=250_000,
+                    prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=400),
+                ),
+                model="openai/acme-deployment",
+                model_info=batch_pricing_model_info(model_id=deployment_id, deployment_model="openai/acme-deployment"),
+            )
+            assert prompt_cost == pytest.approx(249_600 * tier_batch_input + 400 * cache_read)
+        finally:
+            for key in ("acme-batch-long-context", deployment_id):
                 litellm.model_cost.pop(key, None)
 
     def test_returns_none_without_a_deployment_id(self, logging_obj) -> None:
@@ -2754,7 +2843,7 @@ class TestGetRouterDeploymentModelInfo:
         logging_obj.model_call_details["model"] = None
         logging_obj.model = None
         try:
-            with patch.object(litellm, "get_model_info", side_effect=Exception("unresolvable")):
+            with patch.object(litellm.utils, "get_model_info_for_call", side_effect=Exception("unresolvable")):
                 assert logging_obj.get_router_deployment_model_info() is None
         finally:
             litellm.model_cost.pop(deployment_id, None)
@@ -15475,7 +15564,7 @@ def test_standard_logging_payload_reports_the_deployment_entry_the_request_was_b
         assert payload is not None
         assert payload["model_map_information"] == {
             "model_map_key": "openai/gpt-5.4-nano",
-            "model_map_value": litellm.get_model_info(model=f"openai/{deployment_id}", custom_llm_provider="openai"),
+            "model_map_value": litellm.utils.get_model_info_for_call(f"openai/{deployment_id}", "openai", None, None),
         }
         model_map_value: Final = payload["model_map_information"]["model_map_value"]
         assert model_map_value is not None
@@ -18533,7 +18622,7 @@ def test_standard_logging_payload_reports_the_per_call_prices_the_request_was_bi
     logging_obj.update_environment_variables(
         model="gpt-5.4-nano", user="", optional_params={}, litellm_params=rates, custom_llm_provider="openai"
     )
-    logging_obj.set_per_call_pricing(per_call_model_info("gpt-5.4-nano", "openai", rates, "chat"))
+    logging_obj.set_per_call_pricing(per_call_model_info("gpt-5.4-nano", "openai", rates, "chat"), False)
     response: Final = ModelResponse(
         model="gpt-5.4-nano",
         choices=[litellm.Choices(message=litellm.Message(role="assistant", content="hi"))],
@@ -20456,9 +20545,7 @@ def test_error_information_tolerates_non_string_keys_and_non_dict_mapping_body()
                 {"message": "filtered", "innererror": {"code": "ContentFiltered"}},
             )
 
-    non_str_info: Final = StandardLoggingPayloadSetup.get_error_information(
-        original_exception=_NonStringKeyBodyError()
-    )
+    non_str_info: Final = StandardLoggingPayloadSetup.get_error_information(original_exception=_NonStringKeyBodyError())
     assert "provider_specific_fields" not in non_str_info
 
     fallback_info: Final = StandardLoggingPayloadSetup.get_error_information(

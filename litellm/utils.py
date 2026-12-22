@@ -138,6 +138,9 @@ from litellm.litellm_core_utils.model_cost_table import (
     changed_in_place,
     model_cost_version,
 )
+from litellm.litellm_core_utils.model_cost_table import (
+    published as published_model_cost,
+)
 from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
 from litellm.litellm_core_utils.model_retirement import is_hidden_as_retired
 from litellm.litellm_core_utils.offline_mode import is_offline_mode
@@ -156,6 +159,7 @@ from litellm.litellm_core_utils.tool_fields import (
     resolve_deployment_tool_fields,
     tools_without_hosted_mcp,
 )
+from litellm.llms.custom_httpx.first_output_deadline import first_output_miss_or
 from litellm.rust_bridge import tokenizer as tokenizer_dispatch
 from litellm.rust_bridge._rust import ModelCostMap, RustPrices, RustRegistered
 from litellm.rust_bridge.catalog import decision
@@ -2760,8 +2764,11 @@ def client(original_function):
                 with retrying_call(retries_itself=retries_itself):
                     result = original_function(*args, **kwargs)
             except Exception as deployment_error:
-                report_failed_sync_fallback_attempt(kwargs, call_type, deployment_error)
-                raise
+                attempt_error: Final = first_output_miss_or(deployment_error)
+                report_failed_sync_fallback_attempt(kwargs, call_type, attempt_error)
+                if attempt_error is deployment_error:
+                    raise
+                raise attempt_error from deployment_error
             end_time = datetime.datetime.now()
             if _returns_requested_stream(kwargs, call_type, result) or _is_converted_stream_result(result):
                 if "complete_response" in kwargs and kwargs["complete_response"] is True:
@@ -5013,7 +5020,54 @@ def model_cost_registration_write(
     return AliasedCostEntry({**(current or {}), **entry}, names, registered_fields)
 
 
-_replaying_onto_a_fresh_table: Final[ContextVar[bool]] = ContextVar("_replaying_onto_a_fresh_table", default=False)
+@dataclass(slots=True)
+class _RegistrationBatch:
+    name_index_is_current: bool
+
+    def keeps_the_name_index_current_for(self, entries: Mapping[str, Mapping[str, object]]) -> bool:
+        if entries and not self.name_index_is_current:
+            model_cost_inputs.invalidate()
+            self.name_index_is_current = True
+        return self.name_index_is_current
+
+
+_registration_batch: Final[ContextVar[_RegistrationBatch | None]] = ContextVar("_registration_batch", default=None)
+
+
+@contextmanager
+def model_cost_registration_batch() -> Generator[None]:
+    """Register many entries as one batch, as a router registering its deployments does.
+
+    A registration drops the name index over ``litellm.model_cost`` so it heals a key changed by hand
+    in a way the dict's stamp missed, and the next lookup rebuilds it by scanning every key. Only the
+    first registration of a batch that has entries drops it and each later one keeps it current as it writes, so
+    registering N deployments scans the table once instead of N times, and a batch that registers
+    nothing scans nothing. A key changed by hand after that first registration, in a way the stamp
+    cannot see, is found by the first registration after the batch."""
+    if _registration_batch.get() is not None:
+        yield
+        return
+    batching: Final = _registration_batch.set(_RegistrationBatch(name_index_is_current=False))
+    try:
+        yield
+    finally:
+        _registration_batch.reset(batching)
+
+
+def _trusts_the_name_index(entries: Mapping[str, Mapping[str, object]]) -> bool:
+    batch: Final = _registration_batch.get()
+    return batch is not None and batch.keeps_the_name_index_current_for(entries)
+
+
+def _published_row_registered_over(published_rows: Mapping[str, object], key: str) -> Mapping[str, object] | None:
+    """The cost map row a registration under ``key`` merges onto: the row of that name, or for a ``provider/model``
+    key with no row of its own, the ``model`` row of that provider"""
+    exact: Final = as_str_mapping(published_rows.get(key))
+    if exact is not None or "/" not in key:
+        return exact
+    provider, name = key.split("/", 1)
+    row: Final = as_str_mapping(published_rows.get(name))
+    return row if row is not None and row.get("litellm_provider") == provider else None
 
 
 def _register_on_current_map(
@@ -5023,12 +5077,12 @@ def _register_on_current_map(
     for _ in range(_REGISTRATION_ATTEMPTS - 1):
         live = litellm.model_cost
         written = model_cost_inputs.register(
-            live, entries, persist, custom_llm_provider, _replaying_onto_a_fresh_table.get()
+            live, entries, persist, custom_llm_provider, _trusts_the_name_index(entries)
         )
         if isinstance(written, RustRegistered) and litellm.model_cost is live:
             return written.unmatched
     last: Final = model_cost_inputs.register(
-        None, entries, persist, custom_llm_provider, _replaying_onto_a_fresh_table.get()
+        None, entries, persist, custom_llm_provider, _trusts_the_name_index(entries)
     )
     return last.unmatched if isinstance(last, RustRegistered) else {}
 
@@ -5149,14 +5203,14 @@ def reapply_runtime_model_cost_registrations() -> None:
     have no such owner are recorded and replayed, and a registration describing
     a single request opts out of even that.
     """
-    replaying: Final = _replaying_onto_a_fresh_table.set(True)
+    replaying: Final = _registration_batch.set(_RegistrationBatch(name_index_is_current=True))
     try:
         if _LiveDeploymentReplay.callback is not None:
             _LiveDeploymentReplay.callback()
         for extra_replay in _LiveDeploymentReplay.extra:
             extra_replay()
     finally:
-        _replaying_onto_a_fresh_table.reset(replaying)
+        _registration_batch.reset(replaying)
     reapplied: Final = model_cost_inputs.reapply(litellm.model_cost)
     if isinstance(reapplied, RustRegistered):
         _warn_unpriced_cache(reapplied.unmatched, None)
@@ -5219,14 +5273,21 @@ def register_model(
     keys are opaque ids rather than model names (e.g. router deployment ids).
     """
 
+    from litellm.cost.shared.batch_rates import with_own_batch_rates
+
     if model_cost is None:
         return None
     loaded_model_cost: Final = (
         model_cost if isinstance(model_cost, dict) else (fetch_registration_document(model_cost) or {})
     )
-    entries: Final = {
+    published_rows: Final = published_model_cost()
+    written: Final = {
         str(key): dict(_RATE_TABLE.validate_python(value) if persist_across_reloads else value)
         for key, value in loaded_model_cost.items()
+    }
+    entries: Final = {
+        key: dict(with_own_batch_rates(entry, _published_row_registered_over(published_rows, key)))
+        for key, entry in written.items()
     }
     unmatched: Final = _register_on_current_map(entries, persist_across_reloads, custom_llm_provider)
     _warn_unpriced_cache(unmatched, warning_display_name)
@@ -8465,6 +8526,12 @@ def _look_up_model_info(
                     "regional_processing_uplift_multiplier_us", None
                 ),
                 fedramp_uplift_multiplier=_model_info.get("fedramp_uplift_multiplier", None),
+                background_completion_window_discount_multiplier_2h=_model_info.get(
+                    "background_completion_window_discount_multiplier_2h", None
+                ),
+                background_completion_window_discount_multiplier_8h=_model_info.get(
+                    "background_completion_window_discount_multiplier_8h", None
+                ),
                 regional_endpoint_uplift_multiplier=_model_info.get("regional_endpoint_uplift_multiplier", None),
                 output_cost_per_audio_token=_model_info.get("output_cost_per_audio_token", None),
                 output_cost_per_character=_model_info.get("output_cost_per_character", None),
@@ -8578,6 +8645,7 @@ def _look_up_model_info(
                 supports_low_reasoning_effort=_model_info.get("supports_low_reasoning_effort", None),
                 supports_xhigh_reasoning_effort=_model_info.get("supports_xhigh_reasoning_effort", None),
                 supports_max_reasoning_effort=_model_info.get("supports_max_reasoning_effort", None),
+                supports_persistent_reasoning=_model_info.get("supports_persistent_reasoning", None),
                 reasoning_effort_levels=_model_info.get("reasoning_effort_levels", None),
                 reasoning_modes=_model_info.get("reasoning_modes", None),
                 reasoning_contexts=_model_info.get("reasoning_contexts", None),
@@ -8630,6 +8698,8 @@ def _build_model_info(
     custom_llm_provider: str | None = None,
     api_base: str | None = None,
     api_key: str | None = None,
+    *,
+    catalog_only: bool = False,
 ) -> ModelInfo | FailedLookup[ModelInfo]:
     supported_openai_params = litellm.get_supported_openai_params(model=model, custom_llm_provider=custom_llm_provider)
 
@@ -8638,6 +8708,7 @@ def _build_model_info(
         custom_llm_provider=custom_llm_provider,
         api_base=api_base,
         api_key=api_key,
+        catalog_only=catalog_only,
         declared_keys=_PUBLIC_MODEL_INFO_KEYS,
     )
     _model_info: Final = looked_up.value if isinstance(looked_up, FailedLookup) else looked_up
@@ -8696,6 +8767,25 @@ def _cached_get_model_info(
     api_key: str | None = None,
 ) -> ModelInfo | FailedLookup[ModelInfo]:
     return _build_model_info(model=model, custom_llm_provider=custom_llm_provider, api_base=api_base, api_key=api_key)
+
+
+@VersionCached
+def get_catalog_model_info(model: str, custom_llm_provider: str | None = None) -> ModelInfo | FailedLookup[ModelInfo]:
+    """``get_model_info`` read from the cost map alone, never asking a provider's server about the model."""
+    from litellm.cost.shared.batch_rates import with_batch_rates
+
+    built: Final = _build_model_info(model=model, custom_llm_provider=custom_llm_provider, catalog_only=True)
+    return FailedLookup(with_batch_rates(built.value)) if isinstance(built, FailedLookup) else with_batch_rates(built)
+
+
+@VersionCached
+def _cached_model_info_with_batch_rates(
+    model: str, custom_llm_provider: str | None = None, api_base: str | None = None
+) -> ModelInfo | FailedLookup[ModelInfo]:
+    from litellm.cost.shared.batch_rates import with_batch_rates
+
+    built: Final = _build_model_info(model=model, custom_llm_provider=custom_llm_provider, api_base=api_base)
+    return FailedLookup(with_batch_rates(built.value)) if isinstance(built, FailedLookup) else with_batch_rates(built)
 
 
 def get_model_info(
@@ -8780,10 +8870,14 @@ def get_model_info(
             "supported_openai_params": ["temperature", "max_tokens", "top_p", "frequency_penalty", "presence_penalty"]
         }
     """
+    from litellm.cost.shared.batch_rates import with_batch_rates
+
     if api_key is not None:
         built: Final = _build_model_info(model, custom_llm_provider, api_base, api_key)
-        return built.value if isinstance(built, FailedLookup) else built
-    return get_model_info_for_call(model, custom_llm_provider, api_base, None)
+        return with_batch_rates(built.value if isinstance(built, FailedLookup) else built)
+    if not looks_up_model_info_at_runtime(model, custom_llm_provider):
+        return _cached_model_info_with_batch_rates(model, custom_llm_provider)
+    return _cached_model_info_with_batch_rates(model, custom_llm_provider, api_base)
 
 
 def get_model_info_for_call(
@@ -8794,8 +8888,13 @@ def get_model_info_for_call(
     return _cached_get_model_info(model, custom_llm_provider, api_base, api_key if api_base else None)
 
 
-get_model_info.cache_clear = _cached_get_model_info.cache_clear
-get_model_info.cache_info = _cached_get_model_info.cache_info
+def _clear_model_info_caches() -> None:
+    _cached_get_model_info.cache_clear()
+    _cached_model_info_with_batch_rates.cache_clear()
+
+
+get_model_info.cache_clear = _clear_model_info_caches
+get_model_info.cache_info = _cached_model_info_with_batch_rates.cache_info
 
 
 def json_schema_type(python_type_name: str):
@@ -11463,6 +11562,8 @@ class ProviderConfigManager:
         if provider == LlmProviders.BESPOKE:
             return litellm.BespokeDecisionsConfig()
         if provider in (
+            LlmProviders.EEVO,
+            LlmProviders.BIVIA,
             LlmProviders.EMPIRIOLABS,
             LlmProviders.OPENAI,
             LlmProviders.AZURE,
@@ -11473,6 +11574,8 @@ class ProviderConfigManager:
             LlmProviders.LITELLM_PROXY,
         ):
             configs: Final = {
+                LlmProviders.EEVO: litellm.EevoDecisionsConfig,
+                LlmProviders.BIVIA: litellm.BiviaDecisionsConfig,
                 LlmProviders.EMPIRIOLABS: litellm.EmpirioLabsDecisionsConfig,
                 LlmProviders.OPENAI: litellm.OpenAIDecisionsConfig,
                 LlmProviders.AZURE: litellm.AzureDecisionsConfig,
@@ -12581,12 +12684,16 @@ class ProviderConfigManager:
             )
 
             return LiteLLMProxyImageEditConfig()
-        elif LlmProviders.DASHSCOPE == provider:
-            from litellm.llms.dashscope.image_edit.transformation import (
-                DashScopeImageEditConfig,
+        elif provider in (
+            LlmProviders.DASHSCOPE,
+            LlmProviders.QWENCLOUD,
+            LlmProviders.QWEN_AI_PLATFORM,
+        ):
+            from litellm.llms.dashscope.common_utils import (
+                get_dashscope_family_image_edit_config,
             )
 
-            return DashScopeImageEditConfig()
+            return get_dashscope_family_image_edit_config(provider.value)
         elif LlmProviders.MINIMAX == provider:
             from litellm.llms.minimax.image_edit import MinimaxImageEditConfig
 

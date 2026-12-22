@@ -489,6 +489,7 @@
 {"path": "/mcp/proxy", "methods": ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"], "category": "inference"},
 {"path": "/memory-usage-in-mem-cache", "methods": ["GET"], "category": "dataplane_local"},
 {"path": "/memory-usage-in-mem-cache-items", "methods": ["GET"], "category": "dataplane_local"},
+{"path": "/memory/settings", "methods": ["GET"], "category": "management"},
 {"path": "/milvus/{endpoint:path}", "methods": ["DELETE", "GET", "PATCH", "POST", "PUT"], "category": "inference"},
 {"path": "/mistral/{endpoint:path}", "methods": ["DELETE", "GET", "PATCH", "POST", "PUT"], "category": "inference"},
 {"path": "/model-insights", "methods": ["GET"], "category": "management"},

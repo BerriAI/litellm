@@ -133,6 +133,7 @@ _COMPACT_REJECTED_PARAMS: Final = frozenset(
         "partial_images",
         "prompt",
         "safety_identifier",
+        "storage_routing",
         "store",
         "stream_options",
         "temperature",

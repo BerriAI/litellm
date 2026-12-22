@@ -64,6 +64,7 @@ from litellm.router_api import ApplyResult, RouterSettings
 from litellm.rust_bridge import _rust
 from litellm.types.router import Deployment, LiteLLM_Params
 from litellm.types.utils import CredentialItem
+from litellm.utils import get_model_cost_key
 from tests.unit.proxy.conftest import start_as_fips_build
 
 from .conftest import normalize
@@ -155,6 +156,50 @@ async def test_a_deployment_the_db_sync_adds_gets_its_backend_limits_without_wai
 
     assert router.registry().discovered_model_info("db-vllm").get("max_input_tokens") == discovered_max_input_tokens
     assert backend.call_count == (0 if discovered_max_input_tokens is None else 1)
+
+
+def test_database_models_added_together_keep_the_name_index_through_their_registrations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", litellm.Router(model_list=[]))
+    monkeypatch.setenv("LITELLM_SALT_KEY", "proxy-config-test-salt")
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    removed, *_ = litellm.model_cost
+    register_model: Final = litellm.register_model
+    found_after_a_model_registers: Final[dict[str, str | None]] = {}
+
+    def swap_a_key_in_by_hand_after_the_first_model_registers(
+        model_cost: Mapping[str, object], **kwargs: object
+    ) -> object:
+        if "lit-db-first" in litellm.model_cost and removed in litellm.model_cost:
+            assert get_model_cost_key(removed.upper()) == removed
+            del litellm.model_cost[removed]
+            *_, last = litellm.model_cost
+            last_row: Final = litellm.model_cost.pop(last)
+            litellm.model_cost["Lit-Swapped-During-The-Sync"] = {"litellm_provider": "openai", "mode": "chat"}
+            litellm.model_cost[last] = last_row
+        registered: Final = register_model(model_cost=model_cost, **kwargs)
+        found: Final = get_model_cost_key("lit-swapped-during-the-sync")
+        found_after_a_model_registers.update({key: found for key in model_cost if key.startswith("lit-db-")})
+        return registered
+
+    monkeypatch.setattr(litellm, "register_model", swap_a_key_in_by_hand_after_the_first_model_registers)
+
+    def priced(model_id: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            model_id=model_id,
+            model_name="lit-priced-group",
+            model_info={"id": model_id, "input_cost_per_token": 1e-6},
+            litellm_params={"model": "openai/lit-priced-backend"},
+            blocked=False,
+        )
+
+    assert ProxyConfig()._add_deployment(db_models=[priced("lit-db-first"), priced("lit-db-second")]) == 2
+
+    assert get_model_cost_key("LIT-DB-SECOND") == "lit-db-second"
+    assert found_after_a_model_registers == {"lit-db-first": None, "lit-db-second": None}
+    register_model({"lit-registered-after-the-sync": {"litellm_provider": "openai", "mode": "chat"}})
+    assert get_model_cost_key("lit-swapped-during-the-sync") == "Lit-Swapped-During-The-Sync"
 
 
 def test_proxy_config_upserts_existing_deployment_without_duplicating_it(monkeypatch: pytest.MonkeyPatch) -> None:

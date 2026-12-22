@@ -5518,11 +5518,81 @@ def _deduplicate_bedrock_content_blocks(
     return deduplicated
 
 
-def _deduplicate_bedrock_tool_content(
-    tool_content: list[BedrockContentBlock],
+@dataclass(frozen=True, slots=True)
+class _AnsweredBedrockToolResult:
+    sent: list[BedrockToolResultBlock]  # mutable-ok: search results cannot share a toolResult with other content
+    outputs: list[Sequence[BedrockToolResultContentBlock]]  # mutable-ok: grows as later outputs fold into `sent`
+
+
+def _on_a_new_line(
+    sent: Sequence[BedrockToolResultContentBlock], later: Sequence[BedrockToolResultContentBlock]
+) -> Sequence[BedrockToolResultContentBlock]:
+    """
+    Models read the text parts of one toolResult as one string, so "41" then "7" would arrive as "417". Parts of
+    other kinds do not separate them, some models get those moved out of the toolResult.
+    """
+    if not any("text" in part for part in sent):
+        return later
+    for index, part in enumerate(later):
+        match part:
+            case {"text": text}:
+                return [*later[:index], {**part, "text": "\n" + text}, *later[index + 1 :]]
+            case _:
+                continue
+    return later
+
+
+def _mixes_search_results(content: Sequence[BedrockToolResultContentBlock]) -> bool:
+    return len({"searchResult" in part for part in content}) > 1
+
+
+def _fold_repeated_bedrock_tool_results(
+    tool_content: Sequence[BedrockContentBlock],
+    answered: dict[str, _AnsweredBedrockToolResult],  # mutable-ok: records the result answering each ID across calls
 ) -> list[BedrockContentBlock]:
-    """Convenience wrapper: deduplicate ``toolResult`` blocks by ``toolUseId``."""
-    return _deduplicate_bedrock_content_blocks(tool_content, "toolResult")
+    kept: Final[list[BedrockContentBlock]] = []  # mutable-ok: built in the loop below
+    for block in tool_content:
+        tool_result = block.get("toolResult")
+        if tool_result is None:
+            kept.append(block)
+            continue
+        answer = answered.setdefault(tool_result["toolUseId"], _AnsweredBedrockToolResult([], []))
+        if tool_result["content"] in answer.outputs:
+            continue
+        target = next(
+            (sent for sent in answer.sent if not _mixes_search_results([*sent["content"], *tool_result["content"]])),
+            None,
+        )
+        if target is None:
+            sent_ids = {id(sent) for sent in answer.sent}
+            if any(id(earlier.get("toolResult")) in sent_ids for earlier in kept):
+                continue
+            answer.sent.append(tool_result)
+            answer.outputs.append(tool_result["content"])
+            kept.append(block)
+            continue
+        verbose_logger.warning(
+            "Bedrock Converse: folding repeated toolResult for toolUseId=%s into the first result for that ID.",
+            tool_result["toolUseId"],
+        )
+        answer.outputs.append(tool_result["content"])
+        target["content"] = [*target["content"], *_on_a_new_line(target["content"], tool_result["content"])]
+        if "status" in tool_result:
+            target["status"] = tool_result["status"]
+    return kept
+
+
+def _has_bedrock_tool_result(blocks: Sequence[BedrockContentBlock]) -> bool:
+    return any("toolResult" in block for block in blocks)
+
+
+def _bedrock_documents(contents: Sequence[BedrockMessageBlock]) -> Iterator[BedrockDocumentBlock]:
+    for message in contents:
+        for block in message.get("content") or []:
+            if "document" in block:
+                yield block["document"]
+            if "toolResult" in block:
+                yield from (part["document"] for part in block["toolResult"]["content"] if "document" in part)
 
 
 def _rename_duplicate_bedrock_document_names(
@@ -5540,31 +5610,25 @@ def _rename_duplicate_bedrock_document_names(
     belongs to another document (e.g. an organic name ending in ``_2``).
     """
     used_names: Final[set[str]] = set()
-    for message in contents:
-        for block in message.get("content") or []:
-            document = block.get("document")
-            if isinstance(document, dict) and document.get("name"):
-                used_names.add(document["name"])
+    for document in _bedrock_documents(contents):
+        if document.get("name"):
+            used_names.add(document["name"])
 
     name_counts: Final[dict[str, int]] = {}
-    for message in contents:
-        for block in message.get("content") or []:
-            document = block.get("document")
-            if not isinstance(document, dict):
-                continue
-            name = document.get("name")
-            if not name:
-                continue
-            count = name_counts.get(name, 0) + 1
-            name_counts[name] = count
-            if count > 1:
-                suffix = count
+    for document in _bedrock_documents(contents):
+        name = document.get("name")
+        if not name:
+            continue
+        count = name_counts.get(name, 0) + 1
+        name_counts[name] = count
+        if count > 1:
+            suffix = count
+            new_name = f"{name}_{suffix}"
+            while new_name in used_names:
+                suffix += 1
                 new_name = f"{name}_{suffix}"
-                while new_name in used_names:
-                    suffix += 1
-                    new_name = f"{name}_{suffix}"
-                used_names.add(new_name)
-                document["name"] = new_name
+            used_names.add(new_name)
+            document["name"] = new_name
     return contents
 
 
@@ -6072,6 +6136,7 @@ class BedrockConverseMessagesProcessor:
         )
 
         contents: list[BedrockMessageBlock] = []
+        answered_tool_results: Final[dict[str, _AnsweredBedrockToolResult]] = {}  # mutable-ok: tracked across turns
         msg_i = 0
         to_claude: Final = bedrock_converse_accepts_redacted_thinking(model, base_model)
         drop_signed_thinking: Final = bedrock_converse_rejects_signed_thinking(model, base_model)
@@ -6221,12 +6286,13 @@ class BedrockConverseMessagesProcessor:
                         tool_content.append(cache_point_block)
 
                 msg_i += 1
-            # Deduplicate toolResult blocks with the same toolUseId
-            tool_content = _deduplicate_bedrock_tool_content(tool_content)
+            tool_content = _fold_repeated_bedrock_tool_results(tool_content, answered_tool_results)
             if tool_content:
                 # if last message was a 'user' message, then add a blank assistant message (bedrock requires alternating roles)
                 if len(contents) > 0 and contents[-1]["role"] == "user":
-                    if assistant_continue_message is not None or litellm.modify_params is True:
+                    if _has_bedrock_tool_result(tool_content) and (
+                        assistant_continue_message is not None or litellm.modify_params is True
+                    ):
                         # if last message was a 'user' message, then add a dummy assistant message (bedrock requires alternating roles)
                         contents = _insert_assistant_continue_message(
                             messages=contents,
@@ -6339,6 +6405,7 @@ class BedrockConverseMessagesProcessor:
 
             if assistant_content:
                 contents.append(BedrockMessageBlock(role="assistant", content=assistant_content))
+                answered_tool_results.clear()
 
             if msg_i == init_msg_i:  # prevent infinite loops
                 raise litellm.BadRequestError(
@@ -6561,6 +6628,7 @@ def _bedrock_converse_messages_pt(
     )
 
     contents: list[BedrockMessageBlock] = []
+    answered_tool_results: Final[dict[str, _AnsweredBedrockToolResult]] = {}  # mutable-ok: tracked across turns
     msg_i = 0
     to_claude: Final = bedrock_converse_accepts_redacted_thinking(model, base_model)
     drop_signed_thinking: Final = bedrock_converse_rejects_signed_thinking(model, base_model)
@@ -6710,12 +6778,13 @@ def _bedrock_converse_messages_pt(
                     tool_content.append(cache_point_block)
 
             msg_i += 1
-        # Deduplicate toolResult blocks with the same toolUseId
-        tool_content = _deduplicate_bedrock_tool_content(tool_content)
+        tool_content = _fold_repeated_bedrock_tool_results(tool_content, answered_tool_results)
         if tool_content:
             # if last message was a 'user' message, then add a blank assistant message (bedrock requires alternating roles)
             if len(contents) > 0 and contents[-1]["role"] == "user":
-                if assistant_continue_message is not None or litellm.modify_params is True:
+                if _has_bedrock_tool_result(tool_content) and (
+                    assistant_continue_message is not None or litellm.modify_params is True
+                ):
                     # if last message was a 'user' message, then add a dummy assistant message (bedrock requires alternating roles)
                     contents = _insert_assistant_continue_message(
                         messages=contents,
@@ -6827,6 +6896,7 @@ def _bedrock_converse_messages_pt(
 
         if assistant_content:
             contents.append(BedrockMessageBlock(role="assistant", content=assistant_content))
+            answered_tool_results.clear()
 
         if msg_i == init_msg_i:  # prevent infinite loops
             raise litellm.BadRequestError(

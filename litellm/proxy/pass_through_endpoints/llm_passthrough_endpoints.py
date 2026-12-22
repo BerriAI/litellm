@@ -450,6 +450,24 @@ _STR_TUPLE_ADAPTER: Final = TypeAdapter(tuple[str, ...])
 _OBJECT_TUPLE_ADAPTER: Final = TypeAdapter(tuple[object, ...])
 
 
+def _json_object(value: object) -> Mapping[str, object]:
+    return _METADATA_ADAPTER.validate_python(value) if isinstance(value, dict) else MappingProxyType({})
+
+
+def _spend_logs_metadata_with_key_and_team_defaults(
+    user_api_key_dict: UserAPIKeyAuth, request_values: object
+) -> object:
+    """Team values are the defaults, the key's values replace them, and the request's own values win."""
+    team_metadata: Final[object] = getattr(user_api_key_dict, "team_metadata", None)
+    key_metadata: Final[object] = getattr(user_api_key_dict, "metadata", None)
+    defaults: Final = {
+        **_json_object(_json_object(team_metadata).get("spend_logs_metadata")),
+        **_json_object(_json_object(key_metadata).get("spend_logs_metadata")),
+    }
+    merged: Final = {**defaults, **_json_object(request_values)}
+    return merged if merged and isinstance(request_values, dict | None) else request_values
+
+
 def get_passthrough_router_request_metadata(
     user_api_key_dict: UserAPIKeyAuth, request: Request | None = None
 ) -> Mapping[str, object]:
@@ -484,10 +502,11 @@ def get_passthrough_router_request_metadata(
     if request is not None:
         LiteLLMProxyRequestSetup.apply_authenticated_baggage_tags(request, request_data)
     metadata: Final = _METADATA_ADAPTER.validate_python(request_data["litellm_metadata"])
-    spend_logs_metadata: Final = (
+    spend_logs_metadata: Final = _spend_logs_metadata_with_key_and_team_defaults(
+        user_api_key_dict,
         LiteLLMProxyRequestSetup.get_spend_logs_metadata_from_request_headers(request.headers)
         if request is not None
-        else None
+        else None,
     )
     ai_tool_tags: Final[object] = getattr(getattr(request, "state", None), "litellm_ai_tool_budget_tags", ())
     verified_tags: Final = _STR_TUPLE_ADAPTER.validate_python(ai_tool_tags if isinstance(ai_tool_tags, tuple) else ())

@@ -784,6 +784,12 @@ class VertexRpcStatus(TypedDict, total=False):
     message: ReadOnly[str]
 
 
+class VertexCompletionStats(TypedDict, total=False):
+    successfulCount: ReadOnly[int | str]
+    failedCount: ReadOnly[int | str]
+    incompleteCount: ReadOnly[int | str]
+
+
 class VertexBatchPredictionResponse(TypedDict, total=False):
     name: str
     displayName: str
@@ -793,8 +799,11 @@ class VertexBatchPredictionResponse(TypedDict, total=False):
     outputInfo: OutputInfo
     state: str
     createTime: str
+    startTime: ReadOnly[str]
+    endTime: ReadOnly[str]
     updateTime: str
     modelVersionId: str
+    completionStats: ReadOnly[VertexCompletionStats]
     error: ReadOnly[VertexRpcStatus]
 
 

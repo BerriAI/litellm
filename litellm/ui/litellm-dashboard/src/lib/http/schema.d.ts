@@ -5247,7 +5247,8 @@ export interface paths {
          *
          *     Question types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with
          *     `probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the
-         *     `instructions` describe, with `confidence`). Requests that break these rules are rejected with a 400 before
+         *     `instructions` describe with its `confidence`, or null when the model finds no such object, plus a `found`
+         *     score when the provider sends one). Requests that break these rules are rejected with a 400 before
          *     any provider is called. `model` is any decision model in the proxy
          *     model list. System One decision models accept this format too, LiteLLM translates the request and the
          *     answers. Streaming is not supported.
@@ -11520,6 +11521,23 @@ export interface paths {
          *     4. internal_usage_cache
          */
         get: operations["memory_usage_in_mem_cache_items_memory_usage_in_mem_cache_items_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/memory/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Memory Settings */
+        get: operations["memory_settings_memory_settings_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -18622,11 +18640,13 @@ export interface paths {
          * @description Judge a `state` against one or more named `questions` and get one calibrated answer per question name.
          *
          *     Question types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with
-         *     `confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,
-         *     `legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).
-         *     TypeSafe models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`
-         *     body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part, and each asset names
-         *     the file part holding its image in `part`. Requests that break
+         *     `confidence` and `probabilities`, or with `multiple` set the `choices` at 0.5 or above and each one's
+         *     probability), `score` (an index into the `criteria` levels, with `confidence`, `legend` and `probabilities`)
+         *     and `box` (the image region the `instructions` describe with its `confidence`, or null when the model finds
+         *     no such object, plus a `found` score when the provider sends one).
+         *     TypeSafe, Eevo and Bivia models also take images in `assets`, each one referenced by its key in `state`. A
+         *     `multipart/form-data` body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part,
+         *     and each asset names the file part holding its image in `part`. Requests that break
          *     these rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format
          *     too, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.
          *
@@ -22476,7 +22496,8 @@ export interface paths {
          *
          *     Question types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with
          *     `probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the
-         *     `instructions` describe, with `confidence`). Requests that break these rules are rejected with a 400 before
+         *     `instructions` describe with its `confidence`, or null when the model finds no such object, plus a `found`
+         *     score when the provider sends one). Requests that break these rules are rejected with a 400 before
          *     any provider is called. `model` is any decision model in the proxy
          *     model list. System One decision models accept this format too, LiteLLM translates the request and the
          *     answers. Streaming is not supported.
@@ -25058,11 +25079,13 @@ export interface paths {
          * @description Judge a `state` against one or more named `questions` and get one calibrated answer per question name.
          *
          *     Question types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with
-         *     `confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,
-         *     `legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).
-         *     TypeSafe models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`
-         *     body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part, and each asset names
-         *     the file part holding its image in `part`. Requests that break
+         *     `confidence` and `probabilities`, or with `multiple` set the `choices` at 0.5 or above and each one's
+         *     probability), `score` (an index into the `criteria` levels, with `confidence`, `legend` and `probabilities`)
+         *     and `box` (the image region the `instructions` describe with its `confidence`, or null when the model finds
+         *     no such object, plus a `found` score when the provider sends one).
+         *     TypeSafe, Eevo and Bivia models also take images in `assets`, each one referenced by its key in `state`. A
+         *     `multipart/form-data` body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part,
+         *     and each asset names the file part holding its image in `part`. Requests that break
          *     these rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format
          *     too, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.
          *
@@ -31473,9 +31496,15 @@ export interface components {
         };
         /** BoxAnswer */
         BoxAnswer: {
-            box: components["schemas"]["DecisionsBox"];
+            /** @description Null when the model finds no such object in the image */
+            box: components["schemas"]["DecisionsBox"] | null;
             /** Confidence */
-            confidence: number | null;
+            confidence?: number | null;
+            /**
+             * Found
+             * @description How likely the object is in the image at all
+             */
+            found?: number | null;
             /**
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
@@ -32759,7 +32788,7 @@ export interface components {
              * Provider
              * @enum {string}
              */
-            provider: "openai" | "bedrock" | "azure" | "vertex_ai" | "anthropic";
+            provider: "openai" | "bedrock" | "anthropic";
             /** Provider Spend */
             provider_spend: number;
             /** Start Date */
@@ -36109,7 +36138,7 @@ export interface components {
         DecisionsResponse: {
             /** Answers */
             answers: {
-                [key: string]: components["schemas"]["NoulAnswer"] | components["schemas"]["ChoiceAnswer"] | components["schemas"]["ScoreAnswer"] | components["schemas"]["BoxAnswer"];
+                [key: string]: components["schemas"]["NoulAnswer"] | components["schemas"]["SingleOrMultiChoiceAnswer"] | components["schemas"]["ScoreAnswer"] | components["schemas"]["BoxAnswer"];
             };
             /** Model */
             model?: string | null;
@@ -36158,10 +36187,20 @@ export interface components {
              */
             models?: string[] | null;
             /**
+             * Rpm Limit
+             * @description Default requests per minute limit for new users
+             */
+            rpm_limit?: number | null;
+            /**
              * Teams
              * @description Default teams for new users created
              */
             teams?: string[] | components["schemas"]["NewUserRequestTeam"][] | null;
+            /**
+             * Tpm Limit
+             * @description Default tokens per minute limit for new users
+             */
+            tpm_limit?: number | null;
             /**
              * User Role
              * @description Default role assigned to new users created
@@ -36676,6 +36715,11 @@ export interface components {
              * @constant
              */
             type?: "message";
+        };
+        /** EditMemory */
+        EditMemory: {
+            /** Content */
+            content: string;
         };
         /** EffectiveCollection */
         EffectiveCollection: {
@@ -43677,12 +43721,74 @@ export interface components {
             /** Key */
             key: string;
         };
+        /** MemoryFact */
+        MemoryFact: {
+            /** Can Edit */
+            can_edit: boolean;
+            /** Created At */
+            created_at?: string | null;
+            /** Created By */
+            created_by?: string | null;
+            /** Key */
+            key: string;
+            /** Memory Id */
+            memory_id: string;
+            /** Metadata */
+            metadata?: unknown | null;
+            /**
+             * Scope
+             * @enum {string}
+             */
+            scope: "personal" | "team" | "org" | "agent";
+            /** Scope Id */
+            scope_id: string;
+            /** Team Id */
+            team_id?: string | null;
+            /** Updated At */
+            updated_at?: string | null;
+            /** Updated By */
+            updated_by?: string | null;
+            /** User Id */
+            user_id?: string | null;
+            /** Value */
+            value: string;
+        };
         /** MemoryListResponse */
         MemoryListResponse: {
             /** Memories */
             memories: components["schemas"]["LiteLLM_MemoryRow"][];
             /** Total */
             total: number;
+        };
+        /** MemorySearchResponse */
+        MemorySearchResponse: {
+            /** Memories */
+            memories: components["schemas"]["MemoryFact"][];
+            /** Spaces */
+            spaces: components["schemas"]["MemorySpace"][];
+            /** Total */
+            total: number;
+        };
+        /** MemorySettings */
+        MemorySettings: {
+            /** Embedding Model */
+            embedding_model: string | null;
+            /** Enabled */
+            enabled: boolean;
+            /** S3 Vector Index */
+            s3_vector_index: string | null;
+        };
+        /** MemorySpace */
+        MemorySpace: {
+            /** Name */
+            name: string;
+            /**
+             * Scope
+             * @enum {string}
+             */
+            scope: "personal" | "team" | "org" | "agent";
+            /** Scope Id */
+            scope_id: string;
         };
         /** MemoryUpdateRequest */
         MemoryUpdateRequest: {
@@ -44219,6 +44325,33 @@ export interface components {
         MoyaiConnectStartResponse: {
             /** Connect Url */
             connect_url: string;
+        };
+        /** MultiChoiceAnswer */
+        MultiChoiceAnswer: {
+            /**
+             * Choices
+             * @description The choices at 0.5 or above, in the question's order
+             */
+            choices: string[];
+            /**
+             * Multiple
+             * @constant
+             */
+            multiple: true;
+            /**
+             * Probabilities
+             * @description Each choice's own probability, which need not add up to 1
+             */
+            probabilities: {
+                [key: string]: number;
+            };
+            /**
+             * Type
+             * @constant
+             */
+            type: "choice";
+        } & {
+            [key: string]: unknown;
         };
         /**
          * MutualTLSSecurityScheme
@@ -45350,9 +45483,15 @@ export interface components {
         };
         /** OpenAIBoxAnswer */
         OpenAIBoxAnswer: {
-            box: components["schemas"]["DecisionsBox"];
+            /** @description Null when the model finds no such object in the image */
+            box: components["schemas"]["DecisionsBox"] | null;
             /** Confidence */
             confidence: number | null;
+            /**
+             * Found
+             * @description How likely the object is in the image at all
+             */
+            found?: number | null;
             /** Name */
             name: string | null;
             /**
@@ -51266,6 +51405,15 @@ export interface components {
                 [key: string]: unknown;
             };
         };
+        /** SaveMemory */
+        SaveMemory: {
+            /** Content */
+            content: string;
+            /** Scope */
+            scope?: ("personal" | "team" | "org" | "agent") | null;
+            /** Scope Id */
+            scope_id?: string | null;
+        };
         /**
          * ScheduledJobStaggerSettings
          * @description Spreads the proxy's scheduled background jobs across a window instead of firing them
@@ -52007,6 +52155,7 @@ export interface components {
             /** Type */
             type: "shell" | string;
         };
+        SingleOrMultiChoiceAnswer: components["schemas"]["ChoiceAnswer"] | components["schemas"]["MultiChoiceAnswer"];
         /**
          * Skill
          * @description Represents a skill from the Anthropic Skills API
@@ -52798,18 +52947,6 @@ export interface components {
              */
             anthropic_workspace_ids: string[];
             /**
-             * Azure Cost Management Scopes
-             * @description Azure Cost Management scopes summed as the Azure bill, such as /subscriptions/<id> or /subscriptions/<id>/resourceGroups/<name>. Required for the azure provider
-             * @default []
-             */
-            azure_cost_management_scopes: string[];
-            /**
-             * Azure Cost Service Names
-             * @description Limit the Azure bill to these Cost Management ServiceName values; empty counts every charge in the scopes, which fits a subscription or resource group that holds only model deployments
-             * @default []
-             */
-            azure_cost_service_names: string[];
-            /**
              * Bedrock Cost Explorer Services
              * @description Limit the Bedrock bill to these AWS Cost Explorer SERVICE names; empty sums every Bedrock service: Amazon Bedrock, Amazon Bedrock Service, and each '<model> (Amazon Bedrock Edition)' service that a third-party model is billed under
              * @default []
@@ -52821,25 +52958,6 @@ export interface components {
              * @default []
              */
             bedrock_linked_account_ids: string[];
-            /**
-             * Gcp Billing Export Table
-             * @description The Cloud Billing standard usage cost export table in BigQuery, as <project>.<dataset>.<table>. Required for the vertex_ai provider
-             */
-            gcp_billing_export_table?: string | null;
-            /**
-             * Gcp Billing Project Ids
-             * @description Scope the Google Cloud bill to these project ids; empty compares against every project in the export. Captured spend is never scoped, so list every project LiteLLM's Vertex AI traffic uses
-             * @default []
-             */
-            gcp_billing_project_ids: string[];
-            /**
-             * Gcp Billing Service Names
-             * @description service.description values in the export summed as the Vertex AI bill. Partner models are billed under their own service name, so list each one LiteLLM calls
-             * @default [
-             *       "Vertex AI"
-             *     ]
-             */
-            gcp_billing_service_names: string[];
             /**
              * Lookback Days
              * @default 7
@@ -52857,7 +52975,7 @@ export interface components {
              *       "openai"
              *     ]
              */
-            providers: ("openai" | "bedrock" | "azure" | "vertex_ai" | "anthropic")[];
+            providers: ("openai" | "bedrock" | "anthropic")[];
             /**
              * Settle Days
              * @description Most recent UTC days left out of the window, today included, so a bill that lags is not read early
@@ -54695,6 +54813,7 @@ export interface components {
             }[] | null;
             /** Drop Params */
             drop_params?: boolean | null;
+            extra_body?: components["schemas"]["JsonValue"];
             instructions?: components["schemas"]["JsonValue"];
             /** Messages */
             messages?: {
@@ -67254,7 +67373,7 @@ export interface operations {
                     } | {
                         /**
                          * Instructions
-                         * @description What to find in the input's image
+                         * @description What to find, and in which image when there are several. On Eevo and TypeSafe, input_image parts are named litellm_image_1, litellm_image_2 and so on, in the order they appear, and a question can use those names. From 10 images the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position
                          */
                         instructions: string;
                         /**
@@ -70398,7 +70517,7 @@ export interface operations {
         parameters: {
             query?: {
                 /** @description Number of keys to get. Will return Top 'n' keys. */
-                limit?: number;
+                limit?: number | null;
             };
             header?: never;
             path?: never;
@@ -76702,6 +76821,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    memory_settings_memory_settings_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemorySettings"];
                 };
             };
         };
@@ -85353,8 +85492,8 @@ export interface operations {
                 start_date: string;
                 /** @description Last UTC day of the range, YYYY-MM-DD, inclusive */
                 end_date: string;
-                /** @description Provider whose bill to compare against. openai needs OPENAI_ADMIN_KEY and anthropic needs ANTHROPIC_ADMIN_KEY set on the proxy, anthropic scoped by spend_capture_rate_check.anthropic_workspace_ids; bedrock reads AWS Cost Explorer with the proxy's AWS credentials and azure reads Azure Cost Management with the proxy's Azure identity and vertex_ai reads the Cloud Billing BigQuery export with the proxy's Google credentials, all three scoped by general_settings.spend_capture_rate_check */
-                provider?: "openai" | "bedrock" | "azure" | "vertex_ai" | "anthropic";
+                /** @description Provider whose bill to compare against. openai needs OPENAI_ADMIN_KEY and anthropic needs ANTHROPIC_ADMIN_KEY set on the proxy, anthropic scoped by spend_capture_rate_check.anthropic_workspace_ids; bedrock reads AWS Cost Explorer with the proxy's AWS credentials, scoped by general_settings.spend_capture_rate_check */
+                provider?: "openai" | "bedrock" | "anthropic";
                 /** @description Ratio under which the report flags below_threshold */
                 threshold?: number;
                 /** @description Ratio over which the report flags above_threshold */
@@ -86239,7 +86378,7 @@ export interface operations {
                 "application/json": {
                     /**
                      * Assets
-                     * @description TypeSafe only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
+                     * @description TypeSafe, Eevo and Bivia only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
                      */
                     assets?: {
                         [key: string]: {
@@ -86374,7 +86513,7 @@ export interface operations {
                         }) | ({
                             /**
                              * Instructions
-                             * @description What to find, and in which image, such as 'the coffee mug in `photo`'
+                             * @description What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position
                              */
                             instructions: string | {
                                 [key: string]: unknown;
@@ -86420,7 +86559,7 @@ export interface operations {
                     request: {
                         /**
                          * Assets
-                         * @description TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
+                         * @description TypeSafe, Eevo and Bivia only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
                          */
                         assets?: {
                             [key: string]: {
@@ -86568,7 +86707,7 @@ export interface operations {
                             }) | ({
                                 /**
                                  * Instructions
-                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'
+                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position
                                  */
                                 instructions: string | {
                                     [key: string]: unknown;
@@ -91976,7 +92115,7 @@ export interface operations {
                     } | {
                         /**
                          * Instructions
-                         * @description What to find in the input's image
+                         * @description What to find, and in which image when there are several. On Eevo and TypeSafe, input_image parts are named litellm_image_1, litellm_image_2 and so on, in the order they appear, and a question can use those names. From 10 images the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position
                          */
                         instructions: string;
                         /**
@@ -94558,6 +94697,10 @@ export interface operations {
                 key_prefix?: string | null;
                 /** @description Match entries whose key starts with this value or whose memory_id equals it. Takes precedence over `key_prefix` and `key` when provided. */
                 search?: string | null;
+                /** @description Search memory content. An empty query lists recent memories. */
+                query?: string | null;
+                scope?: ("personal" | "team" | "org" | "agent") | null;
+                scope_id?: string | null;
                 page?: number;
                 page_size?: number;
             };
@@ -94573,7 +94716,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["MemoryListResponse"];
+                    "application/json": components["schemas"]["MemorySearchResponse"] | components["schemas"]["MemoryListResponse"];
                 };
             };
             /** @description Validation Error */
@@ -94596,7 +94739,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["MemoryCreateRequest"];
+                "application/json": components["schemas"]["SaveMemory"] | components["schemas"]["MemoryCreateRequest"];
             };
         };
         responses: {
@@ -94606,7 +94749,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["LiteLLM_MemoryRow"];
+                    "application/json": components["schemas"]["MemoryFact"] | components["schemas"]["LiteLLM_MemoryRow"];
                 };
             };
             /** @description Validation Error */
@@ -94637,7 +94780,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["LiteLLM_MemoryRow"];
+                    "application/json": components["schemas"]["MemoryFact"] | components["schemas"]["LiteLLM_MemoryRow"];
                 };
             };
             /** @description Validation Error */
@@ -94662,7 +94805,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["MemoryUpdateRequest"];
+                "application/json": components["schemas"]["EditMemory"] | components["schemas"]["MemoryUpdateRequest"];
             };
         };
         responses: {
@@ -94672,7 +94815,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["LiteLLM_MemoryRow"];
+                    "application/json": components["schemas"]["MemoryFact"] | components["schemas"]["LiteLLM_MemoryRow"];
                 };
             };
             /** @description Validation Error */
@@ -95852,7 +95995,7 @@ export interface operations {
                 "application/json": {
                     /**
                      * Assets
-                     * @description TypeSafe only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
+                     * @description TypeSafe, Eevo and Bivia only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
                      */
                     assets?: {
                         [key: string]: {
@@ -95987,7 +96130,7 @@ export interface operations {
                         }) | ({
                             /**
                              * Instructions
-                             * @description What to find, and in which image, such as 'the coffee mug in `photo`'
+                             * @description What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position
                              */
                             instructions: string | {
                                 [key: string]: unknown;
@@ -96033,7 +96176,7 @@ export interface operations {
                     request: {
                         /**
                          * Assets
-                         * @description TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
+                         * @description TypeSafe, Eevo and Bivia only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
                          */
                         assets?: {
                             [key: string]: {
@@ -96181,7 +96324,7 @@ export interface operations {
                             }) | ({
                                 /**
                                  * Instructions
-                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'
+                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position
                                  */
                                 instructions: string | {
                                     [key: string]: unknown;

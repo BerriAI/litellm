@@ -9,6 +9,7 @@ use crate::{
     Error, ErrorDetail,
     anthropic::{
         beta_gated_fields::strip_beta_gated_request,
+        common_utils::strip_malformed_billing_metadata_from_system,
         messages::transformation::transform_messages_request,
     },
     base_llm::{
@@ -614,6 +615,16 @@ pub(crate) fn transform_anthropic_messages_request(
         context.drops_unsupported_params,
         settings.custom_llm_provider,
     );
+    let request = MessagesRequest {
+        params: MessagesOptionalParams {
+            system: request
+                .params
+                .system
+                .and_then(strip_malformed_billing_metadata_from_system),
+            ..request.params
+        },
+        ..request
+    };
     let mut body = to_body(&request)?;
     let shared_params = body.clone();
     if requested_display_updates {
@@ -1140,6 +1151,41 @@ mod tests {
             MessagesModelCapabilities::default(),
         );
         assert_eq!(wire.get("compaction").cloned(), expected);
+    }
+
+    #[rstest]
+    #[case::claude_code_attribution_stays(
+        "x-anthropic-billing-header: cc_version=2.1.350.a1b; cc_entrypoint=cli; cch=1a2b3;",
+        json!([
+            {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.350.a1b; cc_entrypoint=cli; cch=1a2b3;"},
+            {"type": "text", "text": "be terse"},
+            {"type": "text", "text": "leading"}
+        ]),
+    )]
+    #[case::billing_prefix_without_claude_code_fields_drops(
+        "x-anthropic-billing-header: team=qa",
+        json!([{"type": "text", "text": "be terse"}, {"type": "text", "text": "leading"}]),
+    )]
+    fn only_a_claude_code_billing_block_reaches_bedrock(
+        #[case] billing: &str,
+        #[case] expected: Value,
+    ) {
+        let wire = transformed(
+            json!({
+                "model": "anthropic.claude-3",
+                "max_tokens": 10,
+                "system": [{"type": "text", "text": billing}, {"type": "text", "text": "be terse"}],
+                "messages": [
+                    {"role": "system", "content": [
+                        {"type": "text", "text": "x-anthropic-billing-header: private"},
+                        {"type": "text", "text": "leading"}
+                    ]},
+                    {"role": "user", "content": "hi"},
+                ],
+            }),
+            MessagesModelCapabilities::default(),
+        );
+        assert_eq!(wire["system"], expected);
     }
 
     #[test]

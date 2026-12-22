@@ -4598,3 +4598,114 @@ def test_settings_leave_pricing_to_python_for_an_invoked_bedrock_model_id() -> N
     )
 
     assert settings["pricing"] is None
+
+
+@pytest.mark.parametrize("enable_prompt_caching", [False, True])
+@pytest.mark.parametrize(
+    ("advisor_model", "sent_model"),
+    [
+        ("code/claude-opus-4-8", "claude-opus-4-8"),
+        ("opus-alias", "claude-opus-4-8"),
+        ("wild/claude-opus-4-8", "claude-opus-4-8"),
+        ("bedrock-opus", "bedrock-opus"),
+        ("claude-opus-4-8", "claude-opus-4-8"),
+        ("claude-not-in-the-router", "claude-not-in-the-router"),
+    ],
+)
+def test_body_params_send_an_advisor_tool_with_the_model_its_proxy_model_group_serves(
+    monkeypatch: pytest.MonkeyPatch, advisor_model: str, sent_model: str, enable_prompt_caching: bool
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm import Router
+
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {"model_name": "code/claude-opus-4-8", "litellm_params": {"model": "anthropic/claude-opus-4-8"}},
+                {"model_name": "wild/*", "litellm_params": {"model": "anthropic/*"}},
+                {"model_name": "bedrock-opus", "litellm_params": {"model": "bedrock/us.anthropic.claude-opus-4-8"}},
+            ],
+            model_group_alias={"opus-alias": "code/claude-opus-4-8"},
+        ),
+    )
+    lookup_tool: Final = {"name": "lookup_record", "input_schema": {"type": "object", "properties": {}}}
+    advisor_tool: Final = {"type": "advisor_20260301", "name": "advisor", "model": advisor_model, "max_uses": 2}
+    request: Final[dict[str, object]] = {
+        "model": "claude-sonnet-5",
+        "custom_llm_provider": "anthropic",
+        "messages": [{"role": "user", "content": "is 91 prime"}],
+        "max_tokens": 8,
+        "tools": [lookup_tool, advisor_tool],
+        "enable_prompt_caching": enable_prompt_caching,
+    }
+
+    body: Final = messages_host.body_params(request, asynchronous=True)
+
+    assert body["tools"] == [lookup_tool, {**advisor_tool, "model": sent_model}]
+    assert advisor_tool["model"] == advisor_model, "the caller's tool must not be rewritten in place"
+
+
+@pytest.mark.parametrize("enable_prompt_caching", [False, True])
+@pytest.mark.parametrize("metadata_bucket", ["metadata", "litellm_metadata"])
+@pytest.mark.parametrize(
+    ("team_id", "advisor_model", "sent_model"),
+    [
+        ("team-a", "team-advisor", "claude-opus-4-7"),
+        ("team-b", "team-advisor", "claude-opus-4-6"),
+        ("team-c", "team-advisor", "team-advisor"),
+        (None, "team-advisor", "team-advisor"),
+        ("team-a", "shared-advisor", "claude-opus-4-7"),
+        ("team-b", "shared-advisor", "claude-opus-4-8"),
+    ],
+)
+def test_body_params_send_an_advisor_tool_with_the_model_the_callers_team_serves_under_that_name(
+    monkeypatch: pytest.MonkeyPatch,
+    enable_prompt_caching: bool,
+    metadata_bucket: str,
+    team_id: str | None,
+    advisor_model: str,
+    sent_model: str,
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm import Router
+
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {"model_name": "shared-advisor", "litellm_params": {"model": "anthropic/claude-opus-4-8"}},
+                {
+                    "model_name": "model_name_team-a_1",
+                    "litellm_params": {"model": "anthropic/claude-opus-4-7"},
+                    "model_info": {"team_id": "team-a", "team_public_model_name": "team-advisor"},
+                },
+                {
+                    "model_name": "model_name_team-b_1",
+                    "litellm_params": {"model": "anthropic/claude-opus-4-6"},
+                    "model_info": {"team_id": "team-b", "team_public_model_name": "team-advisor"},
+                },
+                {
+                    "model_name": "model_name_team-a_2",
+                    "litellm_params": {"model": "anthropic/claude-opus-4-7"},
+                    "model_info": {"team_id": "team-a", "team_public_model_name": "shared-advisor"},
+                },
+            ]
+        ),
+    )
+    advisor_tool: Final = {"type": "advisor_20260301", "name": "advisor", "model": advisor_model}
+    request: Final[dict[str, object]] = {
+        "model": "claude-sonnet-5",
+        "custom_llm_provider": "anthropic",
+        "messages": [{"role": "user", "content": "is 91 prime"}],
+        "max_tokens": 8,
+        "tools": [advisor_tool],
+        "enable_prompt_caching": enable_prompt_caching,
+        metadata_bucket: {"user_api_key_team_id": team_id},
+    }
+
+    body: Final = messages_host.body_params(request, asynchronous=True)
+
+    assert body["tools"] == [{**advisor_tool, "model": sent_model}]
