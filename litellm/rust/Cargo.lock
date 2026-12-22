@@ -5530,6 +5530,7 @@ dependencies = [
  "flate2",
  "litellm-error",
  "litellm-http",
+ "reqwest",
  "rstest",
  "serde",
  "serde_json",

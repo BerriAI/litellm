@@ -4,11 +4,12 @@ use litellm_http::Client;
 use litellm_spend_clickhouse::{
     Config, Error, SessionFilter, SpendLogCount, SpendLogFilter, SpendLogLookup, SpendLogPage,
     SpendLogPayload, SpendLogPickedSessions, SpendLogSessionCount, SpendLogSessionPage,
-    SpendLogSessionsCount, SpendLogSessionsNewestFirst, SpendLogSessionsOldestFirst,
-    SpendLogSessionsPicked, SpendLogsCount, SpendLogsNewestFirst, SpendLogsOldestFirst,
-    ensure_schema, insert_rows, read,
+    SpendLogSessionRequestCount, SpendLogSessionRequests, SpendLogSessionsCount,
+    SpendLogSessionsNewestFirst, SpendLogSessionsOldestFirst, SpendLogSessionsPicked,
+    SpendLogsCount, SpendLogsNewestFirst, SpendLogsOfSession, SpendLogsOfSessionCount,
+    SpendLogsOldestFirst, ensure_schema, insert_rows, read,
 };
-use litellm_storage_clickhouse::{execute_read, execute_statement};
+use litellm_storage_clickhouse::{Query, execute_read, execute_statement};
 use rstest::{fixture, rstest};
 use serde_json::{Value, json};
 use testcontainers_modules::{
@@ -209,7 +210,8 @@ async fn spend_schema_preserves_existing_tables_and_reconciles_retention(
         applied["data"],
         json!([
             {"version":6,"copies":1},{"version":7,"copies":1},
-            {"version":14,"copies":1},{"version":15,"copies":1},{"version":16,"copies":1}
+            {"version":14,"copies":1},{"version":15,"copies":1},{"version":16,"copies":1},
+            {"version":17,"copies":1}
         ])
     );
     database.close().await;
@@ -442,14 +444,6 @@ fn total(body: &str) -> u64 {
         filter.span_excluded = 1
     },
     &["req-a"]
-)]
-#[case::session_exact(
-    |filter: &mut SpendLogFilter| { filter.session_exact = 1; filter.session_id = "sess-beta".into() },
-    &["req-b"]
-)]
-#[case::session_exact_is_not_a_substring(
-    |filter: &mut SpendLogFilter| { filter.session_exact = 1; filter.session_id = "beta".into() },
-    &[]
 )]
 #[case::search_team(|filter: &mut SpendLogFilter| { filter.has_search = 1; filter.search = "team-2".into() }, &["req-b"])]
 #[case::search_api_key(|filter: &mut SpendLogFilter| { filter.has_search = 1; filter.search = "key-health".into() }, &["req-c"])]
@@ -729,15 +723,37 @@ impl Sessions {
     }
 
     async fn page(&self, page: SpendLogSessionPage) -> Vec<Value> {
-        rows(
-            &read::<SpendLogSessionsNewestFirst>(
-                &self.database.client,
-                &self.database.config,
-                &page,
-            )
-            .await
-            .unwrap(),
+        self.page_in::<SpendLogSessionsNewestFirst>(page).await
+    }
+
+    /// The page as the proxy reads it: the sessions `Q` picks, then those sessions read whole by
+    /// name over the same window and filter, in the order they were picked.
+    async fn page_in<Q: Query<Params = SpendLogSessionPage>>(
+        &self,
+        page: SpendLogSessionPage,
+    ) -> Vec<Value> {
+        let pairs: Vec<(String, String)> = rows(
+            &read::<Q>(&self.database.client, &self.database.config, &page)
+                .await
+                .unwrap(),
         )
+        .iter()
+        .map(|pick| {
+            (
+                pick["session_key"].as_str().unwrap().to_owned(),
+                pick["session_api_key"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+        let named: Vec<(&str, &str)> = pairs
+            .iter()
+            .map(|(session, key)| (session.as_str(), key.as_str()))
+            .collect();
+        let whole = self.picked(page.sessions, &named).await;
+        named
+            .iter()
+            .filter_map(|pair| whole.iter().find(|row| session_of(row) == *pair).cloned())
+            .collect()
     }
 
     /// The page rows of the named `(session, api key)` pairs, ordered by `request_id`.
@@ -792,6 +808,17 @@ fn rows(body: &str) -> Vec<Value> {
         .as_array()
         .unwrap()
         .clone()
+}
+
+/// The `(session key, api key)` a row of a page of sessions stands for.
+fn session_of(row: &Value) -> (&str, &str) {
+    let session = row["session_id"].as_str().unwrap();
+    let key = if session.is_empty() {
+        row["request_id"].as_str().unwrap()
+    } else {
+        session
+    };
+    (key, row["api_key"].as_str().unwrap())
 }
 
 fn ids(rows: &[Value]) -> Vec<&str> {
@@ -992,15 +1019,7 @@ async fn session_pages_follow_each_other_without_overlap(#[future(awt)] sessions
 #[tokio::test]
 async fn oldest_first_session_pages_continue_after_the_cursor(#[future(awt)] sessions: Sessions) {
     let read_page = async |page: SpendLogSessionPage| {
-        rows(
-            &read::<SpendLogSessionsOldestFirst>(
-                &sessions.database.client,
-                &sessions.database.config,
-                &page,
-            )
-            .await
-            .unwrap(),
-        )
+        sessions.page_in::<SpendLogSessionsOldestFirst>(page).await
     };
     let first = read_page(SpendLogSessionPage {
         sessions: sessions.filter(),
@@ -1116,14 +1135,13 @@ async fn session_totals_add_up_the_requests_inside_the_window(#[future(awt)] ses
 
 #[rstest]
 #[tokio::test]
-async fn session_totals_count_only_the_requests_the_filter_keeps(
+async fn session_totals_add_up_the_requests_the_filter_keeps_and_count_every_request(
     #[future(awt)] sessions: Sessions,
 ) {
     let mut filter = sessions.filter();
     filter.filter.has_model = 1;
     filter.filter.model = "gpt".into();
     filter.filter.session_id = "chat".into();
-    filter.filter.session_exact = 1;
     filter.filter.has_api_key = 1;
     filter.filter.api_key = "key-1".into();
     let page = sessions
@@ -1134,9 +1152,13 @@ async fn session_totals_count_only_the_requests_the_filter_keeps(
         })
         .await;
     assert_eq!(ids(&page), ["req-s1"]);
-    assert_eq!(integer(&page[0]["session_total_count"]), 1);
+    assert_eq!(integer(&page[0]["session_total_count"]), 3);
     assert_eq!(page[0]["session_total_spend"].as_f64(), Some(1.0));
     assert_eq!(page[0]["session_models"], json!(["gpt"]));
+    assert_eq!(
+        integer(&page[0]["last_activity_ms"]),
+        sessions.start + 1_000
+    );
     sessions.database.close().await;
 }
 
@@ -1274,7 +1296,8 @@ async fn picked_session_is_totalled_over_the_requests_the_filter_keeps(
     filter.filter.model = "gpt".into();
     let picked = sessions.picked(filter, &[("chat", "key-1")]).await;
     assert_eq!(ids(&picked), ["req-s1"]);
-    assert_eq!(integer(&picked[0]["session_total_count"]), 1);
+    assert_eq!(integer(&picked[0]["session_total_count"]), 3);
+    assert_eq!(picked[0]["session_total_spend"].as_f64(), Some(1.0));
     assert_eq!(
         integer(&picked[0]["last_activity_ms"]),
         sessions.start + 1_000
@@ -1324,13 +1347,232 @@ async fn session_a_filter_keeps_one_request_of_is_counted_whole_by_name_inside_t
         })
         .await;
     assert_eq!(ids(&page), ["req-s2"]);
-    assert_eq!(integer(&page[0]["session_total_count"]), 1);
+    assert_eq!(integer(&page[0]["session_total_count"]), 3);
     assert_eq!(page[0]["session_total_spend"].as_f64(), Some(2.0));
-    let whole = sessions
-        .picked(sessions.filter(), &[("chat", "key-1")])
-        .await;
-    assert_eq!(integer(&whole[0]["session_total_count"]), 3);
     sessions.database.close().await;
+}
+
+async fn session_requests(sessions: &Sessions, session_id: &str, offset: u64) -> Vec<Value> {
+    rows(
+        &read::<SpendLogsOfSession>(
+            &sessions.database.client,
+            &sessions.database.config,
+            &SpendLogSessionRequests {
+                session_id: session_id.into(),
+                start_ms: 0,
+                end_ms: sessions.start + 86_400_000,
+                limit: 2,
+                offset,
+            },
+        )
+        .await
+        .unwrap(),
+    )
+}
+
+async fn session_request_count(sessions: &Sessions, session_id: &str, limit: u64) -> u64 {
+    total(
+        &read::<SpendLogsOfSessionCount>(
+            &sessions.database.client,
+            &sessions.database.config,
+            &SpendLogSessionRequestCount {
+                session_id: session_id.into(),
+                start_ms: 0,
+                end_ms: sessions.start + 86_400_000,
+                limit,
+            },
+        )
+        .await
+        .unwrap(),
+    )
+}
+
+#[rstest]
+#[case::first_page("chat", 0, &["req-k1", "req-s3"])]
+#[case::later_page("chat", 2, &["req-s2", "req-s1"])]
+#[case::last_page_reaches_before_the_logs_page_window("chat", 4, &["req-s0"])]
+#[case::name_is_exact_not_a_substring("cha", 0, &[])]
+#[tokio::test]
+async fn session_drawer_reads_every_request_of_the_session_newest_first(
+    #[future(awt)] sessions: Sessions,
+    #[case] session_id: &str,
+    #[case] offset: u64,
+    #[case] expected: &[&str],
+) {
+    sessions
+        .insert(vec![spend_row(
+            "s2",
+            sessions.start + 3_000,
+            json!({"call_type":"acompletion","team_id":"team-1","api_key":"key-1",
+            "session_id":"chat","status":"failure","model":"claude","spend":2.0}),
+        )])
+        .await;
+    assert_eq!(
+        ids(&session_requests(&sessions, session_id, offset).await),
+        expected
+    );
+    sessions.database.close().await;
+}
+
+#[rstest]
+#[case::every_request_stored_twice_counted_once("chat", 100, 5)]
+#[case::stops_at_the_cap("chat", 3, 3)]
+#[case::unknown_session("cha", 100, 0)]
+#[tokio::test]
+async fn session_drawer_count_stops_at_its_cap(
+    #[future(awt)] sessions: Sessions,
+    #[case] session_id: &str,
+    #[case] limit: u64,
+    #[case] expected: u64,
+) {
+    sessions
+        .insert(vec![spend_row(
+            "s1",
+            sessions.start + 1_000,
+            json!({"call_type":"acompletion","team_id":"team-1","api_key":"key-1",
+            "session_id":"chat","status":"success","model":"gpt","spend":1.0}),
+        )])
+        .await;
+    assert_eq!(
+        session_request_count(&sessions, session_id, limit).await,
+        expected
+    );
+    sessions.database.close().await;
+}
+
+/// The drawer finds a session's rows through the `session_id` skip index instead of scanning
+/// the table, so it reads the few granules that hold them.
+#[rstest]
+#[tokio::test]
+async fn session_drawer_reads_only_the_granules_that_hold_the_session(
+    #[future(awt)] database: Database,
+) {
+    ensure_schema(&database.client, &database.config)
+        .await
+        .unwrap();
+    let name = database.config.storage().database().to_owned();
+    database
+        .execute(&format!(
+            "INSERT INTO `{name}`.spend_logs (request_id, team_id, api_key, session_id, \
+             start_time, end_time) SELECT concat('req-', toString(number)), 'team-1', 'key-1', \
+             if(number IN (100, 150000), 'needle', concat('hay-', toString(number))), \
+             now64(3) - toIntervalSecond(number), now64(3) - toIntervalSecond(number) \
+             FROM numbers(200000)"
+        ))
+        .await;
+    let page = rows(
+        &read::<SpendLogsOfSession>(
+            &database.client,
+            &database.config,
+            &SpendLogSessionRequests {
+                session_id: "needle".into(),
+                start_ms: 0,
+                end_ms: i64::from(i32::MAX) * 1_000,
+                limit: 50,
+                offset: 0,
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(ids(&page), ["req-100", "req-150000"]);
+    database.execute("SYSTEM FLUSH LOGS").await;
+    let read = database
+        .read(&format!(
+            "SELECT read_rows FROM system.query_log WHERE type = 'QueryFinish' \
+             AND has(databases, '{name}') AND query LIKE '%ORDER BY start_time DESC, request_id ASC%' \
+             ORDER BY event_time_microseconds DESC LIMIT 1"
+        ))
+        .await;
+    assert!(
+        integer(&read["data"][0]["read_rows"]) < 200_000 / 4,
+        "{read}"
+    );
+    database.close().await;
+}
+
+/// More sessions than a URL can name, each under its own key, read whole by name.
+#[rstest]
+#[tokio::test]
+async fn page_of_hundreds_of_sessions_is_read_whole_by_name(#[future(awt)] sessions: Sessions) {
+    const MANY: usize = 700;
+    sessions
+        .insert(
+            (0..MANY)
+                .map(|index| {
+                    spend_row(
+                        &format!("many-{index:04}"),
+                        sessions.start + 9_000,
+                        json!({"call_type":"acompletion","team_id":"team-3",
+                            "api_key":format!("{index:064x}"),
+                            "session_id":format!("session-{index:032}"),"status":"success"}),
+                    )
+                })
+                .collect(),
+        )
+        .await;
+    let page = sessions
+        .page(SpendLogSessionPage {
+            sessions: sessions.filter(),
+            limit: 1000,
+            ..SpendLogSessionPage::default()
+        })
+        .await;
+    assert_eq!(page.len(), MANY + 5);
+    assert_eq!(
+        page.iter()
+            .filter(|row| integer(&row["session_total_count"]) == 1)
+            .count(),
+        MANY + 3
+    );
+    sessions.database.close().await;
+}
+
+#[derive(serde::Serialize)]
+struct NoParameters {}
+
+/// A read that runs for longer than any test waits for it.
+struct Endless;
+
+impl Query for Endless {
+    type Params = NoParameters;
+    type Row = Value;
+
+    const SQL: &'static str =
+        "SELECT count() FROM numbers_mt(1000000000000) WHERE NOT ignore(sipHash64(number))";
+}
+
+#[rstest]
+#[tokio::test]
+async fn read_the_caller_gives_up_on_stops_running_in_clickhouse(
+    #[future(awt)] database: Database,
+) {
+    ensure_schema(&database.client, &database.config)
+        .await
+        .unwrap();
+    let abandoned = tokio::time::timeout(
+        Duration::from_millis(1_500),
+        read::<Endless>(&database.client, &database.config, &NoParameters {}),
+    )
+    .await;
+    assert!(abandoned.is_err());
+    let running = async || {
+        integer(
+            &database
+                .read(
+                    "SELECT count() AS total FROM system.processes \
+                     WHERE query LIKE '%numbers_mt(1000000000000)%' \
+                     AND query NOT LIKE '%system.processes%'",
+                )
+                .await["data"][0]["total"],
+        )
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while running().await != 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(running().await, 0);
+    database.close().await;
 }
 
 const DENSE_ROWS: usize = 30_000;
@@ -1555,6 +1797,10 @@ async fn session_page_deep_in_large_parts_follows_the_sort(
             descending,
         ))
     });
-    assert_eq!(request_ids(&body), expected);
+    let picked: Vec<String> = rows(&body)
+        .iter()
+        .map(|pick| pick["session_key"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(picked, expected);
     dense.database.close().await;
 }

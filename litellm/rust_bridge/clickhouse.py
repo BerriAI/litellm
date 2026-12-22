@@ -33,7 +33,6 @@ class SpendLogFilter(TypedDict):
     has_key_alias: ReadOnly[int]
     key_alias: ReadOnly[str]
     session_id: ReadOnly[str]
-    session_exact: ReadOnly[int]
     status: ReadOnly[str]
     cache_hit: ReadOnly[str]
     has_error_message: ReadOnly[int]
@@ -87,6 +86,23 @@ class SpendLogPickedSessions(SessionFilter):
 
     picked_sessions: ReadOnly[Sequence[str]]
     picked_api_keys: ReadOnly[Sequence[str]]
+
+
+class SpendLogSessionRequests(TypedDict):
+    """The requests of one session inside an inclusive window, newest first."""
+
+    session_id: ReadOnly[str]
+    start_ms: ReadOnly[int]
+    end_ms: ReadOnly[int]
+    limit: ReadOnly[int]
+    offset: ReadOnly[int]
+
+
+class SpendLogSessionRequestCount(TypedDict):
+    session_id: ReadOnly[str]
+    start_ms: ReadOnly[int]
+    end_ms: ReadOnly[int]
+    limit: ReadOnly[int]
 
 
 class SpendLogLookup(TypedDict):
@@ -153,6 +169,12 @@ class ClickHouseSpendStorage:
 
     async def count_spend_log_sessions(self, params: SpendLogSessionCount) -> Sequence[Mapping[str, object]]:
         return _ROWS.validate_json(await self._native.count_spend_log_sessions(params))["data"]
+
+    async def list_session_spend_logs(self, params: SpendLogSessionRequests) -> Sequence[Mapping[str, object]]:
+        return _ROWS.validate_json(await self._native.list_session_spend_logs(params))["data"]
+
+    async def count_session_spend_logs(self, params: SpendLogSessionRequestCount) -> Sequence[Mapping[str, object]]:
+        return _ROWS.validate_json(await self._native.count_session_spend_logs(params))["data"]
 
     async def spend_log_payload(self, params: SpendLogLookup) -> Sequence[Mapping[str, object]]:
         return _ROWS.validate_json(await self._native.spend_log_payload(params))["data"]

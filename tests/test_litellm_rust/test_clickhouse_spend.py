@@ -2,6 +2,8 @@ import base64
 import gzip
 import json
 import time
+from email.parser import BytesParser
+from email.policy import HTTP
 from types import MappingProxyType
 from typing import Final
 from urllib.parse import parse_qs, urlsplit
@@ -10,7 +12,7 @@ import pytest
 
 from litellm.rust_bridge._rust import ClickHouseSpendConfig, RustClickHouseSpendStorage
 from litellm.rust_bridge.clickhouse import ClickHouseSpendStorage, SessionFilter, SpendLogFilter, SpendStorageConfig
-from tests.test_litellm_rust.support.recording_server import RecordingServer, ResponseSpec
+from tests.test_litellm_rust.support.recording_server import RecordedRequest, RecordingServer, ResponseSpec
 
 pytestmark = pytest.mark.requires_rust_extension
 
@@ -131,7 +133,6 @@ _SPEND_LOG_FILTER: Final = SpendLogFilter(
     has_key_alias=0,
     key_alias="",
     session_id="",
-    session_exact=0,
     status="",
     cache_hit="",
     has_error_message=0,
@@ -151,8 +152,24 @@ _SPEND_LOG_FILTER: Final = SpendLogFilter(
 )
 
 
+def _sent(request: RecordedRequest) -> dict[str, list[str]]:
+    """The settings in the URL and the statement and its parameters in the multipart body."""
+    body: Final = BytesParser(policy=HTTP).parsebytes(
+        f"Content-Type: {request.headers['content-type']}\r\n\r\n".encode() + request.raw_body
+    )
+    fields: Final = {
+        str(part.get_param("name", header="content-disposition")): [str(part.get_payload(decode=True), "utf-8")]
+        for part in body.iter_parts()
+    }
+    return {**parse_qs(urlsplit(request.path).query, keep_blank_values=True), **fields}
+
+
 def _read_query(recording_server: RecordingServer) -> dict[str, list[str]]:
-    return parse_qs(urlsplit(recording_server.requests[0].path).query, keep_blank_values=True)
+    return _sent(recording_server.requests[0])
+
+
+def _sql(recording_server: RecordingServer) -> str:
+    return _read_query(recording_server)["query"][0]
 
 
 @pytest.mark.parametrize(("descending", "direction"), ((True, "start_time DESC"), (False, "start_time ASC")))
@@ -166,7 +183,7 @@ async def test_spend_log_page_is_a_readonly_parameterized_read(
         {**_SPEND_LOG_FILTER, "limit": 50, "offset": 100}, descending=descending
     )
     assert rows == [{"request_id": "request-1", "start_ms": "1500"}]
-    sql: Final = recording_server.requests[0].raw_body.decode()
+    sql: Final = _sql(recording_server)
     assert direction in sql
     assert "team'" not in sql
     assert "needle" not in sql
@@ -225,7 +242,7 @@ async def test_spend_log_count_and_payload_return_clickhouse_rows(recording_serv
     assert await storage.spend_log_payload({"request_id": "request-1", "start_ms": 0, "end_ms": 9}) == [
         {"request_id": "request-1", "messages": "[]"}
     ]
-    count, payload = (parse_qs(urlsplit(request.path).query) for request in recording_server.requests)
+    count, payload = (_sent(request) for request in recording_server.requests)
     assert (count["param_limit"], "param_offset" in count) == (["10001"], False)
     assert (payload["param_request_id"], payload["readonly"]) == (["request-1"], ["1"])
 
@@ -258,7 +275,7 @@ async def test_spend_log_session_page_is_a_readonly_parameterized_read(
         descending=descending,
     )
     assert rows == [{"request_id": "request-1", "last_activity_ms": "1500"}]
-    sql: Final = recording_server.requests[0].raw_body.decode()
+    sql: Final = _sql(recording_server)
     assert direction in sql
     assert "chat'" not in sql
     query: Final = _read_query(recording_server)
@@ -302,7 +319,7 @@ async def test_picked_spend_log_sessions_are_a_readonly_read_naming_each_session
         {**_SESSION_FILTER, "picked_sessions": ("chat' OR 1", "request-9"), "picked_api_keys": ("key-1", "key-2")}
     )
     assert rows == [{"request_id": "request-1", "session_total_count": "2"}]
-    sql: Final = recording_server.requests[0].raw_body.decode()
+    sql: Final = _sql(recording_server)
     assert "chat'" not in sql
     assert "ORDER BY" not in sql
     query: Final = _read_query(recording_server)
@@ -327,6 +344,30 @@ async def test_spend_log_session_count_returns_clickhouse_rows(recording_server:
         False,
         ["1"],
     )
+
+
+@pytest.mark.asyncio
+async def test_session_spend_logs_and_count_name_the_session_as_a_parameter(recording_server: RecordingServer) -> None:
+    recording_server.expected_requests = 2
+    recording_server.enqueue(ResponseSpec(body={"data": [{"request_id": "request-1"}]}))
+    recording_server.enqueue(ResponseSpec(body={"data": [{"total": "1"}]}))
+    storage: Final = ClickHouseSpendStorage(SpendStorageConfig(recording_server.base_url, "spend_test"))
+    session: Final = "chat' OR 1"
+    assert await storage.list_session_spend_logs(
+        {"session_id": session, "start_ms": 0, "end_ms": 9, "limit": 50, "offset": 100}
+    ) == [{"request_id": "request-1"}]
+    assert await storage.count_session_spend_logs({"session_id": session, "start_ms": 0, "end_ms": 9, "limit": 10_001}) == [
+        {"total": "1"}
+    ]
+    page, count = (_sent(request) for request in recording_server.requests)
+    assert [session not in sent["query"][0] for sent in (page, count)] == [True, True]
+    assert (page["param_session_id"], page["param_limit"], page["param_offset"], page["readonly"]) == (
+        [session],
+        ["50"],
+        ["100"],
+        ["1"],
+    )
+    assert (count["param_session_id"], count["param_limit"], "param_offset" in count) == ([session], ["10001"], False)
 
 
 @pytest.mark.asyncio

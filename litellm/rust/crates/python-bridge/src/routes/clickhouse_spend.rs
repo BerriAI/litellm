@@ -3,9 +3,10 @@ use std::collections::BTreeMap;
 use litellm_http::ClientVariant;
 use litellm_spend_clickhouse::{
     Config, Error, SpendLogCount, SpendLogLookup, SpendLogPage, SpendLogPayload,
-    SpendLogPickedSessions, SpendLogSessionCount, SpendLogSessionPage, SpendLogSessionsCount,
-    SpendLogSessionsNewestFirst, SpendLogSessionsOldestFirst, SpendLogSessionsPicked,
-    SpendLogsCount, SpendLogsNewestFirst, SpendLogsOldestFirst, read,
+    SpendLogPickedSessions, SpendLogSessionCount, SpendLogSessionPage, SpendLogSessionRequestCount,
+    SpendLogSessionRequests, SpendLogSessionsCount, SpendLogSessionsNewestFirst,
+    SpendLogSessionsOldestFirst, SpendLogSessionsPicked, SpendLogsCount, SpendLogsNewestFirst,
+    SpendLogsOfSession, SpendLogsOfSessionCount, SpendLogsOldestFirst, read,
 };
 use litellm_storage_clickhouse::Query;
 use pyo3::{
@@ -137,6 +138,24 @@ impl RustClickHouseSpendStorage {
         #[pyo3(from_py_with = litellm_host_python::from_py_argument)] params: SpendLogSessionCount,
     ) -> PyResult<Bound<'py, PyAny>> {
         self.read::<SpendLogSessionsCount>(py, params)
+    }
+
+    fn list_session_spend_logs<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = litellm_host_python::from_py_argument)]
+        params: SpendLogSessionRequests,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.read::<SpendLogsOfSession>(py, params)
+    }
+
+    fn count_session_spend_logs<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = litellm_host_python::from_py_argument)]
+        params: SpendLogSessionRequestCount,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.read::<SpendLogsOfSessionCount>(py, params)
     }
 
     fn spend_log_payload<'py>(
