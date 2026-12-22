@@ -3,6 +3,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final
 
 import httpx
+from pydantic import BaseModel
 from typing_extensions import TypedDict
 
 import litellm
@@ -32,6 +33,28 @@ else:
     LoggingClass = Any
 
 
+HF_INFERENCE_MODELS_URL: Final = "https://router.huggingface.co/hf-inference/models"
+
+
+def _configured_api_base(api_base: object) -> str | None:
+    for candidate in (api_base, os.getenv("HF_API_BASE"), os.getenv("HUGGINGFACE_API_BASE")):
+        if isinstance(candidate, str) and candidate:
+            return candidate
+    return None
+
+
+class _HFInferenceRerankBody(BaseModel, frozen=True):
+    inputs: Mapping[str, Any]
+    parameters: Mapping[str, Any]
+
+
+def _sent_rerank_params(request_data: Mapping[str, Any]) -> Mapping[str, Any]:
+    if "inputs" not in request_data:
+        return request_data
+    body: Final = _HFInferenceRerankBody.model_validate(request_data)
+    return {**body.inputs, **body.parameters}
+
+
 class HuggingFaceRerankResponseItem(TypedDict):
     """Type definition for HuggingFace rerank API response items."""
 
@@ -51,16 +74,6 @@ HuggingFaceRerankResponseList = list[HuggingFaceRerankResponseItem]
 
 
 class HuggingFaceRerankConfig(BaseRerankConfig):
-    def get_api_base(self, model: str, api_base: str | None) -> str:
-        if api_base is not None:
-            return api_base
-        elif os.getenv("HF_API_BASE") is not None:
-            return os.getenv("HF_API_BASE", "")
-        elif os.getenv("HUGGINGFACE_API_BASE") is not None:
-            return os.getenv("HUGGINGFACE_API_BASE", "")
-        else:
-            return "https://api-inference.huggingface.co"
-
     def get_complete_url(
         self,
         api_base: str | None,
@@ -68,9 +81,13 @@ class HuggingFaceRerankConfig(BaseRerankConfig):
         optional_params: Mapping[str, object] | None = None,
     ) -> str:
         """
-        Get the complete URL for the API call, including the /rerank suffix if necessary.
+        A configured api_base is a TEI server or Inference Endpoint, which serves `/rerank`.
+        Without one the call goes to Hugging Face's hf-inference text-ranking route for the model.
         """
-        return ensure_api_route(self.get_api_base(model=model, api_base=api_base), "rerank")
+        configured_api_base: Final = _configured_api_base(api_base)
+        if configured_api_base is None:
+            return f"{HF_INFERENCE_MODELS_URL}/{model}"
+        return ensure_api_route(configured_api_base, "rerank")
 
     def get_supported_cohere_rerank_params(self, model: str) -> list[str]:
         return [
@@ -151,8 +168,12 @@ class HuggingFaceRerankConfig(BaseRerankConfig):
             raise ValueError("query is required for HuggingFace rerank")
         if "texts" not in optional_rerank_params:
             raise ValueError("Cohere 'documents' param is required for HuggingFace rerank")
-        # Ensure return_text is a boolean value
-        # HuggingFace API expects return_text parameter, corresponding to our return_documents parameter
+        if _configured_api_base((litellm_params or {}).get("api_base")) is None:
+            return {
+                "inputs": {"query": optional_rerank_params["query"], "texts": optional_rerank_params["texts"]},
+                "parameters": {k: v for k, v in optional_rerank_params.items() if k not in ("query", "texts")},
+            }
+
         request_body: Final[dict[str, object]] = {
             "raw_scores": False,
             "truncation_direction": "Right",
@@ -181,16 +202,19 @@ class HuggingFaceRerankConfig(BaseRerankConfig):
                 status_code=getattr(raw_response, "status_code", 500),
             )
 
+        sent: Final = _sent_rerank_params(request_data)
+        is_hf_inference_request: Final = "inputs" in request_data
+
         # Use standard litellm token counter for proper token estimation
-        input_text = request_data.get("query", "")
+        input_text = sent.get("query", "")
         try:
             # Calculate tokens for the raw response JSON string
             response_text: Final = str(raw_response_json)
             estimated_output_tokens = token_counter(model=model, text=response_text)
 
             # Calculate input tokens from query and documents
-            query: Final = request_data.get("query", "")
-            documents: Final = request_data.get("texts", [])
+            query: Final = sent.get("query", "")
+            documents: Final = sent.get("texts", [])
 
             # Convert documents to string if they're not already
             documents_text = ""
@@ -213,8 +237,8 @@ class HuggingFaceRerankConfig(BaseRerankConfig):
         rerank_meta = RerankResponseMeta(api_version={"version": "1.0"}, billed_units=_billed_units, tokens=_tokens)
 
         # Check if documents should be returned based on request parameters
-        should_return_documents = request_data.get("return_text", False) or request_data.get("return_documents", False)
-        original_documents: Final = request_data.get("texts", [])
+        should_return_documents = sent.get("return_text", False) or sent.get("return_documents", False)
+        original_documents: Final = sent.get("texts", [])
 
         results: Final[list[RerankResponseResult]] = []
         for item in raw_response_json:
@@ -246,9 +270,10 @@ class HuggingFaceRerankConfig(BaseRerankConfig):
 
             results.append(result)
 
+        top_n: Final = sent.get("top_n") if is_hf_inference_request else None
         return RerankResponse(
             id=str(uuid.uuid4()),
-            results=results,
+            results=results[:top_n] if isinstance(top_n, int) else results,
             meta=rerank_meta,
         )
 

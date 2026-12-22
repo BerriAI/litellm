@@ -212,7 +212,7 @@ def test_huggingface_rerank_return_documents(mock_post):
 
     mock_post.assert_called_once()
     request_data = json.loads(mock_post.call_args.kwargs["data"])
-    assert request_data.get("return_text") is True
+    assert request_data["parameters"]["return_text"] is True
 
     assert response.results is not None
     assert len(response.results) == 2
@@ -229,7 +229,7 @@ def test_huggingface_rerank_config() -> None:
     config: Final = HuggingFaceRerankConfig()
 
     # Test complete URL generation
-    assert config.get_complete_url(None, "test") == "https://api-inference.huggingface.co/rerank"
+    assert config.get_complete_url(None, "org/test") == "https://router.huggingface.co/hf-inference/models/org/test"
 
     # Test custom API base
     custom_url = config.get_complete_url("https://custom.huggingface.co", "test")
@@ -274,7 +274,10 @@ def test_request_transformation() -> None:
     optional_params: Final = OptionalRerankParams(query="hello", texts=["hello", "world"], top_n=2, return_text=True)
 
     request_body: Final = config.transform_rerank_request(
-        model="test", optional_rerank_params=optional_params, headers={}
+        model="test",
+        optional_rerank_params=optional_params,
+        headers={},
+        litellm_params={"api_base": "https://tei.example.com"},
     )
 
     expected_request: Final = {
@@ -380,7 +383,7 @@ def test_huggingface_rerank_request_payload(mock_post: MagicMock) -> None:
 
     # Verify URL
     call_url: Final = mock_post.call_args.kwargs["url"]
-    assert call_url == "https://api-inference.huggingface.co/rerank"
+    assert call_url == "https://router.huggingface.co/hf-inference/models/BAAI/bge-reranker-base"
 
     # Verify headers
     headers: Final = mock_post.call_args.kwargs["headers"]
@@ -390,32 +393,57 @@ def test_huggingface_rerank_request_payload(mock_post: MagicMock) -> None:
     # Verify request body
     request_data: Final = json.loads(mock_post.call_args.kwargs["data"])
     expected_request: Final = {
-        "query": "hello",
-        "texts": ["hello", "world"],
-        "raw_scores": False,
-        "return_text": True,
-        "truncation_direction": "Right",
-        "top_n": 2,
+        "inputs": {"query": "hello", "texts": ["hello", "world"]},
+        "parameters": {"return_text": True, "top_n": 2},
     }
 
     assert request_data == expected_request
 
     assert response.results is not None
-    assert len(response.results) == 2
+    assert [result["document"] for result in response.results] == [{"text": "hello"}, {"text": "world"}]
 
 
-def test_huggingface_rerank_forwards_truncate_options() -> None:
-    expected_request: Final = {
-        "query": "hello",
-        "texts": ["hello", "world"],
-        "raw_scores": False,
-        "return_text": False,
-        "truncation_direction": "Left",
-        "truncate": True,
-    }
+@pytest.mark.parametrize(
+    ("configured_by", "expected_url", "expected_request"),
+    [
+        (
+            None,
+            "https://router.huggingface.co/hf-inference/models/BAAI/bge-reranker-base",
+            {
+                "inputs": {"query": "hello", "texts": ["hello", "world"]},
+                "parameters": {"return_text": False, "truncate": True, "truncation_direction": "Left"},
+            },
+        ),
+        *(
+            (
+                configured_by,
+                "https://tei.example.com/rerank",
+                {
+                    "query": "hello",
+                    "texts": ["hello", "world"],
+                    "raw_scores": False,
+                    "return_text": False,
+                    "truncation_direction": "Left",
+                    "truncate": True,
+                },
+            )
+            for configured_by in ("api_base", "HF_API_BASE", "HUGGINGFACE_API_BASE")
+        ),
+    ],
+)
+def test_huggingface_rerank_forwards_truncate_options(
+    monkeypatch: pytest.MonkeyPatch,
+    configured_by: str | None,
+    expected_url: str,
+    expected_request: dict[str, object],
+) -> None:
+    monkeypatch.delenv("HF_API_BASE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_API_BASE", raising=False)
+    if configured_by is not None and configured_by != "api_base":
+        monkeypatch.setenv(configured_by, "https://tei.example.com")
 
     def respond(request: httpx.Request) -> httpx.Response:
-        assert request.url == "https://api-inference.huggingface.co/rerank"
+        assert request.url == expected_url
         assert request.headers["Authorization"] == "Bearer test_api_key"
         assert json.loads(request.content) == expected_request
         return httpx.Response(200, json=[{"index": 0, "score": 0.9}])
@@ -429,8 +457,29 @@ def test_huggingface_rerank_forwards_truncate_options() -> None:
             return_documents=False,
             truncate=True,
             truncation_direction="Left",
+            api_base="https://tei.example.com" if configured_by == "api_base" else None,
             client=HTTPHandler(client=http_client),
         )
 
     assert response.results is not None
     assert response.results[0]["relevance_score"] == 0.9
+
+
+def test_huggingface_rerank_without_api_base_applies_top_n(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HF_API_BASE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_API_BASE", raising=False)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[{"index": 1, "score": 0.9}, {"index": 0, "score": 0.1}])
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http_client:
+        response: Final = litellm.rerank(
+            model="huggingface/BAAI/bge-reranker-base",
+            query="hello",
+            documents=["world", "hello"],
+            api_key="test_api_key",
+            top_n=1,
+            client=HTTPHandler(client=http_client),
+        )
+
+    assert response.results == [{"index": 1, "relevance_score": 0.9, "document": {"text": "hello"}}]
