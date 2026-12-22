@@ -28,6 +28,7 @@ from litellm.llms.openai.common_utils import CreatedResource, create_may_already
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, proxy_exception_status_code
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, exception_chain
+from litellm.rust_bridge._rust import RustDatabaseFailure
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_has_admin_view
 
 LITELLM_CALL_ID_HEADER: Final = "x-litellm-call-id"
@@ -166,6 +167,8 @@ def _is_database_outage_link(exc: BaseException) -> bool:
     match exc:
         case DBLookupDeadlineExceeded():
             return True
+        case RustDatabaseFailure():
+            return exc.unavailable or exc.kind == "read_only"
         case Exception() if _prisma_is_loaded():
             return _is_prisma_outage(exc)
         case _:

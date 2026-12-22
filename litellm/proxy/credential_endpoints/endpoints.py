@@ -60,7 +60,6 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
     encrypt_value_helper,
 )
-from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
 from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.utils import handle_exception_on_proxy, jsonify_object
 from litellm.repositories.base_repository import is_unique_violation
@@ -1057,9 +1056,9 @@ async def update_credential(
                 status_code=500,
                 detail={"error": CommonProxyErrors.db_not_connected_error.value},
             )
-        credentials_repository: Final = CredentialsRepository(WriterPinnedClient(prisma_client.db))
+        credentials_repository: Final = CredentialsRepository(prisma_client)
         async with DB_RECONCILE_LOCK:
-            db_credential: Final = await credentials_repository.find_by_name(credential_name)
+            db_credential: Final = await credentials_repository.find_by_name(credential_name, prefer_writer=True)
             if db_credential is None:
                 raise _not_found_unless_config_defined(credential_name, "Credential not found in DB.")
             _reject_non_admin_wif_fields(_stored_wif_fields(db_credential), user_api_key_dict)

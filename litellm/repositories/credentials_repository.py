@@ -9,11 +9,15 @@ so reads return the stored values verbatim.
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final, Protocol, TypeAlias
 
+from pydantic import TypeAdapter
+
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.models.credentials import CredentialItem
+from litellm.repositories import rust_database
 from litellm.repositories.base_repository import DbRecord, record_to_dict
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import PrismaTableRepository
+from litellm.rust_bridge._rust import RustCredentialRepository
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -29,6 +33,9 @@ class _PrismaCredentialsDb(Protocol):
 class _PrismaClientView(Protocol):
     @property
     def db(self) -> _PrismaCredentialsDb: ...
+
+
+_CREDENTIAL_ROW: Final = TypeAdapter(Mapping[str, object])
 
 
 class _CredentialsTableRepository(PrismaTableRepository["prisma_models.LiteLLM_CredentialsTable"]):
@@ -52,9 +59,7 @@ class CredentialsRepository:
         return _CredentialsTableRepository(self._prisma_client).table
 
     @staticmethod
-    def _to_model(record: DbRecord | None) -> CredentialItem | None:
-        if record is None:
-            return None
+    def _to_model(record: DbRecord) -> CredentialItem:
         data: Final = record_to_dict(record)
         return CredentialItem.model_validate(
             {
@@ -65,15 +70,20 @@ class CredentialsRepository:
             }
         )
 
-    async def find_all(self) -> Sequence["prisma_models.LiteLLM_CredentialsTable"]:
-        return await self.table.find_many()
+    async def find_all(self) -> Sequence[CredentialItem]:
+        """Every stored credential, read from the writer unless it is down."""
+        rows: Final = await rust_database.required_repository(RustCredentialRepository).find_all()
+        return tuple(self._to_model(_CREDENTIAL_ROW.validate_json(row)) for row in rows)
 
     async def create(self, data: Mapping[str, object]) -> "prisma_models.LiteLLM_CredentialsTable":
         return await self.table.create(data=data)
 
-    async def find_by_name(self, credential_name: str) -> CredentialItem | None:
-        record: Final = await self.table.find_unique(where={"credential_name": credential_name})
-        return self._to_model(record)
+    async def find_by_name(self, credential_name: str, *, prefer_writer: bool = False) -> CredentialItem | None:
+        """The credential, from the writer unless it is down when ``prefer_writer`` is set, else from a replica."""
+        row: Final = await rust_database.required_repository(RustCredentialRepository).find_by_name(
+            credential_name, prefer_writer=prefer_writer
+        )
+        return None if row is None else self._to_model(_CREDENTIAL_ROW.validate_json(row))
 
     async def update_by_name(
         self, credential_name: str, data: Mapping[str, object]

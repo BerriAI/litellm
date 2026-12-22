@@ -40,6 +40,8 @@ from litellm.proxy.credential_endpoints.endpoints import (
 from litellm.proxy.proxy_server import app
 from litellm.types.utils import CredentialItem
 
+pytestmark = pytest.mark.usefixtures("rust_auth_stores")
+
 client = TestClient(app)
 
 
@@ -80,12 +82,6 @@ def _list_credentials():
     return _call_as("GET", "/credentials")
 
 
-def _prisma_without_credential_rows() -> MagicMock:
-    prisma_client = MagicMock()
-    prisma_client.db.litellm_credentialstable.find_unique = AsyncMock(return_value=None)
-    return prisma_client
-
-
 @pytest.fixture
 def credential_store():
     """Stands the credential store up for one test: whether the database is reachable, what
@@ -99,9 +95,7 @@ def credential_store():
         llm_router: object | None = None,
         **repository_calls: AsyncMock,
     ) -> None:
-        patch(
-            "litellm.proxy.proxy_server.prisma_client", _prisma_without_credential_rows() if connected else None
-        ).start()
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock() if connected else None).start()
         patch("litellm.proxy.proxy_server.master_key", "sk-test-master").start()
         patch.object(litellm, "credential_list", list(in_memory)).start()
         app.dependency_overrides[get_llm_router] = lambda: llm_router
@@ -217,31 +211,19 @@ def _credential_row(display_name: str, api_key: str, name: str = "replicated") -
     }
 
 
-def _credentials_table(row: dict | None) -> SimpleNamespace:
-    return SimpleNamespace(
-        find_many=AsyncMock(),
-        create=AsyncMock(),
-        find_unique=AsyncMock(return_value=row),
-        update=AsyncMock(return_value=None),
-    )
+def _credentials_table() -> SimpleNamespace:
+    return SimpleNamespace(create=AsyncMock(), update=AsyncMock(return_value=None))
 
 
-def test_update_credential_merges_onto_the_writer_row_not_a_lagging_replica(restore_credential_list):
+def test_update_credential_merges_onto_the_writer_row_not_a_lagging_replica(restore_credential_list, rust_auth_stores):
     """Regression: PATCH read the row through the read replica and wrote the merged row to the
     writer, so an edit inside the replica lag window wrote back the replica's older label and
     secrets, undoing a relabel or key rotation that had already committed."""
-    from litellm.proxy.db.prisma_client import PrismaWrapper
-    from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
-
-    writer_table = _credentials_table(_credential_row("Relabeled", "sk-B"))
-    reader_table = _credentials_table(_credential_row("Original", "sk-A"))
-    writer_inner = SimpleNamespace(litellm_credentialstable=writer_table)
-    reader_inner = SimpleNamespace(litellm_credentialstable=reader_table)
+    rust_auth_stores.credential.writer = [_credential_row("Relabeled", "sk-B")]
+    rust_auth_stores.credential.rows = [_credential_row("Original", "sk-A")]
+    table = _credentials_table()
     prisma_client = MagicMock()
-    prisma_client.db = RoutingPrismaWrapper(
-        writer=PrismaWrapper(original_prisma=writer_inner, iam_token_db_auth=False),
-        reader=PrismaWrapper(original_prisma=reader_inner, iam_token_db_auth=False),
-    )
+    prisma_client.db = SimpleNamespace(litellm_credentialstable=table)
 
     with (
         patch("litellm.proxy.proxy_server.prisma_client", prisma_client),
@@ -252,10 +234,9 @@ def test_update_credential_merges_onto_the_writer_row_not_a_lagging_replica(rest
         )
 
     assert response.status_code == 200, response.text
-    written = writer_table.update.await_args.kwargs["data"]
+    written = table.update.await_args.kwargs["data"]
     assert written["display_name"] == "Relabeled"
     assert json.loads(written["credential_values"])["api_key"] == "sk-B"
-    reader_table.find_unique.assert_not_awaited()
 
 
 def _get_jwks(name: str):
@@ -517,7 +498,7 @@ def _serve_credential(
     update_by_name = AsyncMock(return_value=None)
     credential_store(
         in_memory=(served,) if in_memory is None else in_memory,
-        find_by_name=AsyncMock(side_effect=lambda _name: _encrypted_row(served)),
+        find_by_name=AsyncMock(side_effect=lambda _name, **_: _encrypted_row(served)),
         update_by_name=update_by_name,
     )
     return update_by_name
@@ -1514,7 +1495,7 @@ class TestManagementReadsTheStoredCredential:
     pod whose in-memory copy predates another pod's update it would act on superseded values."""
 
     @pytest.mark.asyncio
-    async def test_authoritative_hydrate_prefers_the_row_over_a_stale_memory_copy(self):
+    async def test_authoritative_hydrate_prefers_the_row_over_a_stale_memory_copy(self, rust_auth_stores):
         import litellm
         from litellm.proxy.common_utils.credential_hydration import (
             hydrate_named_credential,
@@ -1534,7 +1515,7 @@ class TestManagementReadsTheStoredCredential:
         }
 
         prisma = MagicMock()
-        prisma.db.litellm_credentialstable.find_unique = AsyncMock(return_value=row)
+        rust_auth_stores.credential.rows.append(row)
 
         with patch.object(litellm, "credential_list", [stale]):  # test-quality-ok: the stale copy under test
             served = await hydrate_named_credential("anthropic-wif", prisma)
@@ -1555,7 +1536,6 @@ class TestManagementReadsTheStoredCredential:
             credential_info={"custom_llm_provider": "anthropic"},
         )
         prisma = MagicMock()
-        prisma.db.litellm_credentialstable.find_unique = AsyncMock(return_value=None)
 
         with patch.object(
             litellm, "credential_list", [only_in_memory]
@@ -2476,7 +2456,6 @@ def test_deleting_the_credential_purges_user_connections(monkeypatch, credential
     table.delete_many = AsyncMock(return_value=None)
     prisma_client.db.litellm_userprovidercredentials = table
     prisma_client.writer_db = prisma_client.db
-    prisma_client.db.litellm_credentialstable.find_unique = AsyncMock(return_value=None)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_client)
     monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
 
@@ -3164,10 +3143,11 @@ class TestCredentialDisplayName:
 
     @pytest.mark.parametrize("display_name", ["\U0001f600" * 255, "Prod\u00a0OpenAI", "Équipe 東京"])
     def test_patch_accepts_visible_unicode_up_to_the_limit_in_code_points(
-        self, restore_credential_list, monkeypatch, display_name
+        self, restore_credential_list, monkeypatch, rust_auth_stores, display_name
     ):
         monkeypatch.setattr(litellm, "credential_list", [_labeled_credential()])
-        table = _credentials_table(_credential_row("Prod OpenAI", "sk-old", name="openai-prod"))
+        rust_auth_stores.credential.rows.append(_credential_row("Prod OpenAI", "sk-old", name="openai-prod"))
+        table = _credentials_table()
         prisma_client = MagicMock()
         prisma_client.db = SimpleNamespace(litellm_credentialstable=table)
         with (
