@@ -36,7 +36,10 @@ from litellm.constants import (
     DEFAULT_IMAGE_TOKEN_COUNT,
     DEFAULT_IMAGE_WIDTH,
     DEFAULT_MAX_RECURSE_DEPTH,
+    GEMINI_2_ONE_PAGE_PDF_TOKENS,
     GEMINI_2_PDF_PAGE_TOKENS,
+    GEMINI_HIGH_PDF_PAGE_TOKENS,
+    GEMINI_LOW_PDF_PAGE_TOKENS,
     GEMINI_PDF_PAGE_TOKENS,
     MAX_IMAGE_URL_DOWNLOAD_SIZE_MB,
     MAX_LONG_SIDE_FOR_IMAGE_HIGH_RES,
@@ -67,7 +70,7 @@ from litellm.litellm_core_utils.prompt_templates.chat_template_tools import (
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_custom_tool_format_to_responses_shape,
 )
-from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
+from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR, gemini_file_detail
 from litellm.litellm_core_utils.tokenizer import HuggingFaceTokenizer, OpenAIEncoding
 
 if TYPE_CHECKING:
@@ -1017,7 +1020,7 @@ TokenCounterFunction = Callable[[str], int]
 Type for a function that counts tokens in a string.
 """
 
-PdfPagePricing: TypeAlias = Literal["openai", "claude", "text", "gemini", "gemini_2"]
+PdfPagePricing: TypeAlias = Literal["openai", "claude", "text", "gemini", "gemini_low", "gemini_high", "gemini_2"]
 PdfDocumentPricing: TypeAlias = PdfPagePricing | Literal["single_image"]
 
 
@@ -2129,14 +2132,38 @@ def _pdf_page_tokens(page: _PdfPage, count_function: TokenCounterFunction, pdf_p
             return _claude_pdf_page_tokens(page, count_function)
         case "text":
             return count_function(page.extract_text() or "")
-        case "gemini":
-            return GEMINI_PDF_PAGE_TOKENS
-        case "gemini_2":
-            return GEMINI_2_PDF_PAGE_TOKENS
+        case "gemini" | "gemini_low" | "gemini_high" | "gemini_2":
+            return _GEMINI_PDF_PAGE_TOKENS[pdf_pricing]
 
 
-def _pdf_document_framing_tokens(pdf_pricing: PdfPagePricing) -> int:
-    return TEXT_READ_PDF_DOCUMENT_TOKENS if pdf_pricing == "text" else 0
+_GEMINI_PDF_PAGE_TOKENS: Final = MappingProxyType(
+    {
+        "gemini": GEMINI_PDF_PAGE_TOKENS,
+        "gemini_low": GEMINI_LOW_PDF_PAGE_TOKENS,
+        "gemini_high": GEMINI_HIGH_PDF_PAGE_TOKENS,
+        "gemini_2": GEMINI_2_PDF_PAGE_TOKENS,
+    }
+)
+
+
+def _pdf_document_tokens(page_tokens: tuple[int, ...], pdf_pricing: PdfPagePricing) -> int:
+    match pdf_pricing:
+        case "text":
+            return sum(page_tokens) + TEXT_READ_PDF_DOCUMENT_TOKENS
+        case "gemini_2" if len(page_tokens) == 1:
+            return GEMINI_2_ONE_PAGE_PDF_TOKENS
+        case _:
+            return sum(page_tokens)
+
+
+def _file_pdf_pricing(pdf_pricing: PdfPagePricing, detail: str | None) -> PdfPagePricing:
+    match pdf_pricing, detail:
+        case "gemini", "low":
+            return "gemini_low"
+        case "gemini", "high":
+            return "gemini_high"
+        case _:
+            return pdf_pricing
 
 
 def _pdf_or_none(operation: Callable[[], T_Retval]) -> T_Retval | None:
@@ -2174,9 +2201,8 @@ def _count_inline_pdf_tokens(
     if reader is None:
         return None
     return _pdf_or_none(
-        lambda: (
-            sum(_pdf_page_tokens(page, count_function, pdf_pricing) for page in reader.pages)
-            + _pdf_document_framing_tokens(pdf_pricing)
+        lambda: _pdf_document_tokens(
+            tuple(_pdf_page_tokens(page, count_function, pdf_pricing) for page in reader.pages), pdf_pricing
         )
     )
 
@@ -2216,17 +2242,15 @@ def _read_page_tokens(page: _ReadPdfPage, pdf_pricing: PdfPagePricing) -> int:
             return _read_claude_page_tokens(page)
         case "text":
             return page.text_tokens
-        case "gemini":
-            return GEMINI_PDF_PAGE_TOKENS
-        case "gemini_2":
-            return GEMINI_2_PDF_PAGE_TOKENS
+        case "gemini" | "gemini_low" | "gemini_high" | "gemini_2":
+            return _GEMINI_PDF_PAGE_TOKENS[pdf_pricing]
 
 
 def _read_pdf_tokens(pages: tuple[_ReadPdfPage, ...] | None, pdf_pricing: PdfDocumentPricing) -> int | None:
     if pages is None or pdf_pricing == "single_image":
         return None
     return _pdf_or_none(
-        lambda: sum(_read_page_tokens(page, pdf_pricing) for page in pages) + _pdf_document_framing_tokens(pdf_pricing)
+        lambda: _pdf_document_tokens(tuple(_read_page_tokens(page, pdf_pricing) for page in pages), pdf_pricing)
     )
 
 
@@ -2701,7 +2725,7 @@ def _count_content_list(
                     c.get("file"),
                     count_function,
                     use_default_image_token_count,
-                    pdf_pricing,
+                    _file_pdf_pricing(pdf_pricing, gemini_file_detail(c)),
                 )
             elif (
                 c["type"] in ("tool_use", "tool_result", "search_result") or c["type"] in _ANTHROPIC_SERVER_TOOL_FIELDS

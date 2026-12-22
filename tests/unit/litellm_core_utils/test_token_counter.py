@@ -14,6 +14,7 @@ import wave
 from collections.abc import Callable, Collection, Iterator, Mapping, Set
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
+from functools import partial
 from itertools import chain
 from queue import SimpleQueue
 from typing import Final, Literal, cast
@@ -3758,6 +3759,54 @@ def test_gemini_prices_every_pdf_page_at_one_flat_rate(
     assert _pdf_cost(model, text_pages, wrap) == 2 * page_tokens
     assert _pdf_cost(model, blank_posters, wrap) == 2 * page_tokens
     assert _pdf_cost(model, scanned_pages, wrap) == 2 * page_tokens
+
+
+@pytest.mark.parametrize(
+    "wrap", [_as_pdf_document, _as_pdf_file, _as_pdf_tool_result], ids=["document", "file", "tool_result"]
+)
+@pytest.mark.parametrize(
+    ("model", "one_page_tokens"), [("vertex_ai/gemini-2.5-flash", 1290), ("gemini/gemini-3.8-flash", 560)]
+)
+def test_gemini_2_prices_a_one_page_pdf_at_five_pages(
+    model: str, one_page_tokens: int, wrap: Callable[[str], Mapping[str, object]]
+):
+    """On 2026-12-22 Vertex gemini-2.5-flash countTokens billed a lone PDF page at 1290 tokens for every page size from
+    100x100 to A3, and 258 a page from two pages up, while gemini-3.8-flash billed a lone page at its usual 560.
+
+    Pricing the lone page at 258 let a request about 1,000 tokens over a key's ITPM limit through."""
+    letter_page: Final = _pdf_base64((_REVENUE_LINE,))
+    tiny_page: Final = _pdf_base64(("",), 100, 100)
+
+    assert _pdf_cost(model, letter_page, wrap) == one_page_tokens
+    assert _pdf_cost(model, tiny_page, wrap) == one_page_tokens
+    assert inline_pdf_token_delta(
+        "", [{"role": "user", "content": [_document(letter_page)]}], "gemini_2"
+    ) == 1290 - _pdf_cost("", letter_page)
+
+
+def _as_pdf_file_asking(pdf_base64: str, ask: Mapping[str, str], *, on_part: bool) -> Mapping[str, object]:
+    file: Final = {"filename": "report.pdf", "file_data": "data:application/pdf;base64," + pdf_base64}
+    return {"type": "file", **ask, "file": file} if on_part else {"type": "file", "file": {**file, **ask}}
+
+
+@pytest.mark.parametrize(("detail", "page_tokens"), [("low", 280), ("medium", 560), ("high", 1120), ("auto", 560)])
+@pytest.mark.parametrize(
+    ("key", "on_part"),
+    [("detail", False), ("detail", True), ("resolution", False)],
+    ids=["file_detail", "part_detail", "file_resolution"],
+)
+def test_gemini_3_prices_pdf_pages_at_the_resolution_the_file_part_asks_for(
+    detail: str, page_tokens: int, key: str, on_part: bool
+):
+    """On 2026-12-22 gemini-3.8-flash countTokens billed a PDF page at 280, 560 and 1120 tokens for media resolution
+    low, medium and high, which LiteLLM sets from a file part's detail. Gemini 2 applies a detail to the whole request,
+    so its pages keep their default rate, which is never under what that resolution bills."""
+    two_pages: Final = _pdf_base64((_REVENUE_LINE, _HEADCOUNT_LINE))
+    asking: Final = partial(_as_pdf_file_asking, ask={key: detail}, on_part=on_part)
+
+    assert _pdf_cost("gemini/gemini-3.8-flash", two_pages, asking) == 2 * page_tokens
+    assert _pdf_cost("vertex_ai/gemini-2.5-flash", two_pages, asking) == 2 * 258
+    assert _pdf_cost("my-private-model", two_pages, asking) == _pdf_cost("my-private-model", two_pages, _as_pdf_file)
 
 
 _BEDROCK_DEEPSEEK_R1_MODELS: Final = ("bedrock/us.deepseek.r1-v1:0", "bedrock/converse/deepseek.r1-v1:0")
