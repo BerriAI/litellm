@@ -234,6 +234,21 @@ def test_completion_with_fallbacks_ignores_a_malformed_top_level_fallbacks_value
     assert _answer_and_attempted_fallbacks(response) == ("primary-resp", 0)
 
 
+@pytest.mark.asyncio
+async def test_async_completion_with_fallbacks_raises_the_primary_error_when_the_top_level_fallbacks_value_is_malformed():
+    with pytest.raises(Exception, match=r"forced failure\. All fallback attempts failed") as raised:
+        await async_completion_with_fallbacks(**_failing_primary_request(), fallbacks="openai/backup-llm")
+
+    assert "valid tuple" in str(raised.value.__cause__)
+
+
+def test_completion_with_fallbacks_raises_the_primary_error_when_the_top_level_fallbacks_value_is_malformed():
+    with pytest.raises(Exception, match=r"forced failure\. All fallback attempts failed") as raised:
+        completion_with_fallbacks(**_failing_primary_request(), fallbacks="openai/backup-llm")
+
+    assert "valid tuple" in str(raised.value.__cause__)
+
+
 def test_process_response_headers_preserves_x_litellm_headers_when_internal():
     """
     `process_response_headers` must not add the `llm_provider-` prefix to

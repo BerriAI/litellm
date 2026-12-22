@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, ParamSpec, TypeAlias, TypeVar
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
@@ -189,19 +189,24 @@ def _fallback_plan(runner_kwargs: Mapping[str, object]) -> _FallbackPlan:
     )
 
 
-def _fallback_attempts(plan: _FallbackPlan) -> Iterator[_FallbackAttempt]:
-    fallbacks: Final = (
-        _FALLBACK_CHAIN.validate_python(plan.top_level_fallbacks or ())
-        if plan.nested_fallbacks is None
-        else plan.nested_fallbacks
-    )
-    return (_fallback_attempt(plan, fallback) for fallback in fallbacks)
-
-
 def _all_attempts_failed(last_error: Exception) -> Exception:
     return Exception(
         f"{last_error}. All fallback attempts failed. Enable verbose logging with `litellm.set_verbose=True` for details."
     )
+
+
+def _top_level_fallbacks(plan: _FallbackPlan, primary_error: Exception) -> FallbackChain:
+    try:
+        return _FALLBACK_CHAIN.validate_python(plan.top_level_fallbacks or ())
+    except ValidationError as malformed_fallbacks:
+        raise _all_attempts_failed(primary_error) from malformed_fallbacks
+
+
+def _fallback_attempts(plan: _FallbackPlan, primary_error: Exception) -> Iterator[_FallbackAttempt]:
+    fallbacks: Final = (
+        _top_level_fallbacks(plan, primary_error) if plan.nested_fallbacks is None else plan.nested_fallbacks
+    )
+    return (_fallback_attempt(plan, fallback) for fallback in fallbacks)
 
 
 async def _fallback_response(plan: _FallbackPlan, attempt: _FallbackAttempt) -> object:
@@ -229,7 +234,7 @@ async def async_completion_with_fallbacks(**kwargs: object) -> object:
     except Exception as primary_error:  # noqa: BLE001  # every failed attempt moves on to the next fallback
         verbose_logger.exception("Fallback attempt failed for model %s: %s", primary.model, primary_error)
         last_error: Exception = primary_error  # rebind-ok: the newest failure names the final error
-        for attempted_fallbacks, attempt in enumerate(_fallback_attempts(plan), start=1):
+        for attempted_fallbacks, attempt in enumerate(_fallback_attempts(plan, primary_error), start=1):
             try:
                 return add_fallback_headers_to_response(
                     response=await _fallback_response(plan, attempt), attempted_fallbacks=attempted_fallbacks
@@ -281,7 +286,7 @@ def completion_with_fallbacks(**kwargs: object) -> object:
     except Exception as primary_error:  # noqa: BLE001  # every failed attempt moves on to the next fallback
         verbose_logger.exception("Fallback attempt failed for model %s: %s", primary.model, primary_error)
         last_error: Exception = primary_error  # rebind-ok: the newest failure names the final error
-        for attempted_fallbacks, attempt in enumerate(_fallback_attempts(plan), start=1):
+        for attempted_fallbacks, attempt in enumerate(_fallback_attempts(plan, primary_error), start=1):
             try:
                 return add_fallback_headers_to_response(
                     response=_completion_with_pre_call_hooks(attempt.kwargs), attempted_fallbacks=attempted_fallbacks
