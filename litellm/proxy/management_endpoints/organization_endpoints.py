@@ -1510,6 +1510,7 @@ async def organization_member_add(
                 organization_id=data.organization_id,
                 prisma_client=prisma_client,
                 create_budget=create_budget,
+                may_match_email=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
             )
 
             updated_users.append(updated_user)
@@ -1820,6 +1821,7 @@ async def add_member_to_organization(
     organization_id: str,
     prisma_client: PrismaClient,
     create_budget: Callable[[], Awaitable[str]] | None = None,
+    may_match_email: bool = False,
 ) -> tuple[LiteLLM_UserTable, LiteLLM_OrganizationMembershipTable]:
     """
     Add a member to an organization
@@ -1830,6 +1832,8 @@ async def add_member_to_organization(
 
     create_budget makes the member's budget. It runs only once the member is known to be addable,
     so a refused member leaves no budget behind
+
+    may_match_email lets the caller add an existing user by email, which is kept to proxy admins
     """
 
     try:
@@ -1848,6 +1852,11 @@ async def add_member_to_organization(
             else ()
         )
 
+        if users_with_email and not may_match_email:
+            raise HTTPException(
+                status_code=403,
+                detail={"error": "Only a proxy admin can add an existing user by email. Use 'user_id' instead."},
+            )
         if len(users_with_email) > 1:
             raise HTTPException(
                 status_code=400,

@@ -2473,17 +2473,45 @@ class _OrgMemberTables:
 
 
 async def _add_org_members(
-    monkeypatch: pytest.MonkeyPatch, tables: _OrgMemberTables, **request: object
+    monkeypatch: pytest.MonkeyPatch,
+    tables: _OrgMemberTables,
+    caller_role: LitellmUserRoles = LitellmUserRoles.PROXY_ADMIN,
+    **request: object,
 ) -> OrganizationAddMemberResponse:
     from litellm.proxy.management_endpoints import organization_endpoints
 
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", tables)
     monkeypatch.setattr(organization_endpoints, "new_budget", tables.new_budget)
+    monkeypatch.setattr(organization_endpoints, "verify_org_access", AsyncMock())
     return await organization_endpoints.organization_member_add(
         data=OrganizationMemberAddRequest(organization_id="org-1", **request),
         http_request=MagicMock(),
-        user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=caller_role),
     )
+
+
+@pytest.mark.asyncio
+async def test_only_a_proxy_admin_adds_an_existing_user_by_email(monkeypatch: pytest.MonkeyPatch) -> None:
+    tables: Final = _OrgMemberTables(users=(LiteLLM_UserTable(user_id="u1", user_email="known@example.com"),))
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _add_org_members(
+            monkeypatch,
+            tables,
+            caller_role=LitellmUserRoles.INTERNAL_USER,
+            member={"role": "internal_user", "user_email": "known@example.com"},
+            max_budget_in_organization=7.0,
+        )
+    created: Final = await _add_org_members(
+        monkeypatch,
+        tables,
+        caller_role=LitellmUserRoles.INTERNAL_USER,
+        member={"role": "internal_user", "user_email": "new@example.com"},
+    )
+
+    assert str(exc_info.value.code) == "403"
+    assert tables.budgets == ()
+    assert [user.user_email for user in created.updated_users] == ["new@example.com"]
 
 
 @pytest.mark.asyncio
