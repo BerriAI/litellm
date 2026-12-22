@@ -70,6 +70,7 @@ import anyio
 import httpx
 from anyio.to_thread import run_sync
 from openai import Stream as OpenAIStream
+from pydantic import BaseModel
 
 import litellm
 import litellm.exceptions as litellm_exceptions
@@ -2664,6 +2665,8 @@ class FallbackResponsesStreamWrapper(BaseResponsesAPIStreamingIterator):
         self._billing_source: object = source_iterator
         self._primary_partial: _PricedPartial | None = None
         self._last_sequence_number = -1
+        self._delivered_response_id: str | None = None
+        self._delivered_response_created_at: int | None = None
         self.response = getattr(source_iterator, "response", None)  # pyright: ignore[reportAttributeAccessIssue]  # copied from the source
         self.model = getattr(source_iterator, "model", None)  # pyright: ignore[reportAttributeAccessIssue]  # see above
         self.logging_obj = getattr(
@@ -2744,25 +2747,56 @@ class FallbackResponsesStreamWrapper(BaseResponsesAPIStreamingIterator):
 
     async def __anext__(self) -> object:  # pyright: ignore[reportIncompatibleMethodOverride]  # yields what the stream yields
         self._iteration_started = True
+        while True:
+            chunk: object = await self._next_or_raise()
+            if self.completed_response is None and getattr(chunk, "type", None) in _RESPONSES_TERMINAL_EVENT_TYPES:
+                self.completed_response = chunk  # pyright: ignore[reportAttributeAccessIssue]  # the terminal event
+            delivered: object | None = self._single_response_lifecycle(chunk)
+            if delivered is None:
+                continue
+            self._yielded_first_chunk = True
+            sequence_number: object = getattr(delivered, "sequence_number", None)
+            if not isinstance(sequence_number, int):
+                return delivered
+            if not self.fallback_headers_adopted:
+                self._last_sequence_number = max(self._last_sequence_number, sequence_number)
+                return delivered
+            self._last_sequence_number = max(self._last_sequence_number + 1, sequence_number)
+            if self._last_sequence_number == sequence_number:
+                return delivered
+            return delivered.model_copy(update={"sequence_number": self._last_sequence_number})  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # a response event, the only item with a sequence_number
+
+    async def _next_or_raise(self) -> object:
         try:
-            chunk: Final = await self._async_generator.__anext__()
+            return await self._async_generator.__anext__()
         except StopAsyncIteration:
             if self.completed_response is None:
                 self.completed_response = getattr(self._source_iterator, "completed_response", None)
             raise
-        if self.completed_response is None and getattr(chunk, "type", None) in _RESPONSES_TERMINAL_EVENT_TYPES:
-            self.completed_response = chunk  # pyright: ignore[reportAttributeAccessIssue]  # the terminal event
-        self._yielded_first_chunk = True
-        sequence_number: Final = getattr(chunk, "sequence_number", None)
-        if not isinstance(sequence_number, int):
+
+    def _single_response_lifecycle(self, chunk: object) -> object | None:
+        """Keep the response the client already saw created. A fallback that continues an output
+        starts a new response, so its second response.created is dropped and later events are
+        re-stamped with the delivered identity. None means the event is not delivered."""
+        response: Final = getattr(chunk, "response", None)
+        if getattr(chunk, "type", None) == ResponsesAPIStreamEvents.RESPONSE_CREATED:
+            if self._delivered_response_id is not None:
+                return None
+            self._delivered_response_id = getattr(response, "id", None)
+            self._delivered_response_created_at = getattr(response, "created_at", None)
             return chunk
-        if not self.fallback_headers_adopted:
-            self._last_sequence_number = max(self._last_sequence_number, sequence_number)
+        if self._delivered_response_id is None or not isinstance(response, BaseModel):
             return chunk
-        self._last_sequence_number = max(self._last_sequence_number + 1, sequence_number)
-        if self._last_sequence_number == sequence_number:
+        if getattr(response, "id", None) == self._delivered_response_id:
             return chunk
-        return chunk.model_copy(update={"sequence_number": self._last_sequence_number})  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # a response event, the only item with a sequence_number
+        identity: Final = (
+            {"id": self._delivered_response_id, "created_at": self._delivered_response_created_at}
+            if self._delivered_response_created_at is not None
+            else {"id": self._delivered_response_id}
+        )
+        restamped: Final = response.model_copy(update=identity)
+        event: Final = cast("BaseModel", chunk)  # cast-ok: every stream item is a pydantic event
+        return event.model_copy(update={"response": restamped})
 
     def close(self) -> None:
         close_async_stream(self.aclose)
