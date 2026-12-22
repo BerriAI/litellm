@@ -189,7 +189,8 @@ def test_completion_forwards_tool_calling_and_sampling_params_and_returns_the_to
         "logit_bias": {"50256": -100},
         "n": 2,
         "seed": 7,
-        "reasoning_effort": "low",
+        "parallel_tool_calls": False,
+        "response_format": {"type": "json_object"},
     }
     route: Final = respx.post(f"{GRADIENT_AI_SERVERLESS_ENDPOINT}/v1/chat/completions").mock(
         return_value=httpx.Response(
