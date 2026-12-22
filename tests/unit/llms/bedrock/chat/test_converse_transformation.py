@@ -12160,6 +12160,32 @@ def test_disabled_thinking_becomes_between_tools_or_is_omitted_converse(
 
 @pytest.mark.parametrize(
     "model",
+    [
+        "in.anthropic.claude-sonnet-5-6",
+        "us-gov.anthropic.claude-sonnet-5-6",
+        "us-gov-east-1/anthropic.claude-sonnet-5-6",
+        "us-gov-west-1/anthropic.claude-sonnet-5-6",
+    ],
+)
+def test_reasoning_effort_none_never_sends_between_tools_to_regional_sonnet_5_6_converse(
+    local_model_cost_map, model, monkeypatch
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    config: Final = AmazonConverseConfig()
+
+    with pytest.raises(litellm.BadRequestError, match="cannot disable thinking"):
+        config.map_openai_params(
+            non_default_params={"reasoning_effort": "none"}, optional_params={}, model=model, drop_params=False
+        )
+
+    dropped: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": "none"}, optional_params={}, model=model, drop_params=True
+    )
+    assert "thinking" not in dropped
+
+
+@pytest.mark.parametrize(
+    "model",
     ["anthropic.claude-fable-5-1", "us.anthropic.claude-fable-5-1"],
 )
 @pytest.mark.parametrize(
