@@ -816,7 +816,7 @@
       "registry_url": null,
       "transport": "http",
       "url": "https://api.braintrust.dev/mcp",
-      "auth_type": "api_key",
+      "auth_type": "bearer_token",
       "oauth_mode": "byok",
       "env_vars": [
         {
@@ -884,7 +884,7 @@
       "registry_url": null,
       "transport": "http",
       "url": "https://mcp.firecrawl.dev/v2/mcp",
-      "auth_type": "api_key",
+      "auth_type": "bearer_token",
       "oauth_mode": "byok",
       "env_vars": [
         {
@@ -904,7 +904,7 @@
       "registry_url": null,
       "transport": "http",
       "url": "https://mcp.tavily.com/mcp/",
-      "auth_type": "api_key",
+      "auth_type": "bearer_token",
       "oauth_mode": "byok",
       "env_vars": [
         {
