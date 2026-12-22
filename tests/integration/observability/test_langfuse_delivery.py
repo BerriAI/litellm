@@ -966,6 +966,23 @@ def audit_reject_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Audi
 
 
 @pytest.fixture(scope="module")
+def audit_omit_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_AuditRig]:
+    directory: Final = tmp_path_factory.mktemp("audit-omit")
+    with (
+        gateway_from_environment() as gateway,
+        wire_server(_audit_sink()) as destination,
+        owned_proxy(
+            gateway,
+            directory,
+            _langfuse_environment(destination),
+            config=_langfuse_config(directory, {"missing_session_id": "omit"}),
+        ) as candidate,
+        candidate.scenario() as scenario,
+    ):
+        yield _AuditRig(candidate, scenario, destination)
+
+
+@pytest.fixture(scope="module")
 def audit_otel_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_AuditRig]:
     directory: Final = tmp_path_factory.mktemp("audit-otel")
 
@@ -1461,6 +1478,22 @@ def test_audit_reject_policy(
             return
         received: Final[list[Request]] = []  # mutable-ok: drain() consumes the queue, later polls keep earlier ones
         _assert_call(response, received, audit_reject_rig.destination, targets, expected_target, None, expected)
+
+
+@pytest.mark.parametrize(("endpoint", "kind", "expected_target"), _AUDIT_ENDPOINTS)
+def test_audit_omit_policy_records_no_session(audit_omit_rig: _AuditRig, endpoint: str, kind: str, expected_target: str) -> None:
+    marker: Final = "auditomit" + uuid.uuid4().hex
+    provider_secret: Final = "synthetic-provider-secret-" + marker
+    targets: Final[list[str]] = []  # mutable-ok: the upstream records every hit
+
+    with wire_server(_audit_upstream(provider_secret, marker, targets)) as provider:
+        model: Final = audit_omit_rig.scenario.model(api_base=provider.url + "/v1", api_key=provider_secret)
+        response: Final = audit_omit_rig.candidate.request(
+            "POST", endpoint, _trace_body(kind, model, marker, None)
+        )
+        assert response.status_code == 200, response.text
+        received: Final[list[Request]] = []  # mutable-ok: drain() consumes the queue, later polls keep earlier ones
+        _assert_call(response, received, audit_omit_rig.destination, targets, expected_target, None, None)
 
 
 @pytest.mark.parametrize(("endpoint", "kind", "expected_target"), _AUDIT_ENDPOINTS)
