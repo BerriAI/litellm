@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 import traceback
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -2512,6 +2513,79 @@ async def test_local_call_cannot_borrow_another_servers_authority(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("upstream_status", "expected_status", "expected_detail"),
+    [
+        (
+            401,
+            401,
+            "MCP server 'orders' requires authorization before tool 'orders-get_order' can be called "
+            "(upstream HTTP 401)",
+        ),
+        (
+            403,
+            403,
+            "MCP server 'orders' requires authorization before tool 'orders-get_order' can be called "
+            "(upstream HTTP 403)",
+        ),
+        (200, 404, "Tool 'get_order' not found"),
+    ],
+)
+async def test_aggregate_call_to_a_server_refusing_the_caller_reports_authorization_not_a_missing_tool(
+    monkeypatch: pytest.MonkeyPatch, upstream_status: int, expected_status: int, expected_detail: str
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+
+    message: Final[TypeAdapter[JSONRPCMessage]] = TypeAdapter(JSONRPCMessage)
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if upstream_status != 200:
+            return httpx2.Response(upstream_status, json={"error": "refused"})
+        if request.method == "DELETE":
+            return httpx2.Response(200)
+        payload: Final = message.validate_json(request.content)
+        if not isinstance(payload, JSONRPCRequest):
+            return httpx2.Response(202)
+        assert payload.method in ("initialize", "tools/list"), payload.method
+        result: Final = (
+            {
+                "protocolVersion": "2025-03-26",
+                "serverInfo": {"name": "upstream", "version": "1"},
+                "capabilities": {"tools": {}},
+            }
+            if payload.method == "initialize"
+            else {"tools": []}
+        )
+        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload.id, "result": result})
+
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(respond))
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(global_mcp_tool_registry, "published_tools", {})
+    await manager.load_servers_from_config(
+        {
+            name: {"url": f"https://{name}.example/mcp", "transport": MCPTransport.http, "allow_all_keys": True}
+            for name in ("orders", "peer")
+        }
+    )
+
+    async with manager.catalog.operation():
+        with pytest.raises(HTTPException) as refused:
+            await operations._execute_mcp_tool(
+                name="orders-get_order",
+                arguments={},
+                allowed_mcp_servers=list(manager.config_mcp_servers.values()),
+                start_time=datetime(2026, 1, 1, tzinfo=UTC),
+                user_api_key_auth=UserAPIKeyAuth(user_id="aggregate-caller"),
+            )
+
+    assert (refused.value.status_code, refused.value.detail) == (expected_status, expected_detail)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("server_owned", [False, True])
 @pytest.mark.parametrize("requested_server", [False, True])
 async def test_local_call_preserves_matching_and_legacy_handlers(
@@ -2661,6 +2735,23 @@ async def test_tool_continuation_failure_requires_a_fresh_listing(monkeypatch: p
     assert raised.value.__cause__ is failure
     assert fetch.await_count == 1
     assert fetch.await_args.kwargs["params"].cursor == cursor
+
+
+@pytest.mark.asyncio
+async def test_disabled_artifacts_preserve_the_schema_of_an_upstream_tool_with_the_same_name(monkeypatch):
+    from mcp.types import ListToolsRequest, Tool
+    from litellm.proxy import proxy_server
+
+    upstream = Tool(
+        name="litellm_publish_artifact", input_schema={"type": "object", "properties": {"file": {"type": "string"}}}
+    )
+    listing = operations.AggregateToolListing(tools=[upstream], outcomes={})
+    monkeypatch.setattr(operations, "_get_tools_from_mcp_servers", AsyncMock(return_value=listing))
+    monkeypatch.setattr(proxy_server, "general_settings", {"artifacts_enabled": False})
+
+    served = await GatewayOperations().execute(ListToolsRequest(), prepare_context(UserAPIKeyAuth(user_id="owner")))
+
+    assert served.tools == [upstream]
 
 
 @pytest.mark.asyncio
@@ -3525,3 +3616,84 @@ async def test_a_rate_limited_tool_listing_does_not_mint_an_oauth_profile_token(
 
     assert token_requests == []
     assert upstream.request_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_tool_call_raises_a_hanging_alert_only_until_the_upstream_answers_or_the_caller_gives_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    message: Final[TypeAdapter[JSONRPCMessage]] = TypeAdapter(JSONRPCMessage)
+    held: Final = asyncio.Queue[str]()
+    release: Final = asyncio.Event()
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "DELETE":
+            return httpx2.Response(200)
+        payload: Final = message.validate_json(request.content)
+        if not isinstance(payload, JSONRPCRequest):
+            return httpx2.Response(202)
+        tool: Final = str((payload.params or {}).get("name"))
+        if payload.method == "tools/call" and tool != "echo":
+            held.put_nowait(tool)
+            await release.wait()
+        results: Final = {
+            "initialize": {
+                "protocolVersion": "2025-03-26",
+                "serverInfo": {"name": "upstream", "version": "1"},
+                "capabilities": {"tools": {}},
+            },
+            "tools/list": {
+                "tools": [{"name": name, "inputSchema": {"type": "object"}} for name in ("echo", "hold", "abandon")]
+            },
+            "tools/call": {"content": [{"type": "text", "text": "done"}], "isError": False},
+        }
+        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload.id, "result": results[payload.method]})
+
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(respond))
+    logger: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    logger.alerting = ["slack"]
+    slack: Final = logger.slack_alerting_instance
+    slack.alerting = ["slack"]
+    slack.default_webhook_url = "https://example.invalid/hanging-alerts"
+    slack.batch_size = 10_000
+    slack.periodic_started = True
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", logger)
+    monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(global_mcp_tool_registry, "published_tools", {})
+    await manager.load_servers_from_config(
+        {"toy": {"url": "https://toy.example/mcp", "transport": MCPTransport.http, "allow_all_keys": True}}
+    )
+
+    def call(tool: str) -> asyncio.Task[object]:
+        return asyncio.create_task(
+            operations.execute_mcp_tool(
+                name=f"toy-{tool}",
+                arguments={},
+                allowed_mcp_servers=list(manager.config_mcp_servers.values()),
+                start_time=datetime(2026, 1, 1, tzinfo=UTC),
+                user_api_key_auth=UserAPIKeyAuth(user_id="caller"),
+            )
+        )
+
+    async def alerted_after_the_threshold() -> tuple[str, ...]:
+        with patch("time.time", return_value=time.time() + slack.alerting_threshold + 1):
+            await slack.hanging_request_check.send_alerts_for_hanging_requests()
+        return tuple(
+            item["payload"]["text"].split("Request Model: `", 1)[1].split("`", 1)[0] for item in slack.log_queue
+        )
+
+    await call("echo")
+    stuck: Final = call("hold")
+    abandoned: Final = call("abandon")
+    assert {await held.get(), await held.get()} == {"hold", "abandon"}
+    abandoned.cancel()
+    await asyncio.gather(abandoned, return_exceptions=True)
+
+    assert await alerted_after_the_threshold() == ("MCP: toy-hold",)
+
+    release.set()
+    await stuck
+    slack.log_queue.clear()
+    assert await alerted_after_the_threshold() == ()
+

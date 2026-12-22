@@ -25,6 +25,7 @@ from litellm.constants import (
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
     NON_INFERENCE_CALL_TYPES,
+    SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_INHERITED_METADATA_KEY,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
@@ -234,6 +235,18 @@ def parent_session_kwargs(request_kwargs: Mapping[str, object] | None) -> Mappin
     return MappingProxyType(
         {k: v for k in ("litellm_session_id", "litellm_trace_id") if isinstance(v := kwargs.get(k), str)}
     )
+
+
+def minted_session_metadata(parent_metadata: Mapping[str, object]) -> Mapping[str, object]:
+    session_id: Final = parent_metadata.get("session_id")
+    if parent_metadata.get(SESSION_ID_GENERATED_METADATA_KEY) is not True or not isinstance(session_id, str):
+        return MappingProxyType({})
+    return MappingProxyType({"session_id": session_id, SESSION_ID_GENERATED_METADATA_KEY: True})
+
+
+def minted_session_marker(parent_metadata: Mapping[str, object]) -> Mapping[str, object]:
+    minted: Final = parent_metadata.get(SESSION_ID_GENERATED_METADATA_KEY) is True
+    return MappingProxyType({SESSION_ID_GENERATED_METADATA_KEY: True} if minted else {})
 
 
 def inherits_parent_session(params: Mapping[str, object]) -> bool:

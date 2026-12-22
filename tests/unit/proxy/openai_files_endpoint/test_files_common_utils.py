@@ -635,6 +635,73 @@ async def test_a_caller_that_handed_off_accounting_still_leaves_the_marker_alone
     assert data["status"] == "complete"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reported_status", "poller_owns", "expect_status_written"),
+    (
+        ("cancelled", True, False),
+        ("failed", True, False),
+        ("expired", True, False),
+        ("completed", True, True),
+        ("cancelled", False, True),
+        ("failed", False, True),
+    ),
+    ids=(
+        "cancelled_preserves_stored_status_for_poller",
+        "failed_preserves_stored_status_for_poller",
+        "expired_preserves_stored_status_for_poller",
+        "completed_writes_complete_status_for_poller",
+        "cancelled_writes_status_without_poller",
+        "failed_writes_status_without_poller",
+    ),
+)
+async def test_update_batch_in_database_preserves_stored_status_when_poller_owns_unpolled_terminal_batch(
+    monkeypatch, reported_status: str, poller_owns: bool, expect_status_written: bool
+):
+    import json
+    import litellm.proxy.openai_files_endpoints.common_utils as cu
+
+    monkeypatch.setattr(cu, "ensure_batch_response_managed_file_ids", AsyncMock())
+
+    prisma_client = MagicMock()
+    update_mock = AsyncMock()
+    prisma_client.db.litellm_managedobjecttable.update = update_mock
+
+    db_batch_object = MagicMock()
+    db_batch_object.status = "in_progress"
+
+    batch = LiteLLMBatch(
+        id="unified-batch-id",
+        object="batch",
+        status=reported_status,
+        endpoint="/v1/chat/completions",
+        input_file_id="file-in",
+        output_file_id="file-out",
+        completion_window="24h",
+        created_at=1234567890,
+    )
+
+    await cu.update_batch_in_database(
+        batch_id="unified-batch-id",
+        unified_batch_id="unified-batch-id",
+        response=batch,
+        managed_files_obj=MagicMock(),
+        prisma_client=prisma_client,
+        verbose_proxy_logger=MagicMock(),
+        db_batch_object=db_batch_object,
+        operation="retrieve",
+        poller_owns_accounting=poller_owns,
+    )
+
+    data = update_mock.await_args.kwargs["data"]
+    assert json.loads(data["file_object"])["status"] == reported_status
+    if expect_status_written:
+        expected = "complete" if reported_status == "completed" else reported_status
+        assert data["status"] == expected
+    else:
+        assert "status" not in data
+
+
 from openai.types.batch import BatchRequestCounts
 
 from litellm.proxy.openai_files_endpoints.common_utils import (

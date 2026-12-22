@@ -10,8 +10,10 @@ from typing import Final, Literal, Protocol, TypeAlias
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, TypeAdapter
 
 import litellm
+from litellm._logging import verbose_proxy_logger
 from litellm.constants import PROXY_DB_LOOKUP_DEADLINE_SECONDS
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.types.utils import PROMPT_QUOTING_ROUTING_DECISION_FIELDS
 
 CONFIG_NAME: Final = "lens_gateway_collection"
 REFRESH_SECONDS: Final = 5.0
@@ -132,26 +134,42 @@ class CollectionState:
         self.sleep: Final = sleep
         self.settings: CollectionSettings | None = None
         self.announced = False
+        self.failing = False
         self.task: asyncio.Task[None] | None = None
 
     def apply(self, settings: CollectionSettings) -> None:
         self.settings = settings
         if settings.mode is not None and not self.announced:
+            try:
+                self.on_configured()
+            except Exception as error:  # noqa: BLE001  # A failed gateway trace start is retried by the refresh.
+                self._retrying(error)
+                return
             self.announced = True
-            self.on_configured()
+        self.failing = False
+
+    def _retrying(self, error: Exception) -> None:
+        if not self.failing:
+            verbose_proxy_logger.warning(
+                "Lens collection settings could not be read or gateway traces could not start, retrying. "
+                "This worker follows the last settings it read, and gateway traces it has not started stay off until then: %r",
+                error,
+            )
+        self.failing = True
 
     async def refresh(self) -> None:
         try:
             settings: Final = await asyncio.wait_for(
                 read_settings(self.writer), timeout=PROXY_DB_LOOKUP_DEADLINE_SECONDS
             )
-        except Exception:  # noqa: BLE001  # A failed read keeps the last settings and is retried.
+        except Exception as error:  # noqa: BLE001  # A failed read keeps the last state and is retried.
+            self._retrying(error)
             return
         self.apply(settings)
 
     async def _run(self) -> None:
         while True:
-            await self.sleep(REFRESH_SECONDS if self.settings is not None else UNREAD_RETRY_SECONDS)
+            await self.sleep(UNREAD_RETRY_SECONDS if self.settings is None or self.failing else REFRESH_SECONDS)
             await self.refresh()
 
     def start(self) -> None:
@@ -194,14 +212,27 @@ def capture_locked() -> bool:
     )
 
 
+def capture_turned_off() -> bool:
+    """Whether the deployment's own configuration turns message content off, with or without a saved default."""
+    return bool(
+        litellm.turn_off_message_logging
+        or lens_callback_settings().get("turn_off_message_logging") is True
+        or os.getenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "").upper() in _NO_CONTENT
+    )
+
+
+def capture_off_without_a_saved_default() -> bool:
+    """Whether records leave message content out before any default is saved, the same as the config's lens logger."""
+    return capture_turned_off() or lens_callback_settings().get("message_logging") is False
+
+
 def message_capture(saved: CollectionSettings) -> bool | None:
     """Whether traces and cost records carry message content. A deployment that turns message logging off decides
     it for both. None leaves a trace to the capture mode the deployment set in its environment."""
-    if litellm.turn_off_message_logging or lens_callback_settings().get("turn_off_message_logging") is True:
+    if capture_turned_off():
         return False
-    explicit: Final = os.getenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT")
-    if explicit:
-        return False if explicit.upper() in _NO_CONTENT else None
+    if os.getenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"):
+        return None
     return saved.message_content is True
 
 
@@ -209,6 +240,7 @@ _QUOTED_METADATA: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
     {
         "mcp_tool_call_metadata": frozenset(("arguments", "result")),
         "prompt_management_metadata": frozenset(("prompt_variables",)),
+        "routing_decision": PROMPT_QUOTING_ROUTING_DECISION_FIELDS,
         "vector_store_request_metadata": frozenset(("query", "vector_store_search_response")),
     }
 )
@@ -229,8 +261,8 @@ def quotes_content(metadata: str) -> bool:
 
 
 def without_quoted_content(metadata: Mapping[str, object]) -> Mapping[str, object]:
-    """Request metadata without what can quote the conversation: prompt template inputs and the arguments, results,
-    and searches of tool calls. Names and ids stay."""
+    """Request metadata without what can quote the conversation: prompt template inputs, the arguments, results,
+    and searches of tool calls, and the routing fields that repeat prompt text. Names and ids stay."""
     return {
         key: _unquoted(value, _QUOTED_METADATA[key]) if key in _QUOTED_METADATA else value
         for key, value in metadata.items()

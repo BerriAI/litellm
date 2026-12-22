@@ -2,11 +2,12 @@ import asyncio
 import hashlib
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import chain
 from typing import Final, NoReturn
 
 import anyio
+import httpx2
 from anyio.abc import TaskGroup, TaskStatus
 from fastapi import HTTPException
 from mcp import ClientSession, MCPError
@@ -47,8 +48,9 @@ from mcp.types import (
     UnsubscribeRequestParams,
 )
 
+from litellm._logging import verbose_proxy_logger
 from litellm.constants import MCP_TOOL_LISTING_MAX_PAGES, MCP_TOOL_LISTING_TIMEOUT
-from litellm.mcp_client.client import MCPClient
+from litellm.mcp_client.client import MCPClient, as_mcp_read_timeout
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.mcp_server import operations
@@ -149,7 +151,12 @@ class LegacyNotifications:
                     raise event
                 return event
             if idle.cancel_called and self._session is not None:
-                await self._session.send_ping()
+                try:
+                    await self._session.send_ping()
+                except MCPError as error:
+                    if as_mcp_read_timeout(error) is not None:
+                        raise
+                    raise UpstreamSessionLost(code=error.error.code, message=error.error.message) from error
 
     @asynccontextmanager
     async def listen(
@@ -177,6 +184,54 @@ class SubscriptionTarget:
     server: MCPServer
     client: MCPClient
     credential: str
+
+
+@dataclass(frozen=True)
+class _RelayStart:
+    task_status: TaskStatus[SubscriptionFilter]
+    announced: anyio.Event = field(default_factory=anyio.Event)
+
+    def announce(self, honored: SubscriptionFilter) -> None:
+        self.announced.set()
+        self.task_status.started(honored)
+
+    def skip(self) -> None:
+        if not self.announced.is_set():
+            self.announce(SubscriptionFilter())
+
+
+class UpstreamSessionLost(MCPError):
+    pass
+
+
+def _upstream_is_lost(error: Exception, *, session_opened: bool) -> bool:
+    if isinstance(error, (TimeoutError, httpx2.TimeoutException)):
+        return False
+    return not session_opened or isinstance(error, (ConnectionError, httpx2.TransportError, UpstreamSessionLost))
+
+
+async def _run_relay(
+    target: SubscriptionTarget,
+    connected: Callable[[ClientSession], Awaitable[None]],
+    legacy: "LegacyNotifications",
+    lost_upstream_is_tolerated: Callable[[Exception], bool],
+    start: _RelayStart,
+    ended: Mapping[str, anyio.Event],
+    lost: anyio.Event,
+) -> None:
+    try:
+        await target.client.run_with_session(connected, on_notification=legacy.receive)
+    except Exception as error:  # noqa: BLE001  # a legacy client is never told, so a lost upstream must not end its siblings' relays
+        ended[target.server.server_id].set()
+        if not lost_upstream_is_tolerated(error) or all(event.is_set() for event in ended.values()):
+            raise
+        lost.set()
+        verbose_proxy_logger.warning("MCP subscription relay lost server %s: %r", target.server.name, error)
+        start.skip()
+    else:
+        ended[target.server.server_id].set()
+        if lost.is_set() and all(event.is_set() for event in ended.values()):
+            raise UpstreamSessionLost(code=-32001, message="Every MCP subscription upstream is lost")
 
 
 class _AuthorizedSession(ServerSession):
@@ -223,7 +278,13 @@ async def _targets(context: OperationContext, *, allow_partial_refusal: bool = T
         )
         if resolutions.left_out:
             raise_unusable_profile(resolutions.left_out[0][1])
-        allowed: Final = resolutions.usable
+        from litellm.types.mcp_server.mcp_server_manager import BuiltinToolServer
+
+        allowed: Final = tuple(
+            server
+            for server in resolutions.usable
+            if not isinstance(server, BuiltinToolServer) and not server.spec_path
+        )
 
         async def prepare(server: MCPServer) -> SubscriptionTarget | MCPUpstreamAuthError:
             server_auth, extra = operations._prepare_mcp_server_headers(
@@ -473,6 +534,9 @@ class GatewaySubscriptions:
         if ready is not None:
             await ready.wait()
 
+    async def has_targets(self, authorization: SubscriptionAuthorization) -> bool:
+        return bool(await self._resolve_targets(await authorization()))
+
     async def legacy_session(self, ctx: ServerRequestContext, authorization: SubscriptionAuthorization) -> None:
         key: Final = id(ctx.session.client_params)
         if ctx.session.client_params is None or key in self._legacy:
@@ -582,19 +646,25 @@ class GatewaySubscriptions:
                 raise MCPError(code=-32001, message="Subscription authorization or upstream configuration changed")
             return fresh
 
+        ended: Final[Mapping[str, anyio.Event]] = {item.server.server_id: anyio.Event() for item in targets}
+        lost: Final = anyio.Event()
+
         async def relay(target: SubscriptionTarget, *, task_status: TaskStatus[SubscriptionFilter]) -> None:
             await admit(context, target.server)
 
             legacy: Final = LegacyNotifications()
+            reached: Final = anyio.Event()
+            start: Final = _RelayStart(task_status)
 
             async def connected(session: ClientSession) -> None:
+                reached.set()
                 requested: Final = params.notifications
                 if ctx.protocol_version != "2026-07-28" and not any(
                     _supported_notifications(requested, session.server_capabilities or ServerCapabilities())
                     .model_dump()
                     .values()
                 ):
-                    task_status.started(SubscriptionFilter())
+                    start.announce(SubscriptionFilter())
                     return
                 requested_events: Final = tuple(
                     event
@@ -623,7 +693,7 @@ class GatewaySubscriptions:
                     catalog._drop_listed_tools(target.server.server_id)  # pyright: ignore[reportPrivateUsage]  # refresh the setup snapshot through the same catalog owner as event delivery
                     previous: Final = {event: await _listing(event, setup_context) for event in events}
                     setup_changes: Final = tuple(event for event in events if baseline[event] != previous[event])
-                    task_status.started(subscription.honored)
+                    start.announce(subscription.honored)
                     await bus.ready.wait()
                     for event in setup_changes:
                         await bus.publish(event)
@@ -645,7 +715,18 @@ class GatewaySubscriptions:
             except anyio.WouldBlock as error:
                 raise MCPError(code=-32603, message="Upstream subscription limit reached") from error
             try:
-                await target.client.run_with_session(connected, on_notification=legacy.receive)
+                await _run_relay(
+                    target,
+                    connected,
+                    legacy,
+                    lambda error: (
+                        ctx.protocol_version != "2026-07-28"
+                        and _upstream_is_lost(error, session_opened=reached.is_set())
+                    ),
+                    start,
+                    ended,
+                    lost,
+                )
             finally:
                 self._upstream_slots.release()
 

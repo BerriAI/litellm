@@ -278,7 +278,7 @@ async def test_query_price_on_another_provider_leaves_its_token_billing_alone(
         litellm.model_cost,
         model,
         {"input_cost_per_token": input_rate, "output_cost_per_token": 0.0}
-        | {"litellm_provider": "fireworks_ai", "mode": "evaluation"},
+        | {"litellm_provider": "fireworks_ai", "mode": "decisions"},
     )
     respx_mock.post("https://api.fireworks.ai/inference/v1/systemone").respond(
         json={

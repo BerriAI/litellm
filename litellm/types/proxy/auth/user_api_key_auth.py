@@ -15,7 +15,6 @@ from typing_extensions import TypeIs  # noqa: TID251  # narrows the before-valid
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
 from litellm.models.team import Member
 from litellm.models.verification_token import LiteLLM_VerificationToken
-from litellm.proxy.spend_tracking.budget_scopes import ScopeCounter
 from litellm.types.agents import AgentCaller, AgentResponse
 from litellm.types.integrations.custom_logger_v2 import BudgetPlan
 from litellm.types.proxy.agent_identity import ManagedAgentContext
@@ -154,6 +153,18 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     _catalog_key_permission: LiteLLM_ObjectPermissionTable | None = PrivateAttr(default=None)
     _catalog_key_agent_changed: bool = PrivateAttr(default=False)
 
+    # An absent user on a service key must stay absent, even after repeated header mappings.
+    _user_before_attribution: tuple[str | None] | None = PrivateAttr(default=None)
+
+    def apply_user_attribution(self, user_id: str) -> None:
+        if self._user_before_attribution is None:
+            self._user_before_attribution = (self.user_id,)
+        self.user_id = user_id
+
+    @property
+    def authenticated_user_id(self) -> str | None:
+        return self._user_before_attribution[0] if self._user_before_attribution is not None else self.user_id
+
     def attach_catalog_key(self, key: "UserAPIKeyAuth") -> None:
         self.object_permission_id = key.object_permission_id
         self.object_permission = key.object_permission
@@ -200,6 +211,18 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         values: Final = _BILLING_FIELDS_ADAPTER.validate_python(origin.model_dump(include=set(fields)))
         return self.model_copy(update=values)
 
+    _role_permissions: frozenset[str] = PrivateAttr(default=frozenset())
+
+    @property
+    def role_permissions(self) -> frozenset[str]:
+        """What the caller's roles grant on this request's endpoint. Never serialized."""
+        return self._role_permissions
+
+    def with_role_permissions(self, granted: frozenset[str]) -> "UserAPIKeyAuth":
+        permitted: Final = self.model_copy()
+        permitted._role_permissions = granted
+        return permitted
+
     _customer_model_scopes: tuple[tuple[str, ...], ...] = PrivateAttr(default=())
 
     @property
@@ -227,6 +250,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     tpm_limit_per_model: dict[str, int] | None = None
     user_tpm_limit: int | None = None
     user_rpm_limit: int | None = None
+    user_max_parallel_requests: int | None = Field(default=None, exclude=True)
     user_email: str | None = None
     user_spend: float | None = None
     user_max_budget: float | None = None
@@ -287,6 +311,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     billing_agent_policy: AgentResponse | None = Field(default=None, exclude=True)
     _managed_delegation_verified: bool = PrivateAttr(default=False)
     managed_agent_policy: AgentResponse | None = Field(default=None, exclude=True)
+    jwt_agent_id: str | None = Field(default=None, exclude=True)
     managed_agent_context: ManagedAgentContext | None = Field(default=None, exclude=True)
     agent_caller: AgentCaller | None = Field(
         default=None,
@@ -298,8 +323,8 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         ),
     )
     customer_hierarchy_started_at: datetime | None = Field(default=None, exclude=True)
+    team_created_at: datetime | None = Field(default=None, exclude=True)
     budget_reservation: dict[str, object] | None = Field(default=None, exclude=True)
-    budget_scope_counters: tuple[ScopeCounter, ...] = Field(default=(), exclude=True)
     budget_plan: BudgetPlan | None = Field(default=None, exclude=True)
     team_budget_snapshot: TeamBudgetSnapshot | None = Field(default=None, exclude=True)
     user_budget_snapshot: UserBudgetSnapshot | None = Field(default=None, exclude=True)
@@ -335,6 +360,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         values.pop("mcp_admitted_user_subject", None)
         values.pop("requires_fresh_policy", None)
         values.pop("customer_hierarchy_started_at", None)
+        values.pop("team_created_at", None)
         values.pop("mcp_explicit_grants_only", None)
         values.pop("mcp_source_team_rpm_limits", None)
         values.pop("mcp_session_resource_server_ids", None)
@@ -347,6 +373,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         values.pop("authenticated_by_custom_auth", None)
         values.pop("impersonated_by", None)
         values.pop("agent_caller", None)
+        values.pop("jwt_agent_id", None)
         values.pop("managed_agent_context", None)
         values.pop("managed_agent_policy", None)
         values.pop("invoked_agent_id", None)
@@ -435,6 +462,10 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
             and bool(self.metadata)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # untyped base field
             and self.metadata.get("service_account_id") is not None  # pyright: ignore[reportUnknownMemberType]  # untyped base field
         )
+
+
+class MCPUnsignedCaller(UserAPIKeyAuth):
+    """An MCP request admitted without a LiteLLM sign-in. Every such admission must return this type."""
 
 
 COMMITTED_BUDGET_SPEND_PARAM: Final = "committed_budget_spend"

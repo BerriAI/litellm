@@ -1,5 +1,6 @@
 """``CustomLogger`` adapter on the OpenTelemetry span engine."""
 
+import json
 import sys
 from collections import OrderedDict
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
@@ -26,7 +27,7 @@ from opentelemetry.trace import TracerProvider as ApiTracerProvider
 from typing_extensions import TypedDict, Unpack
 
 import litellm
-from litellm._internal_context import without_request_parent_otel_span
+from litellm._internal_context import nested_failure_spares_request_span, without_request_parent_otel_span
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.otel.emitter import SpanEmitter, stamp_error
@@ -34,9 +35,12 @@ from litellm.integrations.otel.mappers import resolve_mappers
 from litellm.integrations.otel.model.baggage import promoted_baggage
 from litellm.integrations.otel.model.config import (
     DEFAULT_EMIT_BACKGROUND_SERVICE_SPANS,
+    ExcludedServicesScope,
     OpenTelemetryV2Config,
     excluded_db_systems_from,
     is_otel_v2_enabled,
+    otel_v2_yaml_settings,
+    parse_excluded_services_scope,
 )
 from litellm.integrations.otel.model.metadata import (
     LLMCallEvent,
@@ -117,6 +121,7 @@ def _span_error_from_exception(
     *,
     status_code: int | None = None,
     traceback_str: str | None = None,
+    capture_content: bool = False,
 ) -> SpanError:
     """A ``SpanError`` for a proxy-level failure that never produced a
     ``StandardLoggingPayload`` (auth / validation / malformed-body rejections),
@@ -124,10 +129,22 @@ def _span_error_from_exception(
     failed LLM call does. ``status_code`` pins ``error.code`` to the real response
     status, matching v1's SERVER-span behavior."""
     from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+    from litellm.litellm_core_utils.provider_error_fields import (
+        redact_prompt_fields_from_provider_error,
+    )
 
     info: Final = StandardLoggingPayloadSetup.get_error_information(
         original_exception=exception,
         traceback_str=traceback_str,
+    )
+    provider_fields: Final = info.get("provider_specific_fields")
+    serialized_provider_fields: Final = (
+        json.dumps(
+            provider_fields if capture_content else redact_prompt_fields_from_provider_error(provider_fields),
+            default=str,
+        )
+        if provider_fields
+        else None
     )
     return SpanError(
         error_type=info.get("error_class") or info.get("error_code") or None,
@@ -135,6 +152,7 @@ def _span_error_from_exception(
         code=str(status_code) if status_code is not None else (info.get("error_code") or None),
         stack_trace=info.get("traceback") or None,
         llm_provider=info.get("llm_provider") or None,
+        provider_specific_fields=serialized_provider_fields,
     )
 
 
@@ -232,7 +250,9 @@ class OpenTelemetryV2(CustomLogger):
         self._tracer_provider: TracerProvider = (
             tracer_provider
             if tracer_provider is not None
-            else build_tracer_provider(self.config, tenant_overrides=True, console_default=console_default)
+            else build_tracer_provider(
+                _config_with_exclusion_policy(self.config), tenant_overrides=True, console_default=console_default
+            )
         )
         self.tracer: Tracer = get_tracer(self._tracer_provider, LITELLM_TRACER_NAME)
         self._metrics_recorder = self._init_metrics(meter_provider)
@@ -240,7 +260,7 @@ class OpenTelemetryV2(CustomLogger):
         self._emitter = SpanEmitter(
             self.tracer,
             self.config,
-            mappers=resolve_mappers(self.config.mapper_names),
+            mappers=resolve_mappers(self.config.mapper_names, self.config.semconv_message_parts),
             event_recorder=self._init_events(logger_provider),
         )
         self._tenant_tracers = TenantTracerCache(
@@ -269,7 +289,7 @@ class OpenTelemetryV2(CustomLogger):
             return None
         provider: Final = resolve_meter_provider(self.config, meter_provider)
         meter: Final = get_meter(provider, LITELLM_TRACER_NAME)
-        return GenAIMetricRecorder(create_genai_metrics(meter), self.callback_name)
+        return GenAIMetricRecorder(create_genai_metrics(meter), self.callback_name, self.config.metric_metadata_keys)
 
     def _init_events(self, logger_provider: LoggerProvider | None) -> "GenAIEventRecorder | None":
         """Create the GenAI event recorder when events are enabled, else ``None``.
@@ -886,7 +906,12 @@ class OpenTelemetryV2(CustomLogger):
                 yield span
             except Exception as exc:
                 if is_recordable_span(span):
-                    stamp_error(span, _span_error_from_exception(exc), record_event=False, set_status=False)
+                    stamp_error(
+                        span,
+                        _span_error_from_exception(exc, capture_content=self._capture_span_content()),
+                        record_event=False,
+                        set_status=False,
+                    )
                 raise
 
     def add_phase_event(self, name: str, attributes: Mapping[str, str | int] | None = None) -> None:
@@ -938,7 +963,9 @@ class OpenTelemetryV2(CustomLogger):
         already_stamped: Final = Error.TYPE in (getattr(span, "attributes", None) or ())
         stamp_error(
             span,
-            _span_error_from_exception(exception, status_code=status_code),
+            _span_error_from_exception(
+                exception, status_code=status_code, capture_content=self._capture_span_content()
+            ),
             record_event=not already_stamped,
         )
 
@@ -962,9 +989,14 @@ class OpenTelemetryV2(CustomLogger):
         call aimed its error at the ``initialize`` request's finished span and the
         SDK dropped it, leaving the POST that actually failed unmarked."""
         span: Final = mcp_message_transport_span() or request_root_span() or user_api_key_dict.parent_otel_span
-        if span is None or not is_recordable_span(span):
+        if span is None or not is_recordable_span(span) or nested_failure_spares_request_span():
             return
-        stamp_error(span, _span_error_from_exception(original_exception, traceback_str=traceback_str))
+        stamp_error(
+            span,
+            _span_error_from_exception(
+                original_exception, traceback_str=traceback_str, capture_content=self._capture_span_content()
+            ),
+        )
         return
 
     def emit_guardrail_span(self, entry: "StandardLoggingGuardrailInformation") -> None:
@@ -1056,8 +1088,13 @@ def publish_global_otel_v2_provider(
     logger: Final = select_global_otel_v2_logger(in_memory_loggers, registered=registered)
     attach_tenant_fan_out(
         logger.tracer_provider,
-        *_v2_configs(in_memory_loggers, logger),
+        logger.config,
         excluded_db_systems=_excluded_db_systems(logger),
+        other_operators=tuple(
+            (callback.tracer_provider, callback.config)
+            for callback in in_memory_loggers
+            if isinstance(callback, OpenTelemetryV2) and callback is not logger
+        ),
     )
     set_global_provider(logger.tracer_provider)
     _published_v2_provider = logger.tracer_provider  # rebind-ok: startup records the one provider carrying the fan-out
@@ -1065,31 +1102,31 @@ def publish_global_otel_v2_provider(
 
 
 def _excluded_db_systems(logger: "OpenTelemetryV2") -> frozenset[str]:
-    """The datastore services withheld from tenant destinations.
-
-    ``callback_settings.otel.excluded_services`` wins over the env var whichever
-    logger got published: with ``callbacks: [langfuse_otel, otel]`` the ``otel``
-    callback folds into the preset, whose config is env-only.
-    """
-    otel_settings: Final = (litellm.callback_settings or {}).get("otel")
-    configured: Final = _excluded_services_setting(otel_settings) if isinstance(otel_settings, dict) else None
-    if configured is None:
-        return logger.config.excluded_services
-    return excluded_db_systems_from(configured)
+    services, scope = _exclusion_policy(logger.config)
+    return frozenset() if scope == "operator" else services
 
 
-def _excluded_services_setting(otel_settings: Mapping[str, object]) -> object:
-    return otel_settings.get("excluded_services")
+def _exclusion_policy(config: OpenTelemetryV2Config) -> tuple[frozenset[str], ExcludedServicesScope]:
+    settings: Final = otel_v2_yaml_settings((litellm.callback_settings or {}).get("otel"))
+    scope: Final = (
+        parse_excluded_services_scope(settings["excluded_services_scope"])
+        if "excluded_services_scope" in settings
+        else config.excluded_services_scope
+    )
+    configured_services: Final = settings.get("excluded_services")
+    return (
+        excluded_db_systems_from(configured_services)
+        if configured_services is not None or (scope != "tenant" and "excluded_services" in settings)
+        else config.excluded_services,
+        scope,
+    )
 
 
-def _v2_configs(in_memory_loggers: Sequence[object], logger: "OpenTelemetryV2") -> tuple[OpenTelemetryV2Config, ...]:
-    """Every v2 logger's config, the published logger's first.
-
-    Each preset keeps its own provider and exporters, so the accounts the operator
-    writes to are spread over all of them, not held by the published logger alone.
-    """
-    others: Final = tuple(cb.config for cb in in_memory_loggers if isinstance(cb, OpenTelemetryV2) and cb is not logger)
-    return (logger.config, *others)
+def _config_with_exclusion_policy(config: OpenTelemetryV2Config) -> OpenTelemetryV2Config:
+    services, scope = _exclusion_policy(config)
+    if (services, scope) == (config.excluded_services, config.excluded_services_scope):
+        return config
+    return config.model_copy(update={"excluded_services": services, "excluded_services_scope": scope})
 
 
 def _registered_v2_logger() -> "OpenTelemetryV2 | None":

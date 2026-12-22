@@ -292,8 +292,19 @@ pub fn allows<H: Host>(
     identity: &Authenticated<H::Rows>,
     target: &str,
 ) -> bool {
+    model_denial(gateway, identity, target).is_none()
+}
+
+/// The model list that refuses `identity` the `target` it asks for, as [`allows`] judges it.
+pub fn model_denial<H: Host>(
+    gateway: &Gateway<H>,
+    identity: &Authenticated<H::Rows>,
+    target: &str,
+) -> Option<AuthzDenial> {
     let request = caller_request(identity, gateway.host.allowed_models(identity), target);
-    !is_known_model(gateway, &request) || authorize(gateway, identity, &request).is_ok()
+    is_known_model(gateway, &request)
+        .then(|| authorize(gateway, identity, &request).err())
+        .flatten()
 }
 
 /// A request for `model` by `identity`: an admin by the role the auth core gives it, never by
@@ -967,6 +978,7 @@ mod tests {
                 secret_fields: Vec::new(),
                 api_key: None,
                 host_transport: false,
+                prompt_cache: Default::default(),
             };
             litellm_host::interceptors::Interceptors::<InferenceError>::before_provider_request(
                 &crate::record::Recorder,

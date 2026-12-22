@@ -5,8 +5,9 @@ import itertools
 import json
 import os
 import queue
+import threading
 import unittest
-from collections.abc import AsyncIterator, Mapping, MutableMapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, List, Literal, Optional, Tuple, cast, get_args
@@ -33,7 +34,8 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.responses.instructions_length import RESPONSES_INSTRUCTIONS_MAX_LENGTH
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-from litellm.types.llms.openai import AllMessageValues, REASONING_EFFORT, ResponsesAPIResponse
+from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator, _estimate_usage_safely
+from litellm.types.llms.openai import AllMessageValues, REASONING_EFFORT, ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import ModelResponse, StandardLoggingPayload, TextCompletionResponse
 
 if TYPE_CHECKING:
@@ -241,9 +243,7 @@ class _LoggedCallTypes(CustomLogger):
         start_time: datetime.datetime,
         end_time: datetime.datetime,
     ) -> None:
-        self.seen_by_caller["acompletion"].put(
-            self._logged(kwargs, response_obj, "async_complete_streaming_response")
-        )
+        self.seen_by_caller["acompletion"].put(self._logged(kwargs, response_obj, "async_complete_streaming_response"))
 
 
 _GET_WEATHER_TOOL: Final = {
@@ -297,7 +297,10 @@ def _searched_responses_body(model: str) -> Mapping[str, object]:
 
 def _responses_sse(response_body: Mapping[str, object]) -> str:
     events: Final = (
-        {"type": "response.created", "response": {**response_body, "status": "in_progress", "output": [], "usage": None}},
+        {
+            "type": "response.created",
+            "response": {**response_body, "status": "in_progress", "output": [], "usage": None},
+        },
         {
             "type": "response.output_text.delta",
             "item_id": "msg_logged_call_type",
@@ -997,7 +1000,9 @@ async def test_bridged_structured_output_call_is_logged_with_the_json_document_t
         router.post(url__startswith="https://api.openai.com/v1/responses").mock(
             return_value=httpx.Response(200, json=response_body)
         )
-        served: Final = await litellm.acompletion(**request) if caller == "acompletion" else litellm.completion(**request)
+        served: Final = (
+            await litellm.acompletion(**request) if caller == "acompletion" else litellm.completion(**request)
+        )
         logged: Final = await asyncio.to_thread(recorder.seen_by_caller[caller].get, timeout=10)
 
     assert isinstance(served, ModelResponse)
@@ -1035,7 +1040,9 @@ async def _logged_text_completion(
     return served, logged, response_body
 
 
-@pytest.mark.parametrize(("caller", "call_type"), [("completion", "text_completion"), ("acompletion", "atext_completion")])
+@pytest.mark.parametrize(
+    ("caller", "call_type"), [("completion", "text_completion"), ("acompletion", "atext_completion")]
+)
 @pytest.mark.asyncio
 async def test_bridged_text_completion_is_logged_and_priced_under_the_callers_call_type(
     monkeypatch: pytest.MonkeyPatch, caller: str, call_type: str
@@ -1065,7 +1072,9 @@ async def test_bridged_text_completion_is_logged_as_the_text_completion_it_serve
 def _served_message_start_id(events: Sequence[bytes]) -> object:
     lines: Final = b"".join(events).decode().splitlines()
     starts: Final = tuple(
-        json.loads(line.removeprefix("data:")) for line in lines if line.startswith("data:") and '"message_start"' in line
+        json.loads(line.removeprefix("data:"))
+        for line in lines
+        if line.startswith("data:") and '"message_start"' in line
     )
     assert len(starts) == 1
     return starts[0]["message"]["id"]
@@ -1488,6 +1497,105 @@ def test_bridged_reasoning_summary_parts_rebuild_into_the_one_choice_they_stream
     assert [(choice.index, choice.message.reasoning_content, choice.message.content) for choice in rebuilt.choices] == [
         (0, "First part. Second part. Next item.", "Answer")
     ]
+
+
+def _cited_message(item_id: str, text: str, cited: str, url: str) -> Mapping[str, object]:
+    start: Final = text.index(cited)
+    citation: Final = {
+        "type": "url_citation",
+        "url": url,
+        "title": cited,
+        "start_index": start,
+        "end_index": start + len(cited),
+    }
+    return {
+        "type": "message",
+        "id": item_id,
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": text, "annotations": [citation]}],
+    }
+
+
+def _cited_message_events(output_index: int, message: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
+    part: Final = cast(Sequence[Mapping[str, object]], message["content"])[0]
+    address: Final = {"output_index": output_index, "item_id": message["id"], "content_index": 0}
+    return (
+        {"type": "response.output_text.delta", **address, "delta": part["text"], "logprobs": []},
+        *(
+            {"type": "response.output_text.annotation.added", **address, "annotation_index": index, "annotation": cite}
+            for index, cite in enumerate(cast(Sequence[object], part["annotations"]))
+        ),
+    )
+
+
+@pytest.mark.parametrize("response_format", [None, {"type": "json_object"}])
+def test_bridged_chat_stream_carries_the_annotations_the_non_stream_reply_has(
+    monkeypatch: pytest.MonkeyPatch, response_format: Mapping[str, object] | None
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    messages: Final = (
+        _cited_message("msg_1", "Sunny in Paris. ", "Paris", "https://a.example"),
+        _cited_message("msg_2", "Rain in Oslo.", "Oslo", "https://b.example"),
+    )
+    reply: Final = {
+        "id": "resp_cited",
+        "object": "response",
+        "created_at": 0,
+        "status": "completed",
+        "model": "gpt-5-mini",
+        "output": messages,
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+    }
+    events: Final = (
+        {"type": "response.created", "response": {**reply, "status": "in_progress", "output": []}},
+        *itertools.chain.from_iterable(
+            (
+                *_cited_message_events(index, message),
+                {
+                    "type": "response.output_text.annotation.added",
+                    "output_index": index,
+                    "item_id": message["id"],
+                    "content_index": 0,
+                    "annotation_index": 1,
+                    "annotation": {"type": "file_citation", "file_id": "file_1", "filename": "a.txt", "index": 0},
+                },
+                {"type": "response.output_item.done", "output_index": index, "item": message},
+            )
+            for index, message in enumerate(messages)
+        ),
+        {"type": "response.completed", "response": reply},
+    )
+    sse: Final = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+    request: Final = {
+        "model": "openai/responses/gpt-5-mini",
+        "api_key": "test-key",
+        "messages": [{"role": "user", "content": "weather?"}],
+        **({"response_format": response_format} if response_format else {}),
+    }
+
+    def respond(http_request: httpx.Request) -> httpx.Response:
+        if json.loads(http_request.content).get("stream"):
+            return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+        return httpx.Response(200, json=reply)
+
+    with respx.mock(assert_all_called=True) as router:
+        router.post(url__startswith="https://api.openai.com/v1/responses").mock(side_effect=respond)
+        whole: Final = litellm.completion(**request).choices[0].message
+        chunks: Final = list(litellm.completion(**request, stream=True))
+
+    deltas: Final = [choice.delta for choice in itertools.chain.from_iterable(chunk.choices for chunk in chunks)]
+    streamed: Final = list(
+        itertools.chain.from_iterable(getattr(delta, "annotations", None) or () for delta in deltas)
+    )
+    streamed_text: Final = "".join(delta.content or "" for delta in deltas)
+    rebuilt: Final = litellm.stream_chunk_builder(chunks=chunks).choices[0].message
+
+    assert streamed_text == whole.content
+    assert streamed == whole.annotations
+    assert [streamed_text[a["start_index"] : a["end_index"]] for a in streamed] == [a["title"] for a in streamed]
+    assert len(streamed) == (1 if response_format else 2)
+    assert rebuilt.annotations == whole.annotations
 
 
 def test_chunk_parser_string_output_text_delta_produces_text():
@@ -2397,6 +2505,68 @@ def test_transform_request_drops_defer_loading_beside_client_tool_search(deferre
     assert "defer_loading" not in lookup_tool
 
 
+@pytest.mark.parametrize("extra_body", ["abc", ["x"]], ids=["string", "list"])
+def test_transform_request_rejects_a_non_object_extra_body_without_drop_params(extra_body, monkeypatch):
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=r"extra_body.*drop_params"):
+        LiteLLMResponsesTransformationHandler().transform_request(
+            model="gpt-5.5",
+            messages=[{"role": "user", "content": "Reply with the single word: ok"}],
+            optional_params={"reasoning_effort": "low", "extra_body": extra_body},
+            litellm_params={},
+            headers={},
+            litellm_logging_obj=Mock(),
+        )
+
+
+@pytest.mark.parametrize("extra_body", ["abc", ["x"]], ids=["string", "list"])
+@pytest.mark.parametrize(
+    ("global_drop_params", "litellm_params"),
+    [(False, {"drop_params": True}), (True, {})],
+    ids=["request-drop-params", "global-drop-params"],
+)
+def test_transform_request_drops_a_non_object_extra_body_under_drop_params(
+    extra_body, global_drop_params, litellm_params, monkeypatch
+):
+    monkeypatch.setattr(litellm, "drop_params", global_drop_params)
+    logging_obj: Final = Mock()
+
+    def request(optional_params: dict[str, object]) -> dict[str, object]:
+        return LiteLLMResponsesTransformationHandler().transform_request(
+            model="gpt-5.5",
+            messages=[{"role": "user", "content": "Reply with the single word: ok"}],
+            optional_params=optional_params,
+            litellm_params=dict(litellm_params),
+            headers={},
+            litellm_logging_obj=logging_obj,
+        )
+
+    assert request({"reasoning_effort": "low", "extra_body": extra_body}) == request({"reasoning_effort": "low"})
+
+
+@pytest.mark.parametrize(
+    "extra_body",
+    [None, "", [], 0, False],
+    ids=["null", "empty-string", "empty-list", "zero", "false"],
+)
+def test_transform_request_reads_an_empty_extra_body_as_absent_without_drop_params(extra_body, monkeypatch):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    logging_obj: Final = Mock()
+
+    def request(optional_params: dict[str, object]) -> dict[str, object]:
+        return LiteLLMResponsesTransformationHandler().transform_request(
+            model="gpt-5.5",
+            messages=[{"role": "user", "content": "Reply with the single word: ok"}],
+            optional_params=optional_params,
+            litellm_params={},
+            headers={},
+            litellm_logging_obj=logging_obj,
+        )
+
+    assert request({"reasoning_effort": "low", "extra_body": extra_body}) == request({"reasoning_effort": "low"})
+
+
 @pytest.mark.parametrize(
     "deferred_tool",
     [
@@ -2490,6 +2660,80 @@ def test_extract_extra_body_params_reasoning_effort_override():
 
     # extra_body should no longer be in optional_params (it was popped)
     assert "extra_body" not in result
+
+
+@pytest.mark.parametrize(
+    ("optional_params", "expected_reasoning", "expected_sent_effort"),
+    [
+        pytest.param({}, None, None, id="no-reasoning"),
+        pytest.param({"reasoning_effort": "low"}, {"effort": "low"}, "low", id="effort"),
+        pytest.param(
+            {"reasoning_effort": "low", "reasoning": {"effort": "high"}},
+            {"effort": "high"},
+            "high",
+            id="reasoning-object-after-effort",
+        ),
+        pytest.param(
+            {"reasoning": {"effort": "high"}, "reasoning_effort": "low"},
+            {"effort": "low"},
+            "low",
+            id="effort-after-reasoning-object",
+        ),
+        pytest.param(
+            {"reasoning_effort": "low", "reasoning": None}, {"effort": "low"}, "low", id="unset-reasoning-object"
+        ),
+        pytest.param(
+            {
+                "reasoning_effort": {"effort": "low", "summary": "auto"},
+                "extra_body": {"reasoning": {"summary": "auto"}},
+            },
+            {"summary": "auto"},
+            None,
+            id="summary-only-reasoning-object-in-extra-body",
+        ),
+        pytest.param(
+            {"reasoning_effort": "low", "extra_body": {"reasoning_effort": "high", "reasoning": {"effort": "medium"}}},
+            {"effort": "medium"},
+            "medium",
+            id="reasoning-object-after-effort-in-extra-body",
+        ),
+        pytest.param(
+            {"extra_body": {"reasoning": {"effort": "medium"}, "reasoning_effort": "high"}},
+            {"effort": "high"},
+            "high",
+            id="effort-after-reasoning-object-in-extra-body",
+        ),
+        pytest.param(
+            {"reasoning_effort": {"summary": "auto"}, "extra_body": {"reasoning_effort": "high"}},
+            {"effort": "high", "summary": "auto"},
+            "high",
+            id="effort-in-extra-body-keeps-the-requested-summary",
+        ),
+        pytest.param({"extra_body": {"reasoning": "high"}}, "high", None, id="reasoning-that-is-not-an-object"),
+    ],
+)
+def test_sent_reasoning_effort_is_the_effort_transform_request_sends(
+    optional_params: Mapping[str, object],
+    expected_reasoning: object,
+    expected_sent_effort: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.delenv("LITELLM_REASONING_AUTO_SUMMARY", raising=False)
+    handler: Final = LiteLLMResponsesTransformationHandler()
+    bridge_params: Final = copy.deepcopy(dict(optional_params))
+
+    sent_effort: Final = handler.sent_reasoning_effort(bridge_params)
+    request: Final = handler.transform_request(
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": "hello"}],
+        optional_params=bridge_params,
+        litellm_params={},
+        headers={},
+        litellm_logging_obj=Mock(),
+    )
+
+    assert request.get("reasoning") == expected_reasoning
+    assert sent_effort == expected_sent_effort
 
 
 def test_transform_request_system_only_message_maps_to_system_input_item():
@@ -2691,6 +2935,174 @@ def test_response_completed_emits_is_finished():
     # response.completed should emit finish_reason='stop'
     assert len(result.choices) > 0, "result should have choices"
     assert result.choices[0].finish_reason == "stop", "response.completed should emit finish_reason='stop'"
+
+
+_BRIDGED_PROMPT: Final = "What is the capital of France?"
+_BRIDGED_REPLY: Final = "The capital of France is Paris."
+
+
+def _bridged_responses_sse(
+    usage: Mapping[str, object],
+    early_usage: Mapping[str, object] | None = None,
+    terminal_type: str = "response.completed",
+) -> bytes:
+    response: Final = {
+        "id": "resp_bridged",
+        "object": "response",
+        "created_at": 1,
+        "model": "gpt-4o-mini",
+        "output": [],
+    }
+    in_progress: Final = {
+        **response,
+        "status": "in_progress",
+        **({} if early_usage is None else {"usage": early_usage}),
+    }
+    events: Final = (
+        {"type": "response.created", "sequence_number": 0, "response": in_progress},
+        {"type": "response.in_progress", "sequence_number": 1, "response": in_progress},
+        {
+            "type": "response.output_text.delta",
+            "sequence_number": 2,
+            "item_id": "msg_1",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": _BRIDGED_REPLY,
+        },
+        {
+            "type": terminal_type,
+            "sequence_number": 3,
+            "response": {**response, "status": terminal_type.removeprefix("response."), "usage": usage},
+        },
+    )
+    return b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in events)
+
+
+class _ThreadRecordingEstimator:
+    def __init__(self) -> None:
+        self.threads: tuple[int, ...] = ()
+
+    def __call__(
+        self,
+        model: str,
+        request_input: object,
+        responses_api_request: Mapping[str, object],
+        generated_text: str,
+        *,
+        generated_reasoning: str,
+        use_default_image_token_count: bool,
+    ) -> ResponseAPIUsage | None:
+        self.threads = (*self.threads, threading.get_ident())
+        return _estimate_usage_safely(
+            model,
+            request_input,
+            responses_api_request,
+            generated_text,
+            generated_reasoning=generated_reasoning,
+            use_default_image_token_count=use_default_image_token_count,
+        )
+
+
+async def _relayed(stream: AsyncIterator[object]) -> AsyncIterator[object]:
+    async for event in stream:
+        yield event
+
+
+def _served_by_router(served: BaseResponsesAPIStreamingIterator, primary: BaseResponsesAPIStreamingIterator) -> object:
+    from litellm.router_rust.invoke.streaming import FallbackResponsesStreamWrapper
+
+    wrapper: Final = FallbackResponsesStreamWrapper(
+        async_generator=_relayed(served), attempt=Mock(), source_iterator=primary
+    )
+    if served is not primary:
+        wrapper.adopt_fallback_headers(served)
+    return wrapper
+
+
+@pytest.mark.parametrize(
+    "router", [None, "primary", "fallback"], ids=["direct", "router_served_primary", "router_served_fallback"]
+)
+@pytest.mark.parametrize("terminal_type", ["response.completed", "response.incomplete"])
+@pytest.mark.parametrize(
+    "early_usage",
+    [None, {"input_tokens": None, "output_tokens": None, "total_tokens": None}],
+    ids=["early_events_without_usage", "early_events_with_null_counts"],
+)
+@pytest.mark.parametrize(
+    ("usage", "served", "estimates"),
+    [
+        ({"input_tokens": 12, "output_tokens": None, "total_tokens": 30}, lambda estimated_output: (12, 18, 30), 0),
+        ({"input_tokens": "many", "output_tokens": 6, "total_tokens": 30}, lambda estimated_output: (24, 6, 30), 0),
+        (
+            {"input_tokens": 12, "output_tokens": 2.5, "total_tokens": None},
+            lambda estimated_output: (12, estimated_output, 12 + estimated_output),
+            1,
+        ),
+    ],
+    ids=["null_output_with_total", "unparseable_input_with_total", "fractional_output_without_total"],
+)
+async def test_chat_stream_bridged_to_the_responses_api_serves_missing_usage_counts_filled(
+    usage: Mapping[str, object],
+    served: Callable[[int], tuple[int, int, int]],
+    estimates: int,
+    early_usage: Mapping[str, object] | None,
+    terminal_type: str,
+    router: str | None,
+) -> None:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+    from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
+    from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+    from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
+
+    estimated_output: Final = litellm.token_counter(
+        model="gpt-4o-mini", text=_BRIDGED_REPLY, count_response_tokens=True
+    )
+    estimator: Final = _ThreadRecordingEstimator()
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": _BRIDGED_PROMPT}],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="bridged-chat-usage",
+        function_id="bridged-chat-usage",
+    )
+    responses_stream: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(200, content=_bridged_responses_sse(usage, early_usage, terminal_type)),
+        model="gpt-4o-mini",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        request_data={"model": "gpt-4o-mini", "input": _BRIDGED_PROMPT},
+        custom_llm_provider="openai",
+        estimate_usage=estimator,
+    )
+    failed_primary: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(200, content=b""),
+        model="gpt-4o-mini",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        request_data={"model": "gpt-4o-mini", "input": _BRIDGED_PROMPT},
+        custom_llm_provider="openai",
+    )
+    bridge: Final = OpenAiResponsesToChatCompletionStreamIterator(
+        streaming_response=(
+            responses_stream
+            if router is None
+            else _served_by_router(responses_stream, responses_stream if router == "primary" else failed_primary)
+        ),
+        sync_stream=False,
+    )
+
+    served_usages: Final = [chunk.usage async for chunk in bridge if getattr(chunk, "usage", None) is not None]
+
+    assert estimated_output > 0
+    assert [(chunk.prompt_tokens, chunk.completion_tokens, chunk.total_tokens) for chunk in served_usages] == [
+        served(estimated_output)
+    ]
+    assert len(estimator.threads) == estimates
+    assert threading.get_ident() not in estimator.threads
 
 
 def test_response_completed_with_function_calls_emits_tool_calls_finish_reason():
@@ -2981,6 +3393,39 @@ _PATCH: Final = "*** Begin Patch\n*** End Patch"
             {0: _PATCH},
             id="custom_tool_streamed_input_is_not_repeated_by_done_events",
         ),
+        pytest.param(
+            [
+                _tool_added(0),
+                _tool_arguments_delta(0, ""),
+                _tool_arguments_delta(0, '{"a":5,'),
+                _tool_arguments_delta(0, '"b":7}'),
+                _tool_arguments_done(0, _ADD_5_7),
+                _tool_item_done(0, _ADD_5_7),
+            ],
+            {0: _ADD_5_7},
+            id="empty_arguments_delta_before_streamed_deltas",
+        ),
+        pytest.param(
+            [
+                _tool_added(0),
+                _tool_arguments_delta(0, ""),
+                _tool_arguments_done(0, _ADD_5_7),
+                _tool_item_done(0, _ADD_5_7),
+            ],
+            {0: _ADD_5_7},
+            id="empty_arguments_delta_before_arguments_only_in_done_events",
+        ),
+        pytest.param(
+            [
+                _custom_tool_added(0),
+                _custom_tool_input_delta(0, ""),
+                _custom_tool_input_delta(0, _PATCH),
+                _custom_tool_input_done(0, _PATCH),
+                _custom_tool_item_done(0, _PATCH),
+            ],
+            {0: _PATCH},
+            id="empty_custom_tool_input_delta_before_streamed_input",
+        ),
     ],
 )
 def test_streamed_tool_call_arguments_match_upstream_whichever_event_carries_them(
@@ -3001,6 +3446,21 @@ def test_streamed_tool_call_arguments_match_upstream_whichever_event_carries_the
         for index in {tc.index for tc in tool_call_deltas}
     }
     assert assembled == expected_arguments
+
+
+@pytest.mark.parametrize(
+    "event_type", ["response.function_call_arguments.delta", "response.custom_tool_call_input.delta"]
+)
+def test_tool_arguments_delta_event_without_a_delta_is_rejected(event_type: str) -> None:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+
+    iterator: Final = OpenAiResponsesToChatCompletionStreamIterator(streaming_response=None, sync_stream=True)
+    iterator.chunk_parser(_tool_added(0))
+
+    with pytest.raises(ValueError, match="Invalid function argument delta"):
+        iterator.chunk_parser({"type": event_type, "output_index": 0})
 
 
 def test_text_plus_tool_calls_sequence():
@@ -4741,9 +5201,13 @@ async def test_streamed_reasoning_signature_reaches_messages_clients_and_never_c
         )
         sse: Final = b"".join([chunk async for chunk in messages_stream]).decode()
 
-    assert [getattr(delta, "thinking_blocks", None) for delta in chat_deltas if getattr(delta, "thinking_blocks", None)] == []
+    assert [
+        getattr(delta, "thinking_blocks", None) for delta in chat_deltas if getattr(delta, "thinking_blocks", None)
+    ] == []
     assert "".join(delta.content or "" for delta in chat_deltas) == "pong"
-    messages_events: Final = [json.loads(line[len("data: ") :]) for line in sse.splitlines() if line.startswith("data: ")]
+    messages_events: Final = [
+        json.loads(line[len("data: ") :]) for line in sse.splitlines() if line.startswith("data: ")
+    ]
     started: Final = [event["content_block"] for event in messages_events if event.get("type") == "content_block_start"]
     assert [block["type"] for block in started] == ["redacted_thinking", "text"]
     assert started[0]["data"] == encrypted_reasoning_signature("gAAAA_consumer")
@@ -6264,6 +6728,51 @@ def test_transform_response_incomplete_partial_text_overrides_finish_reason_to_l
     assert choice.message.content == "partial answer"
 
 
+@pytest.mark.parametrize(
+    "fields_the_sdk_rejects",
+    [
+        pytest.param({"incomplete_details": {"reason": "context_limit"}}, id="unlisted_reason"),
+        pytest.param(
+            {"incomplete_details": {"reason": "context_limit"}, "truncation": "sliding"}, id="unlisted_truncation"
+        ),
+        pytest.param({"incomplete_details": {"reason": 5}}, id="non_string_reason"),
+    ],
+)
+def test_transform_response_incomplete_with_fields_outside_the_sdk_literals_maps_to_length(fields_the_sdk_rejects):
+    from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+
+    upstream_body = {
+        "id": "resp_context_limit",
+        "object": "response",
+        "created_at": 1765800000,
+        "model": "llama-local",
+        "status": "incomplete",
+        **fields_the_sdk_rejects,
+        "output": [
+            {
+                "id": "msg_cut",
+                "type": "message",
+                "role": "assistant",
+                "status": "incomplete",
+                "content": [{"type": "output_text", "text": "The answer is cut right he", "annotations": []}],
+            }
+        ],
+        "usage": {"input_tokens": 1200, "output_tokens": 360, "total_tokens": 1560},
+    }
+    raw_response = OpenAIResponsesAPIConfig().transform_response_api_response(
+        model="llama-local",
+        raw_response=httpx.Response(status_code=200, content=json.dumps(upstream_body).encode()),
+        logging_obj=MagicMock(),
+    )
+
+    result = _call_transform_response(LiteLLMResponsesTransformationHandler(), raw_response)
+
+    assert [(choice.finish_reason, choice.message.content) for choice in result.choices] == [
+        ("length", "The answer is cut right he")
+    ]
+    assert (result.usage.prompt_tokens, result.usage.completion_tokens) == (1200, 360)
+
+
 def test_response_incomplete_stream_event_emits_length_and_usage():
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
         OpenAiResponsesToChatCompletionStreamIterator,
@@ -6402,6 +6911,118 @@ def test_assistant_thinking_blocks_become_a_reasoning_input_item():
     reasoning_item = next(item for item in input_items if item.get("type") == "reasoning")
     assert reasoning_item["summary"] == [{"type": "summary_text", "text": "August in Denver is dry."}]
     assert "id" not in reasoning_item
+
+
+@pytest.mark.parametrize("signature", ["", "sig1"])
+@pytest.mark.parametrize(
+    "tool_calls",
+    [None, [{"id": "call_1", "type": "function", "function": {"name": "search", "arguments": "{}"}}]],
+)
+def test_thinking_parts_in_assistant_content_become_a_reasoning_input_item(
+    signature: str, tool_calls: list[dict[str, object]] | None
+) -> None:
+    handler: Final = LiteLLMResponsesTransformationHandler()
+    messages: Final = [
+        {"role": "user", "content": "What is the weather in Denver?"},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "August in Denver is dry.", "signature": signature},
+                {"type": "redacted_thinking", "data": "REDACTED"},
+                {"type": "text", "text": "Denver is sunny."},
+            ],
+            **({"tool_calls": tool_calls} if tool_calls else {}),
+        },
+    ]
+
+    input_items, _ = handler.convert_chat_completion_messages_to_responses_api(messages)
+
+    assert input_items[1:3] == [
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "August in Denver is dry."}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Denver is sunny."}]},
+    ]
+
+
+def test_thinking_blocks_win_over_thinking_parts_in_assistant_content() -> None:
+    handler: Final = LiteLLMResponsesTransformationHandler()
+    messages: Final = [
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "Denver gets snow in August.", "signature": "sig1"},
+                {"type": "text", "text": "Denver is sunny."},
+            ],
+            "thinking_blocks": [{"type": "thinking", "thinking": "August in Denver is dry.", "signature": "sig2"}],
+        },
+    ]
+
+    input_items, _ = handler.convert_chat_completion_messages_to_responses_api(messages)
+
+    assert input_items == [
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "August in Denver is dry."}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Denver is sunny."}]},
+    ]
+
+
+def test_thinking_parts_in_content_replay_when_thinking_blocks_hold_nothing_readable() -> None:
+    handler: Final = LiteLLMResponsesTransformationHandler()
+    messages: Final = [
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "August in Denver is dry.", "signature": ""},
+                {"type": "text", "text": "Denver is sunny."},
+            ],
+            "thinking_blocks": [{"type": "redacted_thinking", "data": "REDACTED"}],
+        },
+    ]
+
+    input_items, _ = handler.convert_chat_completion_messages_to_responses_api(messages)
+
+    assert input_items == [
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "August in Denver is dry."}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Denver is sunny."}]},
+    ]
+
+
+def test_thinking_part_with_text_chunks_replays_their_text_as_reasoning() -> None:
+    handler: Final = LiteLLMResponsesTransformationHandler()
+    messages: Final = [
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "thinking",
+                    "thinking": [{"type": "text", "text": "August in Denver "}, {"type": "text", "text": "is dry."}],
+                },
+                {"type": "text", "text": "Denver is sunny."},
+            ],
+        },
+    ]
+
+    input_items, _ = handler.convert_chat_completion_messages_to_responses_api(messages)
+
+    assert input_items == [
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "August in Denver is dry."}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Denver is sunny."}]},
+    ]
+
+
+def test_thinking_part_holding_its_words_under_text_stays_assistant_text() -> None:
+    handler: Final = LiteLLMResponsesTransformationHandler()
+    messages: Final = [
+        {"role": "assistant", "content": [{"type": "thinking", "text": "August in Denver is dry."}]},
+    ]
+
+    input_items, _ = handler.convert_chat_completion_messages_to_responses_api(messages)
+
+    assert input_items == [
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "August in Denver is dry."}],
+        },
+    ]
 
 
 def test_thinking_only_assistant_turn_still_sends_its_reasoning():
@@ -7587,10 +8208,18 @@ def test_transform_request_leaves_cache_control_off_the_wire_for_bedrock_mantle(
 @pytest.mark.parametrize("location", ["optional", "extra_body", "litellm", "litellm_extra_body"])
 def test_auto_truncation_keeps_system_prompt_in_instructions(location: str) -> None:
     truncation: Final = {"truncation": "auto"}
-    optional: Final = truncation if location == "optional" else {"extra_body": truncation} if location == "extra_body" else {}
+    optional: Final = (
+        truncation if location == "optional" else {"extra_body": truncation} if location == "extra_body" else {}
+    )
     params: Final = {
         "custom_llm_provider": "openai",
-        **(truncation if location == "litellm" else {"extra_body": truncation} if location == "litellm_extra_body" else {}),
+        **(
+            truncation
+            if location == "litellm"
+            else {"extra_body": truncation}
+            if location == "litellm_extra_body"
+            else {}
+        ),
     }
     request: Final = _bridged_transform_request(
         "gpt-6.2-sol",
@@ -8543,9 +9172,7 @@ def test_transform_request_forwards_vertex_credentials_only_for_vertex_muse_mode
         litellm_logging_obj=Mock(),
     )
 
-    assert {key: request.get(key) for key in credentials} == (
-        credentials if forwards else dict.fromkeys(credentials)
-    )
+    assert {key: request.get(key) for key in credentials} == (credentials if forwards else dict.fromkeys(credentials))
 
 
 _USER_HI: Final = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
@@ -8598,7 +9225,6 @@ async def test_truncation_auto_sends_a_system_prompt_too_long_for_instructions_a
     sent: Final = json.loads(call_sent.request.content)
     expected: Final = (None, [_system_input_item(prompt), _USER_HI]) if moves_to_input else (prompt, [_USER_HI])
     assert (sent.get("instructions"), sent["input"]) == expected
-
 
 
 def _tool_call(call_id: object, kind: Literal["function", "custom"]) -> dict[str, object]:
@@ -8752,3 +9378,33 @@ def test_bounded_call_id_fields_gives_a_long_id_repeated_across_items_one_replac
 
     assert len(set(sent_ids)) == 1 and sent_ids[0] != long_id, sent_ids
     assert isinstance(sent_ids[0], str) and len(sent_ids[0]) <= 64, sent_ids
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "adds_persistent_requirements"),
+    [("xai", "grok-4.20-multi-agent-latest", False), ("openai", "gpt-6.3-astra", True)],
+)
+def test_bridge_adds_the_clock_and_deadline_only_for_a_backend_that_takes_persistent_reasoning(
+    provider: str, model: str, adds_persistent_requirements: bool
+) -> None:
+    persistent: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
+    request: Final = LiteLLMResponsesTransformationHandler().transform_request(
+        model=model,
+        messages=[
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "hi"},
+            {"role": "user", "content": "and again"},
+        ],
+        optional_params={"reasoning_effort": persistent},
+        litellm_params={"custom_llm_provider": provider},
+        headers={},
+        litellm_logging_obj=Mock(),
+    )
+    sent_tools: Final = cast(list[Mapping[str, object]], request.get("tools") or [])
+    sent_input: Final = cast(list[Mapping[str, object]], request["input"])
+    timing_items: Final = [
+        item for item in sent_input if item.get("type") in ("reasoning_deadline", "current_time_reminder")
+    ]
+    assert cast(Mapping[str, object], request["reasoning"]).get("experimental") == persistent["experimental"]
+    assert any(tool.get("type") == "clock" for tool in sent_tools) is adds_persistent_requirements
+    assert bool(timing_items) is adds_persistent_requirements

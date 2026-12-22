@@ -383,7 +383,7 @@ def test_fips_mode_drops_rsa_key_exchange_and_tls_1_2_chacha20_from_the_outbound
 ) -> None:
     from litellm.constants import DEFAULT_SSL_CIPHERS
     from litellm.llms.custom_httpx.http_handler import _ssl_context_cache
-    from litellm.proxy.common_utils.fips import enforce_fips_mode
+    from tests.unit.proxy.conftest import start_as_fips_build
 
     _use_ssl_security_level(monkeypatch, ssl_security_level)
     configured: Final = ssl.create_default_context()
@@ -393,12 +393,12 @@ def test_fips_mode_drops_rsa_key_exchange_and_tls_1_2_chacha20_from_the_outbound
     held: Final = get_ssl_configuration()
     standard: Final = _offered_ciphers(held)
     _fake_fips_openssl(monkeypatch)
-    enforce_fips_mode({"fips_mode": True})
+    start_as_fips_build(monkeypatch, True)
     try:
         held_in_fips: Final = _offered_ciphers(held)
         new_in_fips: Final = _offered_ciphers(get_ssl_configuration(http2=True))
     finally:
-        enforce_fips_mode({})
+        start_as_fips_build(monkeypatch, False)
     held_after_fips: Final = _offered_ciphers(held)
     _ssl_context_cache.clear()
 
@@ -416,7 +416,8 @@ def test_fips_mode_offers_only_tls_1_3_when_the_cipher_list_has_only_excluded_tl
     excluded_suites: str,
 ) -> None:
     from litellm.llms.custom_httpx.http_handler import _ssl_context_cache
-    from litellm.proxy.common_utils.fips import enforce_fips_mode, fips_mode_active
+    from litellm.proxy.common_utils.fips import fips_mode_active
+    from tests.unit.proxy.conftest import start_as_fips_build
 
     excluded: Final = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     try:
@@ -431,14 +432,14 @@ def test_fips_mode_offers_only_tls_1_3_when_the_cipher_list_has_only_excluded_tl
     assert isinstance(held, ssl.SSLContext)
     _fake_fips_openssl(monkeypatch)
     caplog.set_level(logging.WARNING, logger="LiteLLM")
-    enforce_fips_mode({"fips_mode": True})
+    start_as_fips_build(monkeypatch, True)
     try:
         started_in_fips: Final = fips_mode_active()
         new: Final = get_ssl_configuration(http2=True)
         assert isinstance(new, ssl.SSLContext)
         in_fips: Final = (held.minimum_version, new.minimum_version)
     finally:
-        enforce_fips_mode({})
+        start_as_fips_build(monkeypatch, False)
     after_fips: Final = held.minimum_version
     _ssl_context_cache.clear()
 
@@ -630,6 +631,77 @@ async def test_session_reuse_integration():
     # Clean up
     await client1.close()
     await client2.close()
+
+
+@pytest.mark.asyncio
+async def test_get_async_httpx_client_keeps_each_caller_on_its_own_shared_session():
+    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+    from litellm.types.utils import LlmProviders
+
+    async with ClientSession() as first_session, ClientSession() as second_session:
+        first_client: Final = get_async_httpx_client(llm_provider=LlmProviders.GROQ, shared_session=first_session)
+        second_client: Final = get_async_httpx_client(llm_provider=LlmProviders.GROQ, shared_session=second_session)
+        first_client_again: Final = get_async_httpx_client(llm_provider=LlmProviders.GROQ, shared_session=first_session)
+
+        assert second_client.shared_session is second_session, "second caller was handed the first caller's session"
+        assert first_client.shared_session is first_session
+        assert first_client_again is first_client, "a repeat call with the same session must reuse its cached client"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setting", ["DISABLE_AIOHTTP_TRANSPORT", "LITELLM_HTTP2"])
+async def test_get_async_httpx_client_reuses_httpx_across_shared_sessions(
+    monkeypatch: pytest.MonkeyPatch, setting: str
+) -> None:
+    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+    from litellm.types.utils import LlmProviders
+
+    monkeypatch.setenv(setting, "True")
+    async with ClientSession() as first_session, ClientSession() as second_session:
+        first: Final = get_async_httpx_client(llm_provider=LlmProviders.MISTRAL, shared_session=first_session)
+        second: Final = get_async_httpx_client(llm_provider=LlmProviders.MISTRAL, shared_session=second_session)
+
+        assert second is first
+        assert get_async_httpx_client(llm_provider=LlmProviders.MISTRAL) is first
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("aiohttp_off_first", [True, False])
+async def test_get_async_httpx_client_follows_a_runtime_aiohttp_switch(
+    monkeypatch: pytest.MonkeyPatch, aiohttp_off_first: bool
+) -> None:
+    from litellm.llms.custom_httpx.aiohttp_transport import LiteLLMAiohttpTransport
+    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+    from litellm.types.utils import LlmProviders
+
+    monkeypatch.delenv("DISABLE_AIOHTTP_TRANSPORT", raising=False)
+    monkeypatch.delenv("LITELLM_HTTP2", raising=False)
+    async with ClientSession() as session:
+        for aiohttp_off in (aiohttp_off_first, not aiohttp_off_first):
+            monkeypatch.setattr(litellm, "disable_aiohttp_transport", aiohttp_off)
+            client: Final = get_async_httpx_client(
+                llm_provider=LlmProviders.MISTRAL,
+                shared_session=session if aiohttp_off else None,
+            )
+            uses_aiohttp: Final = isinstance(client.client._transport, LiteLLMAiohttpTransport)
+            assert uses_aiohttp is not aiohttp_off, "the client must use the transport that is set at lookup time"
+
+
+@pytest.mark.asyncio
+async def test_get_async_httpx_client_shares_one_client_across_sessions_it_cannot_use():
+    from litellm.constants import AIOHTTP_KEEPALIVE_TIMEOUT
+    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+    from litellm.types.utils import LlmProviders
+
+    other_keepalive: Final = float(AIOHTTP_KEEPALIVE_TIMEOUT) + 15
+    async with (
+        ClientSession(connector=TCPConnector(keepalive_timeout=other_keepalive)) as first_session,
+        ClientSession(connector=TCPConnector(keepalive_timeout=other_keepalive)) as second_session,
+    ):
+        first_client: Final = get_async_httpx_client(llm_provider=LlmProviders.GROQ, shared_session=first_session)
+        second_client: Final = get_async_httpx_client(llm_provider=LlmProviders.GROQ, shared_session=second_session)
+
+        assert second_client is first_client, "sessions litellm will not send on must not each build a new client"
 
 
 @pytest.mark.parametrize(
@@ -2855,3 +2927,268 @@ def test_explicit_content_wins_without_mutating_form_fields():
     assert prepared[0] is fields
     assert prepared[1] == "\ufffd"
     assert _prepare_request_data_and_content(data="ignored\ud800", content=b"chosen") == (None, b"chosen")
+
+
+STREAMED_ERROR_BODY: Final = '{"error": {"code": 429, "message": "quota exceeded for é"}}'
+
+
+def _streamed_error_transport(body: str = STREAMED_ERROR_BODY) -> httpx.MockTransport:
+    return httpx.MockTransport(lambda request: httpx.Response(503, request=request, text=body))
+
+
+@pytest.mark.asyncio
+async def test_async_streamed_error_body_is_text_like_the_unstreamed_one():
+    handler: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_streamed_error_transport()))
+    with pytest.raises(MaskedHTTPStatusError) as streamed:
+        await handler.post("https://upstream.test", stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as unstreamed:
+        await handler.post("https://upstream.test")
+    assert (streamed.value.message, streamed.value.text) == (STREAMED_ERROR_BODY, STREAMED_ERROR_BODY)
+    assert streamed.value.text == unstreamed.value.text
+
+
+def test_sync_streamed_error_body_is_text_like_the_unstreamed_one():
+    handler: Final = HTTPHandler(client=httpx.Client(transport=_streamed_error_transport()))
+    with pytest.raises(MaskedHTTPStatusError) as streamed:
+        handler.post("https://upstream.test", stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as unstreamed:
+        handler.post("https://upstream.test")
+    assert (streamed.value.message, streamed.value.text) == (STREAMED_ERROR_BODY, STREAMED_ERROR_BODY)
+    assert streamed.value.text == unstreamed.value.text
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_masks_a_key_parameter_like_the_unstreamed_one_and_keeps_the_rest():
+    other_key: Final = "other" + "-tenant-key"
+    body: Final = json.dumps(
+        {
+            "error": {
+                "code": 429,
+                "message": f"relay failed calling https://up.test/v1?key={other_key}&alt=sse, limit: 10",
+            }
+        }
+    )
+    sync_handler: Final = HTTPHandler(client=httpx.Client(transport=_streamed_error_transport(body)))
+    async_handler: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_streamed_error_transport(body)))
+    with pytest.raises(MaskedHTTPStatusError) as sync_streamed:
+        sync_handler.post("https://upstream.test/v1", stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as async_streamed:
+        await async_handler.post("https://upstream.test/v1", stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as unstreamed:
+        sync_handler.post("https://upstream.test/v1")
+    assert sync_streamed.value.text == async_streamed.value.text == unstreamed.value.text
+    assert json.loads(sync_streamed.value.text)["error"] == {
+        "code": 429,
+        "message": "relay failed calling https://up.test/v1?key=[REDACTED_API_KEY]&alt=sse, limit: 10",
+    }
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_masks_a_short_key_parameter_at_the_end_of_a_message_and_keeps_the_error_code():
+    url: Final = httpx.URL("https://upstream.test/v1", params={"key": "1"})
+    sync_handler: Final = HTTPHandler(client=httpx.Client(transport=_echoing_url_error_transport()))
+    async_handler: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_echoing_url_error_transport()))
+    with pytest.raises(MaskedHTTPStatusError) as sync_streamed:
+        sync_handler.post(str(url), stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as async_streamed:
+        await async_handler.post(str(url), stream=True)
+    assert sync_streamed.value.text == async_streamed.value.text
+    assert json.loads(sync_streamed.value.text)["error"] == {
+        "code": 429,
+        "message": "limit: 10, retry in 31s, called https://upstream.test/v1?key=[REDACTED_API_KEY]",
+    }
+
+
+async def _streamed_error_messages(body: str) -> tuple[str, str]:
+    sync_handler: Final = HTTPHandler(client=httpx.Client(transport=_streamed_error_transport(body)))
+    async_handler: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_streamed_error_transport(body)))
+    with pytest.raises(MaskedHTTPStatusError) as sync_streamed:
+        sync_handler.post("https://upstream.test/v1", stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as async_streamed:
+        await async_handler.post("https://upstream.test/v1", stream=True)
+    return (
+        json.loads(sync_streamed.value.text)["error"]["message"],
+        json.loads(async_streamed.value.text)["error"]["message"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_masks_a_quoted_key_parameter_and_keeps_the_rest():
+    other_key: Final = "other" + "-tenant key, second half"
+    message: Final = (
+        f"denied key=\"{other_key}\" and key='{other_key}' and key=first,{other_key[:12]} for model x, limit: 10"
+    )
+    masked: Final = "denied key=\"[REDACTED_API_KEY]\" and key='[REDACTED_API_KEY]' and key=[REDACTED_API_KEY] for model x, limit: 10"
+    assert await _streamed_error_messages(json.dumps({"error": {"code": 429, "message": message}})) == (masked, masked)
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_masks_a_long_multiline_quoted_key_parameter_whole():
+    long_key: Final = "\n".join(["other tenant key line"] * 60)
+    masked: Final = 'denied key="[REDACTED_API_KEY]" for model x'
+    assert await _streamed_error_messages(
+        json.dumps({"error": {"code": 429, "message": f'denied key="{long_key}" for model x'}})
+    ) == (masked, masked)
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_masks_a_quoted_key_parameter_that_starts_with_a_space():
+    masked: Final = 'denied key="[REDACTED_API_KEY]" for model x'
+    assert await _streamed_error_messages(
+        json.dumps({"error": {"code": 429, "message": 'denied key=" other tenant key" for model x'}})
+    ) == (masked, masked)
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_with_an_unclosed_quoted_key_parameter_keeps_the_later_fields():
+    masked: Final = 'denied key=" [REDACTED_API_KEY] tenant'
+    assert await _streamed_error_messages(
+        json.dumps({"error": {"message": 'denied key=" other tenant', "code": 429, "status": 'a "quoted" word'}})
+    ) == (masked, masked)
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_masks_a_single_quoted_key_parameter_that_holds_a_double_quote():
+    masked: Final = "denied key='[REDACTED_API_KEY]' for model x"
+    assert await _streamed_error_messages(
+        json.dumps({"error": {"code": 429, "message": "denied key='other \"tenant\" key' for model x"}})
+    ) == (masked, masked)
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_with_an_empty_key_parameter_stays_valid_json():
+    message: Final = "Relay failed calling https://relay.example/v1/models?alt=sse&key="
+    assert await _streamed_error_messages(json.dumps({"error": {"message": message, "code": 429}})) == (
+        message,
+        message,
+    )
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_keeps_a_parameter_whose_name_only_ends_in_key():
+    message: Final = "bad request, sort_key=created_at&cache-key=abc&monkey=banana&api_key=abc are not supported"
+    assert await _streamed_error_messages(json.dumps({"error": {"code": 400, "message": message}})) == (
+        message,
+        message,
+    )
+
+
+def _echoing_url_error_transport() -> httpx.MockTransport:
+    return httpx.MockTransport(
+        lambda request: httpx.Response(
+            503,
+            request=request,
+            json={"error": {"code": 429, "message": f"limit: 10, retry in 31s, called {request.url}"}},
+        )
+    )
+
+
+def test_get_async_httpx_client_separates_cache_by_keepalive_timeout(monkeypatch):
+    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+
+    cache = LLMClientCache()
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", cache)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    client_short = get_async_httpx_client(
+        llm_provider="openai",
+        params={"ssl_verify": None, "keepalive_timeout": 2},
+    )
+    client_long = get_async_httpx_client(
+        llm_provider="openai",
+        params={"ssl_verify": None, "keepalive_timeout": 30},
+    )
+    client_short_again = get_async_httpx_client(
+        llm_provider="openai",
+        params={"ssl_verify": None, "keepalive_timeout": 2.0},
+    )
+    client_zero = get_async_httpx_client(
+        llm_provider="openai",
+        params={"ssl_verify": None, "keepalive_timeout": 0},
+    )
+
+    assert client_short is client_short_again
+    assert client_short is not client_long
+    assert client_zero is not client_short
+    assert client_short.client._transport._pool._keepalive_expiry == 2.0
+    assert client_long.client._transport._pool._keepalive_expiry == 30.0
+    assert client_zero.client._transport._pool._keepalive_expiry == 0.0
+
+
+@pytest.mark.asyncio
+async def test_create_aiohttp_transport_rejects_mismatched_fallback_shared_session(monkeypatch):
+    from litellm.constants import AIOHTTP_KEEPALIVE_TIMEOUT
+    from litellm.llms.openai.common_utils import BaseOpenAILLM
+    from litellm.proxy import proxy_server as proxy_server_module
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", False)
+
+    session_default = ClientSession(connector=TCPConnector(keepalive_timeout=float(AIOHTTP_KEEPALIVE_TIMEOUT)))
+    session_long = ClientSession(connector=TCPConnector(keepalive_timeout=40))
+    orig_session = proxy_server_module.shared_aiohttp_session
+    orig_sessions = dict(proxy_server_module.shared_aiohttp_sessions)
+    try:
+        proxy_server_module.shared_aiohttp_session = session_default
+        proxy_server_module.shared_aiohttp_sessions.clear()
+        proxy_server_module.shared_aiohttp_sessions[float(AIOHTTP_KEEPALIVE_TIMEOUT)] = session_default
+        proxy_server_module.shared_aiohttp_sessions[40.0] = session_long
+
+        fallback_default_transport = AsyncHTTPHandler.create_aiohttp_transport(
+            shared_session=session_long,
+            keepalive_timeout=None,
+        )
+        assert fallback_default_transport.client is session_default
+
+        fallback_openai_client = BaseOpenAILLM._get_async_http_client(
+            shared_session=session_long,
+            keepalive_timeout=None,
+        )
+        assert fallback_openai_client is not None
+        assert fallback_openai_client._transport.client is session_default
+
+        fallback_long_transport = AsyncHTTPHandler.create_aiohttp_transport(
+            shared_session=session_default,
+            keepalive_timeout=40,
+        )
+        assert fallback_long_transport.client is session_long
+
+        unpooled_transport = AsyncHTTPHandler.create_aiohttp_transport(
+            shared_session=session_long,
+            keepalive_timeout=3,
+        )
+        assert unpooled_transport.client is not session_long
+        assert unpooled_transport.client is not session_default
+    finally:
+        proxy_server_module.shared_aiohttp_session = orig_session
+        proxy_server_module.shared_aiohttp_sessions.clear()
+        proxy_server_module.shared_aiohttp_sessions.update(orig_sessions)
+        await session_default.close()
+        await session_long.close()
+
+
+def test_generic_litellm_params_keepalive_timeout_validation():
+    from pydantic import ValidationError
+
+    from litellm.types.router import GenericLiteLLMParams
+
+    assert GenericLiteLLMParams(keepalive_timeout=0).keepalive_timeout == 0.0
+    assert GenericLiteLLMParams(keepalive_timeout=12.5).keepalive_timeout == 12.5
+    assert GenericLiteLLMParams(keepalive_timeout=None).keepalive_timeout is None
+    assert GenericLiteLLMParams().keepalive_timeout is None
+
+    for invalid in (-1, -0.5, True, False, float("nan"), float("inf")):
+        with pytest.raises(ValidationError):
+            GenericLiteLLMParams(keepalive_timeout=invalid)  # pyright: ignore[reportArgumentType]  # tests invalid input rejection
+
+
+def test_openai_client_cache_key_separates_keepalive_timeout():
+    from litellm.llms.openai.common_utils import BaseOpenAILLM
+
+    base = {"api_key": "k", "api_base": "https://example.test/v1", "is_async": True}
+    key_short = BaseOpenAILLM.get_openai_client_cache_key({**base, "keepalive_timeout": 2.0}, client_type="openai")
+    key_long = BaseOpenAILLM.get_openai_client_cache_key({**base, "keepalive_timeout": 30.0}, client_type="openai")
+    key_azure_short = BaseOpenAILLM.get_openai_client_cache_key({**base, "keepalive_timeout": 2.0}, client_type="azure")
+    key_azure_long = BaseOpenAILLM.get_openai_client_cache_key({**base, "keepalive_timeout": 30.0}, client_type="azure")
+
+    assert key_short != key_long
+    assert key_azure_short != key_azure_long

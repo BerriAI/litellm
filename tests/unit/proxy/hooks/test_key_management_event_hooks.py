@@ -963,8 +963,12 @@ async def test_secret_manager_optional_params_come_from_the_team_metadata(
 class _LegacyEmailAlerting:
     def __init__(self, *, delivered: bool) -> None:
         self._delivered: Final = delivered
+        self.emailed_keys: Final[list[str | None]] = []
 
-    async def send_key_created_or_user_invited_email(self, webhook_event: object) -> bool:
+    async def send_key_created_or_user_invited_email(
+        self, webhook_event: object, virtual_key: str | None = None
+    ) -> bool:
+        self.emailed_keys.append(virtual_key)
         return self._delivered
 
 
@@ -976,9 +980,8 @@ async def test_awaited_legacy_key_created_email_reports_whether_it_was_delivered
     from litellm.proxy import proxy_server
 
     monkeypatch.setattr(proxy_server, "general_settings", {"alerting": ["email"]})
-    monkeypatch.setattr(
-        proxy_server.proxy_logging_obj, "slack_alerting_instance", _LegacyEmailAlerting(delivered=delivered)
-    )
+    alerting: Final = _LegacyEmailAlerting(delivered=delivered)
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "slack_alerting_instance", alerting)
     monkeypatch.setattr(litellm.logging_callback_manager, "get_custom_loggers_for_type", lambda callback_type: [])
     response: Final = GenerateKeyResponse(key="sk-legacy-email", token="hashed", user_id="alice")
 
@@ -987,6 +990,7 @@ async def test_awaited_legacy_key_created_email_reports_whether_it_was_delivered
     else:
         with pytest.raises(ValueError, match="could not deliver"):
             await KeyManagementEventHooks.send_key_created_email(response, await_delivery=True)
+    assert alerting.emailed_keys == [response.key]
 
 
 @pytest.mark.asyncio

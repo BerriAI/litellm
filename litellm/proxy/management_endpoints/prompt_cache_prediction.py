@@ -27,6 +27,7 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (  # noqa: F401  # l
     request_capacity,
 )
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.management_endpoints.prompt_cache_prediction import (
     CachePredictionArm,
@@ -68,6 +69,7 @@ def _capacity_request_data(
 
 @router.post(
     "/cost/predict-cache",
+    openapi_extra=route_category(RouteCategory.RUNS_CALLER_INPUT),
     tags=["Cost Tracking"],
     response_model=CachePredictionResponse,
 )

@@ -245,7 +245,7 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
         drop_params: _,
         aws_bedrock_project_id: _,
         claude_platform: _,
-        cache_control_injection_points,
+        cache_control_injection_points: _,
         api_key,
         api_base,
         timeout,
@@ -282,10 +282,6 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
         (
             "request_timeout",
             is_no_seconds(extra.get("request_timeout")),
-        ),
-        (
-            "cache_control_injection_points",
-            !cache_control_injection_points.0.is_empty(),
         ),
     ]
     .into_iter()
@@ -540,8 +536,8 @@ mod tests {
     #[rstest]
     #[case::a_typed_param("      max_retries: 2\n", "model_list.litellm_params.max_retries")]
     #[case::a_param_the_router_does_not_read(
-        "      cache_control_injection_points: [{location: message, role: system, control: false}]\n",
-        "model_list.litellm_params.cache_control_injection_points"
+        "      mock_response: hello\n",
+        "model_list.litellm_params.mock_response"
     )]
     #[case::an_api_base_without_a_scheme(
         "      api_base: api.anthropic.com\n",
@@ -586,20 +582,6 @@ mod tests {
     #[rstest]
     fn a_deployment_honoring_every_param_keeps_its_group() {
         let written = "      api_base: https://api.anthropic.com\n      rpm: 300\n      weight: 2\n      timeout: 30\n      request_timeout: 2.5\n      additional_drop_params: [metadata.user_id]\n      tags: [paid]\n    model_info:\n      id: claude-a\n      access_groups: [haiku]\n";
-
-        assert_eq!(
-            one_deployment(&format!("{DEPLOYMENT}{written}"), anthropic(&["claude"])),
-            None
-        );
-    }
-
-    #[rstest]
-    #[case::null("null")]
-    #[case::no_entries("[]")]
-    #[case::no_list("{location: tool_config}")]
-    #[case::no_entry_python_reads("[{location: tools}, message]")]
-    fn injection_points_python_places_nothing_for_keep_the_group(#[case] points: &str) {
-        let written = format!("      cache_control_injection_points: {points}\n");
 
         assert_eq!(
             one_deployment(&format!("{DEPLOYMENT}{written}"), anthropic(&["claude"])),
