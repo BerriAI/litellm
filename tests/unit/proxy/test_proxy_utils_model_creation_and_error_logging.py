@@ -6427,23 +6427,38 @@ def test_listing_more_deployments_than_the_model_info_cache_holds_resolves_each_
     assert router.registry().deployment_model_info_cache().cache_info().misses == resolved_by_first
 
 
-def test_listing_shows_supported_endpoints_of_a_model_registered_after_it_was_first_listed():
+def test_listing_follows_a_base_model_registered_after_its_deployments_were_first_listed():
+    from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
     from litellm.litellm_core_utils import model_cost_table
 
-    model = "openai/listed-before-it-was-registered"
+    base_model = "listed-before-its-base-model-was-registered"
+    names = tuple(f"late-base-{index}" for index in range(DEFAULT_MAX_LRU_CACHE_SIZE + 6))
     router = litellm.Router(
-        model_list=[{"model_name": "late-catalog", "litellm_params": {"model": model, "api_key": "test-key"}}]
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {"model": "azure/late-base-deployment", "api_key": "test-key"},
+                "model_info": {"base_model": base_model},
+            }
+            for name in names
+        ]
     )
-    before = create_model_info_response(model_id="late-catalog", provider="openai", llm_router=router)
 
+    def listed_endpoints() -> list[object]:
+        return [
+            create_model_info_response(model_id=name, provider="azure", llm_router=router).get("supported_endpoints")
+            for name in names
+        ]
+
+    before = listed_endpoints()
     litellm.register_model(
-        {model: {"litellm_provider": "openai", "mode": "embedding", "supported_endpoints": ["/v1/embeddings"]}}
+        {base_model: {"litellm_provider": "azure", "mode": "embedding", "supported_endpoints": ["/v1/embeddings"]}}
     )
     try:
-        after = create_model_info_response(model_id="late-catalog", provider="openai", llm_router=router)
+        after = listed_endpoints()
     finally:
-        litellm.model_cost.pop(model, None)
+        litellm.model_cost.pop(base_model, None)
         model_cost_table.changed_in_place()
 
-    assert "supported_endpoints" not in before
-    assert after["supported_endpoints"] == ("/v1/embeddings",)
+    assert before == [None] * len(names)
+    assert after == [("/v1/embeddings",)] * len(names)
