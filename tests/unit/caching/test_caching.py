@@ -3398,6 +3398,27 @@ async def test_local_embedding_cache_refresh_restarts_entry_lifetime_from_reques
 
 
 @pytest.mark.asyncio
+async def test_local_embedding_cache_pipeline_writes_each_input_under_its_own_key() -> None:
+    cache: Final = Cache(type="local")
+    cache.cache = InMemoryCache()
+    result: Final = EmbeddingResponse(
+        model="text-embedding-3-small",
+        data=[
+            Embedding(embedding=[0.1, 0.2], index=0, object="embedding"),
+            Embedding(embedding=[0.3, 0.4], index=1, object="embedding"),
+        ],
+        usage=Usage(prompt_tokens=4, completion_tokens=0, total_tokens=4),
+    )
+    request: Final = {"model": "text-embedding-3-small", "input": ["first input", "second input"], "litellm_params": {}}
+    await cache.async_add_cache_pipeline(result=result, **request)
+    first: Final = await cache.async_get_cache(model="text-embedding-3-small", input="first input", litellm_params={})
+    second: Final = await cache.async_get_cache(model="text-embedding-3-small", input="second input", litellm_params={})
+    assert first is not None
+    assert second is not None
+    assert (first["embedding"], second["embedding"]) == ([0.1, 0.2], [0.3, 0.4])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("error", [TypeError, RuntimeError])
 async def test_local_embedding_cache_refresh_with_unconvertible_request_ttl_keeps_live_entry_expiry(
     caplog: pytest.LogCaptureFixture, error: type[Exception]
