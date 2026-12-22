@@ -1,4 +1,5 @@
 import asyncio
+from decimal import Decimal
 from typing import Final
 
 import pytest
@@ -63,11 +64,32 @@ async def test_async_call_prefers_force_timeout_over_request_timeout() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("timeout_kwarg", ["request_timeout", "force_timeout"])
-async def test_async_call_rejects_a_per_call_timeout_that_is_not_a_number(timeout_kwarg: str) -> None:
-    decorated: Final = timeout(timeout_duration=0)(_never_returns)
+@pytest.mark.parametrize("not_a_duration", ["0", False, float("nan"), object()])
+async def test_async_call_ignores_a_per_call_timeout_that_is_not_a_duration(
+    timeout_kwarg: str, not_a_duration: object
+) -> None:
+    @timeout(timeout_duration=600.0)
+    async def finishes_after_one_loop_yield(**_kwargs: object) -> str:
+        await asyncio.sleep(0)
+        return "completed"
 
-    with pytest.raises(TypeError, match="number of seconds"):
-        await asyncio.wait_for(decorated(model="test-model", **{timeout_kwarg: "0.01"}), timeout=HANG_GUARD_SECONDS)
+    result: Final = await asyncio.wait_for(
+        finishes_after_one_loop_yield(model="test-model", **{timeout_kwarg: not_a_duration}),
+        timeout=HANG_GUARD_SECONDS,
+    )
+
+    assert result == "completed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout_kwarg", ["request_timeout", "force_timeout"])
+async def test_async_call_honors_a_per_call_timeout_that_converts_to_seconds(timeout_kwarg: str) -> None:
+    decorated: Final = timeout(timeout_duration=600.0)(_never_returns)
+
+    with pytest.raises(Timeout):
+        await asyncio.wait_for(
+            decorated(model="test-model", **{timeout_kwarg: Decimal(0)}), timeout=HANG_GUARD_SECONDS
+        )
 
 
 @pytest.mark.asyncio

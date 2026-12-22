@@ -12,12 +12,13 @@ Module containing "timeout" decorator for sync and async callables.
 """
 
 import asyncio
-from collections.abc import Callable
+import math
+from collections.abc import Callable, Mapping
 from concurrent import futures
 from functools import wraps
 from inspect import iscoroutinefunction
 from threading import Thread
-from typing import Final
+from typing import Final, SupportsFloat
 
 from litellm.exceptions import Timeout
 
@@ -66,15 +67,8 @@ def timeout(timeout_duration: float = 0.0, exception_to_raise: Callable[..., Bas
 
         @wraps(func)
         async def async_wrapper(*args: object, **kwargs: object):
-            local_timeout_duration = timeout_duration
-            force_timeout: Final = kwargs.get("force_timeout")
-            per_call_timeout: Final = force_timeout if force_timeout is not None else kwargs.get("request_timeout")
-            if isinstance(per_call_timeout, (int, float)):
-                local_timeout_duration = per_call_timeout
-            elif per_call_timeout is not None:
-                raise TypeError(
-                    f"The per-call timeout must be a number of seconds, got {type(per_call_timeout).__name__}."
-                )
+            per_call_timeout: Final = _per_call_timeout_seconds(kwargs)
+            local_timeout_duration: Final = timeout_duration if per_call_timeout is None else per_call_timeout
             try:
                 value: Final = await asyncio.wait_for(func(*args, **kwargs), timeout=local_timeout_duration)
                 return value
@@ -91,6 +85,16 @@ def timeout(timeout_duration: float = 0.0, exception_to_raise: Callable[..., Bas
         return wrapper
 
     return decorator
+
+
+def _per_call_timeout_seconds(kwargs: Mapping[str, object]) -> float | None:
+    force_timeout: Final = kwargs.get("force_timeout")
+    per_call_timeout: Final = force_timeout if force_timeout is not None else kwargs.get("request_timeout")
+    if isinstance(per_call_timeout, bool) or not isinstance(per_call_timeout, SupportsFloat):
+        return None
+    if math.isnan(float(per_call_timeout)):
+        return None
+    return per_call_timeout if isinstance(per_call_timeout, (int, float)) else float(per_call_timeout)
 
 
 class _LoopWrapper(Thread):
