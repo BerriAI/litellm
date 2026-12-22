@@ -12,6 +12,7 @@ use litellm_inference::Error as InferenceError;
 use litellm_llms::{Error as LlmError, ErrorDetail, base_llm::decisions::error::DecisionsRefusal};
 use litellm_python_compat::json::{dumps, from_json};
 use litellm_redaction::SecretRedactor;
+use litellm_router_core::FailureKind;
 use litellm_standard_logging::ExceptionClass;
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -25,11 +26,14 @@ use crate::{
 const MINIMUM_CUSTOM_KEY_LENGTH: usize = 16;
 const REDACTED: &str = "REDACTED";
 const CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
+const CYBER_POLICY: &str = "cyber_policy";
 const RATE_LIMIT_TYPE: &str = "throttling_error";
-const SERVER_FAULTS: [&str; 2] = [
+const SERVER_FAULTS: [&str; 3] = [
     "Web server is returning an unknown error",
     "The server had an error processing your request.",
+    "Mistral API raised a streaming error",
 ];
+const AZURE_SERVER_FAULT: &str = "Internal server error";
 const AZURE_CONTENT_POLICY: [&str; 7] = [
     "content_policy_violation",
     "responsibleaipolicyviolation",
@@ -79,6 +83,7 @@ static STANDALONE_403: LazyLock<Regex> = LazyLock::new(|| {
 #[derive(Debug, PartialEq)]
 pub(crate) struct DecisionsFailure {
     pub(crate) status: StatusCode,
+    class: Option<ExceptionClass>,
     message: String,
     kind: String,
     param: Option<String>,
@@ -91,6 +96,22 @@ fn tells_of_a_403(body: &str) -> bool {
 }
 
 impl DecisionsFailure {
+    /// The kind and status of an error answer the router picks its fallbacks by the exception
+    /// class of, `None` for one whose status tells it enough.
+    pub(crate) fn fallback_kind(
+        upstream: u16,
+        body: &str,
+        provider: &str,
+    ) -> Option<(FailureKind, u16)> {
+        let answered = Self::answered(upstream, body, provider);
+        let kind = match answered.class? {
+            ExceptionClass::ContextWindowExceeded => FailureKind::ContextWindowExceeded,
+            ExceptionClass::ContentPolicyViolation => FailureKind::ContentPolicyViolation,
+            _ => return None,
+        };
+        Some((kind, answered.status.as_u16()))
+    }
+
     /// `provider` is the provider of the deployment whose attempt raised `error`, and `failure` is
     /// `error` read as the exception the call's log names. `None` for a refusal, which names its
     /// own type, code and headers.
@@ -118,6 +139,10 @@ impl DecisionsFailure {
             return Self::answered(status, body, provider);
         }
         match (route, failure) {
+            (InferenceError::Auth(litellm_auth::Error::MissingApiKey { provider, .. }), _) => {
+                let message = format!("Missing API key for Decisions provider '{provider}'");
+                Self::raised_as(ExceptionClass::Authentication, status, &message)
+            }
             (InferenceError::Llm(LlmError::InvalidRequest(ErrorDetail::Decisions(refusal))), _) => {
                 Self::raised_as(refused_as(refusal), status, &refusal.to_string())
             }
@@ -162,6 +187,7 @@ impl DecisionsFailure {
     fn raised(status: u16, message: &str) -> Self {
         Self {
             status: StatusCode::from_u16(answerable(status)).unwrap_or(StatusCode::BAD_GATEWAY),
+            class: None,
             message: redacted(message),
             kind: openai_error_type(answerable(status)).to_owned(),
             param: None,
@@ -172,6 +198,7 @@ impl DecisionsFailure {
 
     fn raised_as(class: ExceptionClass, status: u16, message: &str) -> Self {
         Self {
+            class: Some(class),
             overflows_context: class == ExceptionClass::ContextWindowExceeded,
             ..Self::raised(status, &class.message(message))
         }
@@ -188,11 +215,15 @@ impl DecisionsFailure {
             body: body.to_owned(),
             headers: Vec::new(),
         };
-        let mapped = exception_type(&context, None, &original).error;
+        let failure = exception_type(&context, None, &original);
+        let mapped = failure.error;
+        let told = format!("{}{body}", mapped_label(provider));
+        let hint = failure.message.strip_prefix(&told).unwrap_or_default();
         let status = match mapped {
-            PublicError::RateLimit | PublicError::InternalServer | PublicError::Timeout { .. } => {
-                mapped.status_code()
-            }
+            PublicError::RateLimit
+            | PublicError::InternalServer
+            | PublicError::Timeout { .. }
+            | PublicError::Api { .. } => mapped.status_code(),
             _ => upstream,
         };
         let carried = openai_error(body).unwrap_or_default();
@@ -206,8 +237,13 @@ impl DecisionsFailure {
             }
             ("azure", _) => return Self::azure(status, body, carried),
             ("openrouter", _) => Self::openrouter(status, body, &carried),
+            (_, ExceptionFamily::OpenAiCompatible)
+                if carried.get("code").is_some_and(|code| code == CYBER_POLICY) =>
+            {
+                Self::cyber_policy(upstream, body, provider, &carried)
+            }
             (_, ExceptionFamily::OpenAiCompatible) => {
-                Self::openai_compatible(status, body, provider, mapped, &carried)
+                Self::openai_compatible(status, body, provider, mapped, hint, &carried)
             }
             (_, ExceptionFamily::VertexAi) => Self::vertex(upstream, body, provider, mapped),
             ("databricks", _) if is_context_window_exceeded(body) => {
@@ -215,17 +251,16 @@ impl DecisionsFailure {
                 Self::raised_as(ExceptionClass::ContextWindowExceeded, status, &message)
             }
             _ => {
-                let message = format!("{}{body}", mapped_label(provider));
                 let status = match (provider, status) {
                     ("databricks", 422) => 400,
                     (_, status) => answerable(status),
                 };
-                Self::raised_as(exception_class(mapped), status, &message)
+                Self::raised_as(exception_class(mapped), status, &told)
             }
         };
         Self {
-            kind: match mapped {
-                PublicError::RateLimit if !raised.overflows_context => RATE_LIMIT_TYPE.to_owned(),
+            kind: match raised.class {
+                Some(ExceptionClass::RateLimit) => RATE_LIMIT_TYPE.to_owned(),
                 _ => raised.kind,
             },
             param: carried.get("param").and_then(Value::as_str).map(redacted),
@@ -234,27 +269,46 @@ impl DecisionsFailure {
         }
     }
 
+    /// The first branch of `_map_openai_exception`, whose message is the whole body.
+    fn cyber_policy(status: u16, body: &str, provider: &str, carried: &Map<String, Value>) -> Self {
+        let message = format!("ContentPolicyViolationError: {} - {body}", label(provider));
+        Self::raised_as(ExceptionClass::ContentPolicyViolation, status, &message)
+            .with_the_providers_type(carried)
+    }
+
+    fn with_the_providers_type(self, carried: &Map<String, Value>) -> Self {
+        let kind = carried
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|kind| is_error_kind(kind));
+        Self {
+            kind: kind.map_or(self.kind, str::to_owned),
+            ..self
+        }
+    }
+
     /// `_map_openai_exception`: the message is the provider's own, most branches name the class a
-    /// second time, and a request the provider rejected keeps the provider's `type`.
+    /// second time, and the ones that pass the provider's `body` on keep its `type` and `code`.
     fn openai_compatible(
         status: u16,
         body: &str,
         provider: &str,
         mapped: PublicError,
+        hint: &str,
         carried: &Map<String, Value>,
     ) -> Self {
         let rejected =
             body.contains("invalid_request_error") && !body.contains("Incorrect API key provided");
         let class = match (mapped, status) {
             (PublicError::BadRequest, 400 | 422) => ExceptionClass::BadRequest,
-            (PublicError::BadRequest, _) if !rejected => ExceptionClass::Api,
+            (PublicError::BadRequest, _) if !rejected && hint.is_empty() => ExceptionClass::Api,
             (PublicError::ApiConnection, _) => ExceptionClass::Api,
             _ => exception_class(mapped),
         };
         let second_name = match class {
             ExceptionClass::BadRequest | ExceptionClass::PermissionDenied => String::new(),
             ExceptionClass::Authentication | ExceptionClass::NotFound if rejected => String::new(),
-            ExceptionClass::InternalServer
+            ExceptionClass::InternalServer | ExceptionClass::Api
                 if SERVER_FAULTS.iter().any(|fault| body.contains(fault)) =>
             {
                 String::new()
@@ -265,24 +319,30 @@ impl DecisionsFailure {
         };
         let text = |name: &str| carried.get(name).and_then(Value::as_str);
         let message = format!(
-            "{second_name}{}{}",
+            "{second_name}{}{}{hint}",
             mapped_label(provider),
             text("message").unwrap_or(body)
         );
         let raised = Self::raised_as(class, status, &message);
-        let keeps_type = match class {
-            ExceptionClass::ContextWindowExceeded => false,
-            ExceptionClass::BadRequest => true,
+        let carries_body = match class {
+            ExceptionClass::ContextWindowExceeded
+            | ExceptionClass::RateLimit
+            | ExceptionClass::Timeout => false,
+            ExceptionClass::BadRequest
+            | ExceptionClass::ContentPolicyViolation
+            | ExceptionClass::InternalServer => true,
             ExceptionClass::NotFound => rejected && status == 404,
             _ => rejected,
         };
+        if !carries_body {
+            return raised;
+        }
         Self {
-            kind: text("type")
-                .filter(|kind| keeps_type && is_error_kind(kind))
-                .map_or(raised.kind, str::to_owned),
-            overflows_context: raised.overflows_context
-                || (keeps_type && text("code") == Some(CONTEXT_LENGTH_EXCEEDED)),
-            ..raised
+            overflows_context: text("code") == Some(CONTEXT_LENGTH_EXCEEDED),
+            ..match class {
+                ExceptionClass::InternalServer => raised,
+                _ => raised.with_the_providers_type(carried),
+            }
         }
     }
 
@@ -327,10 +387,12 @@ impl DecisionsFailure {
 
     /// `_map_azure_exception`.
     fn azure(status: u16, body: &str, carried: Map<String, Value>) -> Self {
+        let faulted = body.contains(AZURE_SERVER_FAULT);
         let lowered = body.to_lowercase();
-        if AZURE_CONTENT_POLICY
-            .iter()
-            .any(|text| lowered.contains(text))
+        if !faulted
+            && AZURE_CONTENT_POLICY
+                .iter()
+                .any(|text| lowered.contains(text))
         {
             return Self {
                 kind: "invalid_request_error".to_owned(),
@@ -343,12 +405,16 @@ impl DecisionsFailure {
                 ..Self::raised_as(ExceptionClass::ContentPolicyViolation, status, body)
             };
         }
-        let class = match status {
-            400 if is_context_window_exceeded(body) => ExceptionClass::ContextWindowExceeded,
-            502 => ExceptionClass::BadGateway,
-            status => class_of_status(status),
+        let (class, status) = match status {
+            _ if faulted => (ExceptionClass::InternalServer, 500),
+            400 if is_context_window_exceeded(body) => {
+                (ExceptionClass::ContextWindowExceeded, status)
+            }
+            502 => (ExceptionClass::BadGateway, status),
+            status => (class_of_status(status), status),
         };
         let name = match (class, status) {
+            _ if faulted => format!("{AZURE_SERVER_FAULT} "),
             (ExceptionClass::BadRequest, 400) if !body.contains("invalid_request_error") => {
                 String::new()
             }
@@ -390,11 +456,10 @@ impl DecisionsFailure {
             class,
             ExceptionClass::Timeout | ExceptionClass::ServiceUnavailable
         );
-        Self {
-            kind: text("type")
-                .filter(|kind| keeps_type && is_error_kind(kind))
-                .map_or(raised.kind, str::to_owned),
-            ..raised
+        if keeps_type {
+            raised.with_the_providers_type(carried)
+        } else {
+            raised
         }
     }
 }
@@ -540,6 +605,8 @@ mod tests {
 
     use super::*;
     use crate::hooks::Refusal;
+
+    const LONG_PROMPT: &str = r#"{"error":{"message":"This model's maximum context length is 10","type":"invalid_request_error","param":"input","code":"context_length_exceeded"}}"#;
 
     fn answer(error: Error, provider: &str) -> (u16, Value) {
         let failure = CallFailure::from_error(&error, Some(provider), Some(TIMEOUT));
@@ -879,6 +946,41 @@ mod tests {
         400,
         json!({"message": "litellm.ContextWindowExceededError: litellm.BadRequestError: ContextWindowExceededError: OpenAIException - This model's maximum context length is 10", "type": "invalid_request_error", "param": "input", "code": "context_length_exceeded", "provider_specific_fields": {"code": "context_length_exceeded"}})
     )]
+    #[case::openai_family_failing_with_a_long_prompts_code(
+        "hosted_vllm",
+        500,
+        r#"{"error":{"message":"odd","type":"server_error","param":null,"code":"context_length_exceeded"}}"#,
+        500,
+        json!({"message": "litellm.InternalServerError: InternalServerError: Hosted_vllmException - odd", "type": "internal_server_error", "param": null, "code": "context_length_exceeded", "provider_specific_fields": {"code": "context_length_exceeded"}})
+    )]
+    #[case::openai_family_losing_a_long_prompts_code_behind_a_gateway(
+        "hosted_vllm",
+        502,
+        r#"{"error":{"message":"odd","type":"server_error","param":null,"code":"context_length_exceeded"}}"#,
+        502,
+        json!({"message": "litellm.BadGatewayError: BadGatewayError: Hosted_vllmException - odd", "type": "internal_server_error", "param": null, "code": "502", "provider_specific_fields": {"code": "context_length_exceeded"}})
+    )]
+    #[case::openai_limiting_the_rate_with_a_long_prompts_code(
+        "openai",
+        429,
+        r#"{"error":{"message":"got 429 back","type":"invalid_request_error","param":null,"code":"context_length_exceeded"}}"#,
+        429,
+        json!({"message": "litellm.RateLimitError: RateLimitError: OpenAIException - got 429 back", "type": "throttling_error", "param": null, "code": "429", "provider_specific_fields": {"code": "context_length_exceeded"}})
+    )]
+    #[case::openai_refusing_by_its_cyber_policy(
+        "openai",
+        400,
+        r#"{"error":{"message":"odd","type":"invalid_request","param":null,"code":"cyber_policy"}}"#,
+        400,
+        json!({"message": r#"litellm.BadRequestError: litellm.ContentPolicyViolationError: ContentPolicyViolationError: OpenaiException - {"error":{"message":"odd","type":"invalid_request","param":null,"code":"cyber_policy"}}"#, "type": "invalid_request", "param": null, "code": "400", "provider_specific_fields": {"code": "cyber_policy"}})
+    )]
+    #[case::azure_naming_its_own_fault(
+        "azure",
+        503,
+        r#"{"error":{"message":"Internal server error","code":"some_code"}}"#,
+        500,
+        json!({"message": r#"litellm.InternalServerError: AzureException Internal server error - {"error":{"message":"Internal server error","code":"some_code"}}"#, "type": "internal_server_error", "param": null, "code": "500", "provider_specific_fields": {"code": "some_code"}})
+    )]
     #[case::an_openai_body_naming_an_overflow_only_in_its_code(
         "openai",
         404,
@@ -964,6 +1066,64 @@ mod tests {
         let error = Error::Route(litellm_http::Error::upstream(status, body.into()).into());
 
         assert_eq!(answer(error, provider), (answered, expected));
+    }
+
+    #[rstest]
+    #[case::openai("openai", 400, LONG_PROMPT, Some((FailureKind::ContextWindowExceeded, 400)))]
+    #[case::gemini("gemini", 404, LONG_PROMPT, Some((FailureKind::ContextWindowExceeded, 400)))]
+    #[case::openrouter_by_status("openrouter", 400, LONG_PROMPT, None)]
+    #[case::typesafe_by_status("typesafe", 400, LONG_PROMPT, None)]
+    #[case::vertex_blocking("vertex_ai", 500, "The response was blocked.", Some((FailureKind::ContentPolicyViolation, 400)))]
+    #[case::azure_filtering(
+        "azure",
+        400,
+        r#"{"error":{"code":"content_filter","innererror":{"code":"ResponsibleAIPolicyViolation"}}}"#,
+        Some((FailureKind::ContentPolicyViolation, 400))
+    )]
+    #[case::openai_naming_its_cyber_policy(
+        "openai",
+        400,
+        r#"{"error":{"message":"odd","code":"cyber_policy"}}"#,
+        Some((FailureKind::ContentPolicyViolation, 400))
+    )]
+    #[case::openai_naming_a_policy_code(
+        "openai",
+        400,
+        r#"{"error":{"message":"x","code":"content_policy_violation"}}"#,
+        None
+    )]
+    #[case::a_rate_limit("openai", 429, "slow", None)]
+    fn the_fallback_follows_the_exception_python_raises(
+        #[case] provider: &str,
+        #[case] status: u16,
+        #[case] body: &str,
+        #[case] expected: Option<(FailureKind, u16)>,
+    ) {
+        assert_eq!(
+            DecisionsFailure::fallback_kind(status, body, provider),
+            expected
+        );
+    }
+
+    #[rstest]
+    fn a_missing_key_is_told_as_python_tells_it() {
+        let error = Error::Route(InferenceError::Auth(litellm_auth::Error::MissingApiKey {
+            provider: "nace",
+            environment_variable: "NACE_API_KEY",
+        }));
+
+        assert_eq!(
+            answer(error, "nace"),
+            (
+                401,
+                json!({
+                    "message": "litellm.AuthenticationError: Missing API key for Decisions provider 'nace'",
+                    "type": "authentication_error",
+                    "param": null,
+                    "code": "401",
+                })
+            )
+        );
     }
 
     #[rstest]

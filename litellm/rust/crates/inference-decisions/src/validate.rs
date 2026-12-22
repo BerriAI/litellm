@@ -5,9 +5,11 @@ use std::collections::HashSet;
 
 use litellm_llms::base_llm::decisions::error::RequestFault;
 use litellm_llms_types::formats::decisions::{
-    DecisionsAsset, DecisionsBase64Media, DecisionsMedia, OpenAIDecisionInput,
+    DecisionsAsset, DecisionsBase64Media, DecisionsMedia, OpenAIDecisionContent,
+    OpenAIDecisionContentPart, OpenAIDecisionInput, OpenAIDecisionPromptCacheOptions,
     OpenAIDecisionQuestion, OpenAIDecisionRequest, SystemOneQuestion, SystemOneRequest,
 };
+use serde_json::Map;
 
 use crate::types::DecisionsBody;
 
@@ -95,13 +97,47 @@ pub(crate) fn asset(reference: &str, asset: &DecisionsAsset) -> Result<(), Reque
     Ok(())
 }
 
-pub(crate) fn prompt_cache_key(key: String) -> Result<String, RequestFault> {
-    if key.chars().count() > MAX_PROMPT_CACHE_KEY_CHARS {
-        return Err(RequestFault::PromptCacheKey {
-            max: MAX_PROMPT_CACHE_KEY_CHARS,
-        });
+/// The request with only the prompt cache settings the API lists, as Python trims them under
+/// `drop_params`. Without it they are sent as written
+pub(crate) fn with_known_prompt_cache_settings(
+    mut request: OpenAIDecisionRequest,
+) -> OpenAIDecisionRequest {
+    let is_listed_ttl = |ttl: &String| matches!(ttl.as_str(), "30m" | "12h");
+    if let OpenAIDecisionInput::Messages(messages) = &mut request.input {
+        for message in messages {
+            let OpenAIDecisionContent::Parts(parts) = &mut message.content else {
+                continue;
+            };
+            for part in parts {
+                let breakpoint = match part {
+                    OpenAIDecisionContentPart::InputText(text) => &mut text.prompt_cache_breakpoint,
+                    OpenAIDecisionContentPart::InputImage(image) => {
+                        &mut image.prompt_cache_breakpoint
+                    }
+                    OpenAIDecisionContentPart::InputJson(_) => continue,
+                };
+                if let Some(breakpoint) = breakpoint {
+                    breakpoint.ttl = breakpoint.ttl.take().filter(is_listed_ttl);
+                    breakpoint.extra.clear();
+                }
+            }
+        }
     }
-    Ok(key)
+    OpenAIDecisionRequest {
+        prompt_cache_key: request
+            .prompt_cache_key
+            .filter(|key| key.chars().count() <= MAX_PROMPT_CACHE_KEY_CHARS),
+        prompt_cache_options: request.prompt_cache_options.map(|options| {
+            OpenAIDecisionPromptCacheOptions {
+                mode: options
+                    .mode
+                    .filter(|mode| matches!(mode.as_str(), "implicit" | "explicit")),
+                ttl: options.ttl.filter(is_listed_ttl),
+                extra: Map::new(),
+            }
+        }),
+        ..request
+    }
 }
 
 /// An RFC 9110 token name and a visible-ASCII value, the value's surrounding spaces and tabs
@@ -399,16 +435,6 @@ mod tests {
                     name: label.to_owned()
                 })
         );
-    }
-
-    #[rstest]
-    #[case::at_the_limit(64, Ok("é".repeat(64)))]
-    #[case::over_the_limit(65, Err(RequestFault::PromptCacheKey { max: 64 }))]
-    fn a_prompt_cache_key_holds_at_most_64_characters(
-        #[case] chars: usize,
-        #[case] expected: Result<String, RequestFault>,
-    ) {
-        assert_eq!(prompt_cache_key("é".repeat(chars)), expected);
     }
 
     #[rstest]

@@ -478,13 +478,15 @@ async fn a_call_a_pre_call_hook_ends_is_answered_for_it_and_never_reaches_the_pr
 
 /// How the provider fails a call in [`a_call_that_fails_tells_the_failure_hooks_how_it_failed`].
 #[rstest]
-#[case::decisions("/v1/decisions", refuses, 429, (true, Some("hosted_vllm/judge-1"), Some("0")))]
-#[case::decisions_while_authenticating("/v1/decisions", refuses_over_budget, 422, (false, None, None))]
-#[case::messages("/v1/messages", refuses, 429, (false, None, Some("0")))]
-#[case::messages_while_authenticating("/v1/messages", refuses_over_budget, 422, (false, None, None))]
+#[case::decisions("/v1/decisions", "public/model", refuses, 429, (true, Some("hosted_vllm/judge-1"), Some("0")))]
+#[case::decisions_by_an_alias("/v1/decisions", "public/latest", refuses, 429, (true, Some("hosted_vllm/judge-1"), Some("0")))]
+#[case::decisions_while_authenticating("/v1/decisions", "public/model", refuses_over_budget, 422, (false, None, None))]
+#[case::messages("/v1/messages", "public/model", refuses, 429, (false, None, Some("0")))]
+#[case::messages_while_authenticating("/v1/messages", "public/model", refuses_over_budget, 422, (false, None, None))]
 #[tokio::test]
 async fn a_refused_decisions_call_names_the_only_deployment_of_its_model(
     #[case] path: &str,
+    #[case] model: &str,
     #[case] refusing: HookBehavior,
     #[case] status: u16,
     #[case] expected: (bool, Option<&str>, Option<&str>),
@@ -499,7 +501,7 @@ async fn a_refused_decisions_call_names_the_only_deployment_of_its_model(
     let refused = support::post(
         app,
         path,
-        json!({"model": "public/model", "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}],
+        json!({"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}],
             "input": "the ticket", "questions": [{"type": "predicate", "name": "urgent", "instructions": "Is it urgent?"}]}),
     )
     .await;

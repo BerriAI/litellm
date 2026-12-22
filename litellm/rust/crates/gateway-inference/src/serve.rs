@@ -79,11 +79,10 @@ pub(crate) trait Endpoint: RouteAttempt {
     /// Those counts as Python's litellm `Usage`, `None` for a route that counts no tokens.
     fn usage(counts: Counts) -> Option<ChatCompletionsUsage>;
 
-    /// What the provider's usage of a complete output reports beside its tokens, which the call's
-    /// spend log row lists.
-    fn usage_extra(output: &Self::Output) -> Map<String, Value> {
-        let _ = output;
-        Map::new()
+    /// The usage a complete output is logged with: its counts, unless the route's own usage says
+    /// more than they do.
+    fn output_usage(output: &Self::Output) -> Option<ChatCompletionsUsage> {
+        Self::counts(output).and_then(Self::usage)
     }
 
     /// The base a complete output is told to have come from when its deployment names none.
@@ -278,7 +277,9 @@ fn error_response<H: Host, E: Endpoint>(
 /// `_deployment_attribution_for_model_group` reads it.
 fn sole_deployment<H: Host>(gateway: &Gateway<H>) -> Option<Arc<Deployment>> {
     let model = record::read(|entries| entries.model().map(str::to_owned)).flatten()?;
-    match gateway.router.registry().group(&model)?.as_slice() {
+    let registry = gateway.router.registry();
+    let group = registry.alias_of(&model).unwrap_or(&model);
+    match registry.group(group)?.as_slice() {
         [deployment] => Some(deployment.clone()),
         _ => None,
     }
