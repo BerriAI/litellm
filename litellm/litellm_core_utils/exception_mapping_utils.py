@@ -827,6 +827,12 @@ def _anthropic_overload_status(original_exception: _ProviderHTTPException) -> in
     return 529 if isinstance(upstream_status, int) and upstream_status >= 500 else None
 
 
+def _is_anthropic_overload(original_exception: _ProviderHTTPException, error_str: str) -> bool:
+    upstream_status: Final = getattr(original_exception, "status_code", None)
+    refused_the_request: Final = isinstance(upstream_status, int) and 400 <= upstream_status < 500
+    return not refused_the_request and ("overloaded_error" in error_str or "Overloaded" in error_str)
+
+
 def _map_anthropic_exception(
     *,
     model: str,
@@ -847,7 +853,7 @@ def _map_anthropic_exception(
             model=model,
             llm_provider="anthropic",
         )
-    elif "overloaded_error" in error_str or "Overloaded" in error_str:
+    elif _is_anthropic_overload(original_exception, error_str):
         raise InternalServerError(
             message=f"AnthropicError - {error_str}",
             model=model,

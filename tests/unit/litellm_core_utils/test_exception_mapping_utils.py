@@ -1966,16 +1966,33 @@ def test_an_anthropic_529_stays_an_internal_server_error_that_carries_the_529(me
     )
 
 
-@pytest.mark.parametrize("status_code", [400, 404])
-def test_an_anthropic_client_error_naming_overloaded_carries_no_overload_status(status_code, quiet_exception_mapping):
-    with pytest.raises(litellm.InternalServerError) as raised:
+@pytest.mark.parametrize(
+    ("status_code", "message", "mapped_error"),
+    [
+        (400, "tools.0.name: Overloaded.run", litellm.BadRequestError),
+        (401, '{"type": "error", "error": {"type": "overloaded_error", "message": "x"}}', litellm.AuthenticationError),
+        (404, "model: claude-Overloaded", litellm.NotFoundError),
+        (429, "Overloaded", litellm.RateLimitError),
+    ],
+)
+def test_an_anthropic_client_error_naming_overloaded_keeps_its_own_status(
+    status_code: int, message: str, mapped_error: type[Exception], quiet_exception_mapping: None
+) -> None:
+    with pytest.raises(mapped_error) as raised:
         exception_type(
             model="claude-opus-5-5",
-            original_exception=_UpstreamHTTPError(status_code=status_code, message="model: claude-Overloaded"),
+            original_exception=_UpstreamHTTPError(status_code=status_code, message=message),
             custom_llm_provider="anthropic",
         )
 
-    assert raised.value.provider_status_code is None
+    assert raised.value.status_code == status_code
+
+
+def test_an_anthropic_overload_without_a_status_is_an_internal_server_error(quiet_exception_mapping: None) -> None:
+    with pytest.raises(litellm.InternalServerError):
+        exception_type(
+            model="claude-opus-5-5", original_exception=Exception("Overloaded"), custom_llm_provider="anthropic"
+        )
 
 
 def test_an_anthropic_500_carries_its_own_status_as_the_provider_status(quiet_exception_mapping):

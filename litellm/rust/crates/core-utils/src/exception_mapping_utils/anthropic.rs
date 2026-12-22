@@ -15,7 +15,10 @@ pub(super) const RULES: &[Rule] = &[
         PublicError::ContextWindowExceeded,
     ),
     Rule::new(
-        |mapping| contains_any(&mapping.error_str, &["overloaded_error", "Overloaded"]),
+        |mapping| {
+            !matches!(mapping.status, Some(400..500))
+                && contains_any(&mapping.error_str, &["overloaded_error", "Overloaded"])
+        },
         PublicError::InternalServer,
     ),
     Rule::new(
@@ -67,6 +70,13 @@ mod tests {
         r#"{"type":"error","error":{"type":"overloaded_error"}}"#,
         Some(PublicError::InternalServer)
     )]
+    #[case::overloaded_body_without_a_status(None, "Overloaded", Some(PublicError::InternalServer))]
+    #[case::refused_call_with_an_overloaded_body(
+        Some(401),
+        r#"{"type":"error","error":{"type":"overloaded_error"}}"#,
+        None
+    )]
+    #[case::refused_call_that_quotes_overloaded(Some(400), "tools.0.name: Overloaded.run", None)]
     #[case::invalid_key(Some(400), "Invalid API Key", Some(PublicError::Authentication))]
     #[case::content_filter(
         Some(400),
