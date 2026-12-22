@@ -196,6 +196,26 @@ class TestMCPRegistryFile:
         assert remote_count == 55
         assert self_hosted_count == 7
 
+    def test_stdio_servers_pin_package_versions_and_have_registry_url(self, registry_path: str) -> None:
+        import re
+
+        with open(registry_path, "r") as f:
+            data: Final = json.load(f)
+
+        npx_pin: Final = re.compile(r"@\d+\.\d+\.\d+")
+        uvx_pin: Final = re.compile(r"==\d+\.\d+\.\d+")
+
+        for server in data["servers"]:
+            if server["transport"] != "stdio":
+                continue
+            assert server.get("registry_url"), f"stdio server {server['name']} missing registry_url"
+            args: Final = [str(a) for a in server.get("args", [])]
+            assert not any("@latest" in a for a in args), f"stdio server {server['name']} uses unpinned @latest"
+            if server["command"] == "npx":
+                assert any(npx_pin.search(a) for a in args), f"npx server {server['name']} must pin an exact version"
+            elif server["command"] == "uvx":
+                assert any(uvx_pin.search(a) for a in args), f"uvx server {server['name']} must pin an exact version"
+
     def test_bundled_icons_exist(self, registry_path):
         """Icons served from the proxy's own assets must exist in the dashboard source."""
         with open(registry_path, "r") as f:

@@ -511,12 +511,12 @@
       "icon_url": "/ui/assets/logos/postgresql.svg",
       "category": "Cloud & Databases",
       "deployment_mode": "self_hosted",
-      "registry_url": null,
+      "registry_url": "https://github.com/modelcontextprotocol/servers",
       "transport": "stdio",
       "command": "npx",
       "args": [
         "-y",
-        "@modelcontextprotocol/server-postgres"
+        "@modelcontextprotocol/server-postgres@0.6.2"
       ],
       "env_vars": [
         {
@@ -533,11 +533,11 @@
       "icon_url": "https://cdn.simpleicons.org/mysql",
       "category": "Cloud & Databases",
       "deployment_mode": "self_hosted",
-      "registry_url": null,
+      "registry_url": "https://github.com/designcomputer/mysql_mcp_server",
       "transport": "stdio",
       "command": "uvx",
       "args": [
-        "mcp-mysql-server"
+        "mysql-mcp-server==0.5.0"
       ],
       "env_vars": [
         {
@@ -569,12 +569,12 @@
       "icon_url": "/ui/assets/logos/mongodb.svg",
       "category": "Cloud & Databases",
       "deployment_mode": "self_hosted",
-      "registry_url": null,
+      "registry_url": "https://github.com/mongodb-js/mongodb-mcp-server",
       "transport": "stdio",
       "command": "npx",
       "args": [
         "-y",
-        "mongodb-mcp-server"
+        "mongodb-mcp-server@3.6.0"
       ],
       "env_vars": [
         {
@@ -591,12 +591,12 @@
       "icon_url": "https://cdn.simpleicons.org/redis",
       "category": "Cloud & Databases",
       "deployment_mode": "self_hosted",
-      "registry_url": null,
+      "registry_url": "https://github.com/redis/mcp-redis",
       "transport": "stdio",
       "command": "uvx",
       "args": [
         "--from",
-        "redis-mcp-server@latest",
+        "redis-mcp-server==0.5.1",
         "redis-mcp-server"
       ],
       "env_vars": [
@@ -618,7 +618,7 @@
       "transport": "stdio",
       "command": "uvx",
       "args": [
-        "snowflake-labs-mcp"
+        "snowflake-labs-mcp==1.4.2"
       ],
       "env_vars": [
         {
@@ -935,12 +935,12 @@
       "icon_url": "https://raw.githubusercontent.com/microsoft/playwright/2f6148bcd1a96ec687d55ce08645fc6315b1514e/packages/recorder/public/playwright-logo.svg",
       "category": "Search & Web",
       "deployment_mode": "self_hosted",
-      "registry_url": null,
+      "registry_url": "https://github.com/microsoft/playwright-mcp",
       "transport": "stdio",
       "command": "npx",
       "args": [
         "-y",
-        "@playwright/mcp@latest"
+        "@playwright/mcp@0.0.88"
       ],
       "env_vars": []
     },
@@ -951,11 +951,11 @@
       "icon_url": "/ui/assets/logos/aws.svg",
       "category": "Search & Web",
       "deployment_mode": "self_hosted",
-      "registry_url": null,
+      "registry_url": "https://github.com/awslabs/mcp",
       "transport": "stdio",
       "command": "uvx",
       "args": [
-        "awslabs.core-mcp-server@latest"
+        "awslabs.core-mcp-server==1.0.27"
       ],
       "env_vars": [
         {
