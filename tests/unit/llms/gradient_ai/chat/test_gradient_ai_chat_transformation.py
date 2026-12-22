@@ -1,4 +1,5 @@
 import json
+from typing import Final
 
 import httpx
 import pytest
@@ -162,15 +163,17 @@ def test_completion_sends_request_when_caller_sets_provider_unvalidated_params(
 
 
 @respx.mock
-def test_completion_forwards_tool_calling_and_sampling_params_and_returns_the_tool_call(monkeypatch):
+def test_completion_forwards_tool_calling_and_sampling_params_and_returns_the_tool_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.delenv("GRADIENT_AI_AGENT_ENDPOINT", raising=False)
-    messages = [{"role": "user", "content": "Weather in Paris?"}]
-    tool_call = {
+    messages: Final = [{"role": "user", "content": "Weather in Paris?"}]
+    tool_call: Final = {
         "id": "call_1",
         "type": "function",
         "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
     }
-    documented_params = {
+    documented_params: Final = {
         "tools": [
             {
                 "type": "function",
@@ -188,7 +191,7 @@ def test_completion_forwards_tool_calling_and_sampling_params_and_returns_the_to
         "seed": 7,
         "reasoning_effort": "low",
     }
-    route = respx.post(f"{GRADIENT_AI_SERVERLESS_ENDPOINT}/v1/chat/completions").mock(
+    route: Final = respx.post(f"{GRADIENT_AI_SERVERLESS_ENDPOINT}/v1/chat/completions").mock(
         return_value=httpx.Response(
             200,
             json={
@@ -207,7 +210,7 @@ def test_completion_forwards_tool_calling_and_sampling_params_and_returns_the_to
         )
     )
 
-    response = litellm.completion(
+    response: Final = litellm.completion(
         model="gradient_ai/test-model",
         messages=messages,
         api_key="test-key",
