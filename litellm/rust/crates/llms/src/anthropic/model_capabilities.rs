@@ -104,8 +104,8 @@ pub fn anthropic_model_capabilities(
                         .any(|restricted| lowered.contains(restricted))
                 })
         }),
-        supports_speed: provider == "anthropic"
-            && flag(exact(catalog, name), "supports_speed") == Some(true),
+        supports_speed: first_party_row(provider, name)
+            .is_some_and(|row| flag(exact(catalog, &row), "supports_speed") == Some(true)),
         supports_mid_conversation_system: probe.supports("supports_mid_conversation_system"),
         supports_per_turn_effort: probe.supports(PER_TURN_EFFORT),
         effort_tiers: SupportedEffortTiers {
@@ -398,6 +398,16 @@ fn flag(fields: Option<&Fields>, capability: &str) -> Option<bool> {
     fields?.get(capability)?.as_bool()
 }
 
+/// The row Anthropic's own API under `provider` is priced and described by, or `None` for a host
+/// that is not Anthropic's.
+fn first_party_row(provider: &str, name: &str) -> Option<String> {
+    match provider {
+        "anthropic" => Some(name.to_owned()),
+        "anthropic_google_cloud" => Some(format!("{provider}/{name}")),
+        _ => None,
+    }
+}
+
 fn exact<'a>(catalog: &'a Catalog, name: &str) -> Option<&'a Fields> {
     catalog
         .lookup(name)
@@ -517,6 +527,12 @@ mod tests {
     use litellm_llms_types::formats::messages::EffortLevel;
 
     const CATALOG: &str = r#"{
+        "anthropic_google_cloud/claude-cloud-5": {
+            "litellm_provider": "anthropic_google_cloud",
+            "mode": "chat",
+            "supports_reasoning": true,
+            "supports_speed": true
+        },
         "claude-test-5": {
             "litellm_provider": "anthropic",
             "mode": "chat",
@@ -625,6 +641,8 @@ mod tests {
     #[case::fill_skips_other_modes("anthropic/claude-embed-5", None, (false, false, false, true))]
     #[case::bare_row_under_prefixed_row("anthropic/claude-split-5", None, (true, true, false, true))]
     #[case::other_provider_row("azure_ai/claude-test-5", None, (false, false, false, true))]
+    #[case::google_cloud_row("anthropic_google_cloud/claude-cloud-5", None, (true, false, true, true))]
+    #[case::google_cloud_never_reads_anthropics_speed("claude-test-5", Some("anthropic_google_cloud"), (true, false, false, true))]
     #[case::resold_model("edenai/claude-test-5", None, (true, false, false, true))]
     #[case::unknown_family("anthropic/claude-newfamily-6", None, (true, true, false, true))]
     #[case::unknown_model_skips_routing_and_extends_rules("anthropic/claude-other-7", None, (false, true, false, true))]

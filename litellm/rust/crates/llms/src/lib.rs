@@ -1,4 +1,5 @@
 pub mod anthropic;
+pub mod anthropic_google_cloud;
 pub mod aws_textract;
 pub mod azure_ai;
 pub mod base_llm;

@@ -217,6 +217,7 @@ mod tests {
 
     #[rstest]
     #[case::anthropic("anthropic/claude-opus-5-5", (true, true))]
+    #[case::anthropic_google_cloud("anthropic_google_cloud/claude-opus-5-5", (true, true))]
     #[case::azure_ai("azure_ai/claude-opus-5-5", (true, true))]
     #[case::bedrock_claude_platform("bedrock/claude_platform/claude-opus-5-5", (true, true))]
     #[case::bedrock_invoke("bedrock/anthropic.claude-opus-5-5-v1:0", (false, false))]

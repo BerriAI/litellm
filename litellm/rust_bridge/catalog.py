@@ -240,6 +240,7 @@ RULES: Final[Rules] = (
         providers=frozenset(
             {
                 "anthropic",
+                "anthropic_google_cloud",
                 "azure_ai",
                 "bedrock",
                 "bedrock_mantle",
