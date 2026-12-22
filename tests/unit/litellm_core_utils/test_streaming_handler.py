@@ -1411,6 +1411,29 @@ async def test_mid_stream_break_after_reasoning_or_refusal_disqualifies_continua
     assert excinfo.value.emitted_disqualifying_content is True
 
 
+def test_partial_tool_call_blocks_fallback_restart(logging_obj: Logging) -> None:
+    from litellm.exceptions import RateLimitError
+
+    response: Final = CustomStreamWrapper(
+        completion_stream=iter(()),
+        model=logging_obj.model,
+        logging_obj=logging_obj,
+        custom_llm_provider="openai",
+    )
+    response._accumulate_streamed_delta(
+        Delta(tool_calls=[{"index": 0, "function": {"arguments": '{"path":'}}])
+    )
+    response._accumulate_streamed_delta(Delta(reasoning_content="Continue the tool call"))
+
+    with pytest.raises(MidStreamFallbackError) as excinfo:
+        response._handle_stream_fallback_error(
+            RateLimitError(message="Rate limit exceeded", model=logging_obj.model, llm_provider="openai")
+        )
+
+    assert excinfo.value.is_pre_first_chunk is False
+    assert excinfo.value.emitted_disqualifying_content is True
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "outer_delta,inner_flag,expected",
@@ -13468,3 +13491,47 @@ async def test_a_bridged_chat_follow_up_round_that_fails_drops_the_fixed_margin_
 
     (logged_prompt, logged_completion, logged_cost), = recorder.billed
     assert row == pytest.approx((logged_prompt, logged_completion, logged_cost - fixed_margin))
+
+
+def test_reasoning_only_prefix_keeps_fallback_eligible(logging_obj: Logging) -> None:
+    from litellm.exceptions import MidStreamFallbackError
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    response: Final = CustomStreamWrapper(
+        completion_stream=iter(()),
+        model=logging_obj.model,
+        logging_obj=logging_obj,
+        custom_llm_provider="vertex_ai_beta",
+    )
+    response.sent_first_chunk = True
+    response._accumulate_streamed_delta({"reasoning_content": "thinking hard"})
+    assert response.sent_visible_chunk is False
+
+    with pytest.raises(MidStreamFallbackError) as excinfo:
+        response._handle_stream_fallback_error(
+            VertexAIError(status_code=429, message="Resource exhausted.", headers=None)
+        )
+
+    assert excinfo.value.is_pre_first_chunk is True
+    assert excinfo.value.emitted_disqualifying_content is True
+
+
+def test_visible_answer_delta_still_blocks_fallback_restart(logging_obj: Logging) -> None:
+    from litellm.exceptions import MidStreamFallbackError
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    response: Final = CustomStreamWrapper(
+        completion_stream=iter(()),
+        model=logging_obj.model,
+        logging_obj=logging_obj,
+        custom_llm_provider="vertex_ai_beta",
+    )
+    response.sent_first_chunk = True
+    response._accumulate_streamed_delta({"content": "partial answer"})
+
+    with pytest.raises(MidStreamFallbackError) as excinfo:
+        response._handle_stream_fallback_error(
+            VertexAIError(status_code=429, message="Resource exhausted.", headers=None)
+        )
+
+    assert excinfo.value.is_pre_first_chunk is False
