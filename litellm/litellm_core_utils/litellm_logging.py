@@ -7220,12 +7220,17 @@ class Logging(LiteLLMLoggingBaseClass):
         )
 
     def _async_failure_callbacks(self) -> tuple[str | Callable[..., object] | CustomLogger, ...]:
-        return tuple(
-            self.get_combined_callback_list(
-                dynamic_success_callbacks=self.dynamic_async_failure_callbacks,
-                global_callbacks=litellm._async_failure_callback,
-            )
+        listed: Final = self.get_combined_callback_list(
+            dynamic_success_callbacks=self.dynamic_async_failure_callbacks,
+            global_callbacks=litellm._async_failure_callback,
         )
+        if self.is_sync_litellm_request(_failure_callback_mapping(self._model_call_details_view.get("litellm_params"))):
+            return tuple(listed)
+        listed_for_sync: Final = self.get_combined_callback_list(
+            dynamic_success_callbacks=self.dynamic_failure_callbacks,
+            global_callbacks=litellm.failure_callback,
+        )
+        return (*listed, *litellm.logging_callback_manager.unlisted_loggers(listed_for_sync, listed))
 
     def get_combined_callback_list(
         self,

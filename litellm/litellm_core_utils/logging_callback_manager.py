@@ -1,5 +1,5 @@
 import threading
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from types import MethodType
 from typing import TYPE_CHECKING, Final
 
@@ -468,6 +468,27 @@ class LoggingCallbackManager:
             for callback in callbacks
             if not (isinstance(callback, CustomLogger) and self._get_custom_logger_key(callback) in keys)
         )
+
+    def unlisted_loggers(
+        self, candidates: Iterable[object], listed: Collection[object]
+    ) -> tuple[CustomLogger | CustomLoggerV2, ...]:
+        """
+        The loggers in `candidates` that `listed` holds neither as the same object nor as another instance of the same
+        custom logger. A proxy config that names one logger under two settings loads two instances of it
+        """
+        missing: Final = tuple(
+            callback
+            for callback in dict.fromkeys(candidates)
+            if isinstance(callback, CustomLogger | CustomLoggerV2) and callback not in listed
+        )
+        if not missing:
+            return ()
+        keys: Final = frozenset(
+            self._get_custom_logger_key(callback)
+            for callback in listed
+            if isinstance(callback, CustomLogger | CustomLoggerV2)
+        )
+        return tuple(callback for callback in missing if self._get_custom_logger_key(callback) not in keys)
 
     def _reset_all_callbacks(self):
         """
