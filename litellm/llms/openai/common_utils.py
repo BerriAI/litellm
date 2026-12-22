@@ -565,7 +565,7 @@ def build_output_token_limit_response(
     model: Final[str] = str(data.get("model", ""))
     messages: Final = data.get("messages")
     prompt_tokens: Final = (
-        token_counter(model=usage_tokenizer_model(model, base_model), messages=messages)
+        token_counter(model=usage_tokenizer_model(model, base_model, None), messages=messages)
         if isinstance(messages, list)
         else 0
     )

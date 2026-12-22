@@ -255,7 +255,7 @@ from litellm.litellm_core_utils.served_output_texts import (
 )
 from litellm.litellm_core_utils.service_tier_utils import usage_with_service_tier
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-from litellm.litellm_core_utils.token_counter import offload_token_count, tokenizer_choice_model, usage_tokenizer_model
+from litellm.litellm_core_utils.token_counter import offload_token_count, usage_tokenizer_model
 from litellm.litellm_core_utils.total_deadline import TotalTimeoutExpired
 from litellm.llms import load_guardrail_translation_mappings
 from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field, stream_item_items
@@ -1573,23 +1573,15 @@ def _estimated_prompt_usage(
     dispatched_model: Final = str(model_call_details.get("model") or "")
     return _estimate_dispatched_failure_usage(
         model=usage_tokenizer_model(
-            tokenizer_choice_model(
-                _provider_qualified_model(dispatched_model, model_call_details.get("custom_llm_provider")),
-                dispatched_model,
-            ),
+            dispatched_model,
             get_base_model_from_metadata(model_call_details),
+            model_call_details.get("custom_llm_provider"),
         ),
         request_input=_dispatched_request_input(dispatched_input, request_body, dispatched_call_type),
         system_input=system_input,
         tools=_dispatched_tool_param("tools", model_call_details, dispatched_call_type),
         tool_choice=_dispatched_tool_param("tool_choice", model_call_details, dispatched_call_type),
     )
-
-
-def _provider_qualified_model(model: str, provider: object) -> str | None:
-    if not isinstance(provider, str) or not provider:
-        return None
-    return model if model.startswith(f"{provider}/") else f"{provider}/{model}"
 
 
 def _dispatched_tool_param(

@@ -2146,8 +2146,9 @@ def _assembled_stream_response(
             return stream_chunk_builder_text_completion(chunks=chunks, messages=messages)
 
         model: Final = chunks[0]["model"]
+        call_details: Final[Mapping[str, object]] = logging_obj.model_call_details if logging_obj is not None else {}
         usage_model: Final = usage_tokenizer_model(
-            model, get_base_model_from_metadata(logging_obj.model_call_details) if logging_obj is not None else None
+            model, get_base_model_from_metadata(call_details), call_details.get("custom_llm_provider")
         )
         choice_streams: Final = _choice_streams(chunks)
         response: Final = processor.build_base_response(chunks, choice_streams)

@@ -1740,21 +1740,27 @@ def unresolved_tokenizer_model(model: str) -> str:
     return "gpt-3.5-turbo" if moved_off_cl100k else model
 
 
-def usage_tokenizer_model(model: str, base_model: str | None) -> str:
+def usage_tokenizer_model(model: str, base_model: str | None, provider: object) -> str:
     """The model to estimate missing usage with: a deployment's `base_model` when it names an OpenAI or DeepSeek
-    model, since a custom deployment name says nothing about its tokenizer, else `model`."""
-    if base_model is None:
-        return model
-    names_known_tokenizer: Final = (
+    model, since a custom deployment name says nothing about its tokenizer, else `model`, read with its provider
+    when that names a full DeepSeek model, since hosts report the full R1 by the same bare name as its distills."""
+    if base_model is not None and (
         is_openai_model(base_model) or litellm.utils.huggingface_tokenizer_kind(base_model) == "deepseek"
-    )
-    return base_model if names_known_tokenizer else model
+    ):
+        return base_model
+    return tokenizer_choice_model(_provider_qualified_model(model, provider), model)
 
 
 def tokenizer_choice_model(qualified: str | None, stripped: str) -> str:
     if qualified is None or litellm.utils.huggingface_tokenizer_kind(qualified) != "deepseek":
         return stripped
     return qualified
+
+
+def _provider_qualified_model(model: str, provider: object) -> str | None:
+    if not isinstance(provider, str) or not provider:
+        return None
+    return model if model.startswith(f"{provider}/") else f"{provider}/{model}"
 
 
 def is_openai_model(model: str) -> bool:

@@ -683,6 +683,7 @@ def _dispatched_prompt_token_counter(logging_obj: LiteLLMLoggingObj) -> Callable
         model=usage_tokenizer_model(
             str(logging_obj.model_call_details.get("model") or ""),
             get_base_model_from_metadata(logging_obj.model_call_details),
+            logging_obj.model_call_details.get("custom_llm_provider"),
         ),
         request_input=messages_since_newest_compaction(logging_obj.model_call_details.get("messages")),
         system_input=None,

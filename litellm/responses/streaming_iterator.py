@@ -1221,7 +1221,11 @@ class BaseResponsesAPIStreamingIterator:
         ):
             return
         estimate: Final = _estimate_usage_safely(
-            usage_tokenizer_model(self.model or "", get_base_model_from_metadata(self.logging_obj.model_call_details)),
+            usage_tokenizer_model(
+                self.model or "",
+                get_base_model_from_metadata(self.logging_obj.model_call_details),
+                self.custom_llm_provider,
+            ),
             self.request_data.get("input"),
             self.request_data,
             self._generated_content + self._generated_tool_arguments,
