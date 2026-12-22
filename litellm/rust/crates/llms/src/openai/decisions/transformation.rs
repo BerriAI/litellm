@@ -1,7 +1,7 @@
 //! The OpenAI Decisions format: the `/v1/decisions` request and response, and the OpenAI
 //! provider that receives it as is
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{Map, Value};
 
@@ -119,6 +119,7 @@ pub fn openai_request_to_ir(request: OpenAIDecisionRequest) -> DecisionsIRReques
         audio: request.audio,
         videos: request.videos,
         drop_params: false,
+        dropped_image_positions: BTreeSet::new(),
         provider_fields: request.extra,
     }
 }
@@ -530,6 +531,7 @@ fn ir_answer(
             DecisionsIRAnswer::Box(DecisionsIRBoxAnswer {
                 region: answer.region,
                 confidence: answer.confidence,
+                found: answer.found,
                 extra: Map::new(),
             })
         }
@@ -601,6 +603,7 @@ fn openai_answer(
                 name,
                 region: answer.region.clone(),
                 confidence: answer.confidence,
+                found: answer.found,
             })
         }
         _ => OpenAIDecisionAnswer::Refusal(OpenAIRefusalAnswer { name }),

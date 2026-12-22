@@ -2,7 +2,7 @@
 //! Every provider that speaks System One uses these as they are, others override the request and
 //! response steps
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use indexmap::IndexMap;
 use reqwest::header::HeaderMap;
@@ -13,12 +13,13 @@ use litellm_llms_types::formats::decisions::{
     BoxAnswer, BoxQuestion, ChoiceAnswer, ChoiceQuestion, DecisionsBase64Media, DecisionsIRAnswer,
     DecisionsIRBoxAnswer, DecisionsIRBoxQuestion, DecisionsIRChoiceAnswer, DecisionsIRChoiceOption,
     DecisionsIRChoiceProbability, DecisionsIRChoiceQuestion, DecisionsIRInput,
-    DecisionsIRPredicateAnswer, DecisionsIRPredicateQuestion, DecisionsIRQuestion,
-    DecisionsIRRequest, DecisionsIRResponse, DecisionsIRScoreAnswer, DecisionsIRScoreLevel,
-    DecisionsIRScoreProbability, DecisionsIRScoreQuestion, DecisionsIRUsage, DecisionsJson,
-    DecisionsMedia, DecisionsUsage, NoulAnswer, NoulQuestion, OpenAIChoiceValue,
-    OpenAIDecisionContent, OpenAIDecisionContentPart, OpenAIDecisionInputMessage, ScoreAnswer,
-    ScoreQuestion, SystemOneAnswer, SystemOneQuestion, SystemOneRequest, SystemOneResponse,
+    DecisionsIRMultiChoiceAnswer, DecisionsIRPredicateAnswer, DecisionsIRPredicateQuestion,
+    DecisionsIRQuestion, DecisionsIRRequest, DecisionsIRResponse, DecisionsIRScoreAnswer,
+    DecisionsIRScoreLevel, DecisionsIRScoreProbability, DecisionsIRScoreQuestion, DecisionsIRUsage,
+    DecisionsJson, DecisionsMedia, DecisionsUsage, MultiChoiceAnswer, NoulAnswer, NoulQuestion,
+    OpenAIChoiceValue, OpenAIDecisionContent, OpenAIDecisionContentPart,
+    OpenAIDecisionInputMessage, ScoreAnswer, ScoreQuestion, SingleOrMultiChoiceAnswer,
+    SystemOneAnswer, SystemOneQuestion, SystemOneRequest, SystemOneResponse,
 };
 use litellm_python_compat::{Value as PyValue, repr::repr};
 
@@ -131,6 +132,11 @@ pub trait BaseDecisionsConfig: Send + Sync {
     }
 
     fn inlines_remote_images(&self) -> bool {
+        false
+    }
+
+    /// Whether images go out as named assets, whose base64 has to be plain base64 text
+    fn sends_images_as_assets(&self) -> bool {
         false
     }
 
@@ -416,6 +422,7 @@ pub fn systemone_request_to_ir(request: SystemOneRequest) -> DecisionsIRRequest 
         audio: request.audio,
         videos: request.videos,
         drop_params: false,
+        dropped_image_positions: BTreeSet::new(),
         provider_fields: request.extra,
     }
 }
@@ -460,6 +467,33 @@ pub fn with_images_where(
             !matches!(part, OpenAIDecisionContentPart::InputImage(image)
                 if !keep(&DecisionsMedia::Url(image.image_url.clone())))
         }),
+    }
+}
+
+/// The positions the request's images were given at, counted from 1 with the dropped ones
+pub fn kept_image_positions(request: &DecisionsIRRequest) -> Vec<usize> {
+    let dropped = &request.dropped_image_positions;
+    (1..=input_images(&request.input).len() + dropped.len())
+        .filter(|position| !dropped.contains(position))
+        .collect()
+}
+
+/// The request with only the images `keep` accepts, noting the positions of the others
+pub fn with_request_images_where(
+    request: &DecisionsIRRequest,
+    keep: impl Fn(&DecisionsMedia) -> bool,
+) -> DecisionsIRRequest {
+    let dropped = input_images(&request.input)
+        .iter()
+        .zip(kept_image_positions(request))
+        .filter(|(image, _)| !keep(image))
+        .map(|(_, position)| position)
+        .chain(request.dropped_image_positions.iter().copied())
+        .collect();
+    DecisionsIRRequest {
+        input: with_images_where(&request.input, keep),
+        dropped_image_positions: dropped,
+        ..request.clone()
     }
 }
 
@@ -642,7 +676,8 @@ const SYSTEMONE_RESPONSE_FIELDS: &[&str] = &["model", "answers", "usage"];
 const NOUL_ANSWER_FIELDS: &[&str] = &["type", "noul"];
 const CHOICE_ANSWER_FIELDS: &[&str] = &["type", "choice", "confidence", "probabilities"];
 const SCORE_ANSWER_FIELDS: &[&str] = &["type", "score", "confidence", "legend", "probabilities"];
-const BOX_ANSWER_FIELDS: &[&str] = &["type", "box", "confidence"];
+const MULTI_CHOICE_ANSWER_FIELDS: &[&str] = &["type", "multiple", "choices", "probabilities"];
+const BOX_ANSWER_FIELDS: &[&str] = &["type", "box", "confidence", "found"];
 
 fn nonempty(value: Option<&str>) -> Option<String> {
     value.filter(|value| !value.is_empty()).map(str::to_owned)
@@ -864,6 +899,26 @@ fn typed_choice(question: &DecisionsIRChoiceQuestion, key: String) -> OpenAIChoi
         .map_or(OpenAIChoiceValue::Text(key), |option| option.value.clone())
 }
 
+fn typed_probabilities(
+    question: &DecisionsIRChoiceQuestion,
+    probabilities: IndexMap<String, f64>,
+) -> Vec<DecisionsIRChoiceProbability> {
+    probabilities
+        .into_iter()
+        .map(|(key, probability)| DecisionsIRChoiceProbability {
+            value: typed_choice(question, key),
+            probability,
+        })
+        .collect()
+}
+
+fn keyed_probabilities(probabilities: &[DecisionsIRChoiceProbability]) -> IndexMap<String, f64> {
+    probabilities
+        .iter()
+        .map(|item| (item.value.systemone_key().to_owned(), item.probability))
+        .collect()
+}
+
 fn ir_answer(question: &DecisionsIRQuestion, answer: Option<SystemOneAnswer>) -> DecisionsIRAnswer {
     match (question, answer) {
         (DecisionsIRQuestion::Predicate(_), Some(SystemOneAnswer::Noul(answer))) => {
@@ -872,21 +927,27 @@ fn ir_answer(question: &DecisionsIRQuestion, answer: Option<SystemOneAnswer>) ->
                 extra: answer.extra,
             })
         }
-        (DecisionsIRQuestion::Choice(question), Some(SystemOneAnswer::Choice(answer))) => {
-            DecisionsIRAnswer::Choice(DecisionsIRChoiceAnswer {
-                choice: typed_choice(question, answer.choice),
-                confidence: answer.confidence,
-                probabilities: answer
-                    .probabilities
-                    .into_iter()
-                    .map(|(key, probability)| DecisionsIRChoiceProbability {
-                        value: typed_choice(question, key),
-                        probability,
-                    })
-                    .collect(),
-                extra: answer.extra,
-            })
-        }
+        (
+            DecisionsIRQuestion::Choice(question),
+            Some(SystemOneAnswer::Choice(SingleOrMultiChoiceAnswer::Single(answer))),
+        ) => DecisionsIRAnswer::Choice(DecisionsIRChoiceAnswer {
+            choice: typed_choice(question, answer.choice),
+            confidence: answer.confidence,
+            probabilities: typed_probabilities(question, answer.probabilities),
+            extra: answer.extra,
+        }),
+        (
+            DecisionsIRQuestion::Choice(question),
+            Some(SystemOneAnswer::Choice(SingleOrMultiChoiceAnswer::Multiple(answer))),
+        ) => DecisionsIRAnswer::MultiChoice(DecisionsIRMultiChoiceAnswer {
+            choices: answer
+                .choices
+                .into_iter()
+                .map(|choice| typed_choice(question, choice))
+                .collect(),
+            probabilities: typed_probabilities(question, answer.probabilities),
+            extra: answer.extra,
+        }),
         (DecisionsIRQuestion::Score(question), Some(SystemOneAnswer::Score(answer))) => {
             DecisionsIRAnswer::Score(DecisionsIRScoreAnswer {
                 score: answer.score,
@@ -910,7 +971,8 @@ fn ir_answer(question: &DecisionsIRQuestion, answer: Option<SystemOneAnswer>) ->
         (DecisionsIRQuestion::Box(_), Some(SystemOneAnswer::Box(answer))) => {
             DecisionsIRAnswer::Box(DecisionsIRBoxAnswer {
                 region: answer.region,
-                confidence: answer.confidence,
+                confidence: answer.confidence.flatten(),
+                found: answer.found,
                 extra: answer.extra,
             })
         }
@@ -932,16 +994,26 @@ fn systemone_answer(answer: &DecisionsIRAnswer) -> Option<SystemOneAnswer> {
             noul: answer.probability,
             extra: without_keys(&answer.extra, NOUL_ANSWER_FIELDS),
         }),
-        DecisionsIRAnswer::Choice(answer) => SystemOneAnswer::Choice(ChoiceAnswer {
-            choice: answer.choice.systemone_key().to_owned(),
-            confidence: answer.confidence,
-            probabilities: answer
-                .probabilities
-                .iter()
-                .map(|item| (item.value.systemone_key().to_owned(), item.probability))
-                .collect(),
-            extra: without_keys(&answer.extra, CHOICE_ANSWER_FIELDS),
-        }),
+        DecisionsIRAnswer::Choice(answer) => {
+            SystemOneAnswer::Choice(SingleOrMultiChoiceAnswer::Single(ChoiceAnswer {
+                choice: answer.choice.systemone_key().to_owned(),
+                confidence: answer.confidence,
+                probabilities: keyed_probabilities(&answer.probabilities),
+                extra: without_keys(&answer.extra, CHOICE_ANSWER_FIELDS),
+            }))
+        }
+        DecisionsIRAnswer::MultiChoice(answer) => {
+            SystemOneAnswer::Choice(SingleOrMultiChoiceAnswer::Multiple(MultiChoiceAnswer {
+                multiple: true,
+                choices: answer
+                    .choices
+                    .iter()
+                    .map(|choice| choice.systemone_key().to_owned())
+                    .collect(),
+                probabilities: keyed_probabilities(&answer.probabilities),
+                extra: without_keys(&answer.extra, MULTI_CHOICE_ANSWER_FIELDS),
+            }))
+        }
         DecisionsIRAnswer::Score(answer) => SystemOneAnswer::Score(ScoreAnswer {
             score: answer.score,
             confidence: answer.confidence,
@@ -959,7 +1031,9 @@ fn systemone_answer(answer: &DecisionsIRAnswer) -> Option<SystemOneAnswer> {
         }),
         DecisionsIRAnswer::Box(answer) => SystemOneAnswer::Box(BoxAnswer {
             region: answer.region.clone(),
-            confidence: answer.confidence,
+            confidence: (answer.region.is_some() || answer.confidence.is_some())
+                .then_some(answer.confidence),
+            found: answer.found,
             extra: without_keys(&answer.extra, BOX_ANSWER_FIELDS),
         }),
         DecisionsIRAnswer::Refusal => return None,
