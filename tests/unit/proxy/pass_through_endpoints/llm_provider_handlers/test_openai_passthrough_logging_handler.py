@@ -4935,6 +4935,22 @@ def _streamed_chat_pass_through_cost() -> float:
     return result["kwargs"]["response_cost"]
 
 
+def test_a_chat_stream_cut_off_before_its_usage_chunk_is_billed_for_its_prompt() -> None:
+    messages: Final = [{"role": "user", "content": "Summarise the quarterly report in one sentence"}]
+    result: Final = OpenAIPassthroughLoggingHandler.handle_logging_openai_collected_chunks(
+        litellm_logging_obj=_pass_through_logging_obj(stream=True, declared_provider="openai"),
+        passthrough_success_handler_obj=PassThroughEndpointLogging(),
+        url_route=OPENAI_URL + "/v1/chat/completions",
+        request_body={"model": "gpt-4o", "stream": True, "messages": messages},
+        endpoint_type=EndpointType.OPENAI,
+        start_time=DISPATCH_TIME,
+        all_chunks=[f"data: {json.dumps({**STREAMED_CHAT_CHUNK, 'model': 'gpt-4o'})}"],
+        end_time=DISPATCH_TIME,
+    )
+
+    assert result["result"].usage.prompt_tokens == litellm.token_counter(model="gpt-4o", messages=messages) > 0
+
+
 _Register = Callable[..., None]
 
 

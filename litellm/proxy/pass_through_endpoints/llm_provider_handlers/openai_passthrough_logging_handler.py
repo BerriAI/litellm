@@ -958,6 +958,7 @@ class OpenAIPassthroughLoggingHandler(BasePassthroughLoggingHandler):
                 else (terminal_response.model if terminal_response is not None else None) or "gpt-4o"
             )
 
+            messages: Final = request_body.get("messages")
             # Build complete response from chunks using our streaming handler
             handler: Final = OpenAIPassthroughLoggingHandler()
             handler_instance: Final = handler
@@ -968,6 +969,11 @@ class OpenAIPassthroughLoggingHandler(BasePassthroughLoggingHandler):
                     all_chunks=all_chunks,
                     litellm_logging_obj=litellm_logging_obj,
                     model=model,
+                    messages=(
+                        [_STR_MAPPING.validate_python(message) for message in messages]
+                        if isinstance(messages, list)
+                        else None
+                    ),
                 )
             )
 
