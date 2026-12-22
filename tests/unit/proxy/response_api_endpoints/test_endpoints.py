@@ -3746,6 +3746,111 @@ class TestResponsesWSFirstFrameModelAuth:
         admin_logging.pre_call_hook.assert_awaited_once()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("nested", [False, True], ids=["top-level", "nested-response"])
+    @pytest.mark.parametrize("placement", ["tools", "add", "replace"])
+    async def test_frame_guard_refuses_a_file_search_store_outside_the_key_allowlist(
+        self, placement: str, nested: bool
+    ):
+        from litellm.proxy._types import LiteLLM_ObjectPermissionTable
+        from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
+        from litellm.responses.streaming_iterator import ResponsesWsFrameRejection
+
+        def frame_naming(store_id: str) -> str:
+            file_search: Final = {"type": "file_search", "vector_store_ids": [store_id]}
+            turn: Final = (
+                {"input": "hi", "tools": [file_search]}
+                if placement == "tools"
+                else {
+                    "input": [
+                        {"role": "user", "content": "hi"},
+                        {"type": "configuration_update", "tools": {placement: [{"definition": file_search}]}},
+                    ]
+                }
+            )
+            return json.dumps(
+                {"type": "response.create", "response": turn} if nested else {"type": "response.create", **turn}
+            )
+
+        proxy_logging_obj = MagicMock(during_call_hook=AsyncMock())
+        proxy_logging_obj.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
+        key = UserAPIKeyAuth(
+            api_key="sk-test",
+            object_permission_id="key-permission",
+            object_permission=LiteLLM_ObjectPermissionTable(
+                object_permission_id="key-permission", vector_stores=["vs_granted"]
+            ),
+        )
+        guard = _responses_ws_frame_guard(
+            {"model": "gpt-4o-mini", "litellm_metadata": {}}, key, proxy_logging_obj, MagicMock()
+        )
+
+        with pytest.raises(ResponsesWsFrameRejection) as refused:
+            await guard(frame_naming("vs_other"))
+        proxy_logging_obj.pre_call_hook.assert_not_awaited()
+        granted = await guard(frame_naming("vs_granted"))
+
+        assert refused.value.status_code == 401
+        assert "vs_other" in str(refused.value)
+        assert "vs_granted" in granted.frame
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("placement", ["tools", "add", "replace"])
+    async def test_frame_guard_refuses_a_managed_file_search_store_of_another_team(self, placement: str):
+        import base64
+        from functools import partial
+        from types import SimpleNamespace
+
+        from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFiles
+
+        from litellm.proxy._types import LiteLLM_TeamTable
+        from litellm.proxy.common_request_processing import refuse_response_vector_stores_the_key_may_not_use
+        from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
+        from litellm.responses.streaming_iterator import ResponsesWsFrameRejection
+
+        unified_id: Final = "litellm_proxy:vector_store;unified_id,uuid-owned;resource_id,vs_owned;model_id,m"
+        file_search: Final = {
+            "type": "file_search",
+            "vector_store_ids": [base64.urlsafe_b64encode(unified_id.encode()).decode().rstrip("=")],
+        }
+        turn: Final = (
+            {"input": "hi", "tools": [file_search]}
+            if placement == "tools"
+            else {"input": [{"type": "configuration_update", "tools": {placement: [{"definition": file_search}]}}]}
+        )
+        frame: Final = json.dumps({"type": "response.create", **turn})
+        stored_rows: Final = [SimpleNamespace(vector_store_id="uuid-owned", team_id="team-owner")]
+        hook: Final = PROXY_LiteLLMManagedFiles(internal_usage_cache=MagicMock(), prisma_client=AsyncMock())
+
+        def guard_for(team_id: str):
+            proxy_logging_obj = MagicMock(during_call_hook=AsyncMock())
+            proxy_logging_obj.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
+            return _responses_ws_frame_guard(
+                {"model": "gpt-4o-mini", "litellm_metadata": {}},
+                UserAPIKeyAuth(api_key="sk-test", user_id="caller", team_id=team_id),
+                proxy_logging_obj,
+                MagicMock(),
+                refuse_vector_stores=partial(refuse_response_vector_stores_the_key_may_not_use, managed_files=hook),
+            )
+
+        with (
+            patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+            patch(
+                "litellm.proxy.auth.auth_checks.get_team_object",
+                AsyncMock(side_effect=lambda team_id, **_: LiteLLM_TeamTable(team_id=team_id)),
+            ),
+            patch(
+                "litellm.proxy.auth.auth_checks.get_managed_vector_store_rows_by_uuids",
+                AsyncMock(side_effect=lambda uuids, **_: [row for row in stored_rows if row.vector_store_id in uuids]),
+            ),
+        ):
+            with pytest.raises(ResponsesWsFrameRejection) as refused:
+                await guard_for("team-other")(frame)
+            owned = await guard_for("team-owner")(frame)
+
+        assert refused.value.status_code == 403
+        assert json.loads(owned.frame) == json.loads(frame)
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("nested", [True, False])
     async def test_frame_guard_forwards_the_tool_choice_a_guardrail_rewrote(self, nested: bool):
         from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard

@@ -398,8 +398,20 @@ def test_rag_payload_scan_ignores_primitive_list_beyond_depth_limit():
     assert _collect_vector_store_ids_from_payload(payload) == set()
 
 
+_OTHER_TEAM_FILE_SEARCH = {"type": "file_search", "vector_store_ids": ["vs_other_team"]}
+
+
 @pytest.mark.asyncio
-async def test_responses_file_search_denies_other_team_vector_store():
+@pytest.mark.parametrize(
+    "request_body",
+    [
+        {"tools": [_OTHER_TEAM_FILE_SEARCH]},
+        {"input": [{"type": "configuration_update", "tools": {"add": [{"definition": _OTHER_TEAM_FILE_SEARCH}]}}]},
+        {"input": [{"type": "configuration_update", "tools": {"replace": [{"definition": _OTHER_TEAM_FILE_SEARCH}]}}]},
+    ],
+    ids=["top-level-tools", "configuration-update-add", "configuration-update-replace"],
+)
+async def test_responses_file_search_denies_other_team_vector_store(request_body):
     from litellm.proxy.common_request_processing import (
         _authorize_response_file_search_vector_stores,
     )
@@ -414,14 +426,7 @@ async def test_responses_file_search_denies_other_team_vector_store():
     with patch.object(litellm, "vector_store_registry", mock_registry):
         with pytest.raises(HTTPException) as exc_info:
             await _authorize_response_file_search_vector_stores(
-                data={
-                    "tools": [
-                        {
-                            "type": "file_search",
-                            "vector_store_ids": ["vs_other_team"],
-                        }
-                    ]
-                },
+                data=request_body,
                 user_api_key_dict=UserAPIKeyAuth(team_id="team-a"),
             )
 
