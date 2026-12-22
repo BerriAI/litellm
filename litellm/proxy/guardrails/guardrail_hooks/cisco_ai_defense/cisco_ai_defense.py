@@ -1648,7 +1648,8 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
     @classmethod
     def _redact_message_reasoning_fields(cls, message: object, replacement_text: str) -> bool:
         """Remove preserved reasoning fields and expose the sanitized text."""
-        if not cls._extract_message_reasoning_parts(message):
+        dropped_reasoning_details: Final = cls._drop_provider_reasoning_details(message)
+        if not dropped_reasoning_details and not cls._extract_message_reasoning_parts(message):
             return False
         setattr(message, "content", replacement_text)
         for key in ("reasoning_content", "thinking_blocks", "reasoning_items"):
@@ -1661,6 +1662,18 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                     setattr(message, key, None)
                 except (AttributeError, TypeError, ValueError):
                     pass
+        return True
+
+    @classmethod
+    def _drop_provider_reasoning_details(cls, message: object) -> bool:
+        provider_fields: Final = cls._field(message, "provider_specific_fields")
+        if not isinstance(provider_fields, dict) or "reasoning_details" not in provider_fields:
+            return False
+        setattr(
+            message,
+            "provider_specific_fields",
+            {key: value for key, value in provider_fields.items() if key != "reasoning_details"},
+        )
         return True
 
     @staticmethod

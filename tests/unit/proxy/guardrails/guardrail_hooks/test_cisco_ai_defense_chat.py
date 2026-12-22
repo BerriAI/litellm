@@ -2227,6 +2227,39 @@ class TestCiscoAIDefenseReasoningOutputBypass:
         assert "123-45-6789" not in repr(result)
         assert "4111-1111-1111-1111" not in repr(result)
 
+    @pytest.mark.asyncio
+    async def test_post_call_redaction_drops_provider_reasoning_details(self):
+        g = _make_guardrail(event_hook="post_call", on_flagged_action="monitor")
+        response = ModelResponse(
+            choices=[
+                Choices(
+                    index=0,
+                    finish_reason="stop",
+                    message=Message(
+                        role="assistant",
+                        content="the SSN is 123-45-6789",
+                        provider_specific_fields={
+                            "reasoning_details": [{"type": "reasoning.text", "text": "hidden SSN 123-45-6789"}],
+                            "kept": "other",
+                        },
+                    ),
+                )
+            ]
+        )
+        post_mock = AsyncMock(return_value=_redact_response(sanitized_text="[REDACTED]"))
+
+        with _patch_inspection_post(g, post_mock):
+            result = await g.async_post_call_success_hook(
+                data={"messages": [{"role": "user", "content": "think"}]},
+                user_api_key_dict=UserAPIKeyAuth(),
+                response=response,
+            )
+
+        message = result.choices[0].message
+        assert message.content == "[REDACTED]"
+        assert message.provider_specific_fields == {"kept": "other"}
+        assert "123-45-6789" not in repr(result)
+
 
 class TestCiscoAIDefenseStreamingBypass:
 
