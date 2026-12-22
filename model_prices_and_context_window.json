@@ -54777,8 +54777,8 @@
         "supports_vision": true
     },
     "mistral/zai-glm-5-4": {
-        "cache_read_input_token_cost": 1.4e-07,
-        "cache_read_input_token_cost_batches": 7e-08,
+        "cache_read_input_token_cost": 1.8e-07,
+        "cache_read_input_token_cost_batches": 9e-08,
         "input_cost_per_token": 1.4e-06,
         "input_cost_per_token_batches": 7e-07,
         "litellm_provider": "mistral",
@@ -87603,7 +87603,17 @@
         "bedrock_provider_config": {
             "output_config_effort_ceiling": "xhigh",
             "supports_parallel_tool_use_config": true,
-            "supports_tool_schema_defs": true
+            "supports_tool_schema_defs": true,
+            "token_count_model": {
+                "litellm_provider": "bedrock_mantle",
+                "model": "anthropic.claude-fable-5-1",
+                "region": "us-gov-west-1"
+            }
+        },
+        "token_count_model": {
+            "model": "anthropic.claude-fable-5-1",
+            "litellm_provider": "bedrock_mantle",
+            "region": "us-gov-west-1"
         }
     },
     "bedrock/us-gov-east-1/nvidia.nemotron-nano-3-30b": {
@@ -111282,7 +111292,17 @@
         "bedrock_provider_config": {
             "output_config_effort_ceiling": "xhigh",
             "supports_parallel_tool_use_config": true,
-            "supports_tool_schema_defs": true
+            "supports_tool_schema_defs": true,
+            "token_count_model": {
+                "litellm_provider": "bedrock_mantle",
+                "model": "anthropic.claude-fable-5-1",
+                "region": "us-gov-west-1"
+            }
+        },
+        "token_count_model": {
+            "model": "anthropic.claude-fable-5-1",
+            "litellm_provider": "bedrock_mantle",
+            "region": "us-gov-west-1"
         }
     },
     "us-gov.anthropic.claude-mythos-5-2": {
@@ -154459,9 +154479,26 @@
         "token_count_model": {"litellm_provider":"bedrock_mantle","model":"us.anthropic.claude-opus-5-5","region":"us-east-1"}
     },
     "us-gov.anthropic.claude-opus-5-6": {
-        "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.0000096,"supports_adaptive_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
+        "anthropic_chat_model_config": {
+            "cache_creation_input_token_cost_above_1hr": 9.6e-06,
+            "supports_adaptive_thinking": true,
+            "supports_forced_tool_use": false,
+            "supports_output_config": true,
+            "supports_per_turn_effort": true,
+            "thinking_always_on": true,
+            "thinking_on_by_default": null
+        },
         "bedrock_converse_supports_strict_tools": false,
-        "bedrock_provider_config": {"converse_supports_strict_tools":false,"supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true},
+        "bedrock_provider_config": {
+            "converse_supports_strict_tools": false,
+            "supports_parallel_tool_use_config": true,
+            "supports_tool_schema_defs": true,
+            "token_count_model": {
+                "litellm_provider": "bedrock_mantle",
+                "model": "anthropic.claude-opus-5-5",
+                "region": "us-gov-west-1"
+            }
+        },
         "cache_creation_input_token_cost": 6e-06,
         "cache_creation_input_token_cost_above_1hr": 9.6e-06,
         "cache_read_input_token_cost": 2.4e-07,
@@ -154497,7 +154534,12 @@
         "supports_tool_search": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
-        "thinking_always_on": true
+        "thinking_always_on": true,
+        "token_count_model": {
+            "model": "anthropic.claude-opus-5-5",
+            "litellm_provider": "bedrock_mantle",
+            "region": "us-gov-west-1"
+        }
     },
     "bedrock/us-gov-east-1/anthropic.claude-opus-5-6": {
         "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.0000096,"supports_adaptive_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
@@ -154541,9 +154583,26 @@
         "thinking_always_on": true
     },
     "bedrock/us-gov-west-1/anthropic.claude-opus-5-6": {
-        "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.0000096,"supports_adaptive_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
+        "anthropic_chat_model_config": {
+            "cache_creation_input_token_cost_above_1hr": 9.6e-06,
+            "supports_adaptive_thinking": true,
+            "supports_forced_tool_use": false,
+            "supports_output_config": true,
+            "supports_per_turn_effort": true,
+            "thinking_always_on": true,
+            "thinking_on_by_default": null
+        },
         "bedrock_converse_supports_strict_tools": false,
-        "bedrock_provider_config": {"converse_supports_strict_tools":false,"supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true},
+        "bedrock_provider_config": {
+            "converse_supports_strict_tools": false,
+            "supports_parallel_tool_use_config": true,
+            "supports_tool_schema_defs": true,
+            "token_count_model": {
+                "litellm_provider": "bedrock_mantle",
+                "model": "anthropic.claude-opus-5-5",
+                "region": "us-gov-west-1"
+            }
+        },
         "cache_creation_input_token_cost": 6e-06,
         "cache_creation_input_token_cost_above_1hr": 9.6e-06,
         "cache_read_input_token_cost": 2.4e-07,
@@ -154579,7 +154638,12 @@
         "supports_tool_search": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
-        "thinking_always_on": true
+        "thinking_always_on": true,
+        "token_count_model": {
+            "model": "anthropic.claude-opus-5-5",
+            "litellm_provider": "bedrock_mantle",
+            "region": "us-gov-west-1"
+        }
     },
     "us-gov.anthropic.claude-sonnet-5-6": {
         "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.0000048,"supports_adaptive_thinking":true,"supports_between_tools_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
