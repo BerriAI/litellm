@@ -908,7 +908,7 @@ async def delete_allowed_ip(
                 param_name="general_settings",
                 action="deleted",
                 before_value={"allowed_ips": list(removal.before)},
-                after_value={"allowed_ips": list(removal.after)},
+                after_value={"allowed_ips": removal.row.get("allowed_ips")},
                 user_api_key_dict=user_api_key_dict,
             )
         )

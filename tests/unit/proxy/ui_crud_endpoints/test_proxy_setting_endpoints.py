@@ -3364,7 +3364,7 @@ def test_delete_allowed_ip_removes_the_setting_once_no_address_is_left(
             audit_create.assert_awaited_once()
             written = audit_create.await_args.kwargs["data"]
             assert json.loads(written["before_value"]) == {"allowed_ips": stored}
-            assert json.loads(written["updated_values"]) == {"allowed_ips": remaining or []}
+            assert json.loads(written["updated_values"]) == {"allowed_ips": remaining}
     finally:
         app.dependency_overrides.pop(user_api_key_auth, None)
 
@@ -3421,6 +3421,8 @@ def test_delete_allowed_ip_leaves_stored_settings_alone_when_settings_are_not_st
         assert resp.status_code == 200, resp.text
         assert "allowed_ips" not in store
         assert table.rows["general_settings"] == stored_row
+        written = audit_create.await_args.kwargs["data"]
+        assert json.loads(written["updated_values"]) == {"allowed_ips": None}
     finally:
         app.dependency_overrides.pop(user_api_key_auth, None)
 
