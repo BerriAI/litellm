@@ -16,7 +16,7 @@ import time
 from collections.abc import AsyncGenerator, AsyncIterable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
-from functools import partial
+from functools import cache, partial
 from re import Pattern
 from typing import TYPE_CHECKING, Final, Literal, Optional, TypedDict, TypeVar, cast
 
@@ -329,13 +329,19 @@ class CategoryFileData(TypedDict, total=False):
 def _contains_whole_phrase(phrase: str, text: str) -> bool:
     leading_boundary: Final = r"\b" if re.match(r"\w", phrase) else ""
     trailing_boundary: Final = r"\b" if re.search(r"\w$", phrase) else ""
-    return re.search(leading_boundary + re.escape(phrase) + trailing_boundary, text) is not None
+    return _compiled(leading_boundary + re.escape(phrase) + trailing_boundary).search(text) is not None
+
+
+@cache
+def _compiled(pattern: str) -> Pattern[str]:
+    return re.compile(pattern)
 
 
 _ASCII_WORD_CHAR: Final = "[a-z0-9_]"
 _EXCEPTION_CUT_SEARCH_CHARS: Final = 64
 
 
+@cache
 def _exception_pattern(phrase: str) -> str:
     leading_boundary: Final = f"(?<!{_ASCII_WORD_CHAR})" if re.match(_ASCII_WORD_CHAR, phrase) else ""
     trailing_boundary: Final = (
@@ -345,7 +351,7 @@ def _exception_pattern(phrase: str) -> str:
 
 
 def _contains_exception_phrase(phrase: str, text: str) -> bool:
-    return phrase in text and re.search(_exception_pattern(phrase), text) is not None
+    return phrase in text and _compiled(_exception_pattern(phrase)).search(text) is not None
 
 
 def _exception_may_start_text(phrase: str, text: str) -> bool:
@@ -355,7 +361,7 @@ def _exception_may_start_text(phrase: str, text: str) -> bool:
 def _exception_starts_before(phrase: str, text: str, cut: int, from_stream_start: bool) -> bool:
     return phrase in text and any(
         found.start() <= cut and (found.start() > 0 or from_stream_start)
-        for found in re.finditer(_exception_pattern(phrase), text)
+        for found in _compiled(_exception_pattern(phrase)).finditer(text)
     )
 
 
@@ -1234,7 +1240,7 @@ class ContentFilterGuardrail(CustomGuardrail):
                     else:
                         # Single word - use word boundary
                         pattern = r"\b" + re.escape(block_word) + r"\b"
-                        if re.search(pattern, sentence_lower):
+                        if _compiled(pattern).search(sentence_lower):
                             block_word_found = block_word
                             break
 
@@ -1305,10 +1311,10 @@ class ContentFilterGuardrail(CustomGuardrail):
                 continue
             keyword_pattern_str = self._keyword_to_regex_pattern(keyword)
             if " " in keyword:
-                keyword_found = bool(re.search(keyword_pattern_str, text_lower))
+                keyword_found = bool(_compiled(keyword_pattern_str).search(text_lower))
             else:
                 keyword_pattern = r"\b" + keyword_pattern_str + r"\b"
-                keyword_found = bool(re.search(keyword_pattern, text_lower))
+                keyword_found = bool(_compiled(keyword_pattern).search(text_lower))
             if keyword_found and (enforcer := self._unexcused_enforcer(enforcers, excused_categories)):
                 verbose_proxy_logger.debug("Always-block keyword '%s' found in category '%s'", keyword, enforcer[0])
                 return (keyword, *enforcer)
@@ -1328,11 +1334,11 @@ class ContentFilterGuardrail(CustomGuardrail):
             if " " in keyword:
                 # Multi-word phrase - use substring matching with wildcards
                 keyword_pattern = keyword_pattern_str
-                keyword_found = bool(re.search(keyword_pattern, text_lower))
+                keyword_found = bool(_compiled(keyword_pattern).search(text_lower))
             else:
                 # Single word - use word boundary matching to match whole words only
                 keyword_pattern = r"\b" + keyword_pattern_str + r"\b"
-                keyword_found = bool(re.search(keyword_pattern, text_lower))
+                keyword_found = bool(_compiled(keyword_pattern).search(text_lower))
 
             if keyword_found and (enforcer := self._unexcused_enforcer(enforcers, excused_categories)):
                 verbose_proxy_logger.debug(
@@ -1652,6 +1658,7 @@ class ContentFilterGuardrail(CustomGuardrail):
         return text
 
     @staticmethod
+    @cache
     def _keyword_to_regex_pattern(keyword: str) -> str:
         """
         Convert a keyword into a safe regex pattern.
