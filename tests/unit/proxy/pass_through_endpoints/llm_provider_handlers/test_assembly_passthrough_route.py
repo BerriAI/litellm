@@ -12,9 +12,12 @@ from starlette.types import Message
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import assemblyai_proxy_route
 from litellm.types.utils import StandardLoggingPayload
+from tests._master_key import MASTER_KEY
 
 _KEY: Final = "synthetic-assemblyai-key"
 _UPSTREAM: Final = "https://api.assemblyai.com/v2/transcript"
@@ -172,26 +175,44 @@ async def test_assemblyai_transcribe_with_non_admin_key_logs_key_identity(
     assert logged["custom_llm_provider"] == "assemblyai"
 
 
+async def _authenticated(request: Request, monkeypatch: pytest.MonkeyPatch) -> UserAPIKeyAuth:
+    monkeypatch.setattr(proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    return await user_api_key_auth(
+        request=request,
+        api_key=f"Bearer {MASTER_KEY}",
+        azure_api_key_header=None,
+        anthropic_api_key_header=None,
+        google_ai_studio_api_key_header=None,
+        azure_apim_header=None,
+        custom_litellm_key_header=None,
+    )
+
+
 @pytest.mark.parametrize("content_type", ["application/octet-stream", "audio/wav", "video/mp4"])
+@pytest.mark.parametrize("size_bytes", [256, 2 * 1024 * 1024], ids=["small", "over_1_mib"])
 @pytest.mark.asyncio
 async def test_assemblyai_upload_forwards_binary_body_unchanged(
     respx_mock: respx.MockRouter,
     httpx_transport: None,
     monkeypatch: pytest.MonkeyPatch,
     content_type: str,
+    size_bytes: int,
 ) -> None:
     monkeypatch.setenv("ASSEMBLYAI_API_KEY", _KEY)
     upload_url: Final = "https://cdn.assemblyai.com/upload/tone"
     upload_route: Final = respx_mock.post("https://api.assemblyai.com/v2/upload").mock(
         return_value=httpx.Response(200, json={"upload_url": upload_url})
     )
-    audio: Final = bytes(range(256))
+    audio: Final = bytes(range(256)) * (size_bytes // 256)
+    request: Final = _request("POST", "/assemblyai/v2/upload", audio, content_type)
 
     response: Final = await assemblyai_proxy_route(
         endpoint="v2/upload",
-        request=_request("POST", "/assemblyai/v2/upload", audio, content_type),
+        request=request,
         fastapi_response=Response(),
-        user_api_key_dict=UserAPIKeyAuth(api_key="sk-master", user_role=LitellmUserRoles.PROXY_ADMIN),
+        user_api_key_dict=await _authenticated(request, monkeypatch),
     )
 
     assert isinstance(response, Response)
@@ -202,3 +223,27 @@ async def test_assemblyai_upload_forwards_binary_body_unchanged(
     assert upstream.content == audio
     assert upstream.headers["content-type"] == content_type
     assert upstream.headers["authorization"] == _KEY
+
+
+@pytest.mark.asyncio
+async def test_assemblyai_json_request_labelled_as_audio_is_not_forwarded_raw(
+    respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ASSEMBLYAI_API_KEY", _KEY)
+    transcript_route: Final = respx_mock.post(_UPSTREAM).mock(
+        return_value=httpx.Response(200, json={"id": "tr_json", "status": "queued"})
+    )
+    body: Final = json.dumps({"audio_url": _AUDIO_URL}, separators=(",", ":")).encode() + b"   "
+
+    response: Final = await assemblyai_proxy_route(
+        endpoint="v2/transcript",
+        request=_request("POST", "/assemblyai/v2/transcript", body, "audio/wav"),
+        fastapi_response=Response(),
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-master", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+
+    assert isinstance(response, Response)
+    assert response.status_code == 200, response.body
+    upstream: Final = transcript_route.calls[0].request
+    assert upstream.content != body
+    assert json.loads(upstream.content) == {"audio_url": _AUDIO_URL}
