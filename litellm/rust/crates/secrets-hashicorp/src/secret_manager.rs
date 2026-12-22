@@ -52,7 +52,8 @@ pub struct SecretLocation {
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct CacheKey {
     location: SecretLocation,
-    data_key: String,
+    /// The field read from the secret, or `None` for the whole secret.
+    data_key: Option<String>,
 }
 
 #[derive(Clone)]

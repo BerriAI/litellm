@@ -24,7 +24,21 @@ impl HashicorpVault {
         let context = HashicorpOperationContext::default();
         let location: SecretLocation =
             self.secret_location_with_context(primary_secret_name, &context)?;
-        self.read_field(location, field.to_owned(), &context).await
+        let cache_key = CacheKey {
+            location: location.clone(),
+            data_key: None,
+        };
+        let document: Option<SecretValue> = with_timeout(
+            &context,
+            self.cache.read(cache_key, self.read_document(&location)),
+        )
+        .await?;
+        let Some(document) = document else {
+            return Ok(None);
+        };
+        let data: HashMap<String, Value> =
+            serde_json::from_str(document.expose()).unwrap_or_default();
+        field_value(&data, field)
     }
 
     async fn read_field(
@@ -35,7 +49,7 @@ impl HashicorpVault {
     ) -> Result<Option<SecretValue>, Error> {
         let cache_key = CacheKey {
             location: location.clone(),
-            data_key: data_key.clone(),
+            data_key: Some(data_key.clone()),
         };
         with_timeout(
             context,
@@ -50,23 +64,41 @@ impl HashicorpVault {
         location: &SecretLocation,
         data_key: &str,
     ) -> Result<Option<SecretValue>, Error> {
-        let client = self.client_for_location(location).await?;
-        let data: Option<HashMap<String, Value>> =
-            match kv2::read(client.as_ref(), &location.mount, &location.path).await {
-                Ok(data) => Some(data),
-                Err(error) if api_status(&error) == Some(404) => None,
-                Err(error) => return Err(map_api_error(error, ErrorContext::Read)),
-            };
-        let Some(data) = data else {
-            return Ok(None);
-        };
-        let Some(value) = data.get(data_key) else {
-            return Ok(None);
-        };
-        let value: &str = value.as_str().ok_or(Error::NonStringValue)?;
-        let value: SecretValue = SecretValue::new(value);
-        Ok(Some(value))
+        match self.read_data(location).await? {
+            Some(data) => field_value(&data, data_key),
+            None => Ok(None),
+        }
     }
+
+    async fn read_document(&self, location: &SecretLocation) -> Result<Option<SecretValue>, Error> {
+        Ok(self
+            .read_data(location)
+            .await?
+            .map(|data| SecretValue::new(Value::Object(data.into_iter().collect()).to_string())))
+    }
+
+    async fn read_data(
+        &self,
+        location: &SecretLocation,
+    ) -> Result<Option<HashMap<String, Value>>, Error> {
+        let client = self.client_for_location(location).await?;
+        match kv2::read(client.as_ref(), &location.mount, &location.path).await {
+            Ok(data) => Ok(Some(data)),
+            Err(error) if api_status(&error) == Some(404) => Ok(None),
+            Err(error) => Err(map_api_error(error, ErrorContext::Read)),
+        }
+    }
+}
+
+fn field_value(data: &HashMap<String, Value>, field: &str) -> Result<Option<SecretValue>, Error> {
+    data.get(field)
+        .map(|value| {
+            value
+                .as_str()
+                .map(SecretValue::new)
+                .ok_or(Error::NonStringValue)
+        })
+        .transpose()
 }
 
 impl BaseSecretManager for HashicorpVault {
