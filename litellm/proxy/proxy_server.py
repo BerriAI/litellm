@@ -659,6 +659,7 @@ from litellm.proxy.common_utils.model_listing_utils import (
     configured_display_names,
     dispatched_model,
     label_entries,
+    team_alias_target_lookup_id,
     unlisted_alias_targets,
 )
 from litellm.proxy.common_utils.openai_endpoint_utils import (
@@ -12911,16 +12912,20 @@ async def _key_model_listing(
         TeamModelNameTranslator.build_internal_to_public_map(llm_router, general_settings_view()),
     )
     listed_entries: Final = tuple(entry for entry in translated_entries if entry[0] not in verdict.hidden)
+    target_lookup_id: Final = partial(team_alias_target_lookup_id, aliases=caller_aliases, entries=listed_entries)
     entries: Final = available.described_by_targets(
-        entry
-        for entry in alias_listing_entries(
-            listed_entries,
-            caller_aliases,
-            _describable_model_groups(
-                listed_entries, hidden_names, user_api_key_dict, team_id, verdict.kept_alias_targets
-            ),
-        )
-        if entry[0] not in verdict.hid
+        (
+            entry
+            for entry in alias_listing_entries(
+                listed_entries,
+                caller_aliases,
+                _describable_model_groups(
+                    listed_entries, hidden_names, user_api_key_dict, team_id, verdict.kept_alias_targets
+                ),
+            )
+            if entry[0] not in verdict.hid
+        ),
+        target_lookup_id,
     )
     return _KeyModelListing(
         rows=tuple(
@@ -12930,7 +12935,7 @@ async def _key_model_listing(
             for response_id, lookup_id in entries
         ),
         entries=entries,
-        labels=label_entries(available.described_by_targets(listed_entries), entries),
+        labels=label_entries(available.described_by_targets(listed_entries, target_lookup_id), entries),
     )
 
 
@@ -13311,7 +13316,9 @@ async def model_info(
     aliased_model_id: Final = (
         None
         if model_id in verdict.hid
-        else available.team_alias_targets.get(model_id)
+        else available.lookup_id_of(
+            model_id, partial(team_alias_target_lookup_id, aliases=caller_aliases, entries=listed_entries)
+        )
         or alias_target(
             model_id,
             caller_aliases,
@@ -19633,18 +19640,25 @@ async def model_group_info(
     )
     blocked_names: Final = llm_router.health().fully_blocked_model_names()
     requested_entries: Final = available.described_by_targets(
-        entry
-        for entry in _listing_with_aliases_to_unpaused_models(
-            kept_entries,
-            TeamModelNameTranslator.public_name_entries(
-                tuple(name for name, _ in kept_entries if name not in blocked_names), internal_to_public
-            ),
-            caller_aliases,
-            _describable_model_groups(
-                kept_entries, blocked_names, user_api_key_dict, requested_team_id, verdict.kept_alias_targets
-            ),
-        )
-        if (model_group is None or entry[0] == model_group) and entry[0] not in verdict.hid
+        (
+            entry
+            for entry in _listing_with_aliases_to_unpaused_models(
+                kept_entries,
+                TeamModelNameTranslator.public_name_entries(
+                    tuple(name for name, _ in kept_entries if name not in blocked_names), internal_to_public
+                ),
+                caller_aliases,
+                _describable_model_groups(
+                    kept_entries, blocked_names, user_api_key_dict, requested_team_id, verdict.kept_alias_targets
+                ),
+            )
+            if (model_group is None or entry[0] == model_group) and entry[0] not in verdict.hid
+        ),
+        partial(
+            team_alias_target_lookup_id,
+            aliases=caller_aliases,
+            entries=TeamModelNameTranslator.public_name_entries(listed_group_names, internal_to_public),
+        ),
     )
     lookup_ids: Final = tuple(dict.fromkeys(lookup_id for _, lookup_id in requested_entries))
     groups_by_lookup_id: Final = MappingProxyType(

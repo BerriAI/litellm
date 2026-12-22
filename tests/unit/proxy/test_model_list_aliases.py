@@ -508,22 +508,69 @@ async def test_a_key_lists_a_team_alias_to_a_model_its_team_does_not_list(router
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("alias", ["fast", "model-c"])
 async def test_a_team_alias_listed_in_place_of_its_target_reads_like_the_model_the_key_alias_sends_it_to(
+    router: Router, monkeypatch: pytest.MonkeyPatch, alias: str
+) -> None:
+    chained_router: Final = Router(
+        model_list=[
+            _deployment("model-a", model="openai/gpt-4o-mini", display_name="Model A"),
+            _deployment("model-c", model="openai/gpt-4o-mini", display_name="Model C"),
+            _deployment("model-d", display_name="Model D"),
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", chained_router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", chained_router.model_list)
+    caller: Final = _team_member(
+        models=["model-a", "model-d"],
+        team_models=["model-d"],
+        team_model_aliases={alias: "model-a"},
+        aliases={"model-a": "model-d"},
+    )
+    served_holder: Final = _team_member(models=["model-d"])
+    served: Final = await proxy_server.model_info(model_id="model-d", user_api_key_dict=served_holder)
+    raw_target: Final = await proxy_server.model_info(
+        model_id="model-a", user_api_key_dict=_team_member(models=["model-a"])
+    )
+    assert {**raw_target, "id": "model-d"} != served
+
+    assert alias in await _v1_models(caller)
+    assert (await _rows_by_id(caller))[alias] == {**(await _rows_by_id(served_holder))["model-d"], "id": alias}
+    served_anthropic_row: Final = (await _rows_by_id(served_holder, _anthropic_request()))["model-d"]
+    assert (await _rows_by_id(caller, _anthropic_request()))[alias] == {**served_anthropic_row, "id": alias}
+    served_group: Final = (await _model_group_rows(served_holder))["model-d"]
+    assert (await _model_group_rows(caller))[alias] == {**served_group, "model_group": alias}
+    assert await _model_group_rows(caller, model_group=alias) == {alias: {**served_group, "model_group": alias}}
+    assert await proxy_server.model_info(model_id=alias, user_api_key_dict=caller) == {**served, "id": alias}
+
+
+@pytest.mark.asyncio
+async def test_a_team_alias_named_like_its_team_s_own_model_reads_like_its_target_when_listed_in_its_place(
     router: Router,
 ) -> None:
     caller: Final = _team_member(
-        models=["gpt-4.1-mini", "gpt-4.1"],
-        team_models=["gpt-4.1-mini"],
-        team_model_aliases={"fast": "gpt-4.1"},
-        aliases={"gpt-4.1": "gpt-4.1-mini"},
+        models=["gpt-4.1", "model_name_team1_abc"],
+        team_models=["gpt-4.1-mini", "model_name_team1_abc"],
+        team_model_aliases={"team-chat": "gpt-4.1"},
     )
-    served_caller: Final = _team_member(models=["gpt-4.1-mini"])
+    target_holder: Final = _team_member(models=["gpt-4.1"])
+    target_row: Final = (await _rows_by_id(target_holder))["gpt-4.1"]
+    assert (await _rows_by_id(_team_member(models=["model_name_team1_abc"])))["team-chat"] != {
+        **target_row,
+        "id": "team-chat",
+    }
 
-    assert "fast" in await _v1_models(caller)
-    groups: Final = await _model_group_rows(caller)
-    assert groups["fast"] == {**(await _model_group_rows(served_caller))["gpt-4.1-mini"], "model_group": "fast"}
-    served: Final = await proxy_server.model_info(model_id="gpt-4.1-mini", user_api_key_dict=served_caller)
-    assert await proxy_server.model_info(model_id="fast", user_api_key_dict=caller) == {**served, "id": "fast"}
+    assert (await _rows_by_id(caller))["team-chat"] == {**target_row, "id": "team-chat"}
+    target_anthropic_row: Final = (await _rows_by_id(target_holder, _anthropic_request()))["gpt-4.1"]
+    anthropic_rows: Final = await _rows_by_id(caller, _anthropic_request())
+    assert anthropic_rows["team-chat"] == {**target_anthropic_row, "id": "team-chat"}
+    target_group: Final = (await _model_group_rows(target_holder))["gpt-4.1"]
+    assert (await _model_group_rows(caller))["team-chat"] == {**target_group, "model_group": "team-chat"}
+    target_info: Final = await proxy_server.model_info(model_id="gpt-4.1", user_api_key_dict=target_holder)
+    assert await proxy_server.model_info(model_id="team-chat", user_api_key_dict=caller) == {
+        **target_info,
+        "id": "team-chat",
+    }
 
 
 def _key_holding_a_team_alias_target(target: str) -> UserAPIKeyAuth:
