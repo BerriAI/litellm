@@ -102,6 +102,7 @@ from .common_utils import (
     send_create_without_duplicates,
     upstream_error_response,
 )
+from .data_residency import infer_openai_data_residency
 from .speech_usage_stream import speech_response_with_usage, with_usage_stream
 from .workload_identity import (
     build_async_openai_client,
@@ -1823,15 +1824,19 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 client=client,
             )
 
+            sent_api_base: Final = str(openai_aclient.base_url)
             logging_obj.pre_call(
                 input=prompt,
                 api_key=openai_aclient.api_key,
                 additional_args={
                     "headers": {"Authorization": f"Bearer {openai_aclient.api_key}"},
-                    "api_base": str(openai_aclient.base_url),
+                    "api_base": sent_api_base,
                     "acompletion": True,
                     "complete_input_dict": data,
                 },
+            )
+            logging_obj.record_data_residency(
+                infer_openai_data_residency(logging_obj.model_call_details.get("custom_llm_provider"), sent_api_base)
             )
 
             request_data: Final = {**data, "extra_headers": headers} if headers else data
@@ -1922,15 +1927,21 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
             )
 
             ## LOGGING
+            sent_api_base: Final = openai_client._base_url._uri_reference  # pyright: ignore[reportPrivateUsage]  # SDK URL internals
             logging_obj.pre_call(
                 input=prompt,
                 api_key=openai_client.api_key,
                 additional_args={
                     "headers": {"Authorization": f"Bearer {openai_client.api_key}"},
-                    "api_base": openai_client._base_url._uri_reference,  # pyright: ignore[reportPrivateUsage]  # SDK URL internals
+                    "api_base": sent_api_base,
                     "acompletion": True,
                     "complete_input_dict": data,
                 },
+            )
+            logging_obj.record_data_residency(
+                infer_openai_data_residency(
+                    logging_obj.model_call_details.get("custom_llm_provider"), str(sent_api_base)
+                )
             )
 
             ## COMPLETION CALL

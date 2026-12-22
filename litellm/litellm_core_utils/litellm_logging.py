@@ -2145,6 +2145,11 @@ class Logging(LiteLLMLoggingBaseClass):
         self.litellm_params["timeout"] = timeout
         self.model_call_details["litellm_params"] = self.litellm_params
 
+    def record_data_residency(self, data_residency: str | None) -> None:
+        params: Final[object] = getattr(self, "litellm_params", None)
+        if is_str_keyed_dict(params):
+            params["data_residency"] = data_residency
+
     def record_dropped_service_tier(self) -> None:
         params: Final[object] = getattr(self, "optional_params", None)
         if is_str_keyed_dict(params):

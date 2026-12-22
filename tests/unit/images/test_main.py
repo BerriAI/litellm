@@ -574,6 +574,66 @@ def test_openai_image_generation_bills_the_uplift_of_the_host_the_request_is_sen
     )
 
 
+def test_openai_image_generation_bills_the_host_of_the_client_reused_after_openai_base_url_changes(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    response_json: Final = {
+        "created": 1792551838,
+        "data": [{"b64_json": "aW1n"}],
+        "usage": {
+            "input_tokens": 100,
+            "input_tokens_details": {"text_tokens": 100, "image_tokens": 0},
+            "output_tokens": 200,
+            "total_tokens": 300,
+        },
+    }
+    eu_route: Final = respx_mock.post("https://eu.api.openai.com/v1/images/generations").mock(
+        return_value=httpx.Response(status_code=200, json=response_json)
+    )
+    respx_mock.post("https://api.openai.com/v1/images/generations").mock(
+        return_value=httpx.Response(status_code=200, json=response_json)
+    )
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.setattr(litellm, "api_base", None)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "gpt-image-fake-regional-model",
+        {
+            "litellm_provider": "openai",
+            "mode": "image_generation",
+            "input_cost_per_token": 1e-06,
+            "output_cost_per_image_token": 2e-06,
+            "regional_processing_uplift_multiplier_eu": 1.1,
+        },
+    )
+
+    def cost_of_a_call(call_id: str) -> float:
+        logging_obj: Final = Logging(
+            model="gpt-image-fake-regional-model",
+            messages=[],
+            stream=False,
+            call_type=CallTypes.image_generation.value,
+            start_time=datetime.now(),
+            litellm_call_id=call_id,
+            function_id="f",
+        )
+        response: Final = litellm.image_generation(
+            model="openai/gpt-image-fake-regional-model",
+            prompt="a red circle",
+            api_key="<API_KEY>",
+            organization="org-reused-client",
+            litellm_logging_obj=logging_obj,
+        )
+        return logging_obj.response_cost_calculator(result=response)
+
+    list_cost: Final = 100 * 1e-06 + 200 * 2e-06
+    assert cost_of_a_call("openai-image-generation-before-env-change") == pytest.approx(list_cost)
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://eu.api.openai.com/v1")
+    assert cost_of_a_call("openai-image-generation-after-env-change") == pytest.approx(
+        list_cost * (1.1 if eu_route.called else 1.0)
+    )
+
+
 def test_image_edit_accepts_a_string_additional_drop_params(respx_mock: respx.MockRouter) -> None:
     edits_route: Final = respx_mock.post("https://api.openai.com/v1/images/edits").mock(
         return_value=httpx.Response(status_code=200, json={"created": 1792551838, "data": [{"b64_json": "aW1n"}]})

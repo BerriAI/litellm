@@ -2,7 +2,6 @@ import asyncio
 import contextvars
 import importlib
 import math
-import os
 from collections.abc import Callable, Collection, Coroutine, Mapping
 from functools import partial
 from typing import TYPE_CHECKING, Final, Literal, TypeVar, cast, get_type_hints, overload
@@ -124,7 +123,6 @@ def _image_http_handler(
 
 
 _STRING_DICT_ADAPTER: Final = TypeAdapter[dict[str, str]](dict[str, str])
-_OPENAI_SDK_DEFAULT_API_BASE: Final = "https://api.openai.com/v1"
 _PROVIDERS_RESOLVING_THEIR_OWN_IMAGE_BASE: Final = (
     LlmProviders.DASHSCOPE,
     LlmProviders.QWENCLOUD,
@@ -445,12 +443,6 @@ def image_generation(
                 "model_info": model_info,
                 "preset_cache_key": None,
                 "stream_response": {},
-                "data_residency": infer_openai_data_residency(
-                    custom_llm_provider,
-                    api_base or os.getenv("OPENAI_BASE_URL") or _OPENAI_SDK_DEFAULT_API_BASE
-                    if (openai_client := _supplied_openai_client(client)) is None
-                    else str(openai_client.base_url),
-                ),
                 **{
                     field: kwargs[field]
                     for field in CustomPricingLiteLLMParams.model_fields
