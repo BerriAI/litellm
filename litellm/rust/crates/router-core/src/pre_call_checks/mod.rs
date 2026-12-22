@@ -29,6 +29,8 @@ pub(crate) enum Settled<'a> {
     LoggedUsage {
         deployment: &'a Deployment,
         total_tokens: u64,
+        /// What `total_tokens` adds to the deployment's minute ([`Deployment::tpm_tokens`]).
+        tpm_tokens: u64,
     },
 }
 

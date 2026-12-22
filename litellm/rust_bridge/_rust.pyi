@@ -1,4 +1,3 @@
-import builtins
 from asyncio import Future
 from collections.abc import Callable, Container, Mapping, Sequence
 from datetime import datetime
@@ -64,6 +63,7 @@ class RustDatabaseFailure(Exception):
     kind: str
     unavailable: bool
     requeue_safe: bool
+    tls_rejected: bool
 
 def trace_encode_error(message: str) -> bytes: ...
 def bundled_model_cost_map() -> bytes: ...
@@ -161,6 +161,10 @@ class RustProvenance:
 
 @final
 class RustPrices:
+    @staticmethod
+    def is_unit_price(value: object) -> bool: ...
+    @staticmethod
+    def token_tiers_price_input(tiers: tuple[Mapping[str, object], ...]) -> bool: ...
     def __new__(cls, row: Mapping[str, object], provider: str | None) -> RustPrices: ...
     def calculate(self, usage: RustTokenUsage, call: RustCallContext) -> RustPriced: ...
     def quote(self, prompt_tokens: int, call: RustCallContext) -> RustQuote: ...
@@ -178,6 +182,7 @@ class RustCallContext:
         data_residency: str | None,
         vertex_location: str | None,
         at: datetime,
+        completion_window: str | None = None,
     ) -> RustCallContext: ...
 
 @final
@@ -323,6 +328,7 @@ class ModelCostMap:
         entries: Mapping[str, Mapping[str, object]],
         persist: bool,
         custom_llm_provider: str | None = None,
+        trust_index: bool = False,
     ) -> RustRegistered | RustTableSwapped: ...
     def reapply(self, rows: dict[str, dict[str, object]]) -> RustRegistered | RustTableSwapped: ...
     def registered_row(self, key: str) -> dict[str, object] | None: ...
@@ -501,6 +507,18 @@ class ActiveTeams:
     ) -> Future[list[ActiveMember]]: ...
     def touch_local(self, model: str, member: str, priority_class: str, window_seconds: int) -> list[ActiveMember]: ...
     def flush_local(self) -> None: ...
+
+@final
+class TransactionBuffer:
+    def __new__(cls, client: RedisClient | None) -> TransactionBuffer: ...
+    def push(self, queue: str, values: Sequence[str]) -> Future[int]: ...
+    def push_trimmed(self, queue: str, values: Sequence[str], max_len: int, ttl: int = 0) -> Future[int]: ...
+    def push_all(
+        self, entries: Sequence[tuple[str, Sequence[str]]], max_len: int = 0, ttl: int = 0
+    ) -> Future[list[int]]: ...
+    def lengths(self, queues: Sequence[str]) -> Future[list[int]]: ...
+    def pop(self, queue: str, count: int) -> Future[list[str]]: ...
+    def pop_all(self, takes: Sequence[tuple[str, int]]) -> Future[list[list[str]]]: ...
 
 @final
 class SensitiveRoutePins:
@@ -2040,19 +2058,13 @@ def jwt_unverified_claims(token: str) -> dict[str, object] | None: ...
 def jwt_presents_claims(token: str, claims: dict[str, object]) -> bool: ...
 def jwt_claims(claims: dict[str, object], litellm_jwtauth: LiteLLM_JWTAuth) -> RustMappedClaims: ...
 def jwt_is_allowed_domain(user_email: str, litellm_jwtauth: LiteLLM_JWTAuth) -> bool: ...
+def auth_database_unavailable_caller() -> tuple[str, str, str]: ...
 def auth_route_matches_wildcard(route: str, pattern: str) -> bool: ...
 def auth_managed_route(route: str) -> Literal["discovery", "realtime", "live", "model", "tool", "other"]: ...
 def auth_managed_agent_route_allowed(route: str, method: str | None = None) -> bool: ...
 def auth_route_matches_prefix(route: str, allowed_route: str) -> bool: ...
 def classify_billable_route(path: str, method: str) -> tuple[Literal["llm", "mcp", "a2a"], str] | None: ...
 def billable_route_passthrough_prefixes() -> list[str]: ...
-def budget_scope_ai_tool_id(user_agent: str) -> str | None: ...
-def budget_scope_match(dimensions: Mapping[str, Sequence[str]]) -> str: ...
-def budget_scope_valid_duration(duration: str) -> bool: ...
-def budget_scope_window(duration: str, today: str) -> tuple[str, str]: ...
-def budget_scope_counters(
-    scopes: Sequence[str], team_id: str, org_id: str | None, user_id: str | None, ai_tool: str | None, today: str
-) -> list[str]: ...
 def claude_code_listed_id(name: str, max_input_tokens: float | None, routes: Container[str]) -> str: ...
 def claude_code_read_back(id: str, routes: Container[str]) -> str | None: ...
 def claude_code_looks_listed(id: str) -> bool: ...
@@ -2391,47 +2403,6 @@ class RustEndUserRepository:
     def find_restricted_ids(self, limit: int) -> Future[list[str]]: ...
 
 @final
-class RustBudgetScopeRepository:
-    def __new__(cls, database: RustDatabase) -> RustBudgetScopeRepository: ...
-    def find(self, scope_id: str) -> Future[str | None]: ...
-    def of_team(self, team_id: str, org_id: str | None) -> Future[builtins.list[str]]: ...
-    def of_budget(self, budget_id: str) -> Future[builtins.list[str]]: ...
-    def list(self, team_id: str | None, org_id: str | None) -> Future[builtins.list[str]]: ...
-    def team_organization(self, team_id: str) -> Future[tuple[bool, str | None]]: ...
-    def create(
-        self,
-        scope_id: str,
-        budget_id: str,
-        matches: str,
-        per_member: bool,
-        actor: str,
-        new_budget: tuple[float, str] | None = None,
-    ) -> Future[None]: ...
-    def replace(
-        self,
-        scope_id: str,
-        new_scope_id: str,
-        budget_id: str,
-        matches: str,
-        per_member: bool,
-        actor: str,
-        budget_limit: tuple[float, str] | None = None,
-    ) -> Future[bool]: ...
-    def delete(self, scope_ids: Sequence[str]) -> Future[builtins.list[str]]: ...
-    def spend(
-        self,
-        start: str,
-        end: str,
-        *,
-        team_ids: Sequence[str] | None = None,
-        org_id: str | None = None,
-        user_ids: Sequence[str] | None = None,
-        ai_tools: Sequence[str] | None = None,
-        excluded_users: Sequence[str],
-        untagged: bool = False,
-    ) -> Future[builtins.list[str]]: ...
-
-@final
 class RustUserRepository:
     def __new__(cls, database: RustDatabase) -> RustUserRepository: ...
     def resolve(
@@ -2443,6 +2414,7 @@ class RustUserRepository:
         email_verified: bool | None = None,
         links_any_user: bool,
         use_writer: bool = False,
+        read_only: bool = False,
     ) -> Future[str | None]: ...
     def email_belongs_to_another_user(self, user_email: str, user_id: str) -> Future[bool]: ...
     def backfill_email(self, user_id: str, user_email: str, *, links_any_user: bool) -> Future[str | None]: ...
@@ -2689,6 +2661,23 @@ class ModelCapacity:
         facts: Mapping[str, object],
         request: RequestRedis | None = None,
     ) -> Future[dict[str, object]]: ...
+    def reserve_turn(
+        self,
+        connection: ModelCapacityState,
+        key: Mapping[str, object],
+        model: str,
+        turn: str,
+        history_tokens: int,
+        call_type: str | None,
+        facts: Mapping[str, object],
+        request: RequestRedis | None = None,
+    ) -> Future[dict[str, object]]: ...
+    def refund_turn(
+        self,
+        connection: ModelCapacityState,
+        turn: str,
+        request: RequestRedis | None = None,
+    ) -> Future[dict[str, object]]: ...
     def charge_turn(
         self,
         connection: ModelCapacityState | None,
@@ -2820,6 +2809,7 @@ class HuggingFaceEncoding:
 
 def gil_stats() -> dict[str, int]: ...
 def rust_log_lines_delivered() -> Future[None]: ...
+def fips_build() -> bool: ...
 def process_state_started() -> bool: ...
 def reserve_process_for_forking() -> None: ...
 
@@ -2879,7 +2869,6 @@ __all__ = [
     "RustAuthStep",
     "RustBridgeDeclined",
     "RustBudgetRepository",
-    "RustBudgetScopeRepository",
     "RustCacheInvalidation",
     "RustCallContext",
     "RustClaimIdentity",
@@ -2938,6 +2927,7 @@ __all__ = [
     "TokenCounter",
     "TokenRedactor",
     "Tokenizer",
+    "TransactionBuffer",
     "WindowCount",
     "acompletion",
     "aembedding",
@@ -2946,6 +2936,7 @@ __all__ = [
     "aresponses",
     "atranscription",
     "auth_allowed_routes_grant",
+    "auth_database_unavailable_caller",
     "auth_first_denied_route",
     "auth_jwt_team_routes_grant",
     "auth_managed_agent_route_allowed",
@@ -2956,11 +2947,6 @@ __all__ = [
     "billable_route_passthrough_prefixes",
     "billable_service_tier",
     "budget_check_decision",
-    "budget_scope_ai_tool_id",
-    "budget_scope_counters",
-    "budget_scope_match",
-    "budget_scope_valid_duration",
-    "budget_scope_window",
     "bundled_model_cost_map",
     "classify_billable_route",
     "claude_code_listed_id",
@@ -2970,6 +2956,7 @@ __all__ = [
     "completion",
     "drain_post_call_redis_batches",
     "embedding",
+    "fips_build",
     "gil_stats",
     "jwt_claims",
     "jwt_is_allowed_domain",
@@ -3171,6 +3158,9 @@ class _PreRouteStep(_Step):
     model: str
     fallback_depth: int
     retry: int
+    excluded_ids: list[str]
+    skipped_ids: list[str]
+    target_order: int | None
 
 # One deployment's per-minute usage counters: `model` is the model its usage is counted under,
 # `minute` is `HH-MM` in UTC.
@@ -3487,6 +3477,7 @@ class RouterCoreHandle:
         usage_model: str | None = None,
         tracks_usage: bool | None = None,
         callbacks: Mapping[str, bool] | None = None,
+        cached_tokens: float = 0.0,
     ) -> RouterCall[_SuccessReportSteps]: ...
     # Count a success against any id, driven like `report_failure`; `done` carries `counted`.
     def count_success(
@@ -3559,8 +3550,8 @@ class RouterCoreHandle:
     def routing_context(self, model: str, routing_strategy: str | None = None) -> SelectorKey: ...
     def retire(self) -> None: ...
     # A stream that failed before content: what may still take over it, and the retry budget for
-    # a failure of `kind`: {"can_retry", "can_fall_back", "refusal_fallback", "context_window_fallback": bool,
-    # "retry_budget": int | None, "policy_applies": bool}.
+    # a failure of `kind`: {"can_retry", "can_fall_back", "refusal_fallback", "context_window_fallback",
+    # "context_window_takeover": bool, "retry_budget": int | None, "policy_applies": bool}.
     def stream_policy(
         self, request: _Document, origin: _Document, kind: str | None = None
     ) -> dict[str, bool | int | None]: ...

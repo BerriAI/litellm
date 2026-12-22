@@ -10,7 +10,7 @@ import itertools
 import json
 import os
 import re
-from collections.abc import AsyncGenerator, AsyncIterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Iterable, Mapping, Sequence
 from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Optional, TypeAlias
@@ -43,6 +43,7 @@ from litellm.llms.anthropic.common_utils import (
     write_anthropic_server_tool_calls,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
+    choice_refusal,
     effective_scan_only_tool_results_for_guardrail,
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
@@ -329,10 +330,18 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         if super().should_run_guardrail(data, event_type):
             return True
         compat: Final = self._MCP_COMPAT_MAP.get(event_type)
-        if compat is not None:
-            if super().should_run_guardrail(data, compat):
-                return True
-        return False
+        if compat is None:
+            return False
+        if self._attached_to_mcp_server(data, event_type):
+            return self._runs_on_event(data, compat)
+        return super().should_run_guardrail(data, compat)
+
+    def runs_on_mcp_events(self, events: Iterable[GuardrailEventHooks]) -> bool:
+        return any(
+            self._event_hook_is_event_type(event)
+            or (event in self._MCP_COMPAT_MAP and self._event_hook_is_event_type(self._MCP_COMPAT_MAP[event]))
+            for event in events
+        )
 
     def _extract_text_from_messages(self, messages: Sequence[Mapping[str, object]]) -> str:
         """Extract text content from messages array."""
@@ -380,6 +389,9 @@ class PanwPrismaAirsHandler(CustomGuardrail):
                         # Extract message content
                         if choice.message.content:
                             text_parts.append(str(choice.message.content))
+
+                        if (refusal := choice_refusal(choice)) is not None:
+                            text_parts.append(refusal)
 
                         # Extract tool call arguments
                         for tool_call in tool_calls_with_server_tool_calls(choice.message):
@@ -774,6 +786,9 @@ class PanwPrismaAirsHandler(CustomGuardrail):
                         choice.message.content = masked_text
                     elif isinstance(content, list):
                         choice.message.content = self._mask_content_list(content, masked_text)
+
+                if choice_refusal(choice) is not None:
+                    choice.message.refusal = masked_text
 
                 write_anthropic_server_tool_calls(
                     choice.message,

@@ -52,7 +52,6 @@ const MakeMCPPublicForm: React.FC<MakeMCPPublicFormProps> = ({
   const canManagePublication = hasPublicationMetadata && selectionCatalog === mcpHubData;
   const publicationYaml = [
     "litellm_settings:",
-    "  public_mcp_hub_strict_whitelist: true",
     selectedServers.size === 0
       ? "  public_mcp_servers: []"
       : `  public_mcp_servers:\n${Array.from(selectedServers, (id) => `    - ${JSON.stringify(id)}`).join("\n")}`,
@@ -157,8 +156,6 @@ const MakeMCPPublicForm: React.FC<MakeMCPPublicFormProps> = ({
 
         <p className="text-sm text-muted-foreground">{t("aiHub.makeMcpPublic.description")}</p>
 
-        <p className="text-xs text-muted-foreground">{t("aiHub.makeMcpPublic.legacyNote")}</p>
-
         <div className="max-h-96 overflow-y-auto border rounded-lg p-4">
           <div className="space-y-3">
             {mcpHubData.length === 0 ? (
@@ -181,13 +178,7 @@ const MakeMCPPublicForm: React.FC<MakeMCPPublicFormProps> = ({
                     <div className="flex-1 min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
                         <p className="font-medium break-words">{server.server_name}</p>
-                        {isPublic && (
-                          <Badge>
-                            {server.mcp_info?.is_public_explicit === false
-                              ? t("aiHub.makeMcpPublic.listedLegacy")
-                              : t("aiHub.makeMcpPublic.listed")}
-                          </Badge>
-                        )}
+                        {isPublic && <Badge>{t("aiHub.makeMcpPublic.listed")}</Badge>}
                         <Badge variant="secondary">{server.transport}</Badge>
                         <Badge variant={statusVariant(server.status)}>
                           {server.status || t("aiHub.makeMcpPublic.statusUnknown")}

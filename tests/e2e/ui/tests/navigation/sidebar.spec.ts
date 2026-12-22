@@ -42,6 +42,27 @@ for (const { role, storage } of roles) {
   test.describe(`${role} sidebar`, () => {
     test.use({ storageState: storage });
 
+    test("keeps a long enterprise version badge clear of the logo", async ({ page }) => {
+      const version = "1.108.23+enterprise.12";
+      await page.route("**/health/readiness/details", async (route) => {
+        const response = await route.fetch();
+        await route.fulfill({ response, json: { ...(await response.json()), litellm_version: version } });
+      });
+
+      await page.goto("/ui");
+      await dismissFeedbackPopup(page);
+      const logo = page.getByRole("link", { name: "LiteLLM home" }).locator("img:visible");
+      const badge = page.getByRole("link", { name: `v${version}`, exact: true });
+      await expect(logo).toBeVisible();
+      await logo.evaluate((image: HTMLImageElement) => image.decode());
+      await expect(badge).toBeVisible();
+      await page.evaluate(() => document.fonts.ready);
+
+      const logoBounds = (await logo.boundingBox())!;
+      const badgeBounds = (await badge.boundingBox())!;
+      expect(logoBounds.x + logoBounds.width).toBeLessThanOrEqual(badgeBounds.x);
+    });
+
     test("should navigate to correct URL when clicking sidebar menu items from homepage", async ({ page }) => {
       await page.goto("/ui");
       await page.evaluate(() => {

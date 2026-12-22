@@ -1,6 +1,6 @@
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from typing import Final, cast
 from unittest.mock import Mock, patch
 
@@ -13,12 +13,13 @@ from litellm import DualCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.guardrails.guardrail_hooks.azure import initialize_guardrail
 from litellm.proxy.guardrails.guardrail_hooks.azure.text_moderation import (
     AzureContentSafetyTextModerationGuardrail,
 )
 from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
 from litellm.proxy.utils import ProxyLogging
-from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.guardrails import GuardrailEventHooks, LitellmParams
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import (
     CallTypesLiteral,
@@ -29,6 +30,8 @@ from litellm.types.utils import (
     ModelResponseStream,
     StreamingChoices,
 )
+
+CapturingHandler = tuple[AsyncHTTPHandler, Sequence[httpx.Request]]
 
 
 @pytest.mark.asyncio
@@ -806,6 +809,72 @@ async def test_apply_guardrail_handles_missing_texts_key():
 
     mock_post.assert_not_called()
     assert result == {"images": ["x"]}
+
+
+@pytest.mark.asyncio
+async def test_initialize_guardrail_without_api_key_authenticates_with_entra(
+    api_base: str, capturing_handler: CapturingHandler
+) -> None:
+    handler, sent = capturing_handler
+
+    guardrail: Final = initialize_guardrail(
+        LitellmParams(guardrail="azure/text_moderations", mode="pre_call", api_base=api_base),
+        {"guardrail_name": "azure-text-moderation"},
+        entra_token_provider=lambda: "entra-token",
+    )
+
+    assert isinstance(guardrail, AzureContentSafetyTextModerationGuardrail)
+    assert guardrail.api_key is None
+    assert guardrail.api_base == api_base
+
+    guardrail.async_handler = handler
+    await guardrail.apply_guardrail(inputs={"texts": ["hello"]}, request_data={}, input_type="request")
+
+    assert sent[0].headers["Authorization"] == "Bearer entra-token"
+
+
+@pytest.mark.asyncio
+async def test_config_without_api_version_uses_the_content_safety_default(
+    api_base: str, capturing_handler: CapturingHandler
+) -> None:
+    handler, sent = capturing_handler
+
+    guardrail: Final = initialize_guardrail(
+        LitellmParams(guardrail="azure/text_moderations", mode="pre_call", api_base=api_base),
+        {"guardrail_name": "azure-text-moderation"},
+        entra_token_provider=lambda: "entra-token",
+    )
+    guardrail.async_handler = handler
+
+    await guardrail.apply_guardrail(inputs={"texts": ["hello"]}, request_data={}, input_type="request")
+
+    assert sent[0].url.params["api-version"] == "2024-09-01"
+
+
+@pytest.mark.asyncio
+async def test_config_moderation_options_still_reach_the_request(
+    api_base: str, capturing_handler: CapturingHandler
+) -> None:
+    handler, sent = capturing_handler
+
+    guardrail: Final = initialize_guardrail(
+        LitellmParams(
+            guardrail="azure/text_moderations",
+            mode="pre_call",
+            api_base=api_base,
+            outputType="EightSeverityLevels",
+            blocklistNames=["my-blocklist"],
+        ),
+        {"guardrail_name": "azure-text-moderation"},
+        entra_token_provider=lambda: "entra-token",
+    )
+    guardrail.async_handler = handler
+
+    await guardrail.apply_guardrail(inputs={"texts": ["hello"]}, request_data={}, input_type="request")
+
+    body: Final = json.loads(sent[0].content)
+    assert body["outputType"] == "EightSeverityLevels"
+    assert body["blocklistNames"] == ["my-blocklist"]
 
 
 @pytest.mark.asyncio

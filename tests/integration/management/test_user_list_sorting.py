@@ -84,6 +84,16 @@ def test_user_list_sorts_all_pages(field: str, direction: str, gateway: Gateway,
     assert tuple(user["user_id"] for user in chain.from_iterable(page.json()["users"] for page in pages)) == expected
 
 
+@pytest.mark.parametrize("sort", ({}, {"sort_by": "status"}, {"sort_by": "key_count"}))
+def test_user_list_search_matches_user_alias(sort: dict[str, str], gateway: Gateway, scenario: Scenario) -> None:
+    marker: Final = uuid4().hex
+    matched: Final = scenario.user(user_role="internal_user", user_alias=f"Alias {marker.upper()} Person")
+    scenario.user(user_role="internal_user", user_alias="Alias Other Person")
+    response: Final = gateway.get("/user/list", {"search": marker, **sort})
+    assert response["total"] == 1
+    assert [user["user_id"] for user in response["users"]] == [matched]
+
+
 @pytest.mark.parametrize("field", ("status", "key_count"))
 def test_computed_user_sorts_preserve_filters(field: str, gateway: Gateway, scenario: Scenario) -> None:
     team: Final = scenario.team()

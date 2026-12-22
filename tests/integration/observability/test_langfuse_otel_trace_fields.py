@@ -19,7 +19,6 @@ from opentelemetry.proto.trace.v1.trace_pb2 import Span
 
 REDACTED: Final = "redacted-by-litellm"
 TRACE_FIELDS: Final = ("langfuse.trace.name", "langfuse.trace.input", "langfuse.trace.output", "langfuse.trace.tags")
-AI_TOOL_TAG: Final = "litellm:ai-tool:user-agent:python-httpx"
 SURFACE_CALL_TYPES: Final = {
     "chat": "acompletion",
     "chat_stream": "acompletion",
@@ -331,7 +330,7 @@ def _chat(
             **({"guardrails": list(guardrails)} if guardrails else {}),
         },
         key=rig.key,
-        headers={"User-Agent": "python-httpx/1", **(headers or {})},
+        headers=headers,
     )
     assert response.status_code == 200, response.text
     return response.text
@@ -370,8 +369,7 @@ def test_inbound_traceparent_joins_the_caller_trace_without_derived_trace_fields
     _chat(v1, marker, headers={"traceparent": f"00-{trace_id}-{parent_id}-01"})
     span: Final = v1.sink.one(marker)
     assert (span.trace_id, span.parent_span_id) == (trace_id, parent_id), span
-    assert set(TRACE_FIELDS) & set(span.attributes) == {"langfuse.trace.tags"}, span.attributes
-    assert span.tags() == (AI_TOOL_TAG,), span.attributes
+    assert not set(TRACE_FIELDS) & set(span.attributes), span.attributes
     assert marker in str(span.attributes.get("langfuse.observation.input")), span.attributes
     assert span.attributes.get("langfuse.observation.output") is not None, span.attributes
 
@@ -388,7 +386,7 @@ def test_inbound_traceparent_still_carries_the_caller_trace_name_and_tags(v1: Ri
     span: Final = v1.sink.one(marker)
     assert span.trace_id == trace_id, span
     assert span.attributes.get("langfuse.trace.name") == "caller-trace", span.attributes
-    assert span.tags() == ("caller-tag", AI_TOOL_TAG), span.attributes
+    assert span.tags() == ("caller-tag",), span.attributes
     assert not {"langfuse.trace.input", "langfuse.trace.output"} & set(span.attributes), span.attributes
 
 
@@ -432,21 +430,20 @@ def test_joined_trace_keeps_caller_tags_and_gets_no_derived_trace_fields(v1: Rig
     span: Final = v1.sink.one(marker)
     attributes: Final = span.attributes
     assert attributes.get("langfuse.trace.existing_id") == existing, attributes
-    assert span.tags() == ("join-tag", AI_TOOL_TAG), attributes
+    assert span.tags() == ("join-tag",), attributes
     assert "langfuse.trace.name" not in attributes, attributes
     assert "langfuse.trace.input" not in attributes, attributes
     assert "langfuse.trace.output" not in attributes, attributes
     assert marker in str(attributes.get("langfuse.observation.input")), attributes
 
 
-def test_joined_trace_without_caller_tags_gets_only_the_ai_tool_tag(v1: Rig) -> None:
+def test_joined_trace_without_caller_tags_gets_no_trace_tags(v1: Rig) -> None:
     marker: Final = "lit8281-join-bare-" + uuid.uuid4().hex
     _chat(v1, marker, metadata={"existing_trace_id": uuid.uuid4().hex})
-    span: Final = v1.sink.one(marker)
-    assert {
-        key for key in span.attributes if key.startswith("langfuse.trace.")
-    } == {"langfuse.trace.existing_id", "langfuse.trace.tags"}, span.attributes
-    assert span.tags() == (AI_TOOL_TAG,), span.attributes
+    attributes: Final = v1.sink.one(marker).attributes
+    assert not {
+        key for key in attributes if key.startswith("langfuse.trace.") and key != "langfuse.trace.existing_id"
+    }, attributes
 
 
 def test_mask_flags_redact_the_derived_trace_io(v1: Rig) -> None:
@@ -537,15 +534,14 @@ def test_otel_v2_names_the_request_root_and_leaves_trace_io_to_the_root_observat
     _chat(v2, derived)
     _chat(v2, caller, metadata={"trace_name": "caller-trace", "tags": ["caller-tag"]})
     derived_span: Final = v2.sink.one(derived)
-    assert set(_trace_fields((derived_span,))) == {"langfuse.trace.tags"}, derived_span.attributes
-    assert derived_span.tags() == (AI_TOOL_TAG,), derived_span.attributes
+    assert not set(_trace_fields((derived_span,))), derived_span.attributes
     root: Final = v2.sink.root_of(derived_span)
     assert root.attributes.get("langfuse.trace.name") == "litellm-acompletion", root.attributes
     assert derived in str(root.attributes.get("langfuse.observation.input")), root.attributes
     assert root.attributes.get("langfuse.observation.output") is not None, root.attributes
     caller_span: Final = v2.sink.one(caller)
     assert caller_span.attributes.get("langfuse.trace.name") == "caller-trace", caller_span.attributes
-    assert caller_span.tags() == ("caller-tag", AI_TOOL_TAG), caller_span.attributes
+    assert caller_span.tags() == ("caller-tag",), caller_span.attributes
 
 
 def test_otel_v2_inbound_traceparent_leaves_the_trace_name_to_the_caller(v2: Rig) -> None:
@@ -559,8 +555,7 @@ def test_otel_v2_inbound_traceparent_leaves_the_trace_name_to_the_caller(v2: Rig
         lambda found: any(record.parent_span_id != span.parent_span_id for record in found),
         seconds=70,
     )
-    assert set(_trace_fields(spans)) == {"langfuse.trace.tags"}, spans
-    assert span.tags() == (AI_TOOL_TAG,), span.attributes
+    assert not set(_trace_fields(spans)), spans
 
 
 @pytest.mark.parametrize("surface", SURFACES)

@@ -157,7 +157,7 @@ def get_supported_openai_params(
         if request_type == "chat_completion":
             return litellm.MistralConfig().get_supported_openai_params(model=model)
         elif request_type == "embeddings":
-            return litellm.MistralEmbeddingConfig().get_supported_openai_params()
+            return litellm.MistralEmbeddingConfig().get_supported_openai_params(model=model)
         elif request_type == "transcription":
             from litellm.llms.mistral.audio_transcription.transformation import (
                 MistralAudioTranscriptionConfig,
