@@ -7678,7 +7678,7 @@ async def atranscription(
     model: Final = args[0] if len(args) > 0 else kwargs["model"]
     ### PASS ARGS TO Image Generation ###
     kwargs["atranscription"] = True
-    file: Final = kwargs.get("file", None)
+    file: Final = (args[1:2] or (kwargs.get("file"),))[0]
     try:
         provider_hints: Final = _PROVIDER_ROUTING_HINTS.validate_python(kwargs)
         api_base_hint: Final = provider_hints.get("api_base") or _BASE_URL_HINT.validate_python(kwargs).get("base_url")

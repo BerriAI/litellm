@@ -319,3 +319,33 @@ async def test_azure_transcription_reports_the_clip_duration_when_the_provider_s
     expected_seconds: Final = 17.5 if response_format == "verbose_json" else calculate_request_duration(_audio_file())
     assert response.usage.type == "duration"
     assert response.usage.seconds == pytest.approx(expected_seconds)
+
+
+@pytest.mark.parametrize("provider_seconds", [None, 2.5], ids=["clip-fallback", "provider-usage"])
+@pytest.mark.asyncio
+async def test_azure_async_transcription_reports_duration_usage_with_a_positional_file(
+    provider_seconds: float | None,
+) -> None:
+    payload: Final = (
+        {"text": "Four score"}
+        if provider_seconds is None
+        else {
+            "text": "Four score",
+            "usage": {"type": "duration", "seconds": provider_seconds},
+        }
+    )
+    transport: Final = httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
+    audio: Final = _audio_file()
+    async with AsyncAzureOpenAI(
+        api_key="<API_KEY>",
+        api_version="2024-06-01",
+        azure_endpoint="https://example.cognitiveservices.azure.com",
+        http_client=httpx.AsyncClient(transport=transport),
+    ) as client:
+        response: Final = await litellm.atranscription("azure/whisper-1", audio, client=client, response_format="json")
+
+    expected_seconds: Final = calculate_request_duration(audio) if provider_seconds is None else provider_seconds
+    assert expected_seconds is not None
+    assert response.usage is not None
+    assert response.usage.type == "duration"
+    assert response.usage.seconds == pytest.approx(expected_seconds)
