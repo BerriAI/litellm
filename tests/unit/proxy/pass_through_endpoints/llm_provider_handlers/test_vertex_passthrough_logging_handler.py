@@ -12,7 +12,11 @@ import pytest
 from pydantic import ValidationError
 
 import litellm
-from litellm.litellm_core_utils.litellm_logging import Logging, resolve_vertex_location_for_cost
+from litellm.litellm_core_utils.litellm_logging import (
+    Logging,
+    get_standard_logging_object_payload,
+    resolve_vertex_location_for_cost,
+)
 from litellm.proxy._types import PassThroughEndpointLoggingTypedDict
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.vertex_passthrough_logging_handler import (
     VertexPassthroughLoggingHandler,
@@ -156,7 +160,22 @@ def _logged_decisions_call(
         cache_hit=False,
         custom_llm_provider="vertex_ai",
     )
-    return logged["standard_logging_response_object"], logged["kwargs"]
+    logged_response: Final = logged["standard_logging_response_object"]
+    return (
+        logged_response,
+        {
+            **logged["kwargs"],
+            "standard_logging_object": logged_response
+            and get_standard_logging_object_payload(
+                kwargs=logging_obj.model_call_details,
+                init_response_obj=logged_response,
+                start_time=datetime(2026, 1, 1),
+                end_time=datetime(2026, 1, 1),
+                logging_obj=logging_obj,
+                status="success",
+            ),
+        },
+    )
 
 
 @pytest.mark.parametrize(
