@@ -652,6 +652,7 @@ class CallTypes(str, Enum):
     retrieve_batch = "retrieve_batch"
     acancel_batch = "acancel_batch"
     cancel_batch = "cancel_batch"
+    alist_batches = "alist_batches"
     pass_through = "pass_through_endpoint"
     anthropic_messages = "anthropic_messages"
     aanthropic_messages = "aanthropic_messages"
@@ -830,6 +831,7 @@ CallTypesLiteral = Literal[
     "_aresponses_websocket",
     "create_batch",
     "acreate_batch",
+    "alist_batches",
     "create_file",
     "acreate_file",
     "pass_through_endpoint",

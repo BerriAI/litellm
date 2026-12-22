@@ -55,3 +55,9 @@ def test_captures_span_content(mode: str | None, captures: bool) -> None:
 @pytest.mark.parametrize("call_type", ["compact_responses", "acompact_responses"])
 def test_responses_compact_call_types_round_trip_their_public_names(call_type: str) -> None:
     assert CallTypes(call_type).value == call_type
+
+
+def test_alist_batches_call_type_round_trips_its_public_name() -> None:
+    # GET /v1/batches passes "alist_batches" to pre-call guardrails, which
+    # convert it via CallTypes(call_type); it must not raise ValueError.
+    assert CallTypes("alist_batches") is CallTypes.alist_batches
