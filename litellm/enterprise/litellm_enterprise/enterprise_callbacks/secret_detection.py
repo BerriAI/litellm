@@ -676,7 +676,7 @@ def _plugin_classes(paths: tuple[str, ...]) -> Mapping[object, object]:
 
     bundled: Final = map(importlib.import_module, get_modules_from_package(plugins))  # pyright: ignore[reportUnknownArgumentType]  # detect-secrets is not installed for type checking
     files: Final = (path[len("file://") :] for path in paths)
-    modules: Final = itertools.chain(bundled, map(_plugin_module, files))
+    modules: Final = itertools.chain(bundled, (_plugin_module(file) for file in files))
     classes: Final = itertools.chain.from_iterable(map(get_plugins_from_module, modules))  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # detect-secrets is not installed for type checking
     with _exits_as_import_error("while its classes were listed"):
         return MappingProxyType({plugin.secret_type: plugin for plugin in classes})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]  # detect-secrets is not installed for type checking

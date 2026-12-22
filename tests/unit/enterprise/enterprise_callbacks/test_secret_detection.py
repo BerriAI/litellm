@@ -1347,26 +1347,37 @@ def test_guardrail_keeps_its_own_plugin_file_whose_detector_class_is_built_by_a_
     assert guardrail.redact_text("oaix_12345678") == "[REDACTED]"
 
 
-def test_guardrail_whose_plugin_file_for_a_bundled_name_raises_on_import_fails_its_scan(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("name", "raise_statement", "error"),
+    [
+        (
+            "GitHubTokenCustomDetector",
+            "raise RuntimeError('plugin settings are not set')\n",
+            "plugin settings are not set",
+        ),
+        ("AWSKeyDetector", "next(iter(()))\n", "StopIteration"),
+    ],
+    ids=["runtime_error", "stop_iteration_under_a_builtin_name"],
+)
+def test_guardrail_whose_plugin_file_for_a_bundled_name_raises_on_import_fails_its_scan(
+    tmp_path: Path, name: str, raise_statement: str, error: str
+) -> None:
     get_mapping_from_secret_type_to_class.cache_clear()
     plugin_file: Final = tmp_path / "raising_plugins.py"
     plugin_file.write_text(
         "import re\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\n\n\n"
-        "class GitHubTokenCustomDetector(RegexBasedDetector):\n"
-        "    secret_type = 'Own GitHub'\n"
-        "    denylist = [re.compile(r'oaix_[0-9]{8}')]\n\n\n"
-        "raise RuntimeError('plugin settings are not set')\n"
+        f"class {name}(RegexBasedDetector):\n"
+        "    secret_type = 'Own'\n"
+        "    denylist = [re.compile(r'oaix_[0-9]{8}')]\n\n\n" + raise_statement
     )
     guardrail: Final = _ENTERPRISE_SecretDetection(
         guardrail_name="raising-own-file",
         event_hook="pre_call",
         default_on=True,
-        detect_secrets_config={
-            "plugins_used": [{"name": "GitHubTokenCustomDetector", "path": f"file://{plugin_file}"}]
-        },
+        detect_secrets_config={"plugins_used": [{"name": name, "path": f"file://{plugin_file}"}]},
     )
 
-    with pytest.raises(RuntimeError, match="plugin settings are not set"):
+    with pytest.raises(RuntimeError, match=error):
         guardrail.redact_text("oaix_12345678")
 
 

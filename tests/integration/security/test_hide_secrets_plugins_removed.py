@@ -1018,22 +1018,26 @@ def _assert_failed_closed(rig: Rig, closed: Sequence[Call], served: Sequence[Cal
     return captured
 
 
+RAISES_ON_IMPORT: Final = {
+    "runtime-error": ("GitHubTokenCustomDetector", "raise RuntimeError('own plugin settings are not set')\n"),
+    "stop-iteration-under-a-builtin-name": ("AWSKeyDetector", "next(iter(()))\n"),
+}
+
+
+@pytest.mark.parametrize("error", tuple(RAISES_ON_IMPORT))
 def test_own_plugin_file_defining_a_bundled_name_that_raises_on_import_fails_its_guardrail_closed(
-    tmp_path: Path,
+    tmp_path: Path, error: str
 ) -> None:
+    name, raise_statement = RAISES_ON_IMPORT[error]
     plugins: Final = tmp_path / "plugins"
     plugins.mkdir()
-    (plugins / "raising.py").write_text(
-        PLUGIN_HEADER
-        + _detector_class("GitHubTokenCustomDetector", "Own Token", "owntok")
-        + "raise RuntimeError('own plugin settings are not set')\n"
-    )
+    (plugins / "raising.py").write_text(PLUGIN_HEADER + _detector_class(name, "Own Token", "owntok") + raise_statement)
     raising: Final = Variant(
-        "hs-github-raising",
-        {"plugins_used": [{"name": "GitHubTokenCustomDetector", "path": f"file://{plugins}/raising.py"}]},
+        "hs-own-raising",
+        {"plugins_used": [{"name": name, "path": f"file://{plugins}/raising.py"}]},
         frozenset(TOKENS),
     )
-    line: Final = f"github {GITHUB_TOKEN}\nown {OWN_TOKEN}"
+    line: Final = f"github {GITHUB_TOKEN}\naws {SECRET}\nown {OWN_TOKEN}"
     closed: Final = _calls_carrying(raising.guardrail, line)
     unguarded: Final = tuple(Call(call.endpoint, (), call.stream, _marker(), line) for call in closed)
     with tool_rig(tmp_path, _peer, configure=_configure((_guardrail(raising),))) as rig:
