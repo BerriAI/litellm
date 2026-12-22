@@ -448,6 +448,13 @@ async def aresponses_api_with_mcp(
     # Combine with other tools
     all_tools: Final = openai_tools + other_tools if (openai_tools or other_tools) else None
 
+    # Determine if we should auto-execute tools
+    should_auto_execute = bool(mcp_tools_with_litellm_proxy) and LiteLLM_Proxy_MCP_Handler.should_auto_execute_tools(
+        mcp_tools_with_litellm_proxy=mcp_tools_with_litellm_proxy
+    )
+
+    round_kwargs: Final = {key: value for key, value in kwargs.items() if key != "cache_key" or not should_auto_execute}
+
     # Prepare call parameters for reuse
     call_params: Final = {
         "include": include,
@@ -471,7 +478,7 @@ async def aresponses_api_with_mcp(
         "extra_body": extra_body,
         "timeout": timeout,
         "custom_llm_provider": custom_llm_provider,
-        **kwargs,
+        **round_kwargs,
         "_skip_mcp_handler": True,
     }
 
@@ -504,15 +511,10 @@ async def aresponses_api_with_mcp(
             tool_choice=tool_choice_in_effect,
             gateway=gateway,
             mcp_execution_auth=user_api_key_auth,
-            **kwargs,
+            **round_kwargs,
         )
         await mcp_streaming_response.start_initial_response()
         return mcp_streaming_response
-
-    # Determine if we should auto-execute tools
-    should_auto_execute = bool(mcp_tools_with_litellm_proxy) and LiteLLM_Proxy_MCP_Handler.should_auto_execute_tools(
-        mcp_tools_with_litellm_proxy=mcp_tools_with_litellm_proxy
-    )
 
     # Prepare parameters for the initial call
     initial_call_params: Final = LiteLLM_Proxy_MCP_Handler.prepare_initial_call_params(

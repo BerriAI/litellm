@@ -19,6 +19,7 @@ from mcp.types import Tool as MCPTool
 
 # Import required modules
 import litellm
+from litellm.caching.caching import Cache
 from litellm.exceptions import GuardrailRaisedException, MidStreamFallbackError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.langfuse.langfuse import langfuse_trace_id, langfuse_trace_metadata
@@ -3944,3 +3945,51 @@ async def test_bridged_stream_auto_execute_bills_nothing_for_a_round_served_from
     assert [(row["response_cost"], row["cache_hit"]) for row in both_cached.logged] == [(0.0, True)]
     assert client.usage is not None
     assert client.usage.cost == pytest.approx(_bridged_round_cost(470, 4))
+
+
+async def _run_echo_once_the_first_round_is_cached(**_: object) -> list[dict[str, str]]:
+    for _attempt in range(500):
+        if litellm.cache.cache.cache_dict:
+            break
+        await asyncio.sleep(0.01)
+    return [{"tool_call_id": "call_echo", "result": "PING", "name": "echo"}]
+
+
+def _streamed_round(body: Mapping[str, object]) -> httpx.Response:
+    completed: Final = json.loads(json.dumps(body, default=dict))
+    item: Final = completed["output"][-1]
+    return httpx.Response(
+        200, content=_openai_round(completed["id"], item, item), headers={"content-type": "text/event-stream"}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", (False, True))
+async def test_auto_execute_with_a_caller_cache_key_answers_from_the_follow_up_round(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool
+):
+    bodies: Final = (_ROUND_ONE_BODY, _ROUND_TWO_BODY)
+    route: Final = (
+        _serve_responses(respx_mock, monkeypatch, tuple(_streamed_round(body) for body in bodies))
+        if stream
+        else _serve_rounds(respx_mock, monkeypatch, bodies)
+    )
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    echo: Final = AsyncMock(side_effect=_run_echo_once_the_first_round_is_cached)
+    with _echo_tool_served("PING"), patch.object(LiteLLM_Proxy_MCP_Handler, "execute_tool_calls", echo):
+        response: Final = await litellm.aresponses(
+            model="openai/gpt-5.6",
+            input="Call echo with PING",
+            tools=[dict(_ECHO_MCP_TOOL)],
+            api_key="sk-mcp-rounds",
+            api_base="https://mcp-rounds.example.com/v1",
+            stream=stream,
+            cache_key="caller-key",
+        )
+        if not isinstance(response, ResponsesAPIResponse):
+            async for _event in response:
+                pass
+
+    assert echo.await_count == 1
+    assert route.call_count == 2
+    assert "function_call_output" in route.calls[1].request.content.decode()

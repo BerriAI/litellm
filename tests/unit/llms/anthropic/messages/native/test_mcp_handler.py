@@ -482,3 +482,39 @@ async def test_anthropic_messages_with_mcp_loads_a_filtered_routes_beta_map_off_
 @pytest.mark.asyncio
 async def test_anthropic_messages_with_mcp_never_loads_the_beta_map_for_first_party_anthropic():
     assert await _mcp_safeguards_turn_recording_beta_map_loads("anthropic", "claude-sonnet-4-6") == ()
+
+
+async def test_anthropic_messages_with_mcp_keeps_the_callers_cache_key_off_every_round():
+    from litellm.llms.anthropic.messages.native import mcp_handler
+    from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
+    from litellm.responses.mcp.request_context import MCPRequestContext
+
+    backend = AsyncMock(
+        side_effect=[
+            {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "toolu_mcp", "name": "t", "input": {}}]},
+            {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]},
+        ]
+    )
+    with (
+        patch.object(MCPRequestContext, "resolve", return_value=MCPRequestContext(user_api_key_auth=None)),
+        patch.object(
+            LiteLLM_Proxy_MCP_Handler, "process_mcp_tools_without_openai_transform", AsyncMock(return_value=([], {}))
+        ),
+        patch.object(
+            LiteLLM_Proxy_MCP_Handler,
+            "execute_tool_calls",
+            AsyncMock(return_value=[{"tool_call_id": "toolu_mcp", "result": "ok", "name": "t"}]),
+        ),
+        patch("litellm.anthropic_messages", new=backend),
+    ):
+        result = await mcp_handler.anthropic_messages_with_mcp(
+            max_tokens=100,
+            messages=[{"role": "user", "content": "hi"}],
+            model="claude-sonnet-5-6",
+            tools=[MCP_REFERENCE],
+            cache_key="caller-key",
+        )
+
+    assert result["stop_reason"] == "end_turn"
+    assert backend.await_count == 2
+    assert all("cache_key" not in call.kwargs for call in backend.await_args_list)

@@ -23,6 +23,7 @@ from starlette.responses import StreamingResponse
 from starlette.types import Message
 
 import litellm
+from litellm.caching.caching import Cache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -3359,3 +3360,42 @@ async def test_auto_execute_runs_a_tool_call_finished_before_the_cut(
 
     call_tool.assert_awaited_once()
     assert len(respx_mock.calls) == 2
+
+
+async def _run_echo_once_the_first_round_is_cached(**_: object) -> list[dict[str, str]]:
+    for _attempt in range(500):
+        if litellm.cache.cache.cache_dict:
+            break
+        await asyncio.sleep(0.01)
+    return [{"tool_call_id": "call_echo", "result": "PING", "name": "echo"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", (False, True))
+async def test_auto_execute_with_a_caller_cache_key_answers_from_the_follow_up_round(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool
+):
+    served: Final = _streamed if stream else _ok
+    _serve_chat_rounds(respx_mock, monkeypatch, (served(_CHAT_ROUND_ONE), served(_CHAT_ROUND_TWO)))
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    with (
+        _echo_tool_served(),
+        patch.object(LiteLLM_Proxy_MCP_Handler, "execute_tool_calls", _run_echo_once_the_first_round_is_cached),
+    ):
+        response: Final = await litellm.acompletion(
+            model="openai/gpt-5.6",
+            messages=[{"role": "user", "content": "Call echo with PING"}],
+            tools=[{"type": "mcp", "server_url": "litellm_proxy/mcp/demo", "require_approval": "never"}],
+            api_key="sk-mcp-chat-rounds",
+            api_base="https://mcp-chat-rounds.example.com/v1",
+            stream=stream,
+            cache_key="caller-key",
+        )
+        answer: Final = (
+            "".join(chunk.choices[0].delta.content or "" for chunk in await _read_all(response) if chunk.choices)
+            if isinstance(response, CustomStreamWrapper)
+            else response.choices[0].message.content
+        )
+
+    assert len(respx_mock.calls) == 2
+    assert answer == "PING"

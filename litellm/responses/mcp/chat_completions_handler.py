@@ -210,6 +210,7 @@ async def acompletion_with_mcp(
     # For auto-execute: handle streaming vs non-streaming differently
     stream: Final[object] = kwargs.get("stream", False)
     mock_tool_calls: Final = base_call_args.pop("mock_tool_calls", None)
+    base_call_args.pop("cache_key", None)
 
     if stream:
         # Streaming mode: make initial call with streaming, collect chunks, detect tool calls
