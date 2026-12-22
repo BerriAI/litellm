@@ -1,0 +1,7 @@
+Collector sidecar (python -m litellm.proxy.collector), one per leg, with LITELLM_COLLECTOR_ENABLED=true and LITELLM_COLLECTOR_ON_UNAVAILABLE=drop on the gateway, so every spend row below was written by the sidecar.
+== c-base
+LiteLLM Proxy:INFO: collector.py:149 - collector: listening on TcpAddress(host='127.0.0.1', port=29350)
+LiteLLM Proxy:INFO: collector.py:153 - collector: stopping. received=6 handled=6 failed=0 connections_cut=0
+== c-head
+LiteLLM Proxy:INFO: collector.py:149 - collector: listening on TcpAddress(host='127.0.0.1', port=29351)
+LiteLLM Proxy:INFO: collector.py:153 - collector: stopping. received=6 handled=6 failed=0 connections_cut=0
