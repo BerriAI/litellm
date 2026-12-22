@@ -205,8 +205,8 @@ def test_add_callbacks_invalid_input():
     # Test Case 1: Invalid callback format
     config_data = {
         "litellm_settings": {
-            "success_callback": "invalid_string_format",  # Should be a list
-            "failure_callback": 123,  # Should be a list
+            "success_callback": {"name": "not_a_callback_list"},
+            "failure_callback": 123,
         }
     }
 

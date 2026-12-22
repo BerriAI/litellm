@@ -12749,6 +12749,20 @@ def test_db_config_sync_unregisters_a_callback_the_stored_config_no_longer_lists
     assert callback_name not in _runtime_callback_names()
 
 
+@pytest.mark.parametrize("setting_key", ["success_callback", "failure_callback", "callbacks"])
+def test_db_config_sync_registers_a_callback_stored_as_a_single_name(monkeypatch: pytest.MonkeyPatch, setting_key: str):
+    import litellm.proxy.proxy_server as ps
+
+    _reset_runtime_callbacks(monkeypatch)
+    pc = ps.ProxyConfig()
+
+    pc._add_callbacks_from_db_config({"litellm_settings": {setting_key: "helicone"}})
+    assert "helicone" in _runtime_callback_names()
+
+    pc._add_callbacks_from_db_config({"litellm_settings": {setting_key: []}})
+    assert "helicone" not in _runtime_callback_names()
+
+
 async def _shut_down(logger: GenericAPILogger) -> None:
     logger.shutdown()
     await logger._flush_task
