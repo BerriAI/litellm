@@ -15086,3 +15086,24 @@ async def test_async_gemini_503_carrying_a_429_is_a_rate_limit_streamed_and_unst
     assert (unstreamed.value.status_code, streamed.value.status_code) == (429, 429)
     assert isinstance(streamed.value.original_exception, litellm.RateLimitError)
     assert GEMINI_RATE_LIMIT_INSIDE_503 in str(streamed.value) and "b'" not in str(streamed.value)
+
+
+def test_gemini_unary_function_call_without_args_is_an_empty_arguments_object() -> None:
+    body: Final = {
+        "candidates": [
+            {
+                "content": {"role": "model", "parts": [{"functionCall": {"name": "list_files"}}]},
+                "finishReason": "STOP",
+            }
+        ],
+        "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5, "totalTokenCount": 15},
+    }
+    transport: Final = httpx.MockTransport(lambda _: httpx.Response(200, json=body))
+
+    response: Final = litellm.completion(
+        **_gemini_call(stream=False), client=HTTPHandler(client=httpx.Client(transport=transport))
+    )
+
+    call: Final = response.choices[0].message.tool_calls[0]
+    assert (call.function.name, call.function.arguments) == ("list_files", "{}")
+    assert response.choices[0].finish_reason == "tool_calls"

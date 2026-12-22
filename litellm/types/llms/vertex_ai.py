@@ -105,7 +105,7 @@ class HttpxFunctionCall(TypedDict, total=False):
     # Older Gemini models omit/reject this field.
     id: str
     name: Required[str]
-    args: dict
+    args: dict[str, object]
 
 
 class HttpxExecutableCode(TypedDict):
