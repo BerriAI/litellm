@@ -2,8 +2,10 @@ import re
 from collections.abc import Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final, Literal, TypeAlias, assert_never
+from typing import Final, Literal, TypeAlias
 from urllib.parse import urlsplit
+
+from typing_extensions import assert_never
 
 from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, FrozenJsonValue
