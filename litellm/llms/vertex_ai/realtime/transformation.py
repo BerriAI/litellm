@@ -70,7 +70,7 @@ class VertexAIRealtimeConfig(GeminiRealtimeConfig):
         return False
 
     def _rejects_undocumented_voices(self, model: str) -> bool:
-        return True
+        return not self._is_translation_live_model(model)
 
     def _supports_avatars(self) -> bool:
         return True
@@ -135,7 +135,16 @@ class VertexAIRealtimeConfig(GeminiRealtimeConfig):
     # ------------------------------------------------------------------
 
     def session_configuration_request(self, model: str) -> str:
-        return json.dumps({"setup": self._build_vertex_ai_setup_config(model, {})})
+        return json.dumps(
+            {
+                "setup": self._build_vertex_ai_setup_config(
+                    model,
+                    {"translation_config": {"target_language_code": "en"}}
+                    if self._is_translation_live_model(model)
+                    else {},
+                )
+            }
+        )
 
     # ------------------------------------------------------------------
     # Request translation
