@@ -1126,9 +1126,10 @@ def safe_deep_copy(data):
             new_data = data
 
     # Step 3: Give each bucket its own span back, on the caller's data and on the copy
-    for bucket, span in parent_otel_spans.items():
-        data[bucket]["litellm_parent_otel_span"] = span
-        new_data[bucket]["litellm_parent_otel_span"] = span
+    if isinstance(data, dict):
+        for bucket, span in parent_otel_spans.items():
+            data[bucket]["litellm_parent_otel_span"] = span
+            new_data[bucket]["litellm_parent_otel_span"] = span
     return new_data
 
 
