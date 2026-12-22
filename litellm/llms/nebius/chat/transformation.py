@@ -15,6 +15,7 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
 )
 from litellm.litellm_core_utils.reasoning_effort_strength import (
     DEFAULT_REASONING_EFFORT,
+    REASONING_EFFORT_STRENGTH_RANK,
     ReasoningEffortRounding,
     nearest_declared_reasoning_effort,
 )
@@ -53,7 +54,8 @@ def _reasoning_effort_param(
         return _NO_PARAM if drop_params else MappingProxyType({"reasoning_effort": effort})
     declared: Final = declared_reasoning_efforts_for_map_key(f"nebius/{model.removeprefix('nebius/')}")
     if declared is None:
-        return MappingProxyType({"reasoning_effort": level})
+        recognized: Final = level == "none" or level in REASONING_EFFORT_STRENGTH_RANK
+        return _NO_PARAM if drop_params and not recognized else MappingProxyType({"reasoning_effort": level})
     accepted: Final = nearest_declared_reasoning_effort(level, declared, rounding)
     if accepted not in declared and drop_params:
         return _NO_PARAM

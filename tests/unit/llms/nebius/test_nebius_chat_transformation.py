@@ -269,6 +269,12 @@ def test_a_nebius_prefixed_model_name_rounds_reasoning_effort_like_the_bare_name
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("model", ["acme/unlisted-reasoner", *_models_declaring_reasoning_levels()[:1]])
+def test_nebius_drops_an_unrecognized_reasoning_effort_when_drop_params_is_on(model: str) -> None:
+    assert "reasoning_effort" not in _sent_body(model, reasoning_effort="bogus", drop_params=True)
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
 @pytest.mark.parametrize("effort", ["none", *REASONING_EFFORT_STRENGTH_ORDER])
 def test_nebius_forwards_reasoning_effort_unchanged_for_a_model_the_catalog_does_not_describe(effort: str) -> None:
     assert _sent_body("acme/unlisted-reasoner", reasoning_effort=effort)["reasoning_effort"] == effort
