@@ -12,6 +12,9 @@ from litellm import verbose_logger
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, require_attributes
 from litellm.litellm_core_utils.model_cost_table import FailedLookup
+from litellm.litellm_core_utils.prompt_templates.image_handling import (
+    convert_url_to_base64,
+)
 from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -117,6 +120,22 @@ def convert_image(image: str) -> str:
 
 
 _convert_image = convert_image
+
+
+def prepare_ollama_images(images: Sequence[str]) -> list[str]:  # mutable-ok: OllamaChatCompletionMessage.images
+    """
+    Ensure each image is the pure base64 data Ollama expects.
+
+    Remote http(s) URLs are downloaded and base64-encoded, because Ollama
+    cannot fetch URLs itself and would otherwise try to base64-decode the raw
+    URL (issue #30313). Data URLs and raw base64 inputs are returned unchanged.
+    """
+    # convert_url_to_base64 returns a data URL; keep only its base64 payload.
+    return [
+        convert_url_to_base64(image).split(";base64,", 1)[-1] if image.startswith(("http://", "https://")) else image
+        for image in images
+    ]
+
 
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo
 
