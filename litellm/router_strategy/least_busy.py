@@ -387,6 +387,10 @@ def release_started_attempt(store: _ReservationStore, cache: DualCache, attempt_
     return release_in_background(_async_uncount_shared(cache, ref, buckets))
 
 
+def is_started_attempt(store: _ReservationStore, attempt_id: str) -> bool:
+    return _STARTED_ATTEMPT.validate_python(store.get_cache(_started_attempt_key(attempt_id))) is not None
+
+
 def release_unstarted_picks(store: _ReservationStore, call_id: str | None) -> None:
     if call_id is None:
         return
