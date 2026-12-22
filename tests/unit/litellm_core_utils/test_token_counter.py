@@ -2656,18 +2656,23 @@ def _history_with_assistant_parts(*parts: Mapping[str, object]) -> list[dict[str
         ({"summary": [{"type": "summary_text", "text": "Compare both prices first."}]}, ["Compare both prices first."]),
         (
             {
-                "summary": [{"type": "summary_text", "text": "Compare both prices first."}],
+                "summary": ({"type": "summary_text", "text": "Compare both prices first."},),
                 "content": [{"type": "reasoning_text", "text": "The second option costs less per unit."}],
-                "encrypted_content": "opaque " * 400,
+                "encrypted_content": None,
+                "status": "completed",
             },
             ["Compare both prices first.", "The second option costs less per unit."],
         ),
-        ({"summary": [], "encrypted_content": "opaque " * 400}, []),
-        ({"summary": [{"type": "summary_text", "text": ""}]}, []),
+        (
+            {"summary": "Compare both prices first.", "content": ["The second option costs less per unit."]},
+            ["Compare both prices first.", "The second option costs less per unit."],
+        ),
+        ({"text": "Compare both prices first.", "summary": []}, ["Compare both prices first."]),
+        ({"summary": [{"type": "summary_text", "text": ""}], "encrypted_content": ""}, []),
         ({}, []),
     ],
 )
-def test_reasoning_item_counts_its_readable_text_and_never_its_encrypted_content(
+def test_reasoning_item_counts_its_readable_text(
     reasoning_fields: Mapping[str, object], readable_texts: Sequence[str], model: str
 ) -> None:
     with_reasoning: Final = _history_with_assistant_parts({"type": "reasoning", "id": "rs_1", **reasoning_fields})
@@ -2678,6 +2683,27 @@ def test_reasoning_item_counts_its_readable_text_and_never_its_encrypted_content
     assert token_counter_new(model=model, messages=with_reasoning) == as_text
     assert messages_reach_token_count(model=model, messages=with_reasoning, threshold=as_text)
     assert not messages_reach_token_count(model=model, messages=with_reasoning, threshold=as_text + 1)
+
+
+@pytest.mark.parametrize(
+    "reasoning_fields",
+    [
+        {"summary": [{"type": "summary_text", "text": "Compare both prices first."}], "encrypted_content": "opaque"},
+        {"summary": [], "replayed_prompt": "Compare both prices first."},
+        {"summary": [{"type": "summary_text"}]},
+        {"summary": {"text": "Compare both prices first."}},
+        {"content": [7]},
+    ],
+)
+def test_reasoning_item_with_a_field_the_counter_cannot_read_stays_uncountable(
+    reasoning_fields: Mapping[str, object],
+) -> None:
+    history: Final = _history_with_assistant_parts({"type": "reasoning", **reasoning_fields})
+
+    with pytest.raises(UnsupportedContentTypeError, match="reasoning block"):
+        token_counter_new(model="gpt-4o", messages=history)
+    with pytest.raises(UnsupportedContentTypeError, match="reasoning block"):
+        messages_reach_token_count(model="gpt-4o", messages=history, threshold=1_000)
 
 
 def test_count_content_list_rejects_unknown_type():
