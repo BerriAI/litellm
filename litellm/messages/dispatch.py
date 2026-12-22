@@ -1,3 +1,4 @@
+import contextlib
 import inspect
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
 from types import MappingProxyType
@@ -15,6 +16,7 @@ from litellm.rust_bridge import catalog, detectors
 from litellm.rust_bridge.catalog import Feature, Route, RouteContext, Target
 from litellm.rust_bridge.configuration import Rollout
 from litellm.rust_bridge.dispatch import PublicDispatch
+from litellm.rust_bridge.messages.detectors import PYTHON_SERVED, names_github_copilot_session
 from litellm.rust_bridge.messages.entrypoints import (
     NATIVE_AMESSAGES,
     NATIVE_MESSAGES,
@@ -31,6 +33,7 @@ from litellm.rust_bridge.public_call import (
 )
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse
 from litellm.types.router import GenericLiteLLMParams
+from litellm.types.utils import CallTypes
 
 __all__ = ("anthropic_messages", "anthropic_messages_handler")
 
@@ -173,7 +176,10 @@ _NATIVE_COMMON_FEATURES: Final = frozenset(
 )
 
 _FEATURES: Final[detectors.Detectors] = MappingProxyType(
-    {feature: detect for feature, detect in detectors.COMMON.items() if feature not in _NATIVE_COMMON_FEATURES}
+    {
+        **{feature: detect for feature, detect in detectors.COMMON.items() if feature not in _NATIVE_COMMON_FEATURES},
+        **PYTHON_SERVED,
+    }
 )
 
 
@@ -227,7 +233,11 @@ def _rust_only_refusal(
         return None
     model, provider = _resolved(request)
     context: Final = RouteContext(
-        Route.MESSAGES, provider=provider, model=requested_model, target=_checked_target(request, model, provider)
+        Route.MESSAGES,
+        provider=provider,
+        model=requested_model,
+        target=_checked_target(request, model, provider),
+        features=detectors.detected(PYTHON_SERVED, request),
     )
     if catalog.rollout(context) is not Rollout.RUST_REQUIRED:
         return None
@@ -303,6 +313,15 @@ def _subscription_credentials(request: Mapping[str, object], *, refused_by_logge
     }
 
 
+def _shared_copilot_endpoint(request: Mapping[str, object]) -> contextlib.AbstractAsyncContextManager[None]:
+    """Looks a shared Copilot login's endpoint up once, off the event loop, for every read the call makes of it."""
+    if names_github_copilot_session(request):
+        return contextlib.nullcontext()
+    from litellm.llms.github_copilot.per_user_auth import github_copilot_shared_login_api_base
+
+    return github_copilot_shared_login_api_base(request, None, CallTypes.anthropic_messages.value)
+
+
 def anthropic_messages_handler(
     *args: object,
     **kwargs: object,  # kwargs-ok: preserve the public Anthropic Messages call shape
@@ -323,13 +342,14 @@ def anthropic_messages_handler(
 async def anthropic_messages(*args: object, **kwargs: object) -> MessagesResult:  # kwargs-ok: public call shape
     apply_best_effort_alias(kwargs)
     call_args, call_kwargs = _positionals_as_keywords(_AMESSAGES, args, _FLAG.dropped(kwargs))
-    return await _ADISPATCH.arun(
-        call_args,
-        _subscription_credentials(call_kwargs, refused_by_logged_call=True),
-        python=_python_anthropic_messages,
-        binding=NATIVE_AMESSAGES,
-        native=native_acall_hook,
-    )
+    async with _shared_copilot_endpoint(call_kwargs):
+        return await _ADISPATCH.arun(
+            call_args,
+            _subscription_credentials(call_kwargs, refused_by_logged_call=True),
+            python=_python_anthropic_messages,
+            binding=NATIVE_AMESSAGES,
+            native=native_acall_hook,
+        )
 
 
 anthropic_messages_handler.__doc__ = _PYTHON_MESSAGES.__doc__

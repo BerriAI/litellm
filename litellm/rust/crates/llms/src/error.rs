@@ -220,6 +220,11 @@ pub enum ErrorDetail {
         "{model} on vertex_ai needs `output_format` to be a JSON object, got {actual}. To drop it, set `litellm.drop_params=True` or for proxy:\n\n`litellm_settings:\n drop_params: true`\n"
     )]
     NonObjectVertexOutputFormat { model: String, actual: &'static str },
+    /// Python's Copilot config attributes this refusal to `github_copilot` and the model.
+    #[error(
+        "GitHub Copilot text documents cannot preserve structured citations when converted to text. Disable document citations, set drop_params to drop them, or use a provider that supports text document sources."
+    )]
+    CitedTextDocuments { model: String },
     #[error(
         "thinking.budget_tokens must be a number, got {actual}. To drop it, set `litellm.drop_params=True`, or `drop_params: true` under `litellm_settings` on the proxy"
     )]

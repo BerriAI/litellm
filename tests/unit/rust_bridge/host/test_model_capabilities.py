@@ -1,4 +1,5 @@
 import datetime
+from pathlib import Path
 from typing import Final
 
 import pytest
@@ -68,6 +69,20 @@ def test_a_databricks_model_reads_the_same_with_or_without_its_prefix(model: str
     assert anthropic_model_capabilities(f"databricks/{model}", "databricks") == anthropic_model_capabilities(
         model, "databricks"
     )
+
+
+def test_a_copilot_model_reads_the_claude_row_with_or_without_its_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.llms.github_copilot.authenticator import Authenticator
+
+    (tmp_path / "access-token").write_text("stored")
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
+    monkeypatch.setattr(Authenticator, "get_api_base", lambda _self: "https://api.githubcopilot.com")
+    prefixed: Final = anthropic_model_capabilities("github_copilot/claude-opus-5.5", "github_copilot")
+
+    assert prefixed == anthropic_model_capabilities("claude-opus-5.5", "github_copilot")
+    assert prefixed["supports_output_config"]
 
 
 def test_unmapped_model_keeps_sampling_params_and_no_reasoning_features() -> None:

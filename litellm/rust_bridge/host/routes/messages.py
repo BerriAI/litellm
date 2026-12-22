@@ -1940,6 +1940,8 @@ def host_login(
     headers: Mapping[str, str],
 ) -> tuple[str, Sequence[tuple[str, str]]]:
     """The base and headers of a call whose login only Python implements."""
+    if provider == "github_copilot":
+        return _github_copilot_login(model, headers)
     if provider != "databricks":
         raise ValueError(f"no host login for {provider}")
     from litellm.llms.databricks.common_utils import DatabricksBase
@@ -1949,6 +1951,28 @@ def host_login(
     )
     bearer: Final = {} if api_key is None else {"Authorization": f"Bearer {api_key}"}
     return base, tuple({**logged_in, **bearer}.items())
+
+
+def _github_copilot_login(model: str, headers: Mapping[str, str]) -> tuple[str, Sequence[tuple[str, str]]]:
+    from litellm.llms.github_copilot.authenticator import Authenticator
+    from litellm.llms.github_copilot.common_utils import (
+        DEFAULT_GITHUB_COPILOT_API_BASE,
+        GetAccessTokenError,
+        get_copilot_default_headers,
+        pin_session_authorization,
+    )
+
+    authenticator: Final = Authenticator()
+    api_base: Final = (authenticator.get_api_base() or DEFAULT_GITHUB_COPILOT_API_BASE).rstrip("/")
+    try:
+        token: Final = authenticator.get_api_key()
+    except GetAccessTokenError as error:
+        raise litellm.AuthenticationError(message=str(error), llm_provider="github_copilot", model=model)
+    named: Final = frozenset(name.lower() for name in headers)
+    defaults: Final = get_copilot_default_headers(token)
+    sent: Final = {**headers, **{name: value for name, value in defaults.items() if name.lower() not in named}}
+    pin_session_authorization(sent, token)
+    return api_base, tuple(sent.items())
 
 
 def azure_ad_token(arguments: Mapping[str, object]) -> str:

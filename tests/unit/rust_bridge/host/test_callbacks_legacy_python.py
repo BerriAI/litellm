@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import inspect
+import json
 from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
@@ -324,6 +325,30 @@ def test_native_provider_response_is_recorded_for_logging_replay() -> None:
     assert recorded.status_code == 200
     assert recorded.content == b'{"id": "msg_native"}'
     assert logger.model_call_details["response_headers"]["request-id"] == "req_native"
+
+
+def test_a_copilot_reply_is_logged_with_the_cache_copilot_reports() -> None:
+    logger: Final = _messages_logger()
+    logger.optional_params = {}
+    logger.model_call_details["custom_llm_provider"] = "github_copilot"
+    body: Final = {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-opus-5.5",
+        "content": [{"type": "text", "text": "hi"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 11, "output_tokens": 7},
+        "copilot_usage": {"token_details": [{"token_type": "cache_read", "token_count": 4}]},
+    }
+
+    legacy.record_response(logger, 200, (), json.dumps(body), False, None)
+
+    usage: Final[object] = getattr(logger._handle_anthropic_messages_response_logging(body), "usage", None)
+    assert isinstance(usage, Usage)
+    assert usage.prompt_tokens == 15
+    assert usage.prompt_tokens_details is not None
+    assert usage.prompt_tokens_details.cached_tokens == 4
 
 
 def test_a_non_ascii_provider_header_is_recorded_as_httpx_decodes_it() -> None:
