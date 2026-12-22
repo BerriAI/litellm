@@ -6067,7 +6067,7 @@ def remove_strict_from_schema(schema: _SchemaT) -> _SchemaT:
     """
     if isinstance(schema, dict):
         # Remove the 'additionalProperties' key if it exists and is set to False
-        if "strict" in schema:
+        if "strict" in schema and not isinstance(schema["strict"], dict):
             del schema["strict"]
 
         # Recursively process all dictionary values

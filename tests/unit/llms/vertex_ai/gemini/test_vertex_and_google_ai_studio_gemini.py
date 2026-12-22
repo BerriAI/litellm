@@ -15086,3 +15086,29 @@ async def test_async_gemini_503_carrying_a_429_is_a_rate_limit_streamed_and_unst
     assert (unstreamed.value.status_code, streamed.value.status_code) == (429, 429)
     assert isinstance(streamed.value.original_exception, litellm.RateLimitError)
     assert GEMINI_RATE_LIMIT_INSIDE_503 in str(streamed.value) and "b'" not in str(streamed.value)
+
+
+def _tool_with_a_strict_property() -> dict[str, object]:
+    return {
+        "type": "function",
+        "function": {
+            "name": "validate",
+            "strict": True,
+            "parameters": {
+                "type": "object",
+                "properties": {"strict": {"type": "boolean"}, "path": {"type": "string"}},
+                "required": ["strict", "path"],
+                "strict": True,
+            },
+        },
+    }
+
+
+def test_gemini_tools_keep_a_parameter_named_strict() -> None:
+    parameters: Final = _tools_through_chat([_tool_with_a_strict_property()])[0]["function_declarations"][0][
+        "parameters"
+    ]
+
+    assert parameters["properties"] == {"strict": {"type": "boolean"}, "path": {"type": "string"}}
+    assert parameters["required"] == ["strict", "path"]
+    assert "strict" not in parameters
