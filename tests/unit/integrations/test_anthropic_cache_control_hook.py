@@ -130,6 +130,48 @@ async def test_anthropic_cache_control_hook_system_message(monkeypatch: pytest.M
 
 
 @pytest.mark.asyncio
+async def test_auto_prompt_caching_marks_a_claude_application_inference_profile_request(
+    monkeypatch: pytest.MonkeyPatch, local_model_cost_map
+):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "qa-access-key-id")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "qa-secret-access-key")
+    monkeypatch.setattr(litellm, "enable_anthropic_prompt_caching", True)
+    litellm.register_model(
+        {
+            "anthropic.claude-qa-profile-base": {
+                "litellm_provider": "bedrock",
+                "mode": "chat",
+                "supports_prompt_caching": True,
+            }
+        }
+    )
+    mock_response: Final = MagicMock()
+    mock_response.json.return_value = {
+        "output": {"message": {"role": "assistant", "content": [{"text": "a reply"}]}},
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 10, "outputTokens": 2, "totalTokens": 12},
+    }
+    mock_response.status_code = 200
+    client: Final = AsyncHTTPHandler()
+
+    with patch.object(client, "post", return_value=mock_response) as mock_post:
+        await litellm.acompletion(
+            model="bedrock/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/qa-profile",
+            messages=[
+                {"role": "system", "content": "a long system prompt"},
+                {"role": "user", "content": "latest turn"},
+            ],
+            aws_region_name="us-east-1",
+            model_info={"id": "qa-profile-id", "base_model": "anthropic.claude-qa-profile-base"},
+            client=client,
+        )
+
+    request_body: Final = json.loads(mock_post.call_args.kwargs["data"])
+    assert request_body["system"][-1] == {"cachePoint": {"type": "default"}}, request_body
+    assert request_body["messages"][-1]["content"][-1] == {"cachePoint": {"type": "default"}}, request_body
+
+
+@pytest.mark.asyncio
 async def test_anthropic_cache_control_hook_user_message(monkeypatch: pytest.MonkeyPatch):
     # Use patch.dict to mock environment variables instead of setting them directly
     with patch.dict(
@@ -2448,6 +2490,44 @@ class TestEnableAnthropicPromptCaching:
         assert self._points(model=model, provider=provider) == []
         assert self._points(model=qualified, provider=None) == []
         assert AnthropicCacheControlHook.messages_with_default_injections(self.MESSAGES, [qualified]) == self.MESSAGES
+
+    @pytest.mark.parametrize(
+        ("base_model", "expected_indexes"),
+        [
+            pytest.param("anthropic.claude-qa-profile-cached", [None, -1], id="claude-base-model-with-caching"),
+            pytest.param("anthropic.claude-qa-profile-uncached", [], id="claude-base-model-without-caching"),
+            pytest.param("amazon.nova-qa-profile-cached", [], id="non-claude-base-model"),
+            pytest.param(None, [], id="no-base-model"),
+        ],
+    )
+    @pytest.mark.parametrize("provider", ["bedrock", None])
+    def test_application_inference_profile_is_identified_by_its_declared_base_model(
+        self, local_model_cost_map, base_model: str | None, expected_indexes: list[int | None], provider: str | None
+    ):
+        litellm.register_model(
+            {
+                name: {"litellm_provider": "bedrock", "mode": "chat", "supports_prompt_caching": cached}
+                for name, cached in (
+                    ("anthropic.claude-qa-profile-cached", True),
+                    ("anthropic.claude-qa-profile-uncached", False),
+                    ("amazon.nova-qa-profile-cached", True),
+                )
+            }
+        )
+        profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/qa-profile"
+
+        points: Final = AnthropicCacheControlHook.get_default_injection_points(
+            messages=copy.deepcopy(self.MESSAGES),
+            system=None,
+            model=profile if provider else f"bedrock/{profile}",
+            custom_llm_provider=provider,
+            enable_prompt_caching=True,
+            model_info={"id": "qa-profile-id"}
+            if base_model is None
+            else {"id": "qa-profile-id", "base_model": base_model},
+        )
+
+        assert [point["index"] for point in points] == expected_indexes
 
     @pytest.mark.parametrize("provider", ["vertex_ai", "azure_ai"])
     @pytest.mark.parametrize("client_control", ["none", "message", "system", "tool", "function", "top_level"])
