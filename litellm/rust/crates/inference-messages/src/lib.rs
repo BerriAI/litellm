@@ -412,6 +412,7 @@ mod tests {
     #[case::bedrock_mantle("bedrock_mantle/anthropic.claude-opus-5-5", None, false)]
     #[case::vertex_ai("vertex_ai/claude-opus-5-5", None, true)]
     #[case::deepseek("deepseek/deepseek-chat", None, true)]
+    #[case::bigmodel("bigmodel/glm-5", None, false)]
     #[case::dashscope("dashscope/qwen-flash", None, true)]
     #[case::opencode_go("opencode_go/minimax-m3", None, false)]
     #[case::registry_host("aiand/any-model", None, false)]
