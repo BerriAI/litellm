@@ -4639,6 +4639,30 @@ def test_reused_logging_obj_does_not_report_the_previous_attempts_first_token(lo
     )
 
 
+def test_a_fallback_handoff_drops_the_first_token_the_previous_deployment_streamed(logging_obj):
+    logging_obj.model_call_details["litellm_params"] = {}
+    logging_obj.litellm_params = {}
+    request_start: Final = datetime.datetime.now() - datetime.timedelta(seconds=2)
+    logging_obj.pre_call(input="Hey", api_key="sk-primary")
+    logging_obj.update_completion_start_time(datetime.datetime.now() - datetime.timedelta(seconds=1))
+    logging_obj.pre_call(input="Hey", api_key="sk-fallback")
+
+    observed: dict[str, object] = {}
+
+    class Recorder(CustomLogger):
+        def log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+            observed.update(kwargs)
+
+    with patch.object(logging_obj, "get_combined_callback_list", return_value=[Recorder()]):
+        logging_obj.success_handler(result=_success_response(), start_time=request_start, end_time=None)
+
+    fallback_handoff: Final = observed["api_call_start_time"]
+    first_token: Final = observed["completion_start_time"]
+    assert isinstance(fallback_handoff, datetime.datetime)
+    assert isinstance(first_token, datetime.datetime)
+    assert first_token >= fallback_handoff, "time to first token of the fallback deployment came out negative"
+
+
 def test_is_sync_litellm_request():
     assert LitellmLogging.is_sync_litellm_request({}) is True
     assert LitellmLogging.is_sync_litellm_request({"acompletion": True}) is False
