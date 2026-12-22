@@ -3,12 +3,17 @@ import logging
 import threading
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import redis
+import redis.asyncio
+from fakeredis import FakeRedis, FakeServer
+from fakeredis.aioredis import FakeConnection
+from redis.asyncio import BlockingConnectionPool
 
-from litellm.caching.base_cache import BaseCache
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_cache import RedisCache, _redis_circuit_breaker_guard, _redis_circuit_breaker_guard_sync
@@ -979,19 +984,11 @@ async def test_dual_cache_debug_output_still_includes_cached_values_when_verbose
     assert out.count("get cache: cache result: formatted-cached-value") == 2
 
 
-class _TtlRecordingCache(BaseCache):
-    def __init__(self) -> None:
-        super().__init__()
-        self.written_ttls: Final[list[object]] = []
+class _Clock:
+    now: float = 1000.0
 
-    def set_cache(self, key, value, **kwargs):
-        self.written_ttls.append(kwargs.get("ttl"))
-
-    async def async_set_cache(self, key, value, **kwargs):
-        self.written_ttls.append(kwargs.get("ttl"))
-
-    async def async_set_cache_pipeline(self, cache_list, **kwargs):
-        self.written_ttls.append(kwargs.get("ttl"))
+    def __call__(self) -> float:
+        return self.now
 
 
 async def _write_sync(cache: DualCache, **kwargs: object) -> None:
@@ -1017,17 +1014,43 @@ async def _write_pipeline(cache: DualCache, **kwargs: object) -> None:
     ],
 )
 async def test_dual_cache_writes_each_tier_with_its_own_default_ttl(
-    write, default_redis_ttl, write_kwargs, redis_ttl, in_memory_ttl
-):
-    in_memory: Final = _TtlRecordingCache()
-    redis: Final = _TtlRecordingCache()
+    monkeypatch: pytest.MonkeyPatch,
+    write: Callable[..., Awaitable[None]],
+    default_redis_ttl: int | None,
+    write_kwargs: dict[str, int],
+    redis_ttl: int,
+    in_memory_ttl: int,
+) -> None:
+    clock: Final = _Clock()
+    server: Final = FakeServer()
+
+    class Pool(BlockingConnectionPool):
+        def __init__(self, **kwargs: object) -> None:
+            super().__init__(connection_class=FakeConnection, server=server, **kwargs)
+
+    class SyncRedis(FakeRedis):
+        def __init__(self, **kwargs: object) -> None:
+            super().__init__(server=server)
+
+    monkeypatch.setattr(time, "time", clock)
+    monkeypatch.setattr(redis, "Redis", SyncRedis)
+    monkeypatch.setattr(redis.asyncio, "BlockingConnectionPool", Pool)
+    in_memory: Final = InMemoryCache(clock=clock)
+    redis_cache: Final = RedisCache(host="dual-cache-ttl")
     cache: Final = DualCache(
         in_memory_cache=in_memory,
-        redis_cache=redis,
+        redis_cache=redis_cache,
         default_in_memory_ttl=60,
         default_redis_ttl=default_redis_ttl,
     )
 
-    await write(cache, **write_kwargs)
+    try:
+        await write(cache, **write_kwargs)
+    finally:
+        await redis_cache.disconnect()
 
-    assert (in_memory.written_ttls, redis.written_ttls) == ([in_memory_ttl], [redis_ttl])
+    assert FakeRedis(server=server).ttl("key") == redis_ttl
+    clock.now += in_memory_ttl - 1
+    assert in_memory.get_cache("key") == "value"
+    clock.now += 2
+    assert in_memory.get_cache("key") is None
