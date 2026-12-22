@@ -57,7 +57,7 @@ import { generateCodeSnippet } from "@/components/chat_ui/CodeSnippets";
 import { getEndpointType } from "@/components/chat_ui/mode_endpoint_mapping";
 import { MessageType } from "@/components/chat_ui/types";
 import { getProviderLogoAndName } from "./provider_info_helpers";
-import { displayMode, isDecisionMode } from "@/lib/decisionModels";
+import { isDecisionMode } from "@/lib/decisionModels";
 import { modelUsageExample } from "@/components/AIHub/modelUsageExample";
 import { filterBySearchTerm, rankBySearchRelevance } from "@/utils/searchUtils";
 import { ModelCustomMetadata } from "@/components/AIHub/ModelCustomMetadata";
@@ -302,7 +302,7 @@ const PublicModelHub: React.FC<PublicModelHubProps> = ({ accessToken, isEmbedded
   const modelFacets = usePublicModelHubFacets(proxyConfigured);
   const modeOptions = useMemo(
     () =>
-      [...new Set(modelFacets.modes.flatMap((mode) => displayMode(mode) ?? []))].map((mode) => ({
+      [...new Set(modelFacets.modes)].map((mode) => ({
         label: isChat ? formatModelModeLabel(mode) : mode,
         value: mode,
       })),
@@ -876,7 +876,7 @@ const PublicModelHub: React.FC<PublicModelHubProps> = ({ accessToken, isEmbedded
                       </div>
                       <div>
                         <p className="font-medium">{t("aiHub.publicModelHub.modelDialog.mode")}</p>
-                        <p>{displayMode(selectedModel.mode) ?? t("aiHub.publicModelHub.modelDialog.notSpecified")}</p>
+                        <p>{selectedModel.mode ?? t("aiHub.publicModelHub.modelDialog.notSpecified")}</p>
                       </div>
                       {selectedModel.pass_through_path && (
                         <div>

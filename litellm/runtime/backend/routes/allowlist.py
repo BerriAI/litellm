@@ -157,11 +157,11 @@ BACKEND_EXACT_PATHS: frozenset[str] = frozenset(
         "/routes",
         "/lens",
         "/alerts",
-        "/wrapped/summary",
         "/openapi.json",
         "/docs",
         "/docs/oauth2-redirect",
         "/fallback/login",
+        "/metrics",
         "/mcp",  # bare spelling of the aggregate MCP endpoint; /mcp/ prefix covers the rest
     }
 )

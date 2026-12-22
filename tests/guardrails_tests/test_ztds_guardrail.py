@@ -23,6 +23,7 @@ from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging, StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.served_output_texts import (
     SERVED_OUTPUT_TEXTS_KEY,
+    ServedChoiceText,
     async_record_served_output_texts,
     async_record_served_response_output,
     async_sanitize_logged_output_str,
@@ -1062,7 +1063,7 @@ class TestZTDSLiteLLMGuardrail(unittest.IsolatedAsyncioTestCase):
         record_served_output_texts(logging_obj.model_call_details, served_output_texts(post_mask_resp))
         self.assertEqual(
             logging_obj.model_call_details.get(SERVED_OUTPUT_TEXTS_KEY),
-            ("Sent to [EMAIL_TOKEN_1]; model leaked <US_SSN>",),
+            (ServedChoiceText("Sent to [EMAIL_TOKEN_1]; model leaked <US_SSN>"),),
         )
 
         logged_final: Final = StandardLoggingPayloadSetup.get_final_response_obj(
@@ -1128,7 +1129,7 @@ class TestZTDSLiteLLMGuardrail(unittest.IsolatedAsyncioTestCase):
         record_served_output_texts(stream_logging_obj.model_call_details, served_stream_output_texts(served_chunks))
         self.assertEqual(
             stream_logging_obj.model_call_details.get(SERVED_OUTPUT_TEXTS_KEY),
-            ("Echo [EMAIL_TOKEN_1]!",),
+            (ServedChoiceText("Echo [EMAIL_TOKEN_1]!"),),
         )
 
         tokenized_assembled: Final = ModelResponse(
@@ -1190,14 +1191,52 @@ class TestZTDSLiteLLMGuardrail(unittest.IsolatedAsyncioTestCase):
         )
         near_miss_80kb: Final = (("a" * 60) + "@d00001.example.net ") * 1000 + "different@example.com"
         t0_ac: Final = time.perf_counter()
-        record_served_output_texts(adv_logging_obj.model_call_details, (near_miss_80kb,))
+        record_served_output_texts(adv_logging_obj.model_call_details, (ServedChoiceText(near_miss_80kb),))
         ac_elapsed: Final = time.perf_counter() - t0_ac
         self.assertLess(ac_elapsed, 0.25, f"Output-log matching took {ac_elapsed:.4f}s")
         adv_recorded: Final = adv_logging_obj.model_call_details.get(SERVED_OUTPUT_TEXTS_KEY)
         self.assertIsNotNone(adv_recorded)
-        assert adv_recorded is not None
-        self.assertNotIn("different@example.com", adv_recorded[0])
-        self.assertTrue(adv_recorded[0].endswith("[EMAIL_TOKEN_1001]"))
+        assert adv_recorded is not None and adv_recorded[0].content is not None
+        self.assertNotIn("different@example.com", adv_recorded[0].content)
+        self.assertTrue(adv_recorded[0].content.endswith("[EMAIL_TOKEN_1001]"))
+
+    async def test_sanitizes_content_and_refusal_per_choice(self) -> None:
+        logging_obj: Final = Logging(
+            model="gpt-4o-mini",
+            messages=[],
+            stream=False,
+            call_type="acompletion",
+            start_time=datetime.now(timezone.utc),
+            litellm_call_id="call-refusal",
+            function_id="",
+        )
+        details: Final = logging_obj.model_call_details
+        email: Final = "user@example.org"
+        token: Final = "[EMAIL_TOKEN_1]"
+        other: Final = "other@example.org"
+        other_token: Final = "[EMAIL_TOKEN_2]"
+        register_served_output_sanitizer(logging_obj, details, ((email, token), (other, other_token)), "sid-refusal")
+        response: Final = ModelResponse(
+            choices=[
+                {"index": 0, "message": {"role": "assistant", "content": email, "refusal": other}},
+                {"index": 1, "message": {"role": "assistant", "content": None, "refusal": email}},
+                {"index": 2, "message": {"role": "assistant", "content": "", "refusal": other}},
+                {"index": 3, "message": {"role": "assistant", "content": other}},
+            ]
+        )
+        expected: Final = (
+            ServedChoiceText(token, other_token),
+            ServedChoiceText(None, token),
+            ServedChoiceText("", other_token),
+            ServedChoiceText(other_token),
+        )
+        texts: Final = served_output_texts(response)
+        record_served_output_texts(details, texts)
+        self.assertEqual(details.pop(SERVED_OUTPUT_TEXTS_KEY), expected)
+        await async_record_served_output_texts(details, texts)
+        self.assertEqual(details.pop(SERVED_OUTPUT_TEXTS_KEY), expected)
+        await async_record_served_response_output(details, response)
+        self.assertEqual(details[SERVED_OUTPUT_TEXTS_KEY], expected)
 
     async def test_output_log_reverse_ac_and_async_offload_do_not_block_event_loop(self) -> None:
         # Case 1: nested non-terminal patterns ("a"*1..499 + "a"*500+"Z") on 80 KB "a"*80000
@@ -1220,12 +1259,12 @@ class TestZTDSLiteLLMGuardrail(unittest.IsolatedAsyncioTestCase):
             "sid-nested-ac",
         )
         t0_nested: Final = time.perf_counter()
-        record_served_output_texts(nested_logging_obj.model_call_details, ("a" * 80000,))
+        record_served_output_texts(nested_logging_obj.model_call_details, (ServedChoiceText("a" * 80000),))
         nested_elapsed: Final = time.perf_counter() - t0_nested
         self.assertLess(nested_elapsed, 0.25, f"Nested AC took {nested_elapsed:.4f}s")
         self.assertEqual(
             nested_logging_obj.model_call_details.get(SERVED_OUTPUT_TEXTS_KEY),
-            (("[EMAIL_TOKEN_499]" * 160) + "[EMAIL_TOKEN_160]",),
+            (ServedChoiceText(("[EMAIL_TOKEN_499]" * 160) + "[EMAIL_TOKEN_160]"),),
         )
 
         # Case 2: periodic spine + 1,000 branches on 80 KB "b" + "a"*80000
@@ -1248,12 +1287,12 @@ class TestZTDSLiteLLMGuardrail(unittest.IsolatedAsyncioTestCase):
             "sid-spine-ac",
         )
         t0_spine: Final = time.perf_counter()
-        record_served_output_texts(spine_logging_obj.model_call_details, ("b" + ("a" * 80000),))
+        record_served_output_texts(spine_logging_obj.model_call_details, (ServedChoiceText("b" + ("a" * 80000)),))
         spine_elapsed: Final = time.perf_counter() - t0_spine
         self.assertLess(spine_elapsed, 0.25, f"Spine AC took {spine_elapsed:.4f}s")
         self.assertEqual(
             spine_logging_obj.model_call_details.get(SERVED_OUTPUT_TEXTS_KEY),
-            ("b" + ("[EMAIL_TOKEN_1001]" * 160),),
+            (ServedChoiceText("b" + ("[EMAIL_TOKEN_1001]" * 160)),),
         )
 
         # Case 3: async offload helpers yield to event loop while sanitizing 80 KB responses
@@ -1298,17 +1337,19 @@ class TestZTDSLiteLLMGuardrail(unittest.IsolatedAsyncioTestCase):
             await async_record_served_response_output(offload_logging_obj.model_call_details, offload_resp)
             resp_recorded: Final = offload_logging_obj.model_call_details.get(SERVED_OUTPUT_TEXTS_KEY)
             self.assertIsNotNone(resp_recorded)
-            assert resp_recorded is not None
-            self.assertNotIn("different@example.com", resp_recorded[0])
-            self.assertTrue(resp_recorded[0].endswith("[EMAIL_TOKEN_1001]"))
+            assert resp_recorded is not None and resp_recorded[0].content is not None
+            self.assertNotIn("different@example.com", resp_recorded[0].content)
+            self.assertTrue(resp_recorded[0].content.endswith("[EMAIL_TOKEN_1001]"))
 
             offload_logging_obj.model_call_details.pop(SERVED_OUTPUT_TEXTS_KEY, None)
-            await async_record_served_output_texts(offload_logging_obj.model_call_details, (payload_80kb,))
+            await async_record_served_output_texts(
+                offload_logging_obj.model_call_details, (ServedChoiceText(payload_80kb),)
+            )
             texts_recorded: Final = offload_logging_obj.model_call_details.get(SERVED_OUTPUT_TEXTS_KEY)
             self.assertIsNotNone(texts_recorded)
-            assert texts_recorded is not None
-            self.assertNotIn("different@example.com", texts_recorded[0])
-            self.assertTrue(texts_recorded[0].endswith("[EMAIL_TOKEN_1001]"))
+            assert texts_recorded is not None and texts_recorded[0].content is not None
+            self.assertNotIn("different@example.com", texts_recorded[0].content)
+            self.assertTrue(texts_recorded[0].content.endswith("[EMAIL_TOKEN_1001]"))
 
             sanitized_otel: Final = await async_sanitize_logged_output_str(offload_req, payload_80kb)
             self.assertIsNotNone(sanitized_otel)
@@ -1340,11 +1381,11 @@ class TestZTDSLiteLLMGuardrail(unittest.IsolatedAsyncioTestCase):
                 ((big_secret, "[API_SECRET_TOKEN_1]"),),
                 "sid-mem-ok",
             )
-            record_served_output_texts(short_logging_obj.model_call_details, ("OK",))
+            record_served_output_texts(short_logging_obj.model_call_details, (ServedChoiceText("OK"),))
             peak_ok: Final = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
-        self.assertEqual(short_logging_obj.model_call_details.get(SERVED_OUTPUT_TEXTS_KEY), ("OK",))
+        self.assertEqual(short_logging_obj.model_call_details.get(SERVED_OUTPUT_TEXTS_KEY), (ServedChoiceText("OK"),))
         self.assertLess(peak_ok, 64 * 1024, f"Short-response peak allocation grew to {peak_ok} bytes")
 
         # 2. 256 KiB secret embedded in ~300 KiB response still sanitizes accurately under 2 MiB
@@ -1366,12 +1407,12 @@ class TestZTDSLiteLLMGuardrail(unittest.IsolatedAsyncioTestCase):
                 ((big_secret, "[API_SECRET_TOKEN_1]"),),
                 "sid-mem-match",
             )
-            record_served_output_texts(match_logging_obj.model_call_details, (big_response,))
+            record_served_output_texts(match_logging_obj.model_call_details, (ServedChoiceText(big_response),))
             peak_big: Final = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
         big_recorded: Final = match_logging_obj.model_call_details.get(SERVED_OUTPUT_TEXTS_KEY)
-        self.assertEqual(big_recorded, ("Prefix [API_SECRET_TOKEN_1]" + (" filler" * 4000),))
+        self.assertEqual(big_recorded, (ServedChoiceText("Prefix [API_SECRET_TOKEN_1]" + (" filler" * 4000)),))
         self.assertLess(peak_big, 2 * 1024 * 1024, f"Long-key fallback peak allocation grew to {peak_big} bytes")
 
         # 3. Hybrid short-trie + long-key overlap preserves leftmost-longest semantics
@@ -1390,10 +1431,10 @@ class TestZTDSLiteLLMGuardrail(unittest.IsolatedAsyncioTestCase):
             (("QA", "[EMAIL_TOKEN_1]"), ("A" * 2000, "[API_SECRET_TOKEN_2]")),
             "sid-hybrid-overlap",
         )
-        record_served_output_texts(overlap_logging_obj.model_call_details, ("Q" + ("A" * 2001),))
+        record_served_output_texts(overlap_logging_obj.model_call_details, (ServedChoiceText("Q" + ("A" * 2001)),))
         self.assertEqual(
             overlap_logging_obj.model_call_details.get(SERVED_OUTPUT_TEXTS_KEY),
-            ("[EMAIL_TOKEN_1][API_SECRET_TOKEN_2]",),
+            (ServedChoiceText("[EMAIL_TOKEN_1][API_SECRET_TOKEN_2]"),),
         )
 
         # 4. Pattern byte budget > 2 MiB stays 0-alloc on short outputs and fails closed on large outputs
@@ -1413,18 +1454,18 @@ class TestZTDSLiteLLMGuardrail(unittest.IsolatedAsyncioTestCase):
             ((oversized_secret, "[API_SECRET_TOKEN_1]"),),
             "sid-budget-cap",
         )
-        record_served_output_texts(budget_logging_obj.model_call_details, ("OK",))
-        self.assertEqual(budget_logging_obj.model_call_details.get(SERVED_OUTPUT_TEXTS_KEY), ("OK",))
+        record_served_output_texts(budget_logging_obj.model_call_details, (ServedChoiceText("OK"),))
+        self.assertEqual(budget_logging_obj.model_call_details.get(SERVED_OUTPUT_TEXTS_KEY), (ServedChoiceText("OK"),))
         large_probe: Final = "Leak: " + oversized_secret
         tracemalloc.start()
         try:
-            record_served_output_texts(budget_logging_obj.model_call_details, (large_probe,))
+            record_served_output_texts(budget_logging_obj.model_call_details, (ServedChoiceText(large_probe),))
             peak_budget: Final = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
         self.assertEqual(
             budget_logging_obj.model_call_details.get(SERVED_OUTPUT_TEXTS_KEY),
-            ("[ZTDS_REDACTED_OUTPUT]",),
+            (ServedChoiceText("[ZTDS_REDACTED_OUTPUT]"),),
         )
         self.assertLess(peak_budget, 4 * 1024 * 1024, f"Budget guard peak allocation grew to {peak_budget} bytes")
 

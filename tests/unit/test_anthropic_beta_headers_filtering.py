@@ -536,6 +536,25 @@ class TestAnthropicBetaHeadersFiltering:
 
         assert filtered == ["inline-tools-2026-09-15"]
 
+    def test_mcp_client_2026_11_21_forwarded_to_anthropic(self) -> None:
+        filtered: Final = filter_and_transform_beta_headers(
+            beta_headers=["mcp-client-2026-11-21"],
+            provider="anthropic",
+        )
+
+        assert filtered == ["mcp-client-2026-11-21"]
+
+    @pytest.mark.parametrize("provider", ["bedrock_converse", "bedrock", "bedrock_mantle", "vertex_ai", "databricks"])
+    def test_mcp_client_2026_11_21_follows_the_earlier_mcp_client_beta_on_platforms_without_mcp(
+        self, provider: str
+    ) -> None:
+        filtered: Final = filter_and_transform_beta_headers(
+            beta_headers=["mcp-client-2025-11-20", "mcp-client-2026-11-21"],
+            provider=provider,
+        )
+
+        assert filtered == []
+
     @pytest.mark.parametrize("provider", ["anthropic", "azure_ai", "vertex_ai"])
     def test_task_budgets_and_computer_use_betas_reach_every_platform(self, provider: str) -> None:
         """Live probes on 2026-10-28 found all three platforms accept task-budgets-2026-03-13. On 2026-10-31 Vertex

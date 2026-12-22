@@ -228,6 +228,15 @@ const SettingsView = ({ values, roleOptions }: SettingsViewProps) => {
         {values.max_budget === "" ? notSet : values.max_budget}
       </ViewRow>
       <ViewRow label={t("users.defaultSettings.fields.resetBudget")}>{durationLabel}</ViewRow>
+      <ViewRow label={t("users.editView.fields.tpmLimit")}>
+        {values.tpm_limit === "" ? notSet : values.tpm_limit}
+      </ViewRow>
+      <ViewRow label={t("users.editView.fields.rpmLimit")}>
+        {values.rpm_limit === "" ? notSet : values.rpm_limit}
+      </ViewRow>
+      <ViewRow label={t("users.editView.fields.maxParallelRequests")}>
+        {values.max_parallel_requests === "" ? notSet : values.max_parallel_requests}
+      </ViewRow>
       <ViewRow label={t("users.defaultSettings.fields.models")}>
         {values.models.length === 0
           ? notSet
@@ -355,6 +364,33 @@ const SettingsForm = ({ initialValues, roleOptions, updateSettings, onCancel, on
               </SelectContent>
             </Select>
           )}
+        </FormField>
+
+        <FormField
+          control={form.control}
+          name="tpm_limit"
+          label={t("users.editView.fields.tpmLimit")}
+          description={t("users.defaultSettings.fields.tpmLimitDescription")}
+        >
+          {({ ref, ...field }) => <Input {...field} ref={ref} type="number" step={1} min={0} />}
+        </FormField>
+
+        <FormField
+          control={form.control}
+          name="rpm_limit"
+          label={t("users.editView.fields.rpmLimit")}
+          description={t("users.defaultSettings.fields.rpmLimitDescription")}
+        >
+          {({ ref, ...field }) => <Input {...field} ref={ref} type="number" step={1} min={0} />}
+        </FormField>
+
+        <FormField
+          control={form.control}
+          name="max_parallel_requests"
+          label={t("users.editView.fields.maxParallelRequests")}
+          description={t("users.defaultSettings.fields.maxParallelRequestsDescription")}
+        >
+          {({ ref, ...field }) => <Input {...field} ref={ref} type="number" step={1} min={0} />}
         </FormField>
 
         <FormField

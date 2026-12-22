@@ -497,6 +497,22 @@ func TestMCPServerSchemaWriteOnlyCredentialRules(t *testing.T) {
 			extra:   map[string]interface{}{"auth_type": "bearer"},
 			wantErr: false,
 		},
+		"aws secret access key without version": {
+			extra:   map[string]interface{}{"auth_type": "aws_sigv4", "aws_secret_access_key_wo": "aws-secret-fixture"},
+			wantErr: true,
+		},
+		"aws session token without version": {
+			extra:   map[string]interface{}{"auth_type": "aws_sigv4", "aws_session_token_wo": "aws-session-fixture"},
+			wantErr: true,
+		},
+		"aws secret access key with version": {
+			extra:   map[string]interface{}{"auth_type": "aws_sigv4", "aws_access_key_id": "aws-key-id-fixture", "aws_secret_access_key_wo": "aws-secret-fixture", "aws_secret_access_key_wo_version": 1},
+			wantErr: false,
+		},
+		"aws session token with version": {
+			extra:   map[string]interface{}{"auth_type": "aws_sigv4", "aws_session_token_wo": "aws-session-fixture", "aws_session_token_wo_version": 1},
+			wantErr: false,
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -673,6 +689,335 @@ func TestMCPServerReadProducesStablePlan(t *testing.T) {
 				gotLogoURL := mcpInfo[0].(map[string]interface{})["logo_url"]
 				if gotLogoURL != tc.wantMCPInfoLogoURL {
 					t.Fatalf("mcp_info logo_url = %v, want %s", gotLogoURL, tc.wantMCPInfoLogoURL)
+				}
+			}
+		})
+	}
+}
+
+func TestMCPServerAWSSigV4AndAllowedToolsCreateAndReadBack(t *testing.T) {
+	awsFields := map[string]string{
+		"aws_access_key_id": "aws-key-id-fixture",
+		"aws_region_name":   "us-east-1",
+		"aws_service_name":  "bedrock-agentcore",
+		"aws_role_name":     "arn:aws:iam::123456789012:role/agentcore",
+		"aws_session_name":  "litellm-session",
+	}
+	wantTools := []interface{}{"ws___WebSearch", "ws___Fetch"}
+
+	var created map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			if err := json.NewDecoder(r.Body).Decode(&created); err != nil {
+				t.Errorf("decode create payload: %v", err)
+			}
+		}
+		resp := map[string]interface{}{
+			"server_id":     "srv-aws-1",
+			"server_name":   "agentcore-gw",
+			"url":           "https://gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp",
+			"transport":     "http",
+			"spec_version":  "2024-11-05",
+			"auth_type":     "aws_sigv4",
+			"allowed_tools": []string{"ws___WebSearch", "ws___Fetch"},
+			"credentials": map[string]interface{}{
+				"aws_secret_access_key": "must-not-persist-secret",
+				"aws_session_token":     "must-not-persist-token",
+			},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	res := resourceLiteLLMMCPServer()
+	config := map[string]interface{}{
+		"server_name":                      "agentcore-gw",
+		"url":                              "https://gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp",
+		"transport":                        "http",
+		"auth_type":                        "aws_sigv4",
+		"allowed_tools":                    wantTools,
+		"aws_secret_access_key_wo_version": 1,
+		"aws_session_token_wo_version":     1,
+	}
+	for k, v := range awsFields {
+		config[k] = v
+	}
+
+	diff, err := res.Diff(context.Background(), nil, terraform.NewResourceConfigRaw(config), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diff.RawConfig = cty.ObjectVal(map[string]cty.Value{
+		"aws_secret_access_key_wo": cty.StringVal("aws-secret-fixture"),
+		"aws_session_token_wo":     cty.StringVal("aws-session-fixture"),
+	})
+	d, err := schema.InternalMap(res.Schema).Data(nil, diff)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	client := NewClient(srv.URL, "test-key", true)
+	if err := resourceLiteLLMMCPServerCreate(d, client); err != nil {
+		t.Fatalf("create failed: %v", err)
+	}
+	if !reflect.DeepEqual(created["allowed_tools"], wantTools) {
+		t.Fatalf("create allowed_tools = %v, want %v", created["allowed_tools"], wantTools)
+	}
+	creds, ok := created["credentials"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected credentials in create payload, got %v", created)
+	}
+	for k, v := range awsFields {
+		if creds[k] != v {
+			t.Errorf("credential %s = %v, want %v", k, creds[k], v)
+		}
+	}
+	if creds["aws_secret_access_key"] != "aws-secret-fixture" {
+		t.Errorf("aws_secret_access_key = %v, want aws-secret-fixture", creds["aws_secret_access_key"])
+	}
+	if creds["aws_session_token"] != "aws-session-fixture" {
+		t.Errorf("aws_session_token = %v, want aws-session-fixture", creds["aws_session_token"])
+	}
+
+	if err := resourceLiteLLMMCPServerRead(d, client); err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	if !reflect.DeepEqual(d.Get("allowed_tools"), wantTools) {
+		t.Fatalf("read-back allowed_tools = %v, want %v", d.Get("allowed_tools"), wantTools)
+	}
+
+	postReadDiff, err := res.Diff(context.Background(), d.State(), terraform.NewResourceConfigRaw(config), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if postReadDiff != nil && !postReadDiff.Empty() {
+		t.Fatalf("expected empty plan diff after read-back, got %v", postReadDiff.Attributes)
+	}
+
+	if err := updateSchemaFromResponse(d, &MCPServerResponse{
+		ServerID:    "srv-aws-1",
+		ServerName:  "agentcore-gw",
+		URL:         "https://gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp",
+		Transport:   "http",
+		SpecVersion: "2024-11-05",
+		AuthType:    "aws_sigv4",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	driftDiff, err := res.Diff(context.Background(), d.State(), terraform.NewResourceConfigRaw(config), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if driftDiff == nil || driftDiff.Empty() {
+		t.Fatal("expected plan diff when proxy clears allowed_tools out of band")
+	}
+
+	stateBytes, _ := json.Marshal(d.State().Attributes)
+	for _, secret := range []string{"aws-secret-fixture", "aws-session-fixture", "must-not-persist-secret", "must-not-persist-token"} {
+		if strings.Contains(string(stateBytes), secret) {
+			t.Fatalf("write-only AWS secret %q persisted in state: %s", secret, stateBytes)
+		}
+	}
+}
+
+func TestMCPServerAWSSigV4AndAllowedToolsUpdateSemantics(t *testing.T) {
+	cases := []string{
+		"unrelated_description",
+		"update_allowed_tools",
+		"omit_allowed_tools_preserves_remote",
+		"clear_allowed_tools",
+		"change_aws_region_name",
+		"clear_aws_role_name",
+		"rotate_aws_secret_access_key",
+		"clear_aws_wo_secrets",
+		"switch_to_aws_sigv4",
+		"switch_away_from_aws_sigv4",
+	}
+
+	for _, tc := range cases {
+		t.Run(tc, func(t *testing.T) {
+			res := resourceLiteLLMMCPServer()
+			priorConfig := map[string]interface{}{
+				"server_name":                      "agentcore-gw",
+				"url":                              "https://gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp",
+				"transport":                        "http",
+				"auth_type":                        "aws_sigv4",
+				"description":                      "initial",
+				"allowed_tools":                    []interface{}{"ws___WebSearch"},
+				"aws_access_key_id":                "aws-key-id-fixture",
+				"aws_region_name":                  "us-east-1",
+				"aws_service_name":                 "bedrock-agentcore",
+				"aws_role_name":                    "arn:aws:iam::123456789012:role/agentcore",
+				"aws_session_name":                 "litellm-session",
+				"aws_secret_access_key_wo_version": 1,
+				"aws_session_token_wo_version":     1,
+			}
+			if tc == "switch_to_aws_sigv4" {
+				priorConfig["auth_type"] = "none"
+			}
+			prior := schema.TestResourceDataRaw(t, res.Schema, priorConfig)
+			prior.SetId("srv-aws-1")
+
+			nextConfig := map[string]interface{}{}
+			for k, v := range priorConfig {
+				nextConfig[k] = v
+			}
+			secretVal := "aws-secret-fixture"
+			tokenVal := "aws-session-fixture"
+			switch tc {
+			case "unrelated_description":
+				nextConfig["description"] = "updated"
+			case "update_allowed_tools":
+				nextConfig["allowed_tools"] = []interface{}{"ws___WebSearch", "ws___Fetch"}
+			case "omit_allowed_tools_preserves_remote":
+				delete(nextConfig, "allowed_tools")
+				nextConfig["description"] = "upgrade-safe update"
+			case "clear_allowed_tools":
+				nextConfig["allowed_tools"] = []interface{}{}
+			case "change_aws_region_name":
+				nextConfig["aws_region_name"] = "us-west-2"
+			case "clear_aws_role_name":
+				delete(nextConfig, "aws_role_name")
+			case "rotate_aws_secret_access_key":
+				nextConfig["aws_secret_access_key_wo_version"] = 2
+				secretVal = "aws-secret-rotated-fixture"
+			case "clear_aws_wo_secrets":
+				delete(nextConfig, "aws_secret_access_key_wo_version")
+				delete(nextConfig, "aws_session_token_wo_version")
+				secretVal = ""
+				tokenVal = ""
+			case "switch_to_aws_sigv4":
+				nextConfig["auth_type"] = "aws_sigv4"
+			case "switch_away_from_aws_sigv4":
+				nextConfig["auth_type"] = "none"
+				delete(nextConfig, "aws_access_key_id")
+				delete(nextConfig, "aws_region_name")
+				delete(nextConfig, "aws_service_name")
+				delete(nextConfig, "aws_role_name")
+				delete(nextConfig, "aws_session_name")
+				delete(nextConfig, "aws_secret_access_key_wo_version")
+				delete(nextConfig, "aws_session_token_wo_version")
+				secretVal = ""
+				tokenVal = ""
+			}
+
+			diff, err := res.Diff(context.Background(), prior.State(), terraform.NewResourceConfigRaw(nextConfig), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rawConfig := map[string]cty.Value{}
+			if secretVal != "" {
+				rawConfig["aws_secret_access_key_wo"] = cty.StringVal(secretVal)
+			}
+			if tokenVal != "" {
+				rawConfig["aws_session_token_wo"] = cty.StringVal(tokenVal)
+			}
+			for field, value := range nextConfig {
+				if s, ok := value.(string); ok {
+					rawConfig[field] = cty.StringVal(s)
+				}
+			}
+			diff.RawConfig = cty.ObjectVal(rawConfig)
+
+			d, err := schema.InternalMap(res.Schema).Data(prior.State(), diff)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var updated map[string]interface{}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if err := json.NewDecoder(r.Body).Decode(&updated); err != nil {
+					t.Error(err)
+				}
+				resp := map[string]interface{}{
+					"server_id":   "srv-aws-1",
+					"server_name": "agentcore-gw",
+					"url":         "https://gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp",
+					"transport":   "http",
+					"auth_type":   nextConfig["auth_type"],
+				}
+				if tools, ok := updated["allowed_tools"]; ok {
+					resp["allowed_tools"] = tools
+				}
+				_ = json.NewEncoder(w).Encode(resp)
+			}))
+			defer srv.Close()
+
+			if err := resourceLiteLLMMCPServerUpdate(d, NewClient(srv.URL, "test-key", true)); err != nil {
+				t.Fatalf("update failed: %v", err)
+			}
+
+			creds, hasCreds := updated["credentials"].(map[string]interface{})
+			switch tc {
+			case "unrelated_description":
+				if _, present := updated["allowed_tools"]; present {
+					t.Errorf("unrelated update must omit allowed_tools, got %v", updated["allowed_tools"])
+				}
+				if hasCreds {
+					t.Errorf("unrelated update must omit credentials, got %v", creds)
+				}
+			case "update_allowed_tools":
+				want := []interface{}{"ws___WebSearch", "ws___Fetch"}
+				if !reflect.DeepEqual(updated["allowed_tools"], want) {
+					t.Errorf("allowed_tools = %v, want %v", updated["allowed_tools"], want)
+				}
+				if hasCreds {
+					t.Errorf("allowed_tools-only update must omit credentials, got %v", creds)
+				}
+			case "omit_allowed_tools_preserves_remote":
+				if _, present := updated["allowed_tools"]; present {
+					t.Errorf("omitting allowed_tools must preserve remote allowlist, got %v", updated["allowed_tools"])
+				}
+				if hasCreds {
+					t.Errorf("omitting allowed_tools must omit credentials, got %v", creds)
+				}
+			case "clear_allowed_tools":
+				gotTools, present := updated["allowed_tools"]
+				if !present {
+					t.Fatal("clearing allowed_tools with [] must send explicit empty list, not omit")
+				}
+				if list, ok := gotTools.([]interface{}); !ok || len(list) != 0 {
+					t.Errorf("clearing allowed_tools sent %v, want []", gotTools)
+				}
+			case "change_aws_region_name":
+				if !hasCreds || len(creds) != 1 || creds["aws_region_name"] != "us-west-2" {
+					t.Errorf("region update must send only aws_region_name, got %v", creds)
+				}
+			case "clear_aws_role_name":
+				if val, present := creds["aws_role_name"]; !present || val != nil {
+					t.Errorf("clearing aws_role_name must send explicit null, got %v", creds)
+				}
+				if len(creds) != 1 {
+					t.Errorf("clearing aws_role_name must not replay other credentials, got %v", creds)
+				}
+			case "rotate_aws_secret_access_key":
+				if !hasCreds || len(creds) != 1 || creds["aws_secret_access_key"] != "aws-secret-rotated-fixture" {
+					t.Errorf("secret rotation must send only aws_secret_access_key, got %v", creds)
+				}
+			case "clear_aws_wo_secrets":
+				for _, f := range []string{"aws_secret_access_key", "aws_session_token"} {
+					if val, present := creds[f]; !present || val != nil {
+						t.Errorf("clearing %s must send explicit null, got %v", f, creds)
+					}
+				}
+			case "switch_to_aws_sigv4":
+				for k, want := range map[string]string{
+					"aws_access_key_id":     "aws-key-id-fixture",
+					"aws_region_name":       "us-east-1",
+					"aws_service_name":      "bedrock-agentcore",
+					"aws_role_name":         "arn:aws:iam::123456789012:role/agentcore",
+					"aws_session_name":      "litellm-session",
+					"aws_secret_access_key": "aws-secret-fixture",
+					"aws_session_token":     "aws-session-fixture",
+				} {
+					if creds[k] != want {
+						t.Errorf("auth_type switch to aws_sigv4 lost %s: got %v want %v", k, creds[k], want)
+					}
+				}
+			case "switch_away_from_aws_sigv4":
+				if hasCreds {
+					t.Errorf("switching auth_type away from aws_sigv4 must not send stale aws nulls, got %v", creds)
 				}
 			}
 		})

@@ -139,9 +139,15 @@ class _GuardrailRowLike(Protocol):
     def __iter__(self) -> Iterator[tuple[str, object]]: ...
 
 
-def _guardrail_table(prisma_client: PrismaClient) -> "TableActions[prisma_models.LiteLLM_GuardrailsTable]":
+def _guardrail_table(
+    prisma_client: PrismaClient, *, use_writer: bool = False
+) -> "TableActions[prisma_models.LiteLLM_GuardrailsTable]":
     """Typed view of the guardrails table actions exposed by the Prisma repository."""
-    return GuardrailsRepository(prisma_client).table
+    return GuardrailsRepository(prisma_client, use_writer=use_writer).table
+
+
+class GuardrailChangedMeanwhileError(Exception):
+    """Someone else saved this guardrail after it was read, so writing the whole row would undo their change."""
 
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
@@ -287,6 +293,26 @@ def guardrail_from_db_row(row: Iterable[tuple[str, object]]) -> Guardrail:
     )
     stored: Final = _StoredGuardrail(decrypted, fields.get("activated_mounted_class"))
     return cast(Guardrail, stored)  # cast-ok: Prisma rows carry the Guardrail fields plus server-owned state
+
+
+def _team_guardrails_resolve_env_references() -> bool:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    return general_settings_view().get("team_guardrails_resolve_os_environ") is True
+
+
+def _team_scope(team_id: object) -> str | None:
+    if not team_id:
+        return None
+    from litellm.proxy.proxy_server import general_settings_view
+
+    applies_to_all_teams: Final = general_settings_view().get("team_guardrails_apply_to_all_teams") is True
+    return None if applies_to_all_teams else str(team_id)
+
+
+def _apply_team_origin(callback: CustomGuardrail, team_id: object) -> None:
+    callback.team_id = _team_scope(team_id)  # rebind-ok: records the team on the guardrail being loaded
+    callback.team_submitted = bool(team_id)  # rebind-ok: records the team on the guardrail being loaded
 
 
 async def _rotate_guardrail_row(
@@ -588,9 +614,13 @@ class GuardrailRegistry:
         *,
         activated_mounted_class: str | None = None,
         preserve_activation: bool = False,
+        expected_updated_at: object = None,
     ):
         """
         Update a guardrail in the database
+
+        With ``expected_updated_at``, only while the stored row is still the one that was read then. The answer
+        carries the ``updated_at`` saved here, so undoing this save never matches a later one.
         """
         activation: Final = activated_mounted_class or _activation(guardrail)
         try:
@@ -605,20 +635,26 @@ class GuardrailRegistry:
             guardrail_info: Final[str] = safe_dumps(guardrail.get("guardrail_info", {}))
 
             # Update in DB
-            updated_guardrail: Final[_GuardrailRowLike | None] = await _guardrail_table(prisma_client).update(
-                where={"guardrail_id": guardrail_id},
-                data={
-                    "guardrail_name": guardrail_name,
-                    **({} if preserve_activation else {"activated_mounted_class": activation}),
-                    "litellm_params": litellm_params,
-                    "guardrail_info": guardrail_info,
-                    "updated_at": datetime.now(timezone.utc),
-                },
-            )
+            data: Final[Mapping[str, object]] = {
+                "guardrail_name": guardrail_name,
+                **({} if preserve_activation else {"activated_mounted_class": activation}),
+                "litellm_params": litellm_params,
+                "guardrail_info": guardrail_info,
+                "updated_at": datetime.now(timezone.utc),
+            }
+            where: Final = {
+                "guardrail_id": guardrail_id,
+                **({"updated_at": expected_updated_at} if expected_updated_at is not None else {}),
+            }
+            table: Final = _guardrail_table(prisma_client, use_writer=expected_updated_at is not None)
+            updated_guardrail: Final = await table.update(where=where, data=data)
             if updated_guardrail is None:
+                if expected_updated_at is not None:
+                    raise GuardrailChangedMeanwhileError
                 raise ValueError(f"Guardrail not found, passed guardrail_id={guardrail_id}")
-
             return guardrail_from_db_row(updated_guardrail)
+        except GuardrailChangedMeanwhileError:
+            raise
         except Exception as e:
             raise Exception(f"Error updating guardrail in DB: {e}")
 
@@ -644,12 +680,16 @@ class GuardrailRegistry:
         except Exception as e:
             raise Exception(f"Error getting guardrails from DB: {e}")
 
-    async def get_guardrail_by_id_from_db(self, guardrail_id: str, prisma_client: PrismaClient) -> Guardrail | None:
+    async def get_guardrail_by_id_from_db(
+        self, guardrail_id: str, prisma_client: PrismaClient, *, use_writer: bool = False
+    ) -> Guardrail | None:
         """
         Get a guardrail by its ID from the database
         """
         try:
-            guardrail: Final = await _guardrail_table(prisma_client).find_unique(where={"guardrail_id": guardrail_id})
+            guardrail: Final = await _guardrail_table(prisma_client, use_writer=use_writer).find_unique(
+                where={"guardrail_id": guardrail_id}
+            )
 
             if not guardrail:
                 return None
@@ -961,7 +1001,8 @@ class InMemoryGuardrailHandler:
             self._sources[guardrail_id] = source
             return self.IN_MEMORY_GUARDRAILS[guardrail_id]
 
-        litellm_params: Final = self._runtime_params(guardrail, reject_invalid_logging_only_scope)
+        team_id: Final = guardrail.get("team_id") if source == "db" else None
+        litellm_params: Final = self._runtime_params(guardrail, reject_invalid_logging_only_scope, team_id=team_id)
         guardrail_type: Final = litellm_params.guardrail
 
         if guardrail_type is None:
@@ -977,6 +1018,7 @@ class InMemoryGuardrailHandler:
         )
         try:
             for custom_guardrail_callback in created_callbacks:
+                _apply_team_origin(custom_guardrail_callback, team_id)
                 _configure_callback_scoping(
                     custom_guardrail_callback,
                     guardrail["guardrail_name"],
@@ -991,7 +1033,9 @@ class InMemoryGuardrailHandler:
         return self._store_guardrail(guardrail_id, guardrail, litellm_params, created_callbacks, source)
 
     @staticmethod
-    def _runtime_params(guardrail: Guardrail, reject_invalid_logging_only_scope: bool) -> LitellmParams:
+    def _runtime_params(
+        guardrail: Guardrail, reject_invalid_logging_only_scope: bool, *, team_id: object
+    ) -> LitellmParams:
         litellm_params_data: Final = guardrail["litellm_params"]
         verbose_proxy_logger.debug("litellm_params= %s", litellm_params_data)
 
@@ -1013,8 +1057,9 @@ class InMemoryGuardrailHandler:
             )
             litellm_params.category_thresholds = lakera_category_thresholds
 
-        litellm_params.api_key = resolve_secret_reference(litellm_params.api_key)
-        litellm_params.api_base = resolve_secret_reference(litellm_params.api_base)
+        if not team_id or _team_guardrails_resolve_env_references():
+            litellm_params.api_key = resolve_secret_reference(litellm_params.api_key)
+            litellm_params.api_base = resolve_secret_reference(litellm_params.api_base)
 
         return litellm_params
 
@@ -1031,6 +1076,7 @@ class InMemoryGuardrailHandler:
             guardrail_name=guardrail["guardrail_name"],
             litellm_params=litellm_params,
             guardrail_info=guardrail.get("guardrail_info"),
+            team_id=guardrail.get("team_id") if source == "db" else None,
         )
 
         # store references to the guardrail in memory
@@ -1095,7 +1141,7 @@ class InMemoryGuardrailHandler:
         if class_name is None:
             return None
         try:
-            params: Final = self._runtime_params(deepcopy(guardrail), True)
+            params: Final = self._runtime_params(deepcopy(guardrail), True, team_id=guardrail.get("team_id"))
             previous: Final = (
                 self.guardrail_id_to_custom_guardrail.get(guardrail_id) if guardrail_id is not None else None
             )
@@ -1328,6 +1374,8 @@ class InMemoryGuardrailHandler:
     def _normalize_litellm_params_for_comparison(
         params: LitellmParams | Mapping[str, object] | None,
         guardrail_name: str,
+        *,
+        resolve_references: bool = True,
     ) -> Mapping[str, object] | None:
         """
         Render litellm_params to a canonical dict so an in-memory LitellmParams and
@@ -1344,9 +1392,10 @@ class InMemoryGuardrailHandler:
             return params.model_dump()
         if isinstance(params, dict):
             try:
-                return _with_resolved_secret_references(
-                    parse_tolerant_litellm_params(with_tolerated_stream_scope(params), guardrail_name).model_dump()
-                )
+                parsed: Final = parse_tolerant_litellm_params(
+                    with_tolerated_stream_scope(params), guardrail_name
+                ).model_dump()
+                return _with_resolved_secret_references(parsed) if resolve_references else parsed
             except ValidationError as e:
                 verbose_proxy_logger.warning(
                     "Could not normalize guardrail litellm_params for comparison; treating the guardrail as changed. Error: %s",
@@ -1373,7 +1422,9 @@ class InMemoryGuardrailHandler:
             existing.get("litellm_params"), existing.get("guardrail_name", "Unknown")
         )
         new_dict: Final = self._normalize_litellm_params_for_comparison(
-            new_guardrail.get("litellm_params"), new_guardrail.get("guardrail_name", "Unknown")
+            new_guardrail.get("litellm_params"),
+            new_guardrail.get("guardrail_name", "Unknown"),
+            resolve_references=not new_guardrail.get("team_id") or _team_guardrails_resolve_env_references(),
         )
 
         # Compare and identify specific differences
@@ -1474,7 +1525,7 @@ class InMemoryGuardrailHandler:
         ):
             return existing
         return Guardrail(
-            **{
+            **{  # pyright: ignore[reportArgumentType]  # row values arrive untyped from the database
                 **guardrail,
                 "litellm_params": {
                     key: loaded_params.get(key) if contains_encrypted_marker(value) else value
@@ -1526,6 +1577,8 @@ class InMemoryGuardrailHandler:
         # source marker reflects that even if it was previously set differently
         # (e.g. a config entry whose UUID later collided with a DB row).
         self._sources[guardrail_id] = "db"
+        for tracked_callback in self._tracked_callbacks(guardrail_id):
+            _apply_team_origin(tracked_callback, synced.get("team_id"))
         return self.IN_MEMORY_GUARDRAILS.get(guardrail_id)
 
 

@@ -10,6 +10,7 @@ from pydantic import Field
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm.types.llms.base import LiteLLMBaseModel
+from litellm.types.proxy import model_deprecation as _model_deprecation
 from litellm.types.utils import LiteLLMPydanticObjectBase
 
 DEFAULT_DIGEST_INTERVAL: Final = 86400  # 24 hours in seconds
@@ -78,6 +79,11 @@ class SlackAlertingArgs(LiteLLMPydanticObjectBase):
         default=SlackAlertingArgsEnum.region_outage_alert_ttl.value,
         description="Cache ttl for provider-region based outage alerts. Alert sent if 2+ models in same region report errors. Sets time-window for errors. Default is 1 minute. Value is in seconds.",
     )  # 1 minute ttl
+    model_deprecation_alert_ttl: int = Field(
+        default=_model_deprecation.DEFAULT_DEPRECATION_CHECK_INTERVAL_SECONDS,
+        gt=0,
+        description="How long to wait before repeating the model deprecation alert. Default is 24 hours. Value is in seconds.",
+    )
     minor_outage_alert_threshold: int = Field(
         default=SlackAlertingArgsEnum.minor_outage_alert_threshold.value,
         description="The number of errors that count as a model/region minor outage. ('400' error code is not counted).",
@@ -189,6 +195,8 @@ class AlertType(str, Enum):
     new_model_added = "new_model_added"
     model_deprecation_warnings = "model_deprecation_warnings"
     performance_alerts = "performance_alerts"
+    service_alerts = "service_alerts"
+    spend_alerts = "spend_alerts"
 
     # Outage alerts
     outage_alerts = "outage_alerts"

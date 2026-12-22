@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderWithProviders, screen, waitFor } from "../../../../tests/test-utils";
 import { BlogDropdown } from "./BlogDropdown";
 
-let mockDisableBlogPosts = false;
+let mockBlogPostsHidden = false;
 let mockRefetch = vi.fn();
 let mockUseBlogPostsResult: {
   data: { posts: { title: string; date: string; description: string; url: string }[] } | null | undefined;
@@ -17,8 +17,8 @@ let mockUseBlogPostsResult: {
   refetch: mockRefetch,
 };
 
-vi.mock("@/app/(dashboard)/hooks/useDisableBlogPosts", () => ({
-  useDisableBlogPosts: () => mockDisableBlogPosts,
+vi.mock("@/app/(dashboard)/hooks/blogPosts/useBlogPostsHidden", () => ({
+  useBlogPostsHidden: () => mockBlogPostsHidden,
 }));
 
 vi.mock("@/app/(dashboard)/hooks/blogPosts/useBlogPosts", () => ({
@@ -42,7 +42,7 @@ async function openDropdown() {
 describe("BlogDropdown", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockDisableBlogPosts = false;
+    mockBlogPostsHidden = false;
     mockRefetch = vi.fn();
     mockUseBlogPostsResult = {
       data: undefined,
@@ -52,9 +52,9 @@ describe("BlogDropdown", () => {
     };
   });
 
-  describe("when blog posts are disabled", () => {
+  describe("when blog posts are hidden", () => {
     it("should render nothing", () => {
-      mockDisableBlogPosts = true;
+      mockBlogPostsHidden = true;
       const { container } = renderWithProviders(<BlogDropdown />);
       expect(container).toBeEmptyDOMElement();
     });

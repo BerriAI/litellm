@@ -13,8 +13,9 @@ use crate::RowConfig;
 use crate::consts::{
     BEDROCK_GUARDRAIL_TRACE_FIELDS, CLASSIFIER_AUDIT_FIELDS, MATCHED_TEXT_KEYS,
     MESSAGE_REDACTION_ENABLE_HEADERS, NESTED_REQUEST_FIELDS, NUMERIC_COMPRESSION_STAT_KEYS,
-    PROMPT_CARRYING_GUARDRAIL_FIELDS, REDACTED_REQUEST_FIELDS, VERTEX_AI_PROVIDER_METADATA_FIELDS,
-    WEB_ACTION_LIST_FIELDS, WEB_ACTION_TEXT_FIELDS,
+    PROMPT_CARRYING_GUARDRAIL_FIELDS, REDACTED_REQUEST_FIELDS, REDACTED_RERANK_REQUEST_FIELDS,
+    RERANK_CALL_TYPES, VERTEX_AI_PROVIDER_METADATA_FIELDS, WEB_ACTION_LIST_FIELDS,
+    WEB_ACTION_TEXT_FIELDS,
 };
 use crate::input::{RequestMetadata, RowInput};
 use crate::privacy::json_serializable;
@@ -351,25 +352,36 @@ fn redacted_model_response(response: &Value) -> Value {
     without_bedrock_matched_text(&without_vertex_metadata(&with_choices))
 }
 
-/// `_request_field_redactions(params)`.
-fn request_field_redactions(params: &Value) -> Vec<(&'static str, Value)> {
+fn is_rerank(call_type: &Value) -> bool {
+    matches!(call_type, Value::Str(kind) if RERANK_CALL_TYPES.contains(&kind.as_str()))
+}
+
+/// `_request_field_redactions(params, call_type)`.
+fn request_field_redactions(params: &Value, call_type: &Value) -> Vec<(&'static str, Value)> {
+    let rerank_fields: &[&'static str] = if is_rerank(call_type) {
+        &REDACTED_RERANK_REQUEST_FIELDS
+    } else {
+        &[]
+    };
     let mut redactions: Vec<(&'static str, Value)> = REDACTED_REQUEST_FIELDS
-        .into_iter()
+        .iter()
+        .chain(rerank_fields)
+        .copied()
         .filter(|field| is_set(params, field))
         .map(|field| (field, redaction_marker()))
         .collect();
     for field in NESTED_REQUEST_FIELDS {
         if let nested @ Value::Dict(_) = get_or_none(params, field) {
-            redactions.push((field, with_redacted_request_fields(nested)));
+            redactions.push((field, with_redacted_request_fields(nested, call_type)));
         }
     }
     redactions
 }
 
-/// `_with_redacted_request_fields(params)`.
-fn with_redacted_request_fields(params: &Value) -> Value {
+/// `_with_redacted_request_fields(params, call_type)`.
+fn with_redacted_request_fields(params: &Value, call_type: &Value) -> Value {
     edit_dict(params, |source, copy| {
-        for (field, value) in request_field_redactions(source) {
+        for (field, value) in request_field_redactions(source, call_type) {
             copy.set(field, value);
         }
     })
@@ -456,7 +468,7 @@ fn redacted_responses_api_response(response: &Value) -> Value {
             copy.set("output", map_list(output, redacted_output_item));
         }
     });
-    with_redacted_request_fields(&with_output)
+    with_redacted_request_fields(&with_output, &Value::None)
 }
 
 /// `perform_redaction({}, _convert_to_json_serializable_dict(result))`: the response the row
@@ -545,7 +557,10 @@ fn redacted_standard_logging_object(payload: &Value) -> Value {
             );
         }
         if let parameters @ Value::Dict(_) = get_or_none(source, "model_parameters") {
-            copy.set("model_parameters", with_redacted_request_fields(parameters));
+            copy.set(
+                "model_parameters",
+                with_redacted_request_fields(parameters, get_or_none(source, "call_type")),
+            );
         }
         let response = get_or_none(source, "response");
         let stored = match response {
@@ -597,20 +612,23 @@ fn with_hidden_provider_fields_redacted(params: &Value) -> Value {
 
 /// `redacted_litellm_params(params)`: request fields redacted, and the nested proxy request's
 /// body redacted like the top-level request.
-fn redacted_litellm_params(params: &Value) -> Value {
-    edit_dict(&with_redacted_request_fields(params), |_, copy| {
-        if let request @ Value::Dict(_) = get_or_none(params, "proxy_server_request") {
-            let stored = match get_or_none(request, "body") {
-                body @ Value::Dict(_) => {
-                    edit_dict(&without_classifier_audit(request), |_, request| {
-                        request.set("body", redacted_request(body));
-                    })
-                }
-                _ => without_classifier_audit(request),
-            };
-            copy.set("proxy_server_request", stored);
-        }
-    })
+fn redacted_litellm_params(params: &Value, call_type: &Value) -> Value {
+    edit_dict(
+        &with_redacted_request_fields(params, call_type),
+        |_, copy| {
+            if let request @ Value::Dict(_) = get_or_none(params, "proxy_server_request") {
+                let stored = match get_or_none(request, "body") {
+                    body @ Value::Dict(_) => {
+                        edit_dict(&without_classifier_audit(request), |_, request| {
+                            request.set("body", redacted_request(body, call_type));
+                        })
+                    }
+                    _ => without_classifier_audit(request),
+                };
+                copy.set("proxy_server_request", stored);
+            }
+        },
+    )
 }
 
 /// `redact_vertex_ai_metadata_from_litellm_params(details)`.
@@ -637,24 +655,32 @@ fn without_vertex_metadata_in_params(params: &Value) -> Value {
     })
 }
 
-/// `perform_redaction(details, result=None)` over a request body treated as the call details.
-fn redacted_request(details: &Value) -> Value {
+/// `perform_redaction(details, result=None, call_type=call_type)` over a request body treated as
+/// the call details.
+fn redacted_request(details: &Value, call_type: &Value) -> Value {
+    let call_type = match call_type {
+        Value::None => get_or_none(details, "call_type"),
+        named => named,
+    };
     edit_dict(details, |source, copy| {
         if let params @ Value::Dict(_) = get_or_none(source, "litellm_params") {
             copy.set(
                 "litellm_params",
-                redacted_litellm_params(&with_hidden_provider_fields_redacted(params)),
+                redacted_litellm_params(&with_hidden_provider_fields_redacted(params), call_type),
             );
         }
         copy.set("messages", redacted_messages());
         copy.set("prompt", text(""));
         copy.set("input", text(""));
         let current = copy.clone().into_value();
-        let mut updates = request_field_redactions(&current);
+        let mut updates = request_field_redactions(&current, call_type);
         if let optional @ Value::Dict(items) = get_or_none(&current, "optional_params")
             && !items.is_empty()
         {
-            updates.push(("optional_params", with_redacted_request_fields(optional)));
+            updates.push((
+                "optional_params",
+                with_redacted_request_fields(optional, call_type),
+            ));
         }
         for (field, value) in updates {
             copy.set(field, value);
@@ -679,13 +705,16 @@ fn redacted_request(details: &Value) -> Value {
 /// `_redacted_when_message_logging_is_off(body, ...)` once redaction is on: the body without its
 /// classifier audit fields, converted as `_convert_to_json_serializable_dict` converts it, then
 /// redacted as `perform_redaction` redacts the call details.
-pub(crate) fn redacted_request_body(body: &Value) -> Value {
-    redacted_request(&json_serializable(&without_classifier_audit(body)))
+pub(crate) fn redacted_request_body(body: &Value, call_type: &Value) -> Value {
+    redacted_request(
+        &json_serializable(&without_classifier_audit(body)),
+        call_type,
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use litellm_python_compat::json;
+    use litellm_python_compat::{Value, json};
     use rstest::rstest;
 
     use super::{redacted_request_body, redacted_response};
@@ -731,8 +760,34 @@ mod tests {
             r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"instructions":"x","classifier_input":{},"served_output_texts":["a"]}"#,
         );
         assert_eq!(
-            json::dumps_compact(&redacted_request_body(&body)).unwrap(),
+            json::dumps_compact(&redacted_request_body(&body, &Value::None)).unwrap(),
             r#"{"model":"m","messages":[{"role":"user","content":"redacted-by-litellm"}],"instructions":"redacted-by-litellm","prompt":"","input":""}"#
+        );
+    }
+
+    #[rstest]
+    #[case::rerank_call(
+        "arerank",
+        r#"{"model":"m","query":"q","documents":["d",{"text":"d"}],"instruction":"i","top_n":3,"extra_body":{"texts":["d"],"k":1}}"#,
+        r#"{"model":"m","query":"redacted-by-litellm","documents":"redacted-by-litellm","instruction":"redacted-by-litellm","top_n":3,"extra_body":{"texts":"redacted-by-litellm","k":1},"messages":[{"role":"user","content":"redacted-by-litellm"}],"prompt":"","input":""}"#
+    )]
+    #[case::search_call(
+        "asearch",
+        r#"{"model":"m","query":"q","documents":["d"],"instruction":"i","extra_body":{"query":"q"}}"#,
+        r#"{"model":"m","query":"q","documents":["d"],"instruction":"i","extra_body":{"query":"q"},"messages":[{"role":"user","content":"redacted-by-litellm"}],"prompt":"","input":""}"#
+    )]
+    fn query_and_documents_are_redacted_only_on_rerank_calls(
+        #[case] call_type: &str,
+        #[case] body: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(
+            json::dumps_compact(&redacted_request_body(
+                &parsed(body),
+                &Value::Str(call_type.to_owned())
+            ))
+            .unwrap(),
+            expected
         );
     }
 
@@ -743,7 +798,7 @@ mod tests {
             r#"{"model":"m","images":["data:x"],"standard_logging_object":{"messages":[{"role":"user","content":"hi"}],"guardrail_information":[{"guardrail_name":"g","guardrail_request":{"text":"hi"},"guardrail_response":{"tokens_before":10,"tokens_after":4,"flag":true,"note":"x"},"match_details":null,"classification":"c"},{"guardrail_response":"blocked"},"raw"],"model_parameters":{"images":["data:y"],"temperature":1}}}"#,
         );
         assert_eq!(
-            json::dumps_compact(&redacted_request_body(&body)).unwrap(),
+            json::dumps_compact(&redacted_request_body(&body, &Value::None)).unwrap(),
             r#"{"model":"m","images":"redacted-by-litellm","standard_logging_object":{"messages":[{"role":"user","content":"redacted-by-litellm"}],"guardrail_information":[{"guardrail_name":"g","guardrail_request":"redacted-by-litellm","guardrail_response":{"tokens_before":10,"tokens_after":4},"match_details":null,"classification":"redacted-by-litellm"},{"guardrail_response":"redacted-by-litellm"},"raw"],"model_parameters":{"images":"redacted-by-litellm","temperature":1}},"messages":[{"role":"user","content":"redacted-by-litellm"}],"prompt":"","input":""}"#
         );
     }
@@ -758,9 +813,10 @@ mod tests {
         let deep = nested(21, "1");
         let cut = nested(19, r#""<max_depth_exceeded>""#);
         assert_eq!(
-            json::dumps_compact(&redacted_request_body(&parsed(&format!(
-                r#"{{"model":"m","deep":{deep}}}"#
-            ))))
+            json::dumps_compact(&redacted_request_body(
+                &parsed(&format!(r#"{{"model":"m","deep":{deep}}}"#)),
+                &Value::None
+            ))
             .unwrap(),
             format!(
                 r#"{{"model":"m","deep":{cut},"messages":[{{"role":"user","content":"redacted-by-litellm"}}],"prompt":"","input":""}}"#
