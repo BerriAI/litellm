@@ -3,7 +3,7 @@ from functools import cache, lru_cache
 from types import MappingProxyType
 from typing import Final, Protocol, cast
 
-from pydantic import BaseModel, ConfigDict, create_model
+from pydantic import BaseModel, ConfigDict, TypeAdapter, create_model
 
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
 from litellm.types.llms.base import HiddenParams
@@ -126,6 +126,31 @@ def _as_hidden_params_mapping(hidden_params: object | None) -> MutableMapping[st
 def get_hidden_params(obj: object) -> MutableMapping[str, object] | None:
     hidden_params: Final[object | None] = _get_hidden_params_storage(obj)
     return _as_hidden_params_mapping(hidden_params)
+
+
+_PROVIDER_HEADERS: Final = TypeAdapter(Mapping[str, object])
+_FIREWORKS_ROUTER_HEADER_PREFIX: Final = "llm_provider-x-firerouter-"
+
+
+def fireworks_provider_headers(obj: object) -> Mapping[str, object]:
+    """The FireRouter response headers a translated route keeps from the response it was translated from."""
+    headers: Final = (get_hidden_params(obj) or {}).get("additional_headers")
+    if not isinstance(headers, Mapping):
+        return {}
+    return {
+        name: value
+        for name, value in _PROVIDER_HEADERS.validate_python(headers).items()
+        if name.startswith(_FIREWORKS_ROUTER_HEADER_PREFIX)
+    }
+
+
+def fireworks_provider_headers_hidden_params(obj: object) -> Mapping[str, object]:
+    headers: Final = fireworks_provider_headers(obj)
+    return {"additional_headers": headers} if headers else {}
+
+
+class PricedAtStreamEnd:
+    """A translated stream whose cost and callback time are only known once it has been read."""
 
 
 def recorded_model_prefix(obj: object) -> str | None:

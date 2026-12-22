@@ -42,7 +42,7 @@ from ..common_utils import (
     get_copilot_default_headers,
     pin_session_authorization,
 )
-from ..per_user_auth import require_github_copilot_user_session
+from ..per_user_auth import github_copilot_user_session_from, require_github_copilot_user_session
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
@@ -262,6 +262,22 @@ class GithubCopilotResponsesAPIConfig(OpenAIResponsesAPIConfig):
                 llm_provider="github_copilot",
                 message=str(e),
             )
+
+    def pin_provider_owned_headers(
+        self,
+        headers: dict[str, object],  # mutable-ok: legacy HTTP handler methods require a dict of headers
+        litellm_params: GenericLiteLLMParams | None,
+    ) -> dict[str, object]:  # mutable-ok: legacy HTTP handler methods require a dict of headers
+        user_session: Final = github_copilot_user_session_from(litellm_params)
+        if user_session is None:
+            return headers
+        session_headers: Final[dict[str, str]] = {}  # mutable-ok: pin_session_authorization fills it in place
+        pin_session_authorization(session_headers, user_session.token, user_session.integration_id)
+        session_header_names: Final = {name.lower() for name in session_headers}
+        return {
+            **{name: value for name, value in headers.items() if name.lower() not in session_header_names},
+            **session_headers,
+        }
 
     def get_complete_url(
         self,

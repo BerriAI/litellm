@@ -845,7 +845,14 @@ class AnthropicOutputTokensDetails(LiteLLMBaseModel):
 
 
 AnthropicFinishReason = Literal[
-    "end_turn", "max_tokens", "stop_sequence", "tool_use", "refusal", "pause_turn", "compaction"
+    "end_turn",
+    "max_tokens",
+    "stop_sequence",
+    "tool_use",
+    "refusal",
+    "pause_turn",
+    "compaction",
+    "schema_enforcement_failed",
 ]
 
 
@@ -912,7 +919,9 @@ class AnthropicThinkingParam(TypedDict, total=False):
     block_binding: ReadOnly[AnthropicThinkingBlockBinding]
 
 
-LEGACY_THINKING_DISPLAY_UPDATES_PROVIDERS: Final = frozenset(("anthropic", "azure_ai", "vertex_ai"))
+FIRST_PARTY_ANTHROPIC_API_PROVIDERS: Final = frozenset({"anthropic", "anthropic_google_cloud"})
+
+LEGACY_THINKING_DISPLAY_UPDATES_PROVIDERS: Final = FIRST_PARTY_ANTHROPIC_API_PROVIDERS | {"azure_ai", "vertex_ai"}
 
 
 class ANTHROPIC_HOSTED_TOOLS(str, Enum):

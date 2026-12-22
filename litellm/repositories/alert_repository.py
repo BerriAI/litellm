@@ -17,6 +17,7 @@ from typing_extensions import LiteralString
 from litellm._logging import verbose_proxy_logger
 from litellm.models.alert import (
     METRIC_ALERT_TYPES,
+    SUMMARY_ALERT_TYPES,
     Alert,
     AlertBulkUpdate,
     AlertDetection,
@@ -27,6 +28,7 @@ from litellm.models.alert import (
     AlertResourceType,
     AlertStatus,
     AlertSummary,
+    AlertSummaryGroup,
     AlertView,
 )
 from litellm.repositories.prisma_protocols import PrismaRecord, TableActions
@@ -193,15 +195,17 @@ class AlertRepository:
             )
         return _RECIPIENTS.validate_python(rows)
 
-    async def summaries(self, after: int, through: int) -> tuple[AlertSummary, ...]:
+    async def summaries(self, after: int, through: int, group: AlertSummaryGroup = "all") -> tuple[AlertSummary, ...]:
         async with self._database.tx(timeout=timedelta(seconds=5)) as transaction:
             await transaction.query_raw("SELECT set_config('statement_timeout', '2s', true)")
             rows: Final = await transaction.query_raw(
                 """SELECT a.id::text, a.type, a.resource_type, a.created_at AT TIME ZONE 'UTC' AS created_at,
-                    LEFT(COALESCE(k.key_alias, t.team_alias, u.user_alias,
+                    LEFT(COALESCE(k.key_alias, t.team_alias, u.user_alias, a.evidence->>'provider_model',
                         CASE WHEN a.resource_type = 'model' THEN a.resource_id ELSE a.resource_type END), 120) AS resource_name,
-                    jsonb_build_object('value', a.evidence->'value', 'baseline', a.evidence->'baseline',
-                        'unit', a.evidence->'unit', 'sample_size', a.evidence->'sample_size') AS evidence
+                    CASE WHEN a.type = 'prompt_cache' THEN NULL ELSE jsonb_build_object(
+                        'value', a.evidence->'value', 'baseline', a.evidence->'baseline',
+                        'unit', a.evidence->'unit', 'sample_size', a.evidence->'sample_size') END AS evidence,
+                    (a.evidence->>'consecutive_misses')::bigint AS misses
                 FROM "LiteLLM_Alert" a
                 LEFT JOIN "LiteLLM_VerificationToken" k ON a.resource_type = 'key' AND k.token = a.resource_id
                 LEFT JOIN "LiteLLM_TeamTable" t ON a.resource_type = 'team' AND t.team_id = a.resource_id
@@ -210,7 +214,7 @@ class AlertRepository:
                 ORDER BY a.id DESC LIMIT 5""",
                 after,
                 through,
-                list(METRIC_ALERT_TYPES),
+                list(SUMMARY_ALERT_TYPES[group]),
             )
         return _SUMMARIES.validate_python(rows)
 

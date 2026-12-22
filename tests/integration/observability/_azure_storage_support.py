@@ -89,8 +89,9 @@ def _download_reply(request: Request, content: bytes, stamp: Mapping[str, str]) 
 class RecordingDataLakeSink:
     """Speaks enough of the Azure Data Lake Gen2 REST surface for the SDK's account-key upload: filesystem
     HEAD/PUT, blob HEAD for `exists`, PUT ?resource=directory|file, PATCH ?action=append|flush. Flushed
-    files are kept by path and can be failed, delayed or served slowly for the chaos cells. With a
-    `bearer_token` it takes the Entra ID REST requests signed with that token instead of SharedKey."""
+    files are kept by path and can be failed, delayed or served slowly for the chaos cells, and an append can be
+    held until `appends_released` is set. With a `bearer_token` it takes the Entra ID REST requests signed with that
+    token instead of SharedKey."""
 
     fail_status: int = 0
     delay_seconds: float = 0.0
@@ -105,6 +106,8 @@ class RecordingDataLakeSink:
         default_factory=list
     )  # mutable-ok: targets whose SharedKey signature did not verify
     downloads: list[str] = field(default_factory=list)  # mutable-ok: file paths a reader asked for, hit or miss
+    appends_released: threading.Event | None = None
+    held: list[str] = field(default_factory=list)  # mutable-ok: file paths whose append waits for appends_released
     in_flight: int = 0
     peak: int = 0
     attempt_count: int = 0
@@ -134,6 +137,11 @@ class RecordingDataLakeSink:
         try:
             if self.delay_seconds:
                 time.sleep(self.delay_seconds)
+            released: Final = self.appends_released
+            if released is not None and request.method == "PATCH" and query.get("action") == "append":
+                with self.lock:
+                    self.held.append(path)
+                released.wait(timeout=90)
             with self.lock:
                 return self._apply(request, path, query)
         finally:
@@ -193,6 +201,10 @@ class RecordingDataLakeSink:
     def downloaded(self) -> tuple[str, ...]:
         with self.lock:
             return tuple(self.downloads)
+
+    def held_appends(self) -> tuple[str, ...]:
+        with self.lock:
+            return tuple(self.held)
 
     def duplicated(self) -> tuple[str, ...]:
         with self.lock:

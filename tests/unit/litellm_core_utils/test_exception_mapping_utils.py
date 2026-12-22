@@ -1863,6 +1863,7 @@ PROVIDERS_WITH_A_HANDLER = (
 
 PROVIDER_ALIASES_WITH_A_HANDLER = (
     "aleph_alpha",
+    "anthropic_google_cloud",
     "anthropic_text",
     "azure_text",
     "bedrock_mantle",

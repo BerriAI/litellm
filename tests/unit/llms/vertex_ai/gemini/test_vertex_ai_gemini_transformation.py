@@ -438,6 +438,53 @@ def test_video_url_content_layers_reach_gemini(url: str, media: dict[str, str]) 
     ]
 
 
+_YOUTUBE_URL: Final = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+
+
+@pytest.mark.parametrize("provider", ["gemini", "vertex_ai"])
+@pytest.mark.parametrize(
+    "content",
+    [
+        {"type": "video_url", "video_url": {"url": _YOUTUBE_URL, "processing": "agentic"}},
+        {"type": "video_url", "video_url": _YOUTUBE_URL, "processing": "AGENTIC"},
+        {"type": "file", "file": {"file_id": _YOUTUBE_URL, "format": "video/mp4", "processing": "agentic"}},
+    ],
+    ids=["nested_video_url", "flat_video_url", "file"],
+)
+def test_video_processing_mode_reaches_gemini_as_media_processing(provider: str, content: dict[str, object]) -> None:
+    result: Final = gemini_convert_messages_with_history(
+        cast(list[AllMessageValues], [{"role": "user", "content": [content]}]),
+        model="gemini-4-argon",
+        custom_llm_provider=provider,
+    )
+
+    assert result == [
+        {
+            "role": "user",
+            "parts": [
+                {"file_data": {"file_uri": _YOUTUBE_URL, "mime_type": "video/mp4"}, "media_processing": "AGENTIC"},
+                {"text": " "},
+            ],
+        }
+    ]
+
+
+def test_video_without_a_processing_mode_sends_no_media_processing() -> None:
+    messages: Final = cast(
+        list[AllMessageValues],
+        [{"role": "user", "content": [{"type": "video_url", "video_url": {"url": _YOUTUBE_URL}}]}],
+    )
+
+    result: Final = GoogleAIStudioGeminiConfig()._transform_messages(messages, model="gemini-4-argon")
+
+    assert result == [
+        {
+            "role": "user",
+            "parts": [{"file_data": {"file_uri": _YOUTUBE_URL, "mime_type": "video/mp4"}}, {"text": " "}],
+        }
+    ]
+
+
 _SOUND_DATA_URL: Final = "data:audio/mpeg;base64,c291bmQ="
 _CLIP_DATA_URL: Final = "data:video/mp4;base64,AAAAGGZ0eXA="
 _SHEET_MIME_TYPE: Final = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -3615,6 +3662,40 @@ def test_gemini_distinct_text_and_tool_signatures_are_both_preserved():
     assert parts[1]["thoughtSignature"] == "tool_signature"
 
 
+def test_gemini_answer_signature_after_server_side_tool_signatures_stays_on_the_text():
+    """Gemini signs a server-side tool call and its response before the answer, and the answer keeps its own."""
+    from litellm.llms.vertex_ai.gemini.transformation import (
+        gemini_convert_messages_with_history,
+    )
+
+    msg = {
+        "role": "assistant",
+        "content": "Elephant",
+        "provider_specific_fields": {
+            "thought_signatures": ["call_signature", "response_signature", "answer_signature"],
+            "server_side_tool_invocations": [
+                {
+                    "tool_type": "MEDIA_PROCESSING",
+                    "id": "call_1",
+                    "args": None,
+                    "thought_signature": "call_signature",
+                    "response": None,
+                    "response_thought_signature": "response_signature",
+                }
+            ],
+        },
+    }
+
+    parts = gemini_convert_messages_with_history(messages=[msg], model="gemini-2.5-pro")[0]["parts"]
+
+    assert [part.get("thoughtSignature") for part in parts] == [
+        "answer_signature",
+        "call_signature",
+        "response_signature",
+    ]
+    assert parts[0]["text"] == "Elephant"
+
+
 def test_gemini_25_text_signature_survives_replay_to_gemini_3():
     """gemini-2.5 history (signed text, unsigned tool call) replayed to gemini-3 keeps the real
     text signature; the dummy signature synthesized for the unsigned tool call must not suppress it."""
@@ -4534,3 +4615,43 @@ def test_calls_whose_ids_embed_thought_signatures_dedup_by_their_call_id(
     assert _function_call_parts(parts) == expected_call_parts, (
         f"a call id replayed with a different embedded signature must be sent once, got {parts}"
     )
+
+
+def test_gemini_streamed_server_side_tool_call_and_response_halves_replay_as_one_call():
+    """A client that collects stream deltas sends the call and its response as two entries with one id."""
+    from litellm.llms.vertex_ai.gemini.transformation import (
+        gemini_convert_messages_with_history,
+    )
+
+    msg = {
+        "role": "assistant",
+        "content": "Elephant",
+        "provider_specific_fields": {
+            "thought_signatures": ["call_signature", "response_signature", "answer_signature"],
+            "server_side_tool_invocations": [
+                {"tool_type": "MEDIA_PROCESSING", "id": "call_1", "args": None, "thought_signature": "call_signature"},
+                {
+                    "tool_type": None,
+                    "id": "call_1",
+                    "response": {"output": "frames"},
+                    "response_thought_signature": "response_signature",
+                },
+                {"tool_type": "GOOGLE_SEARCH_WEB", "args": {"queries": ["a"]}},
+                {"tool_type": "GOOGLE_SEARCH_WEB", "args": {"queries": ["b"]}},
+            ],
+        },
+    }
+
+    parts = gemini_convert_messages_with_history(messages=[msg], model="gemini-2.5-pro")[0]["parts"]
+
+    assert [part["toolCall"]["args"] for part in parts[3:]] == [{"queries": ["a"]}, {"queries": ["b"]}]
+    assert parts[1:3] == [
+        {
+            "toolCall": {"toolType": "MEDIA_PROCESSING", "id": "call_1", "args": None},
+            "thoughtSignature": "call_signature",
+        },
+        {
+            "toolResponse": {"id": "call_1", "response": {"output": "frames"}, "toolType": "MEDIA_PROCESSING"},
+            "thoughtSignature": "response_signature",
+        },
+    ]
