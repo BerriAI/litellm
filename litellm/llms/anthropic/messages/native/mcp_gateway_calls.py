@@ -13,6 +13,7 @@ from litellm.types.llms.anthropic_messages.anthropic_response import (
 
 _SURFACED_ID_PREFIX: Final = "litellm_mcp_"
 _ROUND_TAGGED_ID: Final = re.compile(r"([0-9]+)_(.*)", re.DOTALL)
+_U64_MAX: Final = str(2**64 - 1)
 _CONTENT_BLOCKS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _USER_CONTENT: Final = TypeAdapter(tuple[object, ...])
 
@@ -56,10 +57,17 @@ def _is_answer(block: Mapping[str, object], answered: frozenset[object]) -> bool
     return block.get("type") == "mcp_tool_result" and block.get("tool_use_id") in answered
 
 
+def _fits_in_u64(digits: str) -> bool:
+    significant: Final = digits.lstrip("0")
+    return (len(significant), significant) <= (len(_U64_MAX), _U64_MAX)
+
+
 def _round_and_model_id(surfaced_id: object) -> tuple[int, str]:
     tagged: Final = str(surfaced_id).removeprefix(_SURFACED_ID_PREFIX)
     match: Final = _ROUND_TAGGED_ID.fullmatch(tagged)
-    return (0, tagged) if match is None else (int(match.group(1)), match.group(2))
+    if match is None or not _fits_in_u64(match.group(1)):
+        return (0, tagged)
+    return (int(match.group(1)), match.group(2))
 
 
 def _model_id(surfaced_id: object) -> str:

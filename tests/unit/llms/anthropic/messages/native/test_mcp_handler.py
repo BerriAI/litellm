@@ -814,6 +814,32 @@ async def test_a_replayed_turn_leaves_mcp_blocks_the_gateway_did_not_run_untouch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("round_digits", [str(2**64), "9" * 5000])
+async def test_a_round_too_big_for_u64_replays_as_round_zero_like_the_rust_path(round_digits: str) -> None:
+    tagged: Final = f"{round_digits}_toolu_add"
+    history: Final = (
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": [
+                {**SURFACED_ADD_CALL, "id": f"litellm_mcp_{tagged}"},
+                {**SURFACED_ADD_RESULT, "tool_use_id": f"litellm_mcp_{tagged}"},
+                CLIENT_READ_CALL,
+            ],
+        },
+        {"role": "user", "content": [CLIENT_READ_RESULT]},
+    )
+
+    sent: Final = await _history_the_model_gets([MCP_REFERENCE, READ_TOOL], history)
+
+    assert isinstance(sent, list)
+    assert sent[1:] == [
+        {"role": "assistant", "content": [{**GATEWAY_ADD_CALL, "id": tagged}, CLIENT_READ_CALL]},
+        {"role": "user", "content": [_result_for_the_model(tagged, "5"), CLIENT_READ_RESULT]},
+    ]
+
+
+@pytest.mark.asyncio
 async def test_a_replayed_turn_keeps_the_clients_cache_breakpoints_on_the_gateway_call() -> None:
     breakpoint: Final = {"type": "ephemeral"}
     history: Final = (
