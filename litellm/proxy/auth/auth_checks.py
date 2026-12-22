@@ -3797,23 +3797,28 @@ async def _find_team_retrying_a_lost_connection(
     return await teams.find_with_model_aliases(team_id, use_writer=use_writer)
 
 
-def _remember_whether_the_writer_has_team(team_id: str, on_writer: bool) -> None:
-    if on_writer == (team_id in _teams_seen_on_the_writer):
-        return
-    if on_writer:
-        _teams_seen_on_the_writer[team_id] = True
-        return
-    del _teams_seen_on_the_writer[team_id]
+def _remember_the_writer_has_team(team_id: str) -> None:
+    if team_id in _teams_seen_on_the_writer:
+        del _teams_seen_on_the_writer[team_id]
+    _teams_seen_on_the_writer[team_id] = time.monotonic_ns()
+
+
+def _forget_a_team_the_writer_lacked_when_asked(team_id: str, asked_at: int) -> None:
+    if team_id in _teams_seen_on_the_writer and _teams_seen_on_the_writer[team_id] < asked_at:
+        del _teams_seen_on_the_writer[team_id]
 
 
 async def _find_team(
     team_id: str, prisma_client: PrismaClient, *, use_writer: bool
 ) -> LiteLLM_TeamTableCachedObj | None:
+    asked_at: Final = time.monotonic_ns()
     stored: Final = await bounded_db_lookup(
         _find_team_retrying_a_lost_connection(team_id, prisma_client, use_writer=use_writer), name="team"
     )
-    if use_writer:
-        _remember_whether_the_writer_has_team(team_id, stored is not None)
+    if stored is not None:
+        _remember_the_writer_has_team(team_id)
+    elif use_writer:
+        _forget_a_team_the_writer_lacked_when_asked(team_id, asked_at)
     return stored
 
 
@@ -3857,7 +3862,7 @@ async def _create_team_or_read_it_from_the_writer(
         if on_writer is None:
             raise
         return on_writer
-    _remember_whether_the_writer_has_team(team_id, True)
+    _remember_the_writer_has_team(team_id)
     return LiteLLM_TeamTableCachedObj.model_validate(created_team_dict)
 
 

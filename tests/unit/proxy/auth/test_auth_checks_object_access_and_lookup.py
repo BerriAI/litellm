@@ -2402,6 +2402,54 @@ async def test_a_team_this_worker_saw_on_the_writer_is_found_there_while_the_rea
 
 
 @pytest.mark.asyncio
+async def test_a_team_an_earlier_read_found_is_found_on_the_writer_once_the_read_replica_misses_it(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    team_id: Final = "team-read-while-the-replica-was-down"
+    _install_store(
+        monkeypatch,
+        RustTeamRepository,
+        AsyncMock(side_effect=[_team_json(team_id=team_id), None]),
+        AsyncMock(return_value=_team_json(team_id=team_id)),
+    )
+    prisma_client: Final = _prisma_client_with_a_read_replica()
+    await _get_team_db_check(team_id=team_id, prisma_client=prisma_client)
+
+    team: Final = await _look_up_team_for_auth(team_id, prisma_client)
+
+    assert team.team_id == team_id
+
+
+@pytest.mark.asyncio
+async def test_a_writer_miss_that_started_before_another_request_created_the_team_does_not_hide_it(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    team_id: Final = "team-created-during-a-slower-writer-miss"
+    prisma_client: Final = _prisma_client_with_a_read_replica()
+
+    async def miss_while_another_request_creates_the_team() -> None:
+        await _create_team_on_upsert(team_id, prisma_client)
+
+    async def find_the_team() -> str:
+        return _team_json(team_id=team_id)
+
+    writer_answers: Final = iter((miss_while_another_request_creates_the_team, find_the_team))
+
+    async def read_on_the_writer(*_args: object, **_kwargs: object) -> str | None:
+        return await next(writer_answers)()
+
+    _install_store(
+        monkeypatch, RustTeamRepository, AsyncMock(return_value=None), AsyncMock(side_effect=read_on_the_writer)
+    )
+    with pytest.raises(auth_checks.TeamNotFoundError):
+        await _read_team_on_the_writer(team_id, prisma_client)
+
+    team: Final = await _look_up_team_for_auth(team_id, prisma_client)
+
+    assert team.team_id == team_id
+
+
+@pytest.mark.asyncio
 async def test_a_team_no_database_has_is_looked_up_only_on_the_read_replica(monkeypatch: pytest.MonkeyPatch):
     reader: Final = AsyncMock(return_value=None)
     writer: Final = AsyncMock(return_value=None)
