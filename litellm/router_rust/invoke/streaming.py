@@ -4,8 +4,8 @@ The stream wrappers of the Rust router core: host-side objects around a streamed
 Every attempt the Rust core runs that returns a stream is wrapped here before the core sees the
 outcome, the way the Python router wraps each attempt's stream:
 
-- a chat stream (``CustomStreamWrapper``) has its first chunk read inside the attempt, so a stream
-  that fails before any token fails the attempt and the core retries or falls back as for any error
+- a chat, image or generateContent stream has its first chunk read inside the attempt, so a stream that fails before
+  any token fails the attempt and the core retries or falls back as for any error
 - a chat, ``/v1/messages`` or Responses stream that fails later, before the caller received content,
   hands the failure back to the core: the core decides whether a same-group retry or a fallback takes
   over (``RouterCoreHandle.stream_policy`` / ``retry_stream`` / ``fallback_stream``), and the wrapper
@@ -70,6 +70,9 @@ import litellm.exceptions as litellm_exceptions
 from litellm._logging import verbose_router_logger
 from litellm.exceptions import MidStreamFallbackError
 from litellm.files.types import FileContentStreamingResult
+from litellm.google_genai.streaming_iterator import AsyncGoogleGenAIGenerateContentStreamingIterator
+from litellm.images.streaming import AsyncImageStream, ImageStream
+from litellm.integrations.custom_guardrail import is_guardrail_intervention
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_retry_headers_to_response,
     get_hidden_params_dict,
@@ -737,6 +740,12 @@ def _raise_original_mid_stream_error(e: MidStreamFallbackError) -> NoReturn:
     raise e
 
 
+def _raise_a_guardrail_block(retried: BaseException, trigger: Exception) -> None:
+    """A guardrail's block of a retry is its answer to the caller, so no fallback gets to replace it."""
+    if retried is not trigger and isinstance(retried, Exception) and is_guardrail_intervention(retried):
+        raise retried
+
+
 def _raise_fallback_failure(error: Exception) -> NoReturn:
     """What a stream's recovery ends on: the error the fallback's own stream raised, or the failure
     a walk that served nothing was handed; never the internal MidStreamFallbackError."""
@@ -1138,10 +1147,52 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
 
     fallback_headers_adopted: bool = False
     _source_stream: CustomStreamWrapper
+    _served_stream: CustomStreamWrapper | None = None
+    _own_chunks: list[ModelResponseStream]  # mutable-ok: the parent's chunks type, appended to
+    _own_model: object
+    _own_custom_llm_provider: str | None
+    _own_messages: object
 
     @property
     def finish_evidence(self) -> FinishEvidence:
-        return self._source_stream.finish_evidence
+        served: Final = self._served_stream
+        return served.finish_evidence if served is not None else self._source_stream.finish_evidence
+
+    @property
+    def chunks(self) -> list[ModelResponseStream]:  # pyright: ignore[reportIncompatibleVariableOverride]  # delegates to adopted fallback stream  # mutable-ok: same list type as the parent's chunks
+        served: Final = self._served_stream
+        return served.chunks if served is not None else self._own_chunks
+
+    @chunks.setter
+    def chunks(self, value: list[ModelResponseStream]) -> None:  # pyright: ignore[reportIncompatibleVariableOverride]  # the parent's plain attribute  # mutable-ok: same list type as the parent's chunks
+        self._own_chunks = value
+
+    @property
+    def model(self) -> object:  # pyright: ignore[reportIncompatibleVariableOverride]  # delegates to adopted fallback stream
+        served: Final = self._served_stream
+        return served.model if served is not None else self._own_model  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the parent leaves model untyped
+
+    @model.setter
+    def model(self, value: object) -> None:
+        self._own_model = value
+
+    @property
+    def custom_llm_provider(self) -> str | None:  # pyright: ignore[reportIncompatibleVariableOverride]  # delegates to adopted fallback stream
+        served: Final = self._served_stream
+        return served.custom_llm_provider if served is not None else self._own_custom_llm_provider
+
+    @custom_llm_provider.setter
+    def custom_llm_provider(self, value: str | None) -> None:
+        self._own_custom_llm_provider = value
+
+    @property
+    def messages(self) -> object:  # pyright: ignore[reportIncompatibleVariableOverride]  # delegates to adopted fallback stream
+        served: Final = self._served_stream
+        return served.messages if served is not None else self._own_messages
+
+    @messages.setter
+    def messages(self, value: object) -> None:
+        self._own_messages = value
 
     def adopt_fallback_response_headers(
         self,
@@ -1155,6 +1206,8 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
         if fallback_hidden_params:
             self._hidden_params = {**fallback_hidden_params, "additional_headers": dict(fallback_headers)}
             self._base_hidden_params = {**self._hidden_params, "response_cost": None}
+        if isinstance(fallback_response, CustomStreamWrapper) and fallback_response is not self:
+            self._served_stream = fallback_response
         self.fallback_headers_adopted = True
 
     def adopt_final_response_cost(self, served_stream: object) -> None:
@@ -2052,6 +2105,7 @@ async def _anthropic_recover_stream_error(
     await attempt.failure_recorded()
     retried: Final = await attempt.retry(_mid_stream_retry_trigger(fallback_error))
     if isinstance(retried, BaseException):
+        _raise_a_guardrail_block(retried, _mid_stream_retry_trigger(fallback_error))
         last_error: Final = (
             fallback_error
             if retried is _mid_stream_retry_trigger(fallback_error)
@@ -2411,6 +2465,11 @@ class FallbackResponsesStreamWrapper(BaseResponsesAPIStreamingIterator):
     def record_relayed_reasoning(self, reasoning: str) -> None:
         if isinstance(self._billing_source, BaseResponsesAPIStreamingIterator):
             self._billing_source.record_relayed_reasoning(reasoning)
+
+    def usage_with_missing_counts_filled(self, usage: object) -> "ResponseAPIUsage | None":
+        if isinstance(self._billing_source, BaseResponsesAPIStreamingIterator):
+            return self._billing_source.usage_with_missing_counts_filled(usage)
+        return None
 
     def hold_primary_partial(self) -> None:
         self._primary_partial = _held_partial(self._source_iterator)
@@ -2774,6 +2833,7 @@ async def _responses_recover_stream_error(
             async for retried_item in _responses_yield_retried(retried, wrapper_ref, attempt.explain_failure):
                 yield retried_item
             return
+        _raise_a_guardrail_block(retried, trigger)
         if retried is not trigger:
             last_error = _stream_pre_content_error(  # rebind-ok: the retry failed again, so its failure is the newest
                 retried if isinstance(retried, Exception) else e, e.model or "", e.llm_provider
@@ -3085,8 +3145,8 @@ def close_unclaimed_attempt_stream_sync(response: object, attempt: StreamAttempt
 async def _open_attempt_stream(
     attempt: StreamAttempt, response: object, first_output: FirstOutputDeadline | None
 ) -> object:
-    """What an attempt returns once its stream is wrapped: a chat stream's first chunk is read here, so
-    a stream that fails before any token raises inside the attempt."""
+    """What an attempt returns once its stream is wrapped: a chat, image or generateContent stream's first chunk is read
+    here, so a stream that fails before any token raises inside the attempt."""
     from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 
     deadline: Final = first_output.at if first_output is not None else None
@@ -3123,6 +3183,9 @@ async def _open_attempt_stream(
         )
         held_slot: Final = attempt.slot.pop_all() if attempt.slot is not None else contextlib.ExitStack()
         return wrap_chat_stream(attempt, response, first_chunk, held_slot)
+    if isinstance(response, (AsyncImageStream, AsyncGoogleGenAIGenerateContentStreamingIterator)):
+        await response.read_first_event()
+        return response
     if attempt.op == "aspeech":
         return _reported_speech_stream(attempt, response)
     if not attempt.kwargs.get("stream"):
@@ -3285,6 +3348,8 @@ def open_attempt_stream_sync(attempt: StreamAttempt, response: object) -> object
         if response.completion_stream is None and response.make_call is not None:  # pyright: ignore[reportUnknownMemberType]  # untyped attributes
             response.fetch_sync_stream()
         return wrap_chat_stream_sync(attempt, response, _read_first_chunk(response))
+    if isinstance(response, ImageStream):
+        response.read_first_event()
     if isinstance(response, FileContentStreamingResult):
         leased_iterator: Final = _hold_sync_stream_lease(attempt, response.stream_iterator)
         return _with_file_iterator(response, leased_iterator)

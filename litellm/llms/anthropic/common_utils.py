@@ -6,7 +6,7 @@ import copy
 import json
 import os
 import re
-from collections.abc import Callable, Container, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Container, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import chain, filterfalse, takewhile
@@ -20,7 +20,9 @@ from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm._internal_context import in_unsent_transform
+from litellm.anthropic_beta_headers_manager import filter_and_transform_beta_headers, resolve_beta_provider
 from litellm.constants import (
+    ANTHROPIC_BILLING_METADATA_PREFIX,
     ANTHROPIC_COMPATIBLE_MAX_USER_ID_LENGTH,
     ANTHROPIC_MAX_USER_ID_LENGTH,
     DEFAULT_MODEL_CREATED_AT_TIME,
@@ -75,6 +77,7 @@ from litellm.types.llms.anthropic import (
     ANTHROPIC_THINKING_BINDING_CONTROLS_BETA_HEADER,
     ANTHROPIC_THINKING_DISPLAY_UPDATES_BETA_HEADER,
     ANTHROPIC_TOOL_SEARCH_TOOL_TYPES,
+    FIRST_PARTY_ANTHROPIC_API_PROVIDERS,
     LEGACY_THINKING_DISPLAY_UPDATES_PROVIDERS,
     AllAnthropicPassThroughMessageValues,
     AllAnthropicToolsValues,
@@ -164,6 +167,63 @@ _INFERENCE_PROFILE_MINOR_RE: Final = re.compile(r":\d+$")
 _DATED_RELEASE_SUFFIX_RE: Final = re.compile(r"-\d{8}$")
 _DOTTED_VERSION_RE: Final = re.compile(r"(\d)\.(\d)")
 _CLAUDE_CODE_BILLING_HEADER_PREFIX: Final = "x-anthropic-billing-header:"
+_CLAUDE_CODE_BILLING_REQUIRED_KEYS: Final = frozenset({"cc_version", "cc_entrypoint"})
+_CLAUDE_CODE_COUNTER_RE: Final = re.compile(r"\d{1,6}")
+_CLAUDE_CODE_ENTRYPOINTS: Final = (
+    "unknown",
+    "local_projects",
+    "cli",
+    "mcp",
+    "sdk-cli",
+    "sdk-ts",
+    "sdk-py",
+    "bench",
+    "claude-vscode",
+    "claude-code-github-action",
+    "local-agent",
+    "local_agent",
+    "claude-desktop",
+    "claude-desktop-3p",
+    "remote",
+    "remote_baku",
+    "remote_cowork",
+    "remote_trigger",
+    "remote_cowork_trigger",
+    "remote_desktop",
+    "remote_mobile",
+    "remote_projects",
+    "claude_in_slack",
+    "claude-in-slack",
+    "claude-in-teams",
+    "claude-security",
+    "ssh-remote",
+    "claude-coworker",
+    "claude-coworker-terminal",
+)
+_CLAUDE_CODE_TURN_ORIGINS: Final = (
+    "human",
+    "sdk",
+    "scheduled",
+    "task_notification",
+    "auto_continuation",
+    "peer",
+    "host_synthetic",
+    "system",
+    "unknown",
+)
+_CLAUDE_CODE_BILLING_FIELD_VALUES: Final = MappingProxyType(
+    {
+        "cc_version": re.compile(r"\d+\.\d+\.\d+(?:\.[0-9a-f]{3})?"),
+        "cc_entrypoint": re.compile("|".join(map(re.escape, _CLAUDE_CODE_ENTRYPOINTS))),
+        "cch": re.compile(r"[0-9a-f]{5}"),
+        "cc_is_subagent": re.compile(r"true"),
+        "cc_prompt_id": re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"),
+        "cc_turn_origin": re.compile("|".join(map(re.escape, _CLAUDE_CODE_TURN_ORIGINS))),
+        "cc_prompt_index": _CLAUDE_CODE_COUNTER_RE,
+        "cc_turn_index": _CLAUDE_CODE_COUNTER_RE,
+        "cc_gateway": re.compile(r"1|env"),
+    }
+)
 OBJECT_MAPPING_ADAPTER: Final = TypeAdapter(dict[object, object])
 OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
 _SERVER_TOOL_CALLS_ADAPTER: Final = TypeAdapter(tuple[ChatCompletionAssistantToolCall, ...])
@@ -171,17 +231,18 @@ _SERVER_TOOL_CALL_ADAPTER: Final = TypeAdapter(ChatCompletionAssistantToolCall)
 _SERVER_CALL_FIELD_KEYS: Final = ("server_tool_calls", "web_search_calls")
 _WEB_SEARCH_CALL_ADAPTER: Final = TypeAdapter(ResponseFunctionWebSearch)
 _TOOL_CALL_FIELDS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
+_MCP_TOOL_NAMES_ADAPTER: Final = TypeAdapter(tuple[str, ...])
 _DECODED_JSON: Final = TypeAdapter(object)
 _JSON_VALUE: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 
 
 _CLAUDE_CODE_USER_AGENT_PREFIXES: Final = ("claude-cli/", "claude-code/")
 
-NATIVE_COMPACTION_PROVIDERS: Final = frozenset({"anthropic", "azure_ai", "vertex_ai"})
+NATIVE_COMPACTION_PROVIDERS: Final = FIRST_PARTY_ANTHROPIC_API_PROVIDERS | {"azure_ai", "vertex_ai"}
 
 
 def is_claude_tool_target(custom_llm_provider: str | None, model: str) -> bool:
-    if custom_llm_provider == "anthropic":
+    if custom_llm_provider in FIRST_PARTY_ANTHROPIC_API_PROVIDERS:
         return True
     model_lower: Final = model.lower()
     if custom_llm_provider == "bedrock":
@@ -252,6 +313,49 @@ def _tool_without_custom_field(tool: object, hoist_defer_loading: bool, drop_cus
 
 def tools_without_custom_field(tools: Sequence[object], hoist_defer_loading: bool, drop_custom: bool) -> list[object]:
     return [_tool_without_custom_field(tool, hoist_defer_loading, drop_custom) for tool in tools]
+
+
+def selects_mcp_toolsets(betas: Iterable[str]) -> bool:
+    mcp_client_betas: Final = frozenset(beta.strip() for beta in betas if beta.strip().startswith("mcp-client-"))
+    return bool(mcp_client_betas) and ANTHROPIC_BETA_HEADER_VALUES.MCP_CLIENT_2025_04_04.value not in mcp_client_betas
+
+
+def _mcp_toolset(server: Mapping[object, object]) -> Mapping[str, object] | None:
+    settings: Final = validated_object_mapping(server.get("tool_configuration") or {})
+    if settings is None:
+        return None
+    toolset: Final[Mapping[str, object]] = {"type": "mcp_toolset", "mcp_server_name": server.get("name")}
+    enabled: Final = settings.get("enabled")
+    if enabled is not None and not isinstance(enabled, bool):
+        return None
+    if settings.get("allowed_tools") is not None:
+        try:
+            allowed_tools: Final = _MCP_TOOL_NAMES_ADAPTER.validate_python(settings.get("allowed_tools"))
+        except ValidationError:
+            return None
+        return {
+            **toolset,
+            "default_config": {"enabled": False},
+            "configs": {name: {"enabled": enabled is not False} for name in allowed_tools},
+        }
+    return toolset if enabled is None else {**toolset, "default_config": {"enabled": enabled}}
+
+
+def with_mcp_toolsets(request: Mapping[str, object], headers: Mapping[str, str]) -> Mapping[str, object]:
+    if not selects_mcp_toolsets(headers.get("anthropic-beta", "").split(",")):
+        return request
+    servers: Final = tuple(map(validated_object_mapping, validated_object_list(request.get("mcp_servers")) or ()))
+    toolsets: Final = tuple(None if server is None else _mcp_toolset(server) for server in servers)
+    if not toolsets or any(toolset is None for toolset in toolsets):
+        return request
+    return {
+        **request,
+        "mcp_servers": [
+            {field: value for field, value in (server or {}).items() if field != "tool_configuration"}
+            for server in servers
+        ],
+        "tools": [*(validated_object_list(request.get("tools")) or ()), *toolsets],
+    }
 
 
 def anthropic_pass_through_api_base() -> str:
@@ -430,7 +534,7 @@ def supports_anthropic_cache_control(
     except Exception:  # noqa: BLE001  # Optional caching must not block an unroutable request
         return False
     return (
-        provider in ("anthropic", "bedrock", "vertex_ai", "azure_ai")
+        provider in ("anthropic", "anthropic_google_cloud", "bedrock", "vertex_ai", "azure_ai")
         and "claude" in model.lower()
         and _deployment_supports_prompt_caching(model, provider, model_info)
     )
@@ -529,30 +633,67 @@ def _claude_code_billing_fields(text: str) -> tuple[tuple[str, str], ...] | None
     return parsed_fields
 
 
-def is_claude_code_billing_header(text: object) -> bool:
+def _is_claude_code_billing_field(key: str, value: str) -> bool:
+    value_pattern: Final = _CLAUDE_CODE_BILLING_FIELD_VALUES.get(key)
+    return value_pattern is not None and value_pattern.fullmatch(value) is not None
+
+
+def is_claude_code_billing_header(text: object, *, only_claude_code_fields: bool = False) -> bool:
     if not isinstance(text, str):
         return False
     fields: Final = _claude_code_billing_fields(text)
-    return fields is not None and {"cc_version", "cc_entrypoint"} <= {key for key, _ in fields}
+    if fields is None:
+        return False
+    keys: Final = frozenset(key for key, _ in fields)
+    return _CLAUDE_CODE_BILLING_REQUIRED_KEYS <= keys and (
+        not only_claude_code_fields
+        or (len(keys) == len(fields) and all(_is_claude_code_billing_field(key, value) for key, value in fields))
+    )
+
+
+def is_billing_header(text: str) -> bool:
+    return text.startswith(ANTHROPIC_BILLING_METADATA_PREFIX)
+
+
+def is_malformed_billing_header(text: str) -> bool:
+    """Text with the billing prefix that is not Claude Code's attribution. Vertex AI and Bedrock
+    answer 400 to a system prompt that leads with it."""
+    return is_billing_header(text) and not is_claude_code_billing_header(text.partition("\n")[0])
+
+
+def claude_code_billing_header_text(system: object, *, only_claude_code_fields: bool = False) -> str | None:
+    if isinstance(system, str):
+        first_line: Final = system.partition("\n")[0]
+        return (
+            first_line
+            if is_claude_code_billing_header(first_line, only_claude_code_fields=only_claude_code_fields)
+            else None
+        )
+    blocks: Final = as_object_list(system)
+    first_block: Final = as_str_mapping(blocks[0]) if blocks else None
+    if first_block is None or first_block.get("type") != "text":
+        return None
+    first_text: Final = first_block.get("text")
+    return (
+        first_text
+        if isinstance(first_text, str)
+        and is_claude_code_billing_header(first_text, only_claude_code_fields=only_claude_code_fields)
+        else None
+    )
 
 
 def system_without_claude_code_billing_header(
-    system: object,
+    system: object, *, only_claude_code_fields: bool = False
 ) -> str | list[object] | None:  # mutable-ok: translated API system blocks
+    has_billing_header: Final = (
+        claude_code_billing_header_text(system, only_claude_code_fields=only_claude_code_fields) is not None
+    )
     if isinstance(system, str):
-        first_line, _, remainder = system.partition("\n")
-        return remainder if is_claude_code_billing_header(first_line) else system
+        return system.partition("\n")[2] if has_billing_header else system
     blocks: Final = as_object_list(system)
     if blocks is None:
         return None
-    first_block: Final = as_str_mapping(blocks[0]) if blocks else None
-    if (
-        first_block is not None
-        and first_block.get("type") == "text"
-        and is_claude_code_billing_header(first_block.get("text"))
-    ):
-        return list(blocks[1:])
-    return list(blocks)
+    return list(blocks[1:] if has_billing_header else blocks)
 
 
 def _claude_code_billing_texts(system: object) -> tuple[str, ...] | None:
@@ -941,6 +1082,9 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         """
         return any("output_config" in message for message in messages)
 
+    def sends_mcp_toolsets(self) -> bool:
+        return True
+
     def is_mcp_server_used(self, mcp_servers: list[AnthropicMcpServerTool] | None) -> bool:
         if mcp_servers is None:
             return False
@@ -1227,10 +1371,19 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         return value if isinstance(value, bool) else None
 
     @staticmethod
+    def _host_model_map_key(model: str, custom_llm_provider: str | None) -> str:
+        if custom_llm_provider in (None, "anthropic") or model.startswith(f"{custom_llm_provider}/"):
+            return model
+        return f"{custom_llm_provider}/{model}"
+
+    @staticmethod
     def supports_fast_mode(model: str, custom_llm_provider: str) -> bool:
         return (
-            custom_llm_provider == "anthropic"
-            and AnthropicModelInfo._get_exact_model_capability(model, "supports_fast_mode") is True
+            custom_llm_provider in FIRST_PARTY_ANTHROPIC_API_PROVIDERS
+            and AnthropicModelInfo._get_exact_model_capability(
+                AnthropicModelInfo._host_model_map_key(model, custom_llm_provider), "supports_fast_mode"
+            )
+            is True
         )
 
     @staticmethod
@@ -1670,8 +1823,15 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         thinking: AnthropicThinkingParam | None = None,
         is_mid_conversation_tool_change_used: bool = False,
         wif_minted: bool = False,
+        beta_allowlist_provider: str | None = None,
+        sends_mcp_toolsets: bool = True,
     ) -> dict[str, str]:
         betas: Final[set[str]] = set()
+        forwarded_user_betas: Final = (
+            user_anthropic_beta_headers or ()
+            if beta_allowlist_provider is None
+            else filter_and_transform_beta_headers(user_anthropic_beta_headers or [], beta_allowlist_provider)
+        )
         # Anthropic no longer requires the prompt-caching beta header
         # Prompt caching now works automatically when cache_control is used in messages
         # Reference: https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching
@@ -1682,8 +1842,8 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         if file_id_used:
             betas.add("files-api-2025-04-14")
             betas.add("code-execution-2025-05-22")
-        if mcp_server_used:
-            betas.add("mcp-client-2025-04-04")
+        if mcp_server_used and not (sends_mcp_toolsets and selects_mcp_toolsets(forwarded_user_betas)):
+            betas.add(ANTHROPIC_BETA_HEADER_VALUES.MCP_CLIENT_2025_04_04.value)
         # Tool search, programmatic tool calling, and input_examples all use the same beta header
         if tool_search_used or programmatic_tool_calling_used or input_examples_used:
             from litellm.types.llms.anthropic import ANTHROPIC_TOOL_SEARCH_BETA_HEADER
@@ -1839,6 +1999,8 @@ class AnthropicModelInfo(BaseLLMModelInfo):
             is_vertex_request=optional_params.get("is_vertex_request", False),
             user_anthropic_beta_headers=user_anthropic_beta_headers,
             mcp_server_used=mcp_server_used,
+            beta_allowlist_provider=resolve_beta_provider("anthropic", resolved_api_base),
+            sends_mcp_toolsets=self.sends_mcp_toolsets(),
             tool_search_used=tool_search_used,
             programmatic_tool_calling_used=programmatic_tool_calling_used,
             input_examples_used=input_examples_used,
@@ -2380,13 +2542,11 @@ def is_anthropic_thinking_binding_mismatch_error(error_text: str) -> bool:
     return "bound to a different conversation" in error_text.lower()
 
 
-def anthropic_request_errors_on_thinking_binding_mismatch(request_body: object) -> bool:
-    """``thinking.block_binding.prefix_mismatch_behavior: error`` is the caller asking
-    for the 400, so a retry that strips thinking must not override it."""
-    body: Final = validated_object_mapping(request_body)
-    thinking: Final = validated_object_mapping(body.get("thinking")) if body is not None else None
-    binding: Final = validated_object_mapping(thinking.get("block_binding")) if thinking is not None else None
-    return binding is not None and binding.get("prefix_mismatch_behavior") == "error"
+def is_anthropic_thinking_strip_error(error_text: str) -> bool:
+    """A binding mismatch goes back to the caller, since a strip mints thinking against a history it never sends."""
+    return is_anthropic_invalid_thinking_block_error(error_text) and not is_anthropic_thinking_binding_mismatch_error(
+        error_text
+    )
 
 
 _CLAUDE_STRICT_TOOLS_REJECTION: Final = re.compile(

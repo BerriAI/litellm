@@ -1,5 +1,6 @@
 import pytest
 
+from litellm.exceptions import MidStreamFallbackError, RateLimitError, Timeout
 from litellm.router_rust.invoke.walk import WalkMetadata
 
 
@@ -47,3 +48,30 @@ def test_hop_kwargs_without_request_metadata_hold_the_walk_stamps() -> None:
     metadata = walk.hop_kwargs({"scope": 1, "to": "fallback"})["metadata"]
 
     assert metadata == {"original_model_group": "primary", "model_group": "fallback", "attempted_fallbacks": 1}
+
+
+def _stream_envelope(original: Exception | None) -> MidStreamFallbackError:
+    return MidStreamFallbackError("the stream failed", "primary", "anthropic", original_exception=original)
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_type"),
+    [
+        (_stream_envelope(RateLimitError("rate limited", "anthropic", "primary")), "RateLimitError"),
+        (_stream_envelope(Timeout("timed out", "primary", "anthropic")), "Timeout"),
+        (_stream_envelope(None), "MidStreamFallbackError"),
+        (RateLimitError("rate limited", "anthropic", "primary"), "RateLimitError"),
+    ],
+)
+def test_previous_models_names_the_provider_error_behind_a_stream_fallback(error: Exception, expected_type: str) -> None:
+    walk = WalkMetadata({"model": "primary"}, "litellm_metadata", _no_base_model)
+    walk.log_retry({"scope": 0, "model": "primary"}, error)
+    walk.hop({"parent": 0, "scope": 1, "from": "primary", "to": "backup", "depth": 1})
+
+    metadata = walk.hop_kwargs({"scope": 1, "to": "backup"})["litellm_metadata"]
+
+    assert isinstance(metadata, dict)
+    (record,) = metadata["previous_models"]
+    assert record["model_group"] == "primary"
+    assert record["exception_type"] == expected_type
+    assert record["exception_string"] == str(error)

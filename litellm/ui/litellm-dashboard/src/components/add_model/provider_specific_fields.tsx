@@ -15,11 +15,13 @@ import { authTypesFor, hiddenAuthFieldKeys, inferAuthTypeId } from "./provider_a
 import { ProviderCredentialFieldMetadata } from "../networking";
 import { Providers } from "../provider_info_helpers";
 import { labelWithHint } from "@/components/shared/form/LabelWithHint";
+import { isAnthropicProvider } from "../model_add/anthropic_federation";
 import type { ProviderFieldValidators } from "../model_add/credential_federation";
 
 interface ProviderSpecificFieldsProps {
   selectedProvider: string | null;
   hiddenFieldKeys?: readonly string[];
+  subscription?: boolean;
   context?: "model" | "credential";
   onCreateCredential?: (authTypeId: string) => void;
   initialAuthTypeId?: string;
@@ -89,6 +91,7 @@ const providerFieldsByDisplayName: Record<string, ProviderCredentialField[]> = {
 const ProviderSpecificFieldsContent: React.FC<ProviderSpecificFieldsProps> = ({
   selectedProvider,
   hiddenFieldKeys,
+  subscription = false,
   context = "credential",
   onCreateCredential,
   initialAuthTypeId,
@@ -99,7 +102,9 @@ const ProviderSpecificFieldsContent: React.FC<ProviderSpecificFieldsProps> = ({
   const selectedProviderEnum = Providers[selectedProvider as keyof typeof Providers] as Providers;
   const form = useFormContext<MountedFormValues>();
   const hasAppKeyReference = Boolean(form.watch("github_copilot_app_private_key_ref"));
-  const authTypes = authTypesFor(selectedProvider);
+  const authTypes = authTypesFor(
+    context === "credential" && isAnthropicProvider(selectedProvider) ? null : selectedProvider,
+  );
   const availableAuthTypes = React.useMemo(
     () =>
       authTypes.filter(
@@ -230,6 +235,18 @@ const ProviderSpecificFieldsContent: React.FC<ProviderSpecificFieldsProps> = ({
       return [];
     }
 
+    if (subscription) {
+      return providerFields
+        .filter((field) => field.key === "api_key")
+        .map((field) => ({
+          ...field,
+          required: true,
+          label: t("addModel.providerAuthTypes.claudeSubscription.token"),
+          tooltip: t("addModel.providerAuthTypes.claudeSubscription.description"),
+          placeholder: "os.environ/CLAUDE_SUBSCRIPTION_TOKEN",
+        }));
+    }
+
     if (availableAuthTypes.length === 0) {
       return hiddenFieldKeys ? providerFields.filter((field) => !hiddenFieldKeys.includes(field.key)) : providerFields;
     }
@@ -253,6 +270,8 @@ const ProviderSpecificFieldsContent: React.FC<ProviderSpecificFieldsProps> = ({
     selectedAuthType,
     credentialOnlySelected,
     hasAppKeyReference,
+    subscription,
+    t,
   ]);
 
   const hasApiVersionField = React.useMemo(() => allFields.some((field) => field.key === "api_version"), [allFields]);
