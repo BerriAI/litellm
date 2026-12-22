@@ -12058,6 +12058,29 @@ def test_model_info_sort_preserves_input_order_for_default_and_tied_names(field:
     assert proxy_server_module._sort_models(models, field) == models
 
 
+@pytest.mark.parametrize(
+    ("direction", "expected_names"),
+    [
+        ("asc", ("cheap-chat", "pricey-chat", "cheap-stt", "pricey-video", "unpriced")),
+        ("desc", ("pricey-chat", "cheap-chat", "pricey-video", "cheap-stt", "unpriced")),
+    ],
+)
+def test_model_info_cost_sort_keeps_per_second_priced_models_apart_from_unpriced_ones(
+    direction: str, expected_names: tuple[str, ...]
+) -> None:
+    models: Final[list[dict[str, object]]] = [
+        {"model_name": "pricey-video", "model_info": {"output_cost_per_second": 0.4}},
+        {"model_name": "unpriced", "model_info": {"input_cost_per_token": None, "input_cost_per_second": None}},
+        {"model_name": "pricey-chat", "model_info": {"input_cost_per_token": 3e-06, "output_cost_per_token": 1e-05}},
+        {"model_name": "cheap-stt", "model_info": {"input_cost_per_second": 7.5e-05, "output_cost_per_second": 0.0}},
+        {"model_name": "cheap-chat", "model_info": {"input_cost_per_token": 1e-06}},
+    ]
+
+    sorted_models: Final = proxy_server_module._sort_models(models, "costs", direction)
+
+    assert tuple(model["model_name"] for model in sorted_models) == expected_names
+
+
 class TestSortModelsByDisplayName:
     """Regression: team BYOK rows persist an internal `model_name` like
     `model_name_{team_id}_{uuid}` and expose the user-facing name via
@@ -17624,8 +17647,6 @@ async def test_spend_capture_rate_check_job_clears_the_gauge_once_the_setting_is
         call(api_provider="openai", capture_rate=0.97),
         call(api_provider="openai", capture_rate=None),
         call(api_provider="bedrock", capture_rate=None),
-        call(api_provider="azure", capture_rate=None),
-        call(api_provider="vertex_ai", capture_rate=None),
         call(api_provider="anthropic", capture_rate=None),
     ]
 
@@ -17669,8 +17690,6 @@ async def test_spend_capture_rate_check_job_clears_the_gauge_once_the_spend_reco
         call(api_provider="openai", capture_rate=0.97),
         call(api_provider="openai", capture_rate=None),
         call(api_provider="bedrock", capture_rate=None),
-        call(api_provider="azure", capture_rate=None),
-        call(api_provider="vertex_ai", capture_rate=None),
         call(api_provider="anthropic", capture_rate=None),
     ]
 

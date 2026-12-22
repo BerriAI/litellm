@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from datetime import timezone
 from decimal import Decimal
+from enum import Enum
 from types import MappingProxyType
 from typing import Any, Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -39,7 +40,13 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup, get_standard_logging_object_payload
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, safe_json_structure
 from litellm.llms.base_llm.ocr.transformation import OCRResponse, OCRUsageInfo
-from litellm.proxy._types import SpendLogsMetadata, SpendLogsMetadataFields, SpendLogsPayload, UserAPIKeyAuth
+from litellm.proxy._types import (
+    LitellmUserRoles,
+    SpendLogsMetadata,
+    SpendLogsMetadataFields,
+    SpendLogsPayload,
+    UserAPIKeyAuth,
+)
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, add_litellm_data_to_request
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import get_passthrough_router_request_metadata
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import HttpPassThroughEndpointHelpers
@@ -3416,6 +3423,42 @@ def test_spend_logs_redacts_request_and_response_when_turn_off_message_logging_e
     assert parsed_response["choices"][0]["message"]["role"] == "assistant"
 
 
+class _NonStringEnum(Enum):
+    MEMBER = 1
+
+
+def test_redacted_request_stores_the_same_user_role_as_the_unredacted_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
+    litellm_params: Final = {
+        "proxy_server_request": {
+            "body": {
+                "messages": [{"role": "user", "content": "secret message"}],
+                "model": "gpt-4",
+                "metadata": {
+                    "user_api_key_auth": {"user_role": LitellmUserRoles.INTERNAL_USER},
+                    "non_string_enum": _NonStringEnum.MEMBER,
+                },
+            }
+        }
+    }
+
+    def stored_request(redact: bool) -> dict[str, object]:
+        kwargs: Final = {
+            "litellm_params": litellm_params,
+            "standard_callback_dynamic_params": {"turn_off_message_logging": redact},
+        }
+        return json.loads(
+            _get_proxy_server_request_for_spend_logs_payload(metadata={}, litellm_params=litellm_params, kwargs=kwargs)
+        )
+
+    redacted: Final = stored_request(redact=True)
+    assert redacted["messages"] == [{"role": "user", "content": "redacted-by-litellm"}], redacted
+    assert redacted["metadata"] == stored_request(redact=False)["metadata"], redacted
+    assert redacted["metadata"]["user_api_key_auth"] == {"user_role": "internal_user"}, redacted
+
+
 @patch("litellm.secret_managers.main.get_secret_bool")
 def test_should_store_prompts_and_responses_in_spend_logs_case_insensitive_string(
     mock_get_secret_bool,
@@ -6702,6 +6745,57 @@ def spend_log_writer(request: pytest.FixtureRequest) -> Iterator[None]:
     forget: Final = capture_spend_logs_ledger_setting({"use_spend_logs_ledger": request.param})
     yield
     forget()
+
+
+_RERANK_CONTENT: Final = MappingProxyType(
+    {"query": "private query", "documents": ["private document"], "instruction": "private instruction"}
+)
+
+
+_REDACTION_ON: Final = MappingProxyType({"x-litellm-enable-message-redaction": "true"})
+
+
+@pytest.mark.usefixtures("spend_log_writer")
+@pytest.mark.parametrize(
+    "call_type,request_headers,stored_content",
+    [
+        pytest.param(
+            "arerank", _REDACTION_ON, dict.fromkeys(_RERANK_CONTENT, "redacted-by-litellm"), id="rerank_redaction_on"
+        ),
+        pytest.param("arerank", {}, _RERANK_CONTENT, id="rerank_redaction_off"),
+        pytest.param("asearch", _REDACTION_ON, _RERANK_CONTENT, id="search_redaction_on"),
+        pytest.param("avector_store_search", _REDACTION_ON, _RERANK_CONTENT, id="vector_store_search_redaction_on"),
+        pytest.param("aocr", _REDACTION_ON, _RERANK_CONTENT, id="ocr_redaction_on"),
+    ],
+)
+def test_spend_log_redacts_query_and_documents_only_on_rerank_calls_with_message_logging_off(
+    monkeypatch: pytest.MonkeyPatch,
+    call_type: str,
+    request_headers: Mapping[str, str],
+    stored_content: Mapping[str, object],
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
+    body: Final = {"model": "some-model", **_RERANK_CONTENT, "top_n": 3}
+
+    row: Final = get_logging_payload(
+        kwargs={
+            "model": "some-model",
+            "call_type": call_type,
+            "litellm_params": {"metadata": {"headers": dict(request_headers)}, "proxy_server_request": {"body": body}},
+        },
+        response_obj={"id": "some-response"},
+        start_time=_ATTRIBUTION_TIME,
+        end_time=_ATTRIBUTION_TIME,
+    )
+
+    stored: Final = json.loads(row["proxy_server_request"])
+    assert {field: stored[field] for field in ("model", *_RERANK_CONTENT, "top_n")} == {
+        "model": "some-model",
+        **stored_content,
+        "top_n": 3,
+    }
 
 
 def _attribution_row(
