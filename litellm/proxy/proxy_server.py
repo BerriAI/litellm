@@ -654,12 +654,14 @@ from litellm.proxy.common_utils.model_listing_utils import (
     ClaudeCodeRoutingNames,
     DeployedModelGroups,
     TeamModelNameTranslator,
+    added_alias_names,
     alias_listing_entries,
     alias_target,
     caller_alias_maps,
     claude_code_view_ids,
     configured_descriptions,
     configured_display_names,
+    dispatch,
     dispatched_model,
     label_entries,
     team_alias_lookup_id,
@@ -12776,13 +12778,22 @@ class _ListingCallbackVerdict:
     kept_alias_targets: frozenset[str]
 
 
+def _named_like_models(names: Sequence[str]) -> tuple[str, ...]:
+    if not names or llm_router is None:
+        return ()
+    model_names: Final = llm_router.registry().names(kind="group_set")
+    return tuple(name for name in names if name in model_names)
+
+
 async def _listing_callback_verdict(
     user_api_key_dict: UserAPIKeyAuth,
     listed_names: Sequence[str],
-    alias_targets: Sequence[str],
+    entries: Sequence[tuple[str, str]],
+    caller_aliases: CallerAliases,
     internal_to_public: Mapping[str, str],
 ) -> _ListingCallbackVerdict:
     router_aliases: Final = llm_router.registry().aliases() if llm_router is not None else {}
+    judged_names: Final = (*listed_names, *_named_like_models(added_alias_names(entries, caller_aliases)))
     target_reads: Final = MappingProxyType(
         {
             target: frozenset(
@@ -12790,13 +12801,13 @@ async def _listing_callback_verdict(
                 for name in (target, resolve_model_group_alias(router_aliases, target))
                 if name is not None
             )
-            for target in alias_targets
+            for target in unlisted_alias_targets(entries, caller_aliases)
         }
     )
     offered_hid: Final = await proxy_logging_obj.hidden_by_listing_callbacks(
-        user_api_key_dict, tuple(dict.fromkeys((*listed_names, *chain.from_iterable(target_reads.values()))))
+        user_api_key_dict, tuple(dict.fromkeys((*judged_names, *chain.from_iterable(target_reads.values()))))
     )
-    hid: Final = offered_hid.intersection(listed_names)
+    hid: Final = offered_hid.intersection(judged_names)
     return _ListingCallbackVerdict(
         hid,
         _with_router_aliases_to(hid),
@@ -12918,7 +12929,7 @@ async def _key_model_listing(
         return_wildcard_routes=include_wildcard_routes,
         user_api_key_cache=user_api_key_cache,
         healthy_only=healthy_only,
-        served_model=partial(dispatched_model, aliases=caller_aliases),
+        served_model=partial(dispatch, aliases=caller_aliases),
     )
     names: Final = (*available.names, *(name for name in offered_model_names if name not in available.names))
     excluded: Final = hidden_names | undiscoverable_model_names(
@@ -12930,7 +12941,8 @@ async def _key_model_listing(
     verdict: Final = await _listing_callback_verdict(
         user_api_key_dict,
         tuple(response_id for response_id, _ in translated_entries),
-        unlisted_alias_targets(translated_entries, caller_aliases),
+        translated_entries,
+        caller_aliases,
         TeamModelNameTranslator.build_internal_to_public_map(llm_router, general_settings_view()),
     )
     listed_entries: Final = tuple(entry for entry in translated_entries if entry[0] not in verdict.hidden)
@@ -13301,7 +13313,7 @@ async def model_info(
         user_api_key_cache=user_api_key_cache,
         healthy_only=healthy_only,
         include_undiscoverable=True,
-        served_model=partial(dispatched_model, aliases=caller_aliases),
+        served_model=partial(dispatch, aliases=caller_aliases),
     )
     all_models = list(available.names)
 
@@ -13322,7 +13334,8 @@ async def model_info(
     verdict: Final = await _listing_callback_verdict(
         user_api_key_dict,
         tuple(response_id for response_id, _ in offered_entries),
-        unlisted_alias_targets(offered_entries, caller_aliases),
+        offered_entries,
+        caller_aliases,
         internal_to_public,
     )
     if hidden_names or verdict.hidden:
@@ -19643,7 +19656,7 @@ async def model_group_info(
             only_model_access_groups=False,
             return_wildcard_routes=False,
             user_api_key_cache=user_api_key_cache,
-            served_model=partial(dispatched_model, aliases=caller_aliases),
+            served_model=partial(dispatch, aliases=caller_aliases),
         )
     )
     all_models_str: Final = available.names
@@ -19681,9 +19694,8 @@ async def model_group_info(
                 )
             )
         ),
-        unlisted_alias_targets(
-            TeamModelNameTranslator.public_name_entries(listed_group_names, internal_to_public), caller_aliases
-        ),
+        TeamModelNameTranslator.public_name_entries(listed_group_names, internal_to_public),
+        caller_aliases,
         internal_to_public,
     )
     kept_entries: Final = tuple(

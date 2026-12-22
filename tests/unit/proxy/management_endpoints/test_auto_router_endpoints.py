@@ -295,6 +295,35 @@ async def test_tier_model_missing_from_the_proxy_is_reported(
     assert response.routed_model_configured is configured
 
 
+@pytest.mark.parametrize(("served", "configured"), (("strong-model", False), ("mid-model", True)))
+@pytest.mark.asyncio
+async def test_a_team_alias_is_configured_only_when_its_key_can_call_the_model_chat_sends_it_to(
+    monkeypatch: pytest.MonkeyPatch, served: str, configured: bool
+):
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "llm_router", _router())
+    caller: Final = UserAPIKeyAuth(
+        user_role=LitellmUserRoles.PROXY_ADMIN,
+        api_key="sk-test",
+        user_id="admin",
+        team_id="team-aliases",
+        models=["cheap-model", "mid-model"],
+        team_models=["mid-model"],
+        team_model_aliases={"fast": "cheap-model"},
+        router_settings={"model_group_alias": {"fast": served}},
+    )
+
+    response: Final = await preview_auto_router_routing(
+        http_request=ROUTING_HTTP_REQUEST,
+        data=_request("what is 2+2", tiers={**TIERS, "SIMPLE": ["fast"]}, default_model="fast"),
+        user_api_key_dict=caller,
+    )
+
+    assert response.routed_model == "fast"
+    assert response.routed_model_configured is configured
+
+
 @pytest.mark.asyncio
 async def test_llm_classifier_call_is_billed_to_the_calling_key(monkeypatch: pytest.MonkeyPatch):
     import litellm.proxy.proxy_server as proxy_server

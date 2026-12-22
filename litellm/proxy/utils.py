@@ -11975,6 +11975,7 @@ async def get_available_models_for_user(
     resolve_agent_ceiling: CeilingResolver = resolve_agent_access_group_ceiling,
     healthy_only: bool | None = None,
     include_undiscoverable: bool = False,
+    served_model: Callable[[str], tuple[str, bool]] | None = None,
 ) -> list[str]:
     listing: Final = await get_available_model_listing_for_user(
         user_api_key_dict=user_api_key_dict,
@@ -11991,6 +11992,7 @@ async def get_available_models_for_user(
         resolve_agent_ceiling=resolve_agent_ceiling,
         healthy_only=healthy_only,
         include_undiscoverable=include_undiscoverable,
+        served_model=served_model,
     )
     return list(listing.names)
 
@@ -12010,7 +12012,7 @@ async def get_available_model_listing_for_user(
     resolve_agent_ceiling: CeilingResolver = resolve_agent_access_group_ceiling,
     healthy_only: bool | None = None,
     include_undiscoverable: bool = False,
-    served_model: Callable[[str], str] | None = None,
+    served_model: Callable[[str], tuple[str, bool]] | None = None,
 ) -> "AvailableModels":
     """
     Get the list of models available to a user based on their API key and team permissions.
@@ -12028,7 +12030,8 @@ async def get_available_model_listing_for_user(
         return_wildcard_routes: Whether to return wildcard routes
         healthy_only: Whether the request asked to hide unhealthy models
         include_undiscoverable: Whether to list a team alias whose target is undiscoverable
-        served_model: The model chat sends a name to, so a team alias drops out when the listing hides that model
+        served_model: The model chat sends a name to, and whether chat checks the caller's access to that model,
+            so a team alias drops out when the listing hides that model or the caller cannot call it
 
     Returns:
         The model names available to the user, and the target of each team alias listed in place of it
@@ -12211,9 +12214,20 @@ async def get_available_model_listing_for_user(
         return AvailableModels(tuple(visible_models))
     alias_targets: Final = listing.with_team_aliases(visible_models).team_alias_targets
     served_by_alias: Final = MappingProxyType(
-        {alias: target if served_model is None else served_model(alias) for alias, target in alias_targets.items()}
+        {
+            alias: (target, False) if served_model is None else served_model(alias)
+            for alias, target in alias_targets.items()
+        }
     )
-    checked_models: Final = tuple(dict.fromkeys((*team_alias_targets, *served_by_alias.values())))
+    callable_models: Final = frozenset(model for model in visible_models if model not in team_alias_targets)
+    refused_aliases: Final = frozenset(
+        alias
+        for alias, (served, checks_access) in served_by_alias.items()
+        if checks_access and served not in callable_models
+    )
+    checked_models: Final = tuple(
+        dict.fromkeys((*team_alias_targets, *(served for served, _ in served_by_alias.values())))
+    )
     hidden_models: Final = await _models_the_listing_hides(
         checked_models,
         (
@@ -12230,7 +12244,7 @@ async def get_available_model_listing_for_user(
     return listing.with_team_aliases(
         visible_models,
         frozenset(target for target in team_alias_targets if target in hidden_models),
-        frozenset(alias for alias, served in served_by_alias.items() if served in hidden_models),
+        refused_aliases | frozenset(alias for alias, (served, _) in served_by_alias.items() if served in hidden_models),
     )
 
 
