@@ -410,16 +410,16 @@ def test_jwt_spend_is_reported_under_each_jwt_user(gateway: Gateway, tmp_path: P
     path: Final = tmp_path / "jwt_team_spend_by_user.yaml"
     path.write_text(yaml.safe_dump(config))
     twice: Final = f"integration-jwt-{uuid.uuid4().hex}"
-    once: Final = f"integration-jwt-{uuid.uuid4().hex}"
+    once_with_two_dots: Final = f"integration.jwt-{uuid.uuid4().hex}@example.com"
     with wire_server(lambda _request: Reply(body=jwks_body)) as jwks, gateway.scenario() as scenario:
         team: Final = scenario.team()
         with owned_proxy(gateway, tmp_path, {"JWT_PUBLIC_KEY_URL": jwks.url}, config=path) as candidate:
             model: Final = scenario.model()
             scenario.cleanups.callback(scenario.delete_user, twice)
-            scenario.cleanups.callback(scenario.delete_user, once)
-            for subject in (twice, twice, once):
+            scenario.cleanups.callback(scenario.delete_user, once_with_two_dots)
+            for subject in (twice, twice, once_with_two_dots):
                 candidate.chat(model, key=_jwt_of(private_key, subject, team), text=_prompt())
             _rolled_up(team, 3)
             _delete_spend_logs_once_logged(team, 3)
             rows: Final = _reported(_spend_by_user(candidate, (team,), *_around_today()))
-    assert {str(row["user_id"]): row["api_requests"] for row in rows} == {twice: 2, once: 1}
+    assert {str(row["user_id"]): row["api_requests"] for row in rows} == {twice: 2, once_with_two_dots: 1}
