@@ -30,6 +30,7 @@ from litellm.types.utils import ModelResponse
 from ....anthropic.chat.transformation import AnthropicConfig
 from ....anthropic.common_utils import AnthropicError, requires_native_compaction_beta
 from .output_params_utils import sanitize_vertex_anthropic_output_params
+from .prompt_cache_prefix import lead_with_prompt_cache_prefix
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
@@ -250,7 +251,7 @@ class VertexAIAnthropicConfig(AnthropicConfig):
         if header_betas:
             headers["anthropic-beta"] = ",".join(sorted(header_betas))
 
-        return data
+        return lead_with_prompt_cache_prefix(_NON_DEFAULT_PARAMS.validate_python(data))
 
     def uses_native_structured_output(self, model: str) -> bool:
         from litellm.llms.anthropic.common_utils import AnthropicModelInfo

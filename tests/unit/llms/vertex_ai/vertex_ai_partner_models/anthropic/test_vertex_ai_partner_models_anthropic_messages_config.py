@@ -472,7 +472,7 @@ def test_beta_detection_preserves_unrecognized_thinking(thinking: object) -> Non
     assert ANTHROPIC_THINKING_DISPLAY_UPDATES_BETA_HEADER not in headers.get("anthropic-beta", "").split(",")
 
 
-def test_vertex_messages_request_body_puts_messages_after_system_and_tools() -> None:
+def test_vertex_messages_request_body_leads_with_tools_then_system_then_messages() -> None:
     messages: Final = [{"role": "user", "content": "Hello"}]
     system: Final = [{"type": "text", "text": "You are terse.", "cache_control": {"type": "ephemeral"}}]
     tools: Final = [{"name": "lookup", "input_schema": {"type": "object", "properties": {}}}]
@@ -485,9 +485,9 @@ def test_vertex_messages_request_body_puts_messages_after_system_and_tools() -> 
     )
 
     assert tuple(result.items()) == (
-        ("max_tokens", 256),
-        ("system", system),
         ("tools", tools),
-        ("anthropic_version", "vertex-2023-10-16"),
+        ("system", system),
         ("messages", messages),
+        ("max_tokens", 256),
+        ("anthropic_version", "vertex-2023-10-16"),
     )
