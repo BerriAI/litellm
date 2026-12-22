@@ -250,6 +250,8 @@ it.each([
     },
   ],
   ["no spend", () => Response.json(NO_SPEND)],
+  ["a 200 for something else", () => Response.json({ lens_id: "spend-insights", status: "ready" })],
+  ["a 200 with spend but no teams field", () => Response.json({ ...REAL_INSIGHTS, by_team: undefined })],
 ])("fills Spend Insights with labeled demo data on %s", async (_, respond) => {
   window.history.replaceState(null, "", "/ui/lens/");
   document.cookie = `token=${session("Alice", Math.floor(Date.now() / 1000) + 3600)}; Path=/`;
@@ -307,4 +309,17 @@ it("shows real spend without the demo badge once the proxy returns labeled spend
   expect(await screen.findByRole("group", { name: "AI spend" })).toHaveTextContent("$1,235");
   expect(screen.queryByText("Demo data")).not.toBeInTheDocument();
   expect(screen.getByRole("group", { name: "Merged PRs" })).toHaveTextContent("Not available");
+});
+
+it("offers a retry when a later reply for real spend has the wrong shape", async () => {
+  window.history.replaceState(null, "", "/ui/lens/");
+  document.cookie = `token=${session("Alice", Math.floor(Date.now() / 1000) + 3600)}; Path=/`;
+  answerInsights((request) =>
+    new URL(request.url).searchParams.get("start_date") === "2026-12-02"
+      ? Response.json({ total_spend: 5 })
+      : Response.json(REAL_INSIGHTS),
+  );
+  renderWithProviders(dashboard(), { searchParams: "?date_from=2026-12-02&date_to=2026-12-09" });
+  expect(await screen.findByText("Could not load spend insights")).toBeVisible();
+  expect(screen.queryByText("Demo data")).not.toBeInTheDocument();
 });

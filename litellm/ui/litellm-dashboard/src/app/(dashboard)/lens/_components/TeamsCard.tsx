@@ -81,6 +81,9 @@ export function TeamsCard({
   );
 }
 
+const peopleNoteKey = (status: TeamRow["people"]["status"]) =>
+  `lensSpendInsights.teams.people.${status === "ready" ? "empty" : status}` as const;
+
 const NAME_BUTTON =
   "flex w-full items-center gap-1.5 rounded-sm text-left outline-none focus-visible:ring-2 focus-visible:ring-ring";
 
@@ -143,6 +146,7 @@ function TeamTable({
             {teams.map((team) => {
               const isOpen = team.id === row.team.id && !collapsed;
               const { status, rows } = team.people;
+              const showsPeopleNote = isOpen && rows.length === 0;
               return (
                 <Fragment key={team.id}>
                   <TableRow
@@ -186,10 +190,10 @@ function TeamTable({
                         {cells(person)}
                       </TableRow>
                     ))}
-                  {isOpen && (status !== "ready" || rows.length === 0) && (
+                  {showsPeopleNote && (
                     <tr>
                       <td colSpan={5} className="py-2 pl-9 text-sm text-muted-foreground">
-                        {t(`lensSpendInsights.teams.people.${status === "ready" ? "empty" : status}`)}
+                        {t(peopleNoteKey(status))}
                       </td>
                     </tr>
                   )}

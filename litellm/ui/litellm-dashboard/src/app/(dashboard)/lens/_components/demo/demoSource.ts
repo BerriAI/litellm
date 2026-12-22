@@ -82,6 +82,7 @@ const sliceRecords = (filters: FacetFilters, people: readonly DemoPerson[], peri
   const records = demoRecords();
   const ids = new Set(people.map(({ id }) => id));
   const inPeriod = ({ day }: { day: string }) => period !== null && isWithin(day, period);
+  const inScope = (record: { day: string; user: string }) => inPeriod(record) && ids.has(record.user);
   const inProject = ({ project }: { project: string }) => allows(filters.project, project);
   const splitsGateway = filters.project.length + filters.client.length + filters.model.length > 0;
   const days = period ? dayCount(period) : 0;
@@ -91,11 +92,9 @@ const sliceRecords = (filters: FacetFilters, people: readonly DemoPerson[], peri
   return {
     people,
     days,
-    sessions: records.sessions.filter(
-      (session) => inPeriod(session) && ids.has(session.user) && inProject(session) && byClientAndModel(session),
-    ),
+    sessions: records.sessions.filter((session) => inScope(session) && inProject(session) && byClientAndModel(session)),
     pullRequests: records.pullRequests.filter(
-      (pr) => inPeriod(pr) && ids.has(pr.user) && inProject(pr) && allows(filters.client, pr.client ?? OTHER_CLIENT),
+      (pr) => inScope(pr) && inProject(pr) && allows(filters.client, pr.client ?? OTHER_CLIENT),
     ),
     defects: records.defects.filter((defect) => engineering && inPeriod(defect) && inProject(defect)),
     deployments: records.deployments.filter((deploy) => engineering && inPeriod(deploy) && inProject(deploy)),
@@ -171,6 +170,7 @@ const outcomesReport = (
   const before = previous && sliceRecords(filters, engineers, previous);
   const prs = mergedPrs(filters, now, before);
   const splitByModel = prs.kind === "unavailable";
+  const countsUnlinked = !splitByModel && filters.client.includes(OTHER_CLIENT);
   const months = chartPeriods(period).flatMap(({ month, period: window }) => {
     const covered = overlap(window, DEMO_COVERAGE);
     if (!covered) return [];
@@ -197,7 +197,7 @@ const outcomesReport = (
     delivery: deliveryHealth(filters, now),
     cache: cacheUse(now),
     isNarrowed: filters.project.length + filters.client.length > 0,
-    unlinkedPrs: filters.client.includes(OTHER_CLIENT) ? now.pullRequests.filter((pr) => pr.client === null).length : 0,
+    unlinkedPrs: countsUnlinked ? now.pullRequests.filter(({ client }) => client === null).length : 0,
   };
 };
 

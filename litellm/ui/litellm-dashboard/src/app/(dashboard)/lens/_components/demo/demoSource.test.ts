@@ -205,6 +205,7 @@ it("credits every merged PR to exactly one client, with unlinked PRs under other
   expect(other?.unlinkedPrs).toBeGreaterThan(0);
   expect(other?.unlinkedPrs).toBeLessThanOrEqual(valueOf(other?.mergedPrs) ?? 0);
   expect(report({ client: ["claude-code"] }).outcomes?.unlinkedPrs).toBe(0);
+  expect(report({ client: ["other"], model: ["gpt-6.2-sol"] }).outcomes?.unlinkedPrs).toBe(0);
 });
 
 describe("cache share", () => {
