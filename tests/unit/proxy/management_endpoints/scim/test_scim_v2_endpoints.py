@@ -575,12 +575,12 @@ def scim_test_client():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("endpoint", "order"),
-    [("Users", ({"created_at": "desc"}, {"user_id": "asc"})), ("Groups", {"created_at": "desc"})],
+    ("endpoint", "id_column"),
+    [("Users", "user_id"), ("Groups", "team_id")],
 )
 @pytest.mark.parametrize(("requested_count", "effective_count"), [(0, 0), (200, 100), (1000, 100)])
 async def test_scim_collection_endpoints_clamp_requested_page_size(
-    scim_test_client, endpoint, order, requested_count, effective_count, mocker
+    scim_test_client, endpoint, id_column, requested_count, effective_count, mocker
 ):
     """SCIM list endpoints accept zero and cap larger client page requests."""
     mock_prisma_client = MagicMock()
@@ -603,7 +603,7 @@ async def test_scim_collection_endpoints_clamp_requested_page_size(
         where={},
         skip=0,
         take=effective_count,
-        order=order,
+        order=({"created_at": "desc"}, {id_column: "asc"}),
     )
     assert response.json()["itemsPerPage"] == 0
 

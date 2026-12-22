@@ -154,6 +154,25 @@ def test_user_filter_and_scim_pages_order_tied_creation_times_by_user_id(gateway
     assert listed == {"/user/filter/ui": tuple(sorted(ids)), "/scim/v2/Users": tuple(sorted(ids))}
 
 
+def test_scim_group_pages_order_tied_creation_times_by_team_id(gateway: Gateway, scenario: Scenario) -> None:
+    prefix: Final = f"sort-created-tie-{uuid4().hex}"
+    ids: Final = tuple(scenario.team(team_id=f"{prefix}-{index}") for index in (4, 2, 5, 1, 3, 0))
+    write_rows(
+        "UPDATE \"LiteLLM_TeamTable\" SET created_at = timestamp '2040-01-01', team_alias = %s WHERE team_id LIKE %s",
+        (prefix, f"{prefix}-%"),
+    )
+    pages: Final = tuple(
+        gateway.request(
+            "GET",
+            "/scim/v2/Groups",
+            params={"startIndex": str(start), "count": "2", "filter": f'displayName eq "{prefix}"'},
+        )
+        for start in (1, 3, 5)
+    )
+    assert all(page.status_code == 200 for page in pages), [page.text for page in pages]
+    assert tuple(group["id"] for page in pages for group in page.json()["Resources"]) == tuple(sorted(ids))
+
+
 @pytest.mark.parametrize("field", ("status", "key_count"))
 def test_computed_user_sorts_preserve_filters(field: str, gateway: Gateway, scenario: Scenario) -> None:
     team: Final = scenario.team()
