@@ -769,9 +769,11 @@ def test_sync_logging_sends_the_last_partial_batch_at_exit(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:
     sent: Final[list[str]] = []
+    timeouts: Final[list[float]] = []
 
     def record(request: httpx.Request) -> httpx.Response:
         sent.extend(run["name"] for run in json.loads(request.content)["post"])
+        timeouts.append(request.extensions["timeout"]["read"])
         return httpx.Response(200, json={})
 
     exit_hooks: Final[list[Callable[[], None]]] = []
@@ -787,6 +789,7 @@ def test_sync_logging_sends_the_last_partial_batch_at_exit(
     exit_hooks[0]()
 
     assert sent == ["a", "b", "c"]
+    assert timeouts[1] <= 10 < timeouts[0], "an unresponsive host must not keep a finished script open for minutes"
     assert logger.log_queue == []
 
 

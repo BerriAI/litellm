@@ -37,6 +37,8 @@ from litellm.types.integrations.langsmith import *
 from litellm.types.utils import StandardCallbackDynamicParams, StandardLoggingPayload
 
 _RUN_RESPONSE: Final = TypeAdapter(object)
+# A finished script should not stay open for the full request timeout when LangSmith does not answer
+EXIT_FLUSH_TIMEOUT_SECONDS: Final = 10.0
 
 
 class _DynamicParamsKwargs(TypedDict, total=False, extra_items=object):
@@ -578,7 +580,8 @@ class LangsmithLogger(CustomBatchLogger):
 
     def _flush_at_exit(self) -> None:
         if self.log_queue:
-            self._send_batch()
+            exit_client: Final = get_httpx_client({"timeout": EXIT_FLUSH_TIMEOUT_SECONDS})
+            asyncio.run(self._send_queue_objects(self._take_queue_objects(), exit_client))
 
     def _send_batch(self):
         """Sends the queued events and removes them from the queue"""
