@@ -525,7 +525,8 @@ fn borrows(settings: &Option<PriorityReservationSettings>) -> bool {
 /// `priority_reservation` and its settings, and the `s3_callback_params` of `s3_v2` are honored
 /// unless [`s3_log::python_hosted`] names them. The Prometheus logger reads
 /// `prometheus_emit_stream_label` unless it is written as a value `lax_bool` reads as on and the
-/// proxy's `is True` as off, where the two would label the same requests differently.
+/// proxy's `is True` as off, where the two would label the same requests differently, and
+/// `callbacks::payloads` reads `turn_off_message_logging` under the same condition.
 /// `default_internal_user_params` is named only when a call can create a user. The others the Rust
 /// app does not read only shape another route or the UI, as [`elsewhere::litellm`] lists.
 fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
@@ -546,6 +547,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         set_verbose: _,
         require_auth_for_metrics_endpoint: _,
         prometheus_emit_stream_label,
+        turn_off_message_logging,
         prometheus_initialize_budget_metrics,
         prometheus_exclude_metrics: _,
         prometheus_exclude_labels: _,
@@ -591,6 +593,9 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
                 flag.as_ref().is_some_and(|value| value.valid() != Some(&false))
             },
             prometheus_emit_stream_label => |flag: &Option<IsTrueFlag>| {
+                flag.is_some_and(IsTrueFlag::is_on_only_by_lax_bool)
+            },
+            turn_off_message_logging => |flag: &Option<IsTrueFlag>| {
                 flag.is_some_and(IsTrueFlag::is_on_only_by_lax_bool)
             },
             service_callback => |callbacks: &Option<Value>| {
@@ -868,6 +873,10 @@ mod tests {
     #[case::prometheus_emit_stream_label_is_true_text(
         "litellm_settings:\n  prometheus_emit_stream_label: \"true\"\n",
         "litellm_settings.prometheus_emit_stream_label"
+    )]
+    #[case::turn_off_message_logging_is_text(
+        "litellm_settings:\n  turn_off_message_logging: \"true\"\n",
+        "litellm_settings.turn_off_message_logging"
     )]
     #[case::prometheus_emit_stream_label_is_one(
         "litellm_settings:\n  prometheus_emit_stream_label: 1\n",

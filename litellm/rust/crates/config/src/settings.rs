@@ -497,6 +497,7 @@ pub struct LiteLlmSettings {
     /// As written: the proxy leaves `/metrics` open only when this is exactly `false`.
     pub require_auth_for_metrics_endpoint: Option<Value>,
     pub prometheus_emit_stream_label: Option<IsTrueFlag>,
+    pub turn_off_message_logging: Option<IsTrueFlag>,
     pub prometheus_exclude_metrics: Option<Lenient<BTreeSet<String>>>,
     pub prometheus_exclude_labels: Option<Lenient<BTreeSet<String>>>,
     pub prometheus_initialize_budget_metrics: Option<Lenient<bool>>,
