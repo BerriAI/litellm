@@ -299,6 +299,40 @@ def test_streamed_image_blocked_before_its_first_event_falls_back(gateway: Gatew
         assert _targets(wire) == (f"/blocked/images/{path}", f"/fallback/images/{path}")
 
 
+# Event shape from a live Azure OpenAI gpt-image-1-mini streamed edit (api-version 2025-04-01-preview) on 2026-12-22
+_AZURE_STREAMED_MODERATION_BLOCKED: Final[dict[str, JsonValue]] = {
+    "type": "error",
+    "error": {
+        "type": "image_generation_user_error",
+        "code": "moderation_blocked",
+        "message": "Your request was rejected by the safety system. If you believe this is an error, contact us "
+        "at Azure support ticket and include the request ID 00000000-0000-4000-8000-000000000000. "
+        "safety_violations=[sexual].",
+        "param": None,
+    },
+    "sequence_number": 0,
+}
+
+
+def test_streamed_azure_image_edit_blocked_before_its_first_event_falls_back(gateway: Gateway) -> None:
+    def respond(request: Request) -> Reply:
+        if request.target.startswith("/blocked/"):
+            return Reply(content_type="text/event-stream", chunks=(_sse(_AZURE_STREAMED_MODERATION_BLOCKED),))
+        return Reply(content_type="text/event-stream", chunks=(_streamed_completed_image("image_edit"),))
+
+    with wire_server(respond) as wire, gateway.scenario() as scenario:
+        blocked: Final = scenario.model(model=_AZURE.model, api_base=f"{wire.url}/blocked", **_AZURE.parameters)
+        fallback: Final = scenario.model(model=_AZURE.model, api_base=f"{wire.url}/fallback", **_AZURE.parameters)
+        key: Final = scenario.key(router_settings={"content_policy_fallbacks": [{blocked: [fallback]}]})
+        response: Final = _stream_image(gateway, "edit", blocked, key)
+        assert response.status_code == 200, response.text
+        assert _FALLBACK_IMAGE in response.text, response.text
+        assert _targets(wire) == (
+            _AZURE.target("blocked", _AZURE.model, "images/edits"),
+            _AZURE.target("fallback", _AZURE.model, "images/edits"),
+        )
+
+
 @_STREAMED_KINDS
 def test_client_leaving_before_a_streamed_image_is_blocked_does_not_start_the_fallback(
     gateway: Gateway, kind: str, path: str
