@@ -289,6 +289,7 @@ from litellm.responses.streaming_iterator import (
 from litellm.router import Router
 from litellm.router_api import RoutingContext, fallback_target_name
 from litellm.router_strategy.auto_router.auto_router_model_naming import AUTO_ROUTER_MODEL_PREFIX
+from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.interactions import InteractionsAPIResponse
 from litellm.types.llms.openai import ResponseIncompleteEvent
@@ -806,7 +807,8 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: Mapping[str, 
         response, (BaseGoogleGenAIGenerateContentStreamingIterator, AsyncCustomGenerateContentStreamingIterator)
     ):
         return await _log_google_genai_stream_on_disconnect(logging_obj, response)
-    chunks: Final[object] = getattr(response, "chunks", None)
+    chunk_stream: Final = _chunk_collecting_stream(response)
+    chunks: Final[object] = getattr(chunk_stream, "chunks", None)
     chunk_source: Final[object] = chunks
     if not isinstance(chunks, list) or not chunks:
         return False
@@ -815,7 +817,11 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: Mapping[str, 
         len(chunks),
         request_data.get("litellm_call_id"),
     )
-    messages: Final[object] = getattr(response, "messages", None)
+    messages: Final[object] = getattr(
+        chunk_stream,
+        "messages",
+        logging_obj.messages if isinstance(chunk_stream, TextCompletionStreamWrapper) else None,
+    )
     try:
         partial_response: Final = await asyncio.to_thread(
             litellm.stream_chunk_builder,
@@ -828,7 +834,7 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: Mapping[str, 
         return False
     if partial_response is None:
         return False
-    wrapper_model: Final = getattr(response, "model", None)
+    wrapper_model: Final = getattr(chunk_stream, "model", None)
     builder_recovered_the_routed_model: Final = _assembled_model_came_from_a_later_chunk(
         chunks, partial_response.model
     ) and not _assembled_model_is_the_name_the_client_asked_for(request_data, partial_response.model)
@@ -842,7 +848,7 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: Mapping[str, 
             _choices_without_unobserved_finish_reasons(
                 partial_response.choices,
                 ChunkProcessor.choice_indices_with_observed_finish_reason(object_items(chunk_source)),
-                finish_evidence_of(response),
+                finish_evidence_of(chunk_stream),
             )
         )
     return await _dispatch_disconnect_billing_event(logging_obj, partial_response)
@@ -878,6 +884,13 @@ _DETACHED_STREAM_DRAINS: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: s
 
 def _unwrapped_stream(response: object) -> object:
     return response.inner if isinstance(response, HiddenParamsAsyncIteratorWrapper) else response
+
+
+def _chunk_collecting_stream(response: object) -> object:
+    stream: Final = _unwrapped_stream(response)
+    if not isinstance(stream, TextCompletionStreamWrapper):
+        return response
+    return stream if stream.source_stream is None else stream.source_stream
 
 
 def arm_disconnect_drain(response: object) -> None:
