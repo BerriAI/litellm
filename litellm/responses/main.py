@@ -588,6 +588,7 @@ async def aresponses_api_with_mcp(
                         MappingProxyType({**kwargs, "metadata": metadata, "model": model})
                     ),
                     request_trace_id=_langfuse_request_trace_id(request_kwargs, tool_trace_id),
+                    request_logging_obj=logging_obj,
                 )
 
                 if tool_results:
@@ -788,6 +789,21 @@ def _bridge_kwargs(
     return MappingProxyType({key: value for key, value in kwargs.items() if key not in dropped_keys})
 
 
+def _without_top_logprobs_the_bridged_reply_loses(
+    bridge_kwargs: Mapping[str, object], custom_llm_provider: str | None, allowed_openai_params: Sequence[str] | None
+) -> Mapping[str, object] | _UntranslatableResponsesFields:
+    if custom_llm_provider != "databricks" or bridge_kwargs.get("top_logprobs") is None:
+        return bridge_kwargs
+    if "top_logprobs" in (
+        *_explicitly_dropped_fields(bridge_kwargs),
+        *allowed_openai_param_names(allowed_openai_params),
+    ):
+        return bridge_kwargs
+    if not drops_unsupported_params(bridge_kwargs.get("drop_params")):
+        return _UntranslatableResponsesFields(("top_logprobs",))
+    return MappingProxyType({key: value for key, value in bridge_kwargs.items() if key != "top_logprobs"})
+
+
 def _raise_untranslatable_responses_fields(
     failure: _UntranslatableResponsesFields, model: str, custom_llm_provider: str | None
 ) -> NoReturn:
@@ -813,7 +829,14 @@ def _chat_completions_bridge_kwargs(
     custom_llm_provider: str | None,
     prompt_kwargs: Mapping[str, object],
 ) -> Mapping[str, object]:
-    bridge_kwargs: Final = _bridge_kwargs(kwargs, responses_api_provider_config, allowed_openai_params)
+    translatable_kwargs: Final = _bridge_kwargs(kwargs, responses_api_provider_config, allowed_openai_params)
+    bridge_kwargs: Final = (
+        translatable_kwargs
+        if isinstance(translatable_kwargs, _UntranslatableResponsesFields)
+        else _without_top_logprobs_the_bridged_reply_loses(
+            translatable_kwargs, custom_llm_provider, allowed_openai_params
+        )
+    )
     if isinstance(bridge_kwargs, _UntranslatableResponsesFields):
         _raise_untranslatable_responses_fields(bridge_kwargs, model, custom_llm_provider)
     chat_kwargs: Final = bridged_audio_output_request({**bridge_kwargs, **prompt_kwargs}, model, custom_llm_provider)

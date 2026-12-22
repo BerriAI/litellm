@@ -144,6 +144,7 @@ from litellm.proxy.guardrails.tool_name_extraction import (
     TOOL_CAPABLE_CALL_TYPES,
     extract_request_tool_names,
 )
+from litellm.proxy.management.roles.authorize import widened_by_roles
 from litellm.proxy.route_llm_request import route_request
 from litellm.proxy.spend_tracking.budget_reservation import get_budget_window_start
 from litellm.proxy.spend_tracking.carried_budget_state import carry_organization_budget_state
@@ -1869,7 +1870,7 @@ async def common_checks(
         route_template=get_request_route_template(request),
     )
 
-    _is_route_allowed: Final = _is_api_route_allowed(
+    _is_route_allowed: Final = widened_by_roles(_is_api_route_allowed, request, valid_token)(
         route=route,
         request=request,
         request_data=request_body_for_route_check,

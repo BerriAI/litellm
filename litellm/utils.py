@@ -1711,9 +1711,9 @@ def function_setup(
 
         if add_breadcrumb:
             try:
-                from litellm.litellm_core_utils.core_helpers import safe_deep_copy
+                from litellm.litellm_core_utils.core_helpers import safe_deep_copy, with_parent_otel_span_hidden
 
-                details_to_log = safe_deep_copy(kwargs)
+                details_to_log = safe_deep_copy(with_parent_otel_span_hidden(kwargs))
             except Exception:
                 details_to_log = kwargs
 
@@ -6086,21 +6086,25 @@ def remove_additional_properties(schema: _SchemaT) -> _SchemaT:
 _remove_additional_properties = remove_additional_properties
 
 
+_SCHEMA_NAME_MAPS: Final = frozenset(
+    {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies"}
+)
+
+
 def remove_strict_from_schema(schema: _SchemaT) -> _SchemaT:
     """
     Relevant Issues: https://github.com/BerriAI/litellm/issues/6136, https://github.com/BerriAI/litellm/issues/6088
     """
     if isinstance(schema, dict):
-        # Remove the 'additionalProperties' key if it exists and is set to False
-        if "strict" in schema:
-            del schema["strict"]
-
-        # Recursively process all dictionary values
+        schema.pop("strict", None)
         for key, value in schema.items():
-            remove_strict_from_schema(value)
+            if key in _SCHEMA_NAME_MAPS and isinstance(value, dict):
+                for named_schema in value.values():
+                    remove_strict_from_schema(named_schema)
+            else:
+                remove_strict_from_schema(value)
 
     elif isinstance(schema, list):
-        # Recursively process all items in the list
         for item in schema:
             remove_strict_from_schema(item)
 

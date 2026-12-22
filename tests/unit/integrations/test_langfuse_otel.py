@@ -1286,6 +1286,45 @@ class TestDerivedTraceFields:
             }
         ]
 
+    @pytest.mark.parametrize(
+        ("content", "expected"),
+        [
+            pytest.param(
+                [
+                    {"type": "output_text", "text": "Part one. ", "annotations": []},
+                    {"type": "output_text", "text": "Part two.", "annotations": []},
+                ],
+                {"role": "assistant", "content": "Part one. Part two."},
+                id="every_output_text_part_is_joined",
+            ),
+            pytest.param(
+                [{"type": "refusal", "refusal": "I can't help with that."}],
+                {"role": "assistant", "content": "", "refusal": "I can't help with that."},
+                id="refusal_only_message_keeps_its_refusal",
+            ),
+            pytest.param(
+                [
+                    {"type": "output_text", "text": "Partial answer. ", "annotations": []},
+                    {"type": "refusal", "refusal": "I can't continue."},
+                ],
+                {"role": "assistant", "content": "Partial answer. ", "refusal": "I can't continue."},
+                id="refusal_after_text_keeps_both",
+            ),
+            pytest.param([], {"role": "assistant", "content": ""}, id="empty_content_logs_an_empty_message"),
+        ],
+    )
+    def test_responses_api_message_output_keeps_every_content_part(
+        self, content: list[dict[str, object]], expected: dict[str, str]
+    ) -> None:
+        response_obj: Final = ResponsesAPIResponse(
+            id="response-parts",
+            created_at=1625247700,
+            output=[{"type": "message", "id": "msg-1", "status": "completed", "role": "assistant", "content": content}],
+        )
+        attributes: Final = _emitted({"call_type": "aresponses", "litellm_params": {"metadata": {}}}, response_obj)
+
+        assert json.loads(str(attributes["langfuse.observation.output"])) == [expected]
+
     def test_tags_merge_caller_request_and_default_tags_in_order(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(litellm, "langfuse_default_tags", ["cache_hit", "user_api_key_alias"])
         attributes: Final = _emitted(
@@ -2061,3 +2100,60 @@ def test_calls_are_logged_and_grouped_without_the_langfuse_sdk_installed() -> No
     with patch.dict(sys.modules, {**not_installed, "langfuse": None, "litellm.integrations.langfuse.langfuse_sdk": None}):
         assert _trace_ids_of_calls(named, named) == (resolve_trace_id("order-1234"),) * 2
         assert len(set(_trace_ids_of_calls({}, {}))) == 2
+
+
+_CHART_QUESTION: Final = {"type": "text", "text": "What does this chart show?"}
+_CHART_IMAGE: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}
+_CHART_TOOL_NOTE: Final = {"type": "text", "text": "Rendered the chart."}
+_CHART_TOOL_IMAGE: Final = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}
+_MESSAGES_WITH_ATTACHMENTS: Final = [
+    {
+        "role": "user",
+        "content": [
+            _CHART_QUESTION,
+            _CHART_IMAGE,
+            {"type": "tool_result", "tool_use_id": "toolu_chart", "content": [_CHART_TOOL_NOTE, _CHART_TOOL_IMAGE]},
+        ],
+    }
+]
+_MESSAGES_WITHOUT_ATTACHMENTS: Final = [
+    {
+        "role": "user",
+        "content": [
+            _CHART_QUESTION,
+            {"type": "tool_result", "tool_use_id": "toolu_chart", "content": [_CHART_TOOL_NOTE]},
+        ],
+    }
+]
+_STRIP_SETTING_CASES: Final = pytest.mark.parametrize(
+    ("strip", "exported_messages"),
+    [(True, _MESSAGES_WITHOUT_ATTACHMENTS), (False, _MESSAGES_WITH_ATTACHMENTS)],
+    ids=["strip_on", "strip_off"],
+)
+
+
+@_STRIP_SETTING_CASES
+def test_observation_and_trace_input_drop_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip: bool, exported_messages: list[dict[str, object]]
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+
+    attributes: Final = _emitted(
+        {"call_type": "acompletion", "messages": _MESSAGES_WITH_ATTACHMENTS, "litellm_params": {"metadata": {}}}
+    )
+
+    assert {
+        key: json.loads(str(attributes[key])) for key in ("langfuse.observation.input", "langfuse.trace.input")
+    } == {"langfuse.observation.input": exported_messages, "langfuse.trace.input": exported_messages}
+
+
+@_STRIP_SETTING_CASES
+def test_observation_input_messages_drop_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip: bool, exported_messages: list[dict[str, object]]
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    span: Final = _TRACER.start_span("litellm_request")
+
+    LangfuseLLMObsOTELAttributes.set_messages(span, {"messages": _MESSAGES_WITH_ATTACHMENTS})
+
+    assert json.loads(str(span.attributes["langfuse.observation.input"])) == {"messages": exported_messages}
