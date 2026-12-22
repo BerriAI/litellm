@@ -6404,3 +6404,46 @@ def test_create_model_info_response_keeps_supported_endpoints_off_names_sharing_
         "catalog-embed": ("/v1/embeddings",),
         "catalog-chat": None,
     }
+
+
+def test_listing_more_deployments_than_the_model_info_cache_holds_resolves_each_once():
+    from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
+
+    names = tuple(f"listed-{index}" for index in range(DEFAULT_MAX_LRU_CACHE_SIZE + 6))
+    router = litellm.Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": "openai/gpt-4o", "api_key": "test-key"}} for name in names
+        ]
+    )
+
+    def listing() -> list[object]:
+        return [create_model_info_response(model_id=name, provider="openai", llm_router=router) for name in names]
+
+    first = listing()
+    resolved_by_first = router.registry().deployment_model_info_cache().cache_info().misses
+    second = listing()
+
+    assert second == first
+    assert router.registry().deployment_model_info_cache().cache_info().misses == resolved_by_first
+
+
+def test_listing_shows_supported_endpoints_of_a_model_registered_after_it_was_first_listed():
+    from litellm.litellm_core_utils import model_cost_table
+
+    model = "openai/listed-before-it-was-registered"
+    router = litellm.Router(
+        model_list=[{"model_name": "late-catalog", "litellm_params": {"model": model, "api_key": "test-key"}}]
+    )
+    before = create_model_info_response(model_id="late-catalog", provider="openai", llm_router=router)
+
+    litellm.register_model(
+        {model: {"litellm_provider": "openai", "mode": "embedding", "supported_endpoints": ["/v1/embeddings"]}}
+    )
+    try:
+        after = create_model_info_response(model_id="late-catalog", provider="openai", llm_router=router)
+    finally:
+        litellm.model_cost.pop(model, None)
+        model_cost_table.changed_in_place()
+
+    assert "supported_endpoints" not in before
+    assert after["supported_endpoints"] == ("/v1/embeddings",)
