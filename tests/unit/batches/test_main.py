@@ -1790,3 +1790,32 @@ def test_retrieve__model_that_is_not_a_string_skips_provider_config_lookup(seams
 
     assert result is seams.openai.retrieve_batch.return_value
     assert config_lookup.call_count == 0, config_lookup.call_args_list
+
+
+class _RecordingDeploymentCallTypes(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.pre_call: tuple[object, ...] = ()
+        self.failure: tuple[object, ...] = ()
+
+    async def async_pre_call_deployment_hook(self, kwargs: dict[str, object], call_type: object) -> None:
+        self.pre_call = (*self.pre_call, call_type)
+
+    async def async_post_call_failure_deployment_hook(
+        self, request_data: object, exception: Exception, call_type: object, fallback_depth: int | None = None
+    ) -> None:
+        self.failure = (*self.failure, call_type)
+
+
+@pytest.mark.asyncio
+async def test_batch_list_reports_no_call_type_to_pre_call_and_failure_deployment_hooks(
+    seams: Seams, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hook: Final = _RecordingDeploymentCallTypes()
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+    seams.openai.list_batches.side_effect = RuntimeError("provider down")
+
+    with pytest.raises(RuntimeError, match="provider down"):
+        await bm.alist_batches(limit=1, custom_llm_provider="openai")
+
+    assert (hook.pre_call, hook.failure) == ((None,), (None,))
