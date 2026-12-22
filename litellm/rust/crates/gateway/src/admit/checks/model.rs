@@ -21,11 +21,12 @@ use super::{
 /// `RULES` in `litellm/rust_bridge/catalog.py` lists them. Python answers any other provider
 /// through an adapter the gateway has not been compared with. A provider the Rust route serves but
 /// `CostProvider` does not price stays with Python too, since the gateway would charge it nothing.
-const MESSAGES_PROVIDERS: [LlmProviders; 7] = [
+const MESSAGES_PROVIDERS: [LlmProviders; 8] = [
     LlmProviders::Anthropic,
     LlmProviders::AzureAi,
     LlmProviders::Bedrock,
     LlmProviders::BedrockMantle,
+    LlmProviders::Deepseek,
     LlmProviders::Minimax,
     LlmProviders::Tencent,
     LlmProviders::VertexAi,

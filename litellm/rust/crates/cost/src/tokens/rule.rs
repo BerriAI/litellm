@@ -4,7 +4,7 @@
 //! (`llms/bedrock/cost_calculation.py`), Vertex multiplies its regional endpoint uplift, Azure AI nothing. Bedrock
 //! Mantle has no branch of its own, so Python prices it with `generic_cost_per_token` alone and bills its web search per
 //! call, as Bedrock does for a row it did not look up by name. MiniMax is priced the same way, through the fallback
-//! branch of `cost/dispatch.py` `_provider_cost`, and Tencent through a branch that leaves the service tier out
+//! branch of `cost/dispatch.py` `_provider_cost`, and DeepSeek and Tencent through branches that leave the service tier out
 
 use std::num::NonZeroU64;
 
@@ -93,7 +93,7 @@ impl Rule {
             }
             Provider::AzureAi => Ok(Self::AzureAi),
             Provider::Minimax => Ok(Self::Generic { tiered: true }),
-            Provider::Tencent => Ok(Self::Generic { tiered: false }),
+            Provider::Deepseek | Provider::Tencent => Ok(Self::Generic { tiered: false }),
             Provider::Other(_) => Err(Kind::Tokens),
         }
     }
@@ -292,6 +292,7 @@ mod tests {
 
     #[rstest]
     #[case::minimax(Provider::Minimax, ServiceTier::Priority)]
+    #[case::deepseek(Provider::Deepseek, ServiceTier::Standard)]
     #[case::tencent(Provider::Tencent, ServiceTier::Standard)]
     fn a_generic_provider_bills_the_tier_its_python_branch_passes_on(
         #[case] provider: Provider,

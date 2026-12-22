@@ -70,6 +70,7 @@ fn seller(table: &impl PricingTable, key: &str) -> Option<CostProvider> {
         Provider::BedrockMantle => Some(CostProvider::BedrockMantle),
         Provider::VertexAi => Some(CostProvider::VertexAi),
         Provider::AzureAi => Some(CostProvider::AzureAi),
+        Provider::Deepseek => Some(CostProvider::Deepseek),
         Provider::Minimax => Some(CostProvider::Minimax),
         Provider::Tencent => Some(CostProvider::Tencent),
         Provider::Other(_) => None,

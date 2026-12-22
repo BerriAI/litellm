@@ -218,7 +218,7 @@ const BEDROCK_PROVIDER: &str = "bedrock";
 const EDENAI_PROVIDER: &str = "edenai";
 
 /// The providers beside Azure AI whose Python Messages config reads `litellm.api_key`.
-const MODULE_API_KEY_PROVIDERS: [&str; 3] = [EDENAI_PROVIDER, "minimax", "tencent"];
+const MODULE_API_KEY_PROVIDERS: [&str; 4] = ["deepseek", EDENAI_PROVIDER, "minimax", "tencent"];
 const BEDROCK_PASSTHROUGH_PARAMS: [&str; 2] = ["model_id", "guardrailConfig"];
 const BEDROCK_METADATA_PARAMS: [&str; 2] = ["metadata", "litellm_metadata"];
 const BEDROCK_SPEND_LOGS_METADATA: &str = "spend_logs_metadata";
@@ -1849,6 +1849,7 @@ mod tests {
     #[case::a_provider_that_reads_it(Some("minimax"), json!({"api_key": "module"}), Some("module"))]
     #[case::tencent_reads_it(Some("tencent"), json!({"api_key": "module"}), Some("module"))]
     #[case::edenai_reads_it(Some("edenai"), json!({"api_key": "module"}), Some("module"))]
+    #[case::deepseek_reads_it(Some("deepseek"), json!({"api_key": "module"}), Some("module"))]
     #[case::empty(Some("minimax"), json!({"api_key": ""}), None)]
     #[case::unset(Some("minimax"), json!({}), None)]
     #[case::a_provider_that_does_not(Some("anthropic"), json!({"api_key": "module"}), None)]
