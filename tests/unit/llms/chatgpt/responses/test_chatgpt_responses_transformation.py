@@ -5,10 +5,11 @@ Source: litellm/llms/chatgpt/responses/transformation.py
 """
 
 import base64
+import functools
 import json
 from collections.abc import Generator
 from pathlib import Path
-from typing import Final
+from typing import Final, cast
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -955,6 +956,23 @@ def test_json_in_instruction_turns_keeps_caller_instructions_in_place(role: str)
         {"role": "developer", "content": "Answer as JSON."},
         {"role": "user", "content": user_content},
     ]
+
+
+@pytest.mark.usefixtures("chatgpt_token_dir")
+def test_json_object_request_with_deeply_nested_user_content_still_reaches_the_codex_backend() -> None:
+    nested_part: Final = functools.reduce(lambda inner, _: [inner], range(990), cast(object, "Paris"))
+    upstream: Final = _completed_codex_upstream('{"city": "Paris", "country": "France"}')
+    litellm.responses(
+        model="chatgpt/gpt-6.1-sol",
+        instructions=_JSON_INSTRUCTION,
+        input=[{"role": "user", "content": [nested_part]}],
+        text={"format": {"type": "json_object"}},
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(upstream))),
+    )
+    forwarded: Final = _FORWARDED_REQUEST.validate_python(json.loads(upstream.call_args.args[0].content))
+
+    assert forwarded["input"][0] == {"role": "developer", "content": _JSON_INSTRUCTION}
+    assert forwarded["input"][1] == {"role": "user", "content": [nested_part]}
 
 
 @pytest.mark.usefixtures("chatgpt_token_dir")

@@ -1,5 +1,4 @@
-from collections import deque
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final, cast
 
 import httpx
@@ -73,22 +72,24 @@ def _system_item_as_developer(item: ResponseInputItemParam) -> ResponseInputItem
     )
 
 
-def _mentions_json(value: object) -> bool:
-    remaining: Final = deque((value,))
-    while remaining:
-        match node := remaining.pop():
-            case str() as text_value:
-                if "json" in text_value.lower():
-                    return True
-            case {"role": "user" | "developer", "content": object() as content}:
-                remaining.append(content)
-            case {"text": object() as text}:
-                remaining.append(text)
-            case list():
-                remaining.extend(reversed(cast("list[object]", node)))  # cast-ok: matched any list
-            case _:
-                continue
-    return False
+def _as_items(value: object) -> Sequence[object]:
+    return cast("list[object]", value) if isinstance(value, list) else (value,)  # cast-ok: isinstance checked the list
+
+
+def _text_mentions_json(part: object) -> bool:
+    match part:
+        case (str() as text) | {"text": str() as text}:
+            return "json" in text.lower()
+        case _:
+            return False
+
+
+def _turn_mentions_json(turn: object) -> bool:
+    match turn:
+        case {"role": "user" | "developer", "content": object() as content}:
+            return any(map(_text_mentions_json, _as_items(content)))
+        case _:
+            return False
 
 
 def _json_object_instructions_missing_from_input(request: object, base_instructions: str) -> str | None:
@@ -96,10 +97,10 @@ def _json_object_instructions_missing_from_input(request: object, base_instructi
         case {
             "text": {"format": {"type": "json_object"}},
             "instructions": str() as instructions,
-            "input": object() as input_items,
-        } if not _mentions_json(input_items):
+            "input": object() as turns,
+        } if not any(map(_turn_mentions_json, _as_items(turns))):
             caller_instructions: Final = instructions.replace(base_instructions, "").strip()
-            return caller_instructions if _mentions_json(caller_instructions) else None
+            return caller_instructions if _text_mentions_json(caller_instructions) else None
         case _:
             return None
 
