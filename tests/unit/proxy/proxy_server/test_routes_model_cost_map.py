@@ -156,8 +156,8 @@ def test_reload_model_cost_map_says_nothing_was_fetched_when_the_bundled_map_is_
     assert response.status_code == 200, response.text
     assert normalize(response.json(), volatile=_VOLATILE) == {
         "message": (
-            f"Reinstalled the bundled price data ({len(litellm.model_cost)} models). Nothing was fetched from "
-            f"{litellm.model_cost_map_url} because this proxy serves the bundled model cost map only "
+            f"Reinstalled the bundled price data ({len(litellm.model_cost)} models). No remote price data was fetched "
+            "because this proxy serves the bundled model cost map only "
             "(LITELLM_LOCAL_MODEL_COST_MAP=True or LITELLM_OFFLINE_MODE=true)."
         ),
         "status": "success",

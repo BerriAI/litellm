@@ -22782,8 +22782,8 @@ async def reload_model_cost_map(
         provenance: Final = get_model_cost_map_provenance()
         is_env_forced: Final = reload_result.source == "local"
         reload_message: Final = (
-            f"Reinstalled the bundled price data ({models_count} models). Nothing was fetched from "
-            f"{litellm.model_cost_map_url} because this proxy serves the bundled model cost map only "
+            f"Reinstalled the bundled price data ({models_count} models). No remote price data was fetched "
+            "because this proxy serves the bundled model cost map only "
             "(LITELLM_LOCAL_MODEL_COST_MAP=True or LITELLM_OFFLINE_MODE=true)."
             if is_env_forced
             else f"Price data reloaded successfully! {models_count} models updated."
