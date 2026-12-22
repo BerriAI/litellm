@@ -1,6 +1,7 @@
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
+from itertools import product
 from typing import Final
 
 import psycopg
@@ -90,5 +91,5 @@ def test_legacy_spend_logs_date_range_includes_spend_from_the_whole_end_date(gat
         )
         assert rows.status_code == 200, rows.text
         assert sorted(row["request_id"] for row in rows.json()) == sorted(
-            f"{user_id}-{day}-{hour}" for day in days for hour in (0, 9, 23)
+            f"{user_id}-{day}-{hour}" for day, hour in product(days, (0, 9, 23))
         ), rows.text

@@ -5093,7 +5093,15 @@ async def test_view_spend_logs_summarize_unhashed_api_key_without_padding(client
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
 
-def test_view_spend_logs_unsummarized_returns_rows_from_the_whole_end_date(client, monkeypatch):
+def _spend_log_start_is_inside(start_time: str, bounds: Mapping[str, str]) -> bool:
+    compare: Final = {"gte": operator.ge, "gt": operator.gt, "lte": operator.le, "lt": operator.lt}
+    started: Final = datetime.datetime.fromisoformat(start_time)
+    return all(compare[name](started, datetime.datetime.fromisoformat(bound)) for name, bound in bounds.items())
+
+
+def test_view_spend_logs_unsummarized_returns_rows_from_the_whole_end_date(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
     stored_start_times: Final = {
         "before-start": "2024-01-01T23:59:59.999+00:00",
         "start-of-range": "2024-01-02T00:00:00+00:00",
@@ -5101,36 +5109,30 @@ def test_view_spend_logs_unsummarized_returns_rows_from_the_whole_end_date(clien
         "end-date-last-ms": "2024-01-03T23:59:59.999+00:00",
         "day-after-end": "2024-01-04T00:00:00+00:00",
     }
-    compare: Final = {"gte": operator.ge, "gt": operator.gt, "lte": operator.le, "lt": operator.lt}
 
     class WindowedSpendLogs:
-        def __init__(self):
-            self.litellm_spendlogs = self
+        def __init__(self) -> None:
+            self.litellm_spendlogs: Final = self
 
-        async def find_many(self, *args, **kwargs):
-            bounds = kwargs["where"]["startTime"]
+        async def find_many(self, *, where: Mapping[str, Mapping[str, str]], **_: object) -> list[dict[str, str]]:
             return [
                 {"request_id": request_id}
                 for request_id, start_time in stored_start_times.items()
-                if all(
-                    compare[name](datetime.datetime.fromisoformat(start_time), datetime.datetime.fromisoformat(bound))
-                    for name, bound in bounds.items()
-                )
+                if _spend_log_start_is_inside(start_time, where["startTime"])
             ]
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
 
-        def __init__(self):
-            self.db = WindowedSpendLogs()
+        def __init__(self) -> None:
+            self.db: Final = WindowedSpendLogs()
 
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MockPrismaClient())
     app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
     try:
-        response = client.get(
+        response: Final = client.get(
             "/spend/logs",
             params={"start_date": "2024-01-02", "end_date": "2024-01-03", "summarize": "false"},
-            headers={"Authorization": "Bearer sk-test"},
         )
 
         assert response.status_code == 200, response.text
