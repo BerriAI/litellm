@@ -4896,3 +4896,71 @@ async def test_a_messages_answer_saved_before_cache_keys_were_sorted_is_still_se
     )
 
     assert served == saved
+
+
+def test_a_refreshed_answer_is_never_replaced_by_the_one_saved_before_cache_keys_were_sorted(
+    upgraded_local_cache: Cache,
+) -> None:
+    upgraded_local_cache.add_cache(_SAVED_BEFORE_UPGRADE, cache_key=_UNSORTED_CHAT_KEY)
+    completion(**_UNSORTED_CHAT_REQUEST, caching=True, cache={"no-cache": True}, mock_response="refreshed")
+    upgraded_local_cache.cache.delete_cache(upgraded_local_cache.get_cache_key(**_UNSORTED_CHAT_REQUEST))
+
+    served: Final = completion(**_UNSORTED_CHAT_REQUEST, caching=True, mock_response="billed again")
+
+    assert served.choices[0].message.content == "billed again"
+
+
+@pytest.mark.asyncio
+async def test_an_async_refreshed_answer_is_never_replaced_by_the_one_saved_before_cache_keys_were_sorted(
+    upgraded_local_cache: Cache,
+) -> None:
+    upgraded_local_cache.add_cache(_SAVED_BEFORE_UPGRADE, cache_key=_UNSORTED_CHAT_KEY)
+    await litellm.acompletion(
+        **_UNSORTED_CHAT_REQUEST, caching=True, cache={"no-cache": True}, mock_response="refreshed"
+    )
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    upgraded_local_cache.cache.delete_cache(upgraded_local_cache.get_cache_key(**_UNSORTED_CHAT_REQUEST))
+
+    served: Final = await litellm.acompletion(**_UNSORTED_CHAT_REQUEST, caching=True, mock_response="billed again")
+
+    assert served.choices[0].message.content == "billed again"
+
+
+@pytest.mark.asyncio
+async def test_a_refreshed_embedding_is_never_replaced_by_the_one_saved_before_cache_keys_were_sorted(
+    upgraded_local_cache: Cache,
+) -> None:
+    request: Final = {"model": "text-embedding-3-small", "input": "ticket 4182", "encoding_format": "float"}
+    upgraded_local_cache.add_cache(
+        {
+            "embedding": [0.25, 0.5],
+            "index": 0,
+            "object": "embedding",
+            "model": "text-embedding-3-small",
+            "prompt_tokens": 10,
+            "prompt_tokens_details": None,
+            "format_version": EMBEDDING_CACHE_FORMAT_VERSION,
+        },
+        cache_key=_key_before_cache_keys_were_sorted(
+            "model: text-embedding-3-smallinput: ticket 4182encoding_format: float"
+        ),
+    )
+    await litellm.aembedding(**request, caching=True, cache={"no-cache": True}, mock_response=[0.75, 1.0])
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    upgraded_local_cache.cache.delete_cache(upgraded_local_cache.get_cache_key(**request))
+
+    served: Final = await litellm.aembedding(**request, caching=True, mock_response=[0.125, 0.375])
+
+    assert served.data[0]["embedding"] == [0.125, 0.375]
+
+
+def test_an_answer_saved_before_cache_keys_were_sorted_reports_the_key_that_deletes_it(
+    upgraded_local_cache: Cache,
+) -> None:
+    upgraded_local_cache.add_cache(_SAVED_BEFORE_UPGRADE, cache_key=_UNSORTED_CHAT_KEY)
+    hit: Final = completion(**_UNSORTED_CHAT_REQUEST, caching=True, mock_response="billed again")
+    upgraded_local_cache.cache.delete_cache(hit._hidden_params["cache_key"])
+
+    served: Final = completion(**_UNSORTED_CHAT_REQUEST, caching=True, mock_response="billed again")
+
+    assert served.choices[0].message.content == "billed again"

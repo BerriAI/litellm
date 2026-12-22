@@ -398,7 +398,7 @@ def _request_cache_key(request_kwargs: Mapping[str, object]) -> object:
     return litellm.cache.scoped_cache_key(str(caller_key), request_kwargs)
 
 
-def _pre_sort_key_kwargs(call_kwargs: Mapping[str, object]) -> Mapping[str, object]:
+def _pre_sort_key_kwargs(call_kwargs: Mapping[str, object]) -> Mapping[str, PreSortKeyRequest]:
     return {} if "cache_key" in call_kwargs else {PRE_SORT_CACHE_KEY_KWARG: PreSortKeyRequest(dict(call_kwargs))}
 
 
@@ -545,6 +545,8 @@ class LLMCachingHandler:
         self.sync_streaming_chunks: list[object] = []
         self.request_kwargs = _drop_logging_obj_from_kwargs(request_kwargs)
         self.preset_cache_key: object = None
+        self._pre_sort_read: PreSortKeyRequest | None = None
+        self._pre_sort_keys_of_skipped_read: Sequence[str] = ()
         self.original_function = original_function
         self.start_time = start_time
         if litellm.cache is not None and isinstance(litellm.cache.cache, RedisCache):
@@ -723,11 +725,62 @@ class LLMCachingHandler:
             model_prefix=_stored_model_prefix(stored),
         )
 
+    def _pre_sort_read_kwargs(self, call_kwargs: Mapping[str, object]) -> Mapping[str, PreSortKeyRequest]:
+        lookup: Final = _pre_sort_key_kwargs(call_kwargs)
+        self._pre_sort_read = lookup.get(PRE_SORT_CACHE_KEY_KWARG)
+        return lookup
+
+    def _pre_sort_keys_to_forget(self) -> Sequence[str]:
+        """The keys a release from before cache keys were sorted left entries under that the response being stored
+        replaces: a refresh skipped reading them, or the lookup found one and did not serve it. Left in place, such
+        an entry would be served again once the new one expires."""
+        stored_key: Final = None if self._pre_sort_read is None else self._pre_sort_read.stored_key
+        return [*self._pre_sort_keys_of_skipped_read, *([stored_key] if isinstance(stored_key, str) else [])]
+
+    def forget_replaced_entries(self, cache: "litellm.Cache") -> None:
+        cache.forget_entries(self._pre_sort_keys_to_forget())
+
+    def forget_replaced_entries_in_background(self, cache: "litellm.Cache") -> None:
+        replaced_keys: Final = self._pre_sort_keys_to_forget()
+        if replaced_keys:
+            create_cache_write_task(
+                lambda: cache.async_forget_entries(replaced_keys, dynamic_cache_object=self.dual_cache)
+            )
+
+    def _remember_pre_sort_keys_of_skipped_read(
+        self, cache: "litellm.Cache", call_kwargs: Mapping[str, object]
+    ) -> None:
+        if "cache_key" in call_kwargs:
+            return
+        per_input: Final = self.original_function.__name__ in (
+            CallTypes.embedding.value,
+            CallTypes.aembedding.value,
+        ) and isinstance(call_kwargs.get("input"), (str, list))
+        requests: Final[Sequence[Mapping[str, object]]] = (
+            [
+                kwargs_for_input(call_kwargs, each, idx)
+                for idx, each in enumerate(self.handle_kwargs_input_list_or_str(dict(call_kwargs)))
+            ]
+            if per_input
+            else [call_kwargs]
+        )
+        self._pre_sort_keys_of_skipped_read = [
+            key
+            for request_kwargs in requests
+            if (
+                key := cache.pre_sort_cache_key(
+                    cache.get_cache_key(**request_kwargs) if per_input else self.preset_cache_key, request_kwargs
+                )
+            )
+            is not None
+        ]
+
     def hit_cache_key(self) -> object:
         if litellm.cache is None:
             return None
         return (
-            self.preset_cache_key
+            (None if self._pre_sort_read is None else self._pre_sort_read.stored_key)
+            or self.preset_cache_key
             or self.request_kwargs.get("cache_key")
             or self._endpoint_cache_key(litellm.cache, self.request_kwargs)
         )
@@ -775,7 +828,7 @@ class LLMCachingHandler:
                 self._remember_skipped_read_cache_key(original_function=original_function, kwargs=new_kwargs, args=())
                 return CachingHandlerResponse(cached_result=None)
             self._remember_lookup_cache_key(new_kwargs)
-            pre_sort_key: Final = _pre_sort_key_kwargs(new_kwargs)
+            pre_sort_key: Final = self._pre_sort_read_kwargs(new_kwargs)
             if new_kwargs.get("stream") is True and "cache_key" not in new_kwargs:
                 new_kwargs["cache_key"] = self.preset_cache_key or self._endpoint_cache_key(litellm.cache, new_kwargs)
             self.request_kwargs = _drop_logging_obj_from_kwargs(new_kwargs)
@@ -856,12 +909,7 @@ class LLMCachingHandler:
                             end_time=end_time,
                             cache_hit=cache_hit,
                         )
-                    cache_key: Final = (
-                        self.preset_cache_key
-                        or self.request_kwargs.get("cache_key")
-                        or self._endpoint_cache_key(litellm.cache, self.request_kwargs)
-                    )
-                    _set_cached_hidden_param(converted_result, "cache_key", cache_key)
+                    _set_cached_hidden_param(converted_result, "cache_key", self.hit_cache_key())
                     return CachingHandlerResponse(cached_result=converted_result)
         return CachingHandlerResponse(cached_result=cached_result)
 
@@ -886,6 +934,7 @@ class LLMCachingHandler:
         call_kwargs: Final = {**kwargs, **convert_args_to_kwargs(original_function, args)}
         if self.should_store_result_in_cache(original_function=original_function, kwargs=call_kwargs):
             self._remember_lookup_cache_key(call_kwargs)
+            self._remember_pre_sort_keys_of_skipped_read(litellm.cache, call_kwargs)
 
     def known_cache_key_kwargs(self, kwargs: Mapping[str, object]) -> Mapping[str, object]:
         if "cache_key" in kwargs:
@@ -1269,7 +1318,9 @@ class LLMCachingHandler:
         self.request_kwargs = _drop_logging_obj_from_kwargs(new_kwargs)
         if _is_response_cache_excluded(model=model, kwargs=new_kwargs):
             return None
-        pre_sort_key: Final = _pre_sort_key_kwargs(new_kwargs)
+        pre_sort_key: Final[Mapping[str, PreSortKeyRequest]] = (
+            {} if call_type == CallTypes.aembedding.value else self._pre_sort_read_kwargs(new_kwargs)
+        )
         if new_kwargs.get("stream") is True and "cache_key" not in new_kwargs:
             new_kwargs["cache_key"] = self._endpoint_cache_key(litellm.cache, new_kwargs)
         cached_result: object | None = None
@@ -1579,6 +1630,7 @@ class LLMCachingHandler:
         # [OPTIONAL] ADD TO CACHE
         lookup_cache_key: Final = self.known_cache_key_kwargs(new_kwargs)
         if self.should_store_result_in_cache(original_function=original_function, kwargs=new_kwargs):
+            self.forget_replaced_entries_in_background(cache)
             if (
                 isinstance(result, litellm.ModelResponse)
                 or isinstance(result, litellm.EmbeddingResponse)
@@ -1637,6 +1689,7 @@ class LLMCachingHandler:
 
         if self.should_store_result_in_cache(original_function=self.original_function, kwargs=new_kwargs):
             with response_cache_phase("set"):
+                self.forget_replaced_entries(litellm.cache)
                 litellm.cache.add_cache(result, **{**new_kwargs, **self.known_cache_key_kwargs(new_kwargs)})
 
         return

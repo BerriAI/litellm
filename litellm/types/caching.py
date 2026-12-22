@@ -163,11 +163,13 @@ CACHE_KEY_ENDPOINT_KWARG: Final = f"{INTERNAL_KWARG_PREFIX}cache_key_endpoint"
 PRE_SORT_CACHE_KEY_KWARG: Final = f"{INTERNAL_KWARG_PREFIX}pre_sort_cache_key"
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class PreSortKeyRequest:
-    """The call kwargs a release from before cache keys were sorted hashed in the order the caller sent them"""
+    """The call kwargs a release from before cache keys were sorted hashed in the order the caller sent them, and
+    the key of the entry that release left for them once a lookup finds one"""
 
     kwargs: Mapping[str, object]
+    stored_key: object = None
 
 
 class CachedEmbedding(TypedDict):

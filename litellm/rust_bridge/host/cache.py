@@ -51,6 +51,14 @@ def _lookup_cache_key(kwargs: Mapping[str, object]) -> Mapping[str, object]:
     return {} if "cache_key" in kwargs else {CACHE_KEY_ENDPOINT_KWARG: CallTypes.anthropic_messages}
 
 
+def _forget_replaced_entries(cache: Cache, kwargs: Mapping[str, object]) -> None:
+    from litellm.caching.caching_handler import LLMCachingHandler
+
+    handler: Final = getattr(kwargs.get("litellm_logging_obj"), "llm_caching_handler", None)
+    if isinstance(handler, LLMCachingHandler):
+        handler.forget_replaced_entries_in_background(cache)
+
+
 def store_response(
     cache: Cache,
     response: Mapping[str, object],
@@ -61,6 +69,7 @@ def store_response(
 
     if is_response_without_output(response):
         return
+    _forget_replaced_entries(cache, kwargs)
     create_cache_write_task(
         lambda: cache.async_add_cache(  # pyright: ignore[reportUnknownMemberType]  # Cache.async_add_cache leaves its result untyped
             _python_entry(response),
@@ -79,6 +88,7 @@ def store_verbatim(
 
     if is_response_without_output(response):
         return
+    _forget_replaced_entries(cache, kwargs)
     create_cache_write_task(
         lambda: cache.async_add_cache(  # pyright: ignore[reportUnknownMemberType]  # Cache.async_add_cache leaves its result untyped
             response,
@@ -100,6 +110,8 @@ async def store_stream(
     events: Final = entry.get(CACHED_STREAM_EVENTS_KEY)
     handler: Final = getattr(kwargs.get("litellm_logging_obj"), "llm_caching_handler", None)
     cache_key_override: Final = _lookup_cache_key(kwargs)
+
+    _forget_replaced_entries(cache, kwargs)
 
     async def write() -> None:
         try:

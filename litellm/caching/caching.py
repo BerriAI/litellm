@@ -93,6 +93,14 @@ class _SupportsAsyncDeleteCacheKeys(Protocol):
     def delete_cache_keys(self) -> Callable[[object], Awaitable[object]] | None: ...
 
 
+class _SupportsDeleteCache(Protocol):
+    def delete_cache(self, key: str) -> object: ...
+
+
+class _SupportsAsyncDeleteCache(Protocol):
+    def async_delete_cache(self, key: str) -> Awaitable[object]: ...
+
+
 class _SupportsModelDump(Protocol):
     def model_dump(self) -> object: ...
 
@@ -433,10 +441,10 @@ def _hash_cache_key_fragments(fragments: Iterable[str]) -> str:
 
 
 async def _stored_entries(
-    backend: BaseCache, keys: Iterator[object], lookup_kwargs: Mapping[str, object]
-) -> AsyncIterator[object]:
+    backend: BaseCache, keys: Iterable[object], lookup_kwargs: Mapping[str, object]
+) -> AsyncIterator[tuple[object, object]]:
     for key in keys:
-        yield await backend.async_get_cache(key, **lookup_kwargs)
+        yield key, await backend.async_get_cache(key, **lookup_kwargs)
 
 
 @contextmanager
@@ -996,31 +1004,81 @@ class Cache:
             kwargs,
         )
 
-    @staticmethod
-    def _first_stored_entry(backend: BaseCache, keys: Iterator[object], lookup_kwargs: Mapping[str, object]) -> object:
-        return next(
-            (entry for key in keys if (entry := backend.get_cache(key, **lookup_kwargs)) is not None),
-            None,
+    def _first_stored_entry(
+        self, backend: BaseCache, cache_key: object, kwargs: Mapping[str, object], lookup_kwargs: Mapping[str, object]
+    ) -> object:
+        return self._noting_pre_sort_hit(
+            kwargs,
+            next(
+                (
+                    (key, entry)
+                    for key in self._keys_to_read(cache_key, kwargs)
+                    if (entry := backend.get_cache(key, **lookup_kwargs)) is not None
+                ),
+                None,
+            ),
+            cache_key,
+        )
+
+    async def _async_first_stored_entry(
+        self, backend: BaseCache, cache_key: object, kwargs: Mapping[str, object], lookup_kwargs: Mapping[str, object]
+    ) -> object:
+        return self._noting_pre_sort_hit(
+            kwargs,
+            await anext(
+                (
+                    found
+                    async for found in _stored_entries(backend, self._keys_to_read(cache_key, kwargs), lookup_kwargs)
+                    if found[1] is not None
+                ),
+                None,
+            ),
+            cache_key,
         )
 
     @staticmethod
-    async def _async_first_stored_entry(
-        backend: BaseCache, keys: Iterator[object], lookup_kwargs: Mapping[str, object]
+    def _noting_pre_sort_hit(
+        kwargs: Mapping[str, object],
+        found: tuple[object, object] | None,
+        cache_key: object,
     ) -> object:
-        return await anext(
-            (entry async for entry in _stored_entries(backend, keys, lookup_kwargs) if entry is not None), None
-        )
+        if found is None:
+            return None
+        request: Final = kwargs.get(PRE_SORT_CACHE_KEY_KWARG)
+        if isinstance(request, PreSortKeyRequest) and found[0] != cache_key:
+            request.stored_key = found[0]
+        return found[1]
 
     def _keys_to_read(self, cache_key: object, kwargs: Mapping[str, object]) -> Iterator[object]:
-        """``cache_key``, then the key a release from before cache keys were sorted stored this request under, so
-        the entries it saved still hit after an upgrade."""
         yield cache_key
         request: Final = kwargs.get(PRE_SORT_CACHE_KEY_KWARG)
-        if not isinstance(request, PreSortKeyRequest) or self._builds_its_own_cache_key():
-            return
-        pre_sort_key: Final = self._hashed_request_cache_key(request.kwargs, pre_sort=True)
-        if pre_sort_key != cache_key:
+        pre_sort_key: Final = (
+            self.pre_sort_cache_key(cache_key, request.kwargs) if isinstance(request, PreSortKeyRequest) else None
+        )
+        if pre_sort_key is not None:
             yield pre_sort_key
+
+    def pre_sort_cache_key(self, cache_key: object, request_kwargs: Mapping[str, object]) -> str | None:
+        """The key a release from before cache keys were sorted stored this request under, so the entries it saved
+        still hit after an upgrade. None when that is ``cache_key`` itself or this cache builds its own keys."""
+        if self._builds_its_own_cache_key():
+            return None
+        pre_sort_key: Final = self._hashed_request_cache_key(request_kwargs, pre_sort=True)
+        return None if pre_sort_key == cache_key else pre_sort_key
+
+    def forget_entries(self, keys: Iterable[str], dynamic_cache_object: BaseCache | None = None) -> None:
+        backend: Final = self.cache if dynamic_cache_object is None else dynamic_cache_object
+        if has_attributes(backend, _SupportsDeleteCache, "delete_cache"):
+            for key in keys:
+                backend.delete_cache(key)
+
+    async def async_forget_entries(self, keys: Iterable[str], dynamic_cache_object: BaseCache | None = None) -> None:
+        backend: Final = self.cache if dynamic_cache_object is None else dynamic_cache_object
+        if not has_attributes(backend, _SupportsAsyncDeleteCache, "async_delete_cache"):
+            self.forget_entries(keys, dynamic_cache_object)
+            return
+        for key in keys:
+            await backend.async_delete_cache(key)
 
     def _builds_its_own_cache_key(self) -> bool:
         return (
@@ -1341,9 +1399,7 @@ class Cache:
                     cache_lookup_kwargs: Final = self._response_cache_lookup_kwargs(
                         backend, self._get_safe_cache_lookup_kwargs(kwargs), max_age
                     )
-                    cached_result: Final = self._first_stored_entry(
-                        backend, self._keys_to_read(cache_key, kwargs), cache_lookup_kwargs
-                    )
+                    cached_result: Final = self._first_stored_entry(backend, cache_key, kwargs, cache_lookup_kwargs)
                     self._update_metadata_from_cache_lookup_kwargs(
                         original_kwargs=kwargs,
                         cache_lookup_kwargs=cache_lookup_kwargs,
@@ -1373,7 +1429,7 @@ class Cache:
                         backend, {k: v for k, v in kwargs.items() if k != PRE_SORT_CACHE_KEY_KWARG}, max_age
                     )
                     cached_result: Final = await self._async_first_stored_entry(
-                        backend, self._keys_to_read(cache_key, kwargs), cache_lookup_kwargs
+                        backend, cache_key, kwargs, cache_lookup_kwargs
                     )
                     return self.get_cache_logic(cached_result=cached_result, max_age=max_age)
         except Exception:
