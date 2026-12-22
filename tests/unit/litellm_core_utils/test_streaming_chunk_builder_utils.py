@@ -3255,18 +3255,26 @@ def test_stream_chunk_builder_counts_a_custom_named_deployments_missing_usage_wi
     assert built.usage.prompt_tokens == litellm.token_counter(model=counted_as, messages=messages)
 
 
-@pytest.mark.parametrize(("provider", "counted_as"), [("kyma", "kyma/deepseek-r1"), ("hosted_vllm", "deepseek-r1")])
+@pytest.mark.parametrize(
+    ("streamed_model", "provider", "counted_as"),
+    [
+        ("deepseek-r1", "kyma", "kyma/deepseek-r1"),
+        ("deepseek-r1", "hosted_vllm", "deepseek-r1"),
+        ("r1-alias", "kyma", "kyma/deepseek-r1"),
+        ("r1-alias", "hosted_vllm", "r1-alias"),
+    ],
+)
 def test_stream_chunk_builder_counts_a_bare_deepseek_r1_with_the_tokenizer_its_provider_serves(
-    provider: str, counted_as: str
+    streamed_model: str, provider: str, counted_as: str
 ) -> None:
     from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
 
     messages: Final = [{"role": "user", "content": "深度求索的模型使用自己的分词器来计算提示词。" * 20}]
     chunks: Final = [
-        ModelResponseStream(id="s", model="deepseek-r1", choices=[StreamingChoices(index=0, delta=Delta(content="好"))]),
+        ModelResponseStream(id="s", model=streamed_model, choices=[StreamingChoices(index=0, delta=Delta(content="好"))]),
         ModelResponseStream(
-            id="s", model="deepseek-r1", choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="stop")]
+            id="s", model=streamed_model, choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="stop")]
         ),
     ]
     logging_obj: Final = Logging(
@@ -3279,12 +3287,13 @@ def test_stream_chunk_builder_counts_a_bare_deepseek_r1_with_the_tokenizer_its_p
         function_id="fn",
     )
     logging_obj.model_call_details["custom_llm_provider"] = provider
+    logging_obj.model_call_details["model"] = "deepseek-r1"
 
     built: Final = stream_chunk_builder(chunks=chunks, messages=messages, logging_obj=logging_obj)
 
     assert built is not None
     assert litellm.token_counter(model="kyma/deepseek-r1", messages=messages) != litellm.token_counter(
-        model="deepseek-r1", messages=messages
+        model=streamed_model, messages=messages
     )
     assert built.usage.prompt_tokens == litellm.token_counter(model=counted_as, messages=messages)
 
