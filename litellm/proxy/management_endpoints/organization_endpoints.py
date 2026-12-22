@@ -1155,7 +1155,7 @@ async def delete_organization(
                 status_code=404,
                 detail={"error": f"Organization={organization_id} not found"},
             )
-        deleted_orgs.append(organization_without_team_secrets(deleted_org))
+        deleted_orgs.append(deleted_org)
 
     from litellm.proxy.proxy_server import spend_counter_store
 

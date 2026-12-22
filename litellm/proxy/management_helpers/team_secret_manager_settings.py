@@ -2,12 +2,11 @@
 
 The proxy reads the stored settings from the team row when it writes or deletes a key's secret, so
 the stored values stay intact and only what the team endpoints hand back is masked. Clients like the
-dashboard send the masked settings back on save, so an update that sends them back unchanged keeps the
-stored settings, and one that changes them while still holding a marker is refused.
+dashboard send the masked settings back on save, so each masked value a request sends takes the stored
+value at the same spot, and one with nothing stored there is refused.
 """
 
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
 from typing import Final, TypeVar
 
 from pydantic import BaseModel
@@ -20,14 +19,11 @@ from litellm.proxy.common_utils.callback_utils import is_sensitive_callback_key
 SECRET_MANAGER_SETTINGS: Final = "secret_manager_settings"
 
 _RowT = TypeVar("_RowT", bound=BaseModel)
-
-
-@dataclass(frozen=True, slots=True)
-class MaskedSecretsInChangedSettings:
-    detail: str = (
-        f"secret_manager_settings can only keep {CALLBACK_VARS_REDACTED} credentials when it is sent back unchanged. "
-        "Send every credential again to change these settings"
-    )
+_NOTHING_STORED: Final = object()
+MASKED_SECRET_WITHOUT_STORED_VALUE: Final = (
+    f"secret_manager_settings holds {CALLBACK_VARS_REDACTED} where this team has no stored credential. "
+    "Send the credential itself instead"
+)
 
 
 def _with_secrets_masked(settings: object, depth: int = 0) -> object:
@@ -41,7 +37,7 @@ def _with_secrets_masked(settings: object, depth: int = 0) -> object:
         return [_with_secrets_masked(item, depth + 1) for item in items or ()]
     return {
         key: CALLBACK_VARS_REDACTED
-        if value is not None and is_sensitive_callback_key(key)
+        if value not in (None, "") and is_sensitive_callback_key(key)
         else _with_secrets_masked(value, depth + 1)
         for key, value in fields.items()
     }
@@ -67,6 +63,18 @@ def organization_without_team_secrets(organization: _RowT) -> _RowT:
     )
 
 
+def _restored(sent: object, stored: object, depth: int = 0) -> object:
+    if sent == CALLBACK_VARS_REDACTED:
+        return sent if stored is _NOTHING_STORED else stored
+    if depth >= DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER:
+        return sent
+    fields: Final = as_str_mapping(sent)
+    if fields is None:
+        return stored if object_sequence(sent) is not None and sent == _with_secrets_masked(stored, depth) else sent
+    stored_fields: Final = as_str_mapping(stored) or {}
+    return {key: _restored(value, stored_fields.get(key, _NOTHING_STORED), depth + 1) for key, value in fields.items()}
+
+
 def _nested_values(settings: object) -> Sequence[object]:
     fields: Final = as_str_mapping(settings)
     return tuple(fields.values()) if fields is not None else object_sequence(settings) or ()
@@ -80,31 +88,34 @@ def _has_masked_value(settings: object, depth: int = 0) -> bool:
     )
 
 
-def _settings_to_store(sent: object, stored: object) -> object:
-    if sent == _with_secrets_masked(stored):
-        return stored
-    if _has_masked_value(sent):
-        return MaskedSecretsInChangedSettings()
-    return sent
+def _sent_settings(request: BaseModel) -> tuple[Mapping[str, object], object]:
+    return as_str_mapping(attribute_or_none(request, "metadata")) or {}, attribute_or_none(
+        request, SECRET_MANAGER_SETTINGS
+    )
 
 
-def team_update_with_stored_secrets(request: _RowT, stored_team: BaseModel) -> _RowT | MaskedSecretsInChangedSettings:
-    stored: Final = (as_str_mapping(attribute_or_none(stored_team, "metadata")) or {}).get(SECRET_MANAGER_SETTINGS)
-    metadata: Final = as_str_mapping(attribute_or_none(request, "metadata")) or {}
-    top_level: Final = attribute_or_none(request, SECRET_MANAGER_SETTINGS)
-    in_metadata: Final = _settings_to_store(metadata.get(SECRET_MANAGER_SETTINGS), stored)
-    at_top_level: Final = _settings_to_store(top_level, stored)
-    if isinstance(in_metadata, MaskedSecretsInChangedSettings):
-        return in_metadata
-    if isinstance(at_top_level, MaskedSecretsInChangedSettings):
-        return at_top_level
+def team_request_with_stored_secrets(request: _RowT, stored_team: BaseModel) -> _RowT:
+    stored: Final = (as_str_mapping(attribute_or_none(stored_team, "metadata")) or {}).get(
+        SECRET_MANAGER_SETTINGS, _NOTHING_STORED
+    )
+    metadata, top_level = _sent_settings(request)
     return request.model_copy(
         update={
             **(
-                {"metadata": {**metadata, SECRET_MANAGER_SETTINGS: in_metadata}}
+                {
+                    "metadata": {
+                        **metadata,
+                        SECRET_MANAGER_SETTINGS: _restored(metadata[SECRET_MANAGER_SETTINGS], stored),
+                    }
+                }
                 if SECRET_MANAGER_SETTINGS in metadata
                 else {}
             ),
-            **({} if top_level is None else {SECRET_MANAGER_SETTINGS: at_top_level}),
+            **({} if top_level is None else {SECRET_MANAGER_SETTINGS: _restored(top_level, stored)}),
         }
     )
+
+
+def holds_masked_secrets(request: BaseModel) -> bool:
+    metadata, top_level = _sent_settings(request)
+    return _has_masked_value(metadata.get(SECRET_MANAGER_SETTINGS)) or _has_masked_value(top_level)

@@ -245,8 +245,9 @@ from litellm.proxy.management_helpers.team_metadata_validation import (
     validate_team_metadata_if_configured,
 )
 from litellm.proxy.management_helpers.team_secret_manager_settings import (
-    MaskedSecretsInChangedSettings,
-    team_update_with_stored_secrets,
+    MASKED_SECRET_WITHOUT_STORED_VALUE,
+    holds_masked_secrets,
+    team_request_with_stored_secrets,
     team_without_secrets,
 )
 from litellm.proxy.management_helpers.utils import (
@@ -1925,6 +1926,8 @@ async def new_team(
     ```
     """
     try:
+        if holds_masked_secrets(data):
+            raise HTTPException(status_code=400, detail={"error": MASKED_SECRET_WITHOUT_STORED_VALUE})
         _raise_on_unsendable_mixpanel_callback(
             data.metadata  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request models declare `metadata` as bare dict
         )
@@ -2836,10 +2839,7 @@ async def update_team(
         access_role: Final = await get_team_access().strongest_role(user_api_key_dict, existing_team)
         if access_role is None:
             team_access_denied()
-        with_stored_secrets: Final = team_update_with_stored_secrets(data, existing_team)
-        if isinstance(with_stored_secrets, MaskedSecretsInChangedSettings):
-            raise HTTPException(status_code=400, detail={"error": with_stored_secrets.detail})
-        data = with_stored_secrets  # rebind-ok: masked secrets a client echoes back must read as the stored ones everywhere below
+        data = team_request_with_stored_secrets(data, existing_team)  # rebind-ok: echoed masks read as stored values
         if access_role == "team_admin":
             permitted: Final = resolve_team_admin_editable_fields(
                 _general_settings(), SUPPORTED_TEAM_ADMIN_EDITABLE_TEAM_FIELDS
@@ -2868,6 +2868,8 @@ async def update_team(
                     declared_metadata_keys=frozenset(field.key for field in TEAM_METADATA_SCHEMA_REGISTRY.get()),
                 )
             )
+        if holds_masked_secrets(data):
+            raise HTTPException(status_code=400, detail={"error": MASKED_SECRET_WITHOUT_STORED_VALUE})
 
         await validate_router_settings_weights(
             data.router_settings,

@@ -1,3 +1,5 @@
+import functools
+import sys
 from datetime import datetime, timezone
 from typing import Final
 
@@ -5,11 +7,16 @@ import pytest
 
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
-from litellm.proxy._types import LiteLLM_OrganizationTableWithMembers, LiteLLM_TeamTable, UpdateTeamRequest
+from litellm.proxy._types import (
+    LiteLLM_OrganizationTableWithMembers,
+    LiteLLM_TeamTable,
+    NewTeamRequest,
+    UpdateTeamRequest,
+)
 from litellm.proxy.management_helpers.team_secret_manager_settings import (
-    MaskedSecretsInChangedSettings,
+    holds_masked_secrets,
     organization_without_team_secrets,
-    team_update_with_stored_secrets,
+    team_request_with_stored_secrets,
     team_without_secrets,
 )
 
@@ -19,6 +26,7 @@ STORED_SETTINGS: Final = {
     "aws_access_key_id": ACCESS_KEY_ID,
     "aws_secret_access_key": SECRET_ACCESS_KEY,
     "aws_session_token": None,
+    "aws_web_identity_token": "",
     "aws_region_name": "us-gov-west-1",
     "aws_assume_role": {"aws_role_name": "team-role", "aws_web_identity_token": "stored-identity-token"},
     "secret_manager_settings": {"namespace": "team-ns", "mount": "team-mount"},
@@ -54,6 +62,7 @@ def test_a_team_row_hides_every_credential_and_keeps_the_rest_readable() -> None
             "aws_access_key_id": "***REDACTED***",
             "aws_secret_access_key": "***REDACTED***",
             "aws_session_token": None,
+            "aws_web_identity_token": "",
             "aws_region_name": "us-gov-west-1",
             "aws_assume_role": {"aws_role_name": "team-role", "aws_web_identity_token": "***REDACTED***"},
             "secret_manager_settings": "***REDACTED***",
@@ -64,7 +73,11 @@ def test_a_team_row_hides_every_credential_and_keeps_the_rest_readable() -> None
 
 
 def _nested(depth: int, leaf: dict[str, object]) -> dict[str, object]:
-    return leaf if depth == 0 else {"nested": _nested(depth - 1, leaf)}
+    return functools.reduce(lambda inner, _: {"nested": inner}, range(depth), leaf)
+
+
+def _at_depth(settings: object, depth: int) -> object:
+    return functools.reduce(lambda node, _: (as_str_mapping(node) or {}).get("nested"), range(depth), settings)
 
 
 def test_settings_nested_past_the_depth_limit_are_hidden_whole_and_restored_on_save() -> None:
@@ -72,12 +85,23 @@ def test_settings_nested_past_the_depth_limit_are_hidden_whole_and_restored_on_s
     team: Final = LiteLLM_TeamTable(team_id="team-1", metadata={"secret_manager_settings": stored_settings})
 
     shown_settings: Final = _settings_in_metadata(team_without_secrets(team))
-    restored: Final = team_update_with_stored_secrets(
+    restored: Final = team_request_with_stored_secrets(
         UpdateTeamRequest(team_id="team-1", secret_manager_settings=shown_settings), team
     )
 
     assert "deep-region" not in str(shown_settings)
     assert _settings(restored) == stored_settings
+
+
+def test_settings_sent_deeper_than_python_recursion_allows_are_saved_as_sent() -> None:
+    depth: Final = sys.getrecursionlimit() + 100
+    team: Final = LiteLLM_TeamTable(team_id="team-1", metadata={"secret_manager_settings": STORED_SETTINGS})
+
+    restored: Final = team_request_with_stored_secrets(
+        UpdateTeamRequest(team_id="team-1", secret_manager_settings=_nested(depth, {"region": "sent-region"})), team
+    )
+
+    assert _at_depth(_settings(restored), depth) == {"region": "sent-region"}
 
 
 @pytest.mark.parametrize("metadata", [None, {}, {"team_purpose": "billing"}])
@@ -115,13 +139,12 @@ def test_saving_the_settings_a_read_returned_keeps_the_stored_credentials(field:
         else {"secret_manager_settings": shown_settings}
     )
 
-    restored: Final = team_update_with_stored_secrets(
+    restored: Final = team_request_with_stored_secrets(
         UpdateTeamRequest.model_validate({"team_id": "team-1", **resent}), _team()
     )
 
     restored_settings: Final = _settings_in_metadata(restored) if field == "metadata" else _settings(restored)
     assert restored_settings == STORED_SETTINGS
-    assert isinstance(restored, UpdateTeamRequest)
     assert field in restored.model_fields_set
 
 
@@ -131,28 +154,75 @@ def _shown_settings() -> dict[str, object]:
     return dict(shown)
 
 
+def _request(field: str, settings: object) -> UpdateTeamRequest:
+    return UpdateTeamRequest.model_validate(
+        {"team_id": "team-1", "metadata": {"secret_manager_settings": settings}}
+        if field == "metadata"
+        else {"team_id": "team-1", "secret_manager_settings": settings}
+    )
+
+
+def _sent_settings(field: str, request: UpdateTeamRequest) -> object:
+    return _settings_in_metadata(request) if field == "metadata" else _settings(request)
+
+
 @pytest.mark.parametrize(
     "changes",
     [
-        {"aws_sts_endpoint": "https://sts.example.test"},
+        {"aws_sts_endpoint": "https://sts.us-gov-west-1.amazonaws.com"},
         {"aws_region_name": "us-gov-east-1"},
         {"aws_secret_access_key": "rotated-secret-access-key"},
-        {"vault_token": "***REDACTED***"},
-        {"headers": [{"name": "x-auth", "client_secret": "***REDACTED***"}]},
     ],
 )
 @pytest.mark.parametrize("field", ["metadata", "secret_manager_settings"])
-def test_changed_settings_that_still_hold_a_masked_credential_are_refused(
+def test_masked_values_in_changed_settings_take_the_stored_credentials(changes: dict[str, object], field: str) -> None:
+    restored: Final = team_request_with_stored_secrets(_request(field, {**_shown_settings(), **changes}), _team())
+
+    assert _sent_settings(field, restored) == {**STORED_SETTINGS, **changes}
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"vault_token": "***REDACTED***"},
+        {"headers": [{"name": "x-auth", "client_secret": "***REDACTED***"}, {"name": "x-team"}]},
+    ],
+)
+@pytest.mark.parametrize("field", ["metadata", "secret_manager_settings"])
+def test_a_masked_value_with_no_stored_credential_in_its_place_is_still_flagged(
     changes: dict[str, object], field: str
 ) -> None:
-    sent: Final = {**_shown_settings(), **changes}
-    request: Final = UpdateTeamRequest.model_validate(
-        {"team_id": "team-1", "metadata": {"secret_manager_settings": sent}}
-        if field == "metadata"
-        else {"team_id": "team-1", "secret_manager_settings": sent}
+    restored: Final = team_request_with_stored_secrets(_request(field, {**_shown_settings(), **changes}), _team())
+
+    assert holds_masked_secrets(restored)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {},
+        {"aws_region_name": "us-gov-east-1"},
+        {"headers": [{"name": "x-team"}, {"name": "x-auth", "client_secret": "***REDACTED***"}]},
+    ],
+)
+def test_masked_values_with_a_stored_credential_in_their_place_are_not_flagged(changes: dict[str, object]) -> None:
+    restored: Final = team_request_with_stored_secrets(
+        _request("metadata", {**_shown_settings(), **changes}), _team()
     )
 
-    assert isinstance(team_update_with_stored_secrets(request, _team()), MaskedSecretsInChangedSettings)
+    assert not holds_masked_secrets(restored)
+
+
+@pytest.mark.parametrize(
+    ("settings", "flagged"),
+    [
+        ({"aws_secret_access_key": "***REDACTED***", "aws_region_name": "us-gov-west-1"}, True),
+        ("***REDACTED***", True),
+        ({"aws_secret_access_key": "new-secret", "aws_region_name": "us-gov-west-1"}, False),
+    ],
+)
+def test_a_new_team_is_flagged_for_any_masked_value(settings: object, flagged: bool) -> None:
+    assert holds_masked_secrets(NewTeamRequest(metadata={"secret_manager_settings": settings})) is flagged
 
 
 def test_changed_settings_sent_with_every_credential_are_stored_as_sent() -> None:
@@ -162,20 +232,18 @@ def test_changed_settings_sent_with_every_credential_are_stored_as_sent() -> Non
         "aws_region_name": "us-gov-east-1",
     }
 
-    restored: Final = team_update_with_stored_secrets(
+    restored: Final = team_request_with_stored_secrets(
         UpdateTeamRequest(team_id="team-1", secret_manager_settings=sent), _team()
     )
 
-    assert isinstance(restored, UpdateTeamRequest)
     assert _settings(restored) == sent
 
 
 def test_an_update_without_secret_manager_settings_is_left_alone() -> None:
     request: Final = UpdateTeamRequest(team_id="team-1", metadata={"team_purpose": "support"})
 
-    restored: Final = team_update_with_stored_secrets(request, _team())
+    restored: Final = team_request_with_stored_secrets(request, _team())
 
     assert _metadata(restored) == {"team_purpose": "support"}
     assert _settings(restored) is None
-    assert isinstance(restored, UpdateTeamRequest)
     assert restored.model_fields_set == request.model_fields_set

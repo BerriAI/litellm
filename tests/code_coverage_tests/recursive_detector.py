@@ -11,6 +11,7 @@ IGNORE_FUNCTIONS = [
     "_with_turns_before_missed_lookups",  # DEFAULT_MAX_RECURSE_DEPTH bound, and each call grows the path it has read.
     "_with_original_numbers",  # DEFAULT_MAX_RECURSE_DEPTH bound, deeper values keep the guardrail's decoded JSON.
     "_with_secrets_masked",  # DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER bound, deeper settings are masked whole.
+    "_restored",  # DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER bound, where masking stops.
     "_has_masked_value",  # DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER bound, where masking stops.
     "with_sanitized_schema_at",  # depth is len(path), a literal tuple of at most two keys at every call site.
     "_with_setting",  # depth is len(path), a literal tuple of at most four keys in zoom_ai's _ZOOM_SETTINGS.
