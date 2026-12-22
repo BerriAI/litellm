@@ -3439,7 +3439,7 @@ def _parse_spend_log_ui_date(value: str | None) -> datetime | None:
     include_in_schema=False,
 )
 async def ui_view_request_response_for_request_id(
-    request_id: str,
+    request_id: Annotated[str, fastapi.Path(min_length=1)],
     log_team_lookup: LogTeamLookupDependency,
     start_date: str | None = fastapi.Query(
         default=None,

@@ -8695,7 +8695,9 @@ def test_ui_view_request_response_opens_request_id_without_call_id_index(client,
 
 @pytest.mark.parametrize("user_role", [LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.INTERNAL_USER])
 @pytest.mark.parametrize("path_id", ["resp%2F3fef%2Fe14e", "resp/3fef/e14e"])
-def test_ui_view_request_response_opens_request_id_containing_slashes(client, monkeypatch, user_role, path_id):
+def test_ui_view_request_response_opens_request_id_containing_slashes(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, user_role: LitellmUserRoles, path_id: str
+) -> None:
     monkeypatch.setattr(
         "litellm.proxy.proxy_server.prisma_client",
         _SpendLogsWithoutCallIdIndex([_payload_row("resp/3fef/e14e", "call-1", "user_a", "slash prompt")]),
@@ -8705,9 +8707,19 @@ def test_ui_view_request_response_opens_request_id_containing_slashes(client, mo
     )
     app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=user_role, user_id="user_a")
     try:
-        response = client.get(f"/spend/logs/ui/{path_id}")
+        response: Final = client.get(f"/spend/logs/ui/{path_id}")
         assert response.status_code == 200, response.text
         assert response.json()["messages"] == [{"role": "user", "content": "slash prompt"}]
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+
+
+def test_ui_view_request_response_rejects_empty_request_id(client: TestClient) -> None:
+    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_role=LitellmUserRoles.PROXY_ADMIN, user_id="user_a"
+    )
+    try:
+        assert client.get("/spend/logs/ui/").status_code == 422
     finally:
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
