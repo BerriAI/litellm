@@ -236,6 +236,19 @@ class OllamaModelInfo(BaseLLMModelInfo):
         return "tools" in _template.lower()
 
     @staticmethod
+    def _capability_support(ollama_model_info: object) -> Mapping[str, bool]:
+        capabilities: Final = as_object_list(
+            require_attributes(ollama_model_info, _JsonLookup, "get").get("capabilities", None)
+        )
+        if capabilities is None:
+            return {"supports_function_calling": OllamaModelInfo._supports_function_calling(ollama_model_info)}
+        return {
+            "supports_function_calling": "tools" in capabilities,
+            "supports_vision": "vision" in capabilities,
+            "supports_reasoning": "thinking" in capabilities,
+        }
+
+    @staticmethod
     def _get_max_tokens(ollama_model_info: object) -> object:
         _model_info: Final = require_attributes(ollama_model_info, _JsonLookup, "get").get("model_info", {})
 
@@ -296,7 +309,7 @@ class OllamaModelInfo(BaseLLMModelInfo):
             "key": model,
             "litellm_provider": "ollama",
             "mode": "chat",
-            "supports_function_calling": self._supports_function_calling(model_info),
+            **self._capability_support(model_info),
             "input_cost_per_token": 0.0,
             "output_cost_per_token": 0.0,
             "max_tokens": max_tokens,

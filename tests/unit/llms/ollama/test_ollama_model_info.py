@@ -1377,3 +1377,38 @@ class TestOllamaAuthHeaders:
                 pytest.fail(
                     f"Ollama completion with ollama.com without api_key failed: {e}"
                 )
+
+
+@pytest.mark.parametrize(
+    ("show_response", "expected_support"),
+    [
+        pytest.param(
+            {"capabilities": ["completion", "thinking", "tools", "vision"], "model_info": {}},
+            {"supports_function_calling": True, "supports_vision": True, "supports_reasoning": True},
+            id="capabilities-without-template",
+        ),
+        pytest.param(
+            {"capabilities": ["completion"], "template": "{{ .Tools }}", "model_info": {}},
+            {"supports_function_calling": False, "supports_vision": False, "supports_reasoning": False},
+            id="capabilities-outrank-template",
+        ),
+        pytest.param(
+            {"template": "{{ .Tools }}", "model_info": {}},
+            {"supports_function_calling": True, "supports_vision": None, "supports_reasoning": None},
+            id="template-only-server",
+        ),
+    ],
+)
+def test_runtime_model_info_reads_support_from_api_show_capabilities(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    show_response: Mapping[str, object],
+    expected_support: Mapping[str, bool | None],
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+    respx_mock.post("http://ollama-call.test:11434/api/show").respond(200, json=show_response)
+
+    info: Final = OllamaModelInfo().get_runtime_model_info("capability-probe", api_base="http://ollama-call.test:11434")
+
+    assert {key: info.get(key) for key in expected_support} == expected_support
