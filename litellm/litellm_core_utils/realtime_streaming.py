@@ -45,6 +45,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.base_llm.realtime.transcription_protocol import (
     SESSION_UPDATE_EVENT_TYPES,
+    RealtimeClientEventRefusedError,
     RealtimeTranscriptionProtocolError,
 )
 from litellm.llms.base_llm.realtime.transformation import (
@@ -564,6 +565,7 @@ class RealTimeStreaming:
         self._held_client_content_bytes: int = 0
         self._held_client_content_deadline: float | None = None
         self._awaiting_setup_complete: bool = False
+        self._response_relay_lock: Final = asyncio.Lock()
         self._replay_scope: Final = client_websocket_scope(self.websocket)
         self.backend_ws = backend_ws
         self.logging_obj = logging_obj
@@ -1364,8 +1366,15 @@ class RealTimeStreaming:
         so the gate only opens once nothing is left to send."""
         while self._held_client_content:
             for message in self._take_held_client_content():
-                await self._forward_to_backend(message)
+                await self._forward_unless_refused(message)
         self._awaiting_setup_complete = False
+
+    async def _forward_unless_refused(self, message: str) -> bool:
+        try:
+            return await self._forward_to_backend(message)
+        except RealtimeClientEventRefusedError as e:
+            await self.websocket.send_text(realtime_error_event(str(e), error_type="invalid_request_error"))
+            return False
 
     def _take_held_client_content(self) -> Sequence[str]:
         held: Final = self._collapse_buffered_audio_messages(list(self._held_client_content))
@@ -1380,7 +1389,17 @@ class RealTimeStreaming:
         self._held_client_content_bytes = 0
         self._held_client_content_deadline = None
         for message in held:
-            await self._send_to_backend(message)
+            await self._send_client_message_to_backend(message)
+
+    async def _send_client_message_to_backend(self, message: str) -> bool:
+        try:
+            return await self._send_to_backend(message)
+        except RealtimeTranscriptionProtocolError as e:
+            await self.websocket.send_text(realtime_error_event(str(e), error_type="invalid_request_error"))
+            if self._uses_deferred_backend_setup() and not isinstance(e, RealtimeClientEventRefusedError):
+                await self._close_client(CLIENT_MESSAGE_RELAY_FAILED_CLOSE, notify=False)
+                raise
+            return False
 
     def _setup_deadline(self) -> float:
         content_deadline: Final = self._held_client_content_deadline
@@ -1577,7 +1596,7 @@ class RealTimeStreaming:
         self._pending_messages_byte_total = 0
         for idx, message in enumerate(pending):
             try:
-                await self._send_to_backend(message)
+                await self._send_client_message_to_backend(message)
             except Exception as e:
                 unsent = pending[idx:]
                 self._pending_messages_until_setup = unsent + self._pending_messages_until_setup
@@ -1620,7 +1639,7 @@ class RealTimeStreaming:
         return event
 
     async def _send_event_to_client(self, event: object, event_str: str) -> bool:
-        if self._should_drop_event_from_client(event):
+        if self._client_closed or self._should_drop_event_from_client(event):
             return False
         fields: Final = as_str_mapping(event)
         if isinstance(fields, dict):
@@ -2025,43 +2044,45 @@ class RealTimeStreaming:
         provider_config: Final = self.provider_config
         if provider_config is None:
             raise RuntimeError("Provider response handling requires a provider configuration")
-        returned_object: Final = provider_config.transform_realtime_response(
-            raw_response,
-            self.model,
-            self.logging_obj,
-            realtime_response_transform_input={
-                "session_configuration_request": self.session_configuration_request,
-                "current_output_item_id": self.current_output_item_id,
-                "current_response_id": self.current_response_id,
-                "current_delta_chunks": self.current_delta_chunks,
-                "current_conversation_id": self.current_conversation_id,
-                "current_item_chunks": self.current_item_chunks,
-                "current_delta_type": self.current_delta_type,
-            },
-        )
-
-        await self._relay_transformed_response(returned_object)
+        async with self._response_relay_lock:
+            returned_object: Final = provider_config.transform_realtime_response(
+                raw_response,
+                self.model,
+                self.logging_obj,
+                realtime_response_transform_input={
+                    "session_configuration_request": self.session_configuration_request,
+                    "current_output_item_id": self.current_output_item_id,
+                    "current_response_id": self.current_response_id,
+                    "current_delta_chunks": self.current_delta_chunks,
+                    "current_conversation_id": self.current_conversation_id,
+                    "current_item_chunks": self.current_item_chunks,
+                    "current_delta_type": self.current_delta_type,
+                },
+            )
+            await self._relay_transformed_response(returned_object)
 
     async def _cancelled_response_locally(self, message: str) -> bool:
-        if self.provider_config is None:
+        provider_config: Final = self.provider_config
+        if provider_config is None or not provider_config.cancels_responses_locally():
             return False
         requested_response_id: Final = _decode_json_object(message).get("response_id")
-        returned_object: Final = self.provider_config.cancel_response_locally(
-            {
-                "session_configuration_request": self.session_configuration_request,
-                "current_output_item_id": self.current_output_item_id,
-                "current_response_id": self.current_response_id,
-                "current_delta_chunks": self.current_delta_chunks,
-                "current_conversation_id": self.current_conversation_id,
-                "current_item_chunks": self.current_item_chunks,
-                "current_delta_type": self.current_delta_type,
-            },
-            requested_response_id if isinstance(requested_response_id, str) else None,
-        )
-        if returned_object is None:
-            return False
-        await self._relay_transformed_response(returned_object)
-        return True
+        async with self._response_relay_lock:
+            returned_object: Final = provider_config.cancel_response_locally(
+                {
+                    "session_configuration_request": self.session_configuration_request,
+                    "current_output_item_id": self.current_output_item_id,
+                    "current_response_id": self.current_response_id,
+                    "current_delta_chunks": self.current_delta_chunks,
+                    "current_conversation_id": self.current_conversation_id,
+                    "current_item_chunks": self.current_item_chunks,
+                    "current_delta_type": self.current_delta_type,
+                },
+                requested_response_id if isinstance(requested_response_id, str) else None,
+            )
+            if returned_object is None:
+                return False
+            await self._relay_transformed_response(returned_object)
+            return True
 
     async def _relay_transformed_response(self, returned_object: RealtimeResponseTypedDict) -> None:
         transformed_response: Final = returned_object["response"]
@@ -2905,14 +2926,7 @@ class RealTimeStreaming:
                     continue
                 if msg_type in RealTimeStreaming._CLIENT_CONTENT_TYPES:
                     await self._send_setup_before_content(msg_type)
-                try:
-                    sent = await self._send_to_backend(message)
-                except RealtimeTranscriptionProtocolError as e:
-                    await self.websocket.send_text(realtime_error_event(str(e), error_type="invalid_request_error"))
-                    if self._uses_deferred_backend_setup():
-                        await self._close_client(CLIENT_MESSAGE_RELAY_FAILED_CLOSE, notify=False)
-                        raise
-                    continue
+                sent = await self._send_client_message_to_backend(message)
                 if guardrail_turn_detection_injected and sent:
                     self._guardrail_turn_detection_update_sent = True
 

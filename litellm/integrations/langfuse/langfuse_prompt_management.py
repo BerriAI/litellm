@@ -160,8 +160,8 @@ class LangfusePromptManagement(LangFuseLogger, PromptManagementBase, CustomLogge
             langfuse_host=langfuse_host,
         )
         self.tracing = acquire_langfuse_tracing(
-            public_key=str(self.public_key),
-            secret_key=str(self.secret_key),
+            public_key=self.public_key,
+            secret_key=self.secret_key,
             base_url=self.langfuse_host,
             environment=LangFuseLogger.resolve_deployment_environment(),
             release=configured_release(),

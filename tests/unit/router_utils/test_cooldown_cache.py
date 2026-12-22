@@ -42,3 +42,16 @@ async def test_sync_and_async_router_cooldown_surfaces_share_active_state() -> N
     assert await cache.async_get_active_cooldowns(["absent", "dep"], None) == expected
     assert cache.get_min_cooldown(["dep"], None) == 30.0
     assert cache.get_min_cooldown(["absent"], None) == 60.0
+
+
+def test_cooling_a_deployment_again_keeps_it_out_past_the_first_deadline() -> None:
+    store: Final = RouterCooldownStore(connect(None).router_cooldowns())
+    cache: Final = CooldownCache(store, default_cooldown_time=60.0)
+    cache.add_deployment_to_cooldown("dep", Exception("first"), 429, 0.2)
+    cache.add_deployment_to_cooldown("dep", Exception("second"), 429, 60.0)
+
+    time.sleep(0.4)
+
+    assert [
+        (model_id, value["exception_received"]) for model_id, value in cache.get_active_cooldowns(["dep"], None)
+    ] == [("dep", "second")]
