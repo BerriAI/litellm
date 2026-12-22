@@ -6,6 +6,7 @@
 
 use std::{borrow::Cow, future::Future, pin::Pin, sync::Arc};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use tracing::warn;
@@ -146,8 +147,9 @@ enum Next {
 }
 
 /// An attempt the chain already made (`fallback_attempt_key`).
-#[derive(Clone, Debug, PartialEq)]
-enum Tried {
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tried {
     Target(FallbackTarget),
     Order(String, i64),
     Failover(String, Vec<String>),
@@ -1528,6 +1530,7 @@ impl<H: RouterHost> Call<'_, H> {
             model_group_size: snapshot.registry.model_list_len(&target.group),
             refused_ids: inputs.refused_ids.clone(),
             provider_refused_window: level.chain.provider_refused_window,
+            attempted: level.chain.attempted.clone(),
         };
         // Every attempt runs through the host; the core records its outcome itself, as far as the
         // request's `OutcomeCallbacks` reach, except a deferred stream's: its request counts now
@@ -1813,6 +1816,7 @@ impl<H: RouterHost> Call<'_, H> {
             model_group_size: snapshot.registry.model_list_len(&target.group),
             refused_ids: Vec::new(),
             provider_refused_window: level.chain.provider_refused_window,
+            attempted: level.chain.attempted.clone(),
         };
         match self.host.attempt(&attempt).await {
             Ok(output) => Ok(RouterResponse {

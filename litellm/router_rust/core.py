@@ -5550,6 +5550,7 @@ class _Driver:
             routed=routed if isinstance(routed, str) else None,
             refused_ids=_strings(step.get("refused_ids")),
             provider_refused_window=step.get("provider_refused_window") is True,
+            attempted=_as_list(step.get("attempted")),
             slot=slot,
             pod_lease=pod_lease,
             explain_failure=self._hop_failure_explainer(step),

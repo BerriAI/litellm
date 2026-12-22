@@ -420,6 +420,17 @@ async def test_a_mid_stream_context_window_error_before_content_uses_the_context
     assert host.deployments_called() == ["a", "b"]
 
 
+async def test_a_dict_fallback_whose_stream_overflows_too_hands_the_stream_to_the_next_group(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    overflows: Final = chat_stream(error=context_window(), leading_role_chunk=True)
+    host.answer("openai/a", overflows, overflows)
+    host.answer("openai/b", chat_stream("B"))
+    core = build(make_core, fallbacks=[{"a": [{"model": "a", "max_tokens": 24}, "b"]}])
+    assert await collect_texts(await open_stream(core)) == "B"
+    assert host.deployments_called() == ["a", "a", "b"]
+
+
 async def test_a_mid_stream_context_window_error_after_content_is_raised(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:

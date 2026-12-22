@@ -7,7 +7,7 @@
 //! bare names (`"claude"`, a chain for every group) and, in a client-side list, dict targets
 //! (`{"model": "x", "messages": [...]}`), which override request params for their attempt.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use std::collections::BTreeMap;
@@ -59,7 +59,8 @@ impl From<Vec<Value>> for Fallbacks {
 }
 
 /// One target of a chain: a group name, or a dict target that also overrides request params.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
 pub enum FallbackTarget {
     Name(String),
     Params(Map<String, Value>),

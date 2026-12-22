@@ -804,6 +804,33 @@ async def test_a_bridged_context_window_error_frame_before_content_falls_back_th
     assert host.deployments_called() == ["a", "b"]
 
 
+async def test_a_dict_fallback_whose_stream_overflows_too_hands_the_stream_to_the_next_group(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    overflows: Final = anthropic_stream(MESSAGE_START, CONTEXT_WINDOW_FRAME, stream_failure=context_window("a"))
+    host.answer("openai/a", overflows, overflows)
+    host.answer("openai/b", anthropic_stream(RETRY_MESSAGE_START, text_delta("B"), MESSAGE_STOP))
+    core = make_core(model_list=GROUPS_AB, fallbacks=[{"a": [{"model": "a", "max_tokens": 24}, "b"]}], num_retries=0)
+    frames = await collect_bytes(await open_stream(core))
+    assert frames == [RETRY_MESSAGE_START, text_delta("B"), MESSAGE_STOP]
+    assert host.deployments_called() == ["a", "a", "b"]
+
+
+async def test_fallbacks_whose_streams_all_overflow_are_each_tried_once(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    def overflows(model: str) -> Callable[..., ByteStream]:
+        return anthropic_stream(MESSAGE_START, CONTEXT_WINDOW_FRAME, stream_failure=context_window(model))
+
+    host.answer("openai/a", overflows("a"))
+    host.answer("openai/b", overflows("b"), overflows("b"))
+    host.answer("openai/c", overflows("c"), overflows("c"))
+    core = make_core(model_list=[*GROUPS_AB, deployment("c", "c")], fallbacks=[{"a": ["b", "c"]}], num_retries=0)
+    frames = await collect_bytes(await open_stream(core))
+    assert frames == [MESSAGE_START, CONTEXT_WINDOW_FRAME]
+    assert host.deployments_called() == ["a", "b", "c"]
+
+
 @pytest.mark.parametrize(
     "settings",
     [

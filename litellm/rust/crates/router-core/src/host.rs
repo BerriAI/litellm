@@ -14,6 +14,7 @@ use litellm_router_types::RoutingStrategy;
 
 use crate::{
     cache::RouterCache,
+    call::Tried,
     config::{Op, RetryPolicy},
     error::{AttemptError, Error, FailureKind},
     fallback::Fallbacks,
@@ -326,6 +327,8 @@ pub struct Attempt {
     pub model_group_size: usize,
     pub refused_ids: Vec<String>,
     pub provider_refused_window: bool,
+    /// What the fallback chain had tried when this attempt ran, its own target included.
+    pub attempted: Vec<Tried>,
 }
 
 /// What a successful attempt returns: the host's own response, which the core hands back

@@ -288,6 +288,30 @@ async def test_a_context_window_error_before_output_uses_the_context_window_chai
     assert host.deployments_called() == ["a", "b"]
 
 
+async def test_a_dict_fallback_whose_stream_overflows_too_hands_the_stream_to_the_next_group(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    overflows: Final = responses_stream(Event(CREATED), error=context_window())
+    host.answer("openai/a", overflows, overflows)
+    host.answer("openai/b", fallback_ok())
+    core = build(make_core, fallbacks=[{"a": [{"model": "a", "max_tokens": 24}, "b"]}])
+    assert await collect_event_types(await open_stream(core)) == [CREATED, TEXT_DELTA, COMPLETED]
+    assert host.deployments_called() == ["a", "a", "b"]
+
+
+async def test_fallbacks_whose_streams_all_overflow_are_each_tried_once(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    overflows: Final = responses_stream(Event(CREATED), error=context_window())
+    host.answer("openai/a", overflows)
+    host.answer("openai/b", overflows, overflows)
+    host.answer("openai/c", overflows, overflows)
+    core = build(make_core, model_list=[*GROUPS_AB, deployment("c", "c")], fallbacks=[{"a": ["b", "c"]}])
+    with pytest.raises(litellm.ContextWindowExceededError):
+        await collect_event_types(await open_stream(core))
+    assert host.deployments_called() == ["a", "b", "c"]
+
+
 async def test_a_context_window_error_after_output_is_raised(make_core: MakeCore, host: ScriptedHost) -> None:
     host.answer("openai/a", responses_stream(Event(CREATED), Event(TEXT_DELTA), error=context_window()))
     host.answer("openai/b", fallback_ok())
