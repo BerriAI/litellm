@@ -253,6 +253,27 @@ def test_registry_hosts_target_messages_only_where_they_list_it(model: str, expe
     assert messages_target(model, None, None, None) is expected
 
 
+@pytest.mark.parametrize(
+    ("model", "api_base", "expected"),
+    (
+        ("dashscope/qwen-flash", "https://dashscope-intl.aliyuncs.com", Target.MESSAGES),
+        ("dashscope/qwen-flash", "https://proxy.test/apps/anthropic", Target.MESSAGES),
+        ("dashscope/qwen-flash", "https://dashscope.aliyuncs.com/compatible-mode/v1", Target.CHAT_COMPLETIONS),
+        ("dashscope/qwen-flash", None, Target.CHAT_COMPLETIONS),
+        ("opencode_go/minimax-m3", None, Target.MESSAGES),
+        ("opencode_go/unlisted-model", None, Target.CHAT_COMPLETIONS),
+    ),
+)
+def test_dashscope_and_opencode_go_target_messages_only_on_their_messages_api(
+    monkeypatch: pytest.MonkeyPatch, model: str, api_base: str | None, expected: Target
+) -> None:
+    from litellm.messages.dispatch import messages_target
+
+    monkeypatch.delenv("DASHSCOPE_API_BASE", raising=False)
+
+    assert messages_target(model, None, None, api_base) is expected
+
+
 def test_vertex_ai_messages_passthrough_stays_on_python() -> None:
     context: Final = RouteContext(Route.MESSAGES, provider="vertex_ai", target=Target.MESSAGES_PASSTHROUGH)
 

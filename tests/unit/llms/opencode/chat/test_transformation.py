@@ -17,6 +17,7 @@ from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.opencode.chat.transformation import OpenCodeGoMessagesChatConfig
 from litellm.llms.opencode.common_utils import go_headers
 from litellm.types.utils import ModelResponseStream
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
 
 def _messages_sse(
@@ -452,6 +453,7 @@ async def test_all_routes_use_model_protocol_and_preserve_session(
             assert response_api.usage.total_tokens == 15
         else:
             message: Final = await litellm.anthropic.messages.acreate(
+                client=AsyncHTTPHandler(),
                 messages=[{"role": "user", "content": "hello"}],
                 max_tokens=128000,
                 **kwargs,

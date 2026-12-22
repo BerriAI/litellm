@@ -730,6 +730,19 @@ def test_an_anthropic_failure_before_the_send_stays_unraised_as_on_main(marker: 
     assert not StandardLoggingPayloadSetup.get_error_information(mapped).get("traceback")
 
 
+@pytest.mark.parametrize(
+    ("provider", "env_name"),
+    (("dashscope", "DASHSCOPE_API_KEY"), ("opencode_go", "OPENCODE_API_KEY"), ("anthropic", "ANTHROPIC_API_KEY")),
+)
+def test_a_missing_key_names_the_env_var_of_the_provider_called(provider: str, env_name: str) -> None:
+    mapped: Final = messages_host.map_failure(
+        _flagged("messages_missing_credential"), {"model": f"{provider}/some-model"}, provider
+    )
+
+    assert isinstance(mapped, litellm.AuthenticationError)
+    assert env_name in str(mapped)
+
+
 def test_a_native_read_timeout_maps_to_the_public_timeout_with_python_text() -> None:
     mapped: Final = messages_host.map_failure(_marked("Read"), {"model": _ADAPTIVE_OPUS, "timeout": 1.0}, "anthropic")
 
@@ -1207,6 +1220,19 @@ def test_settings_resolve_a_latest_alias_keeping_the_provider_prefix(
         ),
         ({"api_base": _OPENCODE, "session_id": "s-1", "extra_headers": {"x-opencode-session": "mine"}}, None),
         ({"api_base": "https://other.example/v1", "session_id": "s-1"}, None),
+        (
+            {"model": "opencode_go/minimax-m3", "api_base": "https://other.example/v1", "session_id": "s-1"},
+            {"x-opencode-session": "s-1"},
+        ),
+        (
+            {
+                "model": "opencode_go/minimax-m3",
+                "custom_llm_provider": "anthropic",
+                "api_base": "https://other.example/v1",
+                "session_id": "s-1",
+            },
+            None,
+        ),
         ({"api_base": _OPENCODE, "session_id": "s-1", "mock_response": "hi"}, None),
         ({"provider_affinity_header": "x-session-affinity", "session_id": "s-1"}, {"x-session-affinity": "s-1"}),
         (

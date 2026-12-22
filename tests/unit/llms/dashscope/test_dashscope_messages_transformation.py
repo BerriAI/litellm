@@ -9,6 +9,7 @@ import respx
 
 import litellm
 from litellm.exceptions import AuthenticationError
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.dashscope.messages.transformation import (
     DashScopeAnthropicMessagesConfig,
 )
@@ -210,6 +211,7 @@ async def test_only_a_domain_root_or_anthropic_base_leaves_the_chat_bridge(
             max_tokens=16,
             api_key="sk-dashscope",
             api_base=api_base,
+            **({"client": AsyncHTTPHandler()} if expected_url.endswith("/v1/messages") else {}),
         )
 
         assert [str(call.request.url) for call in upstream.calls] == [expected_url]

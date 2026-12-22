@@ -235,6 +235,13 @@ RULES: Final[Rules] = (
         providers=REGISTRY_MESSAGES_PROVIDERS,
         targets=frozenset({Target.MESSAGES}),
     ),
+    # DashScope's base and OpenCode Go's cost map row decide whether the call targets their Messages API.
+    RouteRule(
+        Route.MESSAGES,
+        Rollout.RUST_REQUIRED,
+        providers=frozenset({"dashscope", "opencode_go"}),
+        targets=frozenset({Target.MESSAGES}),
+    ),
     RouteRule(Route.MESSAGES, Rollout.PYTHON_ONLY),
     RouteRule(Route.RESPONSES, Rollout.PYTHON_ONLY, features=RESPONSES_PYTHON_FEATURES),
     RouteRule(Route.RESPONSES, Rollout.PYTHON_ONLY),
