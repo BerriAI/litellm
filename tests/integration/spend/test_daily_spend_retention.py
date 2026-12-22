@@ -314,6 +314,7 @@ def test_ptu_catch_up_never_prices_a_pruned_day_again_even_once_a_late_request_r
         database_url: Final = string_value(owned.database_url)
         monkeypatch.setenv("DATABASE_URL", database_url)
         monkeypatch.delenv("DIRECT_URL", raising=False)
+        monkeypatch.delenv("DATABASE_URL_READ_REPLICA", raising=False)
         team: Final = owned.post("/team/new", {"team_alias": f"integration-{uuid.uuid4().hex}"})
         team_id: Final = string_value(team["team_id"])
         created: Final = owned.post(
