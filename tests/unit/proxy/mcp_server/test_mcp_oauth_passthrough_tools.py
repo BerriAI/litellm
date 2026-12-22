@@ -1069,3 +1069,19 @@ async def test_a_rejection_noted_before_the_call_is_challenged_when_the_handler_
     await asyncio.wait_for(started, 1)
 
     assert send.await_args_list[0].args[0]["status"] == 401
+
+
+@pytest.mark.asyncio
+async def test_a_gate_with_no_hold_limit_waits_for_the_verdict() -> None:
+    send: Final = AsyncMock()
+    gate: Final = OAuthScopeResponse(
+        send, "https://gateway.example", "/docs/mcp", forwarded_token_server="docs", forwarded_token_hold_seconds=None
+    )
+    started: Final = await _pending_listing_response(gate, send)
+
+    await asyncio.sleep(0.05)
+    send.assert_not_awaited()
+    gate.allow()
+    await asyncio.wait_for(started, 1)
+
+    assert send.await_args_list[0].args[0]["status"] == 200

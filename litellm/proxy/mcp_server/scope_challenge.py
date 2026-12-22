@@ -51,7 +51,7 @@ class OAuthScopeResponse:
         request_path: str | None,
         reauthorize_as: str | None = None,
         forwarded_token_server: str | None = None,
-        forwarded_token_hold_seconds: float = FORWARDED_TOKEN_HOLD_SECONDS,
+        forwarded_token_hold_seconds: float | None = FORWARDED_TOKEN_HOLD_SECONDS,
     ) -> None:
         self._send = send
         self._base_url = base_url

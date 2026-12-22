@@ -73,9 +73,9 @@ def _upstream() -> Iterator[Upstream]:
         yield Upstream(wire.url + "/mcp", revoked, refusal, finish_tool)
 
 
-def _server(scenario: Scenario, upstream: Upstream, mode: str) -> str:
+def _server(scenario: Scenario, upstream: Upstream, mode: str, **settings: object) -> str:
     alias: Final = "ft" + uuid.uuid4().hex[:8]
-    register_mcp(scenario, McpPeer(upstream.url, queue.Queue()), alias, auth_type=mode, allow_all_keys=True)
+    register_mcp(scenario, McpPeer(upstream.url, queue.Queue()), alias, auth_type=mode, allow_all_keys=True, **settings)
     return alias
 
 
@@ -223,3 +223,17 @@ def test_a_slow_tool_answers_before_it_finishes(gateway: Gateway) -> None:
             assert response.status_code == 200
             upstream.finish_tool.set()
             assert '"isError":false' in response.read().decode()
+
+
+def test_a_rejected_configured_authorization_header_does_not_challenge_the_caller(gateway: Gateway) -> None:
+    with _upstream() as upstream, gateway.scenario() as scenario:
+        configured: Final = {"Authorization": "Bearer " + uuid.uuid4().hex}
+        alias: Final = _server(scenario, upstream, "oauth_delegate", static_headers=configured)
+        key: Final = scenario.key()
+        _call(gateway, f"/{alias}/mcp", _headers(key, "stale"), f"{alias}-whoami")
+        upstream.revoked.set()
+
+        response: Final = _call(gateway, f"/{alias}/mcp", _headers(key, "stale"), f"{alias}-whoami")
+
+        assert response.status_code == 200, response.text
+        assert '"isError":true' in response.text, response.text
