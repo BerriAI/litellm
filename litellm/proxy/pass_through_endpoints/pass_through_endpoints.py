@@ -280,10 +280,29 @@ def _is_mergeable_client_metadata(key: str, value: object) -> bool:
     )
 
 
+def _invalid_request_body(reason: object) -> ProxyException:
+    return ProxyException(
+        message=f"Invalid JSON payload: {reason}",
+        type="invalid_request_error",
+        param="request_body",
+        code=status.HTTP_400_BAD_REQUEST,
+    )
+
+
+def _python_literal_or_json(body: str) -> object:
+    try:
+        return _DECODED_JSON.validate_python(ast.literal_eval(body))
+    except Exception:
+        try:
+            return _DECODED_JSON.validate_python(json.loads(body))
+        except json.JSONDecodeError as error:
+            raise _invalid_request_body(error) from error
+
+
 def _request_body_fields(parsed: object) -> Mapping[str, object]:
     fields: Final = as_str_mapping(parsed)
     if fields is None:
-        raise TypeError(f"unsupported operand type(s) for |: '{type(parsed).__name__}' and 'dict'")
+        raise _invalid_request_body("expected an object")
     return fields
 
 
@@ -363,16 +382,7 @@ async def _adapter_request_fields(request: Request, litellm_call_id: str) -> Map
     if parses_request_body_like_route():
         return {**JSON_OBJECT.validate_python(await _read_request_body(request)), "litellm_call_id": litellm_call_id}
     body_str: Final = (await request.body()).decode()
-    try:
-        return {
-            **_request_body_fields(_DECODED_JSON.validate_python(ast.literal_eval(body_str))),
-            "litellm_call_id": litellm_call_id,
-        }
-    except Exception:
-        return {
-            **_request_body_fields(_DECODED_JSON.validate_python(json.loads(body_str))),
-            "litellm_call_id": litellm_call_id,
-        }
+    return {**_request_body_fields(_python_literal_or_json(body_str)), "litellm_call_id": litellm_call_id}
 
 
 async def chat_completion_pass_through_endpoint(
