@@ -34,7 +34,6 @@ from collections.abc import (
 from concurrent import futures
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import suppress
-from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
 from types import MappingProxyType
@@ -214,18 +213,20 @@ from litellm.types.completion import (
     _CompletionDispatchResult,
 )
 from litellm.types.litellm_params import (
-    PROMPT_MANAGEMENT_APPLIED,
     ControlOptions,
     RetryStrategy,
     params_the_prompt_hook_changed,
     prompt_management_applied,
+    prompt_management_applied_with,
     prompt_template_applied,
+    prompt_template_responses_settings,
 )
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.router import ForwardedClientHeaders, GenericLiteLLMParams, validate_litellm_params_strictly
 from litellm.types.utils import (
     AgenticLoopParams,
     BaseUrlRoutingHint,
+    CallTypes,
     CustomPricingLiteLLMParams,
     DynamicPromptManagementParamLiteral,
     ModelInfo,
@@ -266,6 +267,7 @@ from litellm.utils import (
     mock_completion_streaming_obj,
     mock_stream_tool_calls_chunk,
     pre_process_non_default_params,
+    prompt_template_settings,
     read_config_args,
     should_run_mock_completion,
     supports_httpx_timeout,
@@ -954,15 +956,23 @@ async def acompletion(
     )
     request_kwargs: Final = cast("Mapping[str, object]", kwargs)  # cast-ok: untyped request kwargs
     prompt_params: Final[Mapping[str, object]] = prompt_hook_result[2] if prompt_hook_result is not None else {}
-    prompt_overrides: Final = params_the_prompt_hook_changed(request_kwargs, prompt_params)
+    prompt_changes: Final = params_the_prompt_hook_changed(request_kwargs, prompt_params)
+    responses_settings_named_like_litellm_params: Final = prompt_template_settings(
+        request_kwargs, prompt_params
+    ).responses_only_named_like_litellm_params
+    prompt_overrides: Final = {
+        key: value
+        for key, value in prompt_changes.items()
+        if value is not None and key not in responses_settings_named_like_litellm_params
+    }
     prompt_management_marker: Final[Mapping[str, object]] = (
-        PROMPT_MANAGEMENT_APPLIED
+        prompt_management_applied_with(responses_settings_named_like_litellm_params)
         if prompt_hook_result is not None
         and not model_routes_through_a_prompt_manager
         and (
             prompt_hook_result[0] != model
             or tuple(prompt_hook_result[1]) != messages_before_the_prompt_hook
-            or len(prompt_overrides) > 0
+            or len(prompt_changes) > 0
         )
         else MappingProxyType({})
     )
@@ -1743,7 +1753,10 @@ def _completion_fakes_stream(
 
 
 def _replayed_stream(
-    response: ModelResponse, logging_obj: LiteLLMLoggingObj, stream_options: Mapping[str, object] | None
+    response: ModelResponse,
+    logging_obj: LiteLLMLoggingObj,
+    stream_options: Mapping[str, object] | None,
+    response_cost: float | None = None,
 ) -> CustomStreamWrapper:
     hidden_params: Final = get_hidden_params(response)
     provider_headers: Final = hidden_params.get("additional_headers") if hidden_params is not None else None
@@ -1752,12 +1765,49 @@ def _replayed_stream(
         model=response.model,
         logging_obj=logging_obj,
         stream_options=stream_options,
+        response_cost=response_cost,
         recorded_model_prefix=recorded_model_prefix(response) or "",
         _response_headers=(
             _RESPONSE_HEADERS_ADAPTER.validate_python(provider_headers)
             if isinstance(provider_headers, Mapping)
             else None
         ),
+    )
+
+
+def _replayed_gateway_answer(
+    response: ModelResponse, logging_obj: LiteLLMLoggingObj, stream_options: Mapping[str, object] | None
+) -> CustomStreamWrapper:
+    billed_cost: Final = (get_hidden_params(response) or {}).get("response_cost")
+    return _replayed_stream(
+        response,
+        logging_obj,
+        stream_options,
+        response_cost=float(billed_cost)
+        if isinstance(billed_cost, (int, float)) and not isinstance(billed_cost, bool)
+        else None,
+    )
+
+
+class _GatewayLoop(Protocol):
+    def __call__(
+        self, *, stream: object, stream_options: Mapping[str, object] | None
+    ) -> Awaitable[ModelResponse | CustomStreamWrapper]: ...
+
+
+def _gateway_loop(
+    run: _GatewayLoop, stream: object, stream_options: Mapping[str, object] | None, logging_obj: object
+) -> Awaitable[ModelResponse | CustomStreamWrapper]:
+    if (
+        stream is not True
+        or not isinstance(logging_obj, LiteLLMLoggingObj)
+        or logging_obj.call_type != CallTypes.anthropic_messages.value
+    ):
+        return run(stream=stream, stream_options=stream_options)
+    # The /v1/messages chat adapter translates one round's stream, so it gets only the loop's billed final answer
+    return _replayed_when_done(
+        run(stream=False, stream_options=None),
+        partial(_replayed_gateway_answer, logging_obj=logging_obj, stream_options=stream_options),
     )
 
 
@@ -4165,12 +4215,10 @@ def _complete_custom(ctx: CompletionDispatchContext) -> _CompletionDispatchResul
     api_base: Final = ctx.api_base
     headers: Final = ctx.headers
     kwargs: Final = ctx.kwargs
-    max_tokens: Final = ctx.max_tokens
     messages: Final = ctx.messages
     model: Final = ctx.model
     model_response: Final = ctx.model_response
-    temperature: Final = ctx.temperature
-    top_p: Final = ctx.top_p
+    request_params: Final = ctx.request_params
 
     url: Final = litellm.api_base or api_base or ""
     if url is None or url == "":
@@ -4201,9 +4249,9 @@ def _complete_custom(ctx: CompletionDispatchContext) -> _CompletionDispatchResul
             "model": model,
             "params": {
                 "prompt": [prompt],
-                "max_tokens": max_tokens,
-                "temperature": temperature,
-                "top_p": top_p,
+                "max_tokens": request_params.get("max_tokens"),
+                "temperature": request_params.get("temperature"),
+                "top_p": request_params.get("top_p"),
                 "top_k": kwargs.get("top_k"),
             },
             **kwargs.get("extra_body", {}),
@@ -4855,52 +4903,56 @@ def completion(
             acompletion_with_mcp,  # pyright: ignore[reportUnknownVariableType]  # the handler takes bare lists
         )
 
-        return acompletion_with_mcp(  # pyright: ignore[reportReturnType]  # MCP path returns a coroutine that acompletion() awaits; completion()'s sync return type omits it
-            model=model,
-            messages=messages,
-            functions=functions,
-            function_call=function_call,
-            timeout=timeout,
-            temperature=temperature,
-            top_p=top_p,
-            n=n,
-            stream=stream,
-            stream_options=stream_options,
-            stop=stop,
-            max_tokens=max_tokens,
-            max_completion_tokens=max_completion_tokens,
-            modalities=modalities,
-            prediction=prediction,
-            audio=audio,
-            presence_penalty=presence_penalty,
-            frequency_penalty=frequency_penalty,
-            logit_bias=logit_bias,
-            user=user,
-            response_format=response_format,
-            seed=seed,
-            tools=tools,
-            tool_choice=tool_choice,
-            parallel_tool_calls=parallel_tool_calls,
-            logprobs=logprobs,
-            top_logprobs=top_logprobs,
-            deployment_id=deployment_id,
-            reasoning_effort=reasoning_effort,
-            verbosity=verbosity,
-            safety_identifier=safety_identifier,
-            service_tier=service_tier,
-            store=store,
-            prompt_cache_key=prompt_cache_key,
-            prompt_cache_retention=prompt_cache_retention,
-            base_url=base_url,
-            api_version=api_version,
-            api_key=api_key,
-            model_list=model_list,
-            extra_headers=extra_headers,
-            thinking=thinking,
-            web_search_options=web_search_options,
-            shared_session=shared_session,
-            enable_json_schema_validation=enable_json_schema_validation,
-            **kwargs,
+        return _gateway_loop(  # pyright: ignore[reportReturnType]  # MCP path returns a coroutine that acompletion() awaits; completion()'s sync return type omits it
+            partial(
+                acompletion_with_mcp,
+                model=model,
+                messages=messages,
+                functions=functions,
+                function_call=function_call,
+                timeout=timeout,
+                temperature=temperature,
+                top_p=top_p,
+                n=n,
+                stop=stop,
+                max_tokens=max_tokens,
+                max_completion_tokens=max_completion_tokens,
+                modalities=modalities,
+                prediction=prediction,
+                audio=audio,
+                presence_penalty=presence_penalty,
+                frequency_penalty=frequency_penalty,
+                logit_bias=logit_bias,
+                user=user,
+                response_format=response_format,
+                seed=seed,
+                tools=tools,
+                tool_choice=tool_choice,
+                parallel_tool_calls=parallel_tool_calls,
+                logprobs=logprobs,
+                top_logprobs=top_logprobs,
+                deployment_id=deployment_id,
+                reasoning_effort=reasoning_effort,
+                verbosity=verbosity,
+                safety_identifier=safety_identifier,
+                service_tier=service_tier,
+                store=store,
+                prompt_cache_key=prompt_cache_key,
+                prompt_cache_retention=prompt_cache_retention,
+                base_url=base_url,
+                api_version=api_version,
+                api_key=api_key,
+                model_list=model_list,
+                extra_headers=extra_headers,
+                thinking=thinking,
+                web_search_options=web_search_options,
+                shared_session=shared_session,
+                enable_json_schema_validation=enable_json_schema_validation,
+                **kwargs,
+            ),
+            stream,
+            stream_options,
+            kwargs.get("litellm_logging_obj"),
         )
     api_base = cast(str | None, kwargs.get("api_base", None))  # cast-ok: read from untyped kwargs
     mock_response: Final = cast(  # cast-ok: untyped kwargs  # pyright: ignore[reportUnknownVariableType]  # bare dict
@@ -4925,11 +4977,6 @@ def completion(
         ProviderSpecificHeader | Sequence[ProviderSpecificHeader] | None,
         kwargs.get("provider_specific_header", None),
     )
-    headers = (
-        cast(Mapping[str, object] | None, kwargs.get("headers", None))  # cast-ok: read from untyped kwargs
-        or extra_headers
-    )
-
     ensure_alternating_roles: Final = cast(  # cast-ok: read from untyped kwargs
         bool | None, kwargs.get("ensure_alternating_roles", None)
     )
@@ -4939,16 +4986,6 @@ def completion(
     assistant_continue_message: Final = cast(  # cast-ok: read from untyped kwargs
         ChatCompletionAssistantMessage | None, kwargs.get("assistant_continue_message", None)
     )
-    headers = {} if headers is None else dict(headers)
-    if extra_headers is not None:
-        headers.update(extra_headers)
-    # Inject proxy auth headers if configured
-    if litellm.proxy_auth is not None:
-        try:
-            proxy_headers: Final = _proxy_auth_headers(litellm.proxy_auth)
-            headers.update(proxy_headers)
-        except Exception as e:
-            verbose_logger.warning("Failed to get proxy auth headers: %s", e)
     num_retries: Final = cast(  # cast-ok: read from untyped kwargs
         int | None, kwargs.get("num_retries", None)
     )  ## alt. param for 'max_retries'. Use this to pass retries w/ instructor.
@@ -5031,19 +5068,8 @@ def completion(
         base_model=base_model if isinstance(base_model, str) else None,
     )
 
-    prompt_applied_elsewhere: Final = prompt_management_applied(routing_kwargs) or fallbacks is not None
-    if (
-        isinstance(litellm_logging_obj, LiteLLMLoggingObj)
-        and not prompt_applied_elsewhere
-        and litellm_logging_obj.should_run_prompt_management_hooks(
-            prompt_id=prompt_id, non_default_params=non_default_params
-        )
-    ):
-        (
-            model,
-            messages,
-            optional_params,
-        ) = litellm_logging_obj.get_chat_completion_prompt(
+    prompt_hook_result: Final = (
+        litellm_logging_obj.get_chat_completion_prompt(
             model=model,
             messages=messages,
             non_default_params=non_default_params,
@@ -5054,6 +5080,75 @@ def completion(
             request_kwargs=kwargs,
             template_applied=prompt_template_applied(routing_kwargs),
         )
+        if isinstance(litellm_logging_obj, LiteLLMLoggingObj)
+        and not prompt_management_applied(routing_kwargs)
+        and fallbacks is None
+        and litellm_logging_obj.should_run_prompt_management_hooks(
+            prompt_id=prompt_id, non_default_params=non_default_params
+        )
+        else None
+    )
+    template_settings: Final = prompt_template_settings(
+        non_default_params, prompt_hook_result[2] if prompt_hook_result is not None else non_default_params
+    )
+    if prompt_hook_result is not None:
+        model, messages, _ = prompt_hook_result
+    tools = validate_and_fix_openai_tools(  # rebind-ok: the template's settings replace the caller's once its hook ran
+        tools=template_settings.call_setting("tools", tools)
+    )
+    tool_choice = validate_chat_completion_tool_choice(  # rebind-ok: the template's settings replace the caller's
+        tool_choice=template_settings.call_setting("tool_choice", tool_choice),
+        model=model,
+        drop_params=drops_unsupported_params(
+            cast("Mapping[str, object]", kwargs).get("drop_params")  # cast-ok: kwargs is the untyped request dict
+        ),
+    )
+    thinking = validate_and_fix_thinking_param(  # rebind-ok: the template's settings replace the caller's
+        thinking=template_settings.call_setting("thinking", thinking)
+    )
+    reasoning_effort = template_settings.call_setting(  # rebind-ok: the template's settings replace the caller's
+        "reasoning_effort", reasoning_effort
+    )
+    web_search_options = template_settings.call_setting(  # rebind-ok: the template's settings replace the caller's
+        "web_search_options", web_search_options
+    )
+    user = template_settings.call_setting("user", user)  # rebind-ok: the template's settings replace the caller's
+    extra_headers = template_settings.call_setting(  # rebind-ok: the template's settings replace the caller's
+        "extra_headers", extra_headers
+    )
+    if prompt_hook_result is not None and not skip_mcp_handler and may_name_litellm_mcp_gateway(tools):
+        from litellm.responses.mcp.chat_completions_handler import acompletion_with_mcp
+
+        return _gateway_loop(  # pyright: ignore[reportReturnType]  # a coroutine, like the check above
+            partial(
+                acompletion_with_mcp,
+                model=model,
+                messages=messages,
+                tools=tools,
+                **without(
+                    {**args, **kwargs, **template_settings.applied_request_kwargs},
+                    "kwargs",
+                    "model",
+                    "messages",
+                    "tools",
+                    "stream",
+                    "stream_options",
+                ),
+            ),
+            stream,
+            template_settings.call_setting("stream_options", stream_options),
+            litellm_logging_obj,
+        )
+    caller_headers: Final = cast(  # cast-ok: read from untyped kwargs
+        Mapping[str, object] | None, kwargs.get("headers", None)
+    )
+    headers = {**(caller_headers or extra_headers or {}), **(extra_headers or {})}
+    # Inject proxy auth headers if configured
+    if litellm.proxy_auth is not None:
+        try:
+            headers.update(_proxy_auth_headers(litellm.proxy_auth))
+        except Exception as e:
+            verbose_logger.warning("Failed to get proxy auth headers: %s", e)
 
     ### LITELLM SYSTEM PROMPT ###
     if litellm_system_prompt:
@@ -5309,7 +5404,9 @@ def completion(
             "top_p": top_p,
             "n": n,
             "stream": dispatch_stream,
-            "stream_options": None if replays_stream else stream_options,
+            "stream_options": None
+            if replays_stream
+            else template_settings.call_setting("stream_options", stream_options),
             "stop": stop,
             "max_tokens": max_tokens,
             "max_completion_tokens": max_completion_tokens,
@@ -5349,6 +5446,7 @@ def completion(
             "prompt_cache_retention": prompt_cache_retention,
             "allowed_openai_params": allowed_openai_params,
             "base_model": base_model,
+            **template_settings.chat,
         }
         provider_reasoning_effort: Final = reasoning_effort_with_summary_alias(
             resolved_reasoning_effort,
@@ -5386,7 +5484,7 @@ def completion(
         )
         resolve_timeout: Final = partial(
             CompletionTimeout.resolve,
-            timeout,
+            template_settings.call_setting("timeout", timeout),
             kwargs,
             custom_llm_provider,
             global_timeout=get_configured_request_timeout(),
@@ -5650,14 +5748,24 @@ def completion(
         _azure_detection_model: Final = base_model or model
 
         replay_as_stream: Final = (
-            partial(_replayed_stream, logging_obj=logging, stream_options=stream_options) if replays_stream else None
+            partial(
+                _replayed_stream,
+                logging_obj=logging,
+                stream_options=template_settings.call_setting("stream_options", stream_options),
+            )
+            if replays_stream
+            else None
         )
         if responses_api_model_info.get("mode") == "responses" and may_bridge_to_responses_api:
             from litellm.completion_extras import responses_api_bridge
 
             optional_params, rs_val = strip_reasoning_summary_aliases_from_optional_params(optional_params)
             bridge_optional_params: Final = _responses_bridge_optional_params(
-                optional_params,
+                {
+                    **optional_params,
+                    **prompt_template_responses_settings(routing_kwargs),
+                    **template_settings.responses_only,
+                },
                 rs_val,
                 resolved_reasoning_effort,
                 tool_choice=tool_choice,
@@ -5737,7 +5845,6 @@ def completion(
             logger_fn=logger_fn,
             logging=logging,
             max_retries=max_retries,
-            max_tokens=max_tokens,
             messages=messages,
             metadata=metadata,
             model=model,
@@ -5751,11 +5858,9 @@ def completion(
             ),
             shared_session=shared_session,
             stream=dispatch_stream,
-            temperature=temperature,
             text_completion=text_completion,
             timeout=timeout_for_optional_params(optional_params, transport=True),
             timeout_for_optional_params=timeout_for_optional_params,
-            top_p=top_p,
             unnarrowed_optional_params=chat_optional_params,
         )
         route: Final = (

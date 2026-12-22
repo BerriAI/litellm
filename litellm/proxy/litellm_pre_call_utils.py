@@ -507,6 +507,7 @@ from litellm.secret_managers.main import get_secret_bool, str_to_bool
 from litellm.types.litellm_params import (
     AGENTIC_LOOP_KWARG_NAMES,
     PROMPT_MANAGEMENT_APPLIED_FIELD,
+    PROMPT_TEMPLATE_RESPONSES_SETTINGS_FIELD,
     STREAM_USAGE_INJECTED_FIELD,
 )
 from litellm.types.llms.anthropic import ANTHROPIC_ADVISOR_TOOL_TYPE, ANTHROPIC_API_HEADERS
@@ -634,6 +635,7 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     "routing_decision",
     GATEWAY_INJECTED_CACHE_METADATA_KEY,
     PROMPT_MANAGEMENT_APPLIED_FIELD,
+    PROMPT_TEMPLATE_RESPONSES_SETTINGS_FIELD,
     "pillar_response_headers",
     "_guardrail_pipelines",
     "_pipeline_managed_guardrails",
