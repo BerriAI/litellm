@@ -74,6 +74,15 @@ from litellm.llms.anthropic.messages.native.handler import (
     with_deployment_output_effort,
 )
 from litellm.llms.anthropic.messages.native.handler import (
+    _deployment_passes_through_anthropic_messages as passes_through_anthropic_messages,  # pyright: ignore[reportPrivateUsage]  # the handler's own passthrough opt-in
+)
+from litellm.llms.anthropic.messages.native.handler import (
+    _deployment_supports_cache_control_ttl as deployment_supports_cache_control_ttl,  # pyright: ignore[reportPrivateUsage]  # the handler's own opt-in
+)
+from litellm.llms.anthropic.messages.native.handler import (
+    _deployment_thinking_capabilities as deployment_thinking_capabilities,  # pyright: ignore[reportPrivateUsage]  # the handler's own flags
+)
+from litellm.llms.anthropic.messages.native.handler import (
     _resolve_requested_provider as _requested_provider,  # pyright: ignore[reportPrivateUsage]  # the handler's own provider resolution
 )
 from litellm.llms.anthropic.messages.native.handler import (
@@ -114,6 +123,7 @@ from litellm.llms.custom_httpx.llm_http_handler import (
     _merge_messages_header_sources as _merged_headers,  # pyright: ignore[reportPrivateUsage]  # the handler's own header merge
 )
 from litellm.llms.dashscope.messages.transformation import MISSING_API_KEY_MESSAGE as MISSING_DASHSCOPE_API_KEY_MESSAGE
+from litellm.llms.openai_like.messages.transformation import MISSING_DEPLOYMENT_API_BASE_MESSAGE
 from litellm.llms.opencode.common_utils import (
     MISSING_GO_API_KEY_MESSAGE,
     OPENCODE_GO_PROVIDER,
@@ -149,6 +159,14 @@ ANTHROPIC_AUTH_FIELDS: Final = (*WORKLOAD_IDENTITY_FIELDS, *provider_oauth_litel
 
 
 @dataclass(frozen=True, slots=True)
+class DeploymentPassthrough:
+    """What a deployment that serves /v1/messages itself declares in its ``model_info``."""
+
+    cache_control_ttl: bool
+    thinking: Mapping[str, bool]
+
+
+@dataclass(frozen=True, slots=True)
 class MessagesSettings:
     drop_params: bool
     reasoning_auto_summary: bool
@@ -168,6 +186,7 @@ class MessagesSettings:
     connect_retry: bool = False
     proxy_serves_safeguards: bool = False
     pricing: PricingIdentity | None = None
+    deployment_passthrough: DeploymentPassthrough | None = None
 
 
 class PricingIdentity(TypedDict):
@@ -248,6 +267,23 @@ def _messages_config(request: Mapping[str, object]) -> tuple[str, BaseAnthropicM
     )
     return str(provider), native_messages_config(
         model, provider, request.get("model_info"), optional_str(request.get("api_base"))
+    )
+
+
+def _deployment_passthrough(request: Mapping[str, object]) -> DeploymentPassthrough | None:
+    """The deployment's own endpoint when Python forwards the call there, or None when the provider's
+    config serves it."""
+    model_info: Final = request.get("model_info")
+    if not passes_through_anthropic_messages(model_info):
+        return None
+    model, provider, _, _ = _requested_provider(
+        str(request["model"]), optional_str(request.get("custom_llm_provider")), _handler_params(request)
+    )
+    if native_utils.provider_messages_config(model, provider, optional_str(request.get("api_base"))) is not None:
+        return None
+    return DeploymentPassthrough(
+        cache_control_ttl=deployment_supports_cache_control_ttl(model_info),
+        thinking={flag: True for flag in deployment_thinking_capabilities(model_info)},
     )
 
 
@@ -1159,6 +1195,11 @@ def _scope_provider_specific_header(request: Mapping[str, object]) -> None:
     )
 
 
+def _reaches_the_provider(request: Mapping[str, object]) -> bool:
+    mock: Final = request.get("mock_response")
+    return not (isinstance(mock, str) and mock) and not _takes_mcp_gateway(request)
+
+
 def _raise_as_python_does(request: Mapping[str, object], asynchronous: bool) -> None:
     iter(cast(Iterable[object], request.get("messages")))  # cast-ok: iterated unchecked, as Python's handler does
     tools: Final = request.get("tools")
@@ -1174,6 +1215,11 @@ def _raise_as_python_does(request: Mapping[str, object], asynchronous: bool) -> 
     except Exception:
         _flag_messages_call(logger, asynchronous)
         raise
+    if not request.get("api_base") and _deployment_passthrough(request) is not None and _reaches_the_provider(request):
+        provider: Final = _resolved_provider(request) or ""
+        log_resolved_call(request, provider)
+        _flag_messages_call(logger, asynchronous)
+        raise ValueError(MISSING_DEPLOYMENT_API_BASE_MESSAGE)
 
 
 def settings(
@@ -1342,9 +1388,10 @@ def _with_call_settings(
 ) -> MessagesSettings:
     explicit_provider: Final = optional_str(request.get("custom_llm_provider"))
     model: Final = _model_without_latest_alias(request, str(request["model"]), explicit_provider)
+    passthrough: Final = _deployment_passthrough(request)
     mock: Final = _mock(request, logger, asynchronous=True)
     if mock is not None:
-        return replace(configured, model=model, mock_response=mock)
+        return replace(configured, model=model, mock_response=mock, deployment_passthrough=passthrough)
     if isinstance(logger, LiteLLMLoggingObj):
         logger.set_price_region(_bedrock_price_region(request))
     return replace(
@@ -1354,6 +1401,7 @@ def _with_call_settings(
         extra_headers=_affinity_extra_headers(request, model, explicit_provider),
         mcp_gateway=_takes_mcp_gateway(request),
         pricing=_pricing_identity(request, logger),
+        deployment_passthrough=passthrough,
     )
 
 

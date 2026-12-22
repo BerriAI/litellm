@@ -43,6 +43,7 @@ from litellm.router_rust.invoke.streaming import (
 )
 from litellm.router_rust.surface.health import logged_call
 from litellm.router_utils.cooldown_handlers import is_caller_timeout_408
+from litellm.rust_bridge.host import http_transport
 from litellm.types.integrations.custom_logger import WEBSEARCH_INTERCEPTION_PREFIX, as_converted_stream
 from litellm.types.llms.openai import AllMessageValues
 from tests._support.rust_parallel_request_limiter import PROXY_MaxParallelRequestsHandler_v3
@@ -772,6 +773,7 @@ async def stream_clock(monkeypatch: pytest.MonkeyPatch) -> _ManualClock:
 @pytest.fixture
 def ttft_httpx_transport(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(http_transport, "sends_through_python", lambda *_: True)
     litellm.in_memory_llm_clients_cache.flush_cache()
     yield
     litellm.in_memory_llm_clients_cache.flush_cache()
