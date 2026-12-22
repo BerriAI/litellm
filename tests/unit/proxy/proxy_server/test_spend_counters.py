@@ -391,6 +391,43 @@ async def test_get_current_spend_fail_closed_rejects_when_unverifiable(monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fail_closed", "fallback_authoritative", "admitted_spend"),
+    [(True, False, None), (True, True, 0.5), (False, False, 0.5)],
+)
+async def test_get_current_spend_cached_spend_above_counter_with_db_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+    fail_closed: bool,
+    fallback_authoritative: bool,
+    admitted_spend: float | None,
+) -> None:
+    """No Redis value and no DB read: a cached spend above the per-pod counter is as
+    unverified as the counter, so fail-closed rejects it unless the caller vouches for it."""
+    from fastapi import HTTPException
+
+    _spend_counters(monkeypatch, fail=True, memory={"spend:key:abc": 0.1})
+    monkeypatch.setattr(ps, "general_settings", {"fail_closed_budget_enforcement": fail_closed})
+    unreachable_db: Final = MagicMock()
+    unreachable_db.db.litellm_verificationtoken.find_unique = AsyncMock(side_effect=ConnectionError("db down"))
+    monkeypatch.setattr(ps, "prisma_client", unreachable_db)
+
+    async def read_spend() -> float:
+        return await ps.get_current_spend(
+            counter_key="spend:key:abc",
+            fallback_spend=0.5,
+            max_budget=1.0,
+            fallback_authoritative=fallback_authoritative,
+        )
+
+    if admitted_spend is None:
+        with pytest.raises(HTTPException) as exc:
+            await read_spend()
+        assert exc.value.status_code == 503, exc.value.detail
+    else:
+        assert await read_spend() == admitted_spend
+
+
+@pytest.mark.asyncio
 async def test_get_current_spend_fail_closed_off_admits_when_unverifiable(monkeypatch):
     """Default (flag off): an unverifiable read keeps the existing behavior and
     admits using the cached fallback — no new rejection."""

@@ -2,13 +2,13 @@ use std::collections::BTreeMap;
 use std::time::SystemTime;
 
 use aws_credential_types::Credentials;
+use aws_lc_rs::digest::{SHA256, digest};
 use aws_sigv4::sign::v4;
 use chrono::{DateTime, Utc};
 use reqwest::{
     Request,
     header::{HeaderMap, HeaderName, HeaderValue},
 };
-use sha2::{Digest, Sha256};
 
 use crate::{
     AwsAuthService, AwsCredentialSource, Error, SigningScope, SigningStage, aws_signature_headers,
@@ -98,7 +98,8 @@ fn signable(headers: &HeaderMap, keep_security_token: bool) -> HeaderMap {
 }
 
 fn hex_sha256(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
+    digest(&SHA256, bytes)
+        .as_ref()
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()

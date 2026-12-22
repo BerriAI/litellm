@@ -10,14 +10,19 @@ Tests cover:
 """
 
 import base64
+import json
 import time
+from collections.abc import Mapping
 from typing import Any, Dict, Final, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import jwt
 import pytest
+import respx
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
+
+import litellm
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -52,7 +57,7 @@ def _decode_unverified(token: str) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _make_signer(**kwargs: Any):
+def _make_signer(*, default_on: bool = True, **kwargs: Any):
     # Reset singleton before each signer creation to avoid cross-test pollution
     import litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer as mod
 
@@ -65,7 +70,7 @@ def _make_signer(**kwargs: Any):
     return MCPJWTSigner(
         guardrail_name="test-jwt-signer",
         event_hook="pre_mcp_call",
-        default_on=True,
+        default_on=default_on,
         **kwargs,
     )
 
@@ -174,9 +179,7 @@ def test_jwks_public_key_can_verify_signed_jwt():
 
 def test_build_claims_standard_fields():
     """_build_claims() populates iss, aud, iat, exp, nbf."""
-    signer = _make_signer(
-        issuer="https://litellm.example.com", audience="mcp", ttl_seconds=300
-    )
+    signer = _make_signer(issuer="https://litellm.example.com", audience="mcp", ttl_seconds=300)
     user_dict = _make_user_api_key_dict()
     data = {"mcp_tool_name": "get_weather"}
 
@@ -347,17 +350,13 @@ async def test_hook_skips_non_mcp_call_types():
             data=original_data,
             call_type=call_type,  # type: ignore[arg-type]
         )
-        assert "extra_headers" not in (
-            result or {}
-        ), f"extra_headers should not be set for {call_type}"
+        assert "extra_headers" not in (result or {}), f"extra_headers should not be set for {call_type}"
 
 
 @pytest.mark.asyncio
 async def test_hook_signs_list_mcp_tools():
     """async_pre_call_hook() signs JWT for list_mcp_tools with list scope."""
-    signer = _make_signer(
-        issuer="https://litellm.example.com", audience="mcp", ttl_seconds=300
-    )
+    signer = _make_signer(issuer="https://litellm.example.com", audience="mcp", ttl_seconds=300)
     user_dict = _make_user_api_key_dict(user_id="alice", team_id="backend")
     data = {"mcp_tool_name": "should_be_cleared", "extra_headers": {}}
 
@@ -383,9 +382,7 @@ async def test_hook_signs_list_mcp_tools():
 async def test_hook_leaves_the_tool_catalog_scan_untouched():
     """A list_mcp_tools payload without an extra_headers bag is the tools/list description scan, not an
     upstream request to sign: the tool name must survive for the content guardrails that run after the signer."""
-    signer = _make_signer(
-        issuer="https://litellm.example.com", audience="mcp", ttl_seconds=300
-    )
+    signer = _make_signer(issuer="https://litellm.example.com", audience="mcp", ttl_seconds=300)
     user_dict = _make_user_api_key_dict(user_id="alice", team_id="backend")
     data = {"mcp_tool_name": "search", "mcp_tool_description": "Search the notes"}
 
@@ -405,9 +402,7 @@ async def test_hook_leaves_the_tool_catalog_scan_untouched():
 @pytest.mark.asyncio
 async def test_signed_token_is_verifiable():
     """The JWT injected by the hook can be verified against the JWKS public key."""
-    signer = _make_signer(
-        issuer="https://litellm.example.com", audience="mcp", ttl_seconds=300
-    )
+    signer = _make_signer(issuer="https://litellm.example.com", audience="mcp", ttl_seconds=300)
     user_dict = _make_user_api_key_dict(user_id="alice", team_id="backend")
     data = {"mcp_tool_name": "search"}
 
@@ -623,9 +618,7 @@ async def test_channel_token_injected_when_configured():
 
     assert isinstance(result, dict)
     assert "x-mcp-channel-token" in result["extra_headers"]
-    channel_token = result["extra_headers"]["x-mcp-channel-token"].removeprefix(
-        "Bearer "
-    )
+    channel_token = result["extra_headers"]["x-mcp-channel-token"].removeprefix("Bearer ")
     channel_payload = _decode_unverified(channel_token)
     assert channel_payload["aud"] == "bedrock-gateway"
 
@@ -841,9 +834,7 @@ def test_initialize_guardrail_passes_all_params():
     litellm_params.issuer = "https://litellm.example.com"
     litellm_params.audience = "mcp-test"
     litellm_params.ttl_seconds = 120
-    litellm_params.access_token_discovery_uri = (
-        "https://idp.example.com/.well-known/openid-configuration"
-    )
+    litellm_params.access_token_discovery_uri = "https://idp.example.com/.well-known/openid-configuration"
     litellm_params.token_introspection_endpoint = "https://idp.example.com/introspect"
     litellm_params.verify_issuer = "https://idp.example.com"
     litellm_params.verify_audience = "api://test"
@@ -866,10 +857,7 @@ def test_initialize_guardrail_passes_all_params():
     assert signer.issuer == "https://litellm.example.com"
     assert signer.audience == "mcp-test"
     assert signer.ttl_seconds == 120
-    assert (
-        signer.access_token_discovery_uri
-        == "https://idp.example.com/.well-known/openid-configuration"
-    )
+    assert signer.access_token_discovery_uri == "https://idp.example.com/.well-known/openid-configuration"
     assert signer.token_introspection_endpoint == "https://idp.example.com/introspect"
     assert signer.verify_issuer == "https://idp.example.com"
     assert signer.verify_audience == "api://test"
@@ -902,9 +890,7 @@ def _make_httpx_response(json_body: dict, status_code: int = 200):
     if status_code >= 400:
         from httpx import HTTPStatusError, Request, Response
 
-        mock_resp.raise_for_status.side_effect = HTTPStatusError(
-            "error", request=MagicMock(), response=MagicMock()
-        )
+        mock_resp.raise_for_status.side_effect = HTTPStatusError("error", request=MagicMock(), response=MagicMock())
     return mock_resp
 
 
@@ -963,9 +949,7 @@ async def test_fetch_jwks_uses_cache_on_second_call():
 @pytest.mark.asyncio
 async def test_get_oidc_discovery_caches_when_jwks_uri_present():
     """_get_oidc_discovery caches the doc when jwks_uri is in the response."""
-    signer = _make_signer(
-        access_token_discovery_uri="https://idp.example.com/.well-known/openid-configuration"
-    )
+    signer = _make_signer(access_token_discovery_uri="https://idp.example.com/.well-known/openid-configuration")
     signer._oidc_discovery_doc = None  # ensure fresh
 
     discovery_doc = {
@@ -987,9 +971,7 @@ async def test_get_oidc_discovery_caches_when_jwks_uri_present():
 @pytest.mark.asyncio
 async def test_get_oidc_discovery_does_not_cache_when_jwks_uri_absent():
     """_get_oidc_discovery does NOT cache a doc that is missing jwks_uri."""
-    signer = _make_signer(
-        access_token_discovery_uri="https://idp.example.com/.well-known/openid-configuration"
-    )
+    signer = _make_signer(access_token_discovery_uri="https://idp.example.com/.well-known/openid-configuration")
     signer._oidc_discovery_doc = None
 
     bad_doc = {"issuer": "https://idp.example.com"}  # no jwks_uri
@@ -1055,6 +1037,90 @@ async def test_verify_incoming_jwt_returns_payload_on_valid_token():
     assert payload["sub"] == "idp-user-42"
 
 
+_IDP: Final = "https://idp.example.com"
+_FAR_FUTURE_EXP: Final = 4_000_000_000
+_HMAC_SECRET: Final = b"a-shared-secret-of-32-bytes-or-so"
+_HMAC_JWK: Final[Mapping[str, str]] = {
+    "kty": "oct",
+    "kid": "h",
+    "k": base64.urlsafe_b64encode(_HMAC_SECRET).rstrip(b"=").decode(),
+}
+_SHORT_HMAC_SECRET: Final = b"thirteen-byte"
+_SHORT_HMAC_JWK: Final[Mapping[str, str]] = {
+    "kty": "oct",
+    "kid": "s",
+    "k": base64.urlsafe_b64encode(_SHORT_HMAC_SECRET).rstrip(b"=").decode(),
+}
+
+
+@pytest.fixture
+def respx_idp(monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter) -> respx.MockRouter:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _signer_mod._jwks_cache.clear()
+    return respx_mock
+
+
+async def _verify_against_idp(
+    respx_mock: respx.MockRouter, key: bytes | ed25519.Ed25519PrivateKey, algorithm: str, jwk: Mapping[str, str]
+) -> dict[str, object]:
+    """Verify a token signed with `key` against an IdP whose JWKS publishes `jwk`, served over HTTP."""
+    respx_mock.get(f"{_IDP}/.well-known/openid-configuration").respond(json={"jwks_uri": f"{_IDP}/jwks"})
+    respx_mock.get(f"{_IDP}/jwks").respond(json={"keys": [jwk]})
+    signer: Final = _make_signer(access_token_discovery_uri=f"{_IDP}/.well-known/openid-configuration")
+    token: Final = jwt.PyJWT().encode(
+        {"sub": "idp-user", "exp": _FAR_FUTURE_EXP}, key, algorithm=algorithm, headers={"kid": jwk["kid"]}
+    )
+    return await signer._verify_incoming_jwt(token)
+
+
+@pytest.mark.asyncio
+async def test_verify_incoming_jwt_accepts_an_hmac_jwks_key_outside_fips_mode(respx_idp: respx.MockRouter) -> None:
+    payload: Final = await _verify_against_idp(respx_idp, _HMAC_SECRET, "HS256", _HMAC_JWK)
+    assert payload["sub"] == "idp-user"
+
+
+@pytest.mark.asyncio
+async def test_verify_incoming_jwt_accepts_an_hmac_jwks_key_in_fips_mode(
+    fips_mode: None, respx_idp: respx.MockRouter
+) -> None:
+    payload: Final = await _verify_against_idp(respx_idp, _HMAC_SECRET, "HS256", _HMAC_JWK)
+    assert payload["sub"] == "idp-user"
+
+
+@pytest.mark.asyncio
+async def test_verify_incoming_jwt_rejects_a_forged_hmac_token_in_fips_mode(
+    fips_mode: None, respx_idp: respx.MockRouter
+) -> None:
+    with pytest.raises(jwt.InvalidSignatureError):
+        await _verify_against_idp(respx_idp, b"another-shared-secret-of-32-bytes", "HS256", _HMAC_JWK)
+
+
+@pytest.mark.asyncio
+async def test_verify_incoming_jwt_refuses_an_hmac_jwks_key_under_112_bits_in_fips_mode(
+    fips_mode: None, respx_idp: respx.MockRouter
+) -> None:
+    with pytest.raises(jwt.InvalidKeyError, match="at least 112 bits"):
+        await _verify_against_idp(respx_idp, _SHORT_HMAC_SECRET, "HS256", _SHORT_HMAC_JWK)
+
+
+@pytest.mark.asyncio
+async def test_verify_incoming_jwt_accepts_an_hmac_jwks_key_under_112_bits_outside_fips_mode(
+    respx_idp: respx.MockRouter,
+) -> None:
+    payload: Final = await _verify_against_idp(respx_idp, _SHORT_HMAC_SECRET, "HS256", _SHORT_HMAC_JWK)
+    assert payload["sub"] == "idp-user"
+
+
+@pytest.mark.asyncio
+async def test_verify_incoming_jwt_accepts_an_ed25519_jwks_key_in_fips_mode(
+    fips_mode: None, respx_idp: respx.MockRouter
+) -> None:
+    key: Final = ed25519.Ed25519PrivateKey.generate()
+    jwk: Final[Mapping[str, str]] = {**json.loads(jwt.algorithms.OKPAlgorithm.to_jwk(key.public_key())), "kid": "e"}
+    payload: Final = await _verify_against_idp(respx_idp, key, "EdDSA", jwk)
+    assert payload["sub"] == "idp-user"
+
+
 @pytest.mark.asyncio
 async def test_verify_incoming_jwt_raises_on_expired_token():
     """_verify_incoming_jwt raises PyJWTError on an expired token."""
@@ -1092,9 +1158,7 @@ async def test_verify_incoming_jwt_raises_on_expired_token():
 @pytest.mark.asyncio
 async def test_introspect_opaque_token_returns_claims_when_active():
     """_introspect_opaque_token returns the introspection payload for active tokens."""
-    signer = _make_signer(
-        token_introspection_endpoint="https://idp.example.com/introspect"
-    )
+    signer = _make_signer(token_introspection_endpoint="https://idp.example.com/introspect")
 
     introspection_response = {
         "active": True,
@@ -1118,9 +1182,7 @@ async def test_introspect_opaque_token_returns_claims_when_active():
 @pytest.mark.asyncio
 async def test_introspect_opaque_token_raises_on_inactive_token():
     """_introspect_opaque_token raises ExpiredSignatureError when active=false."""
-    signer = _make_signer(
-        token_introspection_endpoint="https://idp.example.com/introspect"
-    )
+    signer = _make_signer(token_introspection_endpoint="https://idp.example.com/introspect")
 
     fake_resp = _make_httpx_response({"active": False})
     mock_client = MagicMock()
@@ -1151,9 +1213,7 @@ async def test_hook_raises_401_when_jwt_verification_fails():
     """async_pre_call_hook raises HTTP 401 when incoming JWT verification fails."""
     from fastapi import HTTPException
 
-    signer = _make_signer(
-        access_token_discovery_uri="https://idp.example.com/.well-known/openid-configuration"
-    )
+    signer = _make_signer(access_token_discovery_uri="https://idp.example.com/.well-known/openid-configuration")
 
     with patch.object(
         signer,
@@ -1268,6 +1328,208 @@ async def test_inject_mcp_jwt_signs_for_list_tools_path():
     decoded = _decode_unverified(token)
     scopes = set(decoded["scope"].split())
     assert scopes == {"mcp:tools/list"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("default_on", "key_metadata", "team_metadata", "server_guardrails", "signed", "enterprise"),
+    [
+        pytest.param(False, {}, {}, (), False, True, id="off-by-default-and-unattached"),
+        pytest.param(False, {"guardrails": ["test-jwt-signer"]}, {}, (), True, True, id="attached-to-key"),
+        pytest.param(False, {}, {"guardrails": ["test-jwt-signer"]}, (), True, True, id="attached-to-team"),
+        pytest.param(False, {}, {}, ("test-jwt-signer",), True, True, id="attached-to-mcp-server"),
+        pytest.param(
+            False, {"guardrails": ["other-guardrail"]}, {}, ("other-guardrail",), False, True, id="other-attached"
+        ),
+        pytest.param(True, {}, {}, (), True, True, id="on-by-default"),
+        pytest.param(True, {"tags": 5}, {}, (), True, True, id="on-by-default-with-tags-that-are-not-a-list"),
+        pytest.param(False, {"tags": 5}, {}, (), False, True, id="unattached-with-tags-that-are-not-a-list"),
+        pytest.param(
+            True, {"disable_global_guardrails": True}, {}, (), False, True, id="key-disables-global-guardrails"
+        ),
+        pytest.param(
+            True, {}, {"opted_out_global_guardrails": ["test-jwt-signer"]}, (), False, True, id="team-opted-out"
+        ),
+        pytest.param(
+            True, {"guardrails": ["other-guardrail"]}, {}, (), True, False, id="on-by-default-without-enterprise"
+        ),
+        pytest.param(
+            False, {"guardrails": ["test-jwt-signer"]}, {}, (), False, False, id="key-attachment-without-enterprise"
+        ),
+    ],
+)
+async def test_inject_mcp_jwt_signs_tools_list_only_where_the_signer_is_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+    default_on: bool,
+    key_metadata: dict[str, object],
+    team_metadata: dict[str, object],
+    server_guardrails: tuple[str, ...],
+    signed: bool,
+    enterprise: bool,
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer import (
+        inject_mcp_jwt_headers_for_upstream,
+    )
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", enterprise)
+    _make_signer(default_on=default_on)
+
+    headers: Final = await inject_mcp_jwt_headers_for_upstream(
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key="hashed-key", user_id="alice", metadata=key_metadata, team_metadata=team_metadata
+        ),
+        extra_headers={"X-Trace": "1"},
+        for_list_tools=True,
+        server_guardrails=server_guardrails,
+    )
+
+    assert ("Authorization" in headers) is signed, headers.keys()
+    assert headers["X-Trace"] == "1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("attachment", "team_metadata", "request_tags", "signed"),
+    [
+        pytest.param({"policy": "sign-mcp", "scope": "*"}, None, None, True, id="policy-attached-globally"),
+        pytest.param(
+            {"policy": "sign-mcp", "teams": ["docs-team"]}, None, None, True, id="policy-attached-to-the-team"
+        ),
+        pytest.param(
+            {"policy": "sign-mcp", "teams": ["another-team"]}, None, None, False, id="policy-attached-to-another-team"
+        ),
+        pytest.param(
+            {"policy": "sign-mcp", "tags": ["signed"]},
+            {"tags": ["signed"]},
+            None,
+            True,
+            id="policy-attached-to-a-team-tag",
+        ),
+        pytest.param(
+            {"policy": "sign-mcp", "tags": ["signed"]}, None, None, False, id="policy-attached-to-an-absent-tag"
+        ),
+        pytest.param(
+            {"policy": "sign-mcp", "tags": ["signed"]},
+            None,
+            "other, signed",
+            True,
+            id="policy-attached-to-a-request-header-tag",
+        ),
+        pytest.param(
+            {"policy": "sign-mcp", "models": ["MCP: *"]}, None, None, True, id="policy-attached-to-mcp-models"
+        ),
+        pytest.param(
+            {"policy": "sign-mcp", "models": ["gpt-*"]}, None, None, False, id="policy-attached-to-llm-models"
+        ),
+    ],
+)
+async def test_inject_mcp_jwt_signs_tools_list_for_a_signer_enabled_by_an_attached_policy(
+    monkeypatch: pytest.MonkeyPatch,
+    attachment: dict[str, object],
+    team_metadata: dict[str, object] | None,
+    request_tags: str | None,
+    signed: bool,
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer import (
+        inject_mcp_jwt_headers_for_upstream,
+    )
+    from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
+    from litellm.proxy.policy_engine.policy_registry import get_policy_registry
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    _make_signer(default_on=False)
+    get_policy_registry().load_policies({"sign-mcp": {"guardrails": {"add": ["test-jwt-signer"]}}})
+    get_attachment_registry().load_attachments([attachment])
+    try:
+        headers: Final = await inject_mcp_jwt_headers_for_upstream(
+            user_api_key_dict=UserAPIKeyAuth(
+                api_key="hashed-key", user_id="alice", team_alias="docs-team", team_metadata=team_metadata
+            ),
+            raw_headers={"X-LiteLLM-Tags": request_tags} if request_tags else None,
+            for_list_tools=True,
+        )
+    finally:
+        get_policy_registry().clear()
+        get_attachment_registry().clear()
+
+    assert ("Authorization" in headers) is signed, headers.keys()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key_tags", "team_tags"),
+    [
+        pytest.param(["signed"], 5, id="team-tags-are-not-a-list"),
+        pytest.param(["signed", ["nested"]], None, id="key-tags-hold-an-entry-that-is-not-a-string"),
+    ],
+)
+async def test_inject_mcp_jwt_matches_a_key_tag_policy_next_to_malformed_stored_tags(
+    monkeypatch: pytest.MonkeyPatch, key_tags: list[object], team_tags: object
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer import (
+        inject_mcp_jwt_headers_for_upstream,
+    )
+    from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
+    from litellm.proxy.policy_engine.policy_registry import get_policy_registry
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    _make_signer(default_on=False)
+    get_policy_registry().load_policies({"sign-mcp": {"guardrails": {"add": ["test-jwt-signer"]}}})
+    get_attachment_registry().load_attachments([{"policy": "sign-mcp", "tags": ["signed"]}])
+    try:
+        headers: Final = await inject_mcp_jwt_headers_for_upstream(
+            user_api_key_dict=UserAPIKeyAuth(
+                api_key="hashed-key", user_id="alice", metadata={"tags": key_tags}, team_metadata={"tags": team_tags}
+            ),
+            for_list_tools=True,
+        )
+    finally:
+        get_policy_registry().clear()
+        get_attachment_registry().clear()
+
+    assert "Authorization" in headers, headers.keys()
+
+
+@pytest.mark.asyncio
+async def test_inject_mcp_jwt_signs_tools_list_with_an_earlier_signer_the_server_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer import (
+        MCPJWTSigner,
+        inject_mcp_jwt_headers_for_upstream,
+    )
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    first_signer: Final = MCPJWTSigner(
+        guardrail_name="first-signer", event_hook="pre_mcp_call", default_on=False, issuer="https://first.example.com"
+    )
+    MCPJWTSigner(
+        guardrail_name="second-signer", event_hook="pre_mcp_call", default_on=False, issuer="https://second.example.com"
+    )
+    monkeypatch.setattr(litellm, "callbacks", [first_signer])
+
+    signed_by: Final = {
+        attached: _decode_unverified(
+            (
+                await inject_mcp_jwt_headers_for_upstream(
+                    user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", user_id="alice"),
+                    for_list_tools=True,
+                    server_guardrails=(attached,),
+                )
+            )["Authorization"].removeprefix("Bearer ")
+        )["iss"]
+        for attached in ("first-signer", "second-signer")
+    }
+
+    assert signed_by == {
+        "first-signer": "https://first.example.com",
+        "second-signer": "https://second.example.com",
+    }
 
 
 @pytest.mark.asyncio

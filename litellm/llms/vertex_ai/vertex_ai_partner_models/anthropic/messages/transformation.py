@@ -40,6 +40,8 @@ class VertexAIPartnerModelsAnthropicMessagesConfig(AnthropicMessagesConfig, Vert
         return "vertex_ai"
 
     def should_strip_billing_metadata(self) -> bool:
+        """Vertex AI hashes Claude Code's billing block into the cached prompt prefix, so a new
+        conversation would rewrite the cache instead of reading it."""
         return True
 
     def supports_diagnostics(self) -> bool:
@@ -78,4 +80,8 @@ class VertexAIPartnerModelsAnthropicMessagesConfig(AnthropicMessagesConfig, Vert
 
         sanitize_vertex_anthropic_output_params(anthropic_messages_request, model)
 
-        return anthropic_messages_request
+        # Vertex misses its prompt cache when the growing `messages` precede the stable `system` and `tools`
+        return {
+            **{key: value for key, value in anthropic_messages_request.items() if key != "messages"},
+            **{key: value for key, value in anthropic_messages_request.items() if key == "messages"},
+        }

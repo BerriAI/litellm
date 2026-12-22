@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any, Dict, Final, Optional
 from unittest.mock import DEFAULT, AsyncMock, MagicMock, patch
 
@@ -49,11 +50,15 @@ from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFil
 import litellm
 import litellm.proxy.batches_endpoints.endpoints as endpoints
 import litellm.proxy.proxy_server as proxy_server
-from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+from litellm.constants import (
+    UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY,
+)
+from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.openai_files_endpoints.common_utils import (
     encode_file_id_with_model,
 )
+from litellm.batches.batch_utils import RecordedBatchCost
 from litellm.batches.main import acreate_batch
 from litellm.proxy.utils import ProxyLogging, handle_exception_on_proxy
 from litellm.router import Router
@@ -62,6 +67,7 @@ from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
 from litellm.types.utils import CredentialItem, LiteLLMBatch, SpecialEnums
 
 from fastapi import HTTPException, Request, Response
+from fastapi.testclient import TestClient
 from starlette.datastructures import Headers, QueryParams
 
 # --------------------------------------------------------------------------- #
@@ -980,6 +986,54 @@ async def test_create__unified_executed_provider_runs_inside_litellm(harness, ex
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("response_cache_enabled", [True, False], ids=["cache-on", "cache-enabled-after-create"])
+async def test_create__executed_batch_carries_the_callers_resolved_cache_partition(
+    harness, executed_runner, monkeypatch: pytest.MonkeyPatch, response_cache_enabled: bool
+):
+    from litellm.caching.caching import Cache
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, add_litellm_data_to_request
+    from litellm.types.caching import ExactCacheScope
+
+    async def _real_request_setup(**kwargs: Any) -> tuple[dict, MagicMock]:
+        batches_request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/v1/batches",
+                "headers": [(b"content-type", b"application/json")],
+                "query_string": b"",
+                "client": ("127.0.0.1", 1234),
+            }
+        )
+        setup = await add_litellm_data_to_request(
+            data=dict(harness.body["body"]),
+            request=batches_request,
+            general_settings={},
+            **{name: kwargs[name] for name in ("user_api_key_dict", "proxy_config", "version")},
+        )
+        return setup, MagicMock()
+
+    monkeypatch.setattr(litellm, "cache", Cache() if response_cache_enabled else None)
+    harness.pre_call.side_effect = _real_request_setup
+    runner, _ = executed_runner
+    caller: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="user-a", team_id="team-vllm")
+    set_body(
+        harness,
+        {
+            "input_file_id": _managed_input_file_id("my-vllm"),
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h",
+            "litellm_metadata": {"user_api_key_exact_cache_partition": "claimed-partition"},
+        },
+    )
+    await call_create(harness, user=caller)
+
+    expected: Final = LiteLLMProxyRequestSetup.get_exact_cache_partition(caller, ExactCacheScope.KEY)
+    assert expected not in ("", "claimed-partition")
+    assert runner.create.call_args.kwargs["cache_partition"] == expected
+
+
+@pytest.mark.asyncio
 async def test_create__unified_executed_provider_without_database_400(harness):
     set_body(
         harness,
@@ -1596,6 +1650,44 @@ async def test_create__tells_the_caller_not_to_resend_only_a_create_the_provider
     )
 
 
+@pytest.mark.parametrize(
+    ("caller", "notice"),
+    [
+        (
+            UserAPIKeyAuth(api_key="<API_KEY>", user_role=LitellmUserRoles.INTERNAL_USER),
+            "The provider may already have created this batch, but LiteLLM has no record of it, "
+            "so it will not show in your batch list and you cannot cancel it here. "
+            "Ask your LiteLLM admin to look for it at the provider before you send it again, "
+            "since a second send may run it twice",
+        ),
+        (
+            UserAPIKeyAuth(api_key="<API_KEY>", user_role=LitellmUserRoles.PROXY_ADMIN),
+            "The provider may already have created this batch, but LiteLLM has no record of it, "
+            "so it will not show in your batch list. Look for it at the provider before you send it again, "
+            "since a second send may run it twice",
+        ),
+    ],
+    ids=["internal_user", "proxy_admin"],
+)
+async def test_create__tells_a_caller_whose_batch_list_comes_from_litellm_that_the_batch_will_not_show_there(
+    harness, openai_env_creds, caller: UserAPIKeyAuth, notice: str
+):
+    set_body(harness, {"input_file_id": "file-plain", "endpoint": "/v1/chat/completions", "completion_window": "24h"})
+    harness.logging.get_proxy_hook = MagicMock(
+        return_value=PROXY_LiteLLMManagedFiles(MagicMock(async_set_cache=AsyncMock()), prisma_client=AsyncMock())
+    )
+    error: Final = _raised_from(
+        openai.APITimeoutError(request=_UPSTREAM_BATCH_CREATE), httpx.ReadTimeout("no answer in time")
+    )
+    harness.litellm_acreate.side_effect = error
+
+    with pytest.raises(ProxyException) as raised:
+        await call_create(harness, user=caller)
+
+    assert raised.value.headers.get("x-should-retry") == "false"
+    assert raised.value.message == handle_exception_on_proxy(error).message + "\n\n" + notice
+
+
 async def test_create__tells_the_caller_not_to_resend_a_mistral_batch_whose_post_timed_out_after_it_was_sent(
     harness,
 ):
@@ -2144,7 +2236,9 @@ def _hook_rewriting_the_batch_id_to(batch_id: str) -> Callable[..., LiteLLMBatch
 async def test_retrieve__provider_sync_keeps_the_endpoint_the_batch_was_created_for(
     retrieve_harness: RetrieveHarness, provider_endpoint: str
 ) -> None:
-    stored: Final = make_batch(id="batch-unified-blob", status="validating").model_copy(update={"endpoint": "/v1/embeddings"})
+    stored: Final = make_batch(id="batch-unified-blob", status="validating").model_copy(
+        update={"endpoint": "/v1/embeddings"}
+    )
     provider_batch: Final = make_batch(id="batch-raw-xyz", status="in_progress").model_copy(
         update={"endpoint": provider_endpoint}
     )
@@ -2163,7 +2257,9 @@ async def test_retrieve__provider_sync_keeps_the_endpoint_the_batch_was_created_
 
 
 @pytest.mark.asyncio
-async def test_retrieve__a_saved_batch_without_an_endpoint_keeps_the_providers(retrieve_harness: RetrieveHarness) -> None:
+async def test_retrieve__a_saved_batch_without_an_endpoint_keeps_the_providers(
+    retrieve_harness: RetrieveHarness,
+) -> None:
     stored: Final = make_batch(id="batch-unified-blob", status="validating").model_copy(update={"endpoint": ""})
     provider_batch: Final = make_batch(id="batch-raw-xyz", status="in_progress")
     retrieve_harness.get_batch_from_db.return_value = (MagicMock(status="validating"), stored)
@@ -2968,7 +3064,9 @@ async def test_cancel__db_write_receives_caller_auth(cancel_harness):
 
 @pytest.mark.asyncio
 async def test_cancel__keeps_the_endpoint_the_batch_was_created_for(cancel_harness: CancelHarness) -> None:
-    stored: Final = make_batch(id="batch-unified-blob", status="in_progress").model_copy(update={"endpoint": "/v1/embeddings"})
+    stored: Final = make_batch(id="batch-unified-blob", status="in_progress").model_copy(
+        update={"endpoint": "/v1/embeddings"}
+    )
     stored_row: Final = MagicMock(status="in_progress", file_object=stored.model_dump(mode="json"))
     prisma_client: Final = AsyncMock()
     prisma_client.db.litellm_managedobjecttable.find_first.return_value = stored_row
@@ -3575,6 +3673,32 @@ async def test_retrieve__managed_batch_defers_cost_to_the_poller_when_it_is_runn
 
 
 @pytest.mark.asyncio
+async def test_cancel__managed_batch_defers_status_retirement_to_the_poller_when_active(cancel_harness):
+    with patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=True)):
+        await call_cancel(cancel_harness, _unified_batch_id())
+
+    assert cancel_harness.update_batch_in_db.await_count == 1
+    assert cancel_harness.update_batch_in_db.await_args.kwargs["poller_owns_accounting"] is True
+    hook_data = cancel_harness.logging.post_call_success_hook.await_args.kwargs["data"]
+    assert (hook_data.get("litellm_metadata") or {}).get("batch_ignore_default_logging") is True
+
+
+@pytest.mark.asyncio
+async def test_retrieve__stored_terminal_managed_batch_still_defers_status_retirement_to_the_poller(retrieve_harness):
+    retrieve_harness.get_batch_from_db.return_value = (
+        MagicMock(),
+        make_batch(id="batch-from-db", status="cancelled"),
+    )
+
+    with patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=True)):
+        await call_retrieve(retrieve_harness, _unified_batch_id())
+
+    retrieve_harness.router.aretrieve_batch.assert_not_called()
+    hook_data = retrieve_harness.logging.post_call_success_hook.await_args.kwargs["data"]
+    assert (hook_data.get("litellm_metadata") or {}).get("batch_ignore_default_logging") is True
+
+
+@pytest.mark.asyncio
 async def test_retrieve__managed_batch_still_accounts_inline_without_a_poller(retrieve_harness):
     with patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=False)):
         await call_retrieve(retrieve_harness, _unified_batch_id())
@@ -3585,12 +3709,72 @@ async def test_retrieve__managed_batch_still_accounts_inline_without_a_poller(re
 
 
 @pytest.mark.asyncio
-async def test_retrieve__raw_batch_id_is_untouched_by_the_poller_handoff(retrieve_harness, openai_env_creds):
-    with patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=True)):
-        await call_retrieve(retrieve_harness, "batch-raw-xyz")
+@pytest.mark.parametrize(
+    ("poller_owns_it", "left_to_the_poller"),
+    ((True, True), (False, None)),
+    ids=("left_to_the_poller_that_bills_it", "accounted_inline_when_the_poller_does_not_bill_it"),
+)
+async def test_retrieve__unmanaged_batch_defers_cost_only_to_a_poller_that_bills_it(
+    retrieve_harness: RetrieveHarness, poller_owns_it: bool, left_to_the_poller: bool | None
+):
+    retrieve_harness.litellm_aretrieve.return_value = make_batch(
+        id="batch-raw-xyz", status="completed", output_file_id="gs://bucket/out"
+    )
+    with (
+        patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=True)),
+        patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=poller_owns_it)),
+    ):
+        await call_retrieve(retrieve_harness, "batch-raw-xyz", provider="vertex_ai")
 
-    metadata = retrieve_harness.litellm_aretrieve.await_args.kwargs.get("litellm_metadata") or {}
-    assert metadata.get("batch_ignore_default_logging") is None
+    metadata: Final = retrieve_harness.litellm_aretrieve.await_args.kwargs.get("litellm_metadata") or {}
+    assert metadata.get("batch_ignore_default_logging") is left_to_the_poller
+    assert metadata.get(UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY) is left_to_the_poller
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cost_is_recorded", "priced_again"),
+    ((True, False), (False, True)),
+    ids=("skipped_once_its_cost_is_recorded", "priced_while_no_cost_is_recorded"),
+)
+async def test_retrieve__unmanaged_batch_is_priced_only_until_its_cost_is_recorded(
+    retrieve_harness: RetrieveHarness, cost_is_recorded: bool, priced_again: bool
+):
+    """A retrieve of an already billed raw batch must not read its output file again to price it."""
+    recorded_cost: Final = RecordedBatchCost(
+        cost=0.42, model="gemini-2.5-flash", prompt_tokens=20, completion_tokens=18, total_tokens=38
+    )
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_spendlogs.find_unique = AsyncMock(
+        return_value=MagicMock(
+            spend=0.42,
+            status="success",
+            call_type="aretrieve_batch",
+            model="gemini-2.5-flash",
+            prompt_tokens=20,
+            completion_tokens=18,
+            total_tokens=38,
+            metadata=None,
+            team_id=None,
+        )
+        if cost_is_recorded
+        else None
+    )
+    retrieve_harness.litellm_aretrieve.return_value = make_batch(
+        id="batch-raw-xyz", status="completed", output_file_id="gs://bucket/out"
+    )
+    logging_obj: Final = SimpleNamespace(recorded_batch_cost=None)
+    retrieve_harness.pre_call.side_effect = lambda **_: (retrieve_harness.data["data"], logging_obj)
+    with (
+        patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=False)),
+        patch.object(proxy_server, "prisma_client", prisma_client),
+    ):
+        await call_retrieve(retrieve_harness, "batch-raw-xyz", provider="vertex_ai")
+
+    assert logging_obj.recorded_batch_cost == (None if priced_again else recorded_cost)
+    assert retrieve_harness.aretrieve_kwargs().get("litellm_metadata") is None, (
+        "callbacks receive the request metadata, so the recorded cost must not travel in it"
+    )
 
 
 def _key_restricted_to(*models: str) -> UserAPIKeyAuth:
@@ -3844,3 +4028,37 @@ async def test_cancel__executed_batch_rejects_key_without_model_grant(cancel_har
     factory.assert_not_called()
     runner.cancel.assert_not_called()
     cancel_harness.router_acancel.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "request_kwargs", "call_type"),
+    [
+        (
+            "POST",
+            "/v1/batches",
+            {
+                "json": {"input_file_id": "file-1", "endpoint": "/v1/chat/completions", "completion_window": "24h"},
+                "headers": [("x-litellm-model", "model-a"), ("x-litellm-model", "model-b")],
+            },
+            "acreate_batch",
+        ),
+        ("GET", "/v1/batches", {"json": {"model": 123}}, "alist_batches"),
+        ("GET", "/v1/batches/batch-raw", {}, "aretrieve_batch"),
+        ("POST", "/v1/batches/batch-raw/cancel", {}, "acancel_batch"),
+    ],
+)
+def test_a_rejected_batches_request_logs_the_batches_call_type(
+    monkeypatch: pytest.MonkeyPatch,
+    admin_proxy_client: TestClient,
+    failed_spend_row: Callable[[], tuple[str, str]],
+    method: str,
+    path: str,
+    request_kwargs: dict[str, object],
+    call_type: str,
+) -> None:
+    monkeypatch.setattr(litellm, "require_managed_files", True)
+
+    response: Final = admin_proxy_client.request(method, path, **request_kwargs)
+
+    assert response.status_code == 400, response.text
+    assert failed_spend_row() == ("failure", call_type)

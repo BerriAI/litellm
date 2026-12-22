@@ -19,11 +19,13 @@ import AccessGroupSelector from "../common_components/AccessGroupSelector";
 import BudgetDurationDropdown from "../common_components/budget_duration_dropdown";
 import { mapInternalToDisplayNames } from "../callback_info_helpers";
 import KeyLifecycleSettings from "../common_components/KeyLifecycleSettings";
+import ModelAliasManager from "../common_components/ModelAliasManager";
 import PassThroughRoutesSelector from "../common_components/PassThroughRoutesSelector";
 import OrganizationDropdown from "../common_components/OrganizationDropdown";
 import RouterSettingsAccordion, { RouterSettingsAccordionRef } from "../common_components/RouterSettingsAccordion";
 import { routerSettingsEditorValue, routerSettingsUpdate } from "../common_components/routerSettingsPayload";
 import { estimateTooltips, withNormalizedEstimates } from "./estimatedOutputTokens";
+import { keyAliasesUpdate, storedKeyAliases } from "./keyAliasesPayload";
 import {
   currentValuePlaceholder,
   keyTypeFromRoutes,
@@ -58,6 +60,14 @@ import {
   storedEndUserBudgetId,
 } from "../key_team_helpers/endUserBudgetPayload";
 import { ModelMaxBudgetField } from "../key_team_helpers/ModelMaxBudgetEditor";
+import {
+  ModelRateLimitEditor,
+  type ModelRateLimitEntry,
+  modelLimitsToRows,
+  modelRowsToLimits,
+  perModelLimitOptions,
+  sameModelLimits,
+} from "../key_team_helpers/ModelRateLimitEditor";
 import { useModelMaxBudgetField } from "../key_team_helpers/useModelMaxBudgetField";
 import { BudgetWindowEntry, BudgetWindowsEditor } from "../key_team_helpers/BudgetWindowsEditor";
 import {
@@ -72,6 +82,7 @@ import MCPServerSelector from "../mcp_server_management/MCPServerSelector";
 import MCPToolPermissions from "../mcp_server_management/MCPToolPermissions";
 import { toast } from "@/lib/toast";
 import { getPromptsList, modelAvailableCall, tagListCall } from "../networking";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { fetchTeamModels } from "../organisms/create_key_button";
 import NumericalInput from "../shared/numerical_input";
 import { MultiSelect } from "../shared/MultiSelect";
@@ -93,6 +104,7 @@ interface KeyEditViewProps {
   userRole: string | null;
   premiumUser?: boolean;
   editingMemberKeyAsTeamAdmin?: boolean;
+  isViewOnly?: boolean;
 }
 
 const sessionKey = (keyData: KeyResponse) => keyData.token || keyData.token_id;
@@ -109,11 +121,13 @@ function KeyEditSession({
   userRole,
   premiumUser = false,
   editingMemberKeyAsTeamAdmin = false,
+  isViewOnly = false,
 }: KeyEditViewProps) {
   const { t } = useTranslation();
   const canEditGuardrails = premiumUser || (userRole != null && rolesWithWriteAccess.includes(userRole));
-  const canViewPolicies = hasCapability(userRole, "viewPolicies");
-  const canViewPrompts = hasCapability(userRole, "viewPrompts");
+  const controlPlane = useControlPlane();
+  const canViewPolicies = !controlPlane && hasCapability(userRole, "viewPolicies");
+  const canViewPrompts = !controlPlane && hasCapability(userRole, "viewPrompts");
   const canEditEstimates = userRole != null && isProxyAdminRole(userRole);
   const estimateTooltip = estimateTooltips(canEditEstimates);
   const form = useZodForm<KeyEditFormValues, KeyEditFormValues>(keyEditFormSchema, {
@@ -141,9 +155,15 @@ function KeyEditSession({
   const [tagRateLimits, setTagRateLimits] = useState<TagRateLimitEntry[]>(
     tagLimitsToRows(keyData.metadata?.tag_rpm_limit),
   );
+  const [modelRateLimits, setModelRateLimits] = useState<ModelRateLimitEntry[]>(() =>
+    modelLimitsToRows(keyData.metadata?.model_tpm_limit, keyData.metadata?.model_rpm_limit),
+  );
+  const [loadedModelLimits] = useState(() => modelRowsToLimits(modelRateLimits));
   const [budgetFallbacks, setBudgetFallbacks] = useState<Record<string, string[]>>(
     keyData.budget_fallbacks && typeof keyData.budget_fallbacks === "object" ? keyData.budget_fallbacks : {},
   );
+  const [storedAliases] = useState(() => storedKeyAliases(keyData.aliases));
+  const [modelAliases, setModelAliases] = useState(storedAliases);
   const modelBudget = useModelMaxBudgetField(keyData.token, keyData.model_max_budget);
   const storedEndUserBudgetIdValue = storedEndUserBudgetId(keyData.metadata);
   const [endUserBudgetId, setEndUserBudgetId] = useState<string | null>(storedEndUserBudgetIdValue || null);
@@ -297,12 +317,22 @@ function KeyEditSession({
       // clears the stored limits ({} overwrites the metadata field).
       const { tag_rpm_limit } = tagRowsToLimits(tagRateLimits);
       values.tag_rpm_limit = tag_rpm_limit;
+      const modelLimits = modelRowsToLimits(modelRateLimits);
+      const modelLimitsEdited = !sameModelLimits(modelLimits, loadedModelLimits);
+      if (modelLimitsEdited) {
+        Object.assign(values, modelLimits);
+      }
 
       const hadExistingFallbacks = keyData.budget_fallbacks != null && Object.keys(keyData.budget_fallbacks).length > 0;
       if (Object.keys(budgetFallbacks).length > 0) {
         values.budget_fallbacks = budgetFallbacks;
       } else if (hadExistingFallbacks) {
         values.budget_fallbacks = {};
+      }
+
+      const aliasesUpdate = keyAliasesUpdate(modelAliases, storedAliases);
+      if (aliasesUpdate !== undefined) {
+        values.aliases = aliasesUpdate;
       }
 
       modelBudget.applyTo(values);
@@ -325,7 +355,12 @@ function KeyEditSession({
           ...values,
           ...(detachProject && canDetachProject ? { project_id: null } : {}),
         }),
-        [...Object.keys(form.formState.dirtyFields), ...(budgetLimitsUnchanged ? [] : ["budget_limits"])],
+        [
+          ...Object.keys(form.formState.dirtyFields),
+          ...(budgetLimitsUnchanged ? [] : ["budget_limits"]),
+          ...(modelLimitsEdited ? ["model_tpm_limit", "model_rpm_limit"] : []),
+          ...(aliasesUpdate === undefined ? [] : ["aliases"]),
+        ],
       );
     } finally {
       setIsKeySaving(false);
@@ -378,9 +413,15 @@ function KeyEditSession({
   const submitForm = (event: React.FormEvent<HTMLFormElement>) => {
     moveMetadataTagsToTagsField(form, t);
     if (!editingMemberKeyAsTeamAdmin) moveMetadataBudgetAlertsToKeyRows(form, t);
-    return form.handleSubmit((values) => handleSubmit(toSubmittedValues(values, { canViewPolicies, canViewPrompts })))(
-      event,
-    );
+    return form.handleSubmit((values) =>
+      handleSubmit(
+        toSubmittedValues(values, {
+          canViewPolicies,
+          canViewPrompts,
+          allowedIpsChanged: isProxyAdminRole(userRole ?? "") && form.getFieldState("allowed_ips").isDirty,
+        }),
+      ),
+    )(event);
   };
 
   return (
@@ -417,11 +458,38 @@ function KeyEditSession({
             )}
           </FormField>
 
+          {!editingMemberKeyAsTeamAdmin && (
+            <Field>
+              <FieldLabel>
+                {labelWithHint(
+                  t("keyDetail.keyEditView.fields.modelAliases"),
+                  t("keyDetail.keyEditView.fields.modelAliasesHint"),
+                )}
+              </FieldLabel>
+              <div
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && event.target instanceof HTMLInputElement) event.preventDefault();
+                }}
+              >
+                <ModelAliasManager
+                  accessToken={accessToken || ""}
+                  initialModelAliases={modelAliases}
+                  onAliasUpdate={setModelAliases}
+                  showExampleConfig={false}
+                />
+              </div>
+            </Field>
+          )}
+
           <Field>
             <FieldLabel htmlFor={keyTypeFieldId}>{t("keyDetail.keyEditView.fields.keyType")}</FieldLabel>
             <KeyTypeSelect
               id={keyTypeFieldId}
               value={keyTypeFromRoutes(allowedRoutes)}
+              canPickManagement={
+                !isViewOnly &&
+                (isProxyAdminRole(userRole ?? "") || keyData.allowed_routes?.join() === "management_routes")
+              }
               onChange={(value) => {
                 switch (value) {
                   case "default":
@@ -455,6 +523,18 @@ function KeyEditSession({
               />
             )}
           </FormField>
+
+          {isProxyAdminRole(userRole ?? "") && (
+            <FormField control={form.control} name="allowed_ips" label={t("keyDetail.keyEditView.fields.allowedIps")}>
+              {(field) => (
+                <Input
+                  {...field}
+                  value={field.value ?? ""}
+                  placeholder={t("keyDetail.keyEditView.fields.allowedIpsPlaceholder")}
+                />
+              )}
+            </FormField>
+          )}
 
           <KeyBudgetNumberField
             control={form.control}
@@ -587,35 +667,19 @@ function KeyEditSession({
             {({ ref: _ref, ...field }) => <NumericalInput {...field} value={field.value ?? ""} min={0} />}
           </FormField>
 
-          <FormField
-            control={form.control}
-            name="model_tpm_limit"
-            label={t("keyDetail.keyEditView.fields.modelTpmLimit")}
-          >
-            {(field) => (
-              <Textarea
-                {...field}
-                value={(field.value as string | undefined) ?? ""}
-                rows={4}
-                placeholder={codeSamples.models.perModelLimitsJson}
-              />
-            )}
-          </FormField>
-
-          <FormField
-            control={form.control}
-            name="model_rpm_limit"
-            label={t("keyDetail.keyEditView.fields.modelRpmLimit")}
-          >
-            {(field) => (
-              <Textarea
-                {...field}
-                value={(field.value as string | undefined) ?? ""}
-                rows={4}
-                placeholder={codeSamples.models.perModelLimitsJson}
-              />
-            )}
-          </FormField>
+          <Field>
+            <FieldLabel>
+              {labelWithHint(
+                t("keyDetail.keyEditView.fields.perModelRateLimits"),
+                t("keyDetail.keyEditView.fields.perModelRateLimitsHint"),
+              )}
+            </FieldLabel>
+            <ModelRateLimitEditor
+              value={modelRateLimits}
+              onChange={setModelRateLimits}
+              availableModels={perModelLimitOptions(availableModels)}
+            />
+          </Field>
 
           <FormField
             control={form.control}

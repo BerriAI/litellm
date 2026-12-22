@@ -1,0 +1,18 @@
+# The Rust gateway records every `prometheus_system` family Python records on a `/v1/messages`
+# call, so a config that names it alone is served in Rust.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  litellm_settings:
+    service_callback: [prometheus_system]
+  general_settings:
+    master_key: gateway-key
+
+requests:
+  - name: prometheus system
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust

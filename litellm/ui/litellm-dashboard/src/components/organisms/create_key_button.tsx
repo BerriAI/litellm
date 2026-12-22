@@ -5,6 +5,8 @@ import { useTerminology } from "@/contexts/TerminologyContext";
 import { keyKeys } from "@/app/(dashboard)/hooks/keys/useKeys";
 import { useOrganizations } from "@/app/(dashboard)/hooks/organizations/useOrganizations";
 import { useProjects } from "@/app/(dashboard)/hooks/projects/useProjects";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
+import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import { useTags } from "@/app/(dashboard)/hooks/tags/useTags";
 import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
@@ -70,6 +72,11 @@ import { BudgetFallbacksEditor } from "../key_team_helpers/BudgetFallbacksEditor
 import { END_USER_BUDGET_HINT, EndUserBudgetSelect } from "../key_team_helpers/EndUserBudgetSelect";
 import { BudgetWindowEntry, BudgetWindowsEditor } from "../key_team_helpers/BudgetWindowsEditor";
 import { ModelMaxBudget, ModelMaxBudgetEditor } from "../key_team_helpers/ModelMaxBudgetEditor";
+import {
+  ModelRateLimitEditor,
+  ModelRateLimitEntry,
+  perModelLimitOptions,
+} from "../key_team_helpers/ModelRateLimitEditor";
 import { TagRateLimitEditor, TagRateLimitEntry } from "../key_team_helpers/TagRateLimitEditor";
 import {
   excludeProxyWideSentinel,
@@ -120,11 +127,14 @@ const GENERATE_KEY_EXCLUDED_FIELDS = [
   "metadata",
   "tags",
   "guardrails",
+  "allowed_ips",
   "max_budget",
+  "model_max_budget",
   "budget_duration",
   "tpm_limit",
   "rpm_limit",
   "tpd_limit",
+  "send_invite_email",
 ];
 const GENERATE_KEY_EXCLUDED_FIELDS_WITH_KEY = [...GENERATE_KEY_EXCLUDED_FIELDS, "key"];
 
@@ -296,8 +306,9 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
     hint: term(t(option.hint)),
   }));
   const canEditGuardrails = premiumUser || (userRole != null && rolesWithWriteAccess.includes(userRole));
-  const canViewPolicies = useCan("viewPolicies");
-  const canViewPrompts = useCan("viewPrompts");
+  const controlPlane = useControlPlane();
+  const canViewPolicies = useCan("viewPolicies") && !controlPlane;
+  const canViewPrompts = useCan("viewPrompts") && !controlPlane;
   const { data: organizations, isLoading: isOrganizationsLoading } = useOrganizations();
   const { data: projects, isLoading: isProjectsLoading } = useProjects();
   const { data: uiSettingsData } = useUISettings();
@@ -355,6 +366,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
   const [budgetLimits, setBudgetLimits] = useState<BudgetWindowEntry[]>([]);
   const [modelMaxBudget, setModelMaxBudget] = useState<ModelMaxBudget>({});
   const [tagRateLimits, setTagRateLimits] = useState<TagRateLimitEntry[]>([]);
+  const [modelRateLimits, setModelRateLimits] = useState<ModelRateLimitEntry[]>([]);
   const [budgetFallbacks, setBudgetFallbacks] = useState<Record<string, string[]>>({});
   const [budgetFallbacksKey, setBudgetFallbacksKey] = useState<number>(0);
   const [routerSettingsKey, setRouterSettingsKey] = useState<number>(0);
@@ -405,6 +417,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
     setSelectedProjectId(null);
     setBudgetLimits([]);
     setTagRateLimits([]);
+    setModelRateLimits([]);
     setBudgetFallbacks({});
     setBudgetFallbacksKey((k) => k + 1);
   };
@@ -416,12 +429,12 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
   }, [accessToken, userID, userRole]);
 
   useEffect(() => {
-    if (accessToken) {
+    if (!controlPlane && accessToken) {
       getAgentsList(accessToken)
         .then((res) => setAgentsList(res?.agents || []))
         .catch(() => setAgentsList([]));
     }
-  }, [accessToken]);
+  }, [accessToken, controlPlane]);
 
   useEffect(() => {
     const fetchGuardrails = async () => {
@@ -517,7 +530,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
         }
 
         // Set key type
-        if (prefillData.key_type) {
+        if (prefillData.key_type && (prefillData.key_type !== "management" || isProxyAdminRole(userRole))) {
           setKeyType(prefillData.key_type);
           form.setValue("key_type", prefillData.key_type);
         }
@@ -528,8 +541,10 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
   // Check if team selection is required
   const isTeamSelectionRequired = modelsToPick.includes("no-default-models");
   const isFormDisabled = isTeamSelectionRequired && !selectedCreateKeyTeam;
+  const ownerUnavailable = Boolean(controlPlane && (keyOwner === "service_account" || keyOwner === "agent"));
 
   const handleCreate = async (formValues: MountedFormValues) => {
+    if (ownerUnavailable) return;
     try {
       const input: KeyCreateInput = {
         formValues,
@@ -547,6 +562,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
         budgetLimits,
         modelMaxBudget,
         tagRateLimits,
+        modelRateLimits,
         budgetFallbacks,
       };
       const built = buildKeyCreatePayload(input);
@@ -584,6 +600,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
       setLensPolicy(null);
       setBudgetLimits([]);
       setTagRateLimits([]);
+      setModelRateLimits([]);
       setBudgetFallbacks({});
       setBudgetFallbacksKey((k) => k + 1);
       localStorage.removeItem("userData" + userID);
@@ -857,6 +874,29 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
       }
     </MountedFormField>
   );
+  const ownerEmailField = (keyOwner === "you" || keyOwner === "another_user") && (
+    <MountedFormField
+      label={
+        <span>
+          {t("createKey.sendInviteEmail.label")}{" "}
+          <SimpleTooltip content={t("createKey.sendInviteEmail.tooltip")}>
+            <Info className="ml-1 inline size-3.5 align-text-bottom" />
+          </SimpleTooltip>
+        </span>
+      }
+      name="send_invite_email"
+      className="mt-4"
+    >
+      {(control) => (
+        <Switch
+          id={control.id}
+          checked={control.value === true}
+          onCheckedChange={control.onChange}
+          aria-describedby={control["aria-describedby"]}
+        />
+      )}
+    </MountedFormField>
+  );
 
   return (
     <div>
@@ -898,24 +938,29 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                       <RadioGroupItem value="you" />
                       {t("createKey.owner.you")}
                     </label>
-                    <label className={KEY_OWNER_LABEL_CLASS}>
-                      <RadioGroupItem value="service_account" />
-                      {t("createKey.owner.serviceAccount")}
-                    </label>
+                    <ControlPlaneActionTooltip reason={controlPlane ? t("controlPlane.actionUnavailable") : undefined}>
+                      <label className={KEY_OWNER_LABEL_CLASS}>
+                        <RadioGroupItem value="service_account" disabled={Boolean(controlPlane)} />
+                        {t("createKey.owner.serviceAccount")}
+                      </label>
+                    </ControlPlaneActionTooltip>
                     {ownerScope !== "none" && (
                       <label className={KEY_OWNER_LABEL_CLASS}>
                         <RadioGroupItem value="another_user" />
                         {t("createKey.owner.anotherUser")}
                       </label>
                     )}
-                    <label className={KEY_OWNER_LABEL_CLASS}>
-                      <RadioGroupItem value="agent" />
-                      {t("createKey.owner.agent")} <Badge>{t("createKey.owner.newBadge")}</Badge>
-                    </label>
+                    <ControlPlaneActionTooltip reason={controlPlane ? t("controlPlane.actionUnavailable") : undefined}>
+                      <label className={KEY_OWNER_LABEL_CLASS}>
+                        <RadioGroupItem value="agent" disabled={Boolean(controlPlane)} />
+                        {t("createKey.owner.agent")} <Badge>{t("createKey.owner.newBadge")}</Badge>
+                      </label>
+                    </ControlPlaneActionTooltip>
                   </RadioGroup>
                 </Field>
 
                 {!ownerLimitedToTeamMembers && ownerField}
+                {!ownerLimitedToTeamMembers && ownerEmailField}
                 {keyOwner === "agent" && (
                   <div className="mt-4 p-4 bg-purple-50 border border-purple-200 rounded-md dark:bg-purple-950 dark:border-purple-800">
                     <div className="mb-3">
@@ -987,6 +1032,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                   )}
                 </MountedFormField>
                 {ownerLimitedToTeamMembers && ownerField}
+                {ownerLimitedToTeamMembers && ownerEmailField}
                 <MountedFormField
                   label={
                     <span>
@@ -1113,7 +1159,11 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                         </SelectTrigger>
                         <SelectContent>
                           {keyTypeOptions.map((option) => (
-                            <SelectItem key={option.value} value={option.value}>
+                            <SelectItem
+                              key={option.value}
+                              value={option.value}
+                              disabled={option.value === "management" && !isProxyAdminRole(userRole ?? "")}
+                            >
                               <div className="py-1">
                                 <div className="font-medium">{option.label}</div>
                                 <div className="mt-0.5 text-[11px] text-muted-foreground">{option.hint}</div>
@@ -1409,6 +1459,21 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                             />
                           )}
                         </MountedFormField>
+                        <Field className="mt-4">
+                          <FieldLabel>
+                            <span>
+                              {t("createKey.modelRateLimits.label")}{" "}
+                              <SimpleTooltip content={t("createKey.modelRateLimits.tooltip")}>
+                                <Info className="ml-1 inline size-3.5 align-text-bottom" />
+                              </SimpleTooltip>
+                            </span>
+                          </FieldLabel>
+                          <ModelRateLimitEditor
+                            value={modelRateLimits}
+                            onChange={setModelRateLimits}
+                            availableModels={perModelLimitOptions(modelsToPick)}
+                          />
+                        </Field>
                         <Field className="mt-4">
                           <FieldLabel>
                             <span>
@@ -2011,6 +2076,17 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                           <ChevronDown className={SECTION_CHEVRON_CLASS} />
                         </CollapsibleTrigger>
                         <CollapsibleContent className="px-4 pb-3">
+                          {isProxyAdminRole(userRole ?? "") && (
+                            <MountedFormField name="allowed_ips" label={t("keyDetail.keyEditView.fields.allowedIps")}>
+                              {(control) => (
+                                <Input
+                                  {...control}
+                                  value={(control.value as string | undefined) ?? ""}
+                                  placeholder={t("keyDetail.keyEditView.fields.allowedIpsPlaceholder")}
+                                />
+                              )}
+                            </MountedFormField>
+                          )}
                           <SchemaFormFields
                             schemaComponent="GenerateKeyRequest"
                             setValue={form.setValue}
@@ -2029,9 +2105,11 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
               )}
 
               <div style={{ textAlign: "right", marginTop: "10px" }}>
-                <Button type="submit" disabled={isFormDisabled}>
-                  {t("createKey.submit")}
-                </Button>
+                <ControlPlaneActionTooltip reason={ownerUnavailable ? t("controlPlane.actionUnavailable") : undefined}>
+                  <Button type="submit" disabled={isFormDisabled || ownerUnavailable}>
+                    {t("createKey.submit")}
+                  </Button>
+                </ControlPlaneActionTooltip>
               </div>
             </form>
           </MountedFormProvider>
@@ -2051,6 +2129,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
               possibleUIRoles={possibleUIRoles}
               onUserCreated={handleUserCreated}
               isEmbedded={true}
+              premiumUser={premiumUser === true}
             />
           </DialogContent>
         </Dialog>

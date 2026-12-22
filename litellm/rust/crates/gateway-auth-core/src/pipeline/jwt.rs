@@ -65,8 +65,10 @@ pub(crate) async fn authorize_jwt<H: AuthHost>(
     settings: &JwtSettings,
     policy: &RoutePolicy<'_>,
     provisioning: Option<Provisioning>,
+    audience_override: Option<&[String]>,
 ) -> Result<JwtIdentity<H::Rows>, Error> {
-    let claims = jwt::decode(host, token, settings, request.now).await?;
+    let claims =
+        jwt::decode_with_audience(host, token, settings, request.now, audience_override).await?;
     jwt::custom_validate(host, &claims, settings).await?;
     let Authorized { identity, grants } =
         authorize(host, &claims, request, settings, policy, provisioning).await?;
@@ -113,12 +115,14 @@ fn claimed_ids<R: Rows>(
     claims: &Claims,
     settings: &JwtSettings,
 ) -> (Option<String>, Option<String>) {
-    let object_id = claims::object_id(claims, settings).filter(|text| !text.is_empty());
-    match (caller.rbac_role, object_id) {
-        (Some(RbacRole::Team), Some(object_id)) => (Some(object_id), info.user_id.clone()),
-        (Some(RbacRole::InternalUser), Some(object_id)) => (None, Some(object_id)),
-        _ => (None, info.user_id.clone()),
+    if caller.agent.is_some() {
+        return (None, info.user_id.clone());
     }
+    let object_id = claims::object_id(claims, settings).filter(|text| !text.is_empty());
+    let user_id =
+        claims::effective_user_id(caller.rbac_role, object_id.as_deref(), info.user_id.clone());
+    let team_id = object_id.filter(|_| caller.rbac_role == Some(RbacRole::Team));
+    (team_id, user_id)
 }
 
 /// `JWTAuthManager.authorize_jwt` after `authenticate_jwt`: the caller and what it may call, then
@@ -600,6 +604,7 @@ mod tests {
 
     static POST: http::Method = http::Method::POST;
     const CHAT: &str = "/chat/completions";
+    const FINE_TUNING_JOB_BY_PROVIDER_ID: &str = "/v1/fine_tuning/jobs/ftjob-abc123";
     const TOKEN: &str = "opaque";
 
     fn config() -> JwtAuthSettings {
@@ -700,6 +705,7 @@ mod tests {
             settings,
             &policy(settings),
             provisioning,
+            None,
         )
         .await
     }
@@ -1195,6 +1201,62 @@ mod tests {
                 "resolve_user u1 team=t5",
                 "record_agent agent a1",
             ]
+        );
+    }
+
+    #[rstest]
+    #[case::delegated_user_role(
+        AgentMode::Delegated,
+        JwtAuthSettings {
+            enforce_rbac: true,
+            user_id_jwt_field: Some("sub".into()),
+            object_id_jwt_field: Some("oid".into()),
+            ..config()
+        },
+        json!({"iss": "https://idp", "sub": "human-1", "oid": "other-oid"}),
+        Ok(Some("u1")),
+    )]
+    #[case::delegated_missing_role_is_denied(
+        AgentMode::Delegated,
+        JwtAuthSettings {
+            enforce_rbac: true,
+            user_id_jwt_field: None,
+            ..config()
+        },
+        json!({"iss": "https://idp", "sub": "human-1"}),
+        Err(crate::RbacDenial::UnmatchedRole.into()),
+    )]
+    #[case::delegated_malformed_scope_is_denied(
+        AgentMode::Delegated,
+        JwtAuthSettings { enforce_rbac: true, ..config() },
+        json!({"iss": "https://idp", "sub": "human-1", "scope": 123}),
+        Err(crate::ClaimDenial::UnmappedScopeType { kind: "number" }.into()),
+    )]
+    #[case::autonomous_skips_human_rbac(
+        AgentMode::Autonomous,
+        JwtAuthSettings { enforce_rbac: true, ..config() },
+        json!({"iss": "https://idp", "sub": "app-1"}),
+        Ok(None),
+    )]
+    #[tokio::test]
+    async fn managed_agent_rbac_enforcement_follows_agent_mode(
+        #[case] mode: AgentMode,
+        #[case] jwt_config: JwtAuthSettings,
+        #[case] claims: Value,
+        #[case] expected: Result<Option<&str>, Error>,
+    ) {
+        let host = ScriptedHost {
+            managed: Some(agent(mode)),
+            delegated_team: Some("t5"),
+            teams: HashMap::from([("t5", team("t5"))]),
+            users: HashMap::from([("u1", user("u1", "internal_user", &[]))]),
+            ..host(claims)
+        };
+        let outcome =
+            authorize_with(&host, request(CHAT), &settings(jwt_config), PROVISIONED).await;
+        assert_eq!(
+            outcome.map(|identity| identity.user_id),
+            expected.map(|id| id.map(str::to_owned)),
         );
     }
 
@@ -1920,6 +1982,7 @@ mod tests {
             &settings,
             &policy(&settings),
             None,
+            None,
         )
         .await
         .unwrap_err();
@@ -2001,6 +2064,13 @@ mod tests {
             route: "/key/generate".to_owned(),
         }).into())
     )]
+    #[case::fine_tuning_job_read_by_provider_id(
+        json!({"sub": "u1", "groups": ["t1"]}),
+        None,
+        "t2",
+        FINE_TUNING_JOB_BY_PROVIDER_ID,
+        Ok(Some("t2"))
+    )]
     #[case::default_team_is_not_a_claimed_team(
         json!({"sub": "u1"}),
         Some("t9"),
@@ -2042,6 +2112,28 @@ mod tests {
                 format!("resolve_user u1 team={header}"),
             ]
         );
+    }
+
+    #[rstest]
+    #[case::chat(CHAT)]
+    #[case::fine_tuning_job_read_by_provider_id(FINE_TUNING_JOB_BY_PROVIDER_ID)]
+    #[tokio::test]
+    async fn a_token_with_several_teams_acts_as_the_first_one_a_team_route_allows(
+        #[case] route: &'static str,
+    ) {
+        let host = ScriptedHost {
+            teams: HashMap::from([("t1", team("t1")), ("t2", team("t2"))]),
+            users: HashMap::from([("u1", user("u1", "internal_user", &[]))]),
+            ..host(json!({"sub": "u1", "groups": ["t1", "t2"]}))
+        };
+        let settings = settings(JwtAuthSettings {
+            team_ids_jwt_field: Some("groups".into()),
+            ..config()
+        });
+
+        let identity = authorize_with(&host, request(route), &settings, None).await;
+
+        assert_eq!(team_id_of(&identity), Ok(Some("t1")));
     }
 
     #[rstest]
@@ -2098,6 +2190,13 @@ mod tests {
         CHAT,
         Some("t3"),
         &["managed_agent", "alias eng", "resolve_user u1 team=t3"]
+    )]
+    #[case::fine_tuning_job_read_by_provider_id_picks_the_member_team(
+        config(),
+        json!({"sub": "u1"}),
+        FINE_TUNING_JOB_BY_PROVIDER_ID,
+        Some("t1"),
+        &["managed_agent", "resolve_user u1 team=-", "team t1", "membership u1 t1"]
     )]
     #[case::route_outside_team_allowed_routes_picks_no_team(
         JwtAuthSettings { team_allowed_routes: Box::new(["openai_routes".to_owned()]), ..config() },
@@ -2333,5 +2432,102 @@ mod tests {
                 "end_user e1",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn opaque_token_with_audience_override_skips_userinfo_and_fails_closed() {
+        let host = host(json!({"sub": "u1", "scope": "litellm_proxy_admin"}));
+        let settings = settings(config());
+        let override_aud = vec!["api://att-billing-mcp".to_owned()];
+        let denial = super::authorize_jwt(
+            &host,
+            &Token::new("opaque-token"),
+            &request(CHAT),
+            &settings,
+            &policy(&settings),
+            None,
+            Some(&override_aud),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            denial,
+            Error::Jwt(JwtDenial::Verify(VerifyDenial::Malformed(_)))
+        ));
+        assert_eq!(host.calls(), [] as [&str; 0]);
+    }
+
+    #[rstest]
+    #[case::matching_override_authorizes(
+        vec!["api://att-billing-mcp".to_owned()],
+        true
+    )]
+    #[case::empty_override_rejects_audience(vec![], false)]
+    #[case::wrong_override_rejects_audience(
+        vec!["api://other-mcp".to_owned()],
+        false
+    )]
+    #[tokio::test]
+    async fn audience_override_enforces_signed_jwt_audience_in_pipeline(
+        #[case] audience_override: Vec<String>,
+        #[case] expect_ok: bool,
+    ) {
+        use crate::error::TokenError;
+
+        const JWKS_URL: &str = "https://idp/jwks";
+
+        let (signed_jwt, jwks) = crate::authn::jwt::test_rs256_token_and_jwks(
+            "k1",
+            json!({
+                "sub": "u1",
+                "iss": "https://idp",
+                "aud": "api://att-billing-mcp",
+                "scope": "litellm_proxy_admin",
+                "exp": 4_102_444_800_i64,
+            }),
+        );
+
+        let host = ScriptedHost {
+            fetched: std::collections::HashMap::from([(JWKS_URL.to_owned(), Some(jwks))]),
+            ..ScriptedHost::default()
+        };
+        let settings = JwtSettings {
+            public_key_urls: vec![JWKS_URL.to_owned()],
+            ..settings(JwtAuthSettings {
+                user_id_jwt_field: Some("sub".into()),
+                ..JwtAuthSettings::default()
+            })
+        };
+
+        let result = super::authorize_jwt(
+            &host,
+            &Token::new(signed_jwt),
+            &request("/key/info"),
+            &settings,
+            &policy(&settings),
+            None,
+            Some(&audience_override),
+        )
+        .await;
+
+        if expect_ok {
+            assert!(result.is_ok(), "expected Ok, got {result:?}");
+        } else {
+            let denial = result.unwrap_err();
+            assert!(
+                matches!(
+                    denial,
+                    Error::Jwt(JwtDenial::Verify(VerifyDenial::Invalid(
+                        TokenError::WrongAudience
+                    )))
+                ),
+                "expected WrongAudience, got {denial:?}"
+            );
+            assert!(
+                !host.calls().iter().any(|c| c.starts_with("resolve_user")),
+                "identity lookups must not run on audience denial: {:?}",
+                host.calls()
+            );
+        }
     }
 }

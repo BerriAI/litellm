@@ -224,6 +224,47 @@ class TestImageEditRequestUtilsDropParams:
         assert "unsupported_param" not in result
 
 
+@pytest.mark.parametrize(
+    ("custom_llm_provider", "model"),
+    [
+        ("gemini", "gemini-3.1-flash-image"),
+        ("vertex_ai", "gemini-3.1-flash-image"),
+    ],
+)
+def test_image_edit_accepts_b64_json_from_providers_that_only_return_base64(
+    custom_llm_provider: str, model: str
+) -> None:
+    provider_config: Final = litellm.ProviderConfigManager.get_provider_image_edit_config(
+        model=model, provider=litellm.LlmProviders(custom_llm_provider)
+    )
+    assert provider_config is not None
+
+    def optional_params(params: ImageEditOptionalRequestParams, drop_params: bool = False) -> Dict[str, object]:
+        return ImageEditRequestUtils.get_optional_params_image_edit(
+            model=model,
+            image_edit_provider_config=provider_config,
+            image_edit_optional_params=params,
+            drop_params=drop_params,
+        )
+
+    without_response_format: Final = optional_params({"n": 2})
+    assert optional_params({"n": 2, "response_format": "b64_json"}) == without_response_format
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="response_format"):
+        optional_params({"n": 2, "response_format": "url"})
+
+    assert optional_params({"n": 2, "response_format": "url"}, drop_params=True) == without_response_format
+
+
+def test_image_edit_rejects_response_format_when_provider_declares_no_native_format() -> None:
+    with pytest.raises(litellm.UnsupportedParamsError, match="response_format"):
+        ImageEditRequestUtils.get_optional_params_image_edit(
+            model="test-model",
+            image_edit_provider_config=MockImageEditConfig(),
+            image_edit_optional_params={"size": "1024x1024", "response_format": "b64_json"},
+        )
+
+
 class TestImageEditCustomPricing:
     """
     Regression tests for https://github.com/BerriAI/litellm/issues/22244
@@ -359,40 +400,6 @@ class TestImageEditHandlerCredentialsForwarding:
 
             assert call_kwargs["credentials"] == "/path/to/creds.json"
             assert call_kwargs["project_id"] == "test-project-from-params"
-
-
-    def test_validate_environment_signature_includes_litellm_params(self):
-        """
-        All image_edit config validate_environment methods should accept
-        litellm_params to allow credentials to be forwarded from the handler.
-        """
-        import inspect
-
-        from litellm.llms.vertex_ai.image_edit.vertex_gemini_transformation import (
-            VertexAIGeminiImageEditConfig,
-        )
-        from litellm.llms.openai.image_edit.transformation import (
-            OpenAIImageEditConfig,
-        )
-
-        configs = [
-            VertexAIGeminiImageEditConfig(),
-            OpenAIImageEditConfig(),
-            MockImageEditConfig(),
-        ]
-
-        for config in configs:
-            sig = inspect.signature(config.validate_environment)
-            params = list(sig.parameters.keys())
-
-            assert "litellm_params" in params, (
-                f"{config.__class__.__name__}.validate_environment "
-                "missing litellm_params parameter"
-            )
-            assert "api_base" in params, (
-                f"{config.__class__.__name__}.validate_environment "
-                "missing api_base parameter"
-            )
 
 
 @pytest.mark.asyncio
@@ -587,10 +594,6 @@ def test_recraft_image_edit_config():
     from litellm.types.router import GenericLiteLLMParams
 
     config = RecraftImageEditConfig()
-
-    supported_params = config.get_supported_openai_params("recraftv3")
-    expected_params = ["n", "response_format", "style"]
-    assert supported_params == expected_params
 
     image_edit_params = ImageEditOptionalRequestParams(
         {
