@@ -344,7 +344,7 @@ impl<'a> Lookup<'a> {
                         other => other,
                     }))
                 }
-                None => rows.extend(self.all(&alias.target, None, Some(&alias.alias))),
+                None => rows.extend(self.all(&alias.target, team_id, Some(&alias.alias))),
             }
         }
         match (model_name, only) {
