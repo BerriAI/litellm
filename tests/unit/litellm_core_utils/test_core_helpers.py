@@ -6,7 +6,7 @@ import logging
 import operator
 import threading
 from collections.abc import Callable, Container, Iterator, Mapping
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Final
 
 import httpx
@@ -1392,6 +1392,16 @@ def test_safe_deep_copy_leaves_the_otel_span_on_the_caller_s_metadata_while_it_c
 
     assert seen_during_copy == [span]
     assert copied["metadata"]["litellm_parent_otel_span"] is span
+
+
+def test_safe_deep_copy_keeps_the_caller_s_bucket_when_another_value_in_it_cannot_be_copied() -> None:
+    span: Final = threading.Lock()
+    bucket: Final = {"litellm_parent_otel_span": span, "user_api_key_auth": SimpleNamespace(parent_otel_span=span)}
+
+    copied: Final = safe_deep_copy({"litellm_metadata": bucket})
+
+    assert copied["litellm_metadata"] is bucket
+    assert bucket["litellm_parent_otel_span"] is span
 
 
 def test_safe_deep_copy_leaves_a_missing_otel_span_missing() -> None:

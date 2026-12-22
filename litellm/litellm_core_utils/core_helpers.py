@@ -1081,6 +1081,17 @@ def _assign_attributes(target: BaseModel, values: Iterable[tuple[str, object]]) 
         set_extra_attribute(target, key, value)
 
 
+_PARENT_OTEL_SPAN_KEY: Final = "litellm_parent_otel_span"
+
+
+def _copy_keeping_parent_otel_span(
+    bucket: Mapping[str, object],
+) -> dict[str, object]:  # mutable-ok: the request's own metadata shape
+    """A span is not picklable, so the rest of the bucket is deep-copied and the span is carried over as is."""
+    copied: Final = copy.deepcopy({k: v for k, v in bucket.items() if k != _PARENT_OTEL_SPAN_KEY})
+    return {k: bucket[k] if k == _PARENT_OTEL_SPAN_KEY else copied[k] for k in bucket}
+
+
 def safe_deep_copy(data):
     """
     Safe Deep Copy
@@ -1098,22 +1109,15 @@ def safe_deep_copy(data):
     if litellm.safe_memory_mode is True:
         return data
 
-    # A span is not picklable, so deepcopy is told to reuse each bucket's litellm_parent_otel_span as is
-    parent_otel_spans: Final[Mapping[int, object]] = (
-        {
-            id(data[bucket]["litellm_parent_otel_span"]): data[bucket]["litellm_parent_otel_span"]  # pyright: ignore[reportUnknownArgumentType]  # the untyped request's span
-            for bucket in ("metadata", "litellm_metadata")
-            if isinstance(data.get(bucket), dict) and "litellm_parent_otel_span" in data[bucket]
-        }
-        if isinstance(data, dict)
-        else {}
-    )
-
     if isinstance(data, dict):
         new_data = {}
         for k, v in data.items():
             try:
-                new_data[k] = copy.deepcopy(v, dict(parent_otel_spans))  # pyright: ignore[reportUnknownArgumentType]  # the untyped request's values
+                new_data[k] = (
+                    _copy_keeping_parent_otel_span(v)  # pyright: ignore[reportUnknownArgumentType]  # the untyped request's bucket
+                    if k in ("metadata", "litellm_metadata") and isinstance(v, dict) and _PARENT_OTEL_SPAN_KEY in v
+                    else copy.deepcopy(v)
+                )
             except Exception:
                 new_data[k] = v
     else:
