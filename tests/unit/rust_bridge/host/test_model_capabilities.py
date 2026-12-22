@@ -55,6 +55,14 @@ def test_capabilities_come_from_the_model_map_under_the_callers_provider(monkeyp
     }
 
 
+@pytest.mark.parametrize("model", ["claude-haiku-4-5", "anthropic_google_cloud/claude-haiku-4-5"])
+def test_a_google_cloud_model_reads_the_claude_row_with_or_without_its_prefix(model: str) -> None:
+    capabilities: Final = anthropic_model_capabilities(model, "anthropic_google_cloud")
+
+    assert capabilities == anthropic_model_capabilities("claude-haiku-4-5", "anthropic")
+    assert capabilities["supports_reasoning"]
+
+
 def test_unmapped_model_keeps_sampling_params_and_no_reasoning_features() -> None:
     capabilities: Final = anthropic_model_capabilities("anthropic/not-a-real-model", None)
 

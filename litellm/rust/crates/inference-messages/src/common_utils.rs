@@ -3,6 +3,7 @@ use litellm_llms::ErrorDetail;
 use litellm_llms::tencent::messages::transformation::TENCENT_MESSAGES_CONFIG;
 use litellm_llms::{
     anthropic::messages::transformation::ANTHROPIC_MESSAGES_CONFIG,
+    anthropic_google_cloud::messages::transformation::ANTHROPIC_GOOGLE_CLOUD_MESSAGES_CONFIG,
     azure_ai::messages::transformation::AZURE_AI_MESSAGES_CONFIG,
     base_llm::messages::transformation::BaseMessagesConfig,
     bedrock::messages::invoke::transformation::BEDROCK_INVOKE_MESSAGES_CONFIG,
@@ -47,7 +48,10 @@ impl MessagesProvider {
     pub(crate) fn accepts_service_tier(self) -> bool {
         matches!(
             self.provider,
-            LlmProviders::Anthropic | LlmProviders::AzureAi | LlmProviders::BedrockMantle
+            LlmProviders::Anthropic
+                | LlmProviders::AnthropicGoogleCloud
+                | LlmProviders::AzureAi
+                | LlmProviders::BedrockMantle
         )
     }
 }
@@ -60,6 +64,7 @@ pub(crate) fn messages_provider(provider: LlmProviders, model: &str) -> Option<M
     let config: &'static dyn BaseMessagesConfig = match provider {
         LlmProviders::Tencent => &TENCENT_MESSAGES_CONFIG,
         LlmProviders::Anthropic => &ANTHROPIC_MESSAGES_CONFIG,
+        LlmProviders::AnthropicGoogleCloud => &ANTHROPIC_GOOGLE_CLOUD_MESSAGES_CONFIG,
         LlmProviders::AzureAi if model.to_ascii_lowercase().contains("claude") => {
             &AZURE_AI_MESSAGES_CONFIG
         }
@@ -144,6 +149,7 @@ mod tests {
     #[rstest]
     #[case::tencent(LlmProviders::Tencent, "tencent")]
     #[case::anthropic(LlmProviders::Anthropic, "anthropic")]
+    #[case::anthropic_google_cloud(LlmProviders::AnthropicGoogleCloud, "anthropic_google_cloud")]
     #[case::azure_ai(LlmProviders::AzureAi, "azure_ai")]
     #[case::bedrock(LlmProviders::Bedrock, "bedrock")]
     #[case::bedrock_mantle(LlmProviders::BedrockMantle, "bedrock_mantle")]

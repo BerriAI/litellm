@@ -11,6 +11,8 @@ pub struct CustomLlmProvider<'a> {
 pub enum LlmProviders {
     #[strum(serialize = "anthropic")]
     Anthropic,
+    #[strum(serialize = "anthropic_google_cloud")]
+    AnthropicGoogleCloud,
     #[strum(serialize = "aws_textract")]
     AwsTextract,
     #[strum(serialize = "azure_ai")]

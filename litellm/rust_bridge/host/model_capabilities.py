@@ -84,7 +84,7 @@ def _capabilities(fingerprint: _Fingerprint, resolved_model: str, provider: str)
     from litellm.llms.anthropic.common_utils import AnthropicModelInfo
     from litellm.utils import is_known_non_reasoning_model
 
-    model: Final = fingerprint[0]
+    model: Final = resolved_model if provider == "anthropic_google_cloud" else fingerprint[0]
 
     def supports(flag: str) -> bool:
         return AnthropicModelInfo._supports_model_capability(model, flag, provider)  # pyright: ignore[reportPrivateUsage]  # same probes the Python transform runs; forking them would drift
