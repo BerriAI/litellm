@@ -74,48 +74,49 @@ def test_transform_response_reports_an_unparseable_body_as_an_openai_error():
     assert exc_info.value.status_code == 502
 
 
+@pytest.mark.parametrize("deployment_api_key", ["clarifai-deployment-pat", None])
+def test_live_model_listing_sends_no_request_without_an_explicit_api_base(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, deployment_api_key: str | None
+):
+    monkeypatch.setenv("CLARIFAI_API_KEY", "clarifai-env-pat")
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-env-key")
+    _model_cache.flush_cache()
+    any_route: Final = respx_mock.route().mock(return_value=httpx.Response(200, json={"data": [{"id": "gpt-example"}]}))
+
+    models: Final = get_valid_models(
+        check_provider_endpoint=True,
+        custom_llm_provider="clarifai",
+        litellm_params=LiteLLM_Params(model="clarifai/*", api_key=deployment_api_key),
+    )
+
+    assert models == []
+    assert not any_route.called
+
+
 @pytest.mark.parametrize(
-    ("deployment_api_key", "deployment_api_base", "expected_url", "expected_authorization"),
-    [
-        (
-            "clarifai-deployment-pat",
-            None,
-            "https://api.clarifai.com/v2/ext/openai/v1/models",
-            "Bearer clarifai-deployment-pat",
-        ),
-        (None, None, "https://api.clarifai.com/v2/ext/openai/v1/models", "Bearer clarifai-env-pat"),
-        (
-            "clarifai-deployment-pat",
-            "https://clarifai-gateway.example/v1",
-            "https://clarifai-gateway.example/v1/models",
-            "Bearer clarifai-deployment-pat",
-        ),
-    ],
+    ("deployment_api_key", "expected_authorization"),
+    [("clarifai-deployment-pat", "Bearer clarifai-deployment-pat"), (None, "Bearer clarifai-env-pat")],
 )
-def test_live_model_listing_asks_clarifai_with_the_clarifai_key(
+def test_live_model_listing_asks_an_explicit_api_base_with_the_clarifai_key(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
     deployment_api_key: str | None,
-    deployment_api_base: str | None,
-    expected_url: str,
     expected_authorization: str,
 ):
     monkeypatch.setenv("CLARIFAI_API_KEY", "clarifai-env-pat")
     monkeypatch.setenv("OPENAI_API_KEY", "openai-env-key")
     _model_cache.flush_cache()
-    openai_route: Final = respx_mock.route(host="api.openai.com").mock(
-        return_value=httpx.Response(200, json={"data": [{"id": "gpt-example"}]})
-    )
-    listing_route: Final = respx_mock.get(expected_url).mock(
+    listing_route: Final = respx_mock.get("https://clarifai-gateway.example/v1/models").mock(
         return_value=httpx.Response(200, json={"data": [{"id": "user.app.model"}]})
     )
 
     models: Final = get_valid_models(
         check_provider_endpoint=True,
         custom_llm_provider="clarifai",
-        litellm_params=LiteLLM_Params(model="clarifai/*", api_key=deployment_api_key, api_base=deployment_api_base),
+        litellm_params=LiteLLM_Params(
+            model="clarifai/*", api_key=deployment_api_key, api_base="https://clarifai-gateway.example/v1"
+        ),
     )
 
     assert models == ["user.app.model"]
     assert listing_route.calls.last.request.headers["authorization"] == expected_authorization
-    assert not openai_route.called
