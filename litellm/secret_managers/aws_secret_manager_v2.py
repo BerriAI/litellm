@@ -654,7 +654,7 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
         from botocore.auth import SigV4Auth
         from botocore.awsrequest import AWSRequest
 
-        optional_params = optional_params or {}
+        optional_params = dict(optional_params or {})
 
         # Build optional_params from instance settings if not provided
         # This allows the IAM role settings to be used for Secret Manager calls

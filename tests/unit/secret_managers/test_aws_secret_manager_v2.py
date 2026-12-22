@@ -212,6 +212,25 @@ def test_prepare_request_builds_partition_endpoint(
     assert _prepare_request_endpoint(monkeypatch, region_name) == expected_endpoint
 
 
+def test_prepare_request_keeps_the_callers_region_for_every_step_that_shares_its_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    secret_manager = AWSSecretsManagerV2(aws_region_name="us-east-1")
+    team_params = {
+        "aws_access_key_id": "test-key",
+        "aws_secret_access_key": "test-secret",
+        "aws_region_name": "eu-west-1",
+    }
+
+    endpoints = [
+        secret_manager._prepare_request(action=action, secret_name="my-secret", optional_params=team_params)[0]
+        for action in ("GetSecretValue", "CreateSecret", "DeleteSecret")
+    ]
+
+    assert endpoints == ["https://secretsmanager.eu-west-1.amazonaws.com"] * 3
+
+
 def test_prepare_request_explicit_bedrock_runtime_endpoint_param_still_wins(monkeypatch: pytest.MonkeyPatch) -> None:
     endpoint_url = _prepare_request_endpoint(
         monkeypatch,
