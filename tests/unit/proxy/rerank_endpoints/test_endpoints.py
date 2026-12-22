@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 import litellm.proxy.common_request_processing as common_request_processing_mod
 import litellm.proxy.proxy_server as proxy_server_mod
 from litellm._logging import verbose_proxy_logger
+from litellm.exceptions import ServiceUnavailableError
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.rerank_endpoints.endpoints import rerank
 from litellm.types.utils import RerankResponse
@@ -271,6 +272,25 @@ async def test_a_routing_callbacks_proxy_exception_keeps_its_retry_after(monkeyp
 
     assert error.code == "429"
     assert error.headers == {"Retry-After": "17", "X-Test-Reason": "capacity_limit", "x-litellm-call-id": "call-1"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raised_before_routing", [True, False])
+async def test_a_callbacks_litellm_error_keeps_its_retry_after(
+    monkeypatch: pytest.MonkeyPatch, raised_before_routing: bool
+) -> None:
+    refusal: Final = ServiceUnavailableError(message="budget reached", llm_provider="", model="")
+    refusal.headers = {"Retry-After": "17", "X-Check": "kept", "Set-Cookie": "session=1", "X-Litellm-Call-Id": "raised"}
+
+    error: Final = await _rerank_failure(
+        refusal,
+        raised_before_routing=raised_before_routing,
+        monkeypatch=monkeypatch,
+        headers=((b"x-litellm-call-id", b"call-1"),),
+    )
+
+    assert error.code == "503"
+    assert error.headers == {"Retry-After": "17", "X-Check": "kept", "x-litellm-call-id": "call-1"}
 
 
 @pytest.mark.asyncio

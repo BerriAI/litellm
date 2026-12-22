@@ -139,6 +139,27 @@ def test_completion_pipeline_error(client, auth_as, completion_pipeline_raises, 
     assert response.headers.get("content-type", "").startswith("application/json")
 
 
+class _RejectsWithHeadersThatAreNotAMapping(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> None:
+        rejection: Final = ServiceUnavailableError(message="budget reached", llm_provider="", model="")
+        rejection.headers = [("Retry-After", "17")]
+        raise rejection
+
+
+def test_completion_answers_a_callbacks_litellm_error_whose_headers_are_not_a_mapping_with_its_own_status(
+    client: TestClient, auth_as: Callable[..., AbstractContextManager[None]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(proxy_server, "llm_router", MagicMock())
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=MagicMock()))
+    monkeypatch.setattr(litellm, "callbacks", [_RejectsWithHeadersThatAreNotAMapping()])
+    with auth_as():
+        response: Final = client.post("/v1/completions", json={"model": "gpt-3.5-turbo-instruct", "prompt": "hi"})
+    assert response.status_code == 503, response.text
+    assert response.headers.get("retry-after") is None, response.headers
+
+
 class _RejectsBeforeTheCall(CustomLogger):
     async def async_pre_call_hook(
         self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str

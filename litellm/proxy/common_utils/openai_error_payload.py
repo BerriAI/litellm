@@ -266,7 +266,7 @@ _EXCEPTIONS_RAISED_WITH_HEADERS: Final = (HTTPException, ProxyException, *LITELL
 
 class _CarriesRaisedHeaders(Protocol):
     @property
-    def headers(self) -> Mapping[str, object] | None: ...
+    def headers(self) -> object: ...
 
 
 def relayable_raised_headers(exc: Exception) -> dict[str, str]:  # mutable-ok: ProxyException.headers
@@ -274,7 +274,8 @@ def relayable_raised_headers(exc: Exception) -> dict[str, str]:  # mutable-ok: P
         exc, _CarriesRaisedHeaders, "headers"
     ):
         return {}
-    return relayable_headers(exc.headers or {})
+    raised: Final = exc.headers
+    return relayable_headers(raised) if isinstance(raised, Mapping) else {}
 
 
 def relayable_headers(headers: Mapping[str, object]) -> dict[str, str]:  # mutable-ok: ProxyException.headers

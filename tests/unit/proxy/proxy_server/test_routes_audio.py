@@ -536,6 +536,19 @@ class _RejectsBeforeTheCall(CustomLogger):
         raise rejection
 
 
+def test_audio_speech_keeps_the_safe_headers_of_a_litellm_error_a_callback_raised(
+    client: TestClient, auth_as: Callable[..., AbstractContextManager[None]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(proxy_server, "llm_router", MagicMock())
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=MagicMock()))
+    monkeypatch.setattr(litellm, "callbacks", [_RejectsBeforeTheCall()])
+    with auth_as():
+        response: Final = client.post("/v1/audio/speech", json={"model": "tts-1", "input": "hi", "voice": "alloy"})
+    assert response.status_code == 503, response.text
+    relayed: Final = {name: response.headers.get(name) for name in ("retry-after", "x-check", "set-cookie")}
+    assert relayed == {"retry-after": "17", "x-check": "kept", "set-cookie": None}, response.headers
+
+
 def test_audio_transcription_keeps_the_safe_headers_of_a_litellm_error_a_callback_raised(
     client: TestClient, auth_as: Callable[..., AbstractContextManager[None]], monkeypatch: pytest.MonkeyPatch
 ) -> None:

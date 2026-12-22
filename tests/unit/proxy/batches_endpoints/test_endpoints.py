@@ -1542,6 +1542,20 @@ async def test_create__exception_carries_the_litellm_call_id(harness, openai_env
     assert call_id in record.getMessage()
 
 
+@pytest.mark.asyncio
+async def test_create_keeps_the_safe_headers_of_a_litellm_error_raised_before_the_call(harness: Harness) -> None:
+    refusal: Final = litellm.ServiceUnavailableError(message="budget reached", llm_provider="", model="")
+    refusal.headers = {"Retry-After": "17", "X-Check": "kept", "Set-Cookie": "session=1"}
+    set_body(harness, {"input_file_id": "file-plain", "endpoint": "/v1/chat/completions", "completion_window": "24h"})
+    harness.pre_call.side_effect = refusal
+
+    with pytest.raises(ProxyException) as raised:
+        await call_create(harness)
+
+    kept: Final = {name: raised.value.headers.get(name) for name in ("Retry-After", "X-Check", "Set-Cookie")}
+    assert (raised.value.code, kept) == ("503", {"Retry-After": "17", "X-Check": "kept", "Set-Cookie": None})
+
+
 _UPSTREAM_BATCH_CREATE: Final = httpx.Request("POST", "https://api.openai.com/v1/batches")
 _INPUT_FILE_DOWNLOAD: Final = httpx.Request("GET", "https://storage.test/batch-input/input.jsonl")
 
