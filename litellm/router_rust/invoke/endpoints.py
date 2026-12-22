@@ -2663,10 +2663,12 @@ class RustEndpoints:
         stream: bool = False,
         **kwargs: object,  # kwargs-ok: the request
     ) -> object:
+        from litellm.exceptions import BadRequestError
         from litellm.litellm_core_utils.hidden_params import get_hidden_params
         from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
         from litellm.types.utils import ModelResponse
 
+        all_bad_requests = True  # rebind-ok: a single non-400 failure changes the aggregate status
         models: Final = [m.strip() for m in model.split(",")]
 
         async def no_exceptions(model_name: str) -> object:
@@ -2691,6 +2693,10 @@ class RustEndpoints:
                     if hidden is not None:
                         hidden["fastest_response_batch_completion"] = True
                     return result
+                if not isinstance(result, BadRequestError) or result.status_code != 400:
+                    all_bad_requests = False
+        if all_bad_requests:
+            raise BadRequestError(message="All tasks failed", model=model, llm_provider=None)
         raise Exception("All tasks failed")  # noqa: TRY002  # the Python router raises a bare Exception
 
     # -- moderation, text completion and adapter --------------------------------------------
