@@ -225,9 +225,9 @@ fn signs_itself(params: &LitellmParams) -> bool {
 }
 
 /// `rpm` and `tpm` are honored as the shuffle's weights, and `tags` as the tags a served call is
-/// logged and charged under. A deployment with no `api_key` outside
-/// the cloud credential providers gets its credential from a flow the proxy can host and the
-/// gateway may not, as Entra and workload identity are.
+/// logged and charged under. A deployment with no `api_key` outside the cloud credential providers
+/// gets its credential from a flow the proxy can host and the gateway may not, as Entra and
+/// workload identity are.
 fn params(params: &LitellmParams) -> Vec<Box<str>> {
     let needs_api_key = !signs_itself(params);
     let LitellmParams {
