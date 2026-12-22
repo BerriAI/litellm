@@ -3701,6 +3701,94 @@ fn a_context_window_list_for_the_group_can_take_over_a_stream_apart_from_the_reg
 }
 
 #[rstest]
+#[case::a_context_window_list_for_the_group(json!({"context_window_fallbacks": [{"primary": ["backup"]}]}), false, true)]
+#[case::regular_fallbacks_only(json!({"fallbacks": [{"primary": ["backup"]}]}), false, true)]
+#[case::default_fallbacks_only(json!({"default_fallbacks": ["backup"]}), false, true)]
+#[case::a_context_window_list_for_another_group_beside_regular_fallbacks(
+    json!({"context_window_fallbacks": [{"other": ["backup"]}], "fallbacks": [{"primary": ["backup"]}]}),
+    false,
+    true
+)]
+#[case::a_content_policy_list_only(json!({"content_policy_fallbacks": [{"primary": ["backup"]}]}), false, false)]
+#[case::a_context_window_list_naming_only_the_group_itself(json!({"context_window_fallbacks": [{"primary": ["primary"]}]}), false, false)]
+#[case::an_empty_context_window_list_beside_regular_fallbacks(
+    json!({"context_window_fallbacks": [{"primary": []}], "fallbacks": [{"primary": ["backup"]}]}),
+    false,
+    false
+)]
+#[case::a_context_window_dict_target_for_another_order_of_the_group(
+    json!({"context_window_fallbacks": [{"primary": [{"model": "primary", "_target_order": 2}]}]}),
+    false,
+    true
+)]
+#[case::a_context_window_dict_target_carrying_only_the_group_itself(
+    json!({"context_window_fallbacks": [{"primary": [{"model": "primary"}]}]}),
+    false,
+    false
+)]
+#[case::a_regular_dict_target_for_another_order_of_the_group(
+    json!({"fallbacks": [{"primary": [{"model": "primary", "_target_order": 2}]}]}),
+    false,
+    true
+)]
+#[case::regular_fallbacks_naming_only_the_group_itself(json!({"fallbacks": [{"primary": ["primary"]}]}), false, false)]
+#[case::max_fallbacks_of_zero(json!({"context_window_fallbacks": [{"primary": ["backup"]}], "max_fallbacks": 0}), false, false)]
+#[case::weighted_failover_only(json!({"enable_weighted_failover": true}), false, false)]
+#[case::no_fallbacks(json!({}), false, false)]
+#[case::fallbacks_disabled(json!({"fallbacks": [{"primary": ["backup"]}]}), true, false)]
+fn a_stream_can_be_taken_over_on_a_context_window_error_only_by_a_fallback_the_walk_runs_for_it(
+    config: RouterConfig,
+    #[case] settings: serde_json::Value,
+    #[case] disable_fallbacks: bool,
+    #[case] context_window_takeover: bool,
+) {
+    let router = router(config, settings, Arc::new(ScriptedHost::default()));
+    let request = RouterRequest {
+        disable_fallbacks,
+        ..request()
+    };
+    let policy = router.stream_policy(&request, &stream_origin(), None);
+    assert_eq!(policy.context_window_takeover, context_window_takeover);
+}
+
+#[rstest]
+#[case::a_context_window_dict_target_for_the_order_the_hop_ran(
+    json!({"context_window_fallbacks": [{"primary": [{"model": "primary", "_target_order": 2}]}]}),
+    json!({"group": "primary", "order": 2, "depth": 1, "level": 1}),
+    false
+)]
+#[case::a_regular_dict_target_with_params_for_the_group_the_hop_ran(
+    json!({"fallbacks": [{"primary": [{"model": "primary", "max_tokens": 16}]}]}),
+    json!({"group": "primary", "depth": 1, "level": 1}),
+    false
+)]
+#[case::a_dict_target_for_another_group(
+    json!({"context_window_fallbacks": [{"primary": [{"model": "backup", "max_tokens": 16}]}]}),
+    json!({"group": "primary", "depth": 1, "level": 1}),
+    true
+)]
+#[case::a_dict_target_for_the_group_the_hop_ran_ahead_of_another_group(
+    json!({"context_window_fallbacks": [{"primary": [{"model": "primary", "max_tokens": 16}, "backup"]}]}),
+    json!({"group": "primary", "depth": 1, "level": 1}),
+    false
+)]
+#[case::another_group_after_the_bare_name_of_the_group_the_hop_ran(
+    json!({"context_window_fallbacks": [{"primary": ["primary", "backup"]}]}),
+    json!({"group": "primary", "depth": 1, "level": 1}),
+    true
+)]
+fn a_fallback_hop_stream_is_not_taken_over_again_by_a_dict_target_of_its_own_group(
+    config: RouterConfig,
+    #[case] settings: serde_json::Value,
+    #[case] hop: serde_json::Value,
+    #[case] context_window_takeover: bool,
+) {
+    let router = router(config, settings, Arc::new(ScriptedHost::default()));
+    let policy = router.stream_policy(&request(), &origin(hop), None);
+    assert_eq!(policy.context_window_takeover, context_window_takeover);
+}
+
+#[rstest]
 #[case::cleared(None)]
 #[case::another_group(Some(json!([{"other": ["backup"]}])))]
 fn a_request_fallback_list_replaces_the_router_list_for_a_stream(

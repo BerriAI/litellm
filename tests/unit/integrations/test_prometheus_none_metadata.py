@@ -27,32 +27,45 @@ def prometheus_logger():
     return PrometheusLogger()
 
 
-class TestNoneMetadataHandling:
-    """
-    Test that Prometheus metrics don't crash when metadata is None.
+def _samples(metric_name: str) -> tuple[tuple[str, float], ...]:
+    return tuple(
+        (sample.labels["model_id"], sample.value)
+        for metric in REGISTRY.collect()
+        for sample in metric.samples  # comprehension-ok: prometheus nests samples under metrics
+        if sample.name == metric_name
+    )
 
-    This targets the bug where Responses API streaming sets
-    litellm_params["metadata"] = None, causing:
-        _metadata.get("model_info") -> AttributeError
-    """
 
-    def test_set_llm_deployment_success_metrics_with_none_metadata(self, prometheus_logger):
-        """
-        set_llm_deployment_success_metrics should not raise when
-        litellm_params.metadata is None.
-        """
-        request_kwargs = {
-            "litellm_params": {
-                "metadata": None,  # Bug trigger
-                "custom_llm_provider": "openai",
+@pytest.mark.parametrize(
+    "litellm_params, model_id",
+    [
+        pytest.param({"litellm_params": {"metadata": None, "custom_llm_provider": "openai"}}, "", id="none metadata"),
+        pytest.param({}, "", id="no litellm_params"),
+        pytest.param(
+            {
+                "litellm_params": {
+                    "metadata": None,
+                    "litellm_metadata": {"model_info": {"id": "test-model-id"}},
+                    "custom_llm_provider": "openai",
+                }
             },
+            "test-model-id",
+            id="litellm_metadata",
+        ),
+    ],
+)
+def test_deployment_success_is_recorded_without_request_metadata(
+    prometheus_logger: PrometheusLogger, litellm_params: dict[str, object], model_id: str
+) -> None:
+    """The Responses API streams with litellm_params["metadata"] = None. The metric writer logs and drops every
+    exception, so only the recorded samples show whether it got through."""
+    prometheus_logger.set_llm_deployment_success_metrics(
+        request_kwargs={
+            **litellm_params,
             "model": "gpt-4o",
             "standard_logging_object": {
                 "api_base": "https://api.openai.com",
-                "hidden_params": {
-                    "additional_headers": None,
-                    "litellm_overhead_time_ms": None,
-                },
+                "hidden_params": {"additional_headers": None, "litellm_overhead_time_ms": None},
                 "metadata": {
                     "user_api_key_hash": "test-key",
                     "user_api_key_alias": None,
@@ -62,111 +75,19 @@ class TestNoneMetadataHandling:
                 "model": "gpt-4o",
                 "response_cost": 0.001,
             },
-        }
-        enum_values = UserAPIKeyLabelValues(
-            end_user=None,
-            hashed_api_key="test-key",
-            api_key_alias=None,
-            team=None,
-            team_alias=None,
-            requested_model="gpt-4o",
-        )
+        },
+        start_time=datetime(2026, 1, 1),
+        end_time=datetime(2026, 1, 1, 0, 0, 1),
+        enum_values=UserAPIKeyLabelValues(hashed_api_key="test-key", requested_model="gpt-4o"),
+        output_tokens=10.0,
+    )
 
-        # Should not raise AttributeError
-        prometheus_logger.set_llm_deployment_success_metrics(
-            request_kwargs=request_kwargs,
-            start_time=datetime.now(),
-            end_time=datetime.now(),
-            enum_values=enum_values,
-            output_tokens=10.0,
-        )
-
-    def test_set_llm_deployment_success_metrics_with_missing_litellm_params(self, prometheus_logger):
-        """
-        set_llm_deployment_success_metrics should not raise when
-        litellm_params is missing entirely.
-        """
-        request_kwargs = {
-            "model": "gpt-4o",
-            "standard_logging_object": {
-                "api_base": "https://api.openai.com",
-                "hidden_params": {
-                    "additional_headers": None,
-                    "litellm_overhead_time_ms": None,
-                },
-                "metadata": {
-                    "user_api_key_hash": "test-key",
-                    "user_api_key_alias": None,
-                    "user_api_key_team_id": None,
-                    "user_api_key_team_alias": None,
-                },
-                "model": "gpt-4o",
-                "response_cost": 0.001,
-            },
-        }
-        enum_values = UserAPIKeyLabelValues(
-            end_user=None,
-            hashed_api_key="test-key",
-            api_key_alias=None,
-            team=None,
-            team_alias=None,
-            requested_model="gpt-4o",
-        )
-
-        # Should not raise
-        prometheus_logger.set_llm_deployment_success_metrics(
-            request_kwargs=request_kwargs,
-            start_time=datetime.now(),
-            end_time=datetime.now(),
-            enum_values=enum_values,
-            output_tokens=10.0,
-        )
-
-    def test_set_llm_deployment_success_metrics_with_litellm_metadata_key(self, prometheus_logger):
-        """
-        set_llm_deployment_success_metrics should pick up litellm_metadata
-        when metadata is None, using get_litellm_metadata_from_kwargs.
-        """
-        request_kwargs = {
-            "litellm_params": {
-                "metadata": None,
-                "litellm_metadata": {"model_info": {"id": "test-model-id"}},
-                "custom_llm_provider": "openai",
-            },
-            "model": "gpt-4o",
-            "standard_logging_object": {
-                "api_base": "https://api.openai.com",
-                "hidden_params": {
-                    "additional_headers": None,
-                    "litellm_overhead_time_ms": None,
-                },
-                "metadata": {
-                    "user_api_key_hash": "test-key",
-                    "user_api_key_alias": None,
-                    "user_api_key_team_id": None,
-                    "user_api_key_team_alias": None,
-                },
-                "model": "gpt-4o",
-                "response_cost": 0.001,
-            },
-        }
-        enum_values = UserAPIKeyLabelValues(
-            end_user=None,
-            hashed_api_key="test-key",
-            api_key_alias=None,
-            team=None,
-            team_alias=None,
-            requested_model="gpt-4o",
-        )
-
-        # Should not raise, and should pick up litellm_metadata
-        prometheus_logger.set_llm_deployment_success_metrics(
-            request_kwargs=request_kwargs,
-            start_time=datetime.now(),
-            end_time=datetime.now(),
-            enum_values=enum_values,
-            output_tokens=10.0,
-        )
+    assert _samples("litellm_deployment_state") == ((model_id, 0.0),)
+    assert [
+        sample.value
+        for sample in prometheus_logger.litellm_deployment_success_responses.collect()[0].samples
+        if sample.name == "litellm_deployment_success_responses_total"
+    ] == [1.0]
 
 
 def _requests_recorded() -> float:

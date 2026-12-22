@@ -232,6 +232,7 @@ class LitellmTableNames(str, enum.Enum):
     UI_SETTINGS_TABLE_NAME = "LiteLLM_UISettings"
     AGENT_TABLE_NAME = "LiteLLM_AgentsTable"
     GUARDRAILS_TABLE_NAME = "LiteLLM_GuardrailsTable"
+    MCP_TOOLSET_TABLE_NAME = "LiteLLM_MCPToolsetTable"
 
 
 from litellm.types.integrations.slack_alerting import (
@@ -3112,10 +3113,6 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         default=False,
         description="Public model hub for users to see what models they have access to, supported openai params, etc.",
     )
-    enable_change_requests: bool = Field(
-        default=False,
-        description="Turn on change requests for agents. Off by default.",
-    )
     pass_through_request_timeout: float | None = Field(
         default=None,
         description="Default upstream request timeout in seconds for native and custom pass-through endpoints that use pass_through_request. Defaults to 600 when unset.",
@@ -3939,6 +3936,7 @@ class TokenCountRequest(LiteLLMPydanticObjectBase):
     response_format: JsonValue = None
     web_search_options: JsonValue = None
     instructions: JsonValue = None
+    extra_body: JsonValue = None
     system_instruction: JsonValue = Field(
         default=None,
         validation_alias=AliasChoices("systemInstruction", "system_instruction"),

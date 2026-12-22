@@ -33,6 +33,7 @@ from typing_extensions import NotRequired, TypedDict
 
 import litellm
 from litellm import verbose_logger
+from litellm._internal_context import is_resent_failure
 from litellm._uuid import uuid
 from litellm.constants import (
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
@@ -78,6 +79,7 @@ from litellm.litellm_core_utils.service_tier_utils import usage_with_service_tie
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.base_llm.base_model_iterator import UpstreamAbortError, upstream_abort_error
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.custom_httpx.first_output_deadline import first_output_miss_or
 from litellm.llms.github_copilot.usage import chat_usage_with_copilot_cache
 from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -3122,14 +3124,15 @@ class CustomStreamWrapper:
                 # __del__ guard instead.
                 return processed_chunk
         except Exception as e:
-            surfaced_error: Final = self._surfaced_error(e)
+            surfaced_error: Final = first_output_miss_or(self._surfaced_error(e))
             traceback_exception: Final = traceback.format_exc()
             self._record_partial_usage_for_failure()
             # LOG FAILURE - handle streaming failure logging in the _next_ object, remove `handle_failure` once it's deprecated
-            threading.Thread(
-                target=_with_agent_context(self.logging_obj.failure_handler),
-                args=(surfaced_error, traceback_exception),
-            ).start()
+            if not is_resent_failure(surfaced_error):
+                threading.Thread(
+                    target=_with_agent_context(self.logging_obj.failure_handler),
+                    args=(surfaced_error, traceback_exception),
+                ).start()
             self.close()
             self._handle_stream_fallback_error(surfaced_error)
 
