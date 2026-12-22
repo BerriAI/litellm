@@ -8,7 +8,6 @@ from fastapi import HTTPException
 
 from litellm.proxy._types import UI_TEAM_ID, LiteLLM_TeamTable, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.agent_endpoints import team_grant
-from litellm.proxy.agent_endpoints.auth.agent_permission_handler import AgentRequestHandler
 from litellm.proxy.agent_endpoints.change_refusal import Refused
 from litellm.proxy.agent_endpoints.team_grant import MEMBERSHIP_REQUIRED, TeamIdentity, access_of_author
 
@@ -17,6 +16,12 @@ if TYPE_CHECKING:
 
 _CREATED: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
 _CLIENT: Final = cast("PrismaClient", object())
+
+
+class _BrokenClient:
+    @property
+    def db(self) -> object:
+        raise RuntimeError("bug")
 
 
 def _team_answers(monkeypatch: pytest.MonkeyPatch, answer: LiteLLM_TeamTable | Exception) -> None:
@@ -125,7 +130,14 @@ async def test_a_bug_while_reading_grants_is_raised_and_allows_nothing(monkeypat
         raise RuntimeError("bug")
 
     _team_answers(monkeypatch, _team())
-    monkeypatch.setattr(AgentRequestHandler, "resolve_key_team_agent_access", broken)
-    monkeypatch.setattr(team_grant.AgentIdentityStore, "from_client", lambda client: type("S", (), {"agent": broken})())
+    monkeypatch.setattr(team_grant, "_call_refusal", broken)
     with pytest.raises(RuntimeError, match="bug"):
         await _answer(_alice(), creating=False)
+
+
+@pytest.mark.asyncio
+async def test_an_agent_that_cannot_be_read_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    _team_answers(monkeypatch, _team())
+    client: Final = cast("PrismaClient", _BrokenClient())
+    answer: Final = await access_of_author(client, _alice(), "team", "agent", creating=False)
+    assert isinstance(answer, Refused) and answer.code == "access_unavailable"
