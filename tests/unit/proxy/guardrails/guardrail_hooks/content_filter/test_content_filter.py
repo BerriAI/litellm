@@ -1194,6 +1194,20 @@ class TestContentFilterGuardrail:
         assert streamed == whole["texts"][0] != "".join(chunks)
 
     @pytest.mark.asyncio
+    async def test_streaming_hook_never_cuts_an_exception_out_of_the_middle_of_a_word(self):
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-streaming-cut-mid-word",
+            categories=[{"category": "harmful_self_harm", "enabled": True, "action": "BLOCK"}],
+            event_hook=GuardrailEventHooks.post_call,
+        )
+        context: Final = CONTENT_FILTER_STREAMING_SCAN_CONTEXT_CHARS
+        first: Final = ("w" * (context - 5) + " fundamental health matters.").ljust(2 * context + 1, ".")
+        chunks: Final = [first, " Someone said they want to die."]
+
+        with pytest.raises(HTTPException):
+            await self._collect_streamed_text(guardrail, chunks, {})
+
+    @pytest.mark.asyncio
     async def test_streaming_hook_retries_refused_cut_once_per_context_length(self):
         """
         A single URL that keeps growing crosses every proposed cut, so no cut is

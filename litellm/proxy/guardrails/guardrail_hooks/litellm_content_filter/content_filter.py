@@ -341,6 +341,11 @@ def _contains_exception_phrase(phrase: str, text: str) -> bool:
     return phrase in text and re.search(_exception_pattern(phrase), text) is not None
 
 
+def _word_safe_cut(text: str, end: int, reach: int) -> int | None:
+    start: Final = max(end - reach, 1)
+    return max((start + found.start() for found in re.finditer(r"\W", text[start : end + 1])), default=None)
+
+
 def _exception_ends_text(phrase: str, text: str) -> bool:
     tail: Final = text[-(len(phrase) + 4) :]
     return phrase in tail and re.search(_exception_pattern(phrase) + r"\Z", tail) is not None
@@ -2251,8 +2256,8 @@ class ContentFilterGuardrail(CustomGuardrail):
         """
         Bound the per-choice buffer rescanned on every streamed chunk.
 
-        Once the buffer exceeds twice the scan context, drop everything but the last
-        context-sized tail, provided no unfinished conditional sentence would leave the buffer,
+        Once the buffer exceeds twice the scan context, drop everything before the last
+        non-word character that leaves at least a context-sized tail, provided no unfinished conditional sentence would leave the buffer,
         the two halves mask to the same output as the whole (so no match or phrase straddles
         the cut), and the dropped prefix has already been yielded. A category an exception
         phrase in the dropped prefix excuses stays excused for the rest of the stream.
@@ -2263,8 +2268,13 @@ class ContentFilterGuardrail(CustomGuardrail):
         if len(state.buffered_text) <= max(2 * plan.context_chars, state.next_trim_len):
             return state
         deferred: Final = replace(state, next_trim_len=len(state.buffered_text) + plan.context_chars)
-        head: Final = state.buffered_text[: -plan.context_chars]
-        tail: Final = state.buffered_text[-plan.context_chars :]
+        cut: Final = _word_safe_cut(
+            state.buffered_text, len(state.buffered_text) - plan.context_chars, plan.context_chars // 2
+        )
+        if cut is None:
+            return deferred
+        head: Final = state.buffered_text[:cut]
+        tail: Final = state.buffered_text[cut:]
         if self._cut_breaks_wider_context(head, tail, plan):
             return deferred
         excused: Final = state.excused_categories | self._categories_excused_before(
