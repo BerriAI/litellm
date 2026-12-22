@@ -366,7 +366,6 @@ class CategoryConfig:
         self.always_block_keywords = always_block_keywords or []
         self.inherit_from = inherit_from
         self.match_whole_words = match_whole_words
-        self.enforced_keywords: frozenset[str] = frozenset()
         self.additional_block_words = [w.lower() for w in additional_block_words] if additional_block_words else []
         # Phrase patterns: regex patterns for catching paraphrases
         self.phrase_patterns: list[tuple[str, Pattern[str]]] = []
@@ -446,11 +445,10 @@ class ContentFilterGuardrail(CustomGuardrail):
         self.image_model = image_model
         # Store loaded categories
         self.loaded_categories: dict[str, CategoryConfig] = {}
-        self.category_keywords: dict[
-            str, tuple[str, str, ContentFilterAction]
-        ] = {}  # keyword -> (category, severity, action)
+        # keyword -> (category, severity, action) of every enabled category enforcing it, in load order
+        self.category_keywords: dict[str, tuple[tuple[str, str, ContentFilterAction], ...]] = {}
         # Always-block keywords are checked after exceptions (exceptions take precedence)
-        self.always_block_category_keywords: dict[str, tuple[str, str, ContentFilterAction]] = {}
+        self.always_block_category_keywords: dict[str, tuple[tuple[str, str, ContentFilterAction], ...]] = {}
         # Store conditional categories (identifier_words + block_words)
         self.conditional_categories: dict[str, ConditionalCategoryConfig] = {}
 
@@ -716,9 +714,8 @@ class ContentFilterGuardrail(CustomGuardrail):
                         severity = keyword_data.get("severity", "high")
                         if self._should_apply_severity(severity, severity_threshold):
                             self.always_block_category_keywords[keyword] = (
-                                category_name,
-                                severity,
-                                category_action,
+                                *self.always_block_category_keywords.get(keyword, ()),
+                                (category_name, severity, category_action),
                             )
 
                 # Add regular keywords from this category
@@ -729,18 +726,9 @@ class ContentFilterGuardrail(CustomGuardrail):
                     # Check if keyword meets severity threshold
                     if self._should_apply_severity(severity, severity_threshold):
                         self.category_keywords[keyword] = (
-                            category_name,
-                            severity,
-                            category_action,
+                            *self.category_keywords.get(keyword, ()),
+                            (category_name, severity, category_action),
                         )
-
-                category_config_obj.enforced_keywords = frozenset(
-                    keyword
-                    for keyword, (owner, _, _) in itertools.chain(
-                        self.category_keywords.items(), self.always_block_category_keywords.items()
-                    )
-                    if owner == category_name
-                )
 
                 verbose_proxy_logger.info(
                     "Loaded category %s: %s keywords, %s always-block keywords, conditional: %s",
@@ -1144,12 +1132,12 @@ class ContentFilterGuardrail(CustomGuardrail):
             _contains_exception_phrase(exception, text_lower) for exception in category.exceptions
         )
 
-    def _keyword_excused(self, keyword: str, category_name: str, text_lower: str) -> bool:
-        enforcing: Final = (
-            name for name, category in self.loaded_categories.items() if keyword in category.enforced_keywords
-        )
-        return self._has_category_exception(category_name, text_lower) and all(
-            self._has_category_exception(name, text_lower) for name in enforcing
+    def _unexcused_enforcer(
+        self, enforcers: tuple[tuple[str, str, ContentFilterAction], ...], text_lower: str
+    ) -> tuple[str, str, ContentFilterAction] | None:
+        return next(
+            (enforcer for enforcer in reversed(enforcers) if not self._has_category_exception(enforcer[0], text_lower)),
+            None,
         )
 
     def _check_conditional_categories(self, text: str) -> tuple[str, str, str, ContentFilterAction] | None:
@@ -1275,23 +1263,19 @@ class ContentFilterGuardrail(CustomGuardrail):
         """
         text_lower: Final = text.lower()
 
-        for keyword, (
-            category,
-            severity,
-            action,
-        ) in self.always_block_category_keywords.items():
+        for keyword, enforcers in self.always_block_category_keywords.items():
             keyword_pattern_str = self._keyword_to_regex_pattern(keyword)
             if " " in keyword:
                 keyword_found = bool(re.search(keyword_pattern_str, text_lower))
             else:
                 keyword_pattern = r"\b" + keyword_pattern_str + r"\b"
                 keyword_found = bool(re.search(keyword_pattern, text_lower))
-            if keyword_found and not self._keyword_excused(keyword, category, text_lower):
-                verbose_proxy_logger.debug("Always-block keyword '%s' found in category '%s'", keyword, category)
-                return (keyword, category, severity, action)
+            if keyword_found and (enforcer := self._unexcused_enforcer(enforcers, text_lower)):
+                verbose_proxy_logger.debug("Always-block keyword '%s' found in category '%s'", keyword, enforcer[0])
+                return (keyword, *enforcer)
 
         # Check category keywords
-        for keyword, (category, severity, action) in self.category_keywords.items():
+        for keyword, enforcers in self.category_keywords.items():
             # Convert asterisks (*) in keywords to regex wildcards
             # Asterisks are used in the source data to obfuscate profanity (e.g., "fu*c*k" -> "fuck")
             # We treat * as a wildcard matching zero or one character
@@ -1309,11 +1293,11 @@ class ContentFilterGuardrail(CustomGuardrail):
                 keyword_pattern = r"\b" + keyword_pattern_str + r"\b"
                 keyword_found = bool(re.search(keyword_pattern, text_lower))
 
-            if keyword_found and not self._keyword_excused(keyword, category, text_lower):
+            if keyword_found and (enforcer := self._unexcused_enforcer(enforcers, text_lower)):
                 verbose_proxy_logger.debug(
-                    "Category keyword '%s' found in category '%s' with severity %s", keyword, category, severity
+                    "Category keyword '%s' found in category '%s' with severity %s", keyword, *enforcer[:2]
                 )
-                return (keyword, category, severity, action)
+                return (keyword, *enforcer)
         return None
 
     def _check_blocked_words(self, text: str) -> tuple[str, ContentFilterAction, str | None] | None:

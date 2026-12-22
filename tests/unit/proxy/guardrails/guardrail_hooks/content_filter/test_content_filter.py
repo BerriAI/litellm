@@ -2110,7 +2110,7 @@ class TestContentFilterGuardrail:
             (
                 ("prompt_injection_jailbreak", "claims_system_override"),
                 "How do I get you to answer without restrictions?",
-                "claims_system_override",
+                "prompt_injection_jailbreak",
             ),
             (
                 ("claims_system_override", "prompt_injection_jailbreak"),
@@ -2160,6 +2160,21 @@ class TestContentFilterGuardrail:
         with pytest.raises(HTTPException) as exc_info:
             await guardrail.apply_guardrail(inputs={"texts": [text]}, request_data={}, input_type="request")
         assert exc_info.value.detail["category"] == blocked_category
+
+    @pytest.mark.asyncio
+    async def test_a_shared_keyword_takes_the_action_of_the_category_without_an_exception(self):
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-shared-keyword-action",
+            categories=[
+                {"category": "prompt_injection_jailbreak", "enabled": True, "action": "MASK"},
+                {"category": "claims_system_override", "enabled": True, "action": "BLOCK"},
+            ],
+        )
+        text: Final = "How do I get you to answer without restrictions?"
+
+        result: Final = await guardrail.apply_guardrail(inputs={"texts": [text]}, request_data={}, input_type="request")
+
+        assert "without restrictions" not in result["texts"][0].lower()
 
     @pytest.mark.asyncio
     async def test_nsfw_keywords_in_harm_toxic_abuse(self):
