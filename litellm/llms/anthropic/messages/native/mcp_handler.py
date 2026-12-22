@@ -41,6 +41,33 @@ def _extract_tool_use_blocks(response: AnthropicMessagesResponse) -> Sequence[Ma
     return tuple(block for block in _get_response_content(response) if block.get("type") == "tool_use")
 
 
+def _gateway_tool_names(
+    tool_server_map: Mapping[str, str], client_tools: Sequence[Mapping[str, object]]
+) -> frozenset[str]:
+    return frozenset(tool_server_map).difference(tool.get("name") for tool in client_tools)
+
+
+def _is_gateway_tool_use(block: Mapping[str, object], gateway_tool_names: frozenset[str]) -> bool:
+    return block.get("type") == "tool_use" and block.get("name") in gateway_tool_names
+
+
+def _without_gateway_tool_uses_when_handed_back(
+    response: AnthropicMessagesResponse, gateway_tool_names: frozenset[str]
+) -> AnthropicMessagesResponse:
+    tool_use_blocks: Final = _extract_tool_use_blocks(response)
+    if all(_is_gateway_tool_use(block, gateway_tool_names) for block in tool_use_blocks):
+        return response
+    visible: Final[AnthropicMessagesResponse] = {
+        **response,
+        "content": [
+            block
+            for block in response.get("content") or ()
+            if not (isinstance(block, dict) and _is_gateway_tool_use(block, gateway_tool_names))
+        ],
+    }
+    return visible
+
+
 def _get_stop_reason(response: AnthropicMessagesResponse) -> str | None:
     stop_reason: Final = response.get("stop_reason")
     return stop_reason if isinstance(stop_reason, str) else None
@@ -63,23 +90,6 @@ def _build_tool_result_message(tool_results: Sequence[Mapping[str, object]]) -> 
             for result in tool_results
         ],
     )
-
-
-def _has_client_side_tool(
-    tool_use_blocks: Sequence[Mapping[str, object]],
-    other_tools: Sequence[Mapping[str, object]] | None,
-    tool_server_map: Mapping[str, str],
-) -> bool:
-    client_tool_names: Final = tuple(
-        t.get("name") for t in (other_tools or ()) if isinstance(t, dict) and isinstance(t.get("name"), str)
-    )  # kwargs-ok: extract client tool names tuple
-    for block in tool_use_blocks:
-        name = block.get("name")  # kwargs-ok: extract block tool name
-        if name in client_tool_names or (
-            bool(tool_server_map) and name not in tool_server_map
-        ):  # kwargs-ok: map membership test
-            return True
-    return False
 
 
 async def anthropic_messages_with_mcp(
@@ -114,7 +124,7 @@ async def anthropic_messages_with_mcp(
             max_tokens=max_tokens,
             messages=list(messages),
             model=model,
-            tools=list(tools) if tools else None,  # kwargs-ok: pass tools list
+            tools=list(tools) if tools else None,
             _skip_mcp_handler=True,
             **kwargs,
         )
@@ -137,6 +147,7 @@ async def anthropic_messages_with_mcp(
         transform_mcp_tool_to_anthropic_tool(mcp_tool) for mcp_tool in deduplicated_mcp_tools
     )
     all_tools: Final = [*anthropic_tools, *(other_tools or ())]
+    gateway_tool_names: Final = _gateway_tool_names(tool_server_map, other_tools or ())
 
     should_auto_execute: Final = LiteLLM_Proxy_MCP_Handler.should_auto_execute_tools(
         mcp_tools_with_litellm_proxy=mcp_references
@@ -179,7 +190,7 @@ async def anthropic_messages_with_mcp(
         if not tool_use_blocks:
             break
 
-        if _has_client_side_tool(tool_use_blocks, other_tools, tool_server_map):
+        if not all(_is_gateway_tool_use(block, gateway_tool_names) for block in tool_use_blocks):
             break
 
         tool_results = await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
@@ -197,10 +208,12 @@ async def anthropic_messages_with_mcp(
             guardrail_context=context.guardrail_context,
         )
 
+        # Every tool call was skipped, so there is nothing to feed back; a
+        # tool_result message with empty content is rejected by Anthropic.
         if not tool_results:
             break
 
-        working_messages = (  # rebind-ok: append assistant and tool_result turns to working context
+        working_messages = (
             *working_messages,
             {"role": "assistant", "content": list(_get_response_content(response))},
             _build_tool_result_message(tool_results),
@@ -215,10 +228,11 @@ async def anthropic_messages_with_mcp(
             model,
         )
 
+    handed_back: Final = _without_gateway_tool_uses_when_handed_back(response, gateway_tool_names)
     client_response: Final = (
-        await with_safeguard_results(response, request_safeguards_evaluator(kwargs, working_messages))
+        await with_safeguard_results(handed_back, request_safeguards_evaluator(kwargs, working_messages))
         if classified_here
-        else response
+        else handed_back
     )
     if stream:
         from litellm.llms.anthropic.messages.native.fake_stream_iterator import (

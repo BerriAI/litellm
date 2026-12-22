@@ -204,7 +204,7 @@ async def test_anthropic_messages_with_mcp_forwards_the_callers_mcp_credentials(
         guardrail_context={"metadata": {"guardrails": ("block-all",)}},
     )
 
-    process = AsyncMock(return_value=([], {}))
+    process = AsyncMock(return_value=([], {"t": "deepwiki"}))
     execute = AsyncMock(return_value=[{"tool_call_id": "toolu_1", "result": "ok", "name": "t"}])
     responses = [
         {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "toolu_1", "name": "t", "input": {}}]},
@@ -353,7 +353,7 @@ async def test_anthropic_messages_with_mcp_stops_when_every_tool_call_is_skipped
         patch.object(
             import_module("litellm.responses.mcp.litellm_proxy_mcp_handler").LiteLLM_Proxy_MCP_Handler,
             "process_mcp_tools_without_openai_transform",
-            new=AsyncMock(return_value=([], {})),
+            new=AsyncMock(return_value=([], {"gone": "deepwiki"})),
         ),
         patch.object(
             import_module("litellm.responses.mcp.litellm_proxy_mcp_handler").LiteLLM_Proxy_MCP_Handler,
@@ -407,7 +407,7 @@ async def test_anthropic_messages_with_mcp_classifies_only_the_response_the_clie
         patch.object(
             import_module("litellm.responses.mcp.litellm_proxy_mcp_handler").LiteLLM_Proxy_MCP_Handler,
             "process_mcp_tools_without_openai_transform",
-            new=AsyncMock(return_value=([], {})),
+            new=AsyncMock(return_value=([], {"t": "deepwiki"})),
         ),
         patch.object(
             import_module("litellm.responses.mcp.litellm_proxy_mcp_handler").LiteLLM_Proxy_MCP_Handler,
@@ -482,3 +482,99 @@ async def test_anthropic_messages_with_mcp_loads_a_filtered_routes_beta_map_off_
 @pytest.mark.asyncio
 async def test_anthropic_messages_with_mcp_never_loads_the_beta_map_for_first_party_anthropic():
     assert await _mcp_safeguards_turn_recording_beta_map_loads("anthropic", "claude-sonnet-4-6") == ()
+
+
+READ_TOOL: Final = {
+    "name": "Read",
+    "description": "Read a local file",
+    "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}}},
+}
+GATEWAY_ADD_CALL: Final = {"type": "tool_use", "id": "toolu_add", "name": "add", "input": {"a": 2, "b": 3}}
+CLIENT_READ_CALL: Final = {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": "/etc/hostname"}}
+
+
+async def _run_gateway_turn(
+    tools: list[dict[str, object]],  # mutable-ok: mirrors the request body's tools list
+    served_map: dict[str, str],  # mutable-ok: mirrors process_mcp_tools_without_openai_transform's return
+    turn: dict[str, object],  # mutable-ok: a raw provider response body
+) -> tuple[object, AsyncMock, AsyncMock]:
+    from mcp.types import Tool
+
+    from litellm.llms.anthropic.messages.native import mcp_handler
+    from litellm.responses.mcp.request_context import MCPRequestContext
+
+    served: Final = [Tool(name=name, description="Add two integers", inputSchema={"type": "object"}) for name in served_map]
+    execute: Final = AsyncMock(return_value=[{"tool_call_id": "toolu_add", "result": "5", "name": "add"}])
+    backend: Final = AsyncMock(side_effect=[turn, {"stop_reason": "end_turn", "content": [{"type": "text", "text": "5"}]}])
+
+    with (
+        patch.object(MCPRequestContext, "resolve", return_value=MCPRequestContext(user_api_key_auth="auth")),
+        patch.object(
+            import_module("litellm.responses.mcp.litellm_proxy_mcp_handler").LiteLLM_Proxy_MCP_Handler,
+            "process_mcp_tools_without_openai_transform",
+            new=AsyncMock(return_value=(served, served_map)),
+        ),
+        patch.object(
+            import_module("litellm.responses.mcp.litellm_proxy_mcp_handler").LiteLLM_Proxy_MCP_Handler,
+            "execute_tool_calls",
+            new=execute,
+        ),
+        patch("litellm.anthropic_messages", new=backend),
+    ):
+        result: Final = await mcp_handler.anthropic_messages_with_mcp(
+            max_tokens=100,
+            messages=[{"role": "user", "content": "read /etc/hostname"}],
+            model="claude-haiku-5-5",
+            tools=tools,
+        )
+    return result, execute, backend
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("served_map", [{"add": "math"}, {}], ids=["gateway-serves-add", "gateway-serves-nothing"])
+async def test_anthropic_messages_with_mcp_hands_a_client_tool_use_back_untouched(
+    served_map: dict[str, str],  # mutable-ok: mirrors process_mcp_tools_without_openai_transform's return
+) -> None:
+    turn: Final = {"stop_reason": "tool_use", "content": [CLIENT_READ_CALL]}
+
+    result, execute, backend = await _run_gateway_turn([MCP_REFERENCE, READ_TOOL], served_map, turn)
+
+    assert not execute.called, "A tool the client declared has no MCP server, so the gateway must not run it"
+    assert backend.await_count == 1
+    assert result == turn
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_with_mcp_hides_its_own_tool_use_when_a_mixed_turn_goes_back_to_the_client() -> None:
+    text: Final = {"type": "text", "text": "Adding and reading."}
+    turn: Final = {"stop_reason": "tool_use", "content": [text, GATEWAY_ADD_CALL, CLIENT_READ_CALL]}
+
+    result, execute, backend = await _run_gateway_turn([MCP_REFERENCE, READ_TOOL], {"add": "math"}, turn)
+
+    assert not execute.called, "A turn the client must answer goes back before the gateway runs any of it"
+    assert backend.await_count == 1
+    assert result["content"] == [text, CLIENT_READ_CALL], "The client must never get a tool_use it cannot run"
+    assert result["stop_reason"] == "tool_use"
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_with_mcp_leaves_a_tool_the_client_also_declares_to_the_client() -> None:
+    client_add: Final = {"name": "add", "description": "The client's own add", "input_schema": {"type": "object"}}
+    turn: Final = {"stop_reason": "tool_use", "content": [GATEWAY_ADD_CALL]}
+
+    result, execute, backend = await _run_gateway_turn([MCP_REFERENCE, client_add], {"add": "math"}, turn)
+
+    assert not execute.called, "An MCP tool must never take over a call to a tool of the same name the client declared"
+    assert backend.await_count == 1
+    assert result == turn
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_with_mcp_still_runs_a_turn_of_only_its_own_tools() -> None:
+    turn: Final = {"stop_reason": "tool_use", "content": [GATEWAY_ADD_CALL]}
+
+    result, execute, backend = await _run_gateway_turn([MCP_REFERENCE, READ_TOOL], {"add": "math"}, turn)
+
+    assert [call["name"] for call in execute.call_args.kwargs["tool_calls"]] == ["add"]
+    assert backend.await_count == 2
+    assert result["content"] == [{"type": "text", "text": "5"}]
