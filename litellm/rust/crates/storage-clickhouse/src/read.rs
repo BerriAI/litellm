@@ -92,6 +92,7 @@ async fn execute_read_with_limits(
                         | "result_overflow_mode"
                         | "max_execution_time"
                         | "wait_end_of_query"
+                        | "cancel_http_readonly_queries_on_client_close"
                 )
         })
         .map(|(key, value)| (key.into_owned(), value.into_owned()))
@@ -104,18 +105,17 @@ async fn execute_read_with_limits(
         .append_pair("result_overflow_mode", "throw")
         .append_pair("max_execution_time", &limits.execution_seconds.to_string())
         .append_pair("wait_end_of_query", "1")
+        .append_pair("cancel_http_readonly_queries_on_client_close", "1")
         .append_pair("default_format", "JSON");
 
-    url.query_pairs_mut().extend_pairs(
-        parameters
-            .iter()
-            .map(|(name, value)| (format!("param_{name}"), value.encode())),
+    let form = parameters.iter().fold(
+        reqwest::multipart::Form::new().text("query", sql.to_owned()),
+        |form, (name, value)| form.text(format!("param_{name}"), value.encode()),
     );
-
     let request = client
         .post(url)
         .timeout(Duration::from_secs(15))
-        .body(sql.to_owned());
+        .multipart(form);
     let mut response = request.send().await.map_err(litellm_http::Error::from)?;
     if !response.status().is_success() {
         if response

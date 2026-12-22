@@ -158,7 +158,6 @@ fn filter() -> SpendLogFilter {
         span_call_types: vec!["call_mcp_tool".into(), "list_mcp_tools".into()],
         span_excluded: 1,
         session_id: "session-1".into(),
-        session_exact: 1,
         has_search: 1,
         search: "needle".into(),
         search_all_time: 1,
@@ -184,13 +183,46 @@ async fn reading_server(body: serde_json::Value) -> (MockServer, Config) {
     (server, config)
 }
 
+/// The fields of the multipart body, which carries the statement and its parameters.
+fn fields(request: &Request) -> Vec<(String, String)> {
+    let content_type = request.headers["content-type"].to_str().unwrap();
+    let boundary = content_type.split("boundary=").nth(1).unwrap();
+    String::from_utf8(request.body.clone())
+        .unwrap()
+        .split(&format!("--{boundary}"))
+        .filter_map(|part| {
+            let (head, value) = part.split_once("\r\n\r\n")?;
+            let name = head.split("name=\"").nth(1)?.split('"').next()?;
+            Some((name.to_owned(), value.strip_suffix("\r\n")?.to_owned()))
+        })
+        .collect()
+}
+
+/// A setting from the URL, or a parameter from the body.
 fn sent(request: &Request, name: &str) -> Vec<String> {
+    if name.starts_with("param_") {
+        return fields(request)
+            .into_iter()
+            .filter(|(key, _)| key == name)
+            .map(|(_, value)| value)
+            .collect();
+    }
     request
         .url
         .query_pairs()
         .filter(|(key, _)| key == name)
         .map(|(_, value)| value.into_owned())
         .collect()
+}
+
+fn statement(request: &Request) -> String {
+    let query = fields(request)
+        .into_iter()
+        .filter(|(key, _)| key == "query")
+        .map(|(_, value)| value)
+        .collect::<Vec<_>>();
+    assert_eq!(query.len(), 1);
+    query.into_iter().next().unwrap()
 }
 
 async fn only_request(server: &MockServer) -> Request {
@@ -218,7 +250,8 @@ async fn page_request<Q: Query<Params = SpendLogPage>>(filter: SpendLogFilter) -
 }
 
 fn assert_filter_travels_as_parameters(request: &Request) {
-    let sql = String::from_utf8(request.body.clone()).unwrap();
+    let sql = statement(request);
+    assert!(!request.url.query().unwrap_or_default().contains("param_"));
     assert!(!sql.contains(HOSTILE), "{sql}");
     assert!(!sql.contains("key-hash"), "{sql}");
     assert_eq!(sent(request, "readonly"), ["1"]);
@@ -246,7 +279,6 @@ fn assert_filter_travels_as_parameters(request: &Request) {
     );
     assert_eq!(sent(request, "param_span_excluded"), ["1"]);
     assert_eq!(sent(request, "param_session_id"), ["session-1"]);
-    assert_eq!(sent(request, "param_session_exact"), ["1"]);
     assert_eq!(sent(request, "param_has_search"), ["1"]);
     assert_eq!(sent(request, "param_search"), ["needle"]);
     assert_eq!(sent(request, "param_search_all_time"), ["1"]);
@@ -263,11 +295,7 @@ async fn newest_first_page_is_a_readonly_parameterized_read(filter: SpendLogFilt
     assert_eq!(sent(&request, "param_limit"), ["50"]);
     assert_eq!(sent(&request, "param_offset"), ["100"]);
     assert_eq!(sent(&request, "max_result_rows"), ["1000"]);
-    assert!(
-        String::from_utf8(request.body)
-            .unwrap()
-            .contains(", start_time DESC, request_id ASC")
-    );
+    assert!(statement(&request).contains(", start_time DESC, request_id ASC"));
 }
 
 #[rstest]
@@ -275,11 +303,7 @@ async fn newest_first_page_is_a_readonly_parameterized_read(filter: SpendLogFilt
 async fn oldest_first_page_differs_only_in_direction(filter: SpendLogFilter) {
     let request = page_request::<SpendLogsOldestFirst>(filter).await;
     assert_filter_travels_as_parameters(&request);
-    assert!(
-        String::from_utf8(request.body)
-            .unwrap()
-            .contains(", start_time ASC, request_id ASC")
-    );
+    assert!(statement(&request).contains(", start_time ASC, request_id ASC"));
 }
 
 #[rstest]
@@ -355,7 +379,7 @@ async fn newest_first_session_page_is_a_readonly_parameterized_read(filter: Spen
     assert_eq!(sent(&request, "param_limit"), ["51"]);
     assert_eq!(sent(&request, "param_offset"), ["0"]);
     assert_eq!(sent(&request, "max_result_rows"), ["1001"]);
-    let sql = String::from_utf8(request.body).unwrap();
+    let sql = statement(&request);
     assert!(
         sql.contains("session_key DESC, session_api_key DESC"),
         "{sql}"
@@ -371,7 +395,7 @@ async fn newest_first_session_page_is_a_readonly_parameterized_read(filter: Spen
 async fn oldest_first_session_page_reverses_the_order_and_the_cursor(filter: SpendLogFilter) {
     let request = session_page_request::<SpendLogSessionsOldestFirst>(filter).await;
     assert_sessions_travel_as_parameters(&request);
-    let sql = String::from_utf8(request.body).unwrap();
+    let sql = statement(&request);
     assert!(
         sql.contains("session_key ASC, session_api_key ASC"),
         "{sql}"
@@ -418,11 +442,7 @@ async fn payload_lookup_reads_one_row_by_parameter() {
     .await
     .unwrap();
     let request = only_request(&server).await;
-    assert!(
-        !String::from_utf8(request.body.clone())
-            .unwrap()
-            .contains(HOSTILE)
-    );
+    assert!(!statement(&request).contains(HOSTILE));
     assert_eq!(sent(&request, "readonly"), ["1"]);
     assert_eq!(sent(&request, "max_result_rows"), ["1"]);
     assert_eq!(sent(&request, "param_request_id"), [HOSTILE]);
