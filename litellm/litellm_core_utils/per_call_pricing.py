@@ -17,9 +17,11 @@ _REQUEST_SET_PRICES: Final = "_request_set_prices"
 def model_info_with_request_prices(
     model_info: Mapping[str, object], request: Mapping[str, object]
 ) -> Mapping[str, object]:
-    """Remember that the caller set rates before the Router merges deployment defaults into the same kwargs."""
+    """Remember that the caller set rates before the Router merges deployment defaults into the same kwargs. Only the
+    request decides the mark, so one stored in the deployment's own ``model_info`` never counts."""
     sets_prices: Final = any(request.get(field) is not None for field in CustomPricingLiteLLMParams.model_fields)
-    return {**model_info, _REQUEST_SET_PRICES: True} if sets_prices else model_info
+    deployment_model_info: Final = _without_mark(model_info)
+    return {**deployment_model_info, _REQUEST_SET_PRICES: True} if sets_prices else deployment_model_info
 
 
 def request_set_prices(kwargs: Mapping[str, object]) -> bool:
@@ -42,8 +44,12 @@ def without_request_price_mark(litellm_params: Mapping[str, object]) -> Mapping[
 
 def unmarked_model_info(model_info: object) -> object:
     fields: Final = as_str_mapping(model_info)
-    if fields is None or _REQUEST_SET_PRICES not in fields:
-        return model_info
+    return model_info if fields is None else _without_mark(fields)
+
+
+def _without_mark(fields: Mapping[str, object]) -> Mapping[str, object]:
+    if _REQUEST_SET_PRICES not in fields:
+        return fields
     return {key: value for key, value in fields.items() if key != _REQUEST_SET_PRICES}
 
 
