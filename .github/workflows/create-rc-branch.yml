@@ -77,3 +77,15 @@ jobs:
       rc_version: ${{ needs.create-rc-branch.outputs.version }}
     secrets:
       LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+
+  linear-versions:
+    name: Update the Linear version list
+    needs: create-rc-branch
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/linear-versions.yml
+    with:
+      rc_version: ${{ needs.create-rc-branch.outputs.version }}
+    secrets:
+      LINEAR_VERSIONS_API_KEY: ${{ secrets.LINEAR_VERSIONS_API_KEY }}

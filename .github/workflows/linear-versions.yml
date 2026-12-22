@@ -1,0 +1,45 @@
+name: Linear Versions
+
+on:
+  workflow_call:
+    inputs:
+      rc_version:
+        description: "X.Y.0 release whose rc branch was just cut"
+        required: true
+        type: string
+    secrets:
+      LINEAR_VERSIONS_API_KEY:
+        required: true
+  workflow_dispatch:
+    inputs:
+      rc_version:
+        description: "X.Y.0 release whose rc branch exists"
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  linear-versions:
+    name: Linear Versions
+    if: github.repository == 'BerriAI/litellm'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: linear-versions
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      - name: Update versions
+        env:
+          RC_VERSION: ${{ inputs.rc_version }}
+          LINEAR_TEMPLATE_ID: 414a1242-e242-4688-b722-039dd31048e4
+          LINEAR_VERSIONS_API_KEY: ${{ secrets.LINEAR_VERSIONS_API_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/update_linear_versions.py
