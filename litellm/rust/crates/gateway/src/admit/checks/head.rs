@@ -8,14 +8,13 @@ use axum::http::{
 use litellm_config::{LiteLlmSettings, PassThroughEndpoint};
 use litellm_gateway_inference::{client_headers, messages::INCLUDE_COST_HEADER};
 
-use super::{Admit, Reason, Refused, config::messages_only};
+use super::{Admit, Api, Reason, Refused, config::messages_only};
 use crate::callbacks::{
     prometheus,
     registration::{self, HostFact},
 };
 use crate::middleware::root_path;
 
-const MESSAGES: &str = "/v1/messages";
 const CALL_ID: &str = "x-litellm-call-id";
 /// The one proxy header the auth core reads, so the caller check decides on it.
 pub(super) const TEAM_HEADER: &str = "x-litellm-team-id";
@@ -24,42 +23,53 @@ const SERVED_PROXY_HEADERS: [&str; 3] = [CALL_ID, TEAM_HEADER, INCLUDE_COST_HEAD
 const FORWARDED_FOR: &str = "x-forwarded-for";
 const CLAUDE_CODE: [&str; 2] = ["claude-cli/", "claude-code/"];
 
+const MESSAGES: &str = "/v1/messages";
+
 pub(crate) fn is_messages(request: &Parts) -> bool {
     request.method == Method::POST && request.uri.path() == MESSAGES
 }
 
+/// The Rust app serves a `POST` of each [`Api`] and nothing else, and not Messages when a setting
+/// Python reads only there is on.
 pub(super) fn route(admit: &Admit, request: &Parts) -> Option<Reason> {
     let path = request.uri.path();
-    // With `SERVER_ROOT_PATH=/v1`, both apps route `/v1/messages` as `/messages`.
+    // With `SERVER_ROOT_PATH=/v1`, both apps route `/v1/messages` as `/messages`, and so for every
+    // path a root path takes something off.
     let root_path_takes_off_v1 =
         root_path::Settings::from_environment(&admit.environment).route(path) != path;
-    if !is_messages(request) || root_path_takes_off_v1 {
+    let api = Api::of(path).filter(|_| request.method == Method::POST && !root_path_takes_off_v1);
+    let Some(api) = api else {
         return Some(Reason::new(Refused::Route, "unserved_route"));
-    }
+    };
     if admit
         .config
         .general_settings
         .pass_through_endpoints
         .iter()
         .flatten()
-        .any(overlaps_messages)
+        .any(|endpoint| overlaps(endpoint, path))
     {
         return Some(Reason::new(
             Refused::Settings,
             "general_settings.pass_through_endpoints",
         ));
     }
-    messages_only(&admit.config).map(|over| Reason::new(Refused::Settings, over))
+    match api {
+        Api::Messages => {
+            messages_only(&admit.config).map(|over| Reason::new(Refused::Settings, over))
+        }
+        Api::Decisions | Api::SystemOne => None,
+    }
 }
 
 /// Python also looks up auth by path alone, before dispatching by method or checking the target.
-fn overlaps_messages(endpoint: &PassThroughEndpoint) -> bool {
-    if endpoint.path.matches(MESSAGES) {
+fn overlaps(endpoint: &PassThroughEndpoint, path: &str) -> bool {
+    if endpoint.path.matches(path) {
         return true;
     }
     endpoint.include_subpath
-        && MESSAGES.match_indices('/').any(|(slash, _)| {
-            endpoint.path.matches(&MESSAGES[..slash]) || endpoint.path.matches(&MESSAGES[..=slash])
+        && path.match_indices('/').any(|(slash, _)| {
+            endpoint.path.matches(&path[..slash]) || endpoint.path.matches(&path[..=slash])
         })
 }
 
@@ -113,6 +123,7 @@ pub(super) fn scrape_forwarded_for(admit: &Admit, request: &Parts) -> Option<Rea
 pub(super) fn headers(admit: &Admit, request: &Parts) -> Option<Reason> {
     let headers = &request.headers;
     let query = request.uri.query().unwrap_or_default();
+    let query_keys = Api::of(request.uri.path()).map_or(&[][..], Api::query_keys);
     [
         (
             "proxy_header",
@@ -136,7 +147,7 @@ pub(super) fn headers(admit: &Admit, request: &Parts) -> Option<Reason> {
             query
                 .split('&')
                 .filter(|pair| !pair.is_empty())
-                .any(|pair| pair.split('=').next() != Some("beta")),
+                .any(|pair| !query_keys.contains(&pair.split('=').next().unwrap_or_default())),
         ),
         (
             "litellm_settings.drop_params unset",
@@ -203,6 +214,7 @@ mod tests {
     use super::*;
 
     const DROP_PARAMS: &str = "litellm_settings:\n  drop_params: true\n";
+    const MESSAGES: &str = "/v1/messages";
 
     fn head(yaml: &str, method: Method, uri: &str, sent: &[(&str, &str)]) -> Option<String> {
         let admit = Admit::over(&Config::from_yaml(yaml).unwrap(), vec![]);
@@ -237,13 +249,33 @@ mod tests {
     }
 
     #[rstest]
-    #[case::a_longer_path(Method::POST, "/v1/messages/count_tokens")]
-    #[case::another_method(Method::GET, "/v1/messages")]
-    fn only_the_exact_route_is_served(#[case] method: Method, #[case] uri: &str) {
-        assert_eq!(
-            head(DROP_PARAMS, method, uri, &[]).as_deref(),
-            Some("unserved_route")
-        );
+    #[case::a_longer_path(Method::POST, "/v1/messages/count_tokens", Some("unserved_route"))]
+    #[case::another_method(Method::GET, "/v1/messages", Some("unserved_route"))]
+    #[case::decisions(Method::POST, "/v1/decisions", None)]
+    #[case::systemone_bare(Method::POST, "/systemone", None)]
+    #[case::decisions_read(Method::GET, "/v1/decisions", Some("unserved_route"))]
+    #[case::extraction(Method::POST, "/v1/extraction", Some("unserved_route"))]
+    fn only_the_exact_route_is_served(
+        #[case] method: Method,
+        #[case] uri: &str,
+        #[case] over: Option<&str>,
+    ) {
+        assert_eq!(head(DROP_PARAMS, method, uri, &[]).as_deref(), over);
+    }
+
+    #[rstest]
+    #[case::messages(
+        MESSAGES,
+        Some("litellm_settings.use_chat_completions_url_for_anthropic_messages")
+    )]
+    #[case::decisions("/v1/decisions", None)]
+    #[case::systemone("/v1/systemone", None)]
+    fn a_setting_python_reads_only_for_messages_names_only_messages(
+        #[case] uri: &str,
+        #[case] over: Option<&str>,
+    ) {
+        let yaml = "litellm_settings:\n  use_chat_completions_url_for_anthropic_messages: true\n  drop_params: true\n";
+        assert_eq!(head(yaml, Method::POST, uri, &[]).as_deref(), over);
     }
 
     const FORWARDING: &str = "general_settings:\n  forward_client_headers_to_llm_api: true\n";
@@ -301,6 +333,8 @@ mod tests {
     #[rstest]
     #[case::beta_alone("/v1/messages?beta=true", None)]
     #[case::beside_beta("/v1/messages?beta=true&api-version=2024-06-01", Some("query"))]
+    #[case::decisions_with_beta("/v1/decisions?beta=true", Some("query"))]
+    #[case::decisions_without_a_query("/v1/decisions", None)]
     fn only_the_beta_query_parameter_is_served(#[case] uri: &str, #[case] over: Option<&str>) {
         assert_eq!(messages(DROP_PARAMS, uri, &[]).as_deref(), over);
     }

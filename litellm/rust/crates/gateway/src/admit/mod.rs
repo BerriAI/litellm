@@ -33,8 +33,8 @@ use crate::{
     host::{self, RustHost, RustRows, auth::AuthStore},
     middleware::{ModelRefused, body_limit, request_allowlist, root_path},
 };
-use checks::Fields;
 pub use checks::Reason;
+use checks::{Api, Fields};
 pub use python_enforced::{
     Companion, Enforcement, PythonEnforced, Settings as PythonEnforcedSettings,
 };
@@ -321,14 +321,23 @@ impl Admit {
     /// call to Python on purpose, since that is the safe direction for budgets. A deployment that
     /// names a `base_model` sends every caller's call there when the route does not price it, since
     /// Python prices such a call from rows the route does not find and writes its spend log row.
-    /// Beside Python, a body offering web search needs a price whoever calls, so a caller with no
-    /// budget also gets a spend log row for a search the route cannot price.
-    fn unpriced_reason(&self, caller: &Authenticated<RustRows>, fields: &Fields) -> Option<Reason> {
-        let supervised_search =
-            self.companion == Companion::Python && litellm_inference_messages::searches(fields);
+    /// Beside Python, a Messages body offering web search needs a price whoever calls, so a caller
+    /// with no budget also gets a spend log row for a search the route cannot price.
+    fn unpriced_reason(
+        &self,
+        api: Api,
+        caller: &Authenticated<RustRows>,
+        fields: &Fields,
+    ) -> Option<Reason> {
+        let supervised_search = api == Api::Messages
+            && self.companion == Companion::Python
+            && litellm_inference_messages::searches(fields);
         let needs_price = supervised_search
             || !budgets::counters(caller, budgets::Settings::default()).is_empty();
-        if needs_price && let Some(unpriced) = litellm_inference_messages::detect_unpriced(fields) {
+        if needs_price
+            && let Some(unpriced) =
+                litellm_inference_messages::detect_unpriced(fields).filter(|_| api == Api::Messages)
+        {
             let over = format!("unpriced {}", <&str>::from(unpriced));
             return Some(Reason::new(Refused::Body, over));
         }
@@ -347,7 +356,7 @@ impl Admit {
             .filter(|deployment| {
                 needs_price || litellm_gateway_inference::base_model(deployment).is_some()
             })
-            .find(|deployment| !inference.prices(deployment, fields))
+            .find(|deployment| !api.prices(inference, deployment, fields))
             .map(|deployment| {
                 let over = format!(
                     "unpriced model_list.litellm_params.model {}",
@@ -375,10 +384,11 @@ impl Admit {
 
     async fn with_end_user(
         &self,
+        api: Api,
         caller: Authenticated<RustRows>,
         fields: &Fields,
     ) -> Result<Authenticated<RustRows>, EndUserError> {
-        let Some(end_user_id) = checks::end_user_id(fields) else {
+        let Some(end_user_id) = api.end_user_id(fields) else {
             return Ok(caller);
         };
         let store = match &self.end_users {
@@ -458,6 +468,10 @@ impl Admit {
         if let Some(reason) = checks::HEAD.iter().find_map(|check| check(&self, &parts)) {
             return Err(refuse(parts, body, reason));
         }
+        let Some(api) = Api::of(parts.uri.path()) else {
+            let reason = Reason::new(Refused::Route, "unserved_route");
+            return Err(refuse(parts, body, reason));
+        };
         if request_allowlist::check_allowlists(
             &self.allowlists,
             parts.uri.path(),
@@ -508,7 +522,7 @@ impl Admit {
                 Reason::new(Refused::Body, "unreadable"),
             ));
         };
-        if let Some(reason) = checks::body_fields(&self, &fields) {
+        if let Some(reason) = checks::body_fields(&self, api, &fields) {
             return Err(refuse(parts, body, reason));
         }
         let caller = authenticated.as_ref().ok();
@@ -525,7 +539,7 @@ impl Admit {
                 Reason::new(Refused::Credential, "team_owned_deployment"),
             ));
         }
-        if let Some(reason) = checks::model(&self, &fields, team_id) {
+        if let Some(reason) = checks::model(&self, api, &fields, team_id) {
             return Err(refuse(parts, body, reason));
         }
         if let Some(caller) = caller
@@ -546,14 +560,14 @@ impl Admit {
         }
         let over_its_caller = caller.and_then(|caller| {
             self.access_group_budget(caller)
-                .or_else(|| self.unpriced_reason(caller, &fields))
+                .or_else(|| self.unpriced_reason(api, caller, &fields))
                 .or_else(|| token_estimate(caller, parts.uri.path(), &mut fields))
         });
         if let Some(reason) = over_its_caller {
             return Err(refuse(parts, body, reason));
         }
         let authenticated = match authenticated {
-            Ok(caller) => match self.with_end_user(caller, &fields).await {
+            Ok(caller) => match self.with_end_user(api, caller, &fields).await {
                 Ok(caller) => Some(caller),
                 Err(EndUserError::Reject(error)) => return Ok(rejected(parts, body, error)),
                 Err(EndUserError::Forward(reason)) => return Err(refuse(parts, body, reason)),

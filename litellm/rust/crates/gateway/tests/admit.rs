@@ -422,6 +422,8 @@ impl Sent {
 #[case::customer_apps("customer_apps")]
 #[case::customer_apps_undefined("customer_apps_undefined")]
 #[case::customer_apps_unread("customer_apps_unread")]
+#[case::decisions("decisions")]
+#[case::decisions_guardrails("decisions_guardrails")]
 #[tokio::test(flavor = "multi_thread")]
 async fn admit_answers_each_request_as_its_scenario_says(#[case] name: &str) {
     litellm_gateway::install_crypto_provider();
