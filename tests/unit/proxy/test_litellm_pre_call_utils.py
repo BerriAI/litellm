@@ -14874,6 +14874,21 @@ async def test_trusted_mcp_team_header_stamp_reaches_the_cost_callback_but_not_t
     assert mock_increment.call_args.kwargs["exclude_user_spend"] is False
 
 
+def test_trusted_mcp_team_header_stamp_is_not_forwarded_as_an_llm_header(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"exclude_team_spend_from_user_spend": True})
+    monkeypatch.setattr(litellm, "add_user_information_to_llm_headers", True)
+    auth: Final = UserAPIKeyAuth(api_key="key-hash", user_id="member").model_copy(
+        update={"mcp_passthrough_team_id": "mcp-team"}
+    )
+
+    headers: Final = LiteLLMProxyRequestSetup.add_headers_to_llm_call(headers={}, user_api_key_dict=auth)
+
+    assert headers["x-litellm-user_api_key_team_id"] == "mcp-team"
+    assert "x-litellm-user_api_key_team_from_mcp_header" not in headers
+
+
 def _claude_code_request() -> Request:
     return Request(
         scope={

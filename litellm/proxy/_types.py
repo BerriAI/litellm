@@ -2644,7 +2644,7 @@ class ScheduledJobStaggerSettings(LiteLLMPydanticObjectBase):
 
 
 SPEND_LOGS_METADATA_ALWAYS_KEPT_FIELDS: Final = frozenset(
-    {"status", "cold_storage_object_key", "litellm_previous_response_ids"}
+    {"status", "cold_storage_object_key", "litellm_previous_response_ids", "user_api_key_team_from_mcp_header"}
 )
 
 
@@ -4222,6 +4222,7 @@ class SpendLogsMetadata(TypedDict):
     user_api_key: str | None
     user_api_key_alias: str | None
     user_api_key_team_id: str | None
+    user_api_key_team_from_mcp_header: ReadOnly[NotRequired[bool]]
     user_api_key_project_id: str | None
     user_api_key_project_alias: str | None
     user_api_key_org_id: str | None

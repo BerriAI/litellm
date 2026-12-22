@@ -23,11 +23,13 @@ from typing import TYPE_CHECKING, ClassVar, Final, Optional
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import SPEND_COUNTER_RESEED_LOCKS_MAX_SIZE
+from litellm.litellm_core_utils.core_helpers import float_of
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
-from litellm.proxy._types import UI_TEAM_ID, Litellm_EntityType
+from litellm.proxy._types import Litellm_EntityType
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup, db_lookup_gate
 from litellm.proxy.management_helpers.customer_hierarchy import customer_row_reset_at
 from litellm.proxy.spend_tracking.spend_counter_batch import (
+    PERSONAL_SPEND_LOG_FILTER,
     read_batched_spend_counter,
     record_spend_counter_value,
     team_spend_excluded_from_user_spend,
@@ -83,6 +85,13 @@ _WINDOW_SPEND_LOG_FIELDS: Final[Mapping[str, str]] = MappingProxyType(
 )
 
 
+_PERSONAL_USER_WINDOW_SPEND_SQL: Final = (
+    'SELECT COALESCE(SUM(spend), 0.0) AS spend FROM "LiteLLM_SpendLogs" '
+    'WHERE "user" = $1 AND "startTime" >= '
+    "($2::timestamptz AT TIME ZONE 'UTC')" + PERSONAL_SPEND_LOG_FILTER
+)
+
+
 def _as_utc(value: datetime) -> datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
 
@@ -115,6 +124,33 @@ def _customer_counter_period_matches(row: object, period: str) -> bool:
     if expected is None or actual is None:
         return expected is actual
     return _as_utc(actual) == _as_utc(expected)
+
+
+async def _window_spend_by(
+    prisma_client: "PrismaClient", group_field: str, entity_id: str, window_start: datetime
+) -> float:
+    where: Final[Mapping[str, object]] = {group_field: entity_id, "startTime": {"gte": window_start}}
+    response: Final = await SpendLogsRepository(prisma_client).table.group_by(
+        by=[group_field],
+        where=where,
+        sum={"spend": True},
+    )
+    if not response:
+        return 0.0
+    first_row: Final = response[0]
+    sum_row: Final = first_row.get("_sum") if isinstance(first_row, dict) else getattr(first_row, "_sum", None)
+    spend: Final = sum_row.get("spend") if isinstance(sum_row, dict) else getattr(sum_row, "spend", None)
+    return float(spend or 0.0)
+
+
+async def _personal_user_window_spend(prisma_client: "PrismaClient", user_id: str, window_start: datetime) -> float:
+    """Prisma's JSON filter cannot match one metadata key, so the personal sum is raw SQL."""
+    from litellm.proxy.utils import query_raw_rows
+
+    rows: Final = await query_raw_rows(
+        prisma_client.db, _PERSONAL_USER_WINDOW_SPEND_SQL, user_id, _as_utc(window_start)
+    )
+    return float_of(rows[0].get("spend") or 0.0) if rows else 0.0
 
 
 class SpendCounterReseed:
@@ -481,18 +517,12 @@ class SpendCounterReseed:
         group_field: Final = _WINDOW_SPEND_LOG_FIELDS.get(entity_type)
         if group_field is None:
             return None
-        personal_only: Final = entity_type == "User" and team_spend_excluded_from_user_spend()
-        where: Final[Mapping[str, object]] = {
-            group_field: entity_id,
-            "startTime": {"gte": window_start},
-            **({"OR": [{"team_id": None}, {"team_id": ""}, {"team_id": UI_TEAM_ID}]} if personal_only else {}),
-        }
 
         try:
-            response: Final = await SpendLogsRepository(prisma_client).table.group_by(
-                by=[group_field],
-                where=where,
-                sum={"spend": True},
+            return await (
+                _personal_user_window_spend(prisma_client, entity_id, window_start)
+                if entity_type == "User" and team_spend_excluded_from_user_spend()
+                else _window_spend_by(prisma_client, group_field, entity_id, window_start)
             )
         except Exception:
             verbose_proxy_logger.exception(
@@ -501,13 +531,6 @@ class SpendCounterReseed:
                 entity_id,
             )
             return None
-
-        if not response:
-            return 0.0
-        first_row: Final = response[0]
-        sum_row: Final = first_row.get("_sum") if isinstance(first_row, dict) else getattr(first_row, "_sum", None)
-        spend: Final = sum_row.get("spend") if isinstance(sum_row, dict) else getattr(sum_row, "spend", None)
-        return float(spend or 0.0)
 
     @staticmethod
     @with_service_target(SPEND_COUNTERS_TARGET)

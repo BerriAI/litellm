@@ -201,6 +201,7 @@ _STAMPED_METADATA_KEYS: Final = frozenset(
         "user_api_key_customer_member_id",
         "user_api_key_customer_member_alias",
         "agent_actor_chain",
+        "user_api_key_team_from_mcp_header",
     )
 )
 
@@ -211,6 +212,10 @@ class _UpstreamProviderMetadata(TypedDict, total=False):
 
 class _RouteCallTypeMetadata(TypedDict, total=False):
     route_call_type: ReadOnly[str]
+
+
+class _McpHeaderTeamMetadata(TypedDict, total=False):
+    user_api_key_team_from_mcp_header: ReadOnly[bool]
 
 
 def _adapter_route_call_type(  # pyright: ignore[reportUnusedFunction]  # shared with legacy_spend_log_rows and rust_spend_log_rows
@@ -379,6 +384,11 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
         kubernetes_pod_routing=kubernetes_pod_routing,
         litellm_roi_estimator=metadata.get("litellm_roi_estimator") is True,
         **(SilentExperimentFlag(is_silent_experiment=True) if is_silent_experiment else SilentExperimentFlag()),
+        **(
+            _McpHeaderTeamMetadata(user_api_key_team_from_mcp_header=True)
+            if customer_metadata.get("user_api_key_team_from_mcp_header") is True
+            else _McpHeaderTeamMetadata()
+        ),
         billed_retry_attempt=billed_retry_attempt,
         user_api_key_user_email=_stored_user_email(metadata),
     )

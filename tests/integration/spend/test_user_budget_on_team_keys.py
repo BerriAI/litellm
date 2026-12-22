@@ -314,6 +314,15 @@ def test_a_personal_key_mcp_call_under_a_trusted_team_header_still_charges_the_u
             lambda spend: spend == pytest.approx(_MCP_TOOL_COST),
             seconds=70,
         )
+        assert proxy.rows(
+            'SELECT metadata -> %s AS marker FROM "LiteLLM_SpendLogs" WHERE api_key=%s AND call_type=%s',
+            ("user_api_key_team_from_mcp_header", sha256(key.encode()).hexdigest(), "call_mcp_tool"),
+        ) == [{"marker": True}]
+
+        proxy.post("/user/update", {"user_id": user, "budget_limits": [{"budget_duration": "30d", "max_budget": 10.0}]})
+        user_info: Final = object_value(proxy.get("/user/info", {"user_id": user})["user_info"])
+        window: Final = object_value(object_value(user_info["budget_limits_usage"])["30d"])
+        assert window["current_spend"] == pytest.approx(_MCP_TOOL_COST)
 
 
 def test_a_ui_session_request_still_charges_the_signed_in_user_when_excluded(excluding_gateway: Gateway) -> None:

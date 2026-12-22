@@ -197,6 +197,12 @@ def excludes_logged_team_spend_from_user(team_id: object, team_from_mcp_header: 
     return team_from_mcp_header is not True and excludes_team_spend_from_user(team_id)
 
 
+PERSONAL_SPEND_LOG_FILTER: Final = (
+    " AND (team_id IS NULL OR team_id IN ('', 'litellm-dashboard')"
+    " OR (metadata -> 'user_api_key_team_from_mcp_header') = 'true')"
+)
+
+
 def _iter_entity_counter_keys(
     token: object,
     team_id: object,

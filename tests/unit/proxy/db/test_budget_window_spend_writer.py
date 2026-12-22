@@ -745,9 +745,9 @@ async def test_window_reads_inside_an_enclosing_transaction_use_its_connection()
 @pytest.mark.parametrize(
     ("toggle", "expected_total"),
     [
-        (None, 6.5),
-        (False, 6.5),
-        (True, 2.5),
+        (None, 8.5),
+        (False, 8.5),
+        (True, 4.5),
     ],
 )
 async def test_spend_logs_seed_totals_counts_only_personal_rows_toward_a_user_when_team_spend_is_excluded(
@@ -769,17 +769,26 @@ async def test_spend_logs_seed_totals_counts_only_personal_rows_toward_a_user_wh
 
     conn: Final = sqlite3.connect(":memory:")
     conn.execute(
-        'CREATE TABLE "LiteLLM_SpendLogs" (request_id TEXT, "user" TEXT, team_id TEXT, "startTime" TEXT, spend REAL)'
+        'CREATE TABLE "LiteLLM_SpendLogs" '
+        '(request_id TEXT, "user" TEXT, team_id TEXT, "startTime" TEXT, spend REAL, metadata TEXT)'
     )
     conn.execute('CREATE TABLE "LiteLLM_SpendLogDelivery" (request_id TEXT, state TEXT)')
     conn.executemany(
-        'INSERT INTO "LiteLLM_SpendLogs" VALUES (?, ?, ?, ?, ?)',
+        'INSERT INTO "LiteLLM_SpendLogs" VALUES (?, ?, ?, ?, ?, ?)',
         [
-            ("r-personal-null", "user-1", None, "2026-12-15T01:00:00+00:00", 1.25),
-            ("r-personal-empty", "user-1", "", "2026-12-15T02:00:00+00:00", 0.75),
-            ("r-team-1", "user-1", "team-1", "2026-12-15T03:00:00+00:00", 4.00),
-            ("r-ui-session", "user-1", "litellm-dashboard", "2026-12-15T03:30:00+00:00", 0.50),
-            ("r-other-user", "user-2", None, "2026-12-15T03:00:00+00:00", 9.00),
+            ("r-personal-null", "user-1", None, "2026-12-15T01:00:00+00:00", 1.25, None),
+            ("r-personal-empty", "user-1", "", "2026-12-15T02:00:00+00:00", 0.75, "{}"),
+            ("r-team-1", "user-1", "team-1", "2026-12-15T03:00:00+00:00", 4.00, '{"user_api_key_team_id": "team-1"}'),
+            ("r-ui-session", "user-1", "litellm-dashboard", "2026-12-15T03:30:00+00:00", 0.50, "{}"),
+            (
+                "r-mcp-header-team",
+                "user-1",
+                "mcp-team",
+                "2026-12-15T03:45:00+00:00",
+                2.00,
+                '{"user_api_key_team_id": "mcp-team", "user_api_key_team_from_mcp_header": true}',
+            ),
+            ("r-other-user", "user-2", None, "2026-12-15T03:00:00+00:00", 9.00, None),
         ],
     )
 

@@ -3954,7 +3954,11 @@ class ProxyBaseLLMRequestProcessing:
             request_metadata: Final = request_fields.get(metadata_variable_name)
             if isinstance(request_metadata, dict):
                 self.data[metadata_variable_name] = {
-                    **TypeAdapter(dict[str, object]).validate_python(request_metadata),
+                    **{
+                        key: value
+                        for key, value in TypeAdapter(dict[str, object]).validate_python(request_metadata).items()
+                        if key != "user_api_key_team_from_mcp_header"
+                    },
                     **LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(logging_auth),
                 }
         if not general_settings.get("expose_fallback_errors_to_caller"):

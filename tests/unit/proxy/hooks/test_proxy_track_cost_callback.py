@@ -4129,6 +4129,30 @@ async def test_track_cost_callback_keeps_only_the_keys_own_team_spend_out_of_the
         assert mock_update_cache.call_args.kwargs["exclude_user_spend"] is user_spend_excluded
 
 
+def test_billed_failure_row_of_a_trusted_mcp_header_team_is_marked_as_personal_spend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.hooks.proxy_track_cost_callback import failure_spend_rows
+    from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+    monkeypatch.setitem(proxy_server.general_settings, "exclude_team_spend_from_user_spend", True)
+    auth: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="member").model_copy(
+        update={"mcp_passthrough_team_id": "mcp-team"}
+    )
+    failure: Final = Exception("tool failed")
+
+    rows: Final = failure_spend_rows({"model": "MCP: echo", "metadata": {}}, failure, auth, None)
+    now: Final = datetime.now(timezone.utc)
+    stored: Final = json.loads(
+        get_logging_payload(kwargs=dict(rows[0]), response_obj=failure, start_time=now, end_time=now)["metadata"]
+    )
+
+    assert stored["user_api_key_team_id"] == "mcp-team"
+    assert stored["user_api_key_team_from_mcp_header"] is True
+
+
 @pytest.mark.asyncio
 async def test_track_cost_callback_keeps_guardrail_cost_on_cache_hit():
     """A cache hit skips the LLM, not the guardrail that screened the prompt, so the

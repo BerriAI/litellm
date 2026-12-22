@@ -555,9 +555,9 @@ async def test_from_db_still_never_reads_the_end_user_row():
 @pytest.mark.parametrize(
     ("toggle", "expected_total"),
     [
-        (None, 6.5),
-        (False, 6.5),
-        (True, 2.5),
+        (None, 8.5),
+        (False, 8.5),
+        (True, 4.5),
     ],
 )
 async def test_window_from_spend_logs_counts_only_personal_rows_toward_a_user_when_team_spend_is_excluded(
@@ -565,6 +565,10 @@ async def test_window_from_spend_logs_counts_only_personal_rows_toward_a_user_wh
     toggle: bool | None,
     expected_total: float,
 ) -> None:
+    import json
+    import re
+    import sqlite3
+    from contextlib import closing
     from unittest.mock import AsyncMock, MagicMock
 
     import litellm.proxy.proxy_server as ps
@@ -575,14 +579,22 @@ async def test_window_from_spend_logs_counts_only_personal_rows_toward_a_user_wh
         monkeypatch.setitem(ps.general_settings, "exclude_team_spend_from_user_spend", toggle)
 
     window_start: Final = datetime(2026, 12, 15, 0, 0, tzinfo=timezone.utc)
+    header_marked: Final = {"user_api_key_team_id": "mcp-team", "user_api_key_team_from_mcp_header": True}
     rows: Final = tuple(
-        {"user": user, "team_id": team_id, "startTime": window_start + timedelta(hours=hour), "spend": spend}
-        for user, team_id, hour, spend in (
-            ("user-1", None, 1, 1.25),
-            ("user-1", "", 2, 0.75),
-            ("user-1", "team-1", 3, 4.00),
-            ("user-1", "litellm-dashboard", 3, 0.50),
-            ("user-2", None, 3, 9.00),
+        {
+            "user": user,
+            "team_id": team_id,
+            "startTime": window_start + timedelta(hours=hour),
+            "spend": spend,
+            "metadata": metadata,
+        }
+        for user, team_id, hour, spend, metadata in (
+            ("user-1", None, 1, 1.25, None),
+            ("user-1", "", 2, 0.75, {}),
+            ("user-1", "team-1", 3, 4.00, {"user_api_key_team_id": "team-1"}),
+            ("user-1", "litellm-dashboard", 3, 0.50, {}),
+            ("user-1", "mcp-team", 3, 2.00, header_marked),
+            ("user-2", None, 3, 9.00, None),
         )
     )
 
@@ -604,13 +616,42 @@ async def test_window_from_spend_logs_counts_only_personal_rows_toward_a_user_wh
         assert isinstance(where, dict)
         return [{"_sum": {"spend": sum(float(row["spend"]) for row in rows if _matches(row, where))}}]
 
+    conn: Final = sqlite3.connect(":memory:")
+    conn.execute(
+        'CREATE TABLE "LiteLLM_SpendLogs" ("user" TEXT, team_id TEXT, "startTime" TEXT, spend REAL, metadata TEXT)'
+    )
+    conn.executemany(
+        'INSERT INTO "LiteLLM_SpendLogs" VALUES (?, ?, ?, ?, ?)',
+        [
+            (
+                row["user"],
+                row["team_id"],
+                row["startTime"].isoformat(),
+                row["spend"],
+                None if row["metadata"] is None else json.dumps(row["metadata"]),
+            )
+            for row in rows
+        ],
+    )
+
+    async def query_raw_against_sqlite(query: str, *args: object) -> tuple[dict[str, float], ...]:
+        untimed: Final = re.sub(r"\(\$(\d+)::timestamptz AT TIME ZONE 'UTC'\)", r"$\1", query)
+        positional: Final = re.sub(r"\$(\d+)", lambda m: f"?{m.group(1)}", untimed)
+        summed: Final = conn.execute(
+            positional, tuple(arg.isoformat() if isinstance(arg, datetime) else arg for arg in args)
+        ).fetchone()
+        assert summed is not None
+        return ({"spend": float(summed[0])},)
+
     fake_prisma: Final = MagicMock()
     fake_prisma.db.litellm_spendlogs.group_by = AsyncMock(side_effect=fake_group_by)
+    fake_prisma.db.query_raw = AsyncMock(side_effect=query_raw_against_sqlite)
 
-    result: Final = await SpendCounterReseed.window_from_spend_logs(
-        prisma_client=fake_prisma,
-        entity_type="User",
-        entity_id="user-1",
-        window_start=window_start,
-    )
+    with closing(conn):
+        result: Final = await SpendCounterReseed.window_from_spend_logs(
+            prisma_client=fake_prisma,
+            entity_type="User",
+            entity_id="user-1",
+            window_start=window_start,
+        )
     assert result == pytest.approx(expected_total)

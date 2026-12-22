@@ -34,7 +34,10 @@ from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     to_naive_utc,
     window_spend_group_key,
 )
-from litellm.proxy.spend_tracking.spend_counter_batch import team_spend_excluded_from_user_spend
+from litellm.proxy.spend_tracking.spend_counter_batch import (
+    PERSONAL_SPEND_LOG_FILTER,
+    team_spend_excluded_from_user_spend,
+)
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -134,10 +137,9 @@ _SEED_FROM_SPEND_LOGS_USER_SQL: Final = _SEED_FROM_SPEND_LOGS_TEAM_SQL.replace("
 _SEED_FROM_SPEND_LOGS_USER_UNBOUNDED_SQL: Final = _SEED_FROM_SPEND_LOGS_TEAM_UNBOUNDED_SQL.replace(
     "team_id =", '"user" ='
 )
-_PERSONAL_SPEND_FILTER: Final = " AND (team_id IS NULL OR team_id IN ('', 'litellm-dashboard'))"
-_SEED_FROM_SPEND_LOGS_USER_PERSONAL_SQL: Final = _SEED_FROM_SPEND_LOGS_USER_SQL + _PERSONAL_SPEND_FILTER
+_SEED_FROM_SPEND_LOGS_USER_PERSONAL_SQL: Final = _SEED_FROM_SPEND_LOGS_USER_SQL + PERSONAL_SPEND_LOG_FILTER
 _SEED_FROM_SPEND_LOGS_USER_PERSONAL_UNBOUNDED_SQL: Final = (
-    _SEED_FROM_SPEND_LOGS_USER_UNBOUNDED_SQL + _PERSONAL_SPEND_FILTER
+    _SEED_FROM_SPEND_LOGS_USER_UNBOUNDED_SQL + PERSONAL_SPEND_LOG_FILTER
 )
 
 _UPSERT_TRANSACTION_TIMEOUT: Final = timedelta(seconds=60)
