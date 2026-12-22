@@ -8,13 +8,14 @@ from urllib.parse import urlparse
 
 import httpx
 from openai.types.responses import ResponseFunctionToolCall
-from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
+from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError
 
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment
 from litellm.llms.openai.chat.gpt_reasoning_transformation import unsupported_reasoning_effort_message
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig, drops_params
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase, graft_default_vertex_path
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.llms.openai import ResponseInputParam, ResponsesAPIResponse, ResponsesAPIStreamingResponse
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
@@ -58,29 +59,29 @@ MUSE_CHAT_PARAMS: Final = (
 )
 
 
-class _SentMember(BaseModel):
+class _SentMember(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
     name: str | None = None
 
 
-class _SentTool(BaseModel):
+class _SentTool(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
     type: str | None = None
     name: str | None = None
     tools: tuple[_SentMember, ...] = ()
 
 
-class _SentRequest(BaseModel):
+class _SentRequest(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
     tools: tuple[_SentTool, ...] = ()
 
 
-class _SentArgs(BaseModel):
+class _SentArgs(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
     complete_input_dict: _SentRequest = _SentRequest()
 
 
-class _LoggedCall(BaseModel):
+class _LoggedCall(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
     additional_args: _SentArgs = _SentArgs()
 

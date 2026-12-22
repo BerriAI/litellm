@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Annotated, Final, Literal, NoReturn, TypeAlias
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import ConfigDict, Field
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
@@ -29,6 +29,7 @@ from litellm.proxy.artifacts.service import (
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.route_metadata import RouteCategory, route_category
+from litellm.types.llms.base_model import LiteLLMBaseModel, LiteLLMFrozenBaseModel
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -36,7 +37,7 @@ if TYPE_CHECKING:
 router: Final = APIRouter()
 
 
-class ArtifactListResponse(BaseModel):
+class ArtifactListResponse(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     artifacts: tuple[Artifact, ...]
@@ -163,7 +164,7 @@ def _upload_error(error: Refused) -> NoReturn:
     raise HTTPException(status_code=404, detail=error.reason)
 
 
-class _UploadBody(BaseModel, frozen=True):
+class _UploadBody(LiteLLMFrozenBaseModel, frozen=True):
     files: tuple[bytes, ...] = Field(min_length=1, max_length=MAX_FILES)
 
 
@@ -265,13 +266,13 @@ async def delete_artifact(
     return {"artifact_id": artifact_id}
 
 
-class SharingLimitUpdate(BaseModel):
+class SharingLimitUpdate(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     max_audience: Audience
 
 
-class SharingLimitList(BaseModel):
+class SharingLimitList(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     limits: tuple[StoredLimit, ...]
@@ -289,7 +290,7 @@ _Caller: TypeAlias = Annotated[
 ]
 
 
-class ArtifactCommentInput(BaseModel):
+class ArtifactCommentInput(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
 
     body: str = Field(min_length=1, max_length=4000, pattern=r"^[^\x00]+$")
@@ -297,7 +298,7 @@ class ArtifactCommentInput(BaseModel):
     anchor: service.CommentAnchor | None = None
 
 
-class ArtifactResolution(BaseModel):
+class ArtifactResolution(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     resolved: bool

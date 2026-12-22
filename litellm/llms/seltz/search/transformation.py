@@ -20,6 +20,7 @@ from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.search.transformation import BaseSearchConfig, SearchResponse, SearchResult
 from litellm.secret_managers.main import get_secret_str
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -38,13 +39,13 @@ _MIN_CONTENT_CHARACTERS: Final = 100
 _MAX_CONTENT_CHARACTERS: Final = 1_000_000
 
 
-class _SeltzSnippet(BaseModel):
+class _SeltzSnippet(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     text: str | None = None
 
 
-class _SeltzDocument(BaseModel):
+class _SeltzDocument(LiteLLMBaseModel):
     model_config = ConfigDict(extra="allow", frozen=True)
 
     url: str | None = None
@@ -54,7 +55,7 @@ class _SeltzDocument(BaseModel):
     properties: Mapping[str, JsonValue] | None = None
 
 
-class _SeltzSearchResponse(BaseModel):
+class _SeltzSearchResponse(LiteLLMBaseModel):
     model_config = ConfigDict(extra="allow", frozen=True)
 
     documents: tuple[_SeltzDocument, ...] = ()

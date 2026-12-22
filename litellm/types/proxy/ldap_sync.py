@@ -1,11 +1,13 @@
 from typing import Final, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
+from pydantic import ConfigDict, Field, SecretStr, field_validator, model_validator
 from typing_extensions import Self
 
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
-class LDAPSyncSettings(BaseModel):
+
+class LDAPSyncSettings(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
     enabled: bool = False

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Final, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
 
 from litellm._logging import redact_string
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
@@ -19,6 +19,7 @@ from litellm.llms.bedrock.common_utils import (
     warn_bedrock_native_output_stream_denied,
     warn_bedrock_strict_tools_dropped,
 )
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.utils import ModelResponse, StandardLoggingRecoveredProviderError
 from litellm.utils import CustomStreamWrapper
 
@@ -35,13 +36,13 @@ _TRIGGER_BUFFERED_STREAM_FALLBACK: Final = "buffered_stream_fallback"
 _TRIGGER_STRICT_TOOLS_DROP: Final = "strict_tools_drop"
 
 
-class _BedrockRecoveredErrorDetail(BaseModel):
+class _BedrockRecoveredErrorDetail(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
     type: str | None = None
     message: str | None = None
 
 
-class _BedrockRecoveredErrorPayload(BaseModel):
+class _BedrockRecoveredErrorPayload(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore", populate_by_name=True)
     error: _BedrockRecoveredErrorDetail | None = None
     aws_type: str | None = Field(default=None, alias="__type")

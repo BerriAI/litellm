@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict
+from pydantic import ConfigDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.models.team import LiteLLM_TeamTable
@@ -16,6 +16,7 @@ from litellm.proxy.auth.auth_checks import delete_cache_team_object, get_team_ob
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.team_membership_repository import MemberAdded, NewMemberBudget, TeamMembershipRepository
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 
@@ -61,7 +62,7 @@ class _MemberBudgets:
         self.litellm_budgettable: Final = _MemberBudgetTable(prisma_client)
 
 
-class _TeamMetadata(BaseModel):
+class _TeamMetadata(LiteLLMBaseModel):
     model_config = ConfigDict(from_attributes=True, frozen=True)
 
     metadata: Mapping[str, object] | None = None

@@ -28,6 +28,7 @@ from litellm.proxy.mcp_server.auth_profiles import profile_secrets_digest
 from litellm.proxy.mcp_server.lens import BuiltinLensServer
 from litellm.proxy.mcp_server.policy_freshness import validated_listing
 from litellm.proxy.mcp_server.result_conversion import age_freshness, aggregate_freshness
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.mcp_server.mcp_server_manager import BuiltinToolServer
 
 if TYPE_CHECKING:
@@ -835,7 +836,7 @@ async def list_tools_page(
     )
 
 
-class _UpstreamPosition(BaseModel):
+class _UpstreamPosition(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
 
     server_id: str
@@ -846,7 +847,7 @@ class _UpstreamPosition(BaseModel):
     seen: tuple[str, ...] = ()
 
 
-class _ListingState(BaseModel):
+class _ListingState(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
 
     caller_scope: str

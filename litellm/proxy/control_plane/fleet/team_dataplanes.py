@@ -3,7 +3,7 @@ from dataclasses import dataclass, replace
 from itertools import count
 from typing import Final
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import ConfigDict, Field, TypeAdapter
 
 from litellm.proxy.control_plane.auth.jwt import master_key_principal
 from litellm.proxy.control_plane.common.fanout import Failure, parse_reply, unreachable_reason
@@ -12,6 +12,7 @@ from litellm.proxy.control_plane.dataplanes.credentials import Caller, Credentia
 from litellm.proxy.control_plane.dataplanes.registry import Dataplane
 from litellm.proxy.control_plane.fleet.kind import Inventoried
 from litellm.proxy.control_plane.store.fleet_teams import TeamMapping
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.proxy.control_plane.fleet import FleetTeamBudget
 
 _SERVICE: Final = Caller(master_key_principal(), "")
@@ -22,7 +23,7 @@ class BudgetUnreachable(Failure):
     pass
 
 
-class _DataplanePayload(BaseModel):
+class _DataplanePayload(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
 

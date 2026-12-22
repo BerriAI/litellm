@@ -137,6 +137,7 @@ from litellm.types.litellm_params import (
     params_the_prompt_hook_changed,
     prompt_management_applied,
 )
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.responses.main import *
 from litellm.types.responses.streaming_websocket import ResponsesWebSocketRequestDefaults
 from litellm.types.router import GenericLiteLLMParams
@@ -662,7 +663,7 @@ async def aresponses_api_with_mcp(
     return response
 
 
-class _DeploymentModelInfo(BaseModel):
+class _DeploymentModelInfo(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
     id: object = None
 

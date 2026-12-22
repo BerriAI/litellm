@@ -9,7 +9,7 @@ from time import monotonic
 from typing import Annotated, Final, Protocol, TypeVar
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, ValidationError
+from pydantic import ConfigDict, Field, FiniteFloat, ValidationError
 from typing_extensions import assert_never
 
 from litellm.caching.in_memory_cache import InMemoryCache
@@ -21,6 +21,7 @@ from litellm.llms.base_llm.auth.token_exchange import (
 )
 from litellm.llms.base_llm.auth.types import MalformedTokenResponse, TokenEndpointError, TokenTransportError
 from litellm.secret_managers.main import get_secret_str
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.proxy.auth.special_headers import SpecialHeaders
 
 _TIMEOUT_SECONDS: Final = 10.0
@@ -44,7 +45,7 @@ def _new_token_cache() -> _TokenCache:
 _TOKENS: Final = _new_token_cache()
 
 
-class _TokenResponse(BaseModel):
+class _TokenResponse(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     access_token: str

@@ -6,7 +6,7 @@ from enum import Enum
 from itertools import groupby
 from typing import Any, Final, Literal, cast
 
-from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, model_validator
+from pydantic import ConfigDict, JsonValue, TypeAdapter, model_validator
 
 import litellm
 from litellm._logging import verbose_logger
@@ -25,6 +25,7 @@ from litellm.llms.vertex_ai.batches.transformation import (
     native_vertex_batch_row_model,
     native_vertex_batch_row_stats,
 )
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.llms.openai import Batch, BatchInputFormat
 from litellm.types.utils import ModelInfo, Usage
 from litellm.types.workload_identity import ANTHROPIC_WIF_KWARGS_KEYS, OPENAI_WIF_KWARGS_KEYS
@@ -44,7 +45,7 @@ class BatchCostUsageResult:
     completion_cost: float = 0.0
 
 
-class RecordedBatchCost(BaseModel):
+class RecordedBatchCost(LiteLLMBaseModel):
     """The charge an unmanaged batch's cost row already holds."""
 
     model_config = ConfigDict(frozen=True)

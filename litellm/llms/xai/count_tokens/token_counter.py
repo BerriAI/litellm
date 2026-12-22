@@ -7,7 +7,7 @@ from types import MappingProxyType
 from typing import ClassVar, Final, Literal, TypeAlias
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
+from pydantic import ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
@@ -27,6 +27,7 @@ from litellm.llms.custom_httpx.http_handler import (
 )
 from litellm.llms.xai.common_utils import XAIModelInfo
 from litellm.secret_managers.main import get_secret_str
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.utils import CountContextManagement, LlmProviders, TokenCountMessagesFormat, TokenCountResponse
 
 TOKENIZER_TYPE: Final = "xai_api"
@@ -46,7 +47,7 @@ _XAI_INSTRUCTION_TOKENS: Final = _InstructionTokens(json_schema=21, json_object=
 _OFF_XAI_INSTRUCTION_TOKENS: Final = _InstructionTokens(json_schema=43, json_object=9)
 
 
-class _Strict(BaseModel):
+class _Strict(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore", hide_input_in_errors=True)
 
 

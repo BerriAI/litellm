@@ -8,10 +8,10 @@ from itertools import chain
 from typing import Final
 
 import pytest
-from pydantic import BaseModel, ConfigDict, TypeAdapter, create_model
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError, create_model
 
 from litellm.types.llms.base import LiteLLMBaseModel, StrAsGiven
-from litellm.types.llms.base_model import LiteLLMRootModel
+from litellm.types.llms.base_model import LiteLLMFrozenBaseModel, LiteLLMRootModel
 
 _PROBE: Final = """
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -239,3 +239,16 @@ def test_str_as_given_keeps_a_marked_str_and_reads_a_str_enum_as_its_value():
 
     assert TypeAdapter(StrAsGiven).validate_python(marked) is marked
     assert f"Bearer {TypeAdapter(StrAsGiven).validate_python(_KeyName.PROD)}" == "Bearer sk-prod"
+
+
+def test_deferred_frozen_model_rejects_writes_and_bad_input_from_its_first_use() -> None:
+    class DeferredFrozenProbe(LiteLLMFrozenBaseModel, frozen=True, defer_build=True):
+        value: int
+
+    assert not DeferredFrozenProbe.__pydantic_complete__
+    with pytest.raises(ValidationError):
+        _ = DeferredFrozenProbe.model_validate({"value": "not a number"})
+    probe: Final = DeferredFrozenProbe(value=1)
+    with pytest.raises(ValidationError):
+        setattr(probe, "value", 2)
+    assert probe.value == 1

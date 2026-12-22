@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 
 import httpx
 import openai
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import ConfigDict, ValidationError
 
 import litellm
 from litellm._internal_context import with_service_target
@@ -43,6 +43,7 @@ from litellm.llms.openai.common_utils import OpenAIError as LiteLLMOpenAIError
 from litellm.passthrough.utils import BasePassthroughUtils
 from litellm.proxy._types import PassThroughEndpointLoggingResultValues
 from litellm.responses.utils import ResponseAPILoggingUtils
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.llms.openai import (
     InputTokensDetails,
@@ -63,33 +64,33 @@ _WEB_SEARCH_CALL: Final = "web_search_call"
 _POLL_ERRORS: Final = (httpx.HTTPError, openai.OpenAIError, LiteLLMOpenAIError)
 
 
-class AgentSpec(BaseModel):
+class AgentSpec(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     model: str
     service_tier: str | None = None
 
 
-class _Session(BaseModel):
+class _Session(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     id: str
     agent: AgentSpec | None = None
 
 
-class _SessionEvent(BaseModel):
+class _SessionEvent(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     session: _Session
 
 
-class _ContentPart(BaseModel):
+class _ContentPart(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     text: str | None = None
 
 
-class _Message(BaseModel):
+class _Message(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     role: str | None = None
@@ -100,44 +101,44 @@ class _Message(BaseModel):
         return (part.text for part in self.content if part.text)
 
 
-class _SessionCreateBody(BaseModel):
+class _SessionCreateBody(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     input: str | tuple[object, ...] | None = None
 
 
-class _SessionCreateMessages(BaseModel):
+class _SessionCreateMessages(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     input: str | tuple[_Message, ...] = ()
 
 
-class _InputEvent(BaseModel):
+class _InputEvent(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     type: str
 
 
-class _InputMessageEvent(BaseModel):
+class _InputMessageEvent(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     type: str
     input: tuple[_Message, ...] = ()
 
 
-class _MessageEventsBody(BaseModel):
+class _MessageEventsBody(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     events: tuple[_InputMessageEvent, ...]
 
 
-class _EventsBody(BaseModel):
+class _EventsBody(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     events: tuple[_InputEvent, ...]
 
 
-class _Turn(BaseModel):
+class _Turn(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     id: str
@@ -146,7 +147,7 @@ class _Turn(BaseModel):
     usage: ResponseAPIUsage | None = None
 
 
-class _TurnsPage(BaseModel):
+class _TurnsPage(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     data: tuple[_Turn, ...]
@@ -154,14 +155,14 @@ class _TurnsPage(BaseModel):
     last_id: str | None = None
 
 
-class _Subagent(BaseModel):
+class _Subagent(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     id: str
     closed_at: int | None = None
 
 
-class _SubagentsPage(BaseModel):
+class _SubagentsPage(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     data: tuple[_Subagent, ...]
@@ -169,13 +170,13 @@ class _SubagentsPage(BaseModel):
     last_id: str | None = None
 
 
-class _Item(BaseModel):
+class _Item(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     type: str
 
 
-class _ItemsPage(BaseModel):
+class _ItemsPage(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     data: tuple[_Item, ...]
@@ -183,7 +184,7 @@ class _ItemsPage(BaseModel):
     last_id: str | None = None
 
 
-class _MessageItem(BaseModel):
+class _MessageItem(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     type: str
@@ -197,7 +198,7 @@ class _MessageItem(BaseModel):
         return (part.text for part in self.content if part.text)
 
 
-class _MessageItemsPage(BaseModel):
+class _MessageItemsPage(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     data: tuple[_MessageItem, ...]

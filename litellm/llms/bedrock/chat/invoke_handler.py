@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Final, TypeVar
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, RootModel, TypeAdapter, ValidationError
+from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
 
 import litellm
 from litellm import verbose_logger
@@ -83,6 +83,7 @@ from ..common_utils import (
 
 bedrock_tool_name_mappings: Final[InMemoryCache] = InMemoryCache(max_size_in_memory=50, default_ttl=600)
 from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig, is_nova_grounding_tool_use
+from litellm.types.llms.base_model import LiteLLMBaseModel, LiteLLMRootModel
 
 if TYPE_CHECKING:
     from botocore.eventstream import EventStreamMessage
@@ -102,32 +103,32 @@ NOVA_INVOKE_STREAM_EVENT_TYPES: Final = (
 NOVA_INVOKE_STREAM_EVENT_PAYLOAD: Final = TypeAdapter(dict[str, object])
 
 
-class _MistralInvokeChatFunction(BaseModel):
+class _MistralInvokeChatFunction(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     name: str
     arguments: str
 
 
-class _MistralInvokeChatToolCall(BaseModel):
+class _MistralInvokeChatToolCall(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     id: str
     function: _MistralInvokeChatFunction
 
 
-class _MistralInvokeChatToolCalls(RootModel[tuple[_MistralInvokeChatToolCall, ...]]):
+class _MistralInvokeChatToolCalls(LiteLLMRootModel[tuple[_MistralInvokeChatToolCall, ...]]):
     model_config = ConfigDict(frozen=True)
 
 
-class _MistralInvokeChatMessage(BaseModel):
+class _MistralInvokeChatMessage(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     content: Annotated[str | object, Field(union_mode="left_to_right")] = None
     tool_calls: Annotated[_MistralInvokeChatToolCalls | object, Field(union_mode="left_to_right")] = None
 
 
-class _MistralInvokeChatChoice(BaseModel):
+class _MistralInvokeChatChoice(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     message: _MistralInvokeChatMessage
@@ -135,7 +136,7 @@ class _MistralInvokeChatChoice(BaseModel):
     stop_reason: str | None = None
 
 
-class _MistralInvokeChatUsage(BaseModel):
+class _MistralInvokeChatUsage(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     prompt_tokens: int
@@ -143,20 +144,20 @@ class _MistralInvokeChatUsage(BaseModel):
     total_tokens: int
 
 
-class _MistralInvokeChatEvent(BaseModel):
+class _MistralInvokeChatEvent(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     choices: Annotated[tuple[_MistralInvokeChatChoice, ...], Field(min_length=1)]
     usage: Annotated[_MistralInvokeChatUsage | object, Field(union_mode="left_to_right")] = None
 
 
-class _OpenAIDeltaChoice(BaseModel):
+class _OpenAIDeltaChoice(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     delta: Mapping[str, object]
 
 
-class _OpenAIDeltaEvent(BaseModel):
+class _OpenAIDeltaEvent(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     choices: Annotated[tuple[_OpenAIDeltaChoice, ...], Field(min_length=1)]
@@ -169,7 +170,7 @@ _MISTRAL_INVOKE_EVENT: Final[TypeAdapter[_MistralInvokeChatEvent | _OpenAIDeltaE
 )
 
 
-class _InvocationTokenCounts(BaseModel):
+class _InvocationTokenCounts(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     input_tokens: int = Field(alias="inputTokenCount")

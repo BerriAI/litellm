@@ -3,7 +3,7 @@ from typing import TYPE_CHECKING, ClassVar, Final, TypeAlias
 
 import httpx
 from httpx import Headers
-from pydantic import BaseModel, ConfigDict, TypeAdapter
+from pydantic import ConfigDict, TypeAdapter
 
 import litellm
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
@@ -12,6 +12,7 @@ from litellm.llms.base_llm.text_to_speech.transformation import (
     BaseTextToSpeechConfig,
     TextToSpeechRequestData,
 )
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 from ..common_utils import GradiumException
 
@@ -26,7 +27,7 @@ else:
 _REQUEST_FIELDS: Final = TypeAdapter(dict[str, object])
 
 
-class _GradiumSpeechRequest(BaseModel):
+class _GradiumSpeechRequest(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     text: str

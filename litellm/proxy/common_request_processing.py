@@ -442,6 +442,7 @@ from litellm.proxy.litellm_pre_call_utils import (
 )
 from litellm.proxy.policy_engine.response_retrieval import attach_post_call_pipelines_to_retrieval
 from litellm.types.litellm_params import STREAM_USAGE_INJECTED_FIELD
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.utils import (
     CallTypes,
     Choices,
@@ -1329,7 +1330,7 @@ _REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(str
 _UNSEEN_DEPLOYMENT: Final = DropPolicy(drop_params=True, additional_drop_params=frozenset())
 
 
-class _DashboardBillingRequest(BaseModel):
+class _DashboardBillingRequest(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
     dashboard_fallback_model: str | None = None
 

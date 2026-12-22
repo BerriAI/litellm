@@ -7,7 +7,7 @@ Simplified handler leveraging existing LiteLLM Bedrock infrastructure.
 from typing import Any, Final
 
 import httpx
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
@@ -17,6 +17,7 @@ from litellm.llms.bedrock.base_aws_llm import AwsAuthError, run_aws_signing
 from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.llms.bedrock.count_tokens.transformation import BedrockCountTokensConfig
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, get_async_httpx_client
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 _DECODED_JSON: Final = TypeAdapter(object)
 _CANNOT_COUNT_MODEL_MESSAGE: Final = "The provided model doesn't support counting tokens."
@@ -31,7 +32,7 @@ class BedrockCountTokensRequestError(BedrockError):
         super().__init__(status_code=400, message=problem)
 
 
-class _BedrockErrorBody(BaseModel):
+class _BedrockErrorBody(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     message: str

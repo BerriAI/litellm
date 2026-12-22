@@ -6,9 +6,10 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final
 
 import httpx
-from pydantic import BaseModel, ConfigDict, TypeAdapter
+from pydantic import ConfigDict, TypeAdapter
 
 from litellm.llms.base_llm.chat.transformation import BaseConfig
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.llms.openai import AllEmbeddingInputValues, AllMessageValues
 from litellm.types.utils import Embedding, EmbeddingResponse, ModelResponse
 
@@ -118,13 +119,13 @@ def _inputs_kept(items: Sequence[object], kept_input_indexes: Sequence[int]) -> 
     return [items[i] for i in kept_input_indexes if i < len(items)]
 
 
-class _EmbeddingItems(BaseModel):
+class _EmbeddingItems(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, from_attributes=True)
 
     data: tuple[Embedding, ...]
 
 
-class _EmbeddingVector(BaseModel):
+class _EmbeddingVector(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, from_attributes=True)
 
     embedding: tuple[float, ...] | str

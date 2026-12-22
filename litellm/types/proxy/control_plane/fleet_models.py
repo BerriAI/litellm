@@ -2,8 +2,9 @@ import re
 from collections.abc import Mapping
 from typing import Annotated, Final, Literal, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+from pydantic import ConfigDict, Field, JsonValue, model_validator
 
+from litellm.types.llms.base_model import LiteLLMBaseModel, LiteLLMFrozenBaseModel
 from litellm.types.proxy.management_endpoints.management_v1 import ProblemDetail
 
 FleetModelId: TypeAlias = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$")]
@@ -50,7 +51,7 @@ def _contains_literal_credential(value: JsonValue) -> bool:
     return False
 
 
-class FleetModelConfig(BaseModel):
+class FleetModelConfig(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
     model_name: str = Field(min_length=1, max_length=256)
@@ -81,7 +82,7 @@ class FleetModelConfig(BaseModel):
         }
 
 
-class ModelTargets(BaseModel):
+class ModelTargets(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
     dataplanes: tuple[Annotated[str, Field(min_length=1)], ...] = Field(min_length=1)
@@ -102,7 +103,7 @@ class FleetModelAdoption(ModelTargets):
     fleet_model_id: FleetModelId | None = None
 
 
-class ModelAdoptionConflict(BaseModel, frozen=True):
+class ModelAdoptionConflict(LiteLLMFrozenBaseModel, frozen=True):
     dataplane_id: str
     reason: str
 
@@ -111,7 +112,7 @@ class ModelAdoptionProblem(ProblemDetail):
     conflicts: tuple[ModelAdoptionConflict, ...]
 
 
-class ManagedFleetModel(BaseModel, frozen=True):
+class ManagedFleetModel(LiteLLMFrozenBaseModel, frozen=True):
     fleet_model_id: str
     model_name: str
     revision: str
@@ -128,7 +129,7 @@ class FleetModelDetail(FleetModelSummary, frozen=True):
     desired: FleetModelConfig | None
 
 
-class ModelDataplaneStatus(BaseModel, frozen=True):
+class ModelDataplaneStatus(LiteLLMFrozenBaseModel, frozen=True):
     dataplane_id: str
     model_id: str
     desired_revision: str | None
@@ -142,13 +143,13 @@ class FleetModelStatus(ManagedFleetModel, frozen=True):
     dataplanes: tuple[ModelDataplaneStatus, ...]
 
 
-class TeamModelRenameInfo(BaseModel, frozen=True):
+class TeamModelRenameInfo(LiteLLMFrozenBaseModel, frozen=True):
     id: str | None
     db_model: bool
     member_auto_router: bool
 
 
-class ModelComparison(BaseModel, frozen=True):
+class ModelComparison(LiteLLMFrozenBaseModel, frozen=True):
     exists: bool
     name_differs: bool = False
     team_id: str | None = None
@@ -161,6 +162,6 @@ def model_public_name(model_name: str, team_id: str | None, team_public_model_na
     return (team_public_model_name or model_name) if team_id is not None else model_name
 
 
-class ModelComparisonRequest(BaseModel, frozen=True):
+class ModelComparisonRequest(LiteLLMFrozenBaseModel, frozen=True):
     desired: FleetModelConfig | None = None
     ownership_marker: str | None = None

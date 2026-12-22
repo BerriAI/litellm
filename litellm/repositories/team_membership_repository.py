@@ -2,19 +2,20 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter
+from pydantic import ConfigDict, TypeAdapter
 
 from litellm.models.team import Member
 from litellm.models.team_membership import LiteLLM_TeamMembership
 from litellm.repositories import rust_database
 from litellm.repositories.table_repositories import PrismaTableRepository
 from litellm.rust_bridge._rust import RustTeamMembershipRepository
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models  # noqa: F401  # used by quoted base-class subscripts
 
 
-class NewMemberBudget(BaseModel):
+class NewMemberBudget(LiteLLMBaseModel):
     """A budget of the member's own, inserted in the member add's transaction. It holds the columns a budget
     created for a new team member can set, and refuses any other."""
 

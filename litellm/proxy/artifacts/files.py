@@ -10,17 +10,18 @@ from pathlib import PurePosixPath
 from typing import Final
 from urllib.parse import unquote
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field, model_validator
 
 from litellm.proxy.artifacts.service import MAX_ARTIFACT_BYTES, Refused
 from litellm.proxy.common_utils.static_asset_utils import detect_local_image_media_type
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 MAX_FILES: Final = 32
 _IMAGE_TYPES: Final = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
 TOO_LARGE: Final = Refused("The page with embedded images must fit in 3 MiB.")
 
 
-class FileSpec(BaseModel):
+class FileSpec(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     name: str = Field(min_length=1, max_length=256, pattern=r"^[^/\\?#:\x00-\x1f]+(/[^/\\?#:\x00-\x1f]+)*$")
@@ -40,7 +41,7 @@ class FileSpec(BaseModel):
         return self
 
 
-class Manifest(BaseModel):
+class Manifest(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
 
     files: tuple[FileSpec, ...] = Field(min_length=1, max_length=MAX_FILES)

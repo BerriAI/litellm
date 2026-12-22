@@ -1,7 +1,9 @@
 import json
 from dataclasses import dataclass
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import ConfigDict, field_validator
+
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,7 +24,7 @@ class PolicySubject:
         )
 
 
-class ReachableObjects(BaseModel):
+class ReachableObjects(LiteLLMBaseModel):
     """Every cached auth object the subject can read, including ids whose rows no longer exist."""
 
     model_config = ConfigDict(frozen=True)
@@ -35,7 +37,7 @@ class ReachableObjects(BaseModel):
     access_group_ids: tuple[str, ...] = ()
 
 
-class PolicyFingerprint(BaseModel):
+class PolicyFingerprint(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     digest: str

@@ -4,7 +4,7 @@ from functools import partial
 from typing import Final
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
 
 from litellm.constants import IMAGE_CALL_TYPES
 from litellm.exceptions import (
@@ -13,6 +13,7 @@ from litellm.exceptions import (
     error_response_without_credentials,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, map_finish_reason
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.utils import ImageResponse, Usage
 
 _REASONS_WITHOUT_A_POLICY_VERDICT: Final = frozenset({"NO_IMAGE", "IMAGE_OTHER", "OTHER", "LANGUAGE"})
@@ -94,21 +95,21 @@ def tokens_of_image_answers_billed_on_failure(kwargs: object) -> int:
     return sum(usage.total_tokens for usage, _ in carried)
 
 
-class _Candidate(BaseModel):
+class _Candidate(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     finish_reason: str | None = Field(default=None, alias="finishReason")
     finish_message: str | None = Field(default=None, alias="finishMessage")
 
 
-class _PromptFeedback(BaseModel):
+class _PromptFeedback(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     block_reason: str | None = Field(default=None, alias="blockReason")
     block_reason_message: str | None = Field(default=None, alias="blockReasonMessage")
 
 
-class _GenerateContentResult(BaseModel):
+class _GenerateContentResult(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     candidates: tuple[_Candidate, ...] | None = None

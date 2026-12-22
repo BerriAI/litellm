@@ -7,9 +7,10 @@ Handles the context caching for Gemini API.
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, ClassVar, Final, Literal
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import ConfigDict, ValidationError
 
 from litellm.cost.shared.web_search_requests import google_maps_grounding_requests
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 if TYPE_CHECKING:
     from litellm.types.utils import ModelInfo, Usage
@@ -68,13 +69,13 @@ def _generated_songs(response: object | None) -> int:
     return 0
 
 
-class _InteractionBlock(BaseModel):
+class _InteractionBlock(LiteLLMBaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, extra="ignore")
 
     type: str | None = None
 
 
-class _InteractionOutputStep(BaseModel):
+class _InteractionOutputStep(LiteLLMBaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, extra="ignore")
 
     type: Literal["model_output"]

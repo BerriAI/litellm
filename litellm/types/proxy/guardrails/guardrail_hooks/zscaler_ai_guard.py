@@ -1,7 +1,6 @@
 from typing import Final, Protocol
 
 from pydantic import (
-    BaseModel,
     ConfigDict,
     Field,
     TypeAdapter,
@@ -15,6 +14,7 @@ from pydantic import (
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.types.guardrails import GuardrailParamUITypes
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 from .base import GuardrailConfigModel
 
@@ -25,7 +25,7 @@ class _ValidationContext(Protocol):
     def get(self, key: str, /) -> object: ...
 
 
-class ZscalerAIGuardStreamingParams(BaseModel):
+class ZscalerAIGuardStreamingParams(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     streaming_buffer_until_moderated: bool | None = Field(

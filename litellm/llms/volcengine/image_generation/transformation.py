@@ -3,7 +3,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final, cast  # noqa: TID251  # Ark-native params are absent from the OpenAI literal
 
 import httpx
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import override
 
 import litellm
@@ -17,6 +17,7 @@ from litellm.llms.base_llm.image_generation.transformation import (
 )
 from litellm.llms.volcengine.common_utils import VolcEngineError
 from litellm.secret_managers.main import get_secret_str
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.llms.openai import (
     AllMessageValues,
     OpenAIImageGenerationOptionalParams,
@@ -68,7 +69,7 @@ _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_i
 _JSON_VALUE: Final = TypeAdapter(object)
 
 
-class _ArkImage(BaseModel):
+class _ArkImage(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="allow")
 
     url: str | None = None
@@ -84,7 +85,7 @@ class _ArkImage(BaseModel):
     error: Mapping[str, object] | None = None
 
 
-class _ArkUsage(BaseModel):
+class _ArkUsage(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     generated_images: int | None = None
@@ -93,14 +94,14 @@ class _ArkUsage(BaseModel):
     total_tokens: int | None = None
 
 
-class _ArkError(BaseModel):
+class _ArkError(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     code: str | None = None
     message: str | None = None
 
 
-class _ArkImageResponse(BaseModel):
+class _ArkImageResponse(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
     created: int | None = None

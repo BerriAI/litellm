@@ -5,7 +5,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, TypeVar
 
-from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
+from pydantic import ConfigDict, StrictBool, ValidationError
 
 from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS, PROXY_DB_LOOKUP_DEADLINE_SECONDS
 from litellm.integrations.lens.collection import (
@@ -18,6 +18,7 @@ from litellm.integrations.lens.collection import (
     saved_collection,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 if TYPE_CHECKING:
@@ -38,13 +39,13 @@ class LensLoggingPolicy:
     message_content: bool | None = None
 
 
-class LensLoggingSettings(BaseModel):
+class LensLoggingSettings(LiteLLMBaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
     lens_enabled: StrictBool | None = None
 
 
-class _AuthMetadata(BaseModel):
+class _AuthMetadata(LiteLLMBaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True, from_attributes=True)
 
     metadata: Mapping[str, object] | None = None

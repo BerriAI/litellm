@@ -2,8 +2,9 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Annotated, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, model_validator
+from pydantic import ConfigDict, Field, JsonValue, StringConstraints, model_validator
 
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.proxy.management_endpoints.apps import AppBudgetSelection, AppResourceType
 from litellm.types.proxy.management_endpoints.customer_hierarchy import Budget, CustomerBudgetUsage
 
@@ -14,7 +15,7 @@ class AppGroupBudgetPut(AppBudgetSelection):
     pass
 
 
-class AppGroupApp(BaseModel):
+class AppGroupApp(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     resource_type: AppResourceType
@@ -51,7 +52,7 @@ class AppGroupCreate(AppGroupSettings):
     name: GroupName
 
 
-class AppGroup(BaseModel):
+class AppGroup(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, from_attributes=True)
 
     app_group_id: str
@@ -68,7 +69,7 @@ class AppGroup(BaseModel):
     updated_by: str
 
 
-class AppGroupOrganization(BaseModel):
+class AppGroupOrganization(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, from_attributes=True)
 
     app_group_id: str

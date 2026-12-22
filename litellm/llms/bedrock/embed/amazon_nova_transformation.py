@@ -17,11 +17,12 @@ from collections.abc import Mapping, Sequence
 from itertools import zip_longest
 from typing import Final
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
 
 import litellm
 from litellm.exceptions import ModelNotMappedError
 from litellm.litellm_core_utils.audio_utils.utils import calculate_request_duration
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.utils import (
     Embedding,
     EmbeddingResponse,
@@ -48,19 +49,19 @@ def _estimated_input_tokens(response: Mapping[str, object]) -> int:
 _EMBEDDING_PARAMS: Final = TypeAdapter(dict[str, object])
 
 
-class _InlineSource(BaseModel):
+class _InlineSource(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     encoded: str = Field(alias="bytes")
 
 
-class _InlineMedia(BaseModel):
+class _InlineMedia(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     source: _InlineSource
 
 
-class _ClipPrices(BaseModel):
+class _ClipPrices(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
     input_cost_per_token: float = 0.0
     input_cost_per_audio_per_second: float = 0.0

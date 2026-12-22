@@ -302,7 +302,7 @@ def responses_ws_cost_by_service_tier(
     return sum(price_tier_part(part) for part in tier_parts)
 
 
-class _LiveResponsePayload(BaseModel):
+class _LiveResponsePayload(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     id: str | None = None
@@ -310,14 +310,14 @@ class _LiveResponsePayload(BaseModel):
     usage: Mapping[str, object] | None = None
 
 
-class _LiveResponseEvent(BaseModel):
+class _LiveResponseEvent(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     type: str = ""
     response: _LiveResponsePayload | None = None
 
 
-class _LiveResponseEnvelope(BaseModel):
+class _LiveResponseEnvelope(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     type: str = ""

@@ -7,9 +7,10 @@ from types import MappingProxyType
 from typing import Final, Protocol, TypeAlias, runtime_checkable
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, StrictStr, TypeAdapter
+from pydantic import ConfigDict, StrictStr, TypeAdapter
 
 from litellm.secret_managers.main import get_secret_str
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.proxy.ldap_sync import LDAPSyncSettings
 
 _ITEMS: Final = TypeAdapter(Iterable[object])
@@ -34,7 +35,7 @@ class DirectoryError:
 DirectoryResult: TypeAlias = tuple[DirectoryGroup | DirectoryError, ...] | DirectoryError
 
 
-class _Entry(BaseModel):
+class _Entry(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     type: str

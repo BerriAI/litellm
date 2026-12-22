@@ -1296,6 +1296,7 @@ from fastapi.security.api_key import APIKeyHeader
 
 from litellm.proxy.scalar_reference import mount_api_references
 from litellm.proxy.ui_static import mount_admin_ui
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 # import enterprise folder
 enterprise_router = APIRouter()
@@ -3217,7 +3218,7 @@ native_background_mode: list[str] = []  # Models that should use native provider
 polling_cache_ttl: int = 3600  # Default 1 hour TTL for polling cache
 
 
-class _ResponseBackgroundSettings(BaseModel):
+class _ResponseBackgroundSettings(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     polling_via_cache: Literal["all"] | tuple[str, ...] | bool = False

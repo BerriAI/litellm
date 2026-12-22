@@ -1,12 +1,14 @@
 from typing import Annotated, Final, Literal, TypeAlias
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, StringConstraints, model_validator
+from pydantic import AwareDatetime, ConfigDict, StringConstraints, model_validator
+
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 Identifier: TypeAlias = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)]
 DEFAULT_CHAT_TITLE: Final = "New chat"
 
 
-class Record(BaseModel):
+class Record(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
 

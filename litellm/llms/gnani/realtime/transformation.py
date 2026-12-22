@@ -4,7 +4,7 @@ from types import TracebackType
 from typing import Final, Literal
 from urllib.parse import urlsplit, urlunsplit
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import ConfigDict
 from typing_extensions import NotRequired, ReadOnly
 
 from litellm import verbose_logger
@@ -28,6 +28,7 @@ from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig, Re
 from litellm.llms.gnani.common_utils import normalize_language
 from litellm.llms.gnani.realtime.audio import WIRE_RATE, GnaniAudioStream
 from litellm.secret_managers.main import get_secret_str
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.llms.openai import (
     OpenAIRealtimeErrorEvent,
     OpenAIRealtimeEvents,
@@ -48,13 +49,13 @@ _DEFAULT_LANGUAGE: Final = "indic-auto"
 _SERVER_VAD: Final = (None, "server_vad")
 
 
-class _ActiveSettings(BaseModel):
+class _ActiveSettings(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
     language_code: str | None = None
     sample_rate: int | None = None
 
 
-class _ProviderEvent(BaseModel):
+class _ProviderEvent(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
     type: str
     message: str | None = None

@@ -4,12 +4,13 @@ from functools import partial
 from typing import TYPE_CHECKING, Final, TypeVar
 
 import httpx
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 
 from litellm import verbose_logger
 from litellm.litellm_core_utils.core_helpers import independent_snapshot
 from litellm.litellm_core_utils.secret_redaction import redact_string
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.llms.vertex_ai import RequestBody
 from litellm.types.utils import StandardLoggingRecoveredProviderError
@@ -24,14 +25,14 @@ Built = TypeVar("Built")
 Sent = TypeVar("Sent")
 
 
-class _RecoveredErrorDetail(BaseModel):
+class _RecoveredErrorDetail(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
     status: str | None = None
     type: str | None = None
     message: str | None = None
 
 
-class _RecoveredErrorPayload(BaseModel):
+class _RecoveredErrorPayload(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
     error: _RecoveredErrorDetail | None = None
     status: str | None = None

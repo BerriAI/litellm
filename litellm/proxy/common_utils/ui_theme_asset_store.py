@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Final, Protocol, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import ConfigDict, ValidationError
 
 import litellm
 from litellm.caching.in_memory_cache import InMemoryCache
@@ -22,6 +22,7 @@ from litellm.constants import (
     UI_THEME_ASSET_S3_PREFIX,
 )
 from litellm.proxy.common_utils.static_asset_utils import LOCAL_IMAGE_HEADER_BYTES, detect_local_image_media_type
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 _REFERENCE: Final = re.compile(rf"{re.escape(UI_THEME_ASSET_REFERENCE_SCHEME)}://([0-9a-f]{{64}})")
 
@@ -80,7 +81,7 @@ class S3LoggingBucket:
         return f"{s3_path.rstrip('/')}/{key}" if s3_path else key
 
 
-class _StoredThemeAsset(BaseModel):
+class _StoredThemeAsset(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     content_base64: str

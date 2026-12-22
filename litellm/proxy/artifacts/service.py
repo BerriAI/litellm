@@ -15,7 +15,6 @@ from itertools import groupby
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
 
 from pydantic import (
-    BaseModel,
     ConfigDict,
     Field,
     StringConstraints,
@@ -40,6 +39,7 @@ from litellm.proxy.list_api.common import escape_like
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import ArtifactCommentRepository, ArtifactRepository
 from litellm.repositories.user_repository import UserRepository
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -66,13 +66,13 @@ ArtifactBrowseScope: TypeAlias = Literal["accessible", "library", "shared", "exp
 ArtifactListScope: TypeAlias = ArtifactBrowseScope | Literal["others"]
 
 
-class DirectShare(BaseModel):
+class DirectShare(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     kind: Literal["direct"]
 
 
-class TeamShare(BaseModel):
+class TeamShare(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     kind: Literal["team"]
@@ -91,7 +91,7 @@ class ArtifactVisibility(str, Enum):
     PUBLIC = "public"
 
 
-class ArtifactSettings(BaseModel):
+class ArtifactSettings(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     viewer_domains: ArtifactDomains = ArtifactDomains()
@@ -128,7 +128,7 @@ MANAGE_REQUIRES_ADMIN: Final = Refused("Only a proxy admin can manage all artifa
 ArtifactFormat: TypeAlias = Literal["html", "markdown"]
 
 
-class ArtifactSource(BaseModel):
+class ArtifactSource(LiteLLMBaseModel):
     """What was published, as written. ``format`` names the viewer that renders it."""
 
     model_config = ConfigDict(frozen=True)
@@ -158,7 +158,7 @@ class PublishRequest(ArtifactSource):
         return content
 
 
-class ArtifactSharingUpdate(BaseModel):
+class ArtifactSharingUpdate(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
 
     expected_updated_at: datetime | None = None
@@ -167,14 +167,14 @@ class ArtifactSharingUpdate(BaseModel):
     share_with: tuple[_UserId, ...] | None = Field(default=None, max_length=MAX_SHARE_RECIPIENTS)
 
 
-class ArtifactRecipient(BaseModel):
+class ArtifactRecipient(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     user_id: str
     user_email: str | None
 
 
-class Artifact(BaseModel):
+class Artifact(LiteLLMBaseModel):
     """``team_id``, ``shared_with``, ``max_audience`` and ``organization_id`` are filled only for someone who may
     change the sharing. ``max_audience`` is the widest audience an admin's limit allows this artifact, and None
     where no admin set one. ``organization_id`` is the organization an ``org`` share would reach."""
@@ -204,7 +204,7 @@ class OpenedArtifact(Artifact):
     allow_sharing_with_everyone: bool = False
 
 
-class ArtifactPage(BaseModel):
+class ArtifactPage(LiteLLMBaseModel):
     """``next_offset`` advances through the rows visible at selection time and is None after the last page."""
 
     model_config = ConfigDict(frozen=True)
@@ -816,7 +816,7 @@ class _Updated:
     replaced_storage_url: str | None
 
 
-class _LockedArtifact(BaseModel):
+class _LockedArtifact(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     updated_at: datetime
@@ -1199,7 +1199,7 @@ ORDER BY comment_id FOR UPDATE
 """
 
 
-class CommentAnchor(BaseModel):
+class CommentAnchor(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     content_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
@@ -1214,7 +1214,7 @@ class CommentAnchor(BaseModel):
         return self
 
 
-class ArtifactMessage(BaseModel):
+class ArtifactMessage(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     message_id: str
@@ -1224,7 +1224,7 @@ class ArtifactMessage(BaseModel):
     can_delete: bool
 
 
-class ArtifactThread(BaseModel):
+class ArtifactThread(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     thread_id: str
@@ -1233,7 +1233,7 @@ class ArtifactThread(BaseModel):
     messages: tuple[ArtifactMessage, ...]
 
 
-class ArtifactThreads(BaseModel):
+class ArtifactThreads(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     threads: tuple[ArtifactThread, ...]
@@ -1467,7 +1467,7 @@ async def update_sharing(
     return saved if isinstance(saved, Refused) else _as_artifact(saved.row, viewer, sharing)
 
 
-class EffectiveLimit(BaseModel):
+class EffectiveLimit(LiteLLMBaseModel):
     """The widest audience a page may be shared with and the level whose limit decided it, None where no admin
     set one. ``limits`` are the ones set for the page, most specific first, of which the first applies."""
 

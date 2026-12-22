@@ -1,16 +1,17 @@
 from typing import Final
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import ConfigDict
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from litellm.proxy.control_plane.store.fleet import FleetTable
 from litellm.proxy.control_plane.store.schema import fleet_team_dataplanes as mappings
 from litellm.proxy.control_plane.store.schema import fleet_teams as teams
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.proxy.control_plane.fleet import FleetTeamBudget, ManagedFleetTeam
 
 
-class TeamMapping(BaseModel):
+class TeamMapping(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     dataplane_id: str

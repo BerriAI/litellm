@@ -22,7 +22,6 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Annotated, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
@@ -41,6 +40,7 @@ from litellm.proxy.memory import scoped
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import MemoryRepository
 from litellm.repositories.team_repository import TeamRepository
+from litellm.types.llms.base_model import LiteLLMFrozenBaseModel
 from litellm.types.memory_management import (
     LiteLLM_MemoryRow,
     MemoryCreateRequest,
@@ -58,7 +58,7 @@ router: Final = APIRouter()
 settings_router: Final = APIRouter()
 
 
-class MemorySettings(BaseModel, frozen=True):
+class MemorySettings(LiteLLMFrozenBaseModel, frozen=True):
     enabled: bool
     embedding_model: str | None
     s3_vector_index: str | None

@@ -1,13 +1,14 @@
 from collections.abc import Mapping
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, StrictBool
+from pydantic import ConfigDict, StrictBool
 
 from litellm.cost.price_fields import Price
 from litellm.cost.provider_config.base import BaseProviderCostMapConfig
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 
-class BedrockTokenCountModel(BaseModel):
+class BedrockTokenCountModel(LiteLLMBaseModel):
     """The model whose provider token counter counts tokens for a Bedrock row."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")

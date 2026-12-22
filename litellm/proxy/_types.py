@@ -2658,7 +2658,7 @@ def _known_spend_logs_metadata_field(name: str) -> str:
 SpendLogsMetadataFieldName: TypeAlias = Annotated[str, AfterValidator(_known_spend_logs_metadata_field)]
 
 
-class SpendLogsMetadataFields(BaseModel):
+class SpendLogsMetadataFields(LiteLLMBaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     include: tuple[SpendLogsMetadataFieldName, ...] | None = None
@@ -2691,7 +2691,7 @@ CLI_SSO_DEFAULT_TEAM_ID: Final = "default_team_id"
 CLI_SSO_AUTO_ENROLL: Final = "auto_enroll"
 
 
-class ClaudeCodeGatewaySettings(BaseModel):
+class ClaudeCodeGatewaySettings(LiteLLMBaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     default_team_id: Annotated[str, Field(pattern=r"\S")] | None = None

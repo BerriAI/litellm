@@ -432,7 +432,7 @@ class _ObjectPermissionRow(Protocol):
     def object_permission_id(self) -> str | None: ...
 
 
-class _MetadataOf(BaseModel):
+class _MetadataOf(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, from_attributes=True)
 
     metadata: object = None

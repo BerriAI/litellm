@@ -12,7 +12,7 @@ from typing import (
 )
 
 import httpx
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import ConfigDict, ValidationError
 from starlette.exceptions import HTTPException
 
 from litellm.integrations.lens.proxy.adapter import Connection, Identity
@@ -21,6 +21,7 @@ from litellm.proxy._types import GenerateKeyRequest, LitellmUserRoles, ProxyExce
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.db.db_span import db_span
 from litellm.repositories.prisma_protocols import TableActions
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 if TYPE_CHECKING:
     from prisma import Prisma
@@ -39,7 +40,7 @@ MODEL_ROUTES: Final = (
 )
 
 
-class GatewayStatus(BaseModel):
+class GatewayStatus(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
     configured: bool
     connected: bool
@@ -52,7 +53,7 @@ class GatewayStatus(BaseModel):
     last_refreshed: str | None = None
 
 
-class GatewaySetupRequest(BaseModel):
+class GatewaySetupRequest(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
 
@@ -74,7 +75,7 @@ class _ModelKeyState(Enum):
     MISSING = "missing"
 
 
-class _ModelKeyStateRow(BaseModel):
+class _ModelKeyStateRow(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
     state: _ModelKeyState
 

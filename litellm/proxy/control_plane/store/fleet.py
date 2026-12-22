@@ -9,6 +9,7 @@ from sqlalchemy import Column, ColumnElement, RowMapping, Select, Table, Text, e
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from litellm.proxy.control_plane.store.postgres import PostgresTransaction
+from litellm.types.llms.base_model import LiteLLMFrozenBaseModel
 
 
 class Target(Protocol):
@@ -45,7 +46,7 @@ class Mapped(Target, Protocol):
     def updated_by(self) -> str: ...
 
 
-class TargetKey(BaseModel, frozen=True):
+class TargetKey(LiteLLMFrozenBaseModel, frozen=True):
     fleet_id: str
     dataplane_id: str
 

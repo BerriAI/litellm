@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter
+from pydantic import ConfigDict, Field, StringConstraints, TypeAdapter
 
 import litellm
 from litellm._uuid import uuid
@@ -14,6 +14,7 @@ from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.common_utils.semantic_text_index import Embedder, router_embedder
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.memory.search import embed, pg_vector, s3, space_tag
+from litellm.types.llms.base_model import LiteLLMFrozenBaseModel
 from litellm.types.memory_management import LiteLLM_MemoryRow, MemoryDeleteResponse
 
 if TYPE_CHECKING:
@@ -23,7 +24,7 @@ if TYPE_CHECKING:
 Scope: TypeAlias = Literal["personal", "team", "org", "agent"]
 
 
-class EditMemory(BaseModel, frozen=True, extra="forbid"):
+class EditMemory(LiteLLMFrozenBaseModel, frozen=True, extra="forbid"):
     content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
 
 
@@ -32,7 +33,7 @@ class SaveMemory(EditMemory, frozen=True):
     scope_id: str | None = Field(None, min_length=1, max_length=256)
 
 
-class SearchMemory(BaseModel, frozen=True, extra="forbid"):
+class SearchMemory(LiteLLMFrozenBaseModel, frozen=True, extra="forbid"):
     query: str = Field("", max_length=300)
     scope: Scope | None = None
     scope_id: str | None = Field(None, min_length=1, max_length=256)
@@ -40,7 +41,7 @@ class SearchMemory(BaseModel, frozen=True, extra="forbid"):
     page_size: int = Field(20, ge=1, le=500)
 
 
-class MemorySpace(BaseModel, frozen=True):
+class MemorySpace(LiteLLMFrozenBaseModel, frozen=True):
     scope: Scope
     scope_id: str
     name: str
@@ -53,7 +54,7 @@ class MemoryFact(LiteLLM_MemoryRow):
     can_edit: bool
 
 
-class MemorySearchResponse(BaseModel, frozen=True):
+class MemorySearchResponse(LiteLLMFrozenBaseModel, frozen=True):
     memories: tuple[MemoryFact, ...]
     total: int
     spaces: tuple[MemorySpace, ...]

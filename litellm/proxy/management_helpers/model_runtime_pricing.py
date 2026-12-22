@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter
+from pydantic import ConfigDict, TypeAdapter
 
 import litellm
 from litellm.cost.shared.batch_rates import DerivedRate, derived_batch_rates, own_batch_rates
@@ -21,6 +21,7 @@ from litellm.cost.shared.response_costs import provider_stated_cost_is_overridde
 from litellm.litellm_core_utils.litellm_logging import router_pricing_provider, use_custom_pricing_for_model
 from litellm.litellm_core_utils.ptu_pricing import declares_ptu, is_ptu_cost_attribution_enabled, ptu_terms
 from litellm.router_rust.surface.registry import cost_map_backend_model
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.utils import DEPLOYMENT_SCOPED_PRICING_FIELDS, CallTypes, is_server_derived_pricing_key
 from litellm.utils import get_base_model_from_metadata, get_model_info
 
@@ -35,7 +36,7 @@ RUNTIME_PRICING_KEY: Final = "runtime_pricing"
 _STR_MAPPING: Final = TypeAdapter(Mapping[str, object])
 
 
-class RuntimePrice(BaseModel):
+class RuntimePrice(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, protected_namespaces=())
 
     field: str
@@ -43,7 +44,7 @@ class RuntimePrice(BaseModel):
     source: PriceSource
 
 
-class RuntimePtu(BaseModel):
+class RuntimePtu(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, protected_namespaces=())
 
     ptu_count: float | str | None
@@ -53,7 +54,7 @@ class RuntimePtu(BaseModel):
     bills_flat_cost: bool
 
 
-class RuntimePricing(BaseModel):
+class RuntimePricing(LiteLLMBaseModel):
     """
     - billed_from: "deployment" when the deployment sets a price (the row registered under its id
       bills), "cost_map" when a cost map row bills, "unpriced" when nothing prices it

@@ -1,16 +1,16 @@
 from typing import Final
 
-from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from litellm.proxy.control_plane.store.fleet import FleetTable
 from litellm.proxy.control_plane.store.schema import fleet_key_dataplanes as targets
 from litellm.proxy.control_plane.store.schema import fleet_keys as keys
+from litellm.types.llms.base_model import LiteLLMFrozenBaseModel
 from litellm.types.proxy.control_plane.fleet_keys import FleetKeyLimits
 
 
-class KeyTarget(BaseModel, frozen=True):
+class KeyTarget(LiteLLMFrozenBaseModel, frozen=True):
     dataplane_id: str
     dataplane_url: str
     key_id: str

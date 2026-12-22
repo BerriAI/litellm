@@ -7,12 +7,13 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, Literal, Protocol, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, TypeAdapter
+from pydantic import ConfigDict, Field, StrictBool, TypeAdapter
 
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import PROXY_DB_LOOKUP_DEADLINE_SECONDS
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.utils import PROMPT_QUOTING_ROUTING_DECISION_FIELDS
 
 CONFIG_NAME: Final = "lens_gateway_collection"
@@ -30,7 +31,7 @@ class Writer(Protocol):
     async def query_raw(self, query: str, *args: object) -> object: ...
 
 
-class CollectionSettings(BaseModel):
+class CollectionSettings(LiteLLMBaseModel):
     """What an administrator saved for the whole gateway. Rules cover users and organizations, keyed "<scope>:<id>".
     A key or team carries its own switch."""
 

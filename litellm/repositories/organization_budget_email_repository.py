@@ -5,10 +5,11 @@ from datetime import datetime
 from itertools import chain
 from typing import Final, Protocol
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter
+from pydantic import ConfigDict, TypeAdapter
 from typing_extensions import LiteralString
 
 from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 
 class BudgetEmailTransaction(Protocol):
@@ -16,7 +17,7 @@ class BudgetEmailTransaction(Protocol):
     async def execute_raw(self, query: LiteralString, *args: object) -> int: ...
 
 
-class ChargedOrganization(BaseModel):
+class ChargedOrganization(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
     organization_id: str
     budget_reset_at: datetime | None
@@ -25,7 +26,7 @@ class ChargedOrganization(BaseModel):
     recipients: object
 
 
-class BudgetCrossing(BaseModel):
+class BudgetCrossing(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
     organization_id: str
     period: str

@@ -4,7 +4,6 @@ from typing import Final, Literal, TypeAlias
 
 from mcp.types import RequestParams
 from pydantic import (
-    BaseModel,
     ConfigDict,
     Field,
     JsonValue,
@@ -14,6 +13,8 @@ from pydantic import (
     model_serializer,
 )
 from pydantic.alias_generators import to_camel
+
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 EVENTS_EXTENSION: Final = "io.modelcontextprotocol/events"
 EVENTS_PROTOCOL_VERSION: Final = "2026-07-28"
@@ -42,7 +43,7 @@ CallbackFailure: TypeAlias = Literal[
 ]
 
 
-class _Wire(BaseModel):
+class _Wire(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, alias_generator=to_camel, populate_by_name=True, extra="ignore")
 
 

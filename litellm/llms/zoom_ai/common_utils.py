@@ -4,10 +4,11 @@ from types import MappingProxyType
 from typing import Final
 
 from httpx import Headers
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import ConfigDict, ValidationError
 
 from litellm.litellm_core_utils.audio_utils.utils import BARE_ISO_639_1_TO_BCP47
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 ZOOM_AI_TRACKING_ID_PREFIX: Final = "zoom_ai_community_litellm_"
 
@@ -45,7 +46,7 @@ ZOOM_AI_DEFAULT_LOCALES: Final = MappingProxyType(
 )
 
 
-class _ZoomAIErrorBody(BaseModel):
+class _ZoomAIErrorBody(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
     message: str

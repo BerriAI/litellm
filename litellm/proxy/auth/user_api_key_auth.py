@@ -22,7 +22,7 @@ import anyio
 import fastapi
 from fastapi import HTTPException, Request, WebSocket, status
 from fastapi.security.api_key import APIKeyHeader
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 from starlette.datastructures import Headers
 from starlette.exceptions import WebSocketException
 from starlette.requests import ClientDisconnect, HTTPConnection
@@ -245,6 +245,7 @@ from litellm.router_api import (
     request_fallback_chain,
 )
 from litellm.rust_bridge._rust import RustAuth, RustDenial, RustIdentity, RustPlan
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 from litellm.types.semantic_cache import semantic_cache_params
 from litellm.types.services import ServiceTypes
@@ -548,7 +549,7 @@ def _rewrite_model_keeping_client_name(
     rewrite_request_model(request_data, request, target)
 
 
-class _SettingsByModel(BaseModel):
+class _SettingsByModel(LiteLLMBaseModel):
     model_config = ConfigDict(from_attributes=True, frozen=True)
 
     models: object = None
