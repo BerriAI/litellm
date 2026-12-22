@@ -66,7 +66,6 @@ from litellm.litellm_core_utils.batch_utils import (
     job_to_charge_once,
 )
 from litellm.litellm_core_utils.core_helpers import (
-    as_str_mapping,
     finite_cost,
     float_of,
     get_litellm_metadata_from_kwargs,
@@ -409,36 +408,22 @@ def _provider_call_started_at(request_kwargs: Mapping[str, object]) -> float | N
     return started.timestamp() if isinstance(started, datetime) else None
 
 
-_ROUTED_REQUEST_SENT_AT: Final[ContextVar[float | None]] = ContextVar(
-    "litellm_prometheus_routed_request_sent_at", default=None
+_LOGGED_REQUEST_SENT_AT: Final[ContextVar[float | None]] = ContextVar(
+    "litellm_prometheus_logged_request_sent_at", default=None
 )
 
 
-def _picked_from_a_model_group(request_kwargs: Mapping[str, object]) -> bool:
-    """
-    Whether the router picked the deployment from a model group. Its retry walk stamps each attempt with the size of
-    the model group it routes in: 0 for a request naming a deployment by its id, which the router serves while the
-    deployment cools down. A call that reaches a deployment without the router carries no size.
-    """
-    litellm_params: Final = as_str_mapping(request_kwargs.get("litellm_params")) or {}
-    buckets: Final = (as_str_mapping(litellm_params.get(field)) for field in ("metadata", "litellm_metadata"))
-    sizes: Final = tuple(
-        bucket["model_group_size"] for bucket in buckets if bucket is not None and "model_group_size" in bucket
-    )
-    return sizes != () and all(type(size) is int and size > 0 for size in sizes)
-
-
 @contextmanager
-def _logging_request(request_kwargs: Mapping[str, object], started_at: float | None) -> Generator[None]:
+def _logging_request(sent_at: float | None) -> Generator[None]:
     """
     Hands the deployment state setters, while the block runs, when the provider call of the request being logged
-    started, if the router picked its deployment from a model group.
+    started.
     """
-    token: Final = _ROUTED_REQUEST_SENT_AT.set(started_at if _picked_from_a_model_group(request_kwargs) else None)
+    token: Final = _LOGGED_REQUEST_SENT_AT.set(sent_at)
     try:
         yield
     finally:
-        _ROUTED_REQUEST_SENT_AT.reset(token)
+        _LOGGED_REQUEST_SENT_AT.reset(token)
 
 
 def _gauge_reading_or_none(value: object) -> float | None:
@@ -4017,7 +4002,7 @@ class PrometheusLogger(CustomLogger):
             """
             # Only mark a deployment outage when one was actually picked.
             if deployment_selected:
-                with _logging_request(request_kwargs, _provider_call_started_at(request_kwargs)):
+                with _logging_request(_provider_call_started_at(request_kwargs)):
                     self._set_deployment_state_after_failure(
                         refused_prompt=refused_prompt,
                         litellm_model_name=litellm_model_name or "",
@@ -4234,8 +4219,9 @@ class PrometheusLogger(CustomLogger):
             remaining_requests: Final = _gauge_reading_or_none(additional_headers.get("x_ratelimit_remaining_requests"))
             remaining_tokens: Final = _gauge_reading_or_none(additional_headers.get("x_ratelimit_remaining_tokens"))
 
-            logged_request: Final = _REQUEST_METADATA_ADAPTER.validate_python(request_kwargs)
-            llm_call_started_at: Final = logged_request.get("api_call_start_time")
+            llm_call_started_at: Final = _REQUEST_METADATA_ADAPTER.validate_python(request_kwargs).get(
+                "api_call_start_time"
+            )
             llm_call_started_at_seconds: Final = (
                 llm_call_started_at.timestamp() if isinstance(llm_call_started_at, datetime) else None
             )
@@ -4296,7 +4282,7 @@ class PrometheusLogger(CustomLogger):
             log these labels
             ["litellm_model_name", "requested_model", model_id", "api_base", "api_provider"]
             """
-            with _logging_request(logged_request, llm_call_started_at_seconds):
+            with _logging_request(llm_call_started_at_seconds):
                 self.set_deployment_healthy(
                     litellm_model_name=litellm_model_name or "",
                     model_id=model_id or "",
@@ -4754,7 +4740,7 @@ class PrometheusLogger(CustomLogger):
         api_provider: object,
     ):
         self._deployment_state_tracker.healthy(
-            DeploymentStateSeries(litellm_model_name, model_id, api_base, api_provider), _ROUTED_REQUEST_SENT_AT.get()
+            DeploymentStateSeries(litellm_model_name, model_id, api_base, api_provider), _LOGGED_REQUEST_SENT_AT.get()
         )
 
     def _set_deployment_state_after_failure(
@@ -4779,7 +4765,7 @@ class PrometheusLogger(CustomLogger):
         api_provider: object,
     ):
         self._deployment_state_tracker.partial_outage(
-            DeploymentStateSeries(litellm_model_name, model_id, api_base, api_provider), _ROUTED_REQUEST_SENT_AT.get()
+            DeploymentStateSeries(litellm_model_name, model_id, api_base, api_provider), _LOGGED_REQUEST_SENT_AT.get()
         )
 
     def set_deployment_complete_outage(
@@ -4793,8 +4779,10 @@ class PrometheusLogger(CustomLogger):
             DeploymentStateSeries(litellm_model_name, model_id, api_base, api_provider)
         )
 
-    def set_deployment_cooldown_time(self, model_id: str | None, cooldown_time: float) -> None:
-        self._deployment_state_tracker.cooldown_lasts(model_id, cooldown_time)
+    def set_deployment_cooldown_time(
+        self, model_id: str | None, cooldown_time: float, *, replaces_earlier: bool = False
+    ) -> None:
+        self._deployment_state_tracker.cooldown_lasts(model_id, cooldown_time, replaces_earlier=replaces_earlier)
 
     def increment_deployment_cooled_down(
         self,

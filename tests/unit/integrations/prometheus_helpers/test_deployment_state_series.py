@@ -448,34 +448,65 @@ def test_a_new_cooldown_after_an_ended_one_marks_the_same_series_again() -> None
 
 
 @pytest.mark.parametrize(
-    ("sent_at", "marked_state"),
+    ("sent_at", "request_state"),
     [
         pytest.param(-1.0, COMPLETE_OUTAGE, id="in_flight_when_reported"),
         pytest.param(0.5, HEALTHY, id="sent_after_the_report"),
     ],
 )
-def test_a_success_before_the_cooldown_ended_clears_every_series_the_cooldown_marked_once_sent_after_the_report(
-    sent_at: float, marked_state: DeploymentState
+def test_a_success_sent_after_the_cooldown_report_clears_only_its_own_series_before_the_cooldown_ended(
+    sent_at: float, request_state: DeploymentState
 ) -> None:
     tracker, gauge, clock, chat, streaming = cooled_chat_and_streaming(cooldown_seconds=5.0)
     clock.now = 4.9
 
     tracker.healthy(chat, sent_at=sent_at)
 
-    assert gauge == {chat: marked_state, streaming: marked_state, config_series("dep-1"): marked_state}
+    assert gauge == {chat: request_state, streaming: COMPLETE_OUTAGE, config_series("dep-1"): COMPLETE_OUTAGE}
 
 
-def test_a_failure_sent_after_the_cooldown_report_reads_one_and_ends_the_cooldown() -> None:
+def test_a_failure_sent_after_the_cooldown_report_reads_one_on_its_own_series_and_leaves_the_cooldown_running() -> None:
     tracker, gauge, clock, chat, streaming = cooled_chat_and_streaming(cooldown_seconds=5.0)
     clock.now = 1.0
 
     tracker.partial_outage(chat, sent_at=0.5)
+    tracker.healthy(streaming)
 
-    assert gauge == {chat: PARTIAL_OUTAGE, streaming: PARTIAL_OUTAGE, config_series("dep-1"): PARTIAL_OUTAGE}
+    assert gauge == {chat: PARTIAL_OUTAGE, streaming: COMPLETE_OUTAGE, config_series("dep-1"): COMPLETE_OUTAGE}
 
+    clock.now = 5.0
     tracker.healthy(streaming)
 
     assert gauge == {chat: HEALTHY, streaming: HEALTHY, config_series("dep-1"): HEALTHY}
+
+
+@pytest.mark.parametrize(
+    "state_change", [DeploymentStateSeriesTracker.healthy, DeploymentStateSeriesTracker.partial_outage]
+)
+def test_a_request_labeled_like_the_reported_series_leaves_it_at_two_before_the_cooldown_ended(
+    state_change: Callable[[DeploymentStateSeriesTracker, DeploymentStateSeries, float | None], None],
+) -> None:
+    tracker, gauge, clock, chat, streaming = cooled_chat_and_streaming(cooldown_seconds=5.0)
+    clock.now = 4.9
+
+    state_change(tracker, config_series("dep-1"), 0.5)
+
+    assert gauge == {chat: COMPLETE_OUTAGE, streaming: COMPLETE_OUTAGE, config_series("dep-1"): COMPLETE_OUTAGE}
+
+
+def test_failures_under_more_labels_than_a_cooldown_tracks_leave_the_reported_series_at_two() -> None:
+    tracker, gauge, clock, chat, streaming = cooled_chat_and_streaming(cooldown_seconds=5.0)
+    failing: Final = distinct_series(MAX_SERIES_PER_DEPLOYMENT + 2)
+    clock.now = 1.0
+
+    for series in failing:
+        tracker.partial_outage(series)
+
+    assert gauge[config_series("dep-1")] == COMPLETE_OUTAGE
+    assert [gauge[series] for series in failing] == [
+        *[PARTIAL_OUTAGE] * 3,
+        *[COMPLETE_OUTAGE] * (MAX_SERIES_PER_DEPLOYMENT - 1),
+    ]
 
 
 def test_a_cooldown_reported_again_after_an_earlier_one_ended_ends_by_the_first_deadline_still_running() -> None:
@@ -495,6 +526,37 @@ def test_a_cooldown_reported_again_after_an_earlier_one_ended_ends_by_the_first_
     assert gauge == {chat: COMPLETE_OUTAGE, config_series("dep-1"): COMPLETE_OUTAGE}
 
     clock.now = 10.0
+    tracker.healthy(chat)
+
+    assert gauge == {chat: HEALTHY, config_series("dep-1"): HEALTHY}
+
+
+@pytest.mark.parametrize(
+    ("reports", "known_end"),
+    [
+        pytest.param(((0.0, 5.0), (2.0, 10.0)), 12.0, id="written_again_with_a_later_end"),
+        pytest.param(((0.0, 10.0), (4.0, 3.0)), 7.0, id="written_again_with_an_earlier_end"),
+    ],
+)
+def test_a_cooldown_whose_length_replaces_the_earlier_ones_ends_at_the_latest_length(
+    reports: tuple[tuple[float, float], ...], known_end: float
+) -> None:
+    gauge: Final[Gauge] = {}
+    clock: Final = ManualClock()
+    tracker: Final = DeploymentStateSeriesTracker(write=gauge_writer(gauge), clock=clock, wall_clock=clock)
+    chat: Final = request_series("dep-1")
+    tracker.healthy(chat)
+    for reported_at, seconds in reports:
+        clock.now = reported_at
+        tracker.complete_outage(config_series("dep-1"))
+        tracker.cooldown_lasts("dep-1", seconds, replaces_earlier=True)
+    clock.now = known_end - 0.1
+
+    tracker.healthy(chat)
+
+    assert gauge == {chat: COMPLETE_OUTAGE, config_series("dep-1"): COMPLETE_OUTAGE}
+
+    clock.now = known_end
     tracker.healthy(chat)
 
     assert gauge == {chat: HEALTHY, config_series("dep-1"): HEALTHY}

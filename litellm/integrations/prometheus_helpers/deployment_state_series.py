@@ -37,6 +37,7 @@ class Serving:
 
 @dataclass(frozen=True, slots=True)
 class CoolingDown:
+    reported: tuple[DeploymentStateSeries, ...]
     written: tuple[DeploymentStateSeries, ...]
     ends: tuple[float, ...]
     reported_at: float
@@ -67,10 +68,28 @@ def marked_by_cooldown(history: SeriesHistory) -> tuple[DeploymentStateSeries, .
     match history:
         case Serving():
             return ()
-        case CoolingDown(written):
-            return written
+        case CoolingDown(reported, written):
+            return (*written, *reported)
         case _:
             assert_never(history)
+
+
+def reported_series(history: SeriesHistory) -> tuple[DeploymentStateSeries, ...]:
+    match history:
+        case Serving():
+            return ()
+        case CoolingDown(reported):
+            return reported
+        case _:
+            assert_never(history)
+
+
+def latest(
+    series: tuple[DeploymentStateSeries, ...], count: int
+) -> tuple[tuple[DeploymentStateSeries, ...], tuple[DeploymentStateSeries, ...]]:
+    """The series past the latest ``count``, then the latest ``count``."""
+    cut: Final = max(len(series) - max(count, 0), 0)
+    return series[:cut], series[cut:]
 
 
 def known_cooldown_running(history: SeriesHistory, now: float) -> bool:
@@ -93,12 +112,14 @@ def ends_still_running(history: SeriesHistory, now: float) -> tuple[float, ...]:
             assert_never(history)
 
 
-def sent_after_report(history: SeriesHistory, sent_at: float | None) -> bool:
+def written_by_request_sent_after_report(
+    history: SeriesHistory, series: DeploymentStateSeries, sent_at: float | None
+) -> bool:
     match history:
         case Serving():
             return False
-        case CoolingDown(reported_at=reported_at):
-            return sent_at is not None and sent_at >= reported_at
+        case CoolingDown(reported=reported, reported_at=reported_at):
+            return sent_at is not None and sent_at >= reported_at and series not in reported
         case _:
             assert_never(history)
 
@@ -108,12 +129,13 @@ class DeploymentStateSeriesTracker:
     A cooldown marks the series it is reported on, labeled from the config with the model group name, and each
     series written since the last success, as the request labels can differ from the config labels. Until the
     cooldown's known length has passed, a success leaves them at 2 and a failure reads 2. After it, a failure reads
-    1 and the next success clears them. A request sent after the latest report through the router's cooldown filter
-    shows that the router's cooldown is over: its success clears them and its failure reads 1 and ends the cooldown. A
-    cooldown reported again ends no later than the earlier ones that have not ended, as the router's in-memory
-    cooldown keeps its first deadline. A cooldown with no known length lasts until the next success. A series pushed
-    out of a cooldown's marks reads 1, like a failure outside one. Serving deployments are capped, and a cooling
-    deployment is kept until its next success.
+    1 and the next success clears them. A request whose provider call started after the latest report writes its own
+    request series as it would outside a cooldown, 0 on a success and 1 on a failure, and leaves the series the
+    cooldown was reported on at 2. A cooldown reported again ends no later than the earlier ones that have not ended,
+    as the router's in-memory cooldown keeps its first deadline, unless its length replaces the earlier ones, as the
+    latest cooldown written to Redis does. A cooldown with no known length lasts until the next success. A series
+    pushed out of a cooldown's marks reads 1, like a failure outside one. Serving deployments are capped, and a
+    cooling deployment is kept until its next success.
     """
 
     def __init__(
@@ -133,7 +155,9 @@ class DeploymentStateSeriesTracker:
     def healthy(self, series: DeploymentStateSeries, sent_at: float | None = None) -> None:
         with self._lock:
             history: Final = self._history(series.model_id)
-            if known_cooldown_running(history, self._clock()) and not sent_after_report(history, sent_at):
+            if known_cooldown_running(history, self._clock()):
+                if written_by_request_sent_after_report(history, series, sent_at):
+                    self._write_all(DeploymentState.HEALTHY, (series,))
                 return
             self._write_all(DeploymentState.HEALTHY, including(marked_by_cooldown(history), series))
             self._remember(series.model_id, Serving(written=(series,)))
@@ -141,40 +165,44 @@ class DeploymentStateSeriesTracker:
     def partial_outage(self, series: DeploymentStateSeries, sent_at: float | None = None) -> None:
         with self._lock:
             history: Final = self._history(series.model_id)
-            listed: Final = including(history.written, series)
-            tracked: Final = listed[-MAX_SERIES_PER_DEPLOYMENT:]
+            reported: Final = reported_series(history)
+            listed: Final = history.written if series in reported else including(history.written, series)
+            pushed_out, tracked = latest(listed, MAX_SERIES_PER_DEPLOYMENT - len(reported))
             match history:
                 case Serving():
                     self._write_all(DeploymentState.PARTIAL_OUTAGE, (series,))
                     self._remember(series.model_id, Serving(written=tracked))
                 case CoolingDown():
-                    now: Final = self._clock()
-                    let_through: Final = sent_after_report(history, sent_at)
-                    self._write_all(DeploymentState.PARTIAL_OUTAGE, listed[:-MAX_SERIES_PER_DEPLOYMENT])
-                    if now < history.ends_at and not let_through:
-                        self._write_all(DeploymentState.COMPLETE_OUTAGE, (series,))
+                    self._write_all(DeploymentState.PARTIAL_OUTAGE, pushed_out)
+                    if self._clock() >= history.ends_at:
+                        self._write_all(DeploymentState.PARTIAL_OUTAGE, (*tracked, *reported))
+                    elif written_by_request_sent_after_report(history, series, sent_at):
+                        self._write_all(DeploymentState.PARTIAL_OUTAGE, (series,))
                     else:
-                        self._write_all(DeploymentState.PARTIAL_OUTAGE, tracked)
-                    ends: Final = (now,) if let_through else history.ends
-                    self._remember(series.model_id, replace(history, written=tracked, ends=ends))
+                        self._write_all(DeploymentState.COMPLETE_OUTAGE, (series,))
+                    self._remember(series.model_id, replace(history, written=tracked))
                 case _:
                     assert_never(history)
 
     def complete_outage(self, derived_from_config: DeploymentStateSeries) -> None:
         with self._lock:
             history: Final = self._history(derived_from_config.model_id)
-            marked: Final = including(history.written, derived_from_config)
+            reported: Final = including(reported_series(history), derived_from_config)
             cooling: Final = CoolingDown(
-                written=marked, ends=ends_still_running(history, self._clock()), reported_at=self._wall_clock()
+                reported=reported,
+                written=tuple(series for series in history.written if series not in reported),
+                ends=ends_still_running(history, self._clock()),
+                reported_at=self._wall_clock(),
             )
-            self._write_all(DeploymentState.COMPLETE_OUTAGE, marked)
+            self._write_all(DeploymentState.COMPLETE_OUTAGE, marked_by_cooldown(cooling))
             self._remember(derived_from_config.model_id, cooling)
 
-    def cooldown_lasts(self, model_id: object, seconds: float) -> None:
+    def cooldown_lasts(self, model_id: object, seconds: float, *, replaces_earlier: bool = False) -> None:
         with self._lock:
             cooling: Final = self._cooling.get(model_id)
             if cooling is not None:
-                self._cooling[model_id] = replace(cooling, ends=(*cooling.ends, self._clock() + seconds))
+                end: Final = self._clock() + seconds
+                self._cooling[model_id] = replace(cooling, ends=(end,) if replaces_earlier else (*cooling.ends, end))
 
     def _write_all(self, state: DeploymentState, series: Iterable[DeploymentStateSeries]) -> None:
         for item in series:

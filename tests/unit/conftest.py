@@ -729,6 +729,16 @@ def deployment_state_values(deployment_state_samples: Callable[[str], list["Samp
     return read
 
 
+@pytest.fixture
+def deployment_states_by_name(
+    deployment_state_samples: Callable[[str], list["Sample"]],
+) -> Callable[[str], dict[str, float]]:
+    def read(model_id: str) -> dict[str, float]:
+        return {sample.labels["litellm_model_name"]: sample.value for sample in deployment_state_samples(model_id)}
+
+    return read
+
+
 def pytest_sessionfinish() -> None:
     for name in MODULE_LEVEL_CLIENTS:
         _close_handler_if_needed(litellm.__dict__.pop(name, None))
