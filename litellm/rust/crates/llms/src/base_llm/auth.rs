@@ -55,6 +55,9 @@ pub enum AuthScheme {
     /// Vertex params. [`log_in_to_vertex`] runs it before the URL is built, since the login can
     /// name the project the URL is addressed to.
     GcpAccessToken { params: Box<VertexParams> },
+    /// The same Google login for a route that names its own credentials and project, so none of
+    /// Vertex AI's environment variables apply.
+    GoogleLogin(Box<GoogleLogin>),
     /// AWS SigV4 over the bytes that go on the wire, so the handler signs after the body is
     /// serialized.
     AwsSigV4 {
@@ -63,6 +66,18 @@ pub enum AuthScheme {
         credentials: Box<AwsCredentialSource>,
         caller_headers: CallerSigningHeaders,
     },
+}
+
+/// What a Google login outside Vertex AI runs from, and what it must resolve.
+#[derive(Clone, Debug)]
+pub struct GoogleLogin {
+    /// The credentials JSON or its path. Without any, application default credentials log in.
+    pub credentials: Option<SecretValue>,
+    pub project: Option<String>,
+    /// A token to send in place of the one the login mints, which then only names the project.
+    pub token: Option<SecretValue>,
+    /// The error when neither the call nor its credentials name a project.
+    pub missing_project: litellm_auth::Error,
 }
 
 impl AuthScheme {
@@ -181,8 +196,10 @@ pub async fn log_in_to_vertex(
     secrets: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> Result<(ValidatedEnvironment, Option<String>), litellm_auth::Error> {
     let ValidatedEnvironment { headers, auth } = validated;
-    let AuthScheme::GcpAccessToken { params } = auth else {
-        return Ok((ValidatedEnvironment { headers, auth }, None));
+    let params = match auth {
+        AuthScheme::GcpAccessToken { params } => params,
+        AuthScheme::GoogleLogin(login) => return log_in_to_google(services, headers, *login).await,
+        auth => return Ok((ValidatedEnvironment { headers, auth }, None)),
     };
     let login = services
         .vertex_login
@@ -200,6 +217,31 @@ pub async fn log_in_to_vertex(
             auth: AuthScheme::Forwarded,
         },
         Some(login.project_id),
+    ))
+}
+
+async fn log_in_to_google(
+    services: &AuthServices,
+    headers: Headers,
+    login: GoogleLogin,
+) -> Result<(ValidatedEnvironment, Option<String>), litellm_auth::Error> {
+    let minted = services
+        .vertex_login
+        .token(
+            login.credentials.map(|text| text.expose().to_owned()),
+            login.project,
+        )
+        .await?;
+    let project = minted.project_id.ok_or(login.missing_project)?;
+    Ok((
+        ValidatedEnvironment {
+            headers,
+            auth: AuthScheme::Credential {
+                placement: CredentialPlacement::Bearer,
+                secret: login.token.unwrap_or(minted.token),
+            },
+        },
+        Some(project),
     ))
 }
 
@@ -262,11 +304,11 @@ pub async fn resolve_auth(
             },
         )),
         // `log_in_to_vertex` logs in and forwards the token before auth resolves.
-        AuthScheme::GcpAccessToken { .. } => Err(litellm_auth::Error::CredentialAcquisition(
-            litellm_auth::ErrorDetail::Unresolved {
-                subject: "Vertex AI token without its login",
-            },
-        )),
+        AuthScheme::GcpAccessToken { .. } | AuthScheme::GoogleLogin(_) => Err(
+            litellm_auth::Error::CredentialAcquisition(litellm_auth::ErrorDetail::Unresolved {
+                subject: "Google token without its login",
+            }),
+        ),
         AuthScheme::AwsSigV4 {
             region,
             service,
