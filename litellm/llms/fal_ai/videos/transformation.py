@@ -50,6 +50,7 @@ class _ModelProfile:
     reference_key: str
     reference_as_list: bool
     default_duration: str | None = None
+    duration_suffix: str = ""
 
 
 _SEEDANCE_PROFILE: Final[_ModelProfile] = _ModelProfile(
@@ -103,6 +104,19 @@ _SEEDANCE_REFERENCE_PROFILE: Final[_ModelProfile] = replace(
     reference_key="image_urls",
     reference_as_list=True,
 )
+# https://fal.ai/models/fal-ai/veo3.1/fast/llms.txt (2026-12-22)
+_VEO_PROFILE: Final[_ModelProfile] = _ModelProfile(
+    resolutions=frozenset({"720p", "1080p", "4k"}),
+    resolution_tiers=((720, "720p"), (1080, "1080p"), (sys.maxsize, "4k")),
+    default_resolution=None,
+    integer_duration=False,
+    reference_key="image_url",
+    reference_as_list=False,
+    default_duration="8",
+    duration_suffix="s",
+)
+_VEO_REFERENCE_PROFILE: Final[_ModelProfile] = replace(_VEO_PROFILE, reference_key="image_urls", reference_as_list=True)
+_VEO_EXTEND_PROFILE: Final[_ModelProfile] = replace(_VEO_PROFILE, default_duration=None)
 _COST_MAP_RESOLUTION_LABELS: Final[Mapping[str, str]] = MappingProxyType({"1440p": "2k", "2160p": "4k"})
 _QUEUE_NAMESPACES: Final[frozenset[str]] = frozenset(("workflows", "comfy"))
 _STATUS_MAP: Final[Mapping[str, str]] = MappingProxyType(
@@ -133,15 +147,25 @@ def _duration_value(value: object) -> str | None:
         return value
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         return None
+    number: Final = value.strip().removesuffix("s") if isinstance(value, str) else value
     try:
-        return str(int(float(value)))
-    except (TypeError, ValueError):
+        return str(int(float(number)))
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
+def _veo_profile(model: str) -> _ModelProfile:
+    if model.endswith("/extend-video"):
+        return _VEO_EXTEND_PROFILE
+    return _VEO_REFERENCE_PROFILE if model.endswith("/reference-to-video") else _VEO_PROFILE
+
+
 def _profile_for_model(model: str) -> _ModelProfile:
-    if model.removeprefix("fal_ai/").removeprefix("fal-ai/").startswith("pixverse/"):
+    fal_model: Final[str] = model.removeprefix("fal_ai/").removeprefix("fal-ai/")
+    if fal_model.startswith("pixverse/"):
         return _PIXVERSE_PROFILE
+    if fal_model.startswith("veo3"):
+        return _veo_profile(fal_model)
     if model.startswith("minimax/h3/"):
         return _H3_PROFILE
     if model == "minimax/h3-max-turbo/reference-to-video":
@@ -430,7 +454,9 @@ class FalAIVideoConfig(BaseVideoConfig):
             raise ValueError("fal.ai seconds must be a numeric value")
         if duration == "auto":
             return MappingProxyType({}) if profile.integer_duration else MappingProxyType({"duration": duration})
-        return MappingProxyType({"duration": int(duration) if profile.integer_duration else duration})
+        return MappingProxyType(
+            {"duration": int(duration) if profile.integer_duration else f"{duration}{profile.duration_suffix}"}
+        )
 
     def validate_environment(
         self,

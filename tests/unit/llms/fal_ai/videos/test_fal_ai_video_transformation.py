@@ -200,6 +200,66 @@ async def test_pixverse_duration_reaches_request_usage_and_clip_billing(
     assert video._hidden_params["response_cost"] == pytest.approx(expected_cost)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model", ["fal-ai/veo3", "fal-ai/veo3.1/fast", "fal-ai/veo3.1/lite/image-to-video", "veo3.1/first-last-frame-to-video"]
+)
+@pytest.mark.parametrize(
+    ("seconds", "native_duration", "billed_seconds"),
+    [(None, None, 8), ("4", None, 4), (6, None, 6), ("8s", None, 8), (None, "4s", 4)],
+)
+async def test_veo_duration_is_sent_with_seconds_suffix_and_billed_per_second(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    seconds: str | int | None,
+    native_duration: str | None,
+    billed_seconds: int,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost})
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "veo",
+                "litellm_params": {"model": f"fal_ai/{model}", "api_key": "synthetic-fal-key"},
+                "model_info": {"output_cost_per_second": 0.25, "output_cost_per_second_4k": 0.5},
+            }
+        ]
+    )
+    with respx.mock:
+        upstream: Final = respx.post(f"https://queue.fal.run/{model}").respond(200, json={"request_id": "veo-duration"})
+        video: Final = await router.avideo_generation(
+            model="veo",
+            prompt="clip",
+            size="4k",
+            seconds=seconds,
+            extra_body={"duration": native_duration} if native_duration is not None else None,
+        )
+    assert json.loads(upstream.calls.last.request.content) == {
+        "prompt": "clip",
+        "duration": f"{billed_seconds}s",
+        "resolution": "4k",
+    }
+    assert video.seconds == str(billed_seconds)
+    assert video.usage == {"duration_seconds": float(billed_seconds), "video_resolution": "4k"}
+    assert video._hidden_params["response_cost"] == pytest.approx(0.5 * billed_seconds)
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        ("fal-ai/veo3.1/fast/reference-to-video", {"image_urls": ["https://example.com/a.png"], "duration": "8s"}),
+        ("fal-ai/veo3.1/reference-to-video", {"image_urls": ["https://example.com/a.png"], "duration": "8s"}),
+        ("fal-ai/veo3.1/image-to-video", {"image_url": "https://example.com/a.png", "duration": "8s"}),
+        ("fal-ai/veo3.1/fast/extend-video", {"image_url": "https://example.com/a.png"}),
+    ],
+)
+def test_veo_reference_field_and_default_duration_follow_the_endpoint(model: str, expected: dict[str, object]) -> None:
+    assert (
+        FalAIVideoConfig().map_openai_params({"input_reference": "https://example.com/a.png"}, model, False) == expected
+    )
+
+
 @pytest.mark.parametrize("drop_params", [False, True])
 def test_native_video_parameters_keep_precedence(drop_params: bool) -> None:
     params: Final = {"aspect_ratio": "1:1", "seed": 0, "duration": 6}
