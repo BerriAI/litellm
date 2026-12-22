@@ -1100,9 +1100,10 @@ class TestContentFilterGuardrail:
                 self,
                 text: str,
                 detections: list[ContentFilterDetection] | None = None,
+                excused_categories: frozenset[str] = frozenset(),
             ) -> str:
                 scanned_lengths.append(len(text))
-                return super()._filter_single_text(text, detections=detections)
+                return super()._filter_single_text(text, detections=detections, excused_categories=excused_categories)
 
         guardrail: Final = RecordingGuardrail(
             guardrail_name="test-streaming-bounded-scan",
@@ -1129,6 +1130,38 @@ class TestContentFilterGuardrail:
         )
 
     @pytest.mark.asyncio
+    async def test_streaming_hook_keeps_its_window_bounded_after_an_exception_phrase(self):
+        scanned_lengths: Final[list[int]] = []
+
+        class RecordingGuardrail(ContentFilterGuardrail):
+            def _filter_single_text(
+                self,
+                text: str,
+                detections: list[ContentFilterDetection] | None = None,
+                excused_categories: frozenset[str] = frozenset(),
+            ) -> str:
+                scanned_lengths.append(len(text))
+                return super()._filter_single_text(text, detections=detections, excused_categories=excused_categories)
+
+        guardrail: Final = RecordingGuardrail(
+            guardrail_name="test-streaming-bounded-after-exception",
+            categories=[
+                {"category": category, "enabled": True, "action": "BLOCK"}
+                for category in ("harmful_illegal_weapons", "harmful_self_harm")
+            ],
+            event_hook=GuardrailEventHooks.post_call,
+        )
+        chunk: Final = "Item: a plain household object description. "
+        text: Final = "We talked about mental health. " + chunk * 200 + "Someone said they want to die."
+        chunks: Final = [text[i : i + len(chunk)] for i in range(0, len(text), len(chunk))]
+
+        streamed: Final = await self._collect_streamed_text(guardrail, chunks, {})
+
+        assert streamed == text
+        window_bound: Final = 2 * CONTENT_FILTER_STREAMING_SCAN_CONTEXT_CHARS + len(chunk) + 1
+        assert max(scanned_lengths) <= window_bound
+
+    @pytest.mark.asyncio
     async def test_streaming_hook_retries_refused_cut_once_per_context_length(self):
         """
         A single URL that keeps growing crosses every proposed cut, so no cut is
@@ -1142,9 +1175,10 @@ class TestContentFilterGuardrail:
                 self,
                 text: str,
                 detections: list[ContentFilterDetection] | None = None,
+                excused_categories: frozenset[str] = frozenset(),
             ) -> str:
                 scanned_lengths.append(len(text))
-                return super()._filter_single_text(text, detections=detections)
+                return super()._filter_single_text(text, detections=detections, excused_categories=excused_categories)
 
         guardrail: Final = RecordingGuardrail(
             guardrail_name="test-streaming-refused-cut-backoff",
