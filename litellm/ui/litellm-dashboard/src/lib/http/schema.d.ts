@@ -19069,8 +19069,10 @@ export interface paths {
          * Get Per User Analytics
          * @description Get per-user analytics including successful requests, tokens, and spend by individual users.
          *
-         *     This endpoint provides usage metrics broken down by individual users based on their
-         *     tag activity during the last 30 days ending on UTC today + 1 day.
+         *     This endpoint provides usage metrics broken down by individual users during the last 30 days
+         *     ending on UTC today + 1 day. Without a tag filter each request is counted once. With a tag
+         *     filter a request is counted once per selected tag it carries, since the daily tag rollup
+         *     keeps no per-request data.
          *
          *     Args:
          *         tag_filter: Optional filter to specific tag (legacy)
