@@ -10375,7 +10375,7 @@ def test_bedrock_embed_v2_with_drop_params():
         custom_llm_provider=custom_llm_provider,
     )
     print(f"received optional_params: {optional_params}")
-    assert optional_params == {"dimensions": 512, "embeddingTypes": ["binary"]}
+    assert optional_params == {"dimensions": 512, "embeddingTypes": ["float"], "encoding_format": "base64"}
 
 
 @pytest.mark.usefixtures(

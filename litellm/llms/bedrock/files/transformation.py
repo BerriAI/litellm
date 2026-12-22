@@ -1063,10 +1063,11 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
         # so this stays in sync with the synchronous /v1/embeddings path.
         non_default_params: Final = {k: v for k, v in openai_request_body.items() if k not in ("model", "input")}
         titan_config: Final = AmazonTitanV2Config()
-        inference_params: Final = titan_config.map_openai_params(
+        mapped_params: Final = titan_config.map_openai_params(
             non_default_params=non_default_params,
             optional_params={},
         )
+        inference_params: Final = {k: v for k, v in mapped_params.items() if k != "encoding_format"}
         return dict(titan_config.transform_request(input=input_text, inference_params=inference_params))
 
     @staticmethod

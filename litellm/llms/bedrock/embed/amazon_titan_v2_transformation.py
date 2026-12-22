@@ -67,14 +67,9 @@ class AmazonTitanV2Config:
                 optional_params["dimensions"] = v
             elif k == "encoding_format":
                 # Map OpenAI encoding_format to AWS embeddingTypes
-                if v == "float":
-                    optional_params["embeddingTypes"] = ["float"]
-                elif v == "base64":
-                    # base64 maps to binary format in AWS
-                    optional_params["embeddingTypes"] = ["binary"]
-                else:
-                    # For any other encoding format, default to float
-                    optional_params["embeddingTypes"] = ["float"]
+                optional_params["embeddingTypes"] = ["float"]
+                if v == "base64":
+                    optional_params["encoding_format"] = v
         return optional_params
 
     def _transform_request(self, input: str, inference_params: dict) -> AmazonTitanV2EmbeddingRequest:
@@ -95,12 +90,12 @@ class AmazonTitanV2Config:
             _parsed_response = AmazonTitanV2EmbeddingResponse(**response)
 
             # According to AWS docs, embeddingsByType is always present
-            # If binary was requested (encoding_format="base64"), use binary data
+            # If binary was requested (embeddingTypes=["binary"]), use binary data
             # Otherwise, use float data from embeddingsByType or fallback to embedding field
             embedding_data: list[float] | list[int]
 
             if "embeddingsByType" in _parsed_response and "binary" in _parsed_response["embeddingsByType"]:
-                # Use binary data if available (for encoding_format="base64")
+                # Use binary data if available
                 embedding_data = _parsed_response["embeddingsByType"]["binary"]
             elif "embeddingsByType" in _parsed_response and "float" in _parsed_response["embeddingsByType"]:
                 # Use float data from embeddingsByType

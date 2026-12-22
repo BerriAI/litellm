@@ -684,43 +684,42 @@ def test_bedrock_titan_v2_encoding_format_float():
         assert "encoding_format" not in request_body
 
 
-def test_bedrock_titan_v2_encoding_format_base64():
-    """Test amazon.titan-embed-text-v2:0 with encoding_format=base64 parameter (maps to binary)"""
-    client = HTTPHandler()
-    test_api_key = "test-bearer-token-12345"
-    model = "bedrock/amazon.titan-embed-text-v2:0"
+def _titan_v2_embeddings_by_type(request: httpx.Request) -> httpx.Response:
+    vectors: Final = {"float": [0.25, -0.5], "binary": [1, 0]}
+    requested: Final = json.loads(request.content)["embeddingTypes"]
+    return httpx.Response(
+        200, json={"embeddingsByType": {kind: vectors[kind] for kind in requested}, "inputTextTokenCount": 3}
+    )
 
-    # Mock response with embeddingsByType for binary format
-    titan_v2_binary_response = {
-        "embeddingsByType": {
-            "binary": "YmluYXJ5X2VtYmVkZGluZ19kYXRh"  # base64 encoded binary data
-        },
-        "inputTextTokenCount": 10,
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_bedrock_titan_v2_encoding_format_base64_returns_the_float_vector(is_async: bool):
+    sent: Final[list[bytes]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(request.content)
+        return _titan_v2_embeddings_by_type(request)
+
+    params: Final = {
+        "model": "bedrock/amazon.titan-embed-text-v2:0",
+        "input": ["hello"],
+        "encoding_format": "base64",
+        "aws_region_name": "us-east-1",
+        "api_key": "<API_KEY>",
     }
-
-    with patch.object(client, "post") as mock_post:
-        mock_response = Mock()
-        mock_response.status_code = 200
-        mock_response.text = json.dumps(titan_v2_binary_response)
-        mock_response.json = lambda: json.loads(mock_response.text)
-        mock_post.return_value = mock_response
-
+    if is_async:
+        async_client: Final = AsyncHTTPHandler()
+        async_client.client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+        response = asyncio.run(litellm.aembedding(client=async_client, **params))
+    else:
         response = litellm.embedding(
-            model=model,
-            input=test_input,
-            encoding_format="base64",  # This should map to embeddingTypes: ["binary"]
-            client=client,
-            aws_region_name="us-east-1",
-            aws_bedrock_runtime_endpoint="https://bedrock-runtime.us-east-1.amazonaws.com",
-            api_key=test_api_key,
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(handle))), **params
         )
 
-        assert isinstance(response, litellm.EmbeddingResponse)
-
-        # Verify that the request contains embeddingTypes: ["binary"] for base64 encoding
-        request_body = json.loads(mock_post.call_args.kwargs.get("data", "{}"))
-        assert "embeddingTypes" in request_body
-        assert request_body["embeddingTypes"] == ["binary"]
+    encoded: Final = response.data[0]["embedding"]
+    assert isinstance(encoded, str)
+    assert struct.unpack("<2f", base64.b64decode(encoded)) == (0.25, -0.5)
+    assert json.loads(sent[0]) == {"inputText": "hello", "embeddingTypes": ["float"]}
 
 
 def test_twelvelabs_input_type_parameter_mapping():
