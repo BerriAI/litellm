@@ -26,6 +26,9 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_param
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.litellm_logging import (
+    get_standard_logging_object_payload,  # pyright: ignore[reportUnknownVariableType]  # legacy helper has an untyped signature
+)
 from litellm.llms.vertex_ai.common_utils import (
     get_vertex_ai_lyria_generation_cost,
     get_vertex_location_from_url,
@@ -415,6 +418,7 @@ class VertexPassthroughLoggingHandler:
                 kwargs=kwargs,
                 request_body=request_body,
                 vertex_location=vertex_location,
+                started_and_ended=(start_time, end_time),
             )
         if "predictLongRunning" in url_route:
             model = VertexPassthroughLoggingHandler.extract_model_from_url(url_route)
@@ -794,6 +798,7 @@ class VertexPassthroughLoggingHandler:
         kwargs: dict[str, object],  # mutable-ok: PassThroughEndpointLoggingTypedDict carries a dict
         request_body: Mapping[str, object] | None,
         vertex_location: str | None,
+        started_and_ended: tuple[datetime, datetime],
     ) -> PassThroughEndpointLoggingTypedDict:
         model: Final = (request_body or {}).get("model")
         usage: Final = as_str_mapping((loads_json_object(httpx_response.text) or {}).get("usage")) or {}
@@ -801,22 +806,32 @@ class VertexPassthroughLoggingHandler:
         output_tokens: Final = usage.get("total_output_tokens", 0)
         if not (isinstance(model, str) and model and isinstance(input_tokens, int) and isinstance(output_tokens, int)):
             return {"result": None, "kwargs": kwargs}
-        litellm_model_response: Final = ModelResponse(
-            id=logging_obj.litellm_call_id,
-            model=model,
-            usage=Usage(
-                prompt_tokens=input_tokens,
-                completion_tokens=output_tokens,
-                total_tokens=input_tokens + output_tokens,
-            ),
+        usage_object: Final = Usage(
+            prompt_tokens=input_tokens,
+            completion_tokens=output_tokens,
+            total_tokens=input_tokens + output_tokens,
         )
+        usage_response: Final = ModelResponse(model=model, usage=usage_object)
         billing: Final = {
             "custom_llm_provider": "vertex_ai",
             "model": model,
-            **VertexPassthroughLoggingHandler._decisions_response_cost(litellm_model_response, model, vertex_location),
+            **VertexPassthroughLoggingHandler._decisions_response_cost(usage_response, model, vertex_location),
         }
         logging_obj.model_call_details.update(billing)
-        return {"result": litellm_model_response, "kwargs": {**kwargs, **billing}}
+        updated_kwargs: Final = {**kwargs, **billing, "combined_usage_object": usage_object}
+        logged_response: Final = StandardPassThroughResponseObject(response=httpx_response.text)
+        standard_logging_object: Final = get_standard_logging_object_payload(
+            kwargs=updated_kwargs,
+            init_response_obj=logged_response,
+            start_time=started_and_ended[0],
+            end_time=started_and_ended[1],
+            logging_obj=logging_obj,
+            status="success",
+        )
+        return {
+            "result": logged_response,
+            "kwargs": {**updated_kwargs, "standard_logging_object": standard_logging_object},
+        }
 
     @staticmethod
     def _decisions_response_cost(

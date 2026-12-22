@@ -174,9 +174,11 @@ def test_vertex_decisions_passthrough_logs_the_tokens_google_reported_and_their_
         monkeypatch, route, {"total_tokens": 88, "total_input_tokens": 85, "total_output_tokens": 3}
     )
 
-    assert isinstance(response, ModelResponse), route
-    assert (response.usage.prompt_tokens, response.usage.completion_tokens, response.usage.total_tokens) == (85, 3, 88)
-    assert response.id == "call-1"
+    assert "answers" in json.loads(response["response"]), route
+    logged: Final = kwargs["standard_logging_object"]
+    assert (logged["prompt_tokens"], logged["completion_tokens"], logged["total_tokens"]) == (85, 3, 88)
+    assert "answers" in json.loads(logged["response"]["response"]), route
+    assert logged["response_cost"] == pytest.approx(kwargs["response_cost"])
     assert kwargs["model"] == _DECISIONS_MODEL
     assert kwargs["custom_llm_provider"] == "vertex_ai"
     assert kwargs["response_cost"] == pytest.approx(
@@ -201,8 +203,9 @@ def test_vertex_decisions_passthrough_for_a_model_with_no_price_still_logs_its_t
         model="gemini-decisions-unpriced-probe",
     )
 
-    assert isinstance(response, ModelResponse)
-    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (85, 3)
+    assert "answers" in json.loads(response["response"])
+    logged: Final = kwargs["standard_logging_object"]
+    assert (logged["prompt_tokens"], logged["completion_tokens"]) == (85, 3)
     assert kwargs["model"] == "gemini-decisions-unpriced-probe"
     assert "response_cost" not in kwargs
 
