@@ -165,6 +165,8 @@ pub enum TokenError {
     /// `_get_decode_options`' `ValueError`, for an issuer with neither audience nor opt-out.
     #[error("audience must be provided unless disable_audience_validation=True")]
     AudienceRequired,
+    #[error("audience must be provided for an issuer with spiffe_trust_domain")]
+    SvidAudienceRequired,
 }
 
 /// Why the selected JWK cannot check the token's signature (`PyJWK` and `prepare_key`).

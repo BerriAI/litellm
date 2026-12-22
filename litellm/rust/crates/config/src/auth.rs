@@ -452,7 +452,7 @@ mod tests {
         assert_eq!(trust_domain(json!(name)), Ok(Some(name.to_owned())));
     }
 
-    #[test]
+    #[rstest]
     fn an_unset_trust_domain_leaves_the_issuer_outside_spiffe() {
         assert_eq!(trust_domain(json!(null)), Ok(None));
     }

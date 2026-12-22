@@ -1,4 +1,5 @@
 import json
+from collections.abc import Mapping
 from typing import Final
 
 import pytest
@@ -150,10 +151,12 @@ def test_a_jwt_issuer_must_name_an_audience_or_opt_out_of_one_but_never_both(
 
 
 @pytest.mark.parametrize("trust_domain", ("example.org", "a-b_c.0-9"))
-def test_a_spiffe_issuer_loads_with_a_bare_lowercase_trust_domain(trust_domain):
+def test_a_spiffe_issuer_loads_with_a_bare_lowercase_trust_domain(trust_domain: str) -> None:
     from litellm.proxy._types import JWTIssuerConfig
 
-    config = JWTIssuerConfig(issuer="https://spire.example", audience="litellm", spiffe_trust_domain=trust_domain)
+    config: Final = JWTIssuerConfig(
+        issuer="https://spire.example", audience="litellm", spiffe_trust_domain=trust_domain
+    )
 
     assert config.spiffe_trust_domain == trust_domain
 
@@ -174,7 +177,9 @@ def test_a_spiffe_issuer_loads_with_a_bare_lowercase_trust_domain(trust_domain):
         ),
     ),
 )
-def test_a_spiffe_issuer_that_cannot_be_trusted_fails_to_load(fields, message):
+def test_a_spiffe_issuer_that_cannot_be_trusted_fails_to_load(
+    fields: Mapping[str, str | bool | None], message: str
+) -> None:
     from litellm.proxy._types import JWTIssuerConfig
 
     with pytest.raises(ValidationError, match=message):

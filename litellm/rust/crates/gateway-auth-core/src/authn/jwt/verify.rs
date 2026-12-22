@@ -182,6 +182,9 @@ pub async fn verify_with_audience(
             Some(override_aud) => Some(override_aud),
             None => issuer.audience.as_ref().map(OneOrMany::values),
         };
+        if audience.is_none() && issuer.spiffe_trust_domain.is_some() {
+            return Err(VerifyDenial::Invalid(TokenError::SvidAudienceRequired).into());
+        }
         if audience.is_none() && !issuer.disable_audience_validation {
             return Err(VerifyDenial::Invalid(TokenError::AudienceRequired).into());
         }
@@ -2598,21 +2601,26 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
     }
 
     #[rstest]
+    #[case::token_for_another_service(json!("another-service"))]
+    #[case::token_with_no_audience(json!(null))]
     #[tokio::test]
-    async fn a_spiffe_issuer_requires_an_audience_even_when_audience_validation_is_off() {
+    async fn a_spiffe_issuer_needs_a_configured_audience_even_when_audience_validation_is_off(
+        #[case] token_aud: Value,
+    ) {
         let issuer = JwtIssuerConfig {
             audience: None,
             disable_audience_validation: true,
             ..spiffe_issuer()
         };
-        let token = svid((Algorithm::ES256, Signer::Ec), "k", json!({"aud": null}));
+        let token = svid(
+            (Algorithm::ES256, Signer::Ec),
+            "k",
+            json!({"aud": token_aud}),
+        );
 
         let verified = verify_svid(issuer, ec_jwk("k"), &token).await;
 
-        assert_eq!(
-            verified,
-            invalid(TokenError::MissingClaim("aud".to_owned()))
-        );
+        assert_eq!(verified, invalid(TokenError::SvidAudienceRequired));
     }
 
     #[rstest]
