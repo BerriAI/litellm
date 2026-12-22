@@ -544,6 +544,7 @@ from litellm.proxy.auth.model_checks import (
     GLOBAL_ALIASES_ONLY,
     OtherDeploymentsBill,
     RoutedElsewhere,
+    deployment_model_info,
     expand_wildcard_deployments_for_model_info,
     get_all_fallbacks,
     get_complete_model_list,
@@ -11153,15 +11154,17 @@ def _pricing_override_stamps(model_info: Mapping[str, object], litellm_params: _
     return MappingProxyType({**own_pricing, PRICING_OVERRIDES_KEY: pricing_override_fields(model_info, own_pricing)})
 
 
-def get_litellm_model_info(model: dict = {}) -> Mapping[str, object]:
-    model_info: Final = model.get("model_info", {})
-    priced_base_model: Final = base_model_for_pricing(model_info.get("base_model"))
-    model_to_lookup = model.get("litellm_params", {}).get("model", None)
+def get_litellm_model_info(model: Mapping[str, object] = MappingProxyType({})) -> Mapping[str, object]:
+    litellm_params: Final = as_str_mapping(model.get("litellm_params")) or {}
+    own_model: Final = litellm_params.get("model")
+    if not isinstance(own_model, str):
+        return {}
+    priced_base_model: Final = base_model_for_pricing((as_str_mapping(model.get("model_info")) or {}).get("base_model"))
+    model_to_lookup: Final = priced_base_model if "azure" in own_model or priced_base_model else own_model
+    if model_to_lookup is None:
+        return {}
     try:
-        if "azure" in model_to_lookup or priced_base_model:
-            model_to_lookup = priced_base_model
-        litellm_model_info: Final = litellm.get_model_info(model_to_lookup)
-        return litellm_model_info
+        return deployment_model_info(model_to_lookup, litellm_params)
     except Exception:
         # this should not block returning on /model/info
         # if litellm does not have info on the model it should return {}
