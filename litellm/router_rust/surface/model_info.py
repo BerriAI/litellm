@@ -24,9 +24,10 @@ response headers.
 import builtins
 import dataclasses
 import math
-from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
+from itertools import groupby
+from operator import itemgetter
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Union, cast  # noqa: TID251  # the core's own signatures, ported unchanged
 
@@ -180,7 +181,7 @@ def _declared_provider(deployment: Mapping[str, object]) -> str | None:
 
 def _bare_model(deployment: Mapping[str, object]) -> str | None:
     """The unprefixed cost map row a deployment reads: its `base_model`, else its model without the provider
-    when it declares no provider or that bare row is its provider's own"""
+    when that bare row exists and the deployment declares no provider or the row is its provider's own"""
     params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
     base_model: Final = _configured_model_info(deployment).get("base_model") or params.get("base_model")
     if isinstance(base_model, str):
@@ -189,8 +190,11 @@ def _bare_model(deployment: Mapping[str, object]) -> str | None:
     if not isinstance(model, str):
         return None
     bare: Final = model.partition("/")[2] or model
+    entry: Final = raw_cost_map_entry(bare)
+    if entry is None:
+        return None
     provider: Final = _declared_provider(deployment)
-    return bare if provider is None or (raw_cost_map_entry(bare) or {}).get("litellm_provider") == provider else None
+    return bare if provider is None or entry.get("litellm_provider") == provider else None
 
 
 def _provider_base_model_rows(deployments: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, str], ...]:
@@ -200,13 +204,19 @@ def _provider_base_model_rows(deployments: Sequence[Mapping[str, object]]) -> tu
     if not any(rows):
         return rows
     providers: Final = [_declared_provider(deployment) for deployment in deployments]
-    naming: Final = defaultdict[str, set[str | None]](set)
-    for deployment, provider in zip(deployments, providers, strict=True):
-        bare_model = _bare_model(deployment)
-        if bare_model is not None:
-            naming[bare_model].add(provider)
+    named: Final = sorted(
+        (
+            (model, provider)
+            for model, provider in zip(map(_bare_model, deployments), providers, strict=True)
+            if model is not None
+        ),
+        key=itemgetter(0),
+    )
+    naming: Final = {
+        model: frozenset(provider for _, provider in group) for model, group in groupby(named, key=itemgetter(0))
+    }
     return tuple(
-        {} if any(naming[model] - {provider} for model in row) else row
+        {} if any(naming.get(model, frozenset()) - {provider} for model in row) else row
         for row, provider in zip(rows, providers, strict=True)
     )
 
