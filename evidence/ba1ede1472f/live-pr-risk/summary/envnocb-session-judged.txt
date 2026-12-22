@@ -1,0 +1,13 @@
+== envnocb-session declared differences by rule:
+      3  D1 new root trace
+      3  D1 new root trace (traceresponse)
+      3  D1 no spans in caller trace
+      3  D1 server span is a root
+      8  D3 caller baggage/trace no longer on spans
+      3  D4 spend session follows proxy trace
+== undeclared differences: 0
+== capture gaps (group, side that had it): 
+== burst chat base: 
+== burst chat head: 
+== burst relay base: 
+== burst relay head: 

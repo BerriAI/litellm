@@ -1,0 +1,20 @@
+== env-mcp declared differences by rule:
+     10  D1 new root trace
+     10  D1 new root trace (traceresponse)
+     10  D1 no spans in caller trace
+     11  D1 server span is a root
+      6  D10 MCP SDK span leaves _meta trace
+      2  D12 MCP extra_headers traceparent sends the caller's header unchanged
+     22  D3 caller baggage/trace no longer on spans
+      4  D7 copied caller tracestate dropped
+      4  D7 relay sends proxy trace in place of copied caller traceparent
+== undeclared differences: 4
+== capture gaps (group, side that had it): 
+   mcp_sse | events: base=[{"post": "initialize", "status": 404}] head=[{"post": "initialize", "status": 202}, {"data": "result", "event": "message"}, {"post": "notifications/initialized", "status": 202}, {"post": "tools/call", "status": 202}, {"data": "result", "event": "message"}]
+   mcp_sse | wire.mcp:lprplain/mcp#tools/call.baggage: base="<absent>" head="none"
+   mcp_sse | wire.mcp:lprplain/mcp#tools/call.traceparent: base="<absent>" head="other:f03"
+   mcp_sse | wire.mcp:lprplain/mcp#tools/call.tracestate: base="<absent>" head="none"
+== burst chat base: 
+== burst chat head: 
+== burst relay base: 
+== burst relay head: 

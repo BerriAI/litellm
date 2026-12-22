@@ -1,0 +1,14 @@
+== envnootel-session declared differences by rule:
+      3  D1 new root trace
+      3  D1 new root trace (traceresponse)
+      2  D1 no spans in caller trace
+      2  D1 server span is a root
+      5  D3 caller baggage/trace no longer on spans
+      3  D4 spend session follows proxy trace
+      2  D6 langfuse trace follows proxy trace / named
+== undeclared differences: 0
+== capture gaps (group, side that had it): spans/base-only x1, spans/head-only x1
+== burst chat base: 
+== burst chat head: 
+== burst relay base: 
+== burst relay head: 

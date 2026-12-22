@@ -1,0 +1,18 @@
+== cfg-failure declared differences by rule:
+     13  D1 new root trace
+     13  D1 new root trace (traceresponse)
+     13  D1 no spans in caller trace
+     13  D1 server span is a root
+     35  D3 caller baggage/trace no longer on spans
+      9  D4 spend session follows proxy trace
+     12  D5 Mixpanel user.id not from baggage
+      9  D6 langfuse trace follows proxy trace / named
+      2  D7 copied caller tracestate dropped
+      2  D7 relay sends proxy trace in place of copied caller traceparent
+      3  D8 copied caller baggage dropped
+== undeclared differences: 0
+== capture gaps (group, side that had it): 
+== burst chat base: 
+== burst chat head: 
+== burst relay base: 
+== burst relay head: 

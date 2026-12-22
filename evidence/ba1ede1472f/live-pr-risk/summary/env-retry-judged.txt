@@ -1,0 +1,43 @@
+== env-retry declared differences by rule:
+     11  D1 new root trace
+     10  D1 new root trace (traceresponse)
+      2  D1 no spans in caller trace
+      3  D1 server span is a root
+      4  D3 caller baggage/trace no longer on spans
+      7  D4 spend session follows proxy trace
+      1  D5 Mixpanel user.id not from baggage
+      9  D6 langfuse trace follows proxy trace / named
+      4  D8 copied caller baggage dropped
+== undeclared differences: 27
+== capture gaps (group, side that had it): langfuse_trace/base-only x2, langfuse_trace/head-only x1, mixpanel_user_id/base-only x1, mixpanel_user_id/head-only x4, spans/base-only x4, spans/head-only x2
+   chat_meta_session_r0 | body_kind: base=null head="ok"
+   chat_meta_session_r0 | spend.end_user: base="<absent>" head=null
+   chat_meta_session_r0 | spend.session_id: base="<absent>" head="meta-value"
+   chat_meta_session_r0 | spend.tenant_tag: base="<absent>" head=true
+   chat_meta_session_r0 | status: base="EXC" head=200
+   chat_meta_session_r2 | body_kind: base="ok" head=null
+   chat_meta_session_r2 | proxy_trace: base="caller" head="none"
+   chat_meta_session_r2 | spend.end_user: base=null head="<absent>"
+   chat_meta_session_r2 | spend.session_id: base="meta-value" head="<absent>"
+   chat_meta_session_r2 | spend.tenant_tag: base=true head="<absent>"
+   chat_meta_session_r2 | status: base=200 head="EXC"
+   chat_meta_session_r2 | traceresponse: base="caller" head="absent"
+   relay_preserve_eqcfg_r0 | body_kind: base="ok" head=null
+   relay_preserve_eqcfg_r0 | proxy_trace: base="new" head="none"
+   relay_preserve_eqcfg_r0 | spend.end_user: base=null head="<absent>"
+   relay_preserve_eqcfg_r0 | spend.session_id: base="uuid-like" head="<absent>"
+   relay_preserve_eqcfg_r0 | spend.tenant_tag: base=true head="<absent>"
+   relay_preserve_eqcfg_r0 | status: base=200 head="EXC"
+   relay_preserve_eqcfg_r0 | traceresponse: base="proxy" head="absent"
+   relay_preserve_eqcfg_r0 | wire.oai:rhdrtpts/v1/chat/completions.traceparent: base="proxy:f01" head="configured:exact:f01"
+   relay_preserve_eqcfg_r0 | wire.oai:rhdrtpts/v1/chat/completions.tracestate: base="caller" head="configured"
+   relay_preserve_eqcfg_r1 | wire.oai:rhdrtpts/v1/chat/completions.traceparent: base="proxy:f01" head="configured:exact:f01"
+   relay_preserve_eqcfg_r1 | wire.oai:rhdrtpts/v1/chat/completions.tracestate: base="caller" head="configured"
+   relay_preserve_eqcfg_r2 | wire.oai:rhdrtpts/v1/chat/completions.traceparent: base="proxy:f01" head="configured:exact:f01"
+   relay_preserve_eqcfg_r2 | wire.oai:rhdrtpts/v1/chat/completions.tracestate: base="caller" head="configured"
+   relay_preserve_eqcfg_r3 | wire.oai:rhdrtpts/v1/chat/completions.traceparent: base="proxy:f01" head="configured:exact:f01"
+   relay_preserve_eqcfg_r3 | wire.oai:rhdrtpts/v1/chat/completions.tracestate: base="caller" head="configured"
+== burst chat base: 
+== burst chat head: 
+== burst relay base: 
+== burst relay head: 

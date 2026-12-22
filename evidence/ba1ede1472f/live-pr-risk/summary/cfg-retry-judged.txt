@@ -1,0 +1,24 @@
+== cfg-retry declared differences by rule:
+     13  D1 new root trace
+     12  D1 new root trace (traceresponse)
+     13  D1 no spans in caller trace
+     17  D1 server span is a root
+     31  D3 caller baggage/trace no longer on spans
+      8  D4 spend session follows proxy trace
+     12  D5 Mixpanel user.id not from baggage
+     12  D6 langfuse trace follows proxy trace / named
+      4  D8 copied caller baggage dropped
+== undeclared differences: 8
+== capture gaps (group, side that had it): 
+   relay_preserve_eqcfg_r0 | wire.oai:rhdrtpts/v1/chat/completions.traceparent: base="proxy:f01" head="configured:exact:f01"
+   relay_preserve_eqcfg_r0 | wire.oai:rhdrtpts/v1/chat/completions.tracestate: base="caller" head="configured"
+   relay_preserve_eqcfg_r1 | wire.oai:rhdrtpts/v1/chat/completions.traceparent: base="proxy:f01" head="configured:exact:f01"
+   relay_preserve_eqcfg_r1 | wire.oai:rhdrtpts/v1/chat/completions.tracestate: base="caller" head="configured"
+   relay_preserve_eqcfg_r2 | wire.oai:rhdrtpts/v1/chat/completions.traceparent: base="proxy:f01" head="configured:exact:f01"
+   relay_preserve_eqcfg_r2 | wire.oai:rhdrtpts/v1/chat/completions.tracestate: base="caller" head="configured"
+   relay_preserve_eqcfg_r3 | wire.oai:rhdrtpts/v1/chat/completions.traceparent: base="proxy:f01" head="configured:exact:f01"
+   relay_preserve_eqcfg_r3 | wire.oai:rhdrtpts/v1/chat/completions.tracestate: base="caller" head="configured"
+== burst chat base: 
+== burst chat head: 
+== burst relay base: 
+== burst relay head: 

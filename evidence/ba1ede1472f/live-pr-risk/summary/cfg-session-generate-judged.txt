@@ -1,0 +1,13 @@
+== cfg-session-generate declared differences by rule:
+      3  D1 new root trace
+      3  D1 new root trace (traceresponse)
+      3  D3 caller baggage/trace no longer on spans
+      3  D4 spend session follows proxy trace
+      1  D5 Mixpanel user.id not from baggage
+      2  D6 langfuse trace follows proxy trace / named
+== undeclared differences: 0
+== capture gaps (group, side that had it): mixpanel_user_id/base-only x1, mixpanel_user_id/head-only x2, spans/base-only x1, spans/head-only x2
+== burst chat base: 
+== burst chat head: 
+== burst relay base: 
+== burst relay head: 

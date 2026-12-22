@@ -1,0 +1,23 @@
+== cfg-session-reject declared differences by rule:
+      3  D1 new root trace
+      3  D1 new root trace (traceresponse)
+      3  D4 spend session follows proxy trace
+      2  D6 langfuse trace follows proxy trace / named
+== undeclared differences: 12
+== capture gaps (group, side that had it): mixpanel_user_id/base-only x3, spans/base-only x5
+   sess_bag_only | body_kind: base="ok" head="error"
+   sess_bag_only | spend.tenant_tag: base=true head=false
+   sess_bag_only | status: base=200 head=400
+   sess_bag_only | wire.oai:model/v1/chat/completions.baggage: base="none" head="<absent>"
+   sess_bag_only | wire.oai:model/v1/chat/completions.traceparent: base="none" head="<absent>"
+   sess_bag_only | wire.oai:model/v1/chat/completions.tracestate: base="none" head="<absent>"
+   sess_bag_tp | body_kind: base="ok" head="error"
+   sess_bag_tp | spend.tenant_tag: base=true head=false
+   sess_bag_tp | status: base=200 head=400
+   sess_bag_tp | wire.oai:model/v1/chat/completions.baggage: base="none" head="<absent>"
+   sess_bag_tp | wire.oai:model/v1/chat/completions.traceparent: base="none" head="<absent>"
+   sess_bag_tp | wire.oai:model/v1/chat/completions.tracestate: base="none" head="<absent>"
+== burst chat base: 
+== burst chat head: 
+== burst relay base: 
+== burst relay head: 
