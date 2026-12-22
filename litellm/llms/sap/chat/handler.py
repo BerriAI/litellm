@@ -39,8 +39,9 @@ def newest_orchestration_deployment_url(candidates: Sequence[tuple[str, str, htt
     )
     if deployments:
         return max(deployments, key=lambda deployment: deployment[1])[0]
-    failed_lookup: Final = next((configuration for _, _, configuration in candidates if configuration.is_error), None)
-    if failed_lookup is not None:
+    failed_lookups: Final = tuple(configuration for _, _, configuration in candidates if configuration.is_error)
+    if failed_lookups:
+        failed_lookup: Final = max(failed_lookups, key=lambda response: response.status_code)
         raise GenAIHubOrchestrationError(status_code=failed_lookup.status_code, message=failed_lookup.text)
     raise GenAIHubOrchestrationError(
         status_code=404,
