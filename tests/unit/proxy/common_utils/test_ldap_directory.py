@@ -667,12 +667,16 @@ def test_member_uid_matching_no_account_ignores_contacts_and_computers_without_a
 
 
 @pytest.mark.parametrize("mail", [[], ["one@example.org", "two@example.org"], [" "]])
-def test_member_with_a_missing_or_multivalued_identity_fails_its_group(mail: list[str]):
+@pytest.mark.parametrize(("member_attribute", "alice", "bob"), [("member", ALICE, BOB), ("memberUid", "alice", "bob")])
+def test_member_with_a_missing_or_multivalued_identity_fails_its_group(
+    member_attribute: str, alice: str, bob: str, mail: list[str]
+):
+    settings: Final = SETTINGS.model_copy(update={"member_attribute": member_attribute})
     connection: Final = Connection(
-        [group("project-a", member=[ALICE, BOB]), group("project-b", member=[ALICE])],
+        [group("project-a", **{member_attribute: [alice, bob]}), group("project-b", **{member_attribute: [alice]})],
         [person("alice"), person("bob", mail=mail)],
     )
-    assert read_directory(SETTINGS, connection) == (
+    assert read_directory(settings, connection) == (
         DirectoryError("LDAP member identity is missing or multivalued", group_dn("project-a")),
         team("project-b", "alice"),
     )
