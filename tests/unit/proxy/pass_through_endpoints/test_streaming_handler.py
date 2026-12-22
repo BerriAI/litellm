@@ -687,3 +687,74 @@ def test_a_flat_priced_fal_submit_relayed_as_a_stream_is_billed_its_request_pric
     assert kwargs["response_cost"] == pytest.approx(2 * FAL_FLAT_PRICE)
     assert kwargs["model"] == FAL_FLAT_PRICED_MODEL
     assert kwargs["custom_llm_provider"] == "fal_ai"
+
+
+PRICED_STREAM_ANTHROPIC_MODEL: Final = "claude-stream-price-under-test"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "endpoint_type,cost_per_request,expected",
+    [
+        (EndpointType.GENERIC, 0.5, 0.5),
+        (EndpointType.GENERIC, 0.0, 0),
+        (EndpointType.ANTHROPIC, 0.0, 10 * 0.001 + 5 * 0.002),
+        (EndpointType.ANTHROPIC, None, 10 * 0.001 + 5 * 0.002),
+    ],
+)
+async def test_a_stream_is_billed_the_configured_cost_per_request_and_keeps_its_token_cost_without_one(
+    monkeypatch: pytest.MonkeyPatch, endpoint_type: EndpointType, cost_per_request: float | None, expected: float
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        PRICED_STREAM_ANTHROPIC_MODEL,
+        {
+            "input_cost_per_token": 0.001,
+            "output_cost_per_token": 0.002,
+            "litellm_provider": "anthropic",
+            "mode": "chat",
+        },
+    )
+    message: Final = {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": PRICED_STREAM_ANTHROPIC_MODEL,
+        "content": [],
+        "usage": {"input_tokens": 10, "output_tokens": 1},
+    }
+    events: Final = (
+        {"type": "message_start", "message": message},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}},
+        {"type": "message_stop"},
+    )
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="unknown",
+        messages=[{"role": "user", "content": "ping"}],
+        stream=True,
+        call_type="pass_through_endpoint",
+        start_time=datetime(2025, 1, 1),
+        litellm_call_id="priced-stream",
+        function_id="priced-stream",
+    )
+    logging_obj.optional_params = {}
+    logging_obj.litellm_params = {}
+    logging_obj.model_call_details["custom_llm_provider"] = "anthropic"
+    logging_obj.model_call_details["passthrough_logging_payload"] = {"cost_per_request": cost_per_request}
+
+    await PassThroughStreamingHandler.route_streaming_logging_to_handler(
+        litellm_logging_obj=logging_obj,
+        passthrough_success_handler_obj=PassThroughEndpointLogging(),
+        url_route="https://upstream.example/v1/messages",
+        request_body={"model": PRICED_STREAM_ANTHROPIC_MODEL, "stream": True},
+        endpoint_type=endpoint_type,
+        start_time=datetime(2025, 1, 1),
+        raw_bytes=[f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in events],
+        end_time=datetime(2025, 1, 1),
+    )
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert logging_obj.model_call_details["standard_logging_object"]["response_cost"] == pytest.approx(expected)

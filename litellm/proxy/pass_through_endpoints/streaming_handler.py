@@ -23,7 +23,7 @@ from litellm.llms.custom_httpx.stream_close import cut_at_first_output_deadline
 from litellm.proxy._types import PassThroughEndpointLoggingResultValues
 from litellm.proxy.common_utils.sse_keepalive import split_complete_sse_frames
 from litellm.types.llms.openai import ResponsesAPIResponse
-from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
+from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType, PassthroughStandardLoggingPayload
 from litellm.types.utils import StandardPassThroughResponseObject, Usage
 
 from .background_response_creator import (
@@ -590,7 +590,7 @@ class PassThroughStreamingHandler:
                 await passthrough_success_handler_obj.settle_for_creator(settlement)
             (
                 standard_logging_response_object,
-                kwargs,
+                stream_kwargs,
             ) = await asyncify(PassThroughStreamingHandler._build_passthrough_logging_result)(
                 litellm_logging_obj=litellm_logging_obj,
                 passthrough_success_handler_obj=passthrough_success_handler_obj,
@@ -602,6 +602,12 @@ class PassThroughStreamingHandler:
                 end_time=end_time,
                 model=model,
                 background_response_settled_before=leaves_the_caller_unbilled(settlement),
+            )
+            kwargs: Final = passthrough_success_handler_obj.set_cost_per_request(
+                logging_obj=litellm_logging_obj,
+                passthrough_logging_payload=litellm_logging_obj.model_call_details.get("passthrough_logging_payload")
+                or PassthroughStandardLoggingPayload(),
+                kwargs=stream_kwargs,
             )
             agents_call: Final = (
                 openai_agents_sessions_call(
