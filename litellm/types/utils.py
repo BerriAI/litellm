@@ -4870,6 +4870,7 @@ class LlmProviders(str, Enum):
     NVIDIA_NIM = "nvidia_nim"
     NVIDIA_RIVA = "nvidia_riva"
     GNANI = "gnani"
+    SPERO = "spero"
     SONIOX = "soniox"
     ZOOM_AI = "zoom_ai"
     CEREBRAS = "cerebras"

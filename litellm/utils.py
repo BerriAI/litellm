@@ -5404,7 +5404,7 @@ def get_optional_params_transcription(
     drops_unsupported_params: Final = normalized_drop_params is True or litellm.drop_params is True
     transcription_params: Final = (
         OPENAI_TRANSCRIPTION_PARAMS
-        if sends_through_openai_sdk or drops_unsupported_params or custom_llm_provider == "gnani"
+        if sends_through_openai_sdk or drops_unsupported_params or custom_llm_provider in ("gnani", "spero")
         else [param for param in OPENAI_TRANSCRIPTION_PARAMS if param not in _OPENAI_SDK_ONLY_TRANSCRIPTION_PARAMS]
     )
     extra_openai_params: Final = GNANI_REJECTED_OPENAI_TRANSCRIPTION_PARAMS if custom_llm_provider == "gnani" else ()
@@ -5419,7 +5419,7 @@ def get_optional_params_transcription(
             message="`stream` must be a boolean. To drop it from the call, set `litellm.drop_params = True`.",
         )
 
-    gnani_stream_off: Final = custom_llm_provider == "gnani" and transcription_stream_flag(stream) is False
+    gnani_stream_off: Final = custom_llm_provider in ("gnani", "spero") and transcription_stream_flag(stream) is False
     stream_ignored: Final = stream_unset or malformed_stream or gnani_stream_off
     passed_entries: Final[Mapping[str, object]] = MappingProxyType(passed_params)
     non_default_params: Final = {
@@ -9280,6 +9280,11 @@ def validate_environment(
                 missing_keys.append("GEMINI_API_KEY")
         elif custom_llm_provider == "gnani" and not os.environ.get("GNANI_API_KEY"):
             missing_keys.append("GNANI_API_KEY")
+        elif custom_llm_provider == "spero":
+            if "SPERO_API_KEY" in os.environ:
+                keys_in_environment = True
+            else:
+                missing_keys.append("SPERO_API_KEY")
         elif custom_llm_provider == "groq":
             if "GROQ_API_KEY" in os.environ:
                 keys_in_environment = True
@@ -11779,6 +11784,12 @@ class ProviderConfigManager:
             )
 
             return SonioxAudioTranscriptionConfig()
+        elif litellm.LlmProviders.SPERO == provider:
+            from litellm.llms.spero.audio_transcription.transformation import (
+                SperoAudioTranscriptionConfig,
+            )
+
+            return SperoAudioTranscriptionConfig()
         elif litellm.LlmProviders.ZOOM_AI == provider:
             from litellm.llms.zoom_ai.audio_transcription.transformation import (
                 ZoomAIAudioTranscriptionConfig,
@@ -12972,6 +12983,10 @@ class ProviderConfigManager:
             from litellm.llms.openrouter.text_to_speech.transformation import OpenRouterTextToSpeechConfig
 
             return OpenRouterTextToSpeechConfig()
+        elif litellm.LlmProviders.SPERO == provider:
+            from litellm.llms.spero.text_to_speech.transformation import SperoTextToSpeechConfig
+
+            return SperoTextToSpeechConfig()
         return None
 
     @staticmethod

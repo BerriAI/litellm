@@ -79012,6 +79012,83 @@
         "deprecation_source": "https://docs.soniox.com/stt/models",
         "successor_model": "soniox/stt-rt-v5"
     },
+    "spero/odesa-1-fast": {
+        "input_cost_per_second": 1.5e-05,
+        "litellm_provider": "spero",
+        "metadata": {
+            "calculation": "$0.054/3600 seconds = $0.000015 per second",
+            "original_pricing_per_hour": 0.054
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://spero.audio/speech-to-text",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ],
+        "supported_modalities": [
+            "audio"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_audio_input": true
+    },
+    "spero/odesa-1-mini": {
+        "input_cost_per_second": 1e-05,
+        "litellm_provider": "spero",
+        "metadata": {
+            "calculation": "$0.036/3600 seconds = $0.00001 per second",
+            "original_pricing_per_hour": 0.036
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://spero.audio/speech-to-text",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ],
+        "supported_modalities": [
+            "audio"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_audio_input": true
+    },
+    "spero/odesa-1-pro": {
+        "input_cost_per_second": 2.5e-05,
+        "litellm_provider": "spero",
+        "metadata": {
+            "calculation": "$0.09/3600 seconds = $0.000025 per second",
+            "original_pricing_per_hour": 0.09
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://spero.audio/speech-to-text",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ],
+        "supported_modalities": [
+            "audio"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_audio_input": true
+    },
+    "spero/spero-v1": {
+        "input_cost_per_character": 2e-05,
+        "litellm_provider": "spero",
+        "metadata": {
+            "calculation": "$20.00/1,000,000 characters = $0.00002 per character",
+            "notes": "Spero TTS bills per character of input text."
+        },
+        "mode": "audio_speech",
+        "output_cost_per_character": 0.0,
+        "source": "https://spero.audio/text-to-speech",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
     "zoom_ai/add-on/diarization": {
         "input_cost_per_second": 1.333e-05,
         "litellm_provider": "zoom_ai",

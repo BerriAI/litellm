@@ -8081,7 +8081,7 @@ def transcription(
                 shared_session=shared_session,
             )
         except BaseLLMException as exc:
-            if custom_llm_provider != "gnani":
+            if custom_llm_provider not in ("gnani", "spero"):
                 raise
             raise exception_type(model=model, custom_llm_provider=custom_llm_provider, original_exception=exc)
     else:
@@ -8224,12 +8224,13 @@ def speech(
 
     # Map OpenAI params to provider-specific params if config exists
     if text_to_speech_provider_config is not None:
+        map_kwargs: Final = {**kwargs, "stream": True} if custom_llm_provider == "spero" and stream_audio else kwargs
         voice, optional_params = text_to_speech_provider_config.map_openai_params(
             model=model,
             optional_params=optional_params,
             voice=voice,
             drop_params=False,
-            kwargs=kwargs,
+            kwargs=map_kwargs,
         )
 
     logging_obj: Final[LiteLLMLoggingObj] = cast(LiteLLMLoggingObj, kwargs.get("litellm_logging_obj"))
@@ -8492,11 +8493,16 @@ def speech(
             _is_async=aspeech or False,
             stream=stream_audio,
         )
-    elif custom_llm_provider in ("gnani", "gradium", "openrouter") and text_to_speech_provider_config is not None:
+    elif (
+        custom_llm_provider in ("gnani", "gradium", "openrouter", "spero")
+        and text_to_speech_provider_config is not None
+    ):
         if api_base is not None:
             litellm_params_dict["api_base"] = api_base
         if api_key is not None:
             litellm_params_dict["api_key"] = api_key
+        if custom_llm_provider == "spero" and stream_audio:
+            litellm_params_dict["__spero_stream__"] = True
 
         try:
             response = base_llm_http_handler.text_to_speech_handler(  # rebind-ok: set per provider branch  # pyright: ignore[reportUnknownMemberType]  # untyped shared TTS handler, as for every provider branch
