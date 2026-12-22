@@ -7,8 +7,8 @@
 use axum::http::Uri;
 use litellm_config::{LitellmParams, Model, Spelled};
 use litellm_core_utils::get_llm_provider_logic::LlmProviders;
+use litellm_gateway_inference::latest_alias;
 use litellm_inference::provider::resolve_llm_provider;
-use litellm_model_catalog::Catalog;
 use litellm_router_core::{Reached, registry::DeploymentFilter};
 use serde_json::{Map, Value};
 
@@ -79,6 +79,9 @@ pub(in crate::admit) fn model(
     let Some(reached) = admit.router.reach_for_team(model, team_id) else {
         return Some(Reason::new(Refused::Model, "unknown_model"));
     };
+    if let Some(over) = counted_as_another(admit, model, &reached) {
+        return Some(Reason::new(Refused::Model, over));
+    }
     reached
         .iter()
         .enumerate()
@@ -92,6 +95,41 @@ pub(in crate::admit) fn model(
             }
         })
         .map(|over| Reason::new(Refused::Model, over))
+}
+
+/// The latest alias that makes Python authorize or count the call as another model than the one it
+/// names. A name that is an alias itself is limited and budgeted under its versioned name too
+/// (`expand_model_latest_alias`). A group whose deployments are an alias is replaced, before the
+/// key's model list is read, by a group that names the versioned model
+/// (`latest_alias_versioned_models`).
+fn counted_as_another(admit: &Admit, model: &str, reached: &[Reached]) -> Option<Box<str>> {
+    let cost_map = admit.inference.as_ref()?.cost_map();
+    let expanded = |name: &str| latest_alias::expanded(name, cost_map.catalog());
+    let groups = reached.iter().map(|reached| reached.group.as_str());
+    if let Some(name) = std::iter::once(model)
+        .chain(groups)
+        .find(|name| expanded(name).is_some())
+    {
+        return Some(format!("latest alias {name}").into());
+    }
+    let group = reached.first()?.group.as_str();
+    let registry = admit.router.registry();
+    let versioned: Vec<String> = registry
+        .deployments(&DeploymentFilter {
+            model_name: Some(group),
+            ..DeploymentFilter::default()
+        })
+        .iter()
+        .filter_map(|deployment| expanded(&deployment.params.model))
+        .collect();
+    if versioned.is_empty() {
+        return None;
+    }
+    registry
+        .deployments(&DeploymentFilter::default())
+        .iter()
+        .find(|other| other.model_name != group && versioned.contains(&other.params.model))
+        .map(|other| format!("latest alias served as {}", other.model_name).into())
 }
 
 /// What a router setting the Rust host does not serve for the group `reached`, or the first of
@@ -142,39 +180,6 @@ fn unserved_in_group(admit: &Admit, reached: &Reached) -> Option<Box<str>> {
                     .into()
                 })
         })
-        .or_else(|| {
-            let cost_map = admit.inference.as_ref()?.cost_map();
-            admit
-                .router
-                .registry()
-                .deployments(&DeploymentFilter {
-                    model_name: Some(group),
-                    ..DeploymentFilter::default()
-                })
-                .iter()
-                .find_map(|deployment| {
-                    alias(
-                        cost_map.catalog(),
-                        deployment.provider(),
-                        &deployment.params.model,
-                    )
-                })
-                .map(|alias| format!("model_list.litellm_params.model alias {alias}").into())
-        })
-}
-
-/// The name `catalog` holds `model` of `provider` under as another model's alias, as it holds
-/// `claude-haiku-latest`. Python sends the model the alias stands for
-/// (`resolve_model_latest_alias`), and the Rust app sends the name as written.
-fn alias(catalog: &Catalog, provider: &str, model: &str) -> Option<Box<str>> {
-    let name = model
-        .strip_prefix(provider)
-        .and_then(|rest| rest.strip_prefix('/'))
-        .unwrap_or(model);
-    [format!("{provider}/{name}"), name.to_owned()]
-        .into_iter()
-        .find(|key| catalog.aliases().contains_key(key))
-        .map(String::into_boxed_str)
 }
 
 fn of_provider(provider: &str) -> Box<str> {

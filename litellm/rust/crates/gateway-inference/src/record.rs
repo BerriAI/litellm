@@ -148,6 +148,11 @@ pub(crate) fn stream_head(headers: Vec<(String, String)>) {
     note(|record| record.provider_headers = headers);
 }
 
+/// The model called for the alias the deployment of the attempt in scope names.
+pub(crate) fn alias_target(model: &str) {
+    note(|record| record.alias_target = Some(model.to_owned()));
+}
+
 /// Changes what the attempt this code runs in recorded. Outside an attempt, which is a bug, it
 /// does nothing.
 fn note(change: impl FnOnce(&mut AttemptRecord)) {

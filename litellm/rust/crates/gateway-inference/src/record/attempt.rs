@@ -25,6 +25,8 @@ use crate::Error;
 pub struct AttemptRecord {
     #[redact(with = "[REDACTED]")]
     pub deployment: Arc<Deployment>,
+    /// The model that was called for the cost map alias the deployment names, without its provider.
+    pub alias_target: Option<String>,
     /// The wire URL the attempt called.
     #[redact(with = "[REDACTED]")]
     pub url: Option<String>,
@@ -54,6 +56,7 @@ impl AttemptRecord {
     pub fn on(deployment: Arc<Deployment>) -> Self {
         Self {
             deployment,
+            alias_target: None,
             url: None,
             started: None,
             sent: None,

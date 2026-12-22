@@ -637,6 +637,39 @@ async fn a_cost_map_installed_after_boot_shapes_the_next_call() {
     assert_eq!(sent, [Value::Null, json!("fast")]);
 }
 
+#[rstest]
+#[case::an_alias(json!({"claude-9": {"litellm_provider": "anthropic"}, "claude-latest": {"alias_of": "claude-9"}}), "claude-9")]
+#[case::another_providers_alias(
+    json!({"claude-9": {"litellm_provider": "openrouter"}, "claude-latest": {"alias_of": "claude-9"}}),
+    "claude-latest"
+)]
+#[tokio::test]
+async fn a_deployment_named_by_an_alias_is_sent_the_model_it_stands_for(
+    #[case] cost_map: Value,
+    #[case] sent: &str,
+) {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(message_response())
+        .mount(&upstream)
+        .await;
+    let (app, gateway) =
+        support::app_and_gateway("anthropic/claude-latest", &upstream.uri(), json!({}));
+    gateway.install(support::cost_map(cost_map));
+
+    let response = support::post(
+        app,
+        "/v1/messages",
+        messages_request("public/model", json!({"max_tokens": 16})),
+    )
+    .await;
+
+    assert_eq!(response.status().as_u16(), 200);
+    let received = upstream.received_requests().await.unwrap();
+    assert_eq!(received[0].body_json::<Value>().unwrap()["model"], sent);
+}
+
 fn message_response() -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_json(json!({
         "id": "msg_test", "type": "message", "role": "assistant", "model": "test-model",

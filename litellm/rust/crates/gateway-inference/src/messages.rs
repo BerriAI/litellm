@@ -1,6 +1,6 @@
 //! `POST /v1/messages`, as the Python proxy's `anthropic_response` serves it.
 
-use std::time::Duration;
+use std::{borrow::Cow, time::Duration};
 
 use axum::{Json, body::Bytes, http::HeaderMap, response::Response};
 use futures_util::StreamExt;
@@ -34,6 +34,7 @@ use crate::{
     CallType, Checked, Error, Gateway, JsonObject,
     call_controls::{self, CallControls},
     error::ErrorFormat,
+    latest_alias,
     model_restamp::{ReportedModel, Stamp},
     observed_stream::ObservedStream,
     pricing,
@@ -189,8 +190,12 @@ impl<H: Host> RouteAttempt for MessagesAttempt<'_, H> {
     }
 
     async fn run(&self, attempt: &Attempt) -> Result<Self::Output, Error> {
-        let deployment = &attempt.deployment;
         let cost_map = self.gateway.cost_map();
+        let called = latest_alias::resolved(&attempt.deployment, cost_map.catalog());
+        if let Cow::Owned(target) = &called {
+            record::alias_target(target.served_model().model);
+        }
+        let deployment = &*called;
         let mut shaping = shaping(
             deployment,
             cost_map.catalog(),
