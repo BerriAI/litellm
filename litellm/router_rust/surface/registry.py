@@ -197,6 +197,8 @@ _CACHE_PRICING_FIELDS: Final = (
     "cache_read_input_token_cost",
     "cache_read_input_token_cost_above_200k_tokens",
 )
+_CACHE_RATE_PREFIXES: Final = ("cache_read_input_token_cost", "cache_creation_input_token_cost")
+_TOKEN_THRESHOLD: Final = re.compile(r"_above_\d+k?_tokens")
 _TIME_WINDOW_PRICING_FIELDS: Final = ("off_peak_pricing", "scheduled_pricing")
 _UPLIFT_MULTIPLIER_MARKER: Final = "_uplift_multiplier"
 _OFF_PEAK_BASE_RATE_FIELDS: Final = (
@@ -324,6 +326,14 @@ def _backend_cost_entry(
     return _MODEL_INFO_ADAPTER.validate_python(entry) if isinstance(entry, dict) else None
 
 
+def _is_threshold_variant_of_set_cache_rate(field: str, model_info: Mapping[str, object]) -> bool:
+    return (
+        field.startswith(_CACHE_RATE_PREFIXES)
+        and ABOVE_THRESHOLD_COST_KEY_PATTERN.search(field) is not None
+        and model_info.get(_TOKEN_THRESHOLD.sub("", field, count=1)) is not None
+    )
+
+
 def _inherited_cache_pricing(
     host: "PythonHost", model_info: Mapping[str, object], backend_model: str, provider: str | None
 ) -> Mapping[str, object]:
@@ -333,7 +343,11 @@ def _inherited_cache_pricing(
         if model_info.get("cache_read_input_token_cost") is not None
         else (*_CACHE_PRICING_FIELDS, "explicit_cache_read_input_token_cost")
     )
-    missing_fields: Final = tuple(field for field in inherited_fields if model_info.get(field) is None)
+    missing_fields: Final = tuple(
+        field
+        for field in inherited_fields
+        if model_info.get(field) is None and not _is_threshold_variant_of_set_cache_rate(field, model_info)
+    )
     if not missing_fields:
         return {}
     try:
@@ -460,10 +474,6 @@ def _inherited_unset_prices(
         model_info.get(field) is not None for field in ("input_cost_per_token", "output_cost_per_token")
     )
     superseded: Final = base_fields_replaced_by(model_info)
-    replaced_cache_read_variants: Final = (
-        *(("_tokens",) if model_info.get("cache_read_input_token_cost") is not None else ()),
-        *(("_batches",) if model_info.get("cache_read_input_token_cost_batches") is not None else ()),
-    )
     modality_rates_of_set_directions: Final = tuple(
         f"{direction}_cost_per_"
         for direction in ("input", "output")
@@ -479,9 +489,7 @@ def _inherited_unset_prices(
             for field, value in backend_entry.items()
             if (
                 _is_token_rate(field)
-                and not (
-                    field.startswith("cache_read_input_token_cost_") and field.endswith(replaced_cache_read_variants)
-                )
+                and not _is_threshold_variant_of_set_cache_rate(field, model_info)
                 and not field.startswith(modality_rates_of_set_directions)
                 and not (field.endswith("_batches") and field.startswith(batch_rates_of_set_directions))
             )
