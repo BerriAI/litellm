@@ -7,9 +7,7 @@ import asyncio
 import math
 import os
 import sys
-from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
-from contextlib import contextmanager
-from contextvars import ContextVar
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime
 from functools import partial
@@ -401,29 +399,6 @@ def _number_or_none(value: object, limit: TypeAdapter[_SeriesLimitT]) -> _Series
         return limit.validate_python(value)
     except ValidationError:
         return None
-
-
-def _provider_call_started_at(request_kwargs: Mapping[str, object]) -> float | None:
-    started: Final = request_kwargs.get("api_call_start_time")
-    return started.timestamp() if isinstance(started, datetime) else None
-
-
-_LOGGED_REQUEST_SENT_AT: Final[ContextVar[float | None]] = ContextVar(
-    "litellm_prometheus_logged_request_sent_at", default=None
-)
-
-
-@contextmanager
-def _logging_request(sent_at: float | None) -> Generator[None]:
-    """
-    Hands the deployment state setters, while the block runs, when the provider call of the request being logged
-    started.
-    """
-    token: Final = _LOGGED_REQUEST_SENT_AT.set(sent_at)
-    try:
-        yield
-    finally:
-        _LOGGED_REQUEST_SENT_AT.reset(token)
 
 
 def _gauge_reading_or_none(value: object) -> float | None:
@@ -4004,14 +3979,13 @@ class PrometheusLogger(CustomLogger):
             """
             # Only mark a deployment outage when one was actually picked.
             if deployment_selected:
-                with _logging_request(_provider_call_started_at(request_kwargs)):
-                    self._set_deployment_state_after_failure(
-                        refused_prompt=refused_prompt,
-                        litellm_model_name=litellm_model_name or "",
-                        model_id=model_id,
-                        api_base=api_base,
-                        api_provider=llm_provider or "",
-                    )
+                self._set_deployment_state_after_failure(
+                    refused_prompt=refused_prompt,
+                    litellm_model_name=litellm_model_name or "",
+                    model_id=model_id,
+                    api_base=api_base,
+                    api_provider=llm_provider or "",
+                )
             _deployment_label_ctx: Final = PrometheusLabelFactoryContext(enum_values)
             if refused_prompt:
                 PrometheusLogger._inc_labeled_counter(
@@ -4284,13 +4258,12 @@ class PrometheusLogger(CustomLogger):
             log these labels
             ["litellm_model_name", "requested_model", model_id", "api_base", "api_provider"]
             """
-            with _logging_request(llm_call_started_at_seconds):
-                self.set_deployment_healthy(
-                    litellm_model_name=litellm_model_name or "",
-                    model_id=model_id or "",
-                    api_base=api_base or "",
-                    api_provider=llm_provider or "",
-                )
+            self.set_deployment_healthy(
+                litellm_model_name=litellm_model_name or "",
+                model_id=model_id or "",
+                api_base=api_base or "",
+                api_provider=llm_provider or "",
+            )
 
             PrometheusLogger._inc_labeled_counter(
                 self,
@@ -4754,7 +4727,7 @@ class PrometheusLogger(CustomLogger):
         api_provider: object,
     ):
         self._deployment_state_tracker.healthy(
-            DeploymentStateSeries(litellm_model_name, model_id, api_base, api_provider), _LOGGED_REQUEST_SENT_AT.get()
+            DeploymentStateSeries(litellm_model_name, model_id, api_base, api_provider)
         )
 
     def _set_deployment_state_after_failure(
@@ -4779,7 +4752,7 @@ class PrometheusLogger(CustomLogger):
         api_provider: object,
     ):
         self._deployment_state_tracker.partial_outage(
-            DeploymentStateSeries(litellm_model_name, model_id, api_base, api_provider), _LOGGED_REQUEST_SENT_AT.get()
+            DeploymentStateSeries(litellm_model_name, model_id, api_base, api_provider)
         )
 
     def set_deployment_complete_outage(

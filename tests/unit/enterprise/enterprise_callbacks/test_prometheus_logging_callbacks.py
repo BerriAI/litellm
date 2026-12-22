@@ -1210,16 +1210,22 @@ def test_the_public_state_setter_writes_the_given_labels_straight_to_the_gauge(
     assert deployment_state_values("dep-1") == [2.0]
 
 
-@pytest.mark.parametrize("record_request_outcome", ["set_deployment_healthy", "set_deployment_partial_outage"])
-def test_cooldown_marks_the_series_the_request_path_wrote_and_the_next_success_clears_it(
-    prometheus_logger: PrometheusLogger, deployment_state_values: DeploymentStateValues, record_request_outcome: str
+@pytest.mark.parametrize(
+    ("record_request_outcome", "request_line"),
+    [("set_deployment_healthy", 0.0), ("set_deployment_partial_outage", 1.0)],
+)
+def test_a_cooldown_writes_two_on_the_group_line_only_and_the_next_success_clears_it(
+    prometheus_logger: PrometheusLogger,
+    deployment_state_values: DeploymentStateValues,
+    record_request_outcome: str,
+    request_line: float,
 ) -> None:
     prometheus_logger.set_deployment_healthy(**{**REQUEST_SERIES, "model_id": "dep-2"})
     getattr(prometheus_logger, record_request_outcome)(**REQUEST_SERIES)
 
     prometheus_logger.set_deployment_complete_outage(**LABELS_DERIVED_FROM_CONFIG)
 
-    assert deployment_state_values("dep-1") == [2.0, 2.0]
+    assert deployment_state_values("dep-1") == [request_line, 2.0]
     assert deployment_state_values("dep-2") == [0.0]
 
     prometheus_logger.set_deployment_healthy(**REQUEST_SERIES)
@@ -1227,7 +1233,7 @@ def test_cooldown_marks_the_series_the_request_path_wrote_and_the_next_success_c
     assert deployment_state_values("dep-1") == [0.0, 0.0]
 
 
-def test_a_cooldown_writes_two_on_the_model_group_series_too_and_the_next_success_clears_it(
+def test_a_cooldown_leaves_the_request_line_as_its_requests_wrote_it_and_the_next_success_clears_the_group_line(
     prometheus_logger: PrometheusLogger, deployment_state_samples: Callable[[str], list[Sample]]
 ) -> None:
     prometheus_logger.set_deployment_healthy(**REQUEST_SERIES)
@@ -1238,7 +1244,7 @@ def test_a_cooldown_writes_two_on_the_model_group_series_too_and_the_next_succes
     }
     prometheus_logger.set_deployment_healthy(**REQUEST_SERIES)
 
-    assert during_cooldown == {"gpt-5.4-mini": 2.0, "prod-chat": 2.0}
+    assert during_cooldown == {"gpt-5.4-mini": 0.0, "prod-chat": 2.0}
     assert {sample.labels["litellm_model_name"]: sample.value for sample in deployment_state_samples("dep-1")} == {
         "gpt-5.4-mini": 0.0,
         "prod-chat": 0.0,
@@ -1251,22 +1257,23 @@ def test_cooldown_before_any_request_series_is_cleared_by_the_next_success(
     prometheus_logger.set_deployment_complete_outage(**LABELS_DERIVED_FROM_CONFIG)
     prometheus_logger.set_deployment_partial_outage(**REQUEST_SERIES)
 
-    assert deployment_state_values("dep-1") == [2.0, 2.0]
+    assert deployment_state_values("dep-1") == [1.0, 2.0]
 
     prometheus_logger.set_deployment_healthy(**REQUEST_SERIES)
 
     assert deployment_state_values("dep-1") == [0.0, 0.0]
 
 
-def test_a_failure_logged_during_the_cooldown_keeps_the_series_at_two_until_the_next_success(
+def test_failures_logged_during_the_cooldown_read_one_on_the_request_line_and_leave_the_group_line_at_two(
     prometheus_logger: PrometheusLogger, deployment_state_values: DeploymentStateValues
 ) -> None:
     prometheus_logger.set_deployment_healthy(**REQUEST_SERIES)
     prometheus_logger.set_deployment_complete_outage(**LABELS_DERIVED_FROM_CONFIG)
 
     prometheus_logger.set_deployment_partial_outage(**REQUEST_SERIES)
+    prometheus_logger.set_deployment_partial_outage(**REQUEST_SERIES)
 
-    assert deployment_state_values("dep-1") == [2.0, 2.0]
+    assert deployment_state_values("dep-1") == [1.0, 2.0]
 
     prometheus_logger.set_deployment_healthy(**REQUEST_SERIES)
 
@@ -1285,7 +1292,7 @@ def test_a_second_cooldown_leaves_no_series_stuck_at_two_after_the_next_success(
     assert deployment_state_values("dep-1") == [0.0, 0.0]
 
 
-def test_cooldown_marks_every_series_written_since_the_last_success_and_the_next_success_clears_them(
+def test_a_cooldown_leaves_every_request_line_of_the_deployment_as_its_requests_wrote_it(
     prometheus_logger: PrometheusLogger, deployment_state_values: DeploymentStateValues
 ) -> None:
     streaming_series: Final = {**REQUEST_SERIES, "api_base": "https://api.openai.com/v1/streaming"}
@@ -1294,11 +1301,11 @@ def test_cooldown_marks_every_series_written_since_the_last_success_and_the_next
 
     prometheus_logger.set_deployment_complete_outage(**LABELS_DERIVED_FROM_CONFIG)
 
-    assert deployment_state_values("dep-1") == [2.0, 2.0, 2.0]
+    assert deployment_state_values("dep-1") == [0.0, 1.0, 2.0]
 
     prometheus_logger.set_deployment_healthy(**REQUEST_SERIES)
 
-    assert deployment_state_values("dep-1") == [0.0, 0.0, 0.0]
+    assert deployment_state_values("dep-1") == [0.0, 0.0, 1.0]
 
 
 def test_a_failure_after_the_deployment_recovered_from_a_cooldown_is_a_partial_outage_again(
@@ -1311,30 +1318,6 @@ def test_a_failure_after_the_deployment_recovered_from_a_cooldown_is_a_partial_o
     prometheus_logger.set_deployment_partial_outage(**REQUEST_SERIES)
 
     assert deployment_state_values("dep-1") == [0.0, 1.0]
-
-
-def test_every_failure_logged_during_a_cooldown_stays_at_two(
-    prometheus_logger: PrometheusLogger, deployment_state_values: DeploymentStateValues
-) -> None:
-    prometheus_logger.set_deployment_healthy(**REQUEST_SERIES)
-    prometheus_logger.set_deployment_complete_outage(**LABELS_DERIVED_FROM_CONFIG)
-
-    prometheus_logger.set_deployment_partial_outage(**REQUEST_SERIES)
-    prometheus_logger.set_deployment_partial_outage(**REQUEST_SERIES)
-
-    assert deployment_state_values("dep-1") == [2.0, 2.0]
-
-
-def test_a_cooldown_leaves_a_series_the_deployment_stopped_reporting_before_its_last_success_alone(
-    prometheus_logger: PrometheusLogger, deployment_state_values: DeploymentStateValues
-) -> None:
-    stale_series: Final = {**REQUEST_SERIES, "api_base": "https://api.openai.com/v1/stale"}
-    prometheus_logger.set_deployment_partial_outage(**stale_series)
-    prometheus_logger.set_deployment_healthy(**REQUEST_SERIES)
-
-    prometheus_logger.set_deployment_complete_outage(**LABELS_DERIVED_FROM_CONFIG)
-
-    assert deployment_state_values("dep-1") == [1.0, 2.0, 2.0]
 
 
 def test_a_success_leaves_the_partial_outage_of_another_series_alone_when_no_cooldown_happened(

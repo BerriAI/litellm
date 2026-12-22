@@ -192,7 +192,7 @@ def test_the_deployment_state_returns_to_healthy_once_the_provider_recovers_from
     rig.provider.reject(cell.model)
     rejected: Final = _send(rig, cell)
     assert rejected.status_code == 401, rejected.text
-    _states_become(rig, cell, [2.0, 2.0])
+    _states_become(rig, cell, [1.0, 2.0])
 
     rig.provider.recover(cell.model)
     recovered: Final = eventually(lambda: _send(rig, cell), lambda response: response.status_code == 200, seconds=30)
