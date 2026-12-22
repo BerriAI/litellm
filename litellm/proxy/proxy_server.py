@@ -1176,6 +1176,7 @@ from litellm.router import (
     Deployment,
     LiteLLM_Params,
     ModelGroupInfo,
+    model_info_is_active_for_environment,
 )
 from litellm.router_api import ApplyResult, ChangeSet, RoutingContext, deployment_id, router_init_args
 from litellm.router_strategy.tag_based_routing import (
@@ -8238,6 +8239,8 @@ class ProxyConfig:
             )
             return None
         try:
+            if not model_info_is_active_for_environment(as_str_mapping(model.get("model_info"))):
+                return None
             prepare_config_deployment(model, config_file_path=user_config_file_path)
             return llm_router.apply(
                 ChangeSet(upsert=[_config_deployment(model, model_name=model_name, model_id=model_id)])

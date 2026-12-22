@@ -350,6 +350,35 @@ async def test_a_config_model_with_its_own_id_follows_an_env_var_it_reads_across
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_info",
+    ["{supported_environments: [production]}", "{id: azure-pinned, supported_environments: [production]}"],
+    ids=["hashed-id", "own-id"],
+)
+async def test_a_config_model_left_out_of_this_environment_stays_out_after_an_env_var_it_reads_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model_info: str
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n"
+        + _AZURE_CONFIG_MODEL
+        + f"    model_info: {model_info}\n"
+        + "  - model_name: openai-chat\n    litellm_params:\n      model: openai/gpt-chat\n"
+    )
+    monkeypatch.setenv("LITELLM_ENVIRONMENT", "development")
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    registry: Final = router.registry()
+    served_at_load: Final = tuple(registry.names(kind="ids"))
+    assert served_at_load == tuple(registry.names("openai-chat", kind="ids"))
+
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-02-01-preview")
+    await proxy_config._delete_deployment(db_models=[])
+
+    assert tuple(registry.names(kind="ids")) == served_at_load
+
+
+@pytest.mark.asyncio
 async def test_a_config_model_gets_a_key_set_under_the_config_environment_variables_after_the_db_sync(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
