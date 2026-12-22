@@ -849,6 +849,7 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         _parsed_body: dict[str, object] | None = None,
         litellm_call_id: str | None = None,
         customer_usage: ResolvedCustomerUsage | None = None,
+        stamp_server_span: bool = False,
     ) -> dict:
         """
         Filter out litellm params from the request body
@@ -1002,6 +1003,8 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         }
 
         logging_obj.model_call_details["passthrough_logging_payload"] = passthrough_logging_payload
+        if stamp_server_span:
+            stamp_server_span_metadata(kwargs["litellm_params"])
 
         return kwargs
 
@@ -2138,9 +2141,7 @@ async def pass_through_request(
             request=request,
             logging_obj=logging_obj,
             customer_usage=customer_request.usage,
-        )
-        stamp_server_span_metadata(
-            kwargs["litellm_params"]  # pyright: ignore[reportUnknownArgumentType]  # the logging params are an untyped dict
+            stamp_server_span=True,
         )
 
         # Store custom_llm_provider in kwargs and logging object if provided
