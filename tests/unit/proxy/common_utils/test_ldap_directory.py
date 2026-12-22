@@ -53,8 +53,12 @@ class Connection:
         raising: Mapping[str, tuple[int | None, Exception]] | None = None,
         disabled: Iterable[Mapping[str, object]] = (),
         disabled_result_code: int = 0,
+        enabled: Iterable[Mapping[str, object]] = (),
+        enabled_result_code: int = 0,
     ) -> None:
         self.groups = groups
+        self.enabled = enabled
+        self.enabled_result_code = enabled_result_code
         self.disabled = disabled
         self.disabled_result_code = disabled_result_code
         self.paged_searches: list[tuple[str, str]] = []  # mutable-ok: records each paged search base and filter
@@ -100,6 +104,9 @@ class Connection:
         if search_filter == DISABLED_FILTER:
             self.result = {"result": self.disabled_result_code}
             return self.disabled
+        if search_filter.endswith(f"(!{DISABLED_FILTER}))"):
+            self.result = {"result": self.enabled_result_code}
+            return self.enabled
         return self.groups
 
     def search(
@@ -464,7 +471,13 @@ def test_disabled_filter_selects_user_identities_under_the_user_search_base():
         ],
     )
     assert read_disabled_identities(DEPROVISIONING, connection) == frozenset({"alice@example.org", "bob@example.org"})
-    assert connection.paged_searches == [(SETTINGS.user_search_base, DISABLED_FILTER)]
+    assert connection.paged_searches == [
+        (SETTINGS.user_search_base, DISABLED_FILTER),
+        (
+            SETTINGS.user_search_base,
+            f"(&(|(mail=alice@example.org)(mail=bob@example.org))(!{DISABLED_FILTER}))",
+        ),
+    ]
     assert connection.closed
 
 
@@ -483,6 +496,32 @@ def test_disabled_entries_without_one_user_identity_are_not_reported(caplog: pyt
         f"LDAP sync cannot match disabled user_dn={ALICE}: mail is missing or multivalued",
         f"LDAP sync cannot match disabled user_dn={BOB}: mail is missing or multivalued",
     ]
+
+
+def test_disabled_entry_sharing_its_identity_with_an_enabled_account_is_not_reported(
+    caplog: pytest.LogCaptureFixture,
+):
+    rehired: Final = entry("uid=alice2,ou=people,dc=example,dc=org", mail=["Alice@Example.org"], objectClass=["person"])
+    connection: Final = Connection(
+        [], disabled=[user("alice@example.org"), user("bob@example.org")], enabled=[rehired]
+    )
+    assert read_disabled_identities(DEPROVISIONING, connection) == frozenset({"bob@example.org"})
+    assert connection.paged_searches[1] == (
+        SETTINGS.user_search_base,
+        f"(&(|(mail=alice@example.org)(mail=bob@example.org))(!{DISABLED_FILTER}))",
+    )
+    assert [record.getMessage() for record in caplog.records if "left mail=" in record.message] == [
+        "LDAP sync left mail=alice@example.org active: "
+        "an account the disabled_user_filter does not select has the same value"
+    ]
+
+
+@pytest.mark.parametrize("code", [4, 10, 50])
+def test_partial_enabled_user_results_deactivate_nobody(code: int):
+    connection: Final = Connection([], disabled=[user("alice@example.org")], enabled_result_code=code)
+    assert read_disabled_identities(DEPROVISIONING, connection) == DirectoryError(
+        "LDAP enabled user search did not complete successfully"
+    )
 
 
 def test_no_disabled_filter_reports_nobody_without_searching():

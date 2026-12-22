@@ -18,6 +18,7 @@ _STRINGS: Final = TypeAdapter(tuple[StrictStr, ...])
 _ReadT = TypeVar("_ReadT")
 _GROUP_CLASSES: Final = frozenset({"group", "groupofnames", "groupofuniquenames", "posixgroup"})
 _PERSON_CLASSES: Final = frozenset({"person", "organizationalperson", "inetorgperson", "user", "posixaccount"})
+_IDENTITY_CHUNK: Final = 50
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,7 +319,50 @@ def _read_disabled_identities(
                 entry.dn,
                 settings.user_match_attribute,
             )
-    return frozenset(identity for _, identity in identities if identity is not None)
+    disabled: Final = frozenset(identity for _, identity in identities if identity is not None)
+    shared: Final = _identities_of_enabled_users(client, settings, cancellation, tuple(sorted(disabled)))
+    if isinstance(shared, DirectoryError):
+        return shared
+    for identity in sorted(disabled):
+        if identity.lower() in shared:
+            verbose_proxy_logger.warning(
+                "LDAP sync left %s=%s active: an account the disabled_user_filter does not select has the same value",
+                settings.user_match_attribute,
+                identity,
+            )
+    return frozenset(identity for identity in disabled if identity.lower() not in shared)
+
+
+def _identities_of_enabled_users(
+    client: LDAPConnection, settings: LDAPSyncSettings, cancellation: Event, identities: Sequence[str]
+) -> frozenset[str] | DirectoryError:
+    """Lowercased identities that a user entry outside ``disabled_user_filter`` also carries.
+
+    A rehired person's old disabled entry can keep the email of their new account, which must stay active."""
+    found: Final[set[str]] = set()  # mutable-ok: accumulates across the chunked searches
+    for start in range(0, len(identities), _IDENTITY_CHUNK):
+        chunk = identities[start : start + _IDENTITY_CHUNK]
+        any_identity = "".join(f"({settings.user_match_attribute}={_escape_filter(value)})" for value in chunk)
+        raw = client.extend.standard.paged_search(
+            search_base=settings.user_search_base,
+            search_filter=f"(&(|{any_identity})(!{settings.disabled_user_filter}))",
+            search_scope="SUBTREE",
+            attributes=(settings.user_match_attribute, "objectClass"),
+            paged_size=500,
+            time_limit=settings.timeout_seconds,
+            generator=True,
+        )
+        items = tuple(_checked_items(raw, cancellation))
+        _check_cancelled(cancellation)
+        if client.result.get("result") != 0:
+            return DirectoryError("LDAP enabled user search did not complete successfully")
+        entries = _entries(items)
+        if isinstance(entries, DirectoryError):
+            return entries
+        for entry in entries:
+            if frozenset(name.lower() for name in _values(entry, "objectClass")) & _PERSON_CLASSES:
+                found.update(value.lower() for value in _values(entry, settings.user_match_attribute))
+    return frozenset(found)
 
 
 def _read(
