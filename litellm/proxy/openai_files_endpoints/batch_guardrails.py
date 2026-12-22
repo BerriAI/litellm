@@ -70,6 +70,7 @@ _SCAN_METADATA_KEYS: Final = frozenset(
         "_pipeline_managed_guardrails",
         "user_api_key_metadata",
         "user_api_key_team_metadata",
+        "user_api_key_team_id",
         "tags",
         "headers",
     }

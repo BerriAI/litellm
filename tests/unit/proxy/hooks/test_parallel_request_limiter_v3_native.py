@@ -39,9 +39,7 @@ from litellm.integrations.custom_logger_v2.rust import RustState
 from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
 from litellm.llms.gemini.empty_image_response import ImageRefusalError
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.common_request_processing import (
-    _release_pre_call_hold,  # pyright: ignore[reportPrivateUsage]  # the proxy's fallback walk releases holds through it
-)
+from litellm.proxy.common_request_processing import release_pre_call_hold
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.hooks import parallel_request_limiter_v3
@@ -691,12 +689,12 @@ async def test_the_fallback_walk_releases_a_refused_attempts_holds_like_python(
     async def walk(side: Side) -> object:
         proxy: Final = SimpleNamespace(get_proxy_hook=lambda name: side.limiter)
         await _admit(side, 0, requested)
-        await _release_pre_call_hold(proxy, side.datas[0], refusal, auth)  # pyright: ignore[reportArgumentType]  # only get_proxy_hook is read
+        await release_pre_call_hold(proxy, side.datas[0], refusal, auth)  # pyright: ignore[reportArgumentType]  # only get_proxy_hook is read
         released: Final = _snapshot(side, scopes)
         attempt: Final = await _admit(side, 1, fallback)
         if attempt is None:
             return (released, attempt, _snapshot(side, scopes), await _end(side, 1, fallback))
-        await _release_pre_call_hold(proxy, side.datas[1], refusal, auth)  # pyright: ignore[reportArgumentType]  # only get_proxy_hook is read
+        await release_pre_call_hold(proxy, side.datas[1], refusal, auth)  # pyright: ignore[reportArgumentType]  # only get_proxy_hook is read
         replayed: Final = await _admit(side, 2, replay)
         return (released, attempt, _snapshot(side, scopes), replayed, await _end(side, 2, replay))
 
@@ -2607,6 +2605,25 @@ _ESTIMATE_INPUTS: Final[tuple[object, ...]] = (
     [[1, 2], [3]],
     [{"type": "message", "role": "user", "content": "hi"}, {"type": "function_call_output", "output": "ok"}],
     [{"type": "compaction", "encrypted_content": "x"}, {"role": "user", "content": "after"}],
+    [
+        {"type": "web_search_call", "id": "ws_gsearch_resp_1_0123abcd", "status": "completed"},
+        {"type": "web_search_call", "id": "ws_67f0a1b2", "status": "completed"},
+        {"role": "user", "content": "q"},
+    ],
+    [
+        {"type": "web_search_call", "id": "ws_gsearch_resp_1_0123abcd", "cache_control": {"type": "ephemeral"}},
+        {"type": "web_search_call", "id": "ws_gsearch_resp_1_4567cdef", "provider_specific_fields": {"k": "v"}},
+        {"role": "user", "content": "q"},
+    ],
+    [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "persimmon " * 200},
+        {"type": "web_search_call", "id": "ws_gsearch_resp_1_0123abcd", "status": "completed"},
+        {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"},
+        {"type": "compaction", "encrypted_content": '{"type": "compaction", "content": "summary"}'},
+        {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+        {"role": "user", "content": "next"},
+    ],
     [{"type": "input_image", "image_url": "https://x/y.png"}],
     ["data:image/png;base64,AAAA"],
     {"a": 1},

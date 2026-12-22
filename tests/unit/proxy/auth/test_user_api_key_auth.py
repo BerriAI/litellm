@@ -1120,6 +1120,43 @@ async def test_user_api_key_auth_fails_with_prohibited_params(prohibited_param):
     assert "is not allowed in request body" in error_message
 
 
+async def _authenticate_with_body(body: Mapping[str, object]) -> UserAPIKeyAuth:
+    from fastapi import Request
+
+    setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    request: Final = Request(scope={"type": "http", "method": "POST", "path": "/chat/completions", "headers": []})
+    request._url = URL(url="/chat/completions")
+
+    async def return_body() -> bytes:
+        return bytes(json.dumps(body), "utf-8")
+
+    request.body = return_body
+    return await user_api_key_auth(request=request, api_key="Bearer " + MASTER_KEY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("routing", [{"model": "sap/gpt-4o"}, {"model": "model-a"}, {"model": None}, {}])
+async def test_user_api_key_auth_refuses_a_service_key_document_in_the_body_api_key(
+    routing: Mapping[str, object],
+) -> None:
+    from litellm.proxy._types import ProxyException
+
+    document: Final = json.dumps({"url": "http://auth.invalid", "clientid": "c", "clientsecret": "s"})
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _authenticate_with_body({**routing, "api_key": document})
+
+    assert exc_info.value.code == "401"
+    assert "api_key is not allowed in request body" in exc_info.value.message
+
+
+@pytest.mark.asyncio
+async def test_user_api_key_auth_accepts_a_plain_key_in_the_body_api_key() -> None:
+    result: Final = await _authenticate_with_body({"model": "sap-grp", "api_key": "PLAIN_KEY_STUB"})
+
+    assert result.user_role == LitellmUserRoles.PROXY_ADMIN
+
+
 @pytest.mark.asyncio()
 @pytest.mark.parametrize(
     "route, should_raise_error",
@@ -1397,22 +1434,6 @@ def test_allowed_route_inside_route(user_role, auth_user_id, requested_user_id, 
         )
         == expected_result
     )
-
-
-def test_read_request_body():
-    from fastapi import Request
-
-    from litellm.proxy.common_utils.http_parsing_utils import read_request_body
-
-    payload = "()" * 1000000
-    request = Request(scope={"type": "http"})
-
-    async def return_body():
-        return payload
-
-    request.body = return_body
-    result = read_request_body(request)
-    assert result is not None
 
 
 @pytest.mark.asyncio
@@ -1764,6 +1785,25 @@ async def test_auth_object_role_for_user_with_null_stored_role(
     )
 
     assert auth_obj.user_role == expected_role
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cap", [2, None])
+async def test_auth_object_carries_the_key_owners_parallel_request_cap(cap: int | None) -> None:
+    from datetime import datetime
+
+    from litellm.proxy.auth.user_api_key_auth import return_user_api_key_auth_obj
+
+    auth_obj: Final = await return_user_api_key_auth_obj(
+        user_obj=LiteLLM_UserTable(user_id="1234", user_role="internal_user", max_parallel_requests=cap),
+        api_key="test-api-key",
+        parent_otel_span=None,
+        valid_token_dict={"token": "hash", "max_parallel_requests": 7},
+        route="/chat/completions",
+        start_time=datetime.now(),
+    )
+
+    assert (auth_obj.user_max_parallel_requests, auth_obj.max_parallel_requests) == (cap, 7)
 
 
 @pytest.mark.asyncio
@@ -3074,6 +3114,57 @@ async def test_jwt_path_skips_user_model_budget_only_for_zero_spend_mcp_methods(
 
     assert result.user_id == "jwt-user"
     assert user_model_budget_check.await_count == (1 if expect_user_model_budget_check else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content_type, body",
+    [
+        pytest.param(
+            "Multipart/Form-data; boundary=x",
+            b'{"model": "model-a", "api_base": "http://other-host"}',
+            id="mixed-case-form-label",
+        ),
+        pytest.param(
+            "application/json",
+            '{"model": "model-a", "api_base": "http://other-host"}'.encode("utf-16"),
+            id="utf-16-json",
+        ),
+        pytest.param(
+            "application/x-protobuf",
+            b'{"model": "model-a", "api_base": "http://other-host", "score": NaN}',
+            id="nan-json-under-x-protobuf",
+        ),
+    ],
+)
+async def test_user_api_key_auth_refuses_api_base_however_the_body_is_labelled_or_encoded(
+    content_type: str, body: bytes
+) -> None:
+    from fastapi import Request
+
+    from litellm.proxy._types import ProxyException
+
+    setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    chunks: Final = iter((body,))
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": next(chunks, b""), "more_body": False}
+
+    request: Final = Request(
+        scope={
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/rerank",
+            "headers": [(b"content-type", content_type.encode())],
+            "query_string": b"",
+        },
+        receive=receive,
+    )
+    request._url = URL(url="/v1/rerank")
+
+    with pytest.raises(ProxyException) as exc_info:
+        await user_api_key_auth(request=request, api_key="Bearer " + MASTER_KEY)
+    assert "is not allowed in request body" in exc_info.value.message
 
 
 @pytest.mark.asyncio

@@ -50,6 +50,7 @@ from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.proxy.mcp_server.catalog import catalog_operation, public_catalog_operation
+from litellm.proxy.route_metadata import RouteCategory, route_category
 
 try:
     from prisma.errors import RecordNotFoundError, UniqueViolationError
@@ -209,6 +210,9 @@ if MCP_AVAILABLE:
         MCPConnectorImportSkipped,
         convert_connector_entries,
     )
+    from litellm.proxy.management_helpers.access_group_member_sync import drop_mcp_server_from_access_groups
+    from litellm.proxy.management_helpers.access_group_model_sync import RawExecutor
+    from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
     from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
     from litellm.proxy.mcp_server.contracts import TargetCatalog
     from litellm.proxy.mcp_server.db import (
@@ -260,6 +264,11 @@ if MCP_AVAILABLE:
     from litellm.proxy.mcp_server.mcp_server_manager import (
         global_mcp_server_manager,
     )
+    from litellm.proxy.mcp_server.oauth_utils import (
+        ADMIN_CONFIGURED_OAUTH_URL_FIELDS,
+        stamp_admin_oauth_url_trust,
+        strip_admin_oauth_url_trust,
+    )
     from litellm.proxy.mcp_server.server_resolution import (
         MCPServerTargetCatalog,
         authorize_mcp_server,
@@ -282,6 +291,7 @@ if MCP_AVAILABLE:
         validate_mcp_protocol_transport,
     )
     from litellm.types.mcp_server.mcp_server_manager import MCPServer, PinnedMCPTool
+    from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
 
     @dataclass
     class _TemporaryMCPServerEntry:
@@ -705,7 +715,7 @@ if MCP_AVAILABLE:
         return redacted_server.model_copy(
             update={
                 "mcp_info": {
-                    **(redacted_server.mcp_info or {}),
+                    **(strip_admin_oauth_url_trust(redacted_server.mcp_info) or {}),
                     "is_public": is_public,
                     "is_public_explicit": is_public and redacted_server.server_id in (litellm.public_mcp_servers or ()),
                 }
@@ -1165,6 +1175,7 @@ if MCP_AVAILABLE:
 
     @router.get(
         "/network/client-ip",
+        openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
         tags=["mcp"],
         dependencies=[Depends(user_api_key_auth)],
         description="Returns the caller's IP address as seen by the proxy.",
@@ -1655,6 +1666,7 @@ if MCP_AVAILABLE:
         payload.approval_status = MCPApprovalStatus.pending_review
         payload.submitted_by = user_api_key_dict.user_id
         payload.submitted_at = datetime.now(timezone.utc)
+        payload.mcp_info = strip_admin_oauth_url_trust(payload.mcp_info)  # rebind-ok: stamp before save
 
         try:
             new_mcp_server: Final = await create_mcp_server_if_identifier_free(
@@ -2091,6 +2103,9 @@ if MCP_AVAILABLE:
         payload.approval_status = MCPApprovalStatus.active
         payload.submitted_by = None
         payload.submitted_at = None
+        payload.mcp_info = stamp_admin_oauth_url_trust(  # rebind-ok: stamp before save
+            payload.mcp_info, payload=payload
+        )
 
         # The database write is the commit point: if it fails nothing was
         # persisted and the request is a genuine failure.
@@ -2239,6 +2254,7 @@ if MCP_AVAILABLE:
 
     @router.post(
         "/server/oauth/session",
+        openapi_extra=route_category(RouteCategory.AUTH),
         description="Temporarily cache an MCP server in memory without writing to the database",
         dependencies=[Depends(user_api_key_auth)],
         status_code=status.HTTP_200_OK,
@@ -2390,13 +2406,13 @@ if MCP_AVAILABLE:
                             # no key supplied).
                             pass
                         else:
-                            return UserAPIKeyAuth()
+                            return MCPUnsignedCaller()
                     else:
                         # /authorize and other PKCE-flow GETs are safe to
                         # bypass: PKCE binds the upstream issuer's ``code``
                         # to the original ``code_challenge`` so no anonymous
                         # token can be minted via the redirect alone.
-                        return UserAPIKeyAuth()
+                        return MCPUnsignedCaller()
 
         request_data = await read_request_body(  # rebind-ok: pre-existing rebinding on a rename-only line
             request=request
@@ -2455,6 +2471,7 @@ if MCP_AVAILABLE:
 
     @router.get(
         "/server/oauth/{server_id}/authorize",
+        openapi_extra=route_category(RouteCategory.AUTH),
         include_in_schema=False,
         dependencies=[Depends(_mcp_oauth_user_api_key_auth)],
     )
@@ -2514,6 +2531,7 @@ if MCP_AVAILABLE:
 
     @router.post(
         "/server/oauth/{server_id}/token",
+        openapi_extra=route_category(RouteCategory.AUTH),
         include_in_schema=False,
         dependencies=[Depends(_mcp_oauth_user_api_key_auth)],
     )
@@ -2577,6 +2595,7 @@ if MCP_AVAILABLE:
 
     @router.post(
         "/server/oauth/{server_id}/register",
+        openapi_extra=route_category(RouteCategory.AUTH),
         include_in_schema=False,
         dependencies=[Depends(user_api_key_auth)],
     )
@@ -2603,6 +2622,23 @@ if MCP_AVAILABLE:
                 client_redirect_uris=client_redirect_uris,
                 client_application_type=client_application_type,
             )
+
+    def _identifiers_only_this_server_answers_to(server: LiteLLM_MCPServerTable) -> tuple[str, ...]:
+        """Access groups may list a server by id, alias or name, and a name shared with another server stays."""
+        manager: Final = global_mcp_server_manager
+        others: Final = manager.with_artifacts_fallback(
+            manager.with_lens_fallback(
+                manager.config_mcp_servers
+                | {key: other for key, other in manager.registry.items() if key != server.server_id}
+            )
+        )
+        claimed: Final = frozenset(
+            chain.from_iterable(
+                (other.server_id, other.alias, other.server_name, other.name) for other in others.values()
+            )
+        )
+        candidates: Final = (server.server_id, server.alias, server.server_name)
+        return tuple(dict.fromkeys(name for name in candidates if name and name not in claimed))
 
     @router.delete(
         "/server/{server_id}",
@@ -2655,8 +2691,20 @@ if MCP_AVAILABLE:
                 },
             )
 
-        # try to delete the mcp server
-        mcp_server_record_deleted: Final = await delete_mcp_server(prisma_client, server_id)
+        touched_access_group_ids: tuple[str, ...] = ()  # rebind-ok: set on the delete transaction, read after commit
+
+        async def drop_access_group_grants(tx: RawExecutor, deleted: LiteLLM_MCPServerTable) -> None:
+            nonlocal touched_access_group_ids
+            touched_access_group_ids = await drop_mcp_server_from_access_groups(  # rebind-ok: see declaration
+                tx, _identifiers_only_this_server_answers_to(deleted)
+            )
+
+        mcp_server_record_deleted: Final = await delete_mcp_server(
+            prisma_client,
+            server_id,
+            drop_grants=drop_access_group_grants,  # pyright: ignore[reportArgumentType]  # untyped Prisma client behind the pin
+        )
+        await invalidate_access_group_caches(touched_access_group_ids)
 
         if mcp_server_record_deleted is None:
             raise HTTPException(
@@ -2682,6 +2730,7 @@ if MCP_AVAILABLE:
 
     @router.post(
         "/server/{server_id}/user-credential",
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
         description="Store or update the calling user's API key for a BYOK MCP server",
         dependencies=[Depends(user_api_key_auth)],
         response_model=MCPUserCredentialResponse,
@@ -2719,6 +2768,7 @@ if MCP_AVAILABLE:
 
     @router.delete(
         "/server/{server_id}/user-credential",
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
         description=(
             "Delete the calling user's stored API key for a BYOK MCP server. "
             "A proxy admin may pass user_id to revoke another user's stored key."
@@ -2750,6 +2800,7 @@ if MCP_AVAILABLE:
 
     @router.post(
         "/server/{server_id}/oauth-user-credential",
+        openapi_extra=route_category(RouteCategory.AUTH),
         description="Store the calling user's OAuth2 token for an OpenAPI MCP server",
         dependencies=[Depends(user_api_key_auth)],
         response_model=MCPOAuthUserCredentialStatus,
@@ -2814,6 +2865,7 @@ if MCP_AVAILABLE:
 
     @router.delete(
         "/server/{server_id}/oauth-user-credential",
+        openapi_extra=route_category(RouteCategory.AUTH),
         description=(
             "Revoke the calling user's stored OAuth2 token for an MCP server. "
             "A proxy admin may pass user_id to revoke another user's stored token."
@@ -2861,6 +2913,7 @@ if MCP_AVAILABLE:
 
     @router.get(
         "/server/{server_id}/oauth-user-credential/status",
+        openapi_extra=route_category(RouteCategory.AUTH),
         description="Check whether the calling user has a stored OAuth2 credential for this MCP server",
         dependencies=[Depends(user_api_key_auth)],
         response_model=MCPOAuthUserCredentialStatus,
@@ -2901,6 +2954,7 @@ if MCP_AVAILABLE:
 
     @router.get(
         "/user-credentials",
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
         description="List all OAuth2 MCP credentials stored for the calling user",
         dependencies=[Depends(user_api_key_auth)],
         response_model=list[MCPUserCredentialListItem],
@@ -3093,6 +3147,7 @@ if MCP_AVAILABLE:
 
     @router.get(
         "/server/{server_id}/user-env-vars",
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
         description="Return the calling user's per-user MCP env var status for this server.",
         dependencies=[Depends(user_api_key_auth)],
         response_model=MCPUserEnvVarsStatus,
@@ -3115,6 +3170,7 @@ if MCP_AVAILABLE:
 
     @router.post(
         "/server/{server_id}/user-env-vars",
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
         description=(
             "Store the calling user's per-user MCP env var values for this "
             "server. Submitted values are merged over any previously stored "
@@ -3157,6 +3213,7 @@ if MCP_AVAILABLE:
 
     @router.delete(
         "/server/{server_id}/user-env-vars",
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
         description="Clear the calling user's per-user MCP env var values for this server.",
         dependencies=[Depends(user_api_key_auth)],
         response_model=MCPUserEnvVarsStatus,
@@ -3184,6 +3241,7 @@ if MCP_AVAILABLE:
 
     @router.get(
         "/user-env-vars/status",
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
         description="Per-user MCP env var status across every server the user can access. "
         "Used by the dashboard to highlight servers with missing per-user vars.",
         dependencies=[Depends(user_api_key_auth)],
@@ -3352,12 +3410,22 @@ if MCP_AVAILABLE:
                     },
                 )
 
+        cred_url_keys_updated: Final = (
+            "credentials" in payload_fields_set
+            and isinstance(payload.credentials, Mapping)
+            and bool({"token_exchange_endpoint", "id_jag_resource_token_endpoint"} & payload.credentials.keys())
+        )
+        url_fields_updated: Final = cred_url_keys_updated or any(
+            f in payload_fields_set for f in ADMIN_CONFIGURED_OAUTH_URL_FIELDS
+        )
+
         # try to update the mcp server
         mcp_server_record_updated: Final = await update_mcp_server(
             prisma_client,
             payload,
             touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
             fields_set=payload_fields_set,
+            stamp_oauth_urls=url_fields_updated or "mcp_info" in payload_fields_set,
         )
 
         if isinstance(mcp_server_record_updated, McpServerWriteFailure):

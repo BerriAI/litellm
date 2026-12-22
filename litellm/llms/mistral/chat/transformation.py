@@ -8,6 +8,7 @@ Docs - https://docs.mistral.ai/api/
 
 import reprlib
 from collections.abc import AsyncIterator, Coroutine, Iterator, Mapping, Sequence
+from dataclasses import replace
 from itertools import accumulate, count
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, cast, get_type_hints, overload
@@ -39,11 +40,17 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
     nearest_declared_reasoning_effort,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_from_thinking, warn_dropped_reasoning
-from litellm.llms.mistral.common_utils import get_mistral_chat_credentials
+from litellm.llms.base_llm.chat.transformation import ChatCallTarget
+from litellm.llms.mistral.common_utils import (
+    MISTRAL_API_BASE,
+    MISTRAL_API_KEY_ENV_VAR,
+    get_mistral_chat_credentials,
+)
 from litellm.llms.openai.chat.gpt_transformation import (
     OpenAIChatCompletionStreamingHandler,
     OpenAIGPTConfig,
 )
+from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.mistral import (
     MistralCacheKeyParams,
     MistralFilePart,
@@ -462,6 +469,16 @@ class MistralConfig(OpenAIGPTConfig):
 
     def _get_openai_compatible_provider_info(self, api_base: str | None, api_key: str | None) -> tuple[str, str | None]:
         return get_mistral_chat_credentials(api_base, api_key)
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(
+            target,
+            api_key=target.api_key or litellm.api_key or get_secret_str(MISTRAL_API_KEY_ENV_VAR),
+            api_base=target.api_base
+            or litellm.api_base
+            or get_secret_str("MISTRAL_API_BASE")
+            or f"{MISTRAL_API_BASE}/v1",
+        )
 
     # fmt: off
 
@@ -1022,7 +1039,7 @@ class MistralConfig(OpenAIGPTConfig):
                                         thinking_texts.append(thinking_block.get("text", ""))
                                 thinking_content = "\n".join(thinking_texts)
                             elif block.get("type") == "text":
-                                text_content = block.get("text", "")
+                                text_content += block.get("text", "")
 
                         # Set the extracted content
                         choice["message"]["content"] = text_content
