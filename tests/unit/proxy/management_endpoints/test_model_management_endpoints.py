@@ -52,6 +52,7 @@ from litellm.proxy.management_endpoints.model_management_endpoints import (
 )
 from litellm.proxy.management_helpers.model_quota_policy import REQUIRE_BOTH_LIMITS, ModelQuotaPolicy
 from litellm.proxy.utils import PrismaClient
+from litellm.repositories import rust_database
 from litellm.router import Router
 from litellm.router_api import ApplyResult, ChangeSet
 from litellm.types.proxy.control_plane.fleet_models import ModelComparison, ModelComparisonRequest
@@ -65,7 +66,10 @@ from litellm.types.router import (
     updateDeployment,
     updateLiteLLMParams,
 )
-from tests.unit.proxy.rust_auth_stores import RustAuthStores
+from litellm.rust_bridge._rust import RustProxyModelRepository
+from tests.unit.proxy.rust_auth_stores import RustAuthStores, proxy_model_row
+
+pytestmark = pytest.mark.usefixtures("rust_auth_stores")
 
 
 async def _passthrough_row(update_data):
@@ -13933,6 +13937,14 @@ async def _use_stored_row_with(monkeypatch: pytest.MonkeyPatch, param: str, valu
     )
     assert row.litellm_params[param] != value
     table: Final = {row.model_id: row}  # mutable-ok: the fake database's model table
+    rust_store: Final = rust_database.required_repository(RustProxyModelRepository)
+
+    def share_with_rust() -> None:
+        rust_store.rows[:] = [
+            {**proxy_model_row(model_id), **stored.model_dump(exclude_none=True)} for model_id, stored in table.items()
+        ]
+
+    share_with_rust()
 
     async def find_unique(where: Mapping[str, str]) -> LiteLLM_ProxyModelTable | None:
         stored = table.get(where["model_id"])
@@ -13943,10 +13955,13 @@ async def _use_stored_row_with(monkeypatch: pytest.MonkeyPatch, param: str, valu
 
     async def update(where: Mapping[str, str], data: Mapping[str, object]) -> LiteLLM_ProxyModelTable:
         table[where["model_id"]] = LiteLLM_ProxyModelTable(**{**table[where["model_id"]].model_dump(), **data})
+        share_with_rust()
         return table[where["model_id"]].model_copy(deep=True)
 
     async def delete(where: Mapping[str, str]) -> LiteLLM_ProxyModelTable:
-        return table.pop(where["model_id"])
+        deleted: Final = table.pop(where["model_id"])
+        share_with_rust()
+        return deleted
 
     prisma: Final = _join_transaction(MagicMock())
     prisma.db.query_raw = AsyncMock(return_value=[])

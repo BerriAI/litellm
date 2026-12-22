@@ -250,9 +250,9 @@ from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.config_repository import ConfigParam, ConfigRepository
 from litellm.repositories.credentials_repository import CredentialsRepository
-from litellm.repositories.model_repository import ModelRepository
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories.proxy_model_repository import ProxyModelRepository
 from litellm.repositories.table_repositories import (
     DeletedVerificationTokenRepository,
 )
@@ -6987,11 +6987,7 @@ async def reencrypt_credentials_for_aes_migration(
     encryption_key: Final = os.environ.get(SALT_KEY_ENV_VAR, new_master_key)
     stored_key: Final = os.environ.get(SALT_KEY_ENV_VAR, current_master_key)
     try:
-        models: list[object] | None = (
-            cast(  # cast-ok: find_many returns a real list, which TableActions widens to Sequence
-                "list[object]", await _prisma_table(ModelRepository(prisma_client)).find_many()
-            )
-        )
+        models = await ProxyModelRepository().find_all()
     except Exception:
         models = None
     # 2. process model table

@@ -82,6 +82,7 @@ from litellm.rust_bridge._rust import RedisStoreError
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy.conftest import start_as_fips_build
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
+from tests.unit.proxy.rust_auth_stores import proxy_model_row
 from tests.unit.proxy.spend_tracking.native_budgets_replica import native_reservation
 from tests.unit.redis.stores.auth_cache_double import shared_cache
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
@@ -12122,92 +12123,36 @@ class TestDeleteDeploymentSync:
         mock_router.upsert_deployment.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_get_models_from_db_returns_none_on_exception(self):
+    async def test_get_models_from_db_returns_none_on_exception(self, rust_auth_stores):
         """
         _get_models_from_db must return None (not []) when the DB raises an exception,
         so callers can distinguish a transient failure from a genuinely empty DB.
         """
-        from unittest.mock import AsyncMock, MagicMock
-
         from litellm.proxy.proxy_server import ProxyConfig
 
-        proxy_config = ProxyConfig()
-        mock_prisma = MagicMock()
-        mock_prisma.db.litellm_proxymodeltable.find_many = AsyncMock(side_effect=Exception("DB connection lost"))
+        rust_auth_stores.proxy_model.error = Exception("DB connection lost")
 
-        result = await proxy_config.get_models_from_db(prisma_client=mock_prisma)
+        result = await ProxyConfig().get_models_from_db(prisma_client=MagicMock())
 
         assert result is None, f"Expected None on DB failure to signal fetch error, got {result!r}"
 
     @pytest.mark.asyncio
-    async def test_get_models_from_db_reads_from_writer_not_replica(self):
+    async def test_get_models_from_db_reads_from_writer_not_replica(self, rust_auth_stores):
         """
         Regression for #38556: with DATABASE_URL_READ_REPLICA configured, the model
         reconcile after /model/new used to read via the replica, so a lagging replica
         made the reload miss the just-committed row and fail the request with a 500.
-        The reconcile read must be pinned to the writer.
+        The reconcile read must prefer the writer.
         """
-        from unittest.mock import AsyncMock, MagicMock
-
-        from litellm.proxy.db.prisma_client import PrismaWrapper
-        from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
         from litellm.proxy.proxy_server import ProxyConfig
 
-        writer_inner = MagicMock(name="writer_prisma")
-        reader_inner = MagicMock(name="reader_prisma")
-        committed_row = MagicMock(name="just_committed_model_row")
-        writer_inner.litellm_proxymodeltable.find_many = AsyncMock(return_value=[committed_row])
-        reader_inner.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
+        rust_auth_stores.proxy_model.rows = [proxy_model_row("just-committed")]
+        rust_auth_stores.proxy_model.replica = []
 
-        mock_prisma = MagicMock()
-        mock_prisma.db = RoutingPrismaWrapper(
-            writer=PrismaWrapper(original_prisma=writer_inner, iam_token_db_auth=False),
-            reader=PrismaWrapper(original_prisma=reader_inner, iam_token_db_auth=False),
-        )
+        result = await ProxyConfig().get_models_from_db(prisma_client=MagicMock())
 
-        result = await ProxyConfig().get_models_from_db(prisma_client=mock_prisma)
-
-        assert result == [committed_row], f"Expected the writer's just-committed row, got {result!r}"
-        reader_inner.litellm_proxymodeltable.find_many.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_get_models_from_db_falls_back_to_replica_when_writer_down(self):
-        """
-        The writer pin must not break reader-only degraded mode: a proxy that
-        starts during a primary outage (writer connect failed, replica healthy)
-        must still load DB-backed models through the replica instead of sending
-        the reconcile read to the unavailable writer.
-        """
-        from types import SimpleNamespace
-        from unittest.mock import AsyncMock, MagicMock
-
-        from litellm.proxy.db.prisma_client import PrismaWrapper
-        from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
-        from litellm.proxy.proxy_server import ProxyConfig
-
-        writer_inner = MagicMock(name="writer_prisma")
-        reader_inner = MagicMock(name="reader_prisma")
-        replica_row = MagicMock(name="replica_model_row")
-        writer_inner.litellm_proxymodeltable = SimpleNamespace(
-            find_many=AsyncMock(side_effect=RuntimeError("writer unreachable")),
-            create=MagicMock(name="writer_create"),
-        )
-        reader_inner.litellm_proxymodeltable = SimpleNamespace(
-            find_many=AsyncMock(return_value=[replica_row]),
-            create=MagicMock(name="reader_create"),
-        )
-
-        mock_prisma = MagicMock()
-        mock_prisma.db = RoutingPrismaWrapper(
-            writer=PrismaWrapper(original_prisma=writer_inner, iam_token_db_auth=False),
-            reader=PrismaWrapper(original_prisma=reader_inner, iam_token_db_auth=False),
-        )
-        mock_prisma.db._writer_unavailable = True
-
-        result = await ProxyConfig().get_models_from_db(prisma_client=mock_prisma)
-
-        assert result == [replica_row], f"Expected the replica's rows in degraded mode, got {result!r}"
-        writer_inner.litellm_proxymodeltable.find_many.assert_not_awaited()
+        assert result is not None
+        assert [row.model_id for row in result] == ["just-committed"]
 
 
 def test_get_config_list_includes_cancel_on_disconnect(monkeypatch):

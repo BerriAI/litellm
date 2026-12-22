@@ -178,7 +178,13 @@ from tests.unit.proxy.management_endpoints.jwt_key_mapping_doubles import (
     CascadingJWTMappingTable,
     JWTMappingRow,
 )
-from tests.unit.proxy.rust_auth_stores import FakeTeamStore, JwtMapping, RustAuthStores, install_rust_auth_stores
+from tests.unit.proxy.rust_auth_stores import (
+    FakeTeamStore,
+    JwtMapping,
+    RustAuthStores,
+    install_rust_auth_stores,
+    proxy_model_row,
+)
 from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 from tests.unit.redis.stores.cache_invalidation_double import FakeChannel, Worker, channel
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
@@ -10372,6 +10378,7 @@ async def test_key_does_not_override_explicit_budget_duration():
 @patch("litellm.proxy.management_endpoints.key_management_endpoints.rotate_mcp_server_credentials_master_key")
 async def test_reencrypt_credentials_for_aes_migration_reencrypts_model_params_in_place(
     mock_rotate_mcp,
+    rust_auth_stores: RustAuthStores,
 ):
     """
     Regression test for: master key rotation wipes every non-credential column
@@ -10393,18 +10400,13 @@ async def test_reencrypt_credentials_for_aes_migration_reencrypts_model_params_i
     mock_prisma_client = AsyncMock()
     mock_prisma_client.db = MagicMock()
 
-    # Mock model table — return one model
-    mock_model = MagicMock()
-    mock_model.model_id = "model-1"
-    mock_model.model_name = "test-model"
-    mock_model.litellm_params = (
-        '{"model": "openai/gpt-4", "api_key": "sk-encrypted-old"}'
-    )
-    mock_model.model_info = '{"id": "model-1"}'
-    mock_model.created_by = "admin"
-    mock_model.updated_by = "admin"
-    mock_prisma_client.db.litellm_proxymodeltable.find_many = AsyncMock(
-        return_value=[mock_model]
+    rust_auth_stores.proxy_model.rows.append(
+        proxy_model_row(
+            "model-1",
+            "test-model",
+            litellm_params={"model": "openai/gpt-4", "api_key": "sk-encrypted-old"},
+            model_info={"id": "model-1"},
+        )
     )
 
     # Mock transaction context manager
@@ -10503,7 +10505,6 @@ async def test_reencrypt_credentials_for_aes_migration_keeps_environment_variabl
         monkeypatch.delenv(key)
     prisma_client = AsyncMock()
     prisma_client.db = MagicMock()
-    prisma_client.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
     prisma_client.db.litellm_config.update = AsyncMock()
     prisma_client.writer_db.litellm_config.find_many = AsyncMock(
         return_value=[
@@ -10555,7 +10556,6 @@ async def test_reencrypt_credentials_for_aes_migration_keeps_an_environment_vari
 
     prisma_client = AsyncMock()
     prisma_client.db = MagicMock()
-    prisma_client.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
     prisma_client.db.litellm_config.update = AsyncMock()
     prisma_client.db.litellm_config.find_many = AsyncMock(return_value=rows({}))
     prisma_client.writer_db.litellm_config.find_many = AsyncMock(
@@ -10616,14 +10616,16 @@ async def test_reencrypt_credentials_for_aes_migration_with_a_salt_key_keeps_sto
     sso_assertions: Final = _rotation_table(
         SimpleNamespace(user_id="user-1", assertion_b64=encrypt_value_helper("stored-assertion"))
     )
-    model_row: Final = SimpleNamespace(
-        model_id="model-1",
-        model_name="salted-model",
-        litellm_params={
-            "model": encrypt_value_helper("openai/gpt-4o-mini"),
-            "api_key": encrypt_value_helper("sk-model"),
-        },
-        model_info={"id": "model-1"},
+    rust_auth_stores.proxy_model.rows.append(
+        proxy_model_row(
+            "model-1",
+            "salted-model",
+            litellm_params={
+                "model": encrypt_value_helper("openai/gpt-4o-mini"),
+                "api_key": encrypt_value_helper("sk-model"),
+            },
+            model_info={"id": "model-1"},
+        )
     )
     rust_auth_stores.credential.rows.append(
         {
@@ -10645,7 +10647,6 @@ async def test_reencrypt_credentials_for_aes_migration_with_a_salt_key_keeps_sto
     prisma_client.db.tx = MagicMock(
         return_value=AsyncMock(__aenter__=AsyncMock(return_value=tx), __aexit__=AsyncMock(return_value=False))
     )
-    prisma_client.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[model_row])
     prisma_client.db.litellm_config.update = AsyncMock()
     prisma_client.writer_db.litellm_config.find_many = AsyncMock(
         return_value=[
@@ -20273,7 +20274,6 @@ async def test_reencrypt_credentials_for_aes_migration_rotates_sso_identity_asse
     monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
     mock_prisma_client = AsyncMock()
     mock_prisma_client.db = MagicMock()
-    mock_prisma_client.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
     mock_tx = AsyncMock()
     mock_tx.litellm_proxymodeltable = MagicMock()
     mock_tx.litellm_proxymodeltable.delete_many = AsyncMock()
@@ -20347,7 +20347,6 @@ async def test_reencrypt_credentials_for_aes_migration_rotates_search_tools(monk
 
     mock_prisma_client = AsyncMock()
     mock_prisma_client.db = MagicMock()
-    mock_prisma_client.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
     mock_prisma_client.db.litellm_config.find_many = AsyncMock(return_value=[])
     mock_prisma_client.db.litellm_searchtoolstable.find_many = AsyncMock(return_value=[row])
     mock_prisma_client.db.litellm_searchtoolstable.update_many = AsyncMock(side_effect=_update_many)
@@ -25554,7 +25553,6 @@ async def test_reencrypt_credentials_for_aes_migration_reencrypts_guardrail_para
     )
     mock_prisma_client = AsyncMock()
     mock_prisma_client.db = MagicMock()
-    mock_prisma_client.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
     mock_prisma_client.db.litellm_config.find_many = AsyncMock(return_value=[])
     mock_prisma_client.db.litellm_guardrailstable.find_many = AsyncMock(return_value=[guardrail_row])
     mock_prisma_client.db.litellm_guardrailstable.update_many = AsyncMock(return_value=1)
