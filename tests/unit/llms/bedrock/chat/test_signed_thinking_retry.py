@@ -228,6 +228,7 @@ def test_resend_keeps_the_deployments_user_continue_message(asynchronous: bool) 
         {"role": "user", "content": [{"text": "Please go on."}]},
     ]
 
+
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 def test_resend_keeps_a_tool_call_turn_and_drops_signed_thinking_from_its_content(asynchronous: bool) -> None:
     tool_call_history: Final = (
