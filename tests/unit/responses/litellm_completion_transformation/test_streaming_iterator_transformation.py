@@ -2826,6 +2826,7 @@ async def test_unsigned_reasoning_item_done_has_no_encrypted_content(sync_mode: 
 
 @pytest.mark.asyncio
 async def test_async_bridge_builds_the_chat_response_once_and_off_the_event_loop() -> None:
+    import queue
     import sys
     import threading
     from types import FrameType
@@ -2866,11 +2867,11 @@ async def test_async_bridge_builds_the_chat_response_once_and_off_the_event_loop
         responses_api_request={},
         custom_llm_provider="anthropic",
     )
-    building_threads: Final[list[int]] = []
+    building_threads: Final[queue.SimpleQueue[int]] = queue.SimpleQueue()
 
     def observe(frame: FrameType, event: str, _arg: object) -> None:
         if event == "call" and frame.f_code is litellm.stream_chunk_builder.__code__:
-            building_threads.append(threading.get_ident())
+            building_threads.put(threading.get_ident())
 
     previous: Final = sys.getprofile()
     previous_for_new_threads: Final = threading.getprofile()
@@ -2887,8 +2888,8 @@ async def test_async_bridge_builds_the_chat_response_once_and_off_the_event_loop
     assert completed.response.output_text == "Thursday"
     assert completed.response.usage is not None
     assert (completed.response.usage.input_tokens, completed.response.usage.output_tokens) == (12, 2)
-    assert len(building_threads) == 1, f"the finished chat stream was built {len(building_threads)} times"
-    assert building_threads[0] != threading.get_ident(), "the chat stream was built on the event loop"
+    assert building_threads.qsize() == 1, f"the finished chat stream was built {building_threads.qsize()} times"
+    assert building_threads.get_nowait() != threading.get_ident(), "the chat stream was built on the event loop"
 
 
 class _UpstreamReleasedAfterSuccessLog(ModelResponseListIterator):

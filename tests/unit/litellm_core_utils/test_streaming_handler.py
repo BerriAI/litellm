@@ -994,11 +994,11 @@ async def test_a_stream_that_sends_usage_builds_its_response_once_and_logs_the_p
         logging_obj=logging_obj,
         stream_options={"include_usage": True},
     )
-    building_threads: Final[list[int]] = []
+    building_threads: Final[queue.SimpleQueue[int]] = queue.SimpleQueue()
 
     def observe(frame: FrameType, event: str, _arg: object) -> None:
         if event == "call" and frame.f_code is litellm.stream_chunk_builder.__code__:
-            building_threads.append(threading.get_ident())
+            building_threads.put(threading.get_ident())
 
     previous: Final = sys.getprofile()
     previous_for_new_threads: Final = threading.getprofile()
@@ -1018,7 +1018,7 @@ async def test_a_stream_that_sends_usage_builds_its_response_once_and_logs_the_p
     assert _usage_of(received[-1]).total_tokens == 6
     assert await asyncio.to_thread(recorder.logged.wait, 5)
     assert [_usage_of(response).prompt_tokens for response in recorder.responses] == [5]
-    assert len(building_threads) == 1, f"the finished stream was built {len(building_threads)} times"
+    assert building_threads.qsize() == 1, f"the finished stream was built {building_threads.qsize()} times"
 
 
 @pytest.mark.parametrize("sync_mode", [False])
