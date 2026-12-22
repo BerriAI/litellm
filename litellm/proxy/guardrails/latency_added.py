@@ -5,6 +5,7 @@ it counts in full."""
 import asyncio
 import time
 from collections.abc import Iterator, Mapping, Sequence
+from itertools import chain
 from typing import Final, TypeVar
 
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
@@ -22,14 +23,20 @@ def _records(
     return (run for run in runs if is_str_keyed_dict(run))
 
 
-def _runs_during(mode: object) -> bool:
-    if isinstance(mode, str):
-        return mode in _DURING_MODES
+def _hooks_in(mode: object) -> Sequence[object]:
     modes: Final = as_object_list(mode)
-    if modes is not None:
-        return any(_runs_during(each) for each in modes)
+    return (mode,) if modes is None else modes
+
+
+def _runs_during(mode: object) -> bool:
+    """A logged mode is one hook, a list of hooks, or a tag mode whose default and each tag name one hook or a list."""
     tagged: Final = as_str_mapping(mode)
-    return tagged is not None and any(_runs_during(each) for each in tagged.values())
+    if tagged is None:
+        return any(hook in _DURING_MODES for hook in _hooks_in(mode))
+    tags: Final = as_str_mapping(tagged.get("tags"))
+    tag_modes: Final = () if tags is None else tags.values()
+    hooks: Final = chain(_hooks_in(tagged.get("default")), *map(_hooks_in, tag_modes))
+    return any(hook in _DURING_MODES for hook in hooks)
 
 
 def runs_recorded(request_data: Mapping[str, object]) -> int:
