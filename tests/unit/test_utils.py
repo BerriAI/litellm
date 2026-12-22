@@ -14028,8 +14028,8 @@ def test_best_effort_and_drop_params_share_one_setting(monkeypatch: pytest.Monke
 
 
 @pytest.mark.parametrize("name_map", ["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"])
-def test_remove_strict_from_schema_keeps_a_schema_named_strict_and_drops_the_keyword(name_map: str):
-    schema = {
+def test_remove_strict_from_schema_keeps_a_schema_named_strict_and_drops_the_keyword(name_map: str) -> None:
+    schema: Final = {
         "type": "object",
         "strict": True,
         name_map: {"strict": {"type": "object", "strict": True}, "query": {"type": "string"}},
