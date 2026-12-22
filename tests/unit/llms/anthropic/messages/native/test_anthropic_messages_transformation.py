@@ -1181,3 +1181,23 @@ def test_an_advisor_tool_reaches_anthropic_with_the_model_the_callers_team_serve
     )
 
     assert request["tools"] == [{**advisor_tool, "model": sent_model}]
+
+
+def test_an_admin_without_a_team_keeps_an_advisor_name_that_several_teams_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm import Router
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+
+    monkeypatch.setattr(proxy_server, "llm_router", Router(model_list=list(TEAM_ADVISOR_ROUTER_MODELS)))
+    advisor_tool: Final = {"type": "advisor_20260301", "name": "advisor", "model": "team-advisor"}
+    admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+
+    request: Final = AnthropicMessagesConfig().transform_anthropic_messages_request(
+        model="claude-sonnet-5",
+        messages=[{"role": "user", "content": "is 91 prime"}],
+        anthropic_messages_optional_request_params={"max_tokens": 64, "tools": [advisor_tool]},
+        litellm_params=GenericLiteLLMParams(metadata={"user_api_key_auth": admin}),
+        headers={},
+    )
+
+    assert request["tools"] == [advisor_tool]

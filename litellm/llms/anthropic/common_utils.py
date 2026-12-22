@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import chain, filterfalse, takewhile
 from types import MappingProxyType
-from typing import Annotated, Any, ClassVar, Final, Literal, TypeVar
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, Literal, TypeVar
 from urllib.parse import quote, urlparse
 
 import httpx
@@ -114,6 +114,9 @@ from litellm.types.utils import (
     Message,
     chat_completion_tool_call_from_dict,
 )
+
+if TYPE_CHECKING:
+    from litellm.router_api import RouterRegistry
 
 _MessageT = TypeVar("_MessageT")
 
@@ -2202,6 +2205,16 @@ def _native_advisor_upstream(model: object, provider: object) -> str | None:
     return model.removeprefix(f"{declared}/") if declared in ADVISOR_NATIVE_PROVIDERS else None
 
 
+def _deployments_for_request(
+    registry: "RouterRegistry", advisor_model: str, request: Mapping[str, object] | None
+) -> Sequence[Mapping[str, object]]:
+    """A name several teams own is ambiguous for an admin with no team, so it is left for the other lookups."""
+    try:
+        return registry.deployments(advisor_model, source="for_request", request=request or {})
+    except litellm.exceptions.BadRequestError:
+        return ()
+
+
 def resolve_native_advisor_model(advisor_model: str, request: Mapping[str, object] | None = None) -> str:
     """The upstream model a proxy model group or wildcard route names for a native advisor tool.
 
@@ -2220,7 +2233,7 @@ def resolve_native_advisor_model(advisor_model: str, request: Mapping[str, objec
     registry: Final = llm_router.registry()
     team_id: Final = get_request_team_id(request)
     deployments: Final = (
-        registry.deployments(advisor_model, source="for_request", request=request or {})
+        _deployments_for_request(registry, advisor_model, request)
         or registry.deployments(advisor_model, source="wildcard", team_id=team_id)
         or registry.deployments(advisor_model, team_id=team_id)
         or ()
