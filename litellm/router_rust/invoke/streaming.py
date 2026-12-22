@@ -1053,12 +1053,15 @@ def _price_cut_partial(cut_stream: CustomStreamWrapper, partial_response: object
     )
 
 
-def _exported_failure_cost(cut_logging: "LiteLLMLogging", own_cost: float) -> float:
-    """What the cut legs' failure logs gave every callback. A cut on a logging object whose earlier attempt already
-    took the request's failure log reaches only the callbacks that log every failed attempt."""
+def _exported_failure_cost(cut_logging: "LiteLLMLogging", own_cost: float, inherited_billed: bool = False) -> float:
+    """What the cut legs' failure logs gave every callback and no success row has subtracted yet. A cut on a logging
+    object whose earlier attempt already took the request's failure log reaches only the callbacks that log every
+    failed attempt."""
     inherited: Final = cut_logging.model_call_details.get("continued_partial_exported_failure_cost")
     own_exported: Final = 0.0 if cut_logging.failure_callbacks_blocked_for_attempt() else own_cost
-    return own_exported + (inherited if isinstance(inherited, float) else 0.0)
+    if inherited_billed or not isinstance(inherited, float):
+        return own_exported
+    return own_exported + inherited
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -1076,13 +1079,17 @@ def _logged_spend(usage: object, cost: object) -> "ServedRound | None":
     return usage, float(cost) if isinstance(cost, (int, float)) else 0.0
 
 
-def _cut_responses_leg(cut_logging: "LiteLLMLogging") -> _CutResponsesLeg:
+def _cut_responses_leg(cut_logging: "LiteLLMLogging", inherited_billed: bool) -> _CutResponsesLeg:
     from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
     from litellm.router_utils.pre_call_checks.continuation_prefill_check import ContinuedPartial
 
     details: Final = cut_logging.model_call_details
     own: Final = _logged_spend(details.get("combined_usage_object"), details.get("response_cost"))
-    inherited: Final = _logged_spend(details.get("continued_partial_usage"), details.get("continued_partial_cost"))
+    inherited: Final = (
+        None
+        if inherited_billed
+        else _logged_spend(details.get("continued_partial_usage"), details.get("continued_partial_cost"))
+    )
     billed: Final = tuple(spend for spend in (own, inherited) if spend is not None)
     if not billed:
         return _CutResponsesLeg(own=None, billed=None)
@@ -1092,7 +1099,9 @@ def _cut_responses_leg(cut_logging: "LiteLLMLogging") -> _CutResponsesLeg:
             usage=BaseTokenUsageProcessor.combine_usage_objects(usage_objects=[usage for usage, _ in billed]),
             response_cost=sum((cost for _, cost in billed), 0.0),
             response_id=None,
-            exported_failure_cost=_exported_failure_cost(cut_logging, own[1] if own is not None else 0.0),
+            exported_failure_cost=_exported_failure_cost(
+                cut_logging, own[1] if own is not None else 0.0, inherited_billed
+            ),
         ),
     )
 
@@ -1117,12 +1126,18 @@ def _with_finished_rounds(own: "ServedRound | None", finished: "ServedRound | No
 
 
 def _bill_cut_responses_leg(source_iterator: BaseResponsesAPIStreamingIterator) -> _CutResponsesLeg:
-    """Takes the cut stream's bill off its logging object, so whichever stream answers next bills it once."""
+    """Takes the cut stream's bill off its logging object, so whichever stream answers next bills it once. A partial
+    the cut stream inherited is already on its finished rounds' success row when it has one, so it is not carried."""
     cut_logging: Final = _responses_stream_logging(source_iterator)
-    cut_leg: Final = _cut_responses_leg(cut_logging) if cut_logging is not None else _CutResponsesLeg(None, None)
+    finished: Final = _finished_rounds_spend(source_iterator)
+    cut_leg: Final = (
+        _cut_responses_leg(cut_logging, inherited_billed=finished is not None)
+        if cut_logging is not None
+        else _CutResponsesLeg(None, None)
+    )
     if cut_logging is not None and cut_leg.billed is not None:
         cut_logging.mark_stash_billed_by_continuation()
-    return dataclasses.replace(cut_leg, own=_with_finished_rounds(cut_leg.own, _finished_rounds_spend(source_iterator)))
+    return dataclasses.replace(cut_leg, own=_with_finished_rounds(cut_leg.own, finished))
 
 
 def _carry_partial_spend_to_fallback(fallback_response: object, cut_partial: "ContinuedPartial | None") -> None:

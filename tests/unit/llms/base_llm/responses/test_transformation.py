@@ -2010,31 +2010,37 @@ async def _exported(recorder: _ExportedRows, rows: int) -> None:
         await asyncio.sleep(0.01)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("shares_logging", [False, True], ids=["sdk_logging", "proxy_logging"])
-@pytest.mark.parametrize("primary", ["openai/primary-model", "deepseek/deepseek-chat"], ids=["native", "chat_bridge"])
-async def test_responses_mcp_fallback_after_a_tool_round_bills_the_cut_round_once(
-    primary: str,
+@dataclasses.dataclass(frozen=True, slots=True)
+class _McpFallbackRun:
+    client_usage: ResponseAPIUsage
+    success: tuple[StandardLoggingPayload, ...]
+    exported: tuple[tuple[str, float | None], ...]
+
+
+async def _mcp_cut_then_fall_back(
+    groups: Mapping[str, str],
+    openai_upstream: Callable[[httpx.Request], httpx.Response],
+    num_retries: int,
+    cuts: int,
     shares_logging: bool,
-    priced_cut_and_fallback: None,
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
+) -> _McpFallbackRun:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     recorder: Final = _ExportedRows()
     monkeypatch.setattr(litellm, "callbacks", [recorder])
-    respx_mock.post("https://api.openai.com/v1/responses").mock(side_effect=_cut_after_the_openai_tool_round)
+    respx_mock.post("https://api.openai.com/v1/responses").mock(side_effect=openai_upstream)
     respx_mock.post(f"{_DEEPSEEK_API_BASE}/chat/completions").mock(side_effect=_cut_after_the_deepseek_tool_round)
     router: Final = Router(
         model_list=[
-            {"model_name": "primary", "litellm_params": {
-                "model": primary, "api_key": "<API_KEY>",
-                **({"api_base": _DEEPSEEK_API_BASE} if primary.startswith("deepseek/") else {}),
-            }},
-            {"model_name": "fallback", "litellm_params": {"model": "openai/fallback-model", "api_key": "<API_KEY>"}},
+            {"model_name": name, "litellm_params": {
+                "model": model, "api_key": "<API_KEY>",
+                **({"api_base": _DEEPSEEK_API_BASE} if model.startswith("deepseek/") else {}),
+            }}
+            for name, model in groups.items()
         ],
-        fallbacks=[{"primary": ["fallback"]}],
-        num_retries=0,
+        fallbacks=[{"primary": [name for name in groups if name != "primary"]}],
+        num_retries=num_retries,
     )
     prompt: Final = "Call echo with PING, then write a short story about a lighthouse keeper."
     shared_logging: Final = (
@@ -2062,13 +2068,34 @@ async def test_responses_mcp_fallback_after_a_tool_round_bills_the_cut_round_onc
                 tools=[{"type": "mcp", "server_url": "litellm_proxy/mcp/demo", "require_approval": "never"}],
             )
             events: Final = [event async for event in stream]
-        await asyncio.wait_for(_exported(recorder, 3), timeout=10)
+        await asyncio.wait_for(_exported(recorder, len(groups) + (1 if shares_logging else cuts)), timeout=10)
     finally:
         router.retire()
-
     assert events[-1].type == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
-    cut_round_failure: Final = next(spend for status, spend in recorder.exported if status == "failure")
-    answered: Final = next(row for row in recorder.success if row["model"] == "openai/fallback-model")
+    return _McpFallbackRun(
+        client_usage=cast(ResponseAPIUsage, cast(ResponseCompletedEvent, events[-1]).response.usage),
+        success=recorder.success,
+        exported=recorder.exported,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shares_logging", [False, True], ids=["sdk_logging", "proxy_logging"])
+@pytest.mark.parametrize("primary", ["openai/primary-model", "deepseek/deepseek-chat"], ids=["native", "chat_bridge"])
+async def test_responses_mcp_fallback_after_a_tool_round_bills_the_cut_round_once(
+    primary: str,
+    shares_logging: bool,
+    priced_cut_and_fallback: None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run: Final = await _mcp_cut_then_fall_back(
+        {"primary": primary, "fallback": "openai/fallback-model"},
+        _cut_after_the_openai_tool_round, 0, 1, shares_logging, respx_mock, monkeypatch,
+    )
+
+    cut_round_failure: Final = next(spend for status, spend in run.exported if status == "failure")
+    answered: Final = next(row for row in run.success if row["model"] == "openai/fallback-model")
     fallback_tokens: Final = (
         _ECHO_TOOL_ROUND_USAGE[0] + _FALLBACK_USAGE[0],
         _ECHO_TOOL_ROUND_USAGE[1] + _FALLBACK_USAGE[1],
@@ -2077,11 +2104,69 @@ async def test_responses_mcp_fallback_after_a_tool_round_bills_the_cut_round_onc
     assert answered["prompt_tokens"] > fallback_tokens[0] and answered["completion_tokens"] > fallback_tokens[1]
     assert partial_cost == pytest.approx(cut_round_failure)
     assert answered["response_cost"] == pytest.approx(_priced(fallback_tokens, _FALLBACK_PRICES) + partial_cost)
-    billed: Final = sum(row["response_cost"] for row in recorder.success)
-    client_usage: Final = cast(ResponseAPIUsage, cast(ResponseCompletedEvent, events[-1]).response.usage)
-    assert (client_usage.input_tokens, client_usage.output_tokens, client_usage.cost) == (
-        sum(row["prompt_tokens"] for row in recorder.success),
-        sum(row["completion_tokens"] for row in recorder.success),
+    _assert_client_and_exporters_match_the_spend_rows(run)
+
+
+def _assert_client_and_exporters_match_the_spend_rows(run: _McpFallbackRun) -> None:
+    billed: Final = sum(row["response_cost"] for row in run.success)
+    assert (run.client_usage.input_tokens, run.client_usage.output_tokens, run.client_usage.cost) == (
+        sum(row["prompt_tokens"] for row in run.success),
+        sum(row["completion_tokens"] for row in run.success),
         pytest.approx(billed),
     )
-    assert sum(spend or 0.0 for _, spend in recorder.exported) == pytest.approx(billed)
+    assert sum(spend or 0.0 for _, spend in run.exported) == pytest.approx(billed)
+
+
+def _mcp_upstream_cutting(
+    cut_models: frozenset[str], pre_text_cuts: int, tool_rounds: int
+) -> Callable[[httpx.Request], httpx.Response]:
+    primary_calls: Final = itertools.count()
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        model: Final = body["model"]
+        if model == "primary-model" and next(primary_calls) < pre_text_cuts:
+            return _pre_text_cut_stream(model)
+        if json.dumps(body["input"]).count("function_call_output") < tool_rounds:
+            return _echo_tool_round(model)
+        return _cut_stream(model, False) if model in cut_models else _fallback_completed_stream(model)
+
+    return upstream
+
+
+_MCP_CUT_SCENARIOS: Final = (
+    pytest.param(_OPENAI_CHAIN, _TWO_CUTS, 0, 1, id="two_hop_chain"),
+    pytest.param(_OPENAI_CHAIN, _TWO_CUTS, 0, 2, id="two_tool_rounds_per_hop"),
+    pytest.param(_OPENAI_CHAIN, _TWO_CUTS, 1, 1, id="retried_primary_then_two_hop_chain"),
+    pytest.param(_OPENAI_FALLBACK, _ONE_CUT, 1, 1, id="retry_then_fallback"),
+    pytest.param(
+        MappingProxyType({**_OPENAI_CHAIN, "middle": "deepseek/deepseek-chat"}),
+        _ONE_CUT | {"deepseek-chat"}, 0, 1, id="chat_bridged_hop",
+    ),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shares_logging", [False, True], ids=["sdk_logging", "proxy_logging"])
+@pytest.mark.parametrize(("groups", "cut_models", "pre_text_cuts", "tool_rounds"), _MCP_CUT_SCENARIOS)
+async def test_responses_mcp_fallback_chain_bills_every_cut_round_once(
+    groups: Mapping[str, str],
+    cut_models: frozenset[str],
+    pre_text_cuts: int,
+    tool_rounds: int,
+    shares_logging: bool,
+    priced_cut_and_fallback: None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run: Final = await _mcp_cut_then_fall_back(
+        groups,
+        _mcp_upstream_cutting(cut_models, pre_text_cuts, tool_rounds),
+        pre_text_cuts,
+        len(cut_models) + pre_text_cuts,
+        shares_logging,
+        respx_mock,
+        monkeypatch,
+    )
+
+    _assert_client_and_exporters_match_the_spend_rows(run)
