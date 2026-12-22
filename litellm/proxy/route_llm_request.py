@@ -22,6 +22,7 @@ from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     attribute_or_none,
     callable_of,
+    lax_bool,
     normalize_drop_params,
     require_attributes,
 )
@@ -1225,17 +1226,29 @@ async def _route_request_single_attempt(
     ):
         # Handle batch completions with comma-separated models BEFORE user_config check
         # This ensures batch completion logic is applied even when user_config is set
-        if data.get("fastest_response", False):
+        batch_data: Final[dict[str, object]] = {**data}  # mutable-ok: normalize batch kwargs
+        raw_flag: Final = batch_data.get("fastest_response")
+        fastest_response: Final = lax_bool(raw_flag)
+        if fastest_response is None and raw_flag is not None:
+            raise ProxyMistypedBodyParamError(
+                route=ROUTE_ENDPOINT_MAPPING[route_type],
+                param="fastest_response",
+                expected="a boolean",
+                received=raw_flag,
+            )
+        if fastest_response is not None:
+            batch_data["fastest_response"] = fastest_response
+        if fastest_response:
             fastest_router: Final = require_attributes(
                 llm_router, _FastestResponseRouter, "abatch_completion_fastest_response"
             )
-            return fastest_router.abatch_completion_fastest_response(**data)
-        if data.get("stream") is True:
+            return fastest_router.abatch_completion_fastest_response(**batch_data)
+        if batch_data.get("stream") is True:
             raise ProxyCommaSeparatedModelsStreamError()
-        data.pop("model")
+        batch_data.pop("model")
         models: Final = [model.strip() for model in comma_separated_models.split(",")]
         batch_router: Final = require_attributes(llm_router, _BatchCompletionRouter, "abatch_completion")
-        return batch_router.abatch_completion(models=models, **data)
+        return batch_router.abatch_completion(models=models, **batch_data)
 
     elif "user_config" in data:
         if route_type in ("adecisions", "asystemone"):
