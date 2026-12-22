@@ -1,0 +1,40 @@
+# Python binds a Claude Code session to the auto router its main conversation used and serves the
+# session's subagents by it, whatever model they name. Only Python reads that binding.
+config:
+  model_list:
+    - model_name: smart
+      litellm_params:
+        model: auto_router/complexity_router
+        complexity_router_config:
+          tiers: {SIMPLE: claude, MEDIUM: claude, COMPLEX: claude, REASONING: claude}
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  litellm_settings:
+    drop_params: true
+  general_settings:
+    master_key: gateway-key
+
+requests:
+  - name: a subagent of a session
+    headers: {authorization: Bearer gateway-key, x-claude-code-session-id: 0af404e1, x-claude-code-agent-id: agent-1}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: headers
+    over: x-claude-code-agent-id
+
+  - name: the main conversation on a plain model
+    headers: {authorization: Bearer gateway-key, x-claude-code-session-id: 0af404e1}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a subagent that names no session
+    headers: {authorization: Bearer gateway-key, x-claude-code-agent-id: agent-1}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a session id too short to be bound
+    headers: {authorization: Bearer gateway-key, x-claude-code-session-id: 0af404e, x-claude-code-agent-id: agent-1}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust

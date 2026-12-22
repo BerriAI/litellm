@@ -375,6 +375,8 @@ impl Sent {
 #[case::cache_control_injection_points("cache_control_injection_points")]
 #[case::claude_code_model_ids("claude_code_model_ids")]
 #[case::claude_code_model_ids_beside_wildcard("claude_code_model_ids_beside_wildcard")]
+#[case::claude_code_subagents("claude_code_subagents")]
+#[case::claude_code_subagents_without_auto_router("claude_code_subagents_without_auto_router")]
 #[case::cloud_providers("cloud_providers")]
 #[case::budget_features("budget_features")]
 #[case::proxy_budget("proxy_budget")]

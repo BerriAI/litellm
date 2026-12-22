@@ -1,0 +1,17 @@
+# With no auto router there is nothing a session can be bound to.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  litellm_settings:
+    drop_params: true
+  general_settings:
+    master_key: gateway-key
+
+requests:
+  - name: a subagent of a session
+    headers: {authorization: Bearer gateway-key, x-claude-code-session-id: 0af404e1, x-claude-code-agent-id: agent-1}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust

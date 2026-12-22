@@ -7,8 +7,10 @@ use axum::http::{
 };
 use litellm_config::{LiteLlmSettings, PassThroughEndpoint};
 use litellm_gateway_inference::{client_headers, messages::INCLUDE_COST_HEADER};
+use litellm_router_core::{registry::DeploymentFilter, select::is_strategy_marker};
 
 use super::{Admit, Reason, Refused, config::messages_only};
+use crate::admit::Companion;
 use crate::callbacks::{
     prometheus,
     registration::{self, HostFact},
@@ -21,6 +23,9 @@ const CALL_ID: &str = "x-litellm-call-id";
 pub(super) const TEAM_HEADER: &str = "x-litellm-team-id";
 /// The proxy headers the Rust call reads as Python does.
 const SERVED_PROXY_HEADERS: [&str; 3] = [CALL_ID, TEAM_HEADER, INCLUDE_COST_HEADER];
+const CLAUDE_CODE_SESSION: &str = "x-claude-code-session-id";
+const CLAUDE_CODE_AGENT: &str = "x-claude-code-agent-id";
+const SHORTEST_BOUND_SESSION: usize = 8;
 const FORWARDED_FOR: &str = "x-forwarded-for";
 const CLAUDE_CODE: [&str; 2] = ["claude-cli/", "claude-code/"];
 
@@ -143,10 +148,36 @@ pub(super) fn headers(admit: &Admit, request: &Parts) -> Option<Reason> {
             text(headers, USER_AGENT).is_some_and(is_coding_agent)
                 && defaults_differ_for_a_coding_agent(&admit.config.litellm_settings),
         ),
+        (
+            CLAUDE_CODE_AGENT,
+            follows_a_session_auto_router(admit, headers),
+        ),
     ]
     .into_iter()
     .find(|(_, found)| *found)
     .map(|(over, _)| Reason::new(Refused::Headers, over))
+}
+
+/// `_resolve_session_router`: Python serves a Claude Code subagent by the auto router its session's
+/// main conversation was bound to, whatever model the subagent names, and only Python reads that
+/// binding. Standalone nothing binds a session.
+fn follows_a_session_auto_router(admit: &Admit, headers: &HeaderMap) -> bool {
+    admit.companion == Companion::Python
+        && headers.contains_key(CLAUDE_CODE_AGENT)
+        && text(headers, CLAUDE_CODE_SESSION).is_some_and(is_bound_session)
+        && admit
+            .router
+            .registry()
+            .deployments(&DeploymentFilter::default())
+            .iter()
+            .any(|deployment| is_strategy_marker(deployment))
+}
+
+fn is_bound_session(session: &str) -> bool {
+    session.len() >= SHORTEST_BOUND_SESSION
+        && session
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
 /// With `forward_client_headers_to_llm_api` on, a header the call would forward holding a value
@@ -286,6 +317,17 @@ mod tests {
     #[case::a_session_of_another_client(&[("x-claude-code-session-id", "0af404e1")])]
     fn a_header_only_the_client_reads_is_not_named(#[case] sent: &[(&str, &str)]) {
         assert_eq!(messages(DROP_PARAMS, "/v1/messages", sent), None);
+    }
+
+    #[rstest]
+    fn a_subagent_is_served_standalone_where_nothing_binds_its_session() {
+        let yaml = "model_list:\n  - model_name: smart\n    litellm_params:\n      model: auto_router/complexity_router\n";
+        let subagent = [
+            (CLAUDE_CODE_SESSION, "0af404e1"),
+            (CLAUDE_CODE_AGENT, "agent-1"),
+        ];
+
+        assert_eq!(messages(yaml, MESSAGES, &subagent), None);
     }
 
     #[rstest]
