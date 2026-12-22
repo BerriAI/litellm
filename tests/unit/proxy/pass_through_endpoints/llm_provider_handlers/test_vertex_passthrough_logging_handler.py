@@ -1045,15 +1045,6 @@ def test_vertex_decisions_passthrough_records_usage_and_spend(url_route: str, up
     assert logging_obj.model_call_details["response_cost"] == result["kwargs"]["response_cost"]
 
 
-def test_gemini_api_decisions_passthrough_bills_the_gemini_price() -> None:
-    result, _ = _handle_decisions("https://generativelanguage.googleapis.com/v1beta/decisions", _DECISIONS_RESPONSE)
-
-    assert result["kwargs"]["custom_llm_provider"] == "gemini"
-    assert result["kwargs"]["response_cost"] == pytest.approx(
-        100 * litellm.model_cost["gemini/gemini-decision-2"]["input_cost_per_token"]
-    )
-
-
 @pytest.mark.parametrize(
     ("payload", "request_body"),
     [

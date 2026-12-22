@@ -901,3 +901,45 @@ def test_only_discovery_ranking_configs_receive_rerank_pricing(
         monkeypatch.setitem(litellm.model_cost, f"vertex_ai/{model}", {"input_cost_per_query": rate})
     normalized: Final = _normalize(url, {"records": []}, {**request_body, "records": [{"id": "a"}]})
     assert normalized["kwargs"].get("response_cost") == (rates[priced_as] if priced_as else None)
+
+
+_DECISIONS_URL: Final = "https://aiplatform.googleapis.com/v1beta1/projects/p/locations/global/decisions"
+_DECISIONS_USAGE: Final = {"total_tokens": 100, "total_input_tokens": 100, "total_output_tokens": 0}
+
+
+@pytest.mark.parametrize("url_route", [_DECISIONS_URL, f"{_DECISIONS_URL}:create"])
+def test_a_vertex_decisions_pass_through_call_is_logged_with_its_usage_and_price(url_route: str) -> None:
+    response_body: Final = {"answers": {"q": {"type": "noul", "noul": 0.99}}, "usage": _DECISIONS_USAGE}
+    logging_obj: Final = _logging_obj()
+    logging_obj.optional_params = {}  # set by the proxy before success logging
+    normalized: Final = PassThroughEndpointLogging().normalize_llm_passthrough_logging_payload(
+        httpx_response=httpx.Response(200, json=response_body, request=httpx.Request("POST", url_route)),
+        response_body=response_body,
+        request_body={"model": "gemini-decision-2", "input": "x", "questions": {"q": {"type": "noul"}}},
+        logging_obj=logging_obj,
+        url_route=url_route,
+        result=json.dumps(response_body),
+        start_time=_START,
+        end_time=_END,
+        cache_hit=False,
+    )
+
+    assert normalized["standard_logging_response_object"].usage.prompt_tokens == 100
+    assert normalized["kwargs"]["model"] == "gemini-decision-2"
+    assert normalized["kwargs"]["custom_llm_provider"] == "vertex_ai"
+    assert normalized["kwargs"]["response_cost"] == pytest.approx(
+        100 * litellm.model_cost["vertex_ai/gemini-decision-2"]["input_cost_per_token"]
+    )
+
+
+@pytest.mark.parametrize(
+    "url_route",
+    [
+        "https://api.openai.com/v1/decisions",
+        "https://openrouter.ai/api/alpha/decisions",
+        "https://generativelanguage.googleapis.com/v1beta/decisions",
+        "https://upstream.example.com/api/decisions/list",
+    ],
+)
+def test_other_decisions_paths_are_not_vertex_routes(url_route: str) -> None:
+    assert PassThroughEndpointLogging().is_vertex_route(url_route) is False

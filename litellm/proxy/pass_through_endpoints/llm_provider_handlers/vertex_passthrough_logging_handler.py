@@ -85,9 +85,9 @@ DISCOVERY_RANK_URL: Final = re.compile(
     r"https://discoveryengine\.googleapis\.com/v1(?:beta|alpha)?/projects/[^/?#]+/locations/[^/?#]+/"
     r"rankingConfigs/[^/?#]+:rank(?:[?#]|$)"
 )
-# Decisions API: Vertex `/v1[beta1]/projects/{p}/locations/{l}/decisions` (also the `decisions:create` verb) and
-# AI Studio `/v1beta/decisions`. The model is in the request body, usage in the response's `usage` block.
-_DECISIONS_PATH: Final = re.compile(r"/decisions(?::create)?/?$")
+# Vertex Decisions API: `/v1[beta1]/projects/{p}/locations/{l}/decisions` (also the `decisions:create` verb). The model
+# is in the request body, usage in the response's `usage` block. Other providers' `/decisions` paths are not matched.
+_DECISIONS_PATH: Final = re.compile(r"/projects/[^/]+/locations/[^/]+/decisions(?::create)?/?$")
 
 
 class _DecisionsUsage(BaseModel):
