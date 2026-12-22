@@ -282,7 +282,9 @@ class _FakeCatalog:
         credentials_are_encrypted: bool = True,
         env_vars_are_encrypted: bool | None = None,
         register_oauth_discovery: bool = True,
+        for_registry: bool = False,
     ) -> MCPServer:
+        assert for_registry is True
         self.built.append((mcp_server.server_id, register_oauth_discovery))
         return MCPServer(
             server_id=mcp_server.server_id, name=mcp_server.server_id, url=mcp_server.url, transport=MCPTransport.http
@@ -388,6 +390,7 @@ class _OneBadRowCatalog(_FakeCatalog):
         credentials_are_encrypted: bool = True,
         env_vars_are_encrypted: bool | None = None,
         register_oauth_discovery: bool = True,
+        for_registry: bool = False,
     ) -> MCPServer:
         if mcp_server.server_id == "broken":
             raise ValueError("credentials cannot be decrypted")
@@ -396,6 +399,7 @@ class _OneBadRowCatalog(_FakeCatalog):
             credentials_are_encrypted=credentials_are_encrypted,
             env_vars_are_encrypted=env_vars_are_encrypted,
             register_oauth_discovery=register_oauth_discovery,
+            for_registry=for_registry,
         )
 
 

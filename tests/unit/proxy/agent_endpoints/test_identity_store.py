@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Final
@@ -557,3 +557,142 @@ async def test_unbound_okta_client_miss_is_negatively_cached_and_evicted_on_bind
     await evict_cached_bindings(cache, (("okta", "acme", "0oa-ordinary-user-app"),))
     await store._bound_agent_id("okta", "acme", "0oa-ordinary-user-app", check_retired=False)
     assert identities.find_unique.await_count == 3
+
+
+def store_with_retired_table(cache: UserApiKeyCache) -> tuple[AgentIdentityStore, AsyncMock, AsyncMock]:
+    from litellm.repositories.table_repositories import RetiredAgentIdentityRepository
+
+    agents: Final = AsyncMock()
+    identities: Final = AsyncMock()
+    retired: Final = AsyncMock()
+    agents.find_unique.side_effect = lambda *, where, include: (
+        stored_agent() if where == {"agent_id": "agent-one"} else None
+    )
+    identities.find_unique.return_value = None
+    retired.find_unique.return_value = None
+    db: Final = SimpleNamespace(
+        db=SimpleNamespace(
+            litellm_agentstable=agents,
+            litellm_agentidentity=identities,
+            litellm_verifiedsubject=AsyncMock(),
+            litellm_retiredagentidentity=retired,
+        )
+    )
+    store: Final = AgentIdentityStore(
+        AgentsRepository(db),
+        AgentIdentityRepository(db),
+        VerifiedSubjectRepository(db),
+        RetiredAgentIdentityRepository(db),
+        cache=cache,
+    )
+    return store, identities, retired
+
+
+@pytest.mark.asyncio
+async def test_unbound_entra_client_with_redis_takes_one_lease_and_still_reads_the_database() -> None:
+    from tests.unit.redis.stores.auth_cache_double import shared_cache
+
+    cache, redis = shared_cache()
+    store, identities, retired = store_with_retired_table(cache)
+
+    results: Final = [await store.resolve_verified_claims(CLAIMS) for _ in range(3)]
+
+    assert results == [None, None, None]
+    assert [command[0] for command in redis.commands] == ["GET", "GET_GENERATION", "SET_LEASED"]
+    assert identities.find_unique.await_count == 3
+    assert retired.find_unique.await_count == 3
+
+
+def _memory_cache() -> UserApiKeyCache:
+    return UserApiKeyCache()
+
+
+def _redis_cache() -> UserApiKeyCache:
+    from tests.unit.redis.stores.auth_cache_double import shared_cache
+
+    return shared_cache()[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("new_cache", [_memory_cache, _redis_cache])
+@pytest.mark.parametrize("first_lookup_checks_retired", [False, True])
+async def test_okta_person_lookup_sees_a_binding_made_after_a_cached_miss(
+    new_cache: Callable[[], UserApiKeyCache], first_lookup_checks_retired: bool
+) -> None:
+    store, identities, _ = store_with_retired_table(new_cache())
+    assert await store.okta_agent("acme", "0oa-app", check_retired=first_lookup_checks_retired) is None
+
+    identities.find_unique.return_value = BINDING
+    assert await store.okta_agent("acme", "0oa-app", check_retired=True) == stored_agent()
+
+    assert await store.okta_agent("acme", "0oa-app", check_retired=False) == stored_agent()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("new_cache", [_memory_cache, _redis_cache])
+async def test_okta_retired_checked_miss_is_not_cached_for_person_lookups(
+    new_cache: Callable[[], UserApiKeyCache],
+) -> None:
+    store, identities, _ = store_with_retired_table(new_cache())
+    assert await store.okta_agent("acme", "0oa-app", check_retired=True) is None
+
+    identities.find_unique.return_value = BINDING
+
+    assert await store.okta_agent("acme", "0oa-app", check_retired=False) == stored_agent()
+
+
+@pytest.mark.asyncio
+async def test_entra_binding_read_after_a_cached_miss_that_overlaps_eviction_cannot_refill_the_cache() -> None:
+    from tests.unit.redis.stores.auth_cache_double import shared_cache
+
+    cache, _ = shared_cache()
+    store, identities, _ = store_with_retired_table(cache)
+    assert await store.resolve_verified_claims(CLAIMS) is None
+
+    async def previous_binding(*, where: object) -> AgentIdentityBinding:
+        await evict_cached_bindings(cache, [("microsoft_entra", TENANT, CLIENT)])
+        return BINDING
+
+    identities.find_unique.side_effect = previous_binding
+    assert isinstance(await store.resolve_verified_claims(CLAIMS), ManagedAgentContext)
+    identities.find_unique.side_effect = None
+    identities.find_unique.return_value = None
+
+    assert await store.resolve_verified_claims(CLAIMS) is None
+
+
+@pytest.mark.asyncio
+async def test_entra_binding_found_after_a_miss_without_redis_is_cached_like_any_binding() -> None:
+    store, identities, _ = store_with_retired_table(UserApiKeyCache())
+    assert await store.resolve_verified_claims(CLAIMS) is None
+
+    identities.find_unique.return_value = BINDING
+    assert isinstance(await store.resolve_verified_claims(CLAIMS), ManagedAgentContext)
+    assert isinstance(await store.resolve_verified_claims(CLAIMS), ManagedAgentContext)
+
+    assert identities.find_unique.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_entra_client_bound_before_its_cached_miss_is_evicted_authenticates() -> None:
+    from prisma.models import LiteLLM_RetiredAgentIdentity
+
+    from tests.unit.redis.stores.auth_cache_double import shared_cache
+
+    cache, _ = shared_cache()
+    store, identities, retired = store_with_retired_table(cache)
+    assert await store.resolve_verified_claims(CLAIMS) is None
+
+    identities.find_unique.return_value = BINDING
+    retired.find_unique.return_value = LiteLLM_RetiredAgentIdentity(
+        binding_id="history",
+        agent_id="agent-one",
+        provider="microsoft_entra",
+        issuer=ISSUER,
+        tenant_id=TENANT,
+        client_id=CLIENT,
+    )
+    bound: Final = await store.resolve_verified_claims(CLAIMS)
+
+    assert isinstance(bound, ManagedAgentContext)
+    assert bound.agent_id == "agent-one"

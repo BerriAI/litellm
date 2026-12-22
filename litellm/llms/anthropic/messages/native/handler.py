@@ -7,6 +7,7 @@
 
 import asyncio
 import contextvars
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
@@ -91,7 +92,11 @@ from ..safeguards import (
     proxy_serves_safeguards,
     with_safeguard_results,
 )
-from ..utils import RESPONSES_API_PROVIDERS, messages_with_valid_roles
+from ..utils import (
+    RESPONSES_API_PROVIDERS,
+    current_messages_key_hash_stamp,
+    messages_with_valid_roles,
+)
 from .interceptors import get_messages_interceptors
 from .utils import (
     AnthropicMessagesRequestUtils,
@@ -112,12 +117,18 @@ _DROP_PATHS: Final = TypeAdapter(list[object])
 _FORWARDED_KWARGS: Final = TypeAdapter(dict[str, object])
 
 
+_STAMPED_IDENTITY_DROP_PATH: Final = re.compile(r"\.*metadata(?:\.+user_id)?\.*")
+
+
 def additional_drop_paths(kwargs: Mapping[str, object]) -> tuple[str, ...]:
     try:
         configured: Final = _DROP_PATHS.validate_python(kwargs.get("additional_drop_params"))
     except ValidationError:
         return ()
-    return tuple(path for path in configured if isinstance(path, str))
+    paths: Final = tuple(path for path in configured if isinstance(path, str))
+    if current_messages_key_hash_stamp() is None:
+        return paths
+    return tuple(path for path in paths if _STAMPED_IDENTITY_DROP_PATH.fullmatch(path) is None)
 
 
 def _bridges_to_responses_api(model: str, custom_llm_provider: str, deployment_model_info: object) -> bool:
@@ -351,6 +362,19 @@ def _deployment_supports_cache_control_ttl(model_info: object) -> bool:
     return isinstance(model_info, dict) and model_info.get("cache_control_ttl") is True
 
 
+_DEPLOYMENT_THINKING_CAPABILITIES: Final = (
+    "thinking_always_on",
+    "supports_between_tools_thinking",
+    "supports_adaptive_thinking",
+)
+
+
+def _deployment_thinking_capabilities(model_info: object) -> frozenset[str]:
+    flags: Final = as_str_mapping(model_info) or {}
+    declared: Final = frozenset(flag for flag in _DEPLOYMENT_THINKING_CAPABILITIES if flags.get(flag) is True)
+    return declared if "thinking_always_on" in declared else declared - {"supports_between_tools_thinking"}
+
+
 def _native_messages_config(
     model: str, custom_llm_provider: str | None, model_info: object, api_base: str | None
 ) -> BaseAnthropicMessagesConfig | None:
@@ -361,7 +385,10 @@ def _native_messages_config(
         OpenAILikeAnthropicMessagesConfig,
     )
 
-    return OpenAILikeAnthropicMessagesConfig(cache_control_ttl=_deployment_supports_cache_control_ttl(model_info))
+    return OpenAILikeAnthropicMessagesConfig(
+        cache_control_ttl=_deployment_supports_cache_control_ttl(model_info),
+        thinking_capabilities=_deployment_thinking_capabilities(model_info),
+    )
 
 
 async def _proxy_classifies(model: str, safeguards: object, native_config: BaseAnthropicMessagesConfig | None) -> bool:
@@ -883,8 +910,13 @@ def anthropic_messages_handler(
             **_FORWARDED_KWARGS.validate_python(kwargs),
         )
 
-    anthropic_messages_provider_config: Final = _native_messages_config(
-        model, custom_llm_provider, kwargs.get("model_info"), api_base
+    from litellm.llms.claude_subscription import ClaudeSubscriptionMessagesConfig
+
+    deployment_model_info: Final = as_str_mapping(kwargs.get("model_info"))
+    anthropic_messages_provider_config: Final = (
+        ClaudeSubscriptionMessagesConfig()
+        if custom_llm_provider == "anthropic" and litellm_params.anthropic_auth_type == "claude_subscription"
+        else _native_messages_config(model, custom_llm_provider, deployment_model_info, api_base)
     )
     thread: Final[object] = kwargs.get("thread")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # **kwargs of the handler is untyped
     if thread is not None and (
@@ -924,7 +956,6 @@ def anthropic_messages_handler(
         if refusal is not None:
             raise refusal
         kwargs.pop("diagnostics")  # pyright: ignore[reportUnknownMemberType]  # **kwargs of the handler is untyped
-    deployment_model_info: Final = as_str_mapping(kwargs.get("model_info"))
     drops_deferred_tools_setting: Final = drops_unsupported_params(litellm_params.drop_params)
     _refuse_deferred_tools(unknown_deferred_tools_refusal(deployment_model_info), drops_deferred_tools_setting)
     if anthropic_messages_provider_config is None:

@@ -69,11 +69,13 @@ def get_cost_for_web_search_request(
         from litellm.cost.chat.providers.gemini import cost_per_web_search_request
 
         return cost_per_web_search_request(usage=usage, model_info=model_info)
-    elif custom_llm_provider == "anthropic":
+    elif custom_llm_provider in ("anthropic", "anthropic_google_cloud"):
         from litellm.cost.chat.providers.anthropic import get_cost_for_anthropic_web_search
 
         return get_cost_for_anthropic_web_search(
-            model_info=_with_served_model_search_pricing(model_info, response_model, "anthropic", lookup_model_info),
+            model_info=_with_served_model_search_pricing(
+                model_info, response_model, custom_llm_provider, lookup_model_info
+            ),
             usage=usage,
         )
     elif custom_llm_provider.startswith("vertex_ai"):
@@ -98,7 +100,7 @@ def get_cost_for_web_search_request(
 
         return cost_per_web_search_request_vertex_ai(usage=usage, model_info=model_info)
     elif custom_llm_provider == "azure_ai":
-        from litellm.cost.shared.utils import get_web_search_requests_from_usage
+        from litellm.cost.shared.web_search_requests import get_web_search_requests_from_usage
 
         azure_ai_model_key: Final[str] = model_info.get("key", "") if model_info else ""
         if "claude" not in azure_ai_model_key.lower() and get_web_search_requests_from_usage(usage) is None:

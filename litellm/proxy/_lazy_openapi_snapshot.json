@@ -1671,7 +1671,8 @@
           "summary": "List Access Groups",
           "tags": [
             "access_groups"
-          ]
+          ],
+          "x-litellm-route-category": "management"
         }
       },
       "/access_group/new": {
@@ -1718,7 +1719,8 @@
           "summary": "Create Model Group",
           "tags": [
             "access_groups"
-          ]
+          ],
+          "x-litellm-route-category": "management"
         }
       },
       "/access_group/{access_group}/budget": {
@@ -1766,7 +1768,8 @@
           "summary": "Delete Access Group Budget",
           "tags": [
             "access_groups"
-          ]
+          ],
+          "x-litellm-route-category": "management"
         },
         "get": {
           "description": "Get the shared budget of an access group, and the spend drawn against it.\n\nExample:\n```bash\ncurl -X GET 'http://localhost:4000/access_group/production-models/budget' \\\n  -H \"Authorization: Bearer $LITELLM_MASTER_KEY\"\n```\n\nParameters:\n- access_group: str - The access group name (URL path parameter)\n\nReturns:\n- AccessGroupBudgetResponse; budget is null when the group has no budget set\n\nRaises:\n- HTTPException 404: If access group not found",
@@ -1812,7 +1815,8 @@
           "summary": "Get Access Group Budget",
           "tags": [
             "access_groups"
-          ]
+          ],
+          "x-litellm-route-category": "management"
         },
         "put": {
           "description": "Set or replace the shared budget of an access group. Idempotent.\n\nEvery key that can reach a model in the group draws from this one budget.\n\nExample:\n```bash\ncurl -X PUT 'http://localhost:4000/access_group/production-models/budget' \\\n  -H \"Authorization: Bearer $LITELLM_MASTER_KEY\" \\\n  -H 'Content-Type: application/json' \\\n  -d '{\n    \"max_budget\": 100.0,\n    \"budget_duration\": \"30d\"\n  }'\n```\n\nParameters:\n- access_group: str - The access group name (URL path parameter)\n- max_budget: Optional[float] - Requests fail once the group's shared spend exceeds this\n- soft_budget: Optional[float] - Fires an alert when reached; requests still succeed\n- budget_duration: Optional[str] - Frequency of resetting the group's spend (e.g. '30d')\n- budget_id: Optional[str] - Link an existing budget instead of creating one\n\nReturns:\n- AccessGroupBudgetResponse with the stored budget and current spend\n\nRaises:\n- HTTPException 400: If no budget field is given, or budget_duration cannot be parsed\n- HTTPException 404: If access group not found",
@@ -1868,7 +1872,8 @@
           "summary": "Set Access Group Budget",
           "tags": [
             "access_groups"
-          ]
+          ],
+          "x-litellm-route-category": "management"
         }
       },
       "/access_group/{access_group}/delete": {
@@ -1916,7 +1921,8 @@
           "summary": "Delete Access Group",
           "tags": [
             "access_groups"
-          ]
+          ],
+          "x-litellm-route-category": "management"
         }
       },
       "/access_group/{access_group}/info": {
@@ -1964,7 +1970,8 @@
           "summary": "Get Access Group Info",
           "tags": [
             "access_groups"
-          ]
+          ],
+          "x-litellm-route-category": "management"
         }
       },
       "/access_group/{access_group}/update": {
@@ -2022,7 +2029,8 @@
           "summary": "Update Access Group",
           "tags": [
             "access_groups"
-          ]
+          ],
+          "x-litellm-route-category": "management"
         }
       },
       "/v1/access_group": {
@@ -5307,6 +5315,39 @@
               }
             },
             {
+              "description": "Newest-first date page. Omit to return the entire range.",
+              "in": "query",
+              "name": "page",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Newest-first date page. Omit to return the entire range.",
+                "title": "Page"
+              }
+            },
+            {
+              "description": "Number of calendar days per page.",
+              "in": "query",
+              "name": "page_size",
+              "required": false,
+              "schema": {
+                "default": 7,
+                "description": "Number of calendar days per page.",
+                "maximum": 31,
+                "minimum": 1,
+                "title": "Page Size",
+                "type": "integer"
+              }
+            },
+            {
               "in": "query",
               "name": "agent_ids",
               "required": false,
@@ -5449,7 +5490,8 @@
           "summary": "Get Agent Daily Activity Aggregated",
           "tags": [
             "agents"
-          ]
+          ],
+          "x-litellm-route-category": "management"
         }
       },
       "/agent/daily/activity/aggregated/keys": {
@@ -5622,7 +5664,8 @@
           "summary": "Get Agent Daily Activity Aggregated Keys",
           "tags": [
             "agents"
-          ]
+          ],
+          "x-litellm-route-category": "management"
         }
       },
       "/agent/daily/activity/aggregated/model_top_keys": {
@@ -5804,7 +5847,8 @@
           "summary": "Get Agent Daily Activity Model Top Keys",
           "tags": [
             "agents"
-          ]
+          ],
+          "x-litellm-route-category": "management"
         }
       },
       "/agent/daily/activity/aggregated/search": {
@@ -5976,7 +6020,8 @@
           "summary": "Get Agent Daily Activity Aggregated Search",
           "tags": [
             "agents"
-          ]
+          ],
+          "x-litellm-route-category": "management"
         }
       },
       "/agent/daily/activity/export": {
@@ -6169,7 +6214,8 @@
           "summary": "Get Agent Daily Activity Export",
           "tags": [
             "agents"
-          ]
+          ],
+          "x-litellm-route-category": "management"
         }
       },
       "/v1/agents": {
@@ -7663,6 +7709,183 @@
           "summary": "Agent Skills Archive",
           "tags": [
             "anthropic_skills"
+          ],
+          "x-litellm-route-category": "inference"
+        }
+      }
+    }
+  },
+  "antigravity_subscription": {
+    "components": {
+      "schemas": {
+        "HTTPValidationError": {
+          "properties": {
+            "detail": {
+              "items": {
+                "$ref": "#/components/schemas/ValidationError"
+              },
+              "title": "Detail",
+              "type": "array"
+            }
+          },
+          "title": "HTTPValidationError",
+          "type": "object"
+        },
+        "ValidationError": {
+          "properties": {
+            "ctx": {
+              "title": "Context",
+              "type": "object"
+            },
+            "input": {
+              "title": "Input"
+            },
+            "loc": {
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  }
+                ]
+              },
+              "title": "Location",
+              "type": "array"
+            },
+            "msg": {
+              "title": "Message",
+              "type": "string"
+            },
+            "type": {
+              "title": "Error Type",
+              "type": "string"
+            }
+          },
+          "required": [
+            "loc",
+            "msg",
+            "type"
+          ],
+          "title": "ValidationError",
+          "type": "object"
+        }
+      }
+    },
+    "paths": {
+      "/antigravity/code-assist/status": {
+        "get": {
+          "operationId": "status_antigravity_code_assist_status_get",
+          "responses": {
+            "204": {
+              "description": "Successful Response"
+            }
+          },
+          "summary": "Status",
+          "tags": [
+            "antigravity_subscription"
+          ]
+        }
+      },
+      "/antigravity/code-assist/v1internal/operations/{operation}": {
+        "get": {
+          "operationId": "code_assist_operation_antigravity_code_assist_v1internal_operations__operation__get",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "operation",
+              "required": true,
+              "schema": {
+                "title": "Operation",
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {}
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "summary": "Code Assist Operation",
+          "tags": [
+            "antigravity_subscription"
+          ]
+        }
+      },
+      "/antigravity/code-assist/v1internal:{method}": {
+        "post": {
+          "description": "Forward a Google Code Assist method using the caller's Google subscription.",
+          "operationId": "code_assist_method_antigravity_code_assist_v1internal__method__post",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "method",
+              "required": true,
+              "schema": {
+                "title": "Method",
+                "type": "string"
+              }
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "title": "Response Code Assist Method Antigravity Code Assist V1Internal  Method  Post",
+                    "type": "object"
+                  }
+                },
+                "text/event-stream": {
+                  "schema": {
+                    "type": "string"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "summary": "Code Assist Method",
+          "tags": [
+            "antigravity_subscription"
           ]
         }
       }
@@ -8725,7 +8948,8 @@
           "summary": "Get Marketplace",
           "tags": [
             "claude_code_marketplace"
-          ]
+          ],
+          "x-litellm-route-category": "public"
         }
       },
       "/claude-code/plugins": {
@@ -8866,7 +9090,8 @@
           "summary": "Upload Plugin",
           "tags": [
             "claude_code_marketplace"
-          ]
+          ],
+          "x-litellm-route-category": "file_upload"
         }
       },
       "/claude-code/plugins/{plugin_name}": {
@@ -10783,7 +11008,8 @@
           "summary": "Test Cyberark Connection",
           "tags": [
             "config_overrides"
-          ]
+          ],
+          "x-litellm-route-category": "connection_test"
         }
       },
       "/config_overrides/hashicorp_vault": {
@@ -10951,7 +11177,8 @@
           "summary": "Test Hashicorp Vault Connection",
           "tags": [
             "config_overrides"
-          ]
+          ],
+          "x-litellm-route-category": "connection_test"
         }
       }
     }
@@ -11102,7 +11329,15 @@
           "additionalProperties": true,
           "properties": {
             "box": {
-              "$ref": "#/components/schemas/DecisionsBox"
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/DecisionsBox"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Null when the model finds no such object in the image"
             },
             "confidence": {
               "anyOf": [
@@ -11115,6 +11350,18 @@
               ],
               "title": "Confidence"
             },
+            "found": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "How likely the object is in the image at all",
+              "title": "Found"
+            },
             "type": {
               "const": "box",
               "title": "Type",
@@ -11123,8 +11370,7 @@
           },
           "required": [
             "type",
-            "box",
-            "confidence"
+            "box"
           ],
           "title": "BoxAnswer",
           "type": "object"
@@ -11205,7 +11451,7 @@
                 "discriminator": {
                   "mapping": {
                     "box": "#/components/schemas/BoxAnswer",
-                    "choice": "#/components/schemas/ChoiceAnswer",
+                    "choice": "#/components/schemas/SingleOrMultiChoiceAnswer",
                     "noul": "#/components/schemas/NoulAnswer",
                     "score": "#/components/schemas/ScoreAnswer"
                   },
@@ -11216,7 +11462,7 @@
                     "$ref": "#/components/schemas/NoulAnswer"
                   },
                   {
-                    "$ref": "#/components/schemas/ChoiceAnswer"
+                    "$ref": "#/components/schemas/SingleOrMultiChoiceAnswer"
                   },
                   {
                     "$ref": "#/components/schemas/ScoreAnswer"
@@ -11517,6 +11763,45 @@
           "type": "object"
         },
         "JsonValue": {},
+        "MultiChoiceAnswer": {
+          "additionalProperties": true,
+          "properties": {
+            "choices": {
+              "description": "The choices at 0.5 or above, in the question's order",
+              "items": {
+                "type": "string"
+              },
+              "title": "Choices",
+              "type": "array"
+            },
+            "multiple": {
+              "const": true,
+              "title": "Multiple",
+              "type": "boolean"
+            },
+            "probabilities": {
+              "additionalProperties": {
+                "type": "number"
+              },
+              "description": "Each choice's own probability, which need not add up to 1",
+              "title": "Probabilities",
+              "type": "object"
+            },
+            "type": {
+              "const": "choice",
+              "title": "Type",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "multiple",
+            "choices",
+            "probabilities"
+          ],
+          "title": "MultiChoiceAnswer",
+          "type": "object"
+        },
         "NoulAnswer": {
           "additionalProperties": true,
           "properties": {
@@ -11540,7 +11825,15 @@
         "OpenAIBoxAnswer": {
           "properties": {
             "box": {
-              "$ref": "#/components/schemas/DecisionsBox"
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/DecisionsBox"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Null when the model finds no such object in the image"
             },
             "confidence": {
               "anyOf": [
@@ -11552,6 +11845,18 @@
                 }
               ],
               "title": "Confidence"
+            },
+            "found": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "How likely the object is in the image at all",
+              "title": "Found"
             },
             "name": {
               "anyOf": [
@@ -11991,13 +12296,23 @@
           ],
           "title": "ScoreAnswer",
           "type": "object"
+        },
+        "SingleOrMultiChoiceAnswer": {
+          "oneOf": [
+            {
+              "$ref": "#/components/schemas/ChoiceAnswer"
+            },
+            {
+              "$ref": "#/components/schemas/MultiChoiceAnswer"
+            }
+          ]
         }
       }
     },
     "paths": {
       "/decisions": {
         "post": {
-          "description": "Judge an `input` against 1 to 128 `questions` and get the answers back in the same order.\n\nQuestion types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with\n`probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the\n`instructions` describe, with `confidence`). Requests that break these rules are rejected with a 400 before\nany provider is called. `model` is any decision model in the proxy\nmodel list. System One decision models accept this format too, LiteLLM translates the request and the\nanswers. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
+          "description": "Judge an `input` against 1 to 128 `questions` and get the answers back in the same order.\n\nQuestion types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with\n`probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the\n`instructions` describe with its `confidence`, or null when the model finds no such object, plus a `found`\nscore when the provider sends one). Requests that break these rules are rejected with a 400 before\nany provider is called. `model` is any decision model in the proxy\nmodel list. System One decision models accept this format too, LiteLLM translates the request and the\nanswers. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
           "operationId": "decisions_decisions_post",
           "requestBody": {
             "content": {
@@ -12526,7 +12841,7 @@
                             "additionalProperties": false,
                             "properties": {
                               "instructions": {
-                                "description": "What to find in the input's image",
+                                "description": "What to find, and in which image when there are several. On Eevo and TypeSafe, input_image parts are named litellm_image_1, litellm_image_2 and so on, in the order they appear, and a question can use those names. From 10 images the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position",
                                 "title": "Instructions",
                                 "type": "string"
                               },
@@ -13047,7 +13362,7 @@
       },
       "/systemone": {
         "post": {
-          "description": "Judge a `state` against one or more named `questions` and get one calibrated answer per question name.\n\nQuestion types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with\n`confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,\n`legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).\nTypeSafe models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`\nbody works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part, and each asset names\nthe file part holding its image in `part`. Requests that break\nthese rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format\ntoo, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
+          "description": "Judge a `state` against one or more named `questions` and get one calibrated answer per question name.\n\nQuestion types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with\n`confidence` and `probabilities`, or with `multiple` set the `choices` at 0.5 or above and each one's\nprobability), `score` (an index into the `criteria` levels, with `confidence`, `legend` and `probabilities`)\nand `box` (the image region the `instructions` describe with its `confidence`, or null when the model finds\nno such object, plus a `found` score when the provider sends one).\nTypeSafe, Eevo and Bivia models also take images in `assets`, each one referenced by its key in `state`. A\n`multipart/form-data` body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part,\nand each asset names the file part holding its image in `part`. Requests that break\nthese rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format\ntoo, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
           "operationId": "systemone_systemone_post",
           "requestBody": {
             "content": {
@@ -13132,7 +13447,7 @@
                           "type": "null"
                         }
                       ],
-                      "description": "TypeSafe only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs",
+                      "description": "TypeSafe, Eevo and Bivia only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs",
                       "title": "Assets"
                     },
                     "audio": {
@@ -13434,7 +13749,7 @@
                                     "type": "array"
                                   }
                                 ],
-                                "description": "What to find, and in which image, such as 'the coffee mug in `photo`'",
+                                "description": "What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position",
                                 "title": "Instructions"
                               },
                               "type": {
@@ -13638,7 +13953,7 @@
                               "type": "null"
                             }
                           ],
-                          "description": "TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs",
+                          "description": "TypeSafe, Eevo and Bivia only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs",
                           "title": "Assets"
                         },
                         "audio": {
@@ -13940,7 +14255,7 @@
                                         "type": "array"
                                       }
                                     ],
-                                    "description": "What to find, and in which image, such as 'the coffee mug in `photo`'",
+                                    "description": "What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position",
                                     "title": "Instructions"
                                   },
                                   "type": {
@@ -14065,7 +14380,7 @@
       },
       "/v1/decisions": {
         "post": {
-          "description": "Judge an `input` against 1 to 128 `questions` and get the answers back in the same order.\n\nQuestion types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with\n`probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the\n`instructions` describe, with `confidence`). Requests that break these rules are rejected with a 400 before\nany provider is called. `model` is any decision model in the proxy\nmodel list. System One decision models accept this format too, LiteLLM translates the request and the\nanswers. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
+          "description": "Judge an `input` against 1 to 128 `questions` and get the answers back in the same order.\n\nQuestion types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with\n`probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the\n`instructions` describe with its `confidence`, or null when the model finds no such object, plus a `found`\nscore when the provider sends one). Requests that break these rules are rejected with a 400 before\nany provider is called. `model` is any decision model in the proxy\nmodel list. System One decision models accept this format too, LiteLLM translates the request and the\nanswers. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
           "operationId": "decisions_v1_decisions_post",
           "requestBody": {
             "content": {
@@ -14594,7 +14909,7 @@
                             "additionalProperties": false,
                             "properties": {
                               "instructions": {
-                                "description": "What to find in the input's image",
+                                "description": "What to find, and in which image when there are several. On Eevo and TypeSafe, input_image parts are named litellm_image_1, litellm_image_2 and so on, in the order they appear, and a question can use those names. From 10 images the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position",
                                 "title": "Instructions",
                                 "type": "string"
                               },
@@ -15115,7 +15430,7 @@
       },
       "/v1/systemone": {
         "post": {
-          "description": "Judge a `state` against one or more named `questions` and get one calibrated answer per question name.\n\nQuestion types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with\n`confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,\n`legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).\nTypeSafe models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`\nbody works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part, and each asset names\nthe file part holding its image in `part`. Requests that break\nthese rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format\ntoo, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
+          "description": "Judge a `state` against one or more named `questions` and get one calibrated answer per question name.\n\nQuestion types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with\n`confidence` and `probabilities`, or with `multiple` set the `choices` at 0.5 or above and each one's\nprobability), `score` (an index into the `criteria` levels, with `confidence`, `legend` and `probabilities`)\nand `box` (the image region the `instructions` describe with its `confidence`, or null when the model finds\nno such object, plus a `found` score when the provider sends one).\nTypeSafe, Eevo and Bivia models also take images in `assets`, each one referenced by its key in `state`. A\n`multipart/form-data` body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part,\nand each asset names the file part holding its image in `part`. Requests that break\nthese rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format\ntoo, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
           "operationId": "systemone_v1_systemone_post",
           "requestBody": {
             "content": {
@@ -15200,7 +15515,7 @@
                           "type": "null"
                         }
                       ],
-                      "description": "TypeSafe only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs",
+                      "description": "TypeSafe, Eevo and Bivia only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs",
                       "title": "Assets"
                     },
                     "audio": {
@@ -15502,7 +15817,7 @@
                                     "type": "array"
                                   }
                                 ],
-                                "description": "What to find, and in which image, such as 'the coffee mug in `photo`'",
+                                "description": "What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position",
                                 "title": "Instructions"
                               },
                               "type": {
@@ -15706,7 +16021,7 @@
                               "type": "null"
                             }
                           ],
-                          "description": "TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs",
+                          "description": "TypeSafe, Eevo and Bivia only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs",
                           "title": "Assets"
                         },
                         "audio": {
@@ -16008,7 +16323,7 @@
                                         "type": "array"
                                       }
                                     ],
-                                    "description": "What to find, and in which image, such as 'the coffee mug in `photo`'",
+                                    "description": "What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position",
                                     "title": "Instructions"
                                   },
                                   "type": {
@@ -18143,6 +18458,18 @@
               "description": "Only honored by guardrail='generic_guardrail_api'. When True, structured_messages reaches the guardrail exactly as the client sent it, so rows can carry provider-native content blocks and keys the OpenAI chat types do not declare. Default False sends OpenAI-format chat rows with undeclared keys removed.",
               "title": "Forward Messages As Sent"
             },
+            "full_request_metadata": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Custom code guardrail: when true, apply_guardrail receives the request metadata as the proxy merged it, rather than a plain-data copy. Off by default",
+              "title": "Full Request Metadata"
+            },
             "guard_name": {
               "anyOf": [
                 {
@@ -19272,6 +19599,9 @@
               ],
               "title": "Policy Template"
             },
+            "team_id": {
+              "title": "Team Id"
+            },
             "updated_at": {
               "anyOf": [
                 {
@@ -20261,6 +20591,16 @@
               "description": "Client secret of the gateway's Entra app registration, used to perform the On-Behalf-Of exchange. Falls back to the AGENT365_CLIENT_SECRET environment variable.",
               "title": "Client Secret"
             },
+            "compression_mode": {
+              "default": "lossless",
+              "description": "How Headroom compresses the gateway turn. 'lossless' keeps messages and tool output as sent and only shrinks tool definitions by removing annotations such as examples, titles and deprecation flags, so it saves little and, unlike per-message compression, leaves tool output at full size. In either mode Headroom also cuts tool descriptions when its `HEADROOM_TOOL_DESC_MAX_CHARS` is set, and turn hooks installed on Headroom can defer tools or rewrite messages. 'lossy_inline' also summarizes tool output, saving far more but able to change answers, with no way for the model to get the original back. With 'lossy_inline' and several Headroom replicas, route each session to one replica by the `x-headroom-affinity` header LiteLLM sends.",
+              "enum": [
+                "lossless",
+                "lossy_inline"
+              ],
+              "title": "Compression Mode",
+              "type": "string"
+            },
             "confidence_threshold": {
               "default": 0.5,
               "default_value": 0.5,
@@ -20590,6 +20930,18 @@
               "description": "Only honored by guardrail='generic_guardrail_api'. When True, structured_messages reaches the guardrail exactly as the client sent it, so rows can carry provider-native content blocks and keys the OpenAI chat types do not declare. Default False sends OpenAI-format chat rows with undeclared keys removed.",
               "title": "Forward Messages As Sent"
             },
+            "full_request_metadata": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Custom code guardrail: when true, apply_guardrail receives the request metadata as the proxy merged it, rather than a plain-data copy. Off by default",
+              "title": "Full Request Metadata"
+            },
             "gateway_name": {
               "anyOf": [
                 {
@@ -20601,6 +20953,12 @@
               ],
               "description": "noma_v2 only: name of this gateway, used as the gateway_host label on Noma scans",
               "title": "Gateway Name"
+            },
+            "gateway_turn": {
+              "default": false,
+              "description": "Off by default. Send Headroom the whole provider request and forward the request it returns, so the provider's prompt cache stays warm from turn to turn within a session. Headroom rewrites tool definitions, so a session's first request cannot reuse a prompt cache written without this option, which can make short sessions cost more. Requests with tools or history call Headroom, so a hung Headroom delays them by `timeout` until the call is paused. Needs headroom-ai 0.44.0 or later; an older Headroom is detected and served by per-message compression instead.",
+              "title": "Gateway Turn",
+              "type": "boolean"
             },
             "grounding_check": {
               "anyOf": [
@@ -23042,7 +23400,8 @@
           "summary": "Apply Guardrail",
           "tags": [
             "guardrails"
-          ]
+          ],
+          "x-litellm-route-category": "runs_caller_input"
         }
       },
       "/guardrails": {
@@ -23151,7 +23510,8 @@
           "summary": "Apply Guardrail",
           "tags": [
             "guardrails"
-          ]
+          ],
+          "x-litellm-route-category": "runs_caller_input"
         }
       },
       "/guardrails/list": {
@@ -23499,7 +23859,8 @@
           "summary": "Test Custom Code Guardrail",
           "tags": [
             "guardrails"
-          ]
+          ],
+          "x-litellm-route-category": "runs_caller_input"
         }
       },
       "/guardrails/ui/add_guardrail_settings": {
@@ -31357,6 +31718,39 @@
           "title": "ResponseToolSearchOutputItem",
           "type": "object"
         },
+        "ResponsesAPIAllowedToolsToolChoice": {
+          "additionalProperties": true,
+          "properties": {
+            "mode": {
+              "enum": [
+                "auto",
+                "required"
+              ],
+              "title": "Mode",
+              "type": "string"
+            },
+            "tools": {
+              "items": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "title": "Tools",
+              "type": "array"
+            },
+            "type": {
+              "const": "allowed_tools",
+              "title": "Type",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "mode",
+            "tools"
+          ],
+          "title": "ResponsesAPIAllowedToolsToolChoice",
+          "type": "object"
+        },
         "ResponsesAPIResponse": {
           "additionalProperties": true,
           "properties": {
@@ -31658,6 +32052,9 @@
             },
             "tool_choice": {
               "anyOf": [
+                {
+                  "$ref": "#/components/schemas/ResponsesAPIAllowedToolsToolChoice"
+                },
                 {
                   "enum": [
                     "none",
@@ -34356,7 +34753,8 @@
           "summary": "Cursor Chat Completions",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         }
       },
       "/cursor/models": {
@@ -34381,7 +34779,8 @@
           "summary": "Cursor Model List",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         }
       },
       "/cursor/v1/models": {
@@ -34406,7 +34805,8 @@
           "summary": "Cursor Model List",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         }
       },
       "/cursor/{endpoint}": {
@@ -36613,7 +37013,8 @@
           "summary": "Chat Completion",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         }
       },
       "/openai/deployments/{model}/completions": {
@@ -36666,7 +37067,8 @@
           "summary": "Completion",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         }
       },
       "/openai/deployments/{model}/embeddings": {
@@ -36719,7 +37121,8 @@
           "summary": "Embeddings",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         }
       },
       "/openai/deployments/{model}/images/edits": {
@@ -36781,7 +37184,8 @@
           "summary": "Image Edit Api",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         }
       },
       "/openai/deployments/{model}/images/generations": {
@@ -36833,7 +37237,8 @@
           "summary": "Image Generation",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         }
       },
       "/openai/v1/realtime/calls": {
@@ -36940,7 +37345,8 @@
           "summary": "Responses Api",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         }
       },
       "/openai/v1/responses/compact": {
@@ -36965,7 +37371,8 @@
           "summary": "Compact Response",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         }
       },
       "/openai/v1/responses/input_tokens": {
@@ -36990,7 +37397,8 @@
           "summary": "Responses Input Tokens",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         }
       },
       "/openai/v1/responses/{response_id}": {
@@ -37038,7 +37446,8 @@
           "summary": "Delete Response",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         },
         "get": {
           "description": "Get a response by ID.\n\nSupports both:\n- Polling IDs (litellm_poll_*): Returns cumulative cached content from background responses\n- Provider response IDs: Passes through to provider API\n\nFollows the OpenAI Responses API spec: https://platform.openai.com/docs/api-reference/responses/get\n\n```bash\n# Get polling response\ncurl -X GET http://localhost:4000/v1/responses/litellm_poll_abc123     -H \"Authorization: Bearer $LITELLM_MASTER_KEY\"\n\n# Get provider response\ncurl -X GET http://localhost:4000/v1/responses/resp_abc123     -H \"Authorization: Bearer $LITELLM_MASTER_KEY\"\n\n# Resume a background response's event stream after sequence number 7\ncurl -N \"http://localhost:4000/v1/responses/resp_abc123?stream=true&starting_after=7\"     -H \"Authorization: Bearer $LITELLM_MASTER_KEY\"\n```",
@@ -37130,7 +37539,8 @@
           "summary": "Get Response",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         }
       },
       "/openai/v1/responses/{response_id}/cancel": {
@@ -37176,7 +37586,8 @@
           "summary": "Cancel Response",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         }
       },
       "/openai/v1/responses/{response_id}/input_items": {
@@ -37279,12 +37690,13 @@
           "summary": "Get Response Input Items",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         }
       },
       "/openai/{endpoint}": {
         "delete": {
-          "description": "Pass-through endpoint for OpenAI API calls.\n\nAvailable on both routes:\n- /openai/{endpoint:path} - Standard OpenAI passthrough route\n- /openai_passthrough/{endpoint:path} - Dedicated passthrough route (recommended for Responses API)\n\nUse /openai_passthrough/* when you need guaranteed passthrough to OpenAI without conflicts\nwith LiteLLM's native implementations (e.g., for the Responses API at /v1/responses).\n\nExamples:\n    Standard route:\n    - /openai/v1/chat/completions\n    - /openai/v1/assistants\n    - /openai/v1/threads\n\n    Dedicated passthrough (for Responses API):\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
+          "description": "Pass-through endpoint for OpenAI API calls.\n\nAvailable on both routes:\n- /openai/{endpoint:path} - Standard OpenAI passthrough route\n- /openai_passthrough/{endpoint:path} - Dedicated passthrough route (recommended for Responses API)\n\nUse /openai_passthrough/* when you need guaranteed passthrough to OpenAI without conflicts\nwith LiteLLM's native implementations (e.g., for the Responses API at /v1/responses).\n\nExamples:\n    Standard route:\n    - /openai/v1/chat/completions\n\n    Dedicated passthrough (for Responses API):\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
           "operationId": "openai_proxy_route_openai__endpoint__delete",
           "parameters": [
             {
@@ -37328,7 +37740,7 @@
           ]
         },
         "get": {
-          "description": "Pass-through endpoint for OpenAI API calls.\n\nAvailable on both routes:\n- /openai/{endpoint:path} - Standard OpenAI passthrough route\n- /openai_passthrough/{endpoint:path} - Dedicated passthrough route (recommended for Responses API)\n\nUse /openai_passthrough/* when you need guaranteed passthrough to OpenAI without conflicts\nwith LiteLLM's native implementations (e.g., for the Responses API at /v1/responses).\n\nExamples:\n    Standard route:\n    - /openai/v1/chat/completions\n    - /openai/v1/assistants\n    - /openai/v1/threads\n\n    Dedicated passthrough (for Responses API):\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
+          "description": "Pass-through endpoint for OpenAI API calls.\n\nAvailable on both routes:\n- /openai/{endpoint:path} - Standard OpenAI passthrough route\n- /openai_passthrough/{endpoint:path} - Dedicated passthrough route (recommended for Responses API)\n\nUse /openai_passthrough/* when you need guaranteed passthrough to OpenAI without conflicts\nwith LiteLLM's native implementations (e.g., for the Responses API at /v1/responses).\n\nExamples:\n    Standard route:\n    - /openai/v1/chat/completions\n\n    Dedicated passthrough (for Responses API):\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
           "operationId": "openai_proxy_route_openai__endpoint__get",
           "parameters": [
             {
@@ -37372,7 +37784,7 @@
           ]
         },
         "patch": {
-          "description": "Pass-through endpoint for OpenAI API calls.\n\nAvailable on both routes:\n- /openai/{endpoint:path} - Standard OpenAI passthrough route\n- /openai_passthrough/{endpoint:path} - Dedicated passthrough route (recommended for Responses API)\n\nUse /openai_passthrough/* when you need guaranteed passthrough to OpenAI without conflicts\nwith LiteLLM's native implementations (e.g., for the Responses API at /v1/responses).\n\nExamples:\n    Standard route:\n    - /openai/v1/chat/completions\n    - /openai/v1/assistants\n    - /openai/v1/threads\n\n    Dedicated passthrough (for Responses API):\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
+          "description": "Pass-through endpoint for OpenAI API calls.\n\nAvailable on both routes:\n- /openai/{endpoint:path} - Standard OpenAI passthrough route\n- /openai_passthrough/{endpoint:path} - Dedicated passthrough route (recommended for Responses API)\n\nUse /openai_passthrough/* when you need guaranteed passthrough to OpenAI without conflicts\nwith LiteLLM's native implementations (e.g., for the Responses API at /v1/responses).\n\nExamples:\n    Standard route:\n    - /openai/v1/chat/completions\n\n    Dedicated passthrough (for Responses API):\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
           "operationId": "openai_proxy_route_openai__endpoint__patch",
           "parameters": [
             {
@@ -37416,7 +37828,7 @@
           ]
         },
         "post": {
-          "description": "Pass-through endpoint for OpenAI API calls.\n\nAvailable on both routes:\n- /openai/{endpoint:path} - Standard OpenAI passthrough route\n- /openai_passthrough/{endpoint:path} - Dedicated passthrough route (recommended for Responses API)\n\nUse /openai_passthrough/* when you need guaranteed passthrough to OpenAI without conflicts\nwith LiteLLM's native implementations (e.g., for the Responses API at /v1/responses).\n\nExamples:\n    Standard route:\n    - /openai/v1/chat/completions\n    - /openai/v1/assistants\n    - /openai/v1/threads\n\n    Dedicated passthrough (for Responses API):\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
+          "description": "Pass-through endpoint for OpenAI API calls.\n\nAvailable on both routes:\n- /openai/{endpoint:path} - Standard OpenAI passthrough route\n- /openai_passthrough/{endpoint:path} - Dedicated passthrough route (recommended for Responses API)\n\nUse /openai_passthrough/* when you need guaranteed passthrough to OpenAI without conflicts\nwith LiteLLM's native implementations (e.g., for the Responses API at /v1/responses).\n\nExamples:\n    Standard route:\n    - /openai/v1/chat/completions\n\n    Dedicated passthrough (for Responses API):\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
           "operationId": "openai_proxy_route_openai__endpoint__post",
           "parameters": [
             {
@@ -37460,7 +37872,7 @@
           ]
         },
         "put": {
-          "description": "Pass-through endpoint for OpenAI API calls.\n\nAvailable on both routes:\n- /openai/{endpoint:path} - Standard OpenAI passthrough route\n- /openai_passthrough/{endpoint:path} - Dedicated passthrough route (recommended for Responses API)\n\nUse /openai_passthrough/* when you need guaranteed passthrough to OpenAI without conflicts\nwith LiteLLM's native implementations (e.g., for the Responses API at /v1/responses).\n\nExamples:\n    Standard route:\n    - /openai/v1/chat/completions\n    - /openai/v1/assistants\n    - /openai/v1/threads\n\n    Dedicated passthrough (for Responses API):\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
+          "description": "Pass-through endpoint for OpenAI API calls.\n\nAvailable on both routes:\n- /openai/{endpoint:path} - Standard OpenAI passthrough route\n- /openai_passthrough/{endpoint:path} - Dedicated passthrough route (recommended for Responses API)\n\nUse /openai_passthrough/* when you need guaranteed passthrough to OpenAI without conflicts\nwith LiteLLM's native implementations (e.g., for the Responses API at /v1/responses).\n\nExamples:\n    Standard route:\n    - /openai/v1/chat/completions\n\n    Dedicated passthrough (for Responses API):\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
           "operationId": "openai_proxy_route_openai__endpoint__put",
           "parameters": [
             {
@@ -37547,7 +37959,8 @@
           "summary": "Openai Passthrough Route",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         },
         "get": {
           "description": "Dedicated pass-through to the OpenAI API with no overlap with LiteLLM's native\nimplementations (e.g. the Responses API at /v1/responses).\n\nExamples:\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
@@ -37591,7 +38004,8 @@
           "summary": "Openai Passthrough Route",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         },
         "patch": {
           "description": "Dedicated pass-through to the OpenAI API with no overlap with LiteLLM's native\nimplementations (e.g. the Responses API at /v1/responses).\n\nExamples:\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
@@ -37635,7 +38049,8 @@
           "summary": "Openai Passthrough Route",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         },
         "post": {
           "description": "Dedicated pass-through to the OpenAI API with no overlap with LiteLLM's native\nimplementations (e.g. the Responses API at /v1/responses).\n\nExamples:\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
@@ -37679,7 +38094,8 @@
           "summary": "Openai Passthrough Route",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         },
         "put": {
           "description": "Dedicated pass-through to the OpenAI API with no overlap with LiteLLM's native\nimplementations (e.g. the Responses API at /v1/responses).\n\nExamples:\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
@@ -37723,7 +38139,8 @@
           "summary": "Openai Passthrough Route",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         }
       },
       "/openrouter/{endpoint}": {
@@ -40382,7 +40799,8 @@
           "summary": "Aggregate Mcp Route",
           "tags": [
             "mcp_app"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         },
         "get": {
           "description": "Serve the aggregate MCP endpoint on the bare ``/mcp`` spelling: the\n``/mcp`` mount cannot match its bare prefix, and the resulting 307 breaks\nMCP clients behind TLS-terminating proxies.",
@@ -40400,7 +40818,8 @@
           "summary": "Aggregate Mcp Route",
           "tags": [
             "mcp_app"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         },
         "head": {
           "description": "Serve the aggregate MCP endpoint on the bare ``/mcp`` spelling: the\n``/mcp`` mount cannot match its bare prefix, and the resulting 307 breaks\nMCP clients behind TLS-terminating proxies.",
@@ -40418,7 +40837,8 @@
           "summary": "Aggregate Mcp Route",
           "tags": [
             "mcp_app"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         },
         "options": {
           "description": "Serve the aggregate MCP endpoint on the bare ``/mcp`` spelling: the\n``/mcp`` mount cannot match its bare prefix, and the resulting 307 breaks\nMCP clients behind TLS-terminating proxies.",
@@ -40436,7 +40856,8 @@
           "summary": "Aggregate Mcp Route",
           "tags": [
             "mcp_app"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         },
         "patch": {
           "description": "Serve the aggregate MCP endpoint on the bare ``/mcp`` spelling: the\n``/mcp`` mount cannot match its bare prefix, and the resulting 307 breaks\nMCP clients behind TLS-terminating proxies.",
@@ -40454,7 +40875,8 @@
           "summary": "Aggregate Mcp Route",
           "tags": [
             "mcp_app"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         },
         "post": {
           "description": "Serve the aggregate MCP endpoint on the bare ``/mcp`` spelling: the\n``/mcp`` mount cannot match its bare prefix, and the resulting 307 breaks\nMCP clients behind TLS-terminating proxies.",
@@ -40472,7 +40894,8 @@
           "summary": "Aggregate Mcp Route",
           "tags": [
             "mcp_app"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         },
         "put": {
           "description": "Serve the aggregate MCP endpoint on the bare ``/mcp`` spelling: the\n``/mcp`` mount cannot match its bare prefix, and the resulting 307 breaks\nMCP clients behind TLS-terminating proxies.",
@@ -40490,7 +40913,8 @@
           "summary": "Aggregate Mcp Route",
           "tags": [
             "mcp_app"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         }
       },
       "/mcp-rest/test/connection": {
@@ -40732,7 +41156,8 @@
           "summary": "Proxy Mcp Route",
           "tags": [
             "mcp_app"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         },
         "get": {
           "description": "Serve the fixed three-tool MCP proxy surface.",
@@ -40750,7 +41175,8 @@
           "summary": "Proxy Mcp Route",
           "tags": [
             "mcp_app"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         },
         "head": {
           "description": "Serve the fixed three-tool MCP proxy surface.",
@@ -40768,7 +41194,8 @@
           "summary": "Proxy Mcp Route",
           "tags": [
             "mcp_app"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         },
         "options": {
           "description": "Serve the fixed three-tool MCP proxy surface.",
@@ -40786,7 +41213,8 @@
           "summary": "Proxy Mcp Route",
           "tags": [
             "mcp_app"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         },
         "patch": {
           "description": "Serve the fixed three-tool MCP proxy surface.",
@@ -40804,7 +41232,8 @@
           "summary": "Proxy Mcp Route",
           "tags": [
             "mcp_app"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         },
         "post": {
           "description": "Serve the fixed three-tool MCP proxy surface.",
@@ -40822,7 +41251,8 @@
           "summary": "Proxy Mcp Route",
           "tags": [
             "mcp_app"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         },
         "put": {
           "description": "Serve the fixed three-tool MCP proxy surface.",
@@ -40840,7 +41270,8 @@
           "summary": "Proxy Mcp Route",
           "tags": [
             "mcp_app"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         }
       }
     }
@@ -41982,6 +42413,16 @@
               ],
               "title": "Oauth2 Flow"
             },
+            "oauth_identity_binding": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MCPOAuthIdentityBinding"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "oauth_passthrough": {
               "default": false,
               "title": "Oauth Passthrough",
@@ -42672,6 +43113,69 @@
           ],
           "title": "MCPEnvVarScope",
           "type": "string"
+        },
+        "MCPOAuthIdentityBinding": {
+          "description": "Per-server policy binding stored per-user OAuth credentials to the authenticated LiteLLM caller.\n\nWhen enabled for an interactive oauth2 server, the token relay validates the upstream OIDC\n``id_token`` (signature via the pinned issuer's JWKS, issuer, audience, expiry, nonce) and compares its\nprincipal claim to the LiteLLM caller's trusted identity before the token is returned, stored,\nor cached. ``audit`` logs mismatches without changing behavior; ``enforce`` fails closed with\n403 ``oauth_principal_mismatch`` and disables the direct ``oauth-user-credential`` POST, which\nwould otherwise bypass validation with an arbitrary opaque token.",
+          "properties": {
+            "audiences": {
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "title": "Audiences",
+              "type": "array"
+            },
+            "caller_field": {
+              "default": "user_email",
+              "enum": [
+                "user_email",
+                "user_id"
+              ],
+              "title": "Caller Field",
+              "type": "string"
+            },
+            "issuer": {
+              "title": "Issuer",
+              "type": "string"
+            },
+            "jwks_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Jwks Url"
+            },
+            "mode": {
+              "default": "disabled",
+              "enum": [
+                "disabled",
+                "audit",
+                "enforce"
+              ],
+              "title": "Mode",
+              "type": "string"
+            },
+            "principal_claim": {
+              "default": "email",
+              "title": "Principal Claim",
+              "type": "string"
+            },
+            "require_email_verified": {
+              "default": true,
+              "title": "Require Email Verified",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "issuer",
+            "audiences"
+          ],
+          "title": "MCPOAuthIdentityBinding",
+          "type": "object"
         },
         "MCPServerEventsConfig": {
           "additionalProperties": false,
@@ -43901,6 +44405,22 @@
                 ],
                 "title": "Resource"
               }
+            },
+            {
+              "in": "query",
+              "name": "team",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Team"
+              }
             }
           ],
           "responses": {
@@ -44298,7 +44818,8 @@
           "summary": "Get Callback Configs",
           "tags": [
             "mcp_discoverable"
-          ]
+          ],
+          "x-litellm-route-category": "management"
         }
       },
       "/callbacks/list": {
@@ -44325,7 +44846,8 @@
           "summary": "List Callbacks",
           "tags": [
             "mcp_discoverable"
-          ]
+          ],
+          "x-litellm-route-category": "management"
         }
       },
       "/guardrails/register": {
@@ -44746,6 +45268,22 @@
                 ],
                 "title": "Resource"
               }
+            },
+            {
+              "in": "query",
+              "name": "team",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Team"
+              }
             }
           ],
           "responses": {
@@ -44884,6 +45422,531 @@
   "mcp_management": {
     "components": {
       "schemas": {
+        "AdminNewMCPServerRequest": {
+          "properties": {
+            "alias": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Alias"
+            },
+            "allow_all_keys": {
+              "default": false,
+              "title": "Allow All Keys",
+              "type": "boolean"
+            },
+            "allowed_tools": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Allowed Tools"
+            },
+            "approval_status": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Server-managed: set by the endpoint; caller values are overridden.",
+              "title": "Approval Status"
+            },
+            "args": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Args",
+              "type": "array"
+            },
+            "audience": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Audience"
+            },
+            "auth_type": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "none",
+                    "api_key",
+                    "bearer_token",
+                    "basic",
+                    "authorization",
+                    "oauth2",
+                    "aws_sigv4",
+                    "token",
+                    "oauth2_token_exchange",
+                    "oauth2_id_jag",
+                    "true_passthrough",
+                    "oauth_delegate"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Auth Type"
+            },
+            "authorization_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization Url"
+            },
+            "available_on_public_internet": {
+              "default": true,
+              "title": "Available On Public Internet",
+              "type": "boolean"
+            },
+            "byok_api_key_help_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Byok Api Key Help Url"
+            },
+            "byok_description": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Byok Description",
+              "type": "array"
+            },
+            "command": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Command"
+            },
+            "credentials": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MCPCredentials"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "dcr_bridge": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Dcr Bridge"
+            },
+            "delegate_auth_to_upstream": {
+              "default": false,
+              "title": "Delegate Auth To Upstream",
+              "type": "boolean"
+            },
+            "description": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Description"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "title": "Env",
+              "type": "object"
+            },
+            "env_vars": {
+              "anyOf": [
+                {
+                  "items": {
+                    "$ref": "#/components/schemas/MCPEnvVar"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Env Vars"
+            },
+            "events": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MCPServerEventsConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "extra_headers": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Extra Headers"
+            },
+            "forward_client_meta": {
+              "default": false,
+              "title": "Forward Client Meta",
+              "type": "boolean"
+            },
+            "instructions": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Instructions"
+            },
+            "is_byok": {
+              "default": false,
+              "title": "Is Byok",
+              "type": "boolean"
+            },
+            "issuer": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Issuer"
+            },
+            "max_concurrent_requests": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Max Concurrent Requests"
+            },
+            "mcp_access_groups": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Mcp Access Groups",
+              "type": "array"
+            },
+            "mcp_info": {
+              "anyOf": [
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Mcp Info"
+            },
+            "oauth2_flow": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "client_credentials",
+                    "authorization_code"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Oauth2 Flow"
+            },
+            "oauth_identity_binding": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MCPOAuthIdentityBinding"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "oauth_passthrough": {
+              "default": false,
+              "title": "Oauth Passthrough",
+              "type": "boolean"
+            },
+            "per_server_oauth_discovery": {
+              "default": false,
+              "title": "Per Server Oauth Discovery",
+              "type": "boolean"
+            },
+            "registration_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Registration Url"
+            },
+            "rpm": {
+              "anyOf": [
+                {
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Rpm"
+            },
+            "server_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Server Id"
+            },
+            "server_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Server Name"
+            },
+            "source_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Source Url"
+            },
+            "spec_path": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Spec Path"
+            },
+            "static_headers": {
+              "anyOf": [
+                {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Static Headers"
+            },
+            "subject_token_type": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Subject Token Type"
+            },
+            "submitted_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Server-managed: set by the endpoint; caller values are overridden.",
+              "title": "Submitted At"
+            },
+            "submitted_by": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Server-managed: set by the endpoint; caller values are overridden.",
+              "title": "Submitted By"
+            },
+            "timeout": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Timeout"
+            },
+            "token_exchange_endpoint": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Token Exchange Endpoint"
+            },
+            "token_exchange_profile": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Token Exchange Profile"
+            },
+            "token_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Token Url"
+            },
+            "tool_name_to_description": {
+              "anyOf": [
+                {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Tool Name To Description"
+            },
+            "tool_name_to_display_name": {
+              "anyOf": [
+                {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Tool Name To Display Name"
+            },
+            "transport": {
+              "default": "sse",
+              "enum": [
+                "sse",
+                "http",
+                "stdio"
+              ],
+              "title": "Transport",
+              "type": "string"
+            },
+            "url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Url"
+            }
+          },
+          "title": "AdminNewMCPServerRequest",
+          "type": "object"
+        },
         "HTTPValidationError": {
           "properties": {
             "detail": {
@@ -45249,6 +46312,16 @@
                 }
               ],
               "title": "Oauth2 Flow"
+            },
+            "oauth_identity_binding": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MCPOAuthIdentityBinding"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "oauth_passthrough": {
               "default": false,
@@ -46357,6 +47430,69 @@
             "terminated_sessions"
           ],
           "title": "MCPGatewaySessionsTerminateResponse",
+          "type": "object"
+        },
+        "MCPOAuthIdentityBinding": {
+          "description": "Per-server policy binding stored per-user OAuth credentials to the authenticated LiteLLM caller.\n\nWhen enabled for an interactive oauth2 server, the token relay validates the upstream OIDC\n``id_token`` (signature via the pinned issuer's JWKS, issuer, audience, expiry, nonce) and compares its\nprincipal claim to the LiteLLM caller's trusted identity before the token is returned, stored,\nor cached. ``audit`` logs mismatches without changing behavior; ``enforce`` fails closed with\n403 ``oauth_principal_mismatch`` and disables the direct ``oauth-user-credential`` POST, which\nwould otherwise bypass validation with an arbitrary opaque token.",
+          "properties": {
+            "audiences": {
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "title": "Audiences",
+              "type": "array"
+            },
+            "caller_field": {
+              "default": "user_email",
+              "enum": [
+                "user_email",
+                "user_id"
+              ],
+              "title": "Caller Field",
+              "type": "string"
+            },
+            "issuer": {
+              "title": "Issuer",
+              "type": "string"
+            },
+            "jwks_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Jwks Url"
+            },
+            "mode": {
+              "default": "disabled",
+              "enum": [
+                "disabled",
+                "audit",
+                "enforce"
+              ],
+              "title": "Mode",
+              "type": "string"
+            },
+            "principal_claim": {
+              "default": "email",
+              "title": "Principal Claim",
+              "type": "string"
+            },
+            "require_email_verified": {
+              "default": true,
+              "title": "Require Email Verified",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "issuer",
+            "audiences"
+          ],
+          "title": "MCPOAuthIdentityBinding",
           "type": "object"
         },
         "MCPOAuthUserCredentialRequest": {
@@ -47685,6 +48821,16 @@
               ],
               "title": "Oauth2 Flow"
             },
+            "oauth_identity_binding": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MCPOAuthIdentityBinding"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "oauth_passthrough": {
               "default": false,
               "title": "Oauth Passthrough",
@@ -48143,7 +49289,8 @@
           "summary": "Get Client Ip",
           "tags": [
             "mcp_management"
-          ]
+          ],
+          "x-litellm-route-category": "dataplane_local"
         }
       },
       "/v1/mcp/openapi-registry": {
@@ -48308,7 +49455,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/NewMCPServerRequest"
+                  "$ref": "#/components/schemas/AdminNewMCPServerRequest"
                 }
               }
             },
@@ -48591,7 +49738,8 @@
           "summary": "Add Session Mcp Server",
           "tags": [
             "mcp_management"
-          ]
+          ],
+          "x-litellm-route-category": "auth"
         }
       },
       "/v1/mcp/server/register": {
@@ -48900,7 +50048,8 @@
           "summary": "Delete Mcp Oauth User Credential",
           "tags": [
             "mcp_management"
-          ]
+          ],
+          "x-litellm-route-category": "auth"
         },
         "post": {
           "description": "Store the calling user's OAuth2 token for an OpenAPI MCP server",
@@ -48956,7 +50105,8 @@
           "summary": "Store Mcp Oauth User Credential",
           "tags": [
             "mcp_management"
-          ]
+          ],
+          "x-litellm-route-category": "auth"
         }
       },
       "/v1/mcp/server/{server_id}/oauth-user-credential/status": {
@@ -49004,7 +50154,8 @@
           "summary": "Get Mcp Oauth User Credential Status",
           "tags": [
             "mcp_management"
-          ]
+          ],
+          "x-litellm-route-category": "auth"
         }
       },
       "/v1/mcp/server/{server_id}/pin": {
@@ -49229,7 +50380,8 @@
           "summary": "Delete Mcp User Credential",
           "tags": [
             "mcp_management"
-          ]
+          ],
+          "x-litellm-route-category": "user_credentials"
         },
         "post": {
           "description": "Store or update the calling user's API key for a BYOK MCP server",
@@ -49285,7 +50437,8 @@
           "summary": "Store Mcp User Credential",
           "tags": [
             "mcp_management"
-          ]
+          ],
+          "x-litellm-route-category": "user_credentials"
         }
       },
       "/v1/mcp/server/{server_id}/user-credentials": {
@@ -49385,7 +50538,8 @@
           "summary": "Clear Mcp User Env Vars",
           "tags": [
             "mcp_management"
-          ]
+          ],
+          "x-litellm-route-category": "user_credentials"
         },
         "get": {
           "description": "Return the calling user's per-user MCP env var status for this server.",
@@ -49431,7 +50585,8 @@
           "summary": "Get Mcp User Env Vars",
           "tags": [
             "mcp_management"
-          ]
+          ],
+          "x-litellm-route-category": "user_credentials"
         },
         "post": {
           "description": "Store the calling user's per-user MCP env var values for this server. Submitted values are merged over any previously stored values, so you only send the fields you want to set or change; a variable omitted (or sent empty) keeps its stored value. Use DELETE to clear all stored values.",
@@ -49487,7 +50642,8 @@
           "summary": "Store Mcp User Env Vars",
           "tags": [
             "mcp_management"
-          ]
+          ],
+          "x-litellm-route-category": "user_credentials"
         }
       },
       "/v1/mcp/sessions": {
@@ -49894,7 +51050,8 @@
           "summary": "List Mcp User Credentials",
           "tags": [
             "mcp_management"
-          ]
+          ],
+          "x-litellm-route-category": "user_credentials"
         }
       },
       "/v1/mcp/user-env-vars/status": {
@@ -49925,7 +51082,8 @@
           "summary": "List Mcp User Env Var Status",
           "tags": [
             "mcp_management"
-          ]
+          ],
+          "x-litellm-route-category": "user_credentials"
         }
       }
     }
@@ -52118,6 +53276,13 @@
         "ChatCompletionReasoningItem": {
           "description": "Represents an OpenAI Responses API reasoning item for round-tripping in conversation history.",
           "properties": {
+            "content": {
+              "items": {
+                "$ref": "#/components/schemas/ChatCompletionReasoningTextBlock"
+              },
+              "title": "Content",
+              "type": "array"
+            },
             "encrypted_content": {
               "anyOf": [
                 {
@@ -52168,6 +53333,24 @@
             "type"
           ],
           "title": "ChatCompletionReasoningSummaryTextBlock",
+          "type": "object"
+        },
+        "ChatCompletionReasoningTextBlock": {
+          "properties": {
+            "text": {
+              "title": "Text",
+              "type": "string"
+            },
+            "type": {
+              "const": "reasoning_text",
+              "title": "Type",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "title": "ChatCompletionReasoningTextBlock",
           "type": "object"
         },
         "ChatCompletionRedactedThinkingBlock": {
@@ -53587,7 +54770,8 @@
           "summary": "Enrich Policy Template",
           "tags": [
             "policies"
-          ]
+          ],
+          "x-litellm-route-category": "runs_caller_input"
         }
       },
       "/policy/templates/enrich/stream": {
@@ -53632,7 +54816,8 @@
           "summary": "Enrich Policy Template Stream",
           "tags": [
             "policies"
-          ]
+          ],
+          "x-litellm-route-category": "runs_caller_input"
         }
       },
       "/policy/templates/suggest": {
@@ -53681,7 +54866,8 @@
           "summary": "Suggest Policy Templates",
           "tags": [
             "policies"
-          ]
+          ],
+          "x-litellm-route-category": "runs_caller_input"
         }
       },
       "/policy/templates/test": {
@@ -53728,7 +54914,8 @@
           "summary": "Test Policy Template",
           "tags": [
             "policies"
-          ]
+          ],
+          "x-litellm-route-category": "runs_caller_input"
         }
       },
       "/policy/test": {
@@ -53775,7 +54962,8 @@
           "summary": "Test Policy Matching",
           "tags": [
             "policies"
-          ]
+          ],
+          "x-litellm-route-category": "management"
         }
       },
       "/policy/validate": {
@@ -53867,7 +55055,8 @@
           "summary": "Test Policies And Guardrails",
           "tags": [
             "policies"
-          ]
+          ],
+          "x-litellm-route-category": "dataplane_local"
         }
       }
     }
@@ -55739,7 +56928,8 @@
           "summary": "Test Pipeline",
           "tags": [
             "policy_engine"
-          ]
+          ],
+          "x-litellm-route-category": "runs_caller_input"
         }
       },
       "/policies/usage/overview": {
@@ -57099,7 +58289,8 @@
           "summary": "Test Prompt",
           "tags": [
             "prompts"
-          ]
+          ],
+          "x-litellm-route-category": "runs_caller_input"
         }
       },
       "/prompts/{prompt_id}": {
@@ -57524,7 +58715,8 @@
           "summary": "Convert Prompt File To Json",
           "tags": [
             "prompts"
-          ]
+          ],
+          "x-litellm-route-category": "dataplane_local"
         }
       }
     }
@@ -61450,7 +62642,8 @@
           "summary": "Test Search Tool Connection",
           "tags": [
             "search_tools"
-          ]
+          ],
+          "x-litellm-route-category": "connection_test"
         }
       },
       "/search_tools/ui/available_providers": {
@@ -61698,6 +62891,41 @@
           "title": "Body_replace_skill_archive_skill_hub_skills__name__upload_put",
           "type": "object"
         },
+        "Body_scan_draft_skill_skill_hub_skills_scan_post": {
+          "properties": {
+            "file": {
+              "anyOf": [
+                {
+                  "contentMediaType": "application/octet-stream",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Unpublished Agent Skill ZIP",
+              "title": "File"
+            },
+            "source": {
+              "anyOf": [
+                {
+                  "contentMediaType": "application/json",
+                  "contentSchema": {
+                    "$ref": "#/components/schemas/ImportSkillRequest"
+                  },
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Public skill import selection as JSON",
+              "title": "Source"
+            }
+          },
+          "title": "Body_scan_draft_skill_skill_hub_skills_scan_post",
+          "type": "object"
+        },
         "Body_upload_skill_skill_hub_skills_upload_post": {
           "properties": {
             "file": {
@@ -61756,6 +62984,38 @@
         "ImportSkillRequest": {
           "additionalProperties": false,
           "properties": {
+            "access_token": {
+              "anyOf": [
+                {
+                  "format": "password",
+                  "type": "string",
+                  "writeOnly": true
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional read-only access token used only for this import download. Sent as Bearer for GitHub or PRIVATE-TOKEN for GitLab, and never stored, logged, or returned.",
+              "format": "password",
+              "title": "Access Token",
+              "writeOnly": true
+            },
+            "git_host": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "github",
+                    "gitlab"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Archive API for a host other than github.com or gitlab.com. Use 'github' for GitHub Enterprise or 'gitlab' for GitLab (default for custom hosts).",
+              "title": "Git Host"
+            },
             "metadata": {
               "anyOf": [
                 {
@@ -61798,7 +63058,7 @@
               "title": "Skill"
             },
             "url": {
-              "description": "Public skills.sh skill URL or GitHub repository URL",
+              "description": "HTTPS skills.sh skill URL, github.com or gitlab.com repository URL, or a self-hosted Git URL",
               "title": "Url",
               "type": "string"
             },
@@ -61987,6 +63247,82 @@
           "title": "PluginDownloadsResponse",
           "type": "object"
         },
+        "RefreshSkillRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "access_token": {
+              "anyOf": [
+                {
+                  "format": "password",
+                  "type": "string",
+                  "writeOnly": true
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional read-only access token used only for this refresh download. Sent as Bearer for GitHub or PRIVATE-TOKEN for GitLab, and never stored, logged, or returned.",
+              "format": "password",
+              "title": "Access Token",
+              "writeOnly": true
+            },
+            "expected_updated_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Published updated_at read by the caller. A stale value returns 409",
+              "title": "Expected Updated At"
+            },
+            "git_host": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "github",
+                    "gitlab"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional archive API override ('github' or 'gitlab') for self-hosted Git hosts, useful for legacy GitHub Enterprise imports that did not store git_host",
+              "title": "Git Host"
+            },
+            "ref": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional git commit, tag, or branch override for this refresh",
+              "title": "Ref"
+            },
+            "version": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Explicit higher SemVer, or omit/null for an automatic patch bump",
+              "title": "Version"
+            }
+          },
+          "title": "RefreshSkillRequest",
+          "type": "object"
+        },
         "SkillHubAgentSkill": {
           "properties": {
             "description": {
@@ -61996,6 +63332,16 @@
             "digest": {
               "title": "Digest",
               "type": "string"
+            },
+            "import_source": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/SkillImportSource"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "name": {
               "title": "Name",
@@ -62219,6 +63565,142 @@
           "additionalProperties": false,
           "properties": {},
           "title": "SkillHubPublication",
+          "type": "object"
+        },
+        "SkillHubRefreshResult": {
+          "properties": {
+            "refreshed": {
+              "default": [],
+              "description": "Skills that got a new version",
+              "items": {
+                "type": "string"
+              },
+              "title": "Refreshed",
+              "type": "array"
+            },
+            "skipped": {
+              "default": [],
+              "description": "Skills that could not be refreshed",
+              "items": {
+                "$ref": "#/components/schemas/SkillHubRefreshSkip"
+              },
+              "title": "Skipped",
+              "type": "array"
+            },
+            "unchanged": {
+              "default": [],
+              "description": "Skills whose source had not changed",
+              "items": {
+                "type": "string"
+              },
+              "title": "Unchanged",
+              "type": "array"
+            }
+          },
+          "title": "SkillHubRefreshResult",
+          "type": "object"
+        },
+        "SkillHubRefreshSchedule": {
+          "properties": {
+            "interval_hours": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Hours between refreshes, or null when no refresh is scheduled",
+              "title": "Interval Hours"
+            },
+            "last_result": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/SkillHubRefreshResult"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What the most recent finished scheduled refresh did with each cached skill"
+            },
+            "last_run": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "When the most recent scheduled refresh started",
+              "title": "Last Run"
+            },
+            "next_run": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "When the next scheduled refresh is due",
+              "title": "Next Run"
+            },
+            "scheduled": {
+              "description": "Whether cached skills are refreshed from their sources on an interval",
+              "title": "Scheduled",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "scheduled",
+            "interval_hours",
+            "last_run",
+            "next_run",
+            "last_result"
+          ],
+          "title": "SkillHubRefreshSchedule",
+          "type": "object"
+        },
+        "SkillHubRefreshScheduleRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "interval_hours": {
+              "description": "Hours between refreshes of the cached skills",
+              "maximum": 168.0,
+              "minimum": 1.0,
+              "title": "Interval Hours",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "interval_hours"
+          ],
+          "title": "SkillHubRefreshScheduleRequest",
+          "type": "object"
+        },
+        "SkillHubRefreshSkip": {
+          "properties": {
+            "name": {
+              "title": "Name",
+              "type": "string"
+            },
+            "reason": {
+              "description": "Why the skill was not refreshed",
+              "title": "Reason",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "reason"
+          ],
+          "title": "SkillHubRefreshSkip",
           "type": "object"
         },
         "SkillHubRegistration": {
@@ -62575,6 +64057,16 @@
             "id": {
               "title": "Id",
               "type": "string"
+            },
+            "import_source": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/SkillImportSource"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "keywords": {
               "anyOf": [
@@ -63352,6 +64844,67 @@
           "title": "SkillHubVersions",
           "type": "object"
         },
+        "SkillImportSource": {
+          "additionalProperties": false,
+          "properties": {
+            "git_host": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "github",
+                    "gitlab"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Archive API for a self-hosted Git host ('github' or 'gitlab'), if specified",
+              "title": "Git Host"
+            },
+            "path": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Repository-relative skill directory, if specified",
+              "title": "Path"
+            },
+            "ref": {
+              "default": "HEAD",
+              "description": "Git commit, tag, or branch used to import this skill",
+              "title": "Ref",
+              "type": "string"
+            },
+            "skill": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Selected skill name in a multi-skill repository, if specified",
+              "title": "Skill"
+            },
+            "url": {
+              "description": "Original HTTPS repository or skills.sh URL used to import this skill",
+              "title": "Url",
+              "type": "string"
+            }
+          },
+          "required": [
+            "url"
+          ],
+          "title": "SkillImportSource",
+          "type": "object"
+        },
         "SkillScan": {
           "properties": {
             "archive_sha256": {
@@ -63637,6 +65190,103 @@
       }
     },
     "paths": {
+      "/skill-hub/refresh-schedule": {
+        "delete": {
+          "description": "Stop refreshing cached skills on an interval.",
+          "operationId": "cancel_refresh_schedule_skill_hub_refresh_schedule_delete",
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/SkillHubRefreshSchedule"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Cancel Refresh Schedule",
+          "tags": [
+            "skill_hub"
+          ]
+        },
+        "get": {
+          "description": "Read the schedule that refreshes cached skills from their remote Git sources.",
+          "operationId": "get_refresh_schedule_skill_hub_refresh_schedule_get",
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/SkillHubRefreshSchedule"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Get Refresh Schedule",
+          "tags": [
+            "skill_hub"
+          ]
+        },
+        "post": {
+          "description": "Refresh every cached skill from its stored remote Git source on an interval.\n\nEach run reads a source with the token `general_settings.skill_hub_refresh_tokens` holds for its Git host,\nand without credentials when the host has none, so a skill whose source needs a token the proxy was not\ngiven is skipped and stays on the manual refresh. A skill an admin approved from a member's submission is skipped too, so its\nsource cannot change what is served without a review. A new version is published only when the source\ncontent changed.",
+          "operationId": "set_refresh_schedule_skill_hub_refresh_schedule_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SkillHubRefreshScheduleRequest"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/SkillHubRefreshSchedule"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Set Refresh Schedule",
+          "tags": [
+            "skill_hub"
+          ]
+        }
+      },
       "/skill-hub/skills": {
         "get": {
           "description": "Browse the caller's public and granted private skills.",
@@ -63781,7 +65431,7 @@
       },
       "/skill-hub/skills/import": {
         "post": {
-          "description": "Register a source reference, or import a public skills.sh/GitHub URL as a portable snapshot.",
+          "description": "Register a source reference, or import a GitHub, GitLab, skills.sh, or self-hosted Git URL as a cached copy.",
           "operationId": "import_skill_skill_hub_skills_import_post",
           "requestBody": {
             "content": {
@@ -63842,6 +65492,53 @@
           ]
         }
       },
+      "/skill-hub/skills/scan": {
+        "post": {
+          "description": "Scan one ZIP or public import before publishing. Returns a private report without creating a submission.",
+          "operationId": "scan_draft_skill_skill_hub_skills_scan_post",
+          "requestBody": {
+            "content": {
+              "multipart/form-data": {
+                "schema": {
+                  "$ref": "#/components/schemas/Body_scan_draft_skill_skill_hub_skills_scan_post"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/SkillScanReport"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Scan Draft Skill",
+          "tags": [
+            "skill_hub"
+          ],
+          "x-litellm-route-category": "file_upload"
+        }
+      },
       "/skill-hub/skills/upload": {
         "post": {
           "description": "Publish a portable skill while retaining Claude marketplace compatibility.",
@@ -63894,7 +65591,8 @@
           "summary": "Upload Skill",
           "tags": [
             "skill_hub"
-          ]
+          ],
+          "x-litellm-route-category": "file_upload"
         }
       },
       "/skill-hub/skills/{name}": {
@@ -64260,6 +65958,79 @@
           ]
         }
       },
+      "/skill-hub/skills/{name}/refresh": {
+        "post": {
+          "description": "Re-fetch a cached skill from its stored remote Git source and publish a new version when changed.",
+          "operationId": "refresh_skill_skill_hub_skills__name__refresh_post",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "name",
+              "required": true,
+              "schema": {
+                "title": "Name",
+                "type": "string"
+              }
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/RefreshSkillRequest"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Body"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/SkillHubSkill"
+                      },
+                      {
+                        "$ref": "#/components/schemas/SkillHubPendingSkill"
+                      }
+                    ],
+                    "title": "Response Refresh Skill Skill Hub Skills  Name  Refresh Post"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Refresh Skill",
+          "tags": [
+            "skill_hub"
+          ]
+        }
+      },
       "/skill-hub/skills/{name}/unpublish": {
         "post": {
           "description": "Remove a skill from public discovery while retaining explicit grants.",
@@ -64388,7 +66159,8 @@
           "summary": "Replace Skill Archive",
           "tags": [
             "skill_hub"
-          ]
+          ],
+          "x-litellm-route-category": "file_upload"
         }
       },
       "/skill-hub/skills/{name}/versions": {
@@ -65200,7 +66972,8 @@
           "summary": "Start Skill Scan",
           "tags": [
             "skill_hub"
-          ]
+          ],
+          "x-litellm-route-category": "runs_caller_input"
         }
       },
       "/skill-hub/submissions/{submission_id}/upload": {
@@ -65258,7 +67031,8 @@
           "summary": "Edit Submission Archive",
           "tags": [
             "skill_hub"
-          ]
+          ],
+          "x-litellm-route-category": "file_upload"
         }
       },
       "/skill-hub/submissions/{submission_id}/withdraw": {
@@ -66145,7 +67919,8 @@
           "summary": "Toolset Mcp Route",
           "tags": [
             "tools"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         },
         "get": {
           "description": "Namespace a toolset as its own MCP endpoint.\n\nConnecting to /toolset/<name>/mcp exposes exactly the tools defined in\nthe toolset. Access is enforced: API keys other than an admin's key with no\nteam must hold the toolset through one of their grant sources, or the\nrequest will be rejected with a 403.",
@@ -66184,7 +67959,8 @@
           "summary": "Toolset Mcp Route",
           "tags": [
             "tools"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         },
         "head": {
           "description": "Namespace a toolset as its own MCP endpoint.\n\nConnecting to /toolset/<name>/mcp exposes exactly the tools defined in\nthe toolset. Access is enforced: API keys other than an admin's key with no\nteam must hold the toolset through one of their grant sources, or the\nrequest will be rejected with a 403.",
@@ -66223,7 +67999,8 @@
           "summary": "Toolset Mcp Route",
           "tags": [
             "tools"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         },
         "options": {
           "description": "Namespace a toolset as its own MCP endpoint.\n\nConnecting to /toolset/<name>/mcp exposes exactly the tools defined in\nthe toolset. Access is enforced: API keys other than an admin's key with no\nteam must hold the toolset through one of their grant sources, or the\nrequest will be rejected with a 403.",
@@ -66262,7 +68039,8 @@
           "summary": "Toolset Mcp Route",
           "tags": [
             "tools"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         },
         "patch": {
           "description": "Namespace a toolset as its own MCP endpoint.\n\nConnecting to /toolset/<name>/mcp exposes exactly the tools defined in\nthe toolset. Access is enforced: API keys other than an admin's key with no\nteam must hold the toolset through one of their grant sources, or the\nrequest will be rejected with a 403.",
@@ -66301,7 +68079,8 @@
           "summary": "Toolset Mcp Route",
           "tags": [
             "tools"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         },
         "post": {
           "description": "Namespace a toolset as its own MCP endpoint.\n\nConnecting to /toolset/<name>/mcp exposes exactly the tools defined in\nthe toolset. Access is enforced: API keys other than an admin's key with no\nteam must hold the toolset through one of their grant sources, or the\nrequest will be rejected with a 403.",
@@ -66340,7 +68119,8 @@
           "summary": "Toolset Mcp Route",
           "tags": [
             "tools"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         },
         "put": {
           "description": "Namespace a toolset as its own MCP endpoint.\n\nConnecting to /toolset/<name>/mcp exposes exactly the tools defined in\nthe toolset. Access is enforced: API keys other than an admin's key with no\nteam must hold the toolset through one of their grant sources, or the\nrequest will be rejected with a 403.",
@@ -66379,7 +68159,8 @@
           "summary": "Toolset Mcp Route",
           "tags": [
             "tools"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         }
       },
       "/v1/tool/list": {

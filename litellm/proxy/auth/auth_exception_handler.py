@@ -34,13 +34,16 @@ from litellm.proxy.auth.resolvers.exceptions import KeyNotFoundError
 from litellm.proxy.common_utils.customer_budget_headers import customer_budget_headers
 from litellm.proxy.common_utils.openai_error_payload import openai_error_param
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+from litellm.rust_bridge._rust import auth_database_unavailable_caller
 from litellm.types.services import ServiceTypes
 
-# Sentinel user_id for the synthetic UserAPIKeyAuth issued during a DB
-# outage when allow_requests_on_db_unavailable is True. Downstream
-# enforcement can key off this value; it must never collide with a real
-# user_id.
-DB_UNAVAILABLE_FALLBACK_USER_ID: Final = "__db_unavailable_fallback__"
+# The synthetic UserAPIKeyAuth issued during a DB outage when
+# allow_requests_on_db_unavailable is True, which the Rust gateway issues too.
+# Downstream enforcement can key off the user_id; it must never collide with a
+# real user_id.
+_DB_UNAVAILABLE_FALLBACK_KEY, DB_UNAVAILABLE_FALLBACK_USER_ID, _DB_UNAVAILABLE_FALLBACK_ROLE = (
+    auth_database_unavailable_caller()
+)
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span as _Span
@@ -240,10 +243,10 @@ class UserAPIKeyAuthExceptionHandler:
                 "fallback token (allow_requests_on_db_unavailable=True)"
             )
             return UserAPIKeyAuth(
-                key_name="failed-to-connect-to-db",
-                token="failed-to-connect-to-db",
+                key_name=_DB_UNAVAILABLE_FALLBACK_KEY,
+                token=_DB_UNAVAILABLE_FALLBACK_KEY,
                 user_id=DB_UNAVAILABLE_FALLBACK_USER_ID,
-                user_role=LitellmUserRoles.INTERNAL_USER,
+                user_role=LitellmUserRoles(_DB_UNAVAILABLE_FALLBACK_ROLE),
                 request_route=route,
             )
         else:

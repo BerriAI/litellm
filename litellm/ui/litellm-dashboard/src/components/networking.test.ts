@@ -188,6 +188,61 @@ describe("modelInfoCall", () => {
     expect(parsed.searchParams.has("search")).toBe(false);
     expect(parsed.searchParams.get("page")).toBe("2");
     expect(parsed.searchParams.get("exclude_auto_routers")).toBe("true");
+    expect(parsed.searchParams.get("include_team_models")).toBe("true");
+  });
+
+  it("sends include_team_models=false when includeTeamModels option is false", async () => {
+    const mockFetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ data: [] }), { status: 200 }));
+    global.fetch = mockFetch as any;
+
+    await Networking.modelInfoCall(
+      "token",
+      "user",
+      "Admin",
+      1,
+      1000,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { includeTeamModels: false, suppressToast: true },
+    );
+
+    const parsed = new URL(mockFetch.mock.calls[0][0] as string, "http://example.com");
+    expect(parsed.pathname).toBe("/v2/model/info");
+    expect(parsed.searchParams.get("include_team_models")).toBe("false");
+  });
+});
+
+describe("modelHubCall", () => {
+  let currentFetch: typeof global.fetch;
+
+  beforeEach(() => {
+    currentFetch = global.fetch;
+  });
+
+  afterEach(() => {
+    global.fetch = currentFetch;
+  });
+
+  it.each([
+    ["scopes the listing to the given team", "team-1", "team-1"],
+    ["sends no team scope without a team", undefined, null],
+  ])("%s", async (_name, teamId, expected) => {
+    const mockFetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ data: [] }), { status: 200 }));
+    global.fetch = mockFetch as any;
+
+    await Networking.modelHubCall("token", teamId);
+
+    const parsed = new URL(mockFetch.mock.calls[0][0] as string, "http://example.com");
+    expect(parsed.pathname).toBe("/model_group/info");
+    expect(parsed.searchParams.get("team_id")).toBe(expected);
   });
 });
 
@@ -1351,5 +1406,81 @@ describe("modelPatchUpdateCall", () => {
     await expect(Networking.modelPatchUpdateCall("token", { model_name: "router" }, "model-1")).rejects.toThrow(
       "tool Read already has built-in semantics",
     );
+  });
+});
+
+describe("team member add error messages", () => {
+  const originalFetch = global.fetch;
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+  });
+
+  const rejectWith = (body: unknown) => {
+    const rejected = {
+      ok: false,
+      status: 400,
+      headers: new Headers(),
+      text: async () => JSON.stringify(body),
+    };
+    global.fetch = vi.fn().mockResolvedValue(rejected) as unknown as typeof global.fetch;
+  };
+
+  const member: Networking.Member = { role: "user", user_id: "oid-123" };
+
+  it.each([
+    ["teamMemberAddCall", () => Networking.teamMemberAddCall("token", "team-f", member), "Failed to add team member"],
+    [
+      "teamBulkMemberAddCall",
+      () => Networking.teamBulkMemberAddCall("token", "team-f", [member]),
+      "Failed to bulk add team members",
+    ],
+  ])("%s surfaces the server's reason from either error body shape", async (_name, addMember, fallback) => {
+    rejectWith({
+      error: { message: "User already in team. Member: user_id=oid-123", type: "team_member_already_in_team" },
+    });
+    await expect(addMember()).rejects.toThrow("User already in team. Member: user_id=oid-123");
+
+    rejectWith({ detail: { error: "Team not found" } });
+    await expect(addMember()).rejects.toThrow("Team not found");
+
+    rejectWith({});
+    await expect(addMember()).rejects.toThrow(fallback);
+  });
+});
+
+describe("credential calls address a credential by its exact name", () => {
+  const originalFetch = global.fetch;
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+  });
+
+  const requestedPath = async (call: () => Promise<unknown>) => {
+    const mockFetch = vi.fn().mockImplementation(async () => new Response(JSON.stringify({}), { status: 200 }));
+    global.fetch = mockFetch as unknown as typeof global.fetch;
+    await call();
+    const sent = mockFetch.mock.calls[0][0] as string | Request;
+    return new URL(typeof sent === "string" ? sent : sent.url, "http://example.com").pathname;
+  };
+
+  it.each([
+    ["credentialDeleteCall", () => Networking.credentialDeleteCall("token", "Openrouter 11/08 "), "/credentials/"],
+    [
+      "credentialUpdateCall",
+      () => Networking.credentialUpdateCall("token", "Openrouter 11/08 ", { credential_info: {} }),
+      "/credentials/",
+    ],
+    [
+      "credentialGetCall",
+      () => Networking.credentialGetCall("token", "Openrouter 11/08 ", null),
+      "/credentials/by_name/",
+    ],
+  ])("%s keeps the trailing space and the slash of a legacy name", async (_name, call, prefix) => {
+    expect(await requestedPath(call)).toBe(`${prefix}Openrouter%2011/08%20`);
+  });
+
+  it("escapes characters that would otherwise end the path", async () => {
+    expect(await requestedPath(() => Networking.credentialDeleteCall("token", "a?b#c"))).toBe("/credentials/a%3Fb%23c");
   });
 });

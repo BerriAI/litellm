@@ -8,11 +8,13 @@ lifetime, oversized envelopes are rejected rather than truncated, and no error v
 model repr, or raised exception ever contains the inner access token.
 """
 
+import _hashlib
 import base64
 import hashlib
 import hmac
 import json
 from datetime import datetime, timedelta, timezone
+from typing import Final, NoReturn
 
 import jwt
 import pytest
@@ -608,3 +610,67 @@ def test_public_models_are_frozen():
         opened.grant = _minimal_grant()
     with pytest.raises(ValidationError):
         _IDENTITY.subject = "someone-elses-hash"
+
+
+_needs_shared_openssl: Final = pytest.mark.skipif(
+    not hasattr(_hashlib, "__file__"), reason="this Python links OpenSSL statically, out of ctypes reach"
+)
+
+
+@pytest.fixture
+def secretbox_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    import nacl.secret
+
+    def refuse(*_args: object, **_kwargs: object) -> NoReturn:
+        raise AssertionError("libsodium SecretBox ran")
+
+    monkeypatch.setattr(nacl.secret, "SecretBox", refuse)
+
+
+def test_without_fips_mode_the_grant_is_still_xsalsa20_poly1305():
+    blob = _unverified_claims(_sealed_token(_full_grant()))["grant"]
+    assert isinstance(blob, str)
+    plaintext = decrypt_value(value=base64.urlsafe_b64decode(blob), signing_key=_ENCRYPTION_KEY)
+    assert json.loads(plaintext)["access_token"] == _ACCESS_TOKEN
+
+
+@_needs_shared_openssl
+@pytest.mark.usefixtures("fips_mode_on", "secretbox_refused")
+def test_under_fips_the_grant_is_sealed_with_aes_gcm_and_round_trips():
+    token = _sealed_token(_full_grant())
+    blob = _unverified_claims(token)["grant"]
+    assert isinstance(blob, str) and blob.startswith("v2:gcm:")
+    assert _ACCESS_TOKEN not in token
+    opened = open_envelope(token, _KEYS, _NOW)
+    assert isinstance(opened, OpenedEnvelope)
+    assert opened.grant.access_token.get_secret_value() == _ACCESS_TOKEN
+    assert opened.grant.refresh_token is not None
+    assert opened.grant.refresh_token.get_secret_value() == _REFRESH_TOKEN
+
+
+@_needs_shared_openssl
+@pytest.mark.usefixtures("fips_mode_on", "secretbox_refused")
+def test_under_fips_the_refresh_grant_is_sealed_with_aes_gcm_and_round_trips():
+    token = _sealed_refresh_token()
+    blob = _unverified_claims(token.removeprefix(REFRESH_ENVELOPE_PREFIX))["grant"]
+    assert isinstance(blob, str) and blob.startswith("v2:gcm:")
+    assert _REFRESH_TOKEN not in token
+    opened = open_refresh_envelope(token, _KEYS, _NOW)
+    assert isinstance(opened, OpenedRefreshEnvelope)
+    assert opened.refresh.refresh_token.get_secret_value() == _REFRESH_TOKEN
+
+
+@_needs_shared_openssl
+@pytest.mark.usefixtures("fips_mode_on", "secretbox_refused")
+def test_under_fips_a_wrong_encryption_key_is_decrypt_failed():
+    token = _sealed_token(_full_grant())
+    assert isinstance(open_envelope(token, _WRONG_ENCRYPTION, _NOW), DecryptFailed)
+
+
+def test_under_fips_an_envelope_sealed_without_fips_mode_is_decrypt_failed(request: pytest.FixtureRequest):
+    access: Final = _sealed_token(_full_grant())
+    refresh: Final = _sealed_refresh_token()
+    request.getfixturevalue("fips_mode_on")
+    request.getfixturevalue("secretbox_refused")
+    assert isinstance(open_envelope(access, _KEYS, _NOW), DecryptFailed)
+    assert isinstance(open_refresh_envelope(refresh, _KEYS, _NOW), DecryptFailed)

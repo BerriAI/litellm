@@ -1,7 +1,7 @@
 # CoroutineChecker utility for checking if functions/callables are coroutines or coroutine functions
 
 import inspect
-from typing import Any, Final
+from typing import Final
 from weakref import WeakKeyDictionary
 
 from litellm.constants import (
@@ -19,7 +19,7 @@ class CoroutineChecker:
         self._cache: WeakKeyDictionary[object, bool] = WeakKeyDictionary()
         self._max_size = COROUTINE_CHECKER_MAX_SIZE_IN_MEMORY
 
-    def is_async_callable(self, callback: Any) -> bool:
+    def is_async_callable(self, callback: object) -> bool:
         """Fast, cached check for whether a callback is an async function.
         Falls back gracefully if the object cannot be weak-referenced or cached.
         2.59x speedup.

@@ -116,7 +116,7 @@ features:
     # deployment, which therefore needs `use_in_pass_through: true`);
     # azure uses CLAUDE_CODE_USE_FOUNDRY=1 against {proxy}/azure and
     # needs AZURE_API_BASE/AZURE_API_KEY on the proxy (see
-    # passthrough/test_azure.py and the cron env example).
+    # passthrough/test_azure.py).
     # bedrock_converse is structurally not_applicable: Claude Code
     # has no Converse-wire client.
   - id: long_context_1m

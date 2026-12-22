@@ -32,7 +32,8 @@ from tests.unit.llms.anthropic.anthropic_docs_refusal import ANTHROPIC_DOCS_REFU
 @pytest.mark.parametrize("stream", (False, True))
 @pytest.mark.parametrize("credential_header", ("authorization", "x-api-key"))
 @pytest.mark.parametrize("client_oauth,operator_oauth", ((True, False), (False, False), (True, True), (False, True)))
-def test_oauth_passthrough_prices_only_subscription_overage(
+@pytest.mark.asyncio
+async def test_oauth_passthrough_prices_only_subscription_overage(
     monkeypatch: pytest.MonkeyPatch,
     overage: bool | None,
     metadata_key: str,
@@ -73,7 +74,7 @@ def test_oauth_passthrough_prices_only_subscription_overage(
         }
     )
     authenticated: Final = UserAPIKeyAuth(api_key="sk-virtual")
-    headers_forwarded: Final = _upstream_headers_for_anthropic_route(
+    headers_forwarded: Final = await _upstream_headers_for_anthropic_route(
         request,
         authenticated,
         {"authorization": "Bearer sk-ant-oat-operator"} if operator_oauth else None,
@@ -313,75 +314,6 @@ class TestAnthropicLoggingHandlerModelFallback:
         mock_build_response.assert_called_once()
         call_args = mock_build_response.call_args
         assert call_args[1]["model"] == "claude-3-sonnet-20240229"  # Should use request_body model
-
-    def test_model_fallback_logic_isolated(self):
-        """Test just the model fallback logic in isolation"""
-        # Test case 1: Model from request body
-        request_body = {"model": "claude-3-sonnet-20240229"}
-        logging_obj = self._create_mock_logging_obj(model_in_details="claude-3-haiku-20240307")
-
-        # Extract the logic directly from the function
-        model = request_body.get("model", "")
-        if not model and hasattr(logging_obj, "model_call_details") and logging_obj.model_call_details.get("model"):
-            model = logging_obj.model_call_details.get("model")
-
-        assert model == "claude-3-sonnet-20240229"  # Should use request_body model
-
-        # Test case 2: Fallback to logging obj
-        request_body = {}
-        logging_obj = self._create_mock_logging_obj(model_in_details="claude-3-haiku-20240307")
-
-        model = request_body.get("model", "")
-        if not model and hasattr(logging_obj, "model_call_details") and logging_obj.model_call_details.get("model"):
-            model = logging_obj.model_call_details.get("model")
-
-        assert model == "claude-3-haiku-20240307"  # Should use fallback model
-
-        # Test case 3: Empty string in request body, fallback to logging obj
-        request_body = {"model": ""}
-        logging_obj = self._create_mock_logging_obj(model_in_details="claude-3-opus-20240229")
-
-        model = request_body.get("model", "")
-        if not model and hasattr(logging_obj, "model_call_details") and logging_obj.model_call_details.get("model"):
-            model = logging_obj.model_call_details.get("model")
-
-        assert model == "claude-3-opus-20240229"  # Should use fallback model
-
-        # Test case 4: Both empty
-        request_body = {}
-        logging_obj = self._create_mock_logging_obj()
-
-        model = request_body.get("model", "")
-        if not model and hasattr(logging_obj, "model_call_details") and logging_obj.model_call_details.get("model"):
-            model = logging_obj.model_call_details.get("model")
-
-        assert model == ""  # Should be empty
-
-    def test_edge_case_missing_model_call_details_attribute(self):
-        """Test fallback behavior when logging_obj doesn't have model_call_details attribute"""
-        # Case where logging_obj doesn't have the attribute at all
-        request_body = {"model": ""}  # Empty model in request body
-        logging_obj = MagicMock()
-        # Remove the attribute to simulate it not existing
-        if hasattr(logging_obj, "model_call_details"):
-            delattr(logging_obj, "model_call_details")
-
-        # Extract the logic directly from the function
-        model = request_body.get("model", "")
-        if not model and hasattr(logging_obj, "model_call_details") and logging_obj.model_call_details.get("model"):
-            model = logging_obj.model_call_details.get("model")
-
-        assert model == ""  # Should remain empty since no fallback available
-
-        # Case where model_call_details exists but get returns None
-        request_body = {"model": ""}
-        logging_obj = self._create_mock_logging_obj()  # Empty dict
-
-        model = request_body.get("model", "")
-        if not model and hasattr(logging_obj, "model_call_details") and logging_obj.model_call_details.get("model"):
-            model = logging_obj.model_call_details.get("model")
-
-        assert model == ""  # Should remain empty
 
 
 class TestAzureAnthropicCostCalculation:
@@ -989,7 +921,7 @@ class TestAnthropicBatchPassthroughCostTracking:
                 assert "anthropic/claude-sonnet-4-5-20250929" in decoded or "claude-sonnet-4-5-20250929" in decoded
 
     @pytest.mark.parametrize(
-        "kwargs,expected_user_id,expected_team_id",
+        "kwargs,expected_user_id,expected_team_id,expected_end_user_id",
         [
             (
                 {
@@ -997,13 +929,15 @@ class TestAnthropicBatchPassthroughCostTracking:
                         "metadata": {
                             "user_api_key_user_id": "real-user-123",
                             "user_api_key_team_id": "team-456",
+                            "user_api_key_end_user_id": "customer-789",
                         }
                     }
                 },
                 "real-user-123",
                 "team-456",
+                "customer-789",
             ),
-            ({}, "default-user", None),
+            ({}, "default-user", None, None),
         ],
     )
     def test_store_batch_managed_object_propagates_user_identity_from_metadata(
@@ -1012,6 +946,7 @@ class TestAnthropicBatchPassthroughCostTracking:
         kwargs,
         expected_user_id,
         expected_team_id,
+        expected_end_user_id,
     ):
         """The fabricated UserAPIKeyAuth must inherit user_id/team_id from the
         request's litellm_params.metadata, not the (always-empty) top-level
@@ -1038,6 +973,7 @@ class TestAnthropicBatchPassthroughCostTracking:
             call_kwargs = mock_managed_files_hook.store_unified_object_id.call_args[1]
             assert call_kwargs["user_api_key_dict"].user_id == expected_user_id
             assert call_kwargs["user_api_key_dict"].team_id == expected_team_id
+            assert call_kwargs["user_api_key_dict"].end_user_id == expected_end_user_id
 
     async def _store_with_metadata(self, mock_logging_obj, metadata):
         mock_managed_files_hook = MagicMock()
@@ -3774,12 +3710,11 @@ def test_a_refusal_from_a_host_other_than_anthropics_api_keeps_its_charge(
 
 @pytest.mark.parametrize("stream", (False, True))
 @pytest.mark.parametrize("configured_provider", (None, "anthropic"))
+@pytest.mark.parametrize("url_route", ("https://api.anthropic.com/v1/messages", "/v1/messages"))
 def test_a_refusal_anthropics_api_does_not_bill_stays_free_through_a_pass_through(
-    monkeypatch: pytest.MonkeyPatch, stream: bool, configured_provider: str | None
+    monkeypatch: pytest.MonkeyPatch, url_route: str, stream: bool, configured_provider: str | None
 ) -> None:
-    result: Final = _log_refused_generic_route_call(
-        monkeypatch, "https://api.anthropic.com/v1/messages", stream, configured_provider
-    )
+    result: Final = _log_refused_generic_route_call(monkeypatch, url_route, stream, configured_provider)
 
     assert result["result"].usage.prompt_tokens > 0
     assert result["kwargs"]["response_cost"] == 0.0
@@ -3791,6 +3726,7 @@ def test_a_refusal_anthropics_api_does_not_bill_stays_free_through_a_pass_throug
         ("https://gateway.example.com/v1/messages", True),
         ("https://api.anthropic.com/v1/messages", False),
         (None, False),
+        ("/v1/messages", False),
     ),
 )
 def test_a_refused_stream_that_fails_before_it_ends_is_charged_by_the_same_rule_as_a_finished_one(
