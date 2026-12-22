@@ -243,6 +243,7 @@ def _next_turn_input(
     model: str = OPENAI_MODEL,
     tools: Sequence[Mapping[str, object]] = TOOLS,
     drop_params: bool = False,
+    reasoning_effort: object = None,
 ) -> list[Mapping[str, object]]:
     upstream_url, route_params = _route(model)
     with respx.mock(assert_all_called=True) as router:
@@ -255,6 +256,7 @@ def _next_turn_input(
             tools=list(tools),
             api_key="sk-test",
             drop_params=drop_params,
+            **({} if reasoning_effort is None else {"reasoning_effort": reasoning_effort}),
             **route_params,
         )
     return json.loads(upstream.calls[0].request.content)["input"]
@@ -516,6 +518,41 @@ def test_tool_search_items_replay_only_when_the_next_request_searches(
     sent: Final = _next_turn_input(assistant, tools=tools)
 
     assert _types(sent[1:-1]) == list(expected)
+
+
+DEADLINE: Final = {
+    "type": "reasoning_deadline",
+    "id": "rd_1",
+    "deadline": "2026-12-16T00:00:00Z",
+    "reason": "activated",
+}
+REMINDER: Final = {"type": "current_time_reminder", "id": "ctr_1", "current_time": "2026-12-15T00:00:00Z"}
+CLOCK_CALL: Final = {"type": "clock_call", "id": "cc_1", "status": "completed"}
+CLOCK_OUTPUT: Final = {"type": "clock_call_output", "id": "cco_1", "current_time": "2026-12-15T00:00:05Z"}
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
+@pytest.mark.parametrize(
+    ("reasoning_effort", "replayed"),
+    [
+        (
+            {"experimental": {"persistent": {"deadline": "24h"}}},
+            [DEADLINE, REMINDER, *REPLAYED[:2], CLOCK_CALL, CLOCK_OUTPUT, *REPLAYED[2:]],
+        ),
+        ("high", list(REPLAYED)),
+    ],
+    ids=["persistent-turn", "plain-turn"],
+)
+def test_persistent_reasoning_items_replay_where_openai_emitted_them_while_the_chat_stays_persistent(
+    stream: bool, reasoning_effort: object, replayed: list[Mapping[str, object]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, MODEL, {**litellm.model_cost[MODEL], "supports_persistent_reasoning": True})
+    output: Final = (DEADLINE, REMINDER, COMMENTARY, FIRST_REASONING, CLOCK_CALL, CLOCK_OUTPUT, *OUTPUT[2:])
+    assistant: Final = _assistant_turn(output, stream=stream)
+
+    sent: Final = _next_turn_input(assistant, reasoning_effort=reasoning_effort)
+
+    assert sent[1:-1] == replayed
 
 
 WEB_SEARCH: Final = {"type": "web_search_call", "id": "ws_1", "status": "completed", "action": {"type": "search"}}

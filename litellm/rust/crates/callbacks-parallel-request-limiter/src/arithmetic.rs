@@ -22,6 +22,7 @@ pub struct AuthFacts {
     pub user_id: Value,
     pub user_rpm_limit: Value,
     pub user_tpm_limit: Value,
+    pub user_max_parallel_requests: Value,
     pub team_id: Value,
     pub team_rpm_limit: Value,
     pub team_tpm_limit: Value,
@@ -113,16 +114,19 @@ pub fn auth_descriptors(facts: &AuthFacts) -> Result<AuthDescriptors, Arithmetic
         );
         leading.push(descriptor("api_key", facts.api_key.clone(), rate_limit));
     }
-    if truthy(&facts.user_id) && either_set(&facts.user_rpm_limit, &facts.user_tpm_limit) {
-        leading.push(descriptor(
-            "user",
-            facts.user_id.clone(),
-            limits(
-                &facts.user_rpm_limit,
-                &facts.user_tpm_limit,
-                &facts.window_size,
-            ),
-        ));
+    let user_parallel = &facts.user_max_parallel_requests;
+    if truthy(&facts.user_id)
+        && (either_set(&facts.user_rpm_limit, &facts.user_tpm_limit) || !user_parallel.is_null())
+    {
+        let mut rate_limit = limits(
+            &facts.user_rpm_limit,
+            &facts.user_tpm_limit,
+            &facts.window_size,
+        );
+        if !user_parallel.is_null() {
+            rate_limit.insert("max_parallel_requests".to_owned(), user_parallel.clone());
+        }
+        leading.push(descriptor("user", facts.user_id.clone(), rate_limit));
     }
     if truthy(&facts.team_id) && either_set(&facts.team_rpm_limit, &facts.team_tpm_limit) {
         leading.push(descriptor(
@@ -310,5 +314,42 @@ mod tests {
             vec![json!({"key": "organization", "value": "", "rate_limit": {
                 "requests_per_unit": 3, "tokens_per_unit": null, "window_size": 60}})]
         );
+    }
+
+    #[rstest::rstest]
+    #[case::cap_only(
+        json!({"user_id": "u", "user_max_parallel_requests": 2}),
+        vec![json!({"key": "user", "value": "u", "rate_limit": {
+            "requests_per_unit": null, "tokens_per_unit": null,
+            "max_parallel_requests": 2, "window_size": 60}})]
+    )]
+    #[case::cap_beside_a_stricter_key_cap(
+        json!({"api_key": "hashed", "max_parallel_requests": 1, "user_id": "u",
+            "user_rpm_limit": 9, "user_max_parallel_requests": 2}),
+        vec![
+            json!({"key": "api_key", "value": "hashed", "rate_limit": {
+                "requests_per_unit": null, "tokens_per_unit": null,
+                "max_parallel_requests": 1, "window_size": 60}}),
+            json!({"key": "user", "value": "u", "rate_limit": {
+                "requests_per_unit": 9, "tokens_per_unit": null,
+                "max_parallel_requests": 2, "window_size": 60}}),
+        ]
+    )]
+    #[case::no_cap(
+        json!({"user_id": "u", "user_rpm_limit": 9}),
+        vec![json!({"key": "user", "value": "u", "rate_limit": {
+            "requests_per_unit": 9, "tokens_per_unit": null, "window_size": 60}})]
+    )]
+    #[case::no_limit_at_all(json!({"user_id": "u"}), vec![])]
+    #[case::cap_without_a_user(json!({"user_id": "", "user_max_parallel_requests": 2}), vec![])]
+    fn user_parallel_cap_joins_the_user_descriptor(
+        #[case] auth: Value,
+        #[case] expected: Vec<Value>,
+    ) {
+        let facts = AuthFacts {
+            window_size: json!(60),
+            ..serde_json::from_value(auth).unwrap()
+        };
+        assert_eq!(auth_descriptors(&facts).unwrap().leading, expected);
     }
 }

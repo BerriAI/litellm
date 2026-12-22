@@ -144,7 +144,7 @@ litellm/llms/litellm_proxy/skills/
 ├── transformation.py     # LiteLLMSkillsTransformationHandler - SDK transformation layer
 ├── prompt_injection.py   # SkillPromptInjectionHandler - SKILL.md extraction and injection
 ├── sandbox_executor.py   # SkillsSandboxExecutor - Docker sandbox code execution
-├── code_execution.py     # CodeExecutionHandler - automatic agentic loop
+├── code_execution.py     # litellm_code_execution tool definitions
 └── README.md             # This file
 
 litellm/proxy/hooks/litellm_skills/

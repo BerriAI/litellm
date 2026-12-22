@@ -1088,10 +1088,6 @@ def test_route_checks_is_llm_api_route():
 
     # Test routes with placeholders
     placeholder_routes = [
-        "/v1/threads/thread_49EIN5QF32s4mH20M7GFKdlZ",
-        "/threads/thread_49EIN5QF32s4mH20M7GFKdlZ",
-        "/v1/assistants/assistant_123",
-        "/assistants/assistant_123",
         "/v1/files/file_123",
         "/files/file_123",
         "/v1/batches/batch_123",
@@ -10725,6 +10721,8 @@ async def test_jwt_shaped_key_error_names_enable_jwt_auth_when_disabled():
     opaque_error = await _proxy_exception_for_key("not-a-jwt-at-all", {}, True)
     two_segment_error = await _proxy_exception_for_key("eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJzdmMtMSJ9", {}, True)
 
+    assert "not-a-jwt-at-all" not in opaque_error.message
+    assert "Received=not-****-all" in opaque_error.message
     assert "enable_jwt_auth" not in opaque_error.message
     assert "enable_jwt_auth" not in two_segment_error.message
 

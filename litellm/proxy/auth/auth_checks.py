@@ -49,6 +49,7 @@ from litellm.cost.shared.pricing_bridge import rate_card
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+from litellm.litellm_core_utils.prompt_templates.file_id_utils import configuration_update_tool_definitions
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.tool_fields import DropPolicy
 from litellm.llms.base_llm.managed_resources.utils import (
@@ -4052,7 +4053,7 @@ async def delete_cache_access_object(
 ) -> None:
     key: Final = AuthObject.access_group(access_group_id).key
 
-    user_api_key_cache.delete_cache(key=key)
+    await evict_and_broadcast(cache_keys=(key,), user_api_key_cache=user_api_key_cache)
 
     ## UPDATE REDIS CACHE ##
     if proxy_logging_obj is not None:
@@ -5234,25 +5235,35 @@ def _can_object_call_model(
             )
         return True
 
+    from litellm.proxy.common_utils.http_parsing_utils import ResolvedModelTarget
     from litellm.router_strategy.complexity_router.context_compaction import native_compaction_parent
 
-    compaction_parent: Final = native_compaction_parent(model)
+    resolved_target: Final = isinstance(model, ResolvedModelTarget)
+    compaction_parent: Final = None if resolved_target else native_compaction_parent(model)
     global_or_router_alias_target: Final = (
         litellm.model_alias_map[model]
-        if model in litellm.model_alias_map
+        if not resolved_target and model in litellm.model_alias_map
         else (
             llm_router.registry().resolve(model, kind="alias")
             if llm_router is not None and model in llm_router.registry().aliases()
             else None
         )
     )
-    after_team_alias: Final = team_model_aliases.get(model, model) if team_model_aliases else model
-    after_key_alias: Final = (
-        key_model_aliases.get(after_team_alias, after_team_alias) if key_model_aliases else after_team_alias
+    after_team_alias: Final = (
+        model if resolved_target or not team_model_aliases else team_model_aliases.get(model, model)
     )
-    after_global_alias: Final = litellm.model_alias_map.get(after_key_alias, after_key_alias)
+    after_key_alias: Final = (
+        after_team_alias
+        if resolved_target or not key_model_aliases
+        else key_model_aliases.get(after_team_alias, after_team_alias)
+    )
+    after_global_alias: Final = (
+        after_key_alias if resolved_target else litellm.model_alias_map.get(after_key_alias, after_key_alias)
+    )
     dispatched_model: Final = (
-        key_model_aliases.get(after_global_alias, after_global_alias) if key_model_aliases else after_global_alias
+        after_global_alias
+        if resolved_target or not key_model_aliases
+        else key_model_aliases.get(after_global_alias, after_global_alias)
     )
     key_alias_applied: Final = after_key_alias != after_team_alias or dispatched_model != after_global_alias
     potential_models: Final = (
@@ -5263,11 +5274,12 @@ def _can_object_call_model(
             *((global_or_router_alias_target,) if global_or_router_alias_target else ()),
         )
     )
+    effective_team_aliases: Final = None if resolved_target else team_model_aliases
     owning_team_names: Final = (
         ()
         if key_alias_applied
         else _owning_team_names_for_team_deployment(
-            model=model, llm_router=llm_router, team_id=team_id, team_model_aliases=team_model_aliases
+            model=model, llm_router=llm_router, team_id=team_id, team_model_aliases=effective_team_aliases
         )
     )
 
@@ -5277,7 +5289,7 @@ def _can_object_call_model(
             model=m,
             llm_router=llm_router,
             models=models,
-            team_model_aliases=team_model_aliases,
+            team_model_aliases=effective_team_aliases,
             team_id=team_id,
         ):
             return True
@@ -5794,7 +5806,7 @@ async def can_key_call_model(
                 return can_object_call_model(
                     model=model,
                     llm_router=llm_router,
-                    models=models_from_groups,
+                    models=[*key_models, *models_from_groups],
                     team_model_aliases=valid_token.team_model_aliases,
                     team_id=valid_token.team_id,
                     key_model_aliases=key_model_aliases_for_auth_check(valid_token),
@@ -8830,7 +8842,12 @@ def _tools(tools: object) -> tuple[object, ...]:
 
 
 def _request_tools(request_body: Mapping[str, object]) -> tuple[object, ...]:
-    return (*_tools(request_body.get("tools")), *additional_tools_in_input(request_body.get("input")))
+    request_input: Final = request_body.get("input")
+    return (
+        *_tools(request_body.get("tools")),
+        *additional_tools_in_input(request_input),
+        *configuration_update_tool_definitions(request_input),
+    )
 
 
 def _tool_vector_store_ids(tool: object) -> tuple[str, ...]:
@@ -9205,7 +9222,17 @@ def _proxy_auth_settings(proxy: _ProxyAuthSettings) -> Mapping[str, object]:
     return proxy.general_settings
 
 
+def names_vector_stores(request_body: Mapping[str, object]) -> bool:
+    return request_body.get("vector_store_ids") is not None or any(
+        "vector_store_ids" in (as_str_mapping(tool) or {}) for tool in _request_tools(request_body)
+    )
+
+
 async def vector_store_access_check_for_caller(store_ids: tuple[str, ...], caller: UserAPIKeyAuth) -> None:
+    await vector_store_access_check_for_request({"vector_store_ids": list(store_ids)}, caller)
+
+
+async def vector_store_access_check_for_request(request_body: Mapping[str, object], caller: UserAPIKeyAuth) -> None:
     from litellm.proxy import proxy_server
     from litellm.proxy._types import UI_TEAM_ID
     from litellm.proxy.auth.user_api_key_auth import team_object_from_token
@@ -9253,7 +9280,7 @@ async def vector_store_access_check_for_caller(store_ids: tuple[str, ...], calle
         else None
     )
     await vector_store_access_check(
-        request_body={"vector_store_ids": list(store_ids)},
+        request_body=request_body,
         team_object=team,
         valid_token=caller,
         user_object=user,

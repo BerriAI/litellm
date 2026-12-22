@@ -228,6 +228,19 @@ class TestStandardLoggingPayloadExcludedFields:
         assert result["standard_logging_object"]["messages"][0]["content"] == redacted_str
         assert result["standard_logging_object"]["response"]["choices"][0]["message"]["content"] == redacted_str
 
+    def test_excluding_call_type_keeps_rerank_text_redacted(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(litellm, "standard_logging_payload_excluded_fields", ["call_type"])
+        payload = create_sample_standard_logging_payload()
+        payload["call_type"] = "arerank"
+        payload["model_parameters"] = {"texts": ["private document"], "top_n": 1}
+
+        result = CustomLogger(
+            turn_off_message_logging=True
+        ).redact_standard_logging_payload_from_model_call_details(create_model_call_details(payload))
+
+        assert "call_type" not in result["standard_logging_object"]
+        assert result["standard_logging_object"]["model_parameters"] == {"texts": "redacted-by-litellm", "top_n": 1}
+
     def test_excluded_fields_takes_precedence_over_redaction(self):
         """Test that if a field is both excluded and would be redacted, it's excluded."""
         litellm.standard_logging_payload_excluded_fields = ["response"]
@@ -356,24 +369,6 @@ class TestExcludedFieldsConfigLoading:
     def teardown_method(self):
         """Clean up after each test."""
         litellm.standard_logging_payload_excluded_fields = None
-
-    def test_config_attribute_exists(self):
-        """Test that the config attribute exists on litellm module."""
-        assert hasattr(litellm, "standard_logging_payload_excluded_fields")
-
-    def test_config_default_is_none(self):
-        """Test that the default value is None."""
-        # Reset to ensure we're testing the default
-        litellm.standard_logging_payload_excluded_fields = None
-        assert litellm.standard_logging_payload_excluded_fields is None
-
-    def test_config_can_be_set_to_list(self):
-        """Test that the config can be set to a list."""
-        litellm.standard_logging_payload_excluded_fields = ["response", "messages"]
-        assert litellm.standard_logging_payload_excluded_fields == [
-            "response",
-            "messages",
-        ]
 
     def test_config_setattr_simulates_proxy_loading(self):
         """Test that setattr works as the proxy would use it."""

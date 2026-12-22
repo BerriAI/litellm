@@ -110,6 +110,7 @@ impl Rule {
             non_global_endpoint: false,
             speed: None,
             inference_geo: None,
+            completion_window: None,
             at: basis.at,
             overlay: None,
         };

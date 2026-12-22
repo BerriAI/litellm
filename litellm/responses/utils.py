@@ -18,9 +18,10 @@ from typing import (
     cast,
     get_type_hints,
     overload,
+    runtime_checkable,
 )
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import TypedDict as ExtraItemsTypedDict
 from typing_extensions import TypeIs  # noqa: TID251  # narrows untyped wire payloads without a runtime conversion
 
@@ -131,6 +132,156 @@ def _output_token_detail(details: object, field: str) -> int | None:
     return value if isinstance(value, int) else None
 
 
+_TOKEN_DETAILS_FIELDS_BY_REALTIME_ALIAS: Final = (
+    ("input_tokens_details", "input_token_details"),
+    ("output_tokens_details", "output_token_details"),
+)
+_TOKEN_COUNT: Final = TypeAdapter(int)
+
+
+def _without_null_counts(details: object) -> object:
+    fields: Final = as_str_mapping(details)
+    return details if fields is None else {key: value for key, value in fields.items() if value is not None}
+
+
+def _token_details(usage: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        field: _without_null_counts(usage.get(alias) if usage.get(field) is None and alias in usage else usage[field])
+        for field, alias in _TOKEN_DETAILS_FIELDS_BY_REALTIME_ALIAS
+        if field in usage or alias in usage
+    }
+
+
+def _token_count(value: object) -> int | None:
+    try:
+        return _TOKEN_COUNT.validate_python(value)
+    except ValidationError:
+        return None
+
+
+def _valid_total(total: int | None, reported: tuple[int | None, int | None]) -> int | None:
+    if total is None or any(count is not None and count > total for count in reported):
+        return None
+    return total
+
+
+def _reported_or_derived(reported: int | None, total: int | None, other: int | None) -> int | None:
+    if reported is not None:
+        return reported
+    if total is None or other is None:
+        return None
+    return total - other
+
+
+def _reasoning_tokens(usage: Mapping[str, object]) -> int:
+    details: Final = as_str_mapping(_token_details(usage).get("output_tokens_details"))
+    return (None if details is None else _token_count(details.get("reasoning_tokens"))) or 0
+
+
+@dataclass(frozen=True, slots=True)
+class _KnownCounts:
+    input_tokens: int | None
+    output_tokens: int | None
+    total_tokens: int | None
+    reasoning_tokens: int
+
+
+def _known_counts(usage: Mapping[str, object]) -> _KnownCounts:
+    reported_input: Final = _token_count(usage.get("input_tokens"))
+    reported_output: Final = _token_count(usage.get("output_tokens"))
+    total: Final = _valid_total(_token_count(usage.get("total_tokens")), (reported_input, reported_output))
+    return _KnownCounts(
+        _reported_or_derived(reported_input, total, reported_output),
+        _reported_or_derived(reported_output, total, reported_input),
+        total,
+        _reasoning_tokens(usage),
+    )
+
+
+def _counts(input_tokens: int, output_tokens: int, total: int | None) -> Mapping[str, int]:
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": input_tokens + output_tokens if total is None else total,
+    }
+
+
+def _filled_counts(known: _KnownCounts, estimate: Callable[[], ResponseAPIUsage]) -> Mapping[str, int]:
+    match known:
+        case _KnownCounts(input_tokens=int() as input_tokens, output_tokens=int() as output_tokens):
+            return _counts(input_tokens, output_tokens, known.total_tokens)
+        case _KnownCounts(input_tokens=None, output_tokens=None, total_tokens=int() as total):
+            input_share: Final = _input_share_of_total(estimate(), total)
+            return _counts(input_share, total - input_share, total)
+        case _KnownCounts(input_tokens=input_tokens, output_tokens=output_tokens, reasoning_tokens=reasoning_tokens):
+            estimated: Final = estimate()
+            return _counts(
+                estimated.input_tokens if input_tokens is None else input_tokens,
+                _estimated_output(estimated, reasoning_tokens) if output_tokens is None else output_tokens,
+                known.total_tokens,
+            )
+
+
+def _input_share_of_total(estimated: ResponseAPIUsage, total: int) -> int:
+    estimated_total: Final = estimated.input_tokens + estimated.output_tokens
+    return 0 if estimated_total == 0 else round(total * estimated.input_tokens / estimated_total)
+
+
+def _estimated_output(estimated: ResponseAPIUsage, reported_reasoning_tokens: int) -> int:
+    details: Final = estimated.output_tokens_details
+    estimated_reasoning_tokens: Final = (None if details is None else details.reasoning_tokens) or 0
+    visible_tokens: Final = estimated.output_tokens - estimated_reasoning_tokens
+    return visible_tokens + (reported_reasoning_tokens or estimated_reasoning_tokens)
+
+
+def _usage_or_invalid_paths(fields: Mapping[str, object]) -> ResponseAPIUsage | tuple[tuple[int | str, ...], ...]:
+    try:
+        return ResponseAPIUsage.model_validate(fields)
+    except ValidationError as invalid:
+        return tuple(error["loc"] for error in invalid.errors())
+
+
+def _without_path(fields: Mapping[str, object], path: Sequence[int | str]) -> Mapping[str, object]:
+    match path:
+        case (str() as key, str() as inner, *_) if (nested := as_str_mapping(fields.get(key))) is not None and (
+            inner in nested
+        ):
+            return {**fields, key: _without_path(nested, path[1:])}
+        case _:
+            return {name: value for name, value in fields.items() if name not in path[:1]}
+
+
+def _usage_keeping_valid_fields(fields: Mapping[str, object]) -> ResponseAPIUsage:
+    match _usage_or_invalid_paths(fields):
+        case ResponseAPIUsage() as usage:
+            return usage
+        case invalid_paths:
+            return _usage_keeping_valid_fields(reduce(_without_path, invalid_paths, fields))
+
+
+def responses_api_response_keeping_valid_fields(fields: Mapping[str, object]) -> ResponsesAPIResponse:
+    try:
+        return ResponsesAPIResponse.model_validate(fields)
+    except ValidationError as error:
+        invalid: Final = frozenset(str(detail["loc"][0]) for detail in error.errors())
+    try:
+        valid_part: Final = ResponsesAPIResponse.model_validate(
+            {key: value for key, value in fields.items() if key not in invalid}
+        )
+    except ValidationError:
+        return ResponsesAPIResponse.model_construct(None, **fields)
+    return valid_part.model_copy(update={key: value for key, value in fields.items() if key in invalid})
+
+
+def responses_api_response_typed_where_valid(response: ResponsesAPIResponse) -> ResponsesAPIResponse:
+    return response.model_copy(update=dict(responses_api_response_keeping_valid_fields(dict(response))))
+
+
+@runtime_checkable
+class FillsMissingUsageCounts(Protocol):
+    def usage_with_missing_counts_filled(self, usage: object) -> ResponseAPIUsage | None: ...
+
+
 def _cache_write_lifetimes(cache_write_tokens_details: object) -> CacheCreationTokenDetails | None:
     """OpenAI Responses splits `cache_write_tokens` into `ttl_30m_tokens` and `ttl_12h_tokens`."""
     ttl_30m_tokens: Final = _output_token_detail(cache_write_tokens_details, "ttl_30m_tokens")
@@ -228,6 +379,28 @@ def _provider_mapped_params(
             params, model, drop_params, declared_reasoning_efforts=declared_reasoning_efforts
         )
     return config.map_openai_params(response_api_optional_params=params, model=model, drop_params=drop_params)
+
+
+def _param_mapping_model(config: BaseResponsesAPIConfig, model: str, base_model: str | None) -> str:
+    """The catalogued base model of a deployment whose name says nothing about its model, else the name itself.
+
+    A GPT-5 name keeps its own rules, and so does an o-series base model, because Azure picks its o-series config
+    from the deployment name. A regional row such as azure/eu/gpt-5.2 reads as its global row, which is the one that
+    carries the reasoning flags.
+    """
+    from litellm.utils import has_catalog_entry
+
+    if not base_model or not config.deployment_names_wrap_openai_models():
+        return model
+    if litellm.AzureOpenAIGPT5Config.is_model_gpt_5_model(model):
+        return model
+    if litellm.openaiOSeriesConfig.is_model_o_series_model(model=base_model):
+        return model
+    provider: Final = config.custom_llm_provider.value
+    if not has_catalog_entry(base_model, provider):
+        return model
+    global_row: Final = base_model.rsplit("/", 1)[-1]
+    return global_row if has_catalog_entry(global_row, provider) else base_model
 
 
 class ResponsesAPIRequestUtils:
@@ -372,6 +545,7 @@ class ResponsesAPIRequestUtils:
         allowed_openai_params: Sequence[str] | None = None,
         drop_params: bool | None = None,
         declared_reasoning_efforts: Collection[str] | None = None,
+        base_model: str | None = None,
     ) -> dict[str, object]:
         """
         Get optional parameters for the responses API.
@@ -407,7 +581,7 @@ class ResponsesAPIRequestUtils:
             _provider_mapped_params(
                 responses_api_provider_config,
                 response_api_optional_params,
-                model,
+                _param_mapping_model(responses_api_provider_config, model, base_model),
                 should_drop_params,
                 declared_reasoning_efforts,
                 allowed_openai_param_names(allowed_openai_params),
@@ -1482,6 +1656,24 @@ class ResponseAPILoggingUtils:
     _is_response_api_usage = is_response_api_usage
 
     @staticmethod
+    def usage_with_missing_counts_filled(
+        usage: object, estimate: Callable[[], ResponseAPIUsage]
+    ) -> ResponseAPIUsage | None:
+        fields: Final = as_str_mapping(usage)
+        if fields is None or not ResponseAPILoggingUtils.is_response_api_usage(fields):
+            return None
+        counts: Final = _filled_counts(_known_counts(fields), estimate)
+        return _usage_keeping_valid_fields({**fields, **_token_details(fields), **counts})
+
+    @staticmethod
+    def usage_counts_need_estimate(usage: object) -> bool:
+        fields: Final = as_str_mapping(usage)
+        if fields is None or not ResponseAPILoggingUtils.is_response_api_usage(fields):
+            return False
+        known: Final = _known_counts(fields)
+        return known.input_tokens is None or known.output_tokens is None
+
+    @staticmethod
     def transform_response_api_usage_to_chat_usage(
         usage_input: Mapping[str, object] | ResponseAPIUsage | Usage | None,
     ) -> Usage:
@@ -1604,6 +1796,17 @@ def auto_reasoning_summary(model: str, custom_llm_provider: object) -> Reasoning
     return "detailed" if responses_config is None else responses_config.auto_reasoning_summary()
 
 
+def ignores_persistent_reasoning(model: str, custom_llm_provider: str | None) -> bool:
+    from litellm.utils import ProviderConfigManager
+
+    if custom_llm_provider is None:
+        return False
+    responses_config: Final = ProviderConfigManager.get_provider_responses_api_config(
+        custom_llm_provider, model.removeprefix(f"{custom_llm_provider}/")
+    )
+    return responses_config is not None and responses_config.ignores_unsupported_reasoning_fields()
+
+
 def opt_in_auto_reasoning_summary(model: str | None, custom_llm_provider: object) -> ReasoningSummaryLevel | None:
     if not (litellm.reasoning_auto_summary or os.getenv("LITELLM_REASONING_AUTO_SUMMARY", "false").lower() == "true"):
         return None
@@ -1633,6 +1836,7 @@ def _declared_values(values: Sequence[str] | None) -> frozenset[str | None] | No
 
 
 _REFUSABLE_REASONING_FIELDS: Final = frozenset({"mode", "context"})
+_REFUSABLE_WITH_PERSISTENT_REASONING: Final = _REFUSABLE_REASONING_FIELDS | {"experimental"}
 
 
 def _openai_reasoning_field_values(model: str) -> ReasoningFieldValues:
@@ -1646,6 +1850,7 @@ def _openai_reasoning_field_values(model: str) -> ReasoningFieldValues:
             "summary": REASONING_SUMMARY_VALUES,
             "mode": _declared_values(model_info.get("reasoning_modes")),
             "context": _declared_values(model_info.get("reasoning_contexts")),
+            **_persistent_reasoning_values(model_info),
         }
     )
 
@@ -1657,11 +1862,20 @@ def _catalog_values(values: object) -> frozenset[str | None]:
     return frozenset(value for value in iter_items(values) if isinstance(value, str))
 
 
-def _declared_reasoning_values(row: Mapping[str, object] | None) -> Mapping[str, frozenset[str | None]]:
+def _persistent_reasoning_values(row: Mapping[str, object]) -> Mapping[str, None]:
+    return {"experimental": None} if row.get("supports_persistent_reasoning") is True else {}
+
+
+def _declared_reasoning_values(row: Mapping[str, object] | None) -> Mapping[str, frozenset[str | None] | None]:
     if row is None:
         return {}
     return {
-        field: _catalog_values(row[key]) for field, key in _CATALOG_REASONING_FIELDS if isinstance(row.get(key), list)
+        **{
+            field: _catalog_values(row[key])
+            for field, key in _CATALOG_REASONING_FIELDS
+            if isinstance(row.get(key), list)
+        },
+        **_persistent_reasoning_values(row),
     }
 
 
@@ -1789,38 +2003,27 @@ def _judge_reasoning(
     custom_llm_provider: str,
     responses_config: BaseResponsesAPIConfig | None,
     deployment_model_info: Mapping[str, object] | None,
+    collapses_to_effort: bool,
 ) -> _ReasoningVerdict:
     values_by_field: Final = _with_declared_reasoning_values(
         defaults, model, custom_llm_provider, deployment_model_info
     )
     accepted: Final = sent if values_by_field is None else _accepted_reasoning(sent, values_by_field)
+    ignores_unsupported: Final = (
+        responses_config is not None and responses_config.ignores_unsupported_reasoning_fields()
+    )
+    refusable: Final = (
+        _REFUSABLE_REASONING_FIELDS
+        if ignores_unsupported and not collapses_to_effort
+        else _REFUSABLE_WITH_PERSISTENT_REASONING
+    )
     return _ReasoningVerdict(
         accepted=accepted,
         refused=tuple(
-            key
-            for key, value in sent.items()
-            if key in _REFUSABLE_REASONING_FIELDS and key not in accepted and value is not None
+            key for key, value in sent.items() if key in refusable and key not in accepted and value is not None
         ),
-        backend_stays_silent=responses_config is not None and responses_config.ignores_unsupported_reasoning_fields(),
+        backend_stays_silent=collapses_to_effort or ignores_unsupported,
     )
-
-
-def without_dropped_reasoning_fields(
-    fields: Mapping[str, object], dropped: frozenset[str], *, key: str = "reasoning", sent_as: str = "reasoning"
-) -> Mapping[str, object]:
-    requested: Final = as_str_mapping(fields.get(key))
-    if requested is None:
-        return fields
-    names: Final = frozenset({"reasoning", key, sent_as})
-    rest: Final = {name: value for name, value in fields.items() if name != key}
-    if not names.isdisjoint(dropped):
-        return rest
-    kept: Final = {
-        field: value for field, value in requested.items() if dropped.isdisjoint(f"{name}.{field}" for name in names)
-    }
-    if len(kept) == len(requested):
-        return fields
-    return {**rest, key: kept} if kept else rest
 
 
 def native_reasoning(
@@ -1840,12 +2043,27 @@ def native_reasoning(
         custom_llm_provider=custom_llm_provider,
         responses_config=responses_config,
         deployment_model_info=deployment_model_info,
+        collapses_to_effort=False,
     )
     if not verdict.refused:
         return requested
     if drop_params:
         return {key: value for key, value in requested.items() if key not in verdict.refused}
     return RefusedReasoningFields(verdict.refused) if verdict.backend_stays_silent else requested
+
+
+def bridged_effort_after_drops(
+    requested: Mapping[str, object], additional_drop_params: object
+) -> Mapping[str, object] | None:
+    drop_paths: Final = _additional_drop_paths(additional_drop_params)
+    if "reasoning_effort" in drop_paths:
+        return None
+    return (
+        as_str_mapping(
+            _apply_nested_drop_params({"reasoning_effort": {**requested}}, list(drop_paths)).get("reasoning_effort")
+        )
+        or {}
+    )
 
 
 def bridge_reasoning(
@@ -1862,17 +2080,11 @@ def bridge_reasoning(
     additional_drop_params: object,
     collapses_to_effort: bool = False,
 ) -> Mapping[str, object] | RefusedReasoningFields | None:
-    drop_paths: Final = _additional_drop_paths(additional_drop_params)
-    if "reasoning_effort" in drop_paths:
-        return None
     kept: Final = requested if effort_kept else {key: value for key, value in requested.items() if key != "effort"}
     with_summary: Final = reasoning_with_summary_default(kept, summary_alias, model, custom_llm_provider)
-    sent: Final = (
-        as_str_mapping(
-            _apply_nested_drop_params({"reasoning_effort": {**with_summary}}, list(drop_paths)).get("reasoning_effort")
-        )
-        or {}
-    )
+    sent: Final = bridged_effort_after_drops(with_summary, additional_drop_params)
+    if sent is None:
+        return None
     from litellm.utils import ProviderConfigManager
 
     responses_config: Final = ProviderConfigManager.get_provider_responses_api_config(
@@ -1889,9 +2101,9 @@ def bridge_reasoning(
         custom_llm_provider=custom_llm_provider,
         responses_config=responses_config,
         deployment_model_info=deployment_model_info,
+        collapses_to_effort=collapses_to_effort,
     )
-    backend_stays_silent: Final = collapses_to_effort or verdict.backend_stays_silent
-    if verdict.refused and not drop_params and backend_stays_silent:
+    if verdict.refused and not drop_params and verdict.backend_stays_silent:
         return RefusedReasoningFields(verdict.refused)
     return (verdict.accepted if drop_params else sent) or None
 
