@@ -7,7 +7,7 @@ import json
 import os
 import re
 import sys
-from collections.abc import Callable, Container, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Container, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import chain, filterfalse, takewhile
@@ -21,6 +21,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm._internal_context import in_unsent_transform
+from litellm.anthropic_beta_headers_manager import filter_and_transform_beta_headers, resolve_beta_provider
 from litellm.constants import (
     ADVISOR_NATIVE_PROVIDERS,
     ANTHROPIC_BILLING_METADATA_PREFIX,
@@ -235,6 +236,7 @@ _SERVER_TOOL_CALL_ADAPTER: Final = TypeAdapter(ChatCompletionAssistantToolCall)
 _SERVER_CALL_FIELD_KEYS: Final = ("server_tool_calls", "web_search_calls")
 _WEB_SEARCH_CALL_ADAPTER: Final = TypeAdapter(ResponseFunctionWebSearch)
 _TOOL_CALL_FIELDS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
+_MCP_TOOL_NAMES_ADAPTER: Final = TypeAdapter(tuple[str, ...])
 _DECODED_JSON: Final = TypeAdapter(object)
 _JSON_VALUE: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 
@@ -316,6 +318,49 @@ def _tool_without_custom_field(tool: object, hoist_defer_loading: bool, drop_cus
 
 def tools_without_custom_field(tools: Sequence[object], hoist_defer_loading: bool, drop_custom: bool) -> list[object]:
     return [_tool_without_custom_field(tool, hoist_defer_loading, drop_custom) for tool in tools]
+
+
+def selects_mcp_toolsets(betas: Iterable[str]) -> bool:
+    mcp_client_betas: Final = frozenset(beta.strip() for beta in betas if beta.strip().startswith("mcp-client-"))
+    return bool(mcp_client_betas) and ANTHROPIC_BETA_HEADER_VALUES.MCP_CLIENT_2025_04_04.value not in mcp_client_betas
+
+
+def _mcp_toolset(server: Mapping[object, object]) -> Mapping[str, object] | None:
+    settings: Final = validated_object_mapping(server.get("tool_configuration") or {})
+    if settings is None:
+        return None
+    toolset: Final[Mapping[str, object]] = {"type": "mcp_toolset", "mcp_server_name": server.get("name")}
+    enabled: Final = settings.get("enabled")
+    if enabled is not None and not isinstance(enabled, bool):
+        return None
+    if settings.get("allowed_tools") is not None:
+        try:
+            allowed_tools: Final = _MCP_TOOL_NAMES_ADAPTER.validate_python(settings.get("allowed_tools"))
+        except ValidationError:
+            return None
+        return {
+            **toolset,
+            "default_config": {"enabled": False},
+            "configs": {name: {"enabled": enabled is not False} for name in allowed_tools},
+        }
+    return toolset if enabled is None else {**toolset, "default_config": {"enabled": enabled}}
+
+
+def with_mcp_toolsets(request: Mapping[str, object], headers: Mapping[str, str]) -> Mapping[str, object]:
+    if not selects_mcp_toolsets(headers.get("anthropic-beta", "").split(",")):
+        return request
+    servers: Final = tuple(map(validated_object_mapping, validated_object_list(request.get("mcp_servers")) or ()))
+    toolsets: Final = tuple(None if server is None else _mcp_toolset(server) for server in servers)
+    if not toolsets or any(toolset is None for toolset in toolsets):
+        return request
+    return {
+        **request,
+        "mcp_servers": [
+            {field: value for field, value in (server or {}).items() if field != "tool_configuration"}
+            for server in servers
+        ],
+        "tools": [*(validated_object_list(request.get("tools")) or ()), *toolsets],
+    }
 
 
 def anthropic_pass_through_api_base() -> str:
@@ -1041,6 +1086,9 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         Return if "output_config" is in a message
         """
         return any("output_config" in message for message in messages)
+
+    def sends_mcp_toolsets(self) -> bool:
+        return True
 
     def is_mcp_server_used(self, mcp_servers: list[AnthropicMcpServerTool] | None) -> bool:
         if mcp_servers is None:
@@ -1780,8 +1828,15 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         thinking: AnthropicThinkingParam | None = None,
         is_mid_conversation_tool_change_used: bool = False,
         wif_minted: bool = False,
+        beta_allowlist_provider: str | None = None,
+        sends_mcp_toolsets: bool = True,
     ) -> dict[str, str]:
         betas: Final[set[str]] = set()
+        forwarded_user_betas: Final = (
+            user_anthropic_beta_headers or ()
+            if beta_allowlist_provider is None
+            else filter_and_transform_beta_headers(user_anthropic_beta_headers or [], beta_allowlist_provider)
+        )
         # Anthropic no longer requires the prompt-caching beta header
         # Prompt caching now works automatically when cache_control is used in messages
         # Reference: https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching
@@ -1792,8 +1847,8 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         if file_id_used:
             betas.add("files-api-2025-04-14")
             betas.add("code-execution-2025-05-22")
-        if mcp_server_used:
-            betas.add("mcp-client-2025-04-04")
+        if mcp_server_used and not (sends_mcp_toolsets and selects_mcp_toolsets(forwarded_user_betas)):
+            betas.add(ANTHROPIC_BETA_HEADER_VALUES.MCP_CLIENT_2025_04_04.value)
         # Tool search, programmatic tool calling, and input_examples all use the same beta header
         if tool_search_used or programmatic_tool_calling_used or input_examples_used:
             from litellm.types.llms.anthropic import ANTHROPIC_TOOL_SEARCH_BETA_HEADER
@@ -1949,6 +2004,8 @@ class AnthropicModelInfo(BaseLLMModelInfo):
             is_vertex_request=optional_params.get("is_vertex_request", False),
             user_anthropic_beta_headers=user_anthropic_beta_headers,
             mcp_server_used=mcp_server_used,
+            beta_allowlist_provider=resolve_beta_provider("anthropic", resolved_api_base),
+            sends_mcp_toolsets=self.sends_mcp_toolsets(),
             tool_search_used=tool_search_used,
             programmatic_tool_calling_used=programmatic_tool_calling_used,
             input_examples_used=input_examples_used,
