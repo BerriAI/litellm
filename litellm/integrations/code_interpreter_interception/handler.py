@@ -6,6 +6,7 @@ a function tool, executes the code the model emits inside a sandbox, and feeds t
 captured stdout back through the typed agentic loop plan.
 """
 
+import hashlib
 import json
 import time
 import uuid
@@ -23,7 +24,7 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     allowed_tools_tool_choice_in_auto_mode,
     allowed_tools_tool_choice_with_builtin_as_function,
 )
-from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs, require_get
+from litellm.litellm_core_utils.core_helpers import require_get
 from litellm.litellm_core_utils.deployment_pricing import str_keyed
 from litellm.llms.base_llm.sandbox.transformation import (
     CodeExecutionResult,
@@ -46,6 +47,7 @@ from litellm.types.llms.openai import (
     ChatCompletionAssistantToolCall,
     ChatCompletionToolMessage,
 )
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.utils import (
     CallTypes,
     ChatCompletionMessageToolCall,
@@ -64,6 +66,7 @@ _CONVERTED_STREAM_KEY: Final = "_code_interpreter_interception_converted_stream"
 _LITELLM_METADATA_KEY: Final = "litellm_metadata"
 _CACHE_TTL_SECONDS: Final = 15 * 60
 _SESSION_SCOPED_PER_IDENTITY_CAP: Final = 10
+_SESSION_SCOPED_PER_WORKER_CAP: Final = 5 * _SESSION_SCOPED_PER_IDENTITY_CAP
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
@@ -231,10 +234,28 @@ def _extract_session_id(kwargs: Mapping[str, object]) -> str | None:
     return None
 
 
+def _proxy_caller(kwargs: Mapping[str, object]) -> UserAPIKeyAuth | None:
+    stamped: Final = (str_keyed(kwargs.get(slot)).get("user_api_key_auth") for slot in ("metadata", "litellm_metadata"))
+    return next((auth for auth in stamped if isinstance(auth, UserAPIKeyAuth)), None)
+
+
+def _digest(*parts: str | None) -> str:
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+
+def _caller_identity(caller: UserAPIKeyAuth) -> str:
+    if caller.is_session_token and caller.token:
+        return f"login:{_digest(caller.token)}"
+    if caller.api_key:
+        return caller.api_key
+    if caller.user_id or caller.team_id:
+        return f"user:{_digest(caller.user_id, caller.team_id)}"
+    return ""
+
+
 def _extract_identity(kwargs: Mapping[str, object]) -> str:
-    stamped: Final = str_keyed(kwargs.get(get_metadata_variable_name_from_kwargs(kwargs)))
-    key_hash: Final = stamped.get("user_api_key_hash")
-    return key_hash if isinstance(key_hash, str) else ""
+    caller: Final = _proxy_caller(kwargs)
+    return "" if caller is None else _caller_identity(caller)
 
 
 def _session_sandbox_key(kwargs: Mapping[str, object], identity: str) -> str | None:
@@ -860,10 +881,18 @@ class CodeInterpreterInterceptionLogger(CustomLogger):
         return container, params
 
     async def _evict_lru_session_if_over_cap(self, identity: str) -> None:
-        identity_entries: Final = [(k, v) for k, v in self._container_cache.items() if v[3] == identity]
-        if len(identity_entries) < _SESSION_SCOPED_PER_IDENTITY_CAP:
+        session_entries: Final = tuple((k, v) for k, v in self._container_cache.items() if v[3] is not None)
+        identity_entries: Final = tuple((k, v) for k, v in session_entries if v[3] == identity)
+        over_cap: Final = (
+            identity_entries
+            if len(identity_entries) >= _SESSION_SCOPED_PER_IDENTITY_CAP
+            else session_entries
+            if len(session_entries) >= _SESSION_SCOPED_PER_WORKER_CAP
+            else ()
+        )
+        if not over_cap:
             return
-        lru_key, lru_entry = min(identity_entries, key=lambda item: item[1][2])
+        lru_key, lru_entry = min(over_cap, key=lambda item: item[1][2])
         self._container_cache.pop(lru_key, None)
         await self._delete_container(container=lru_entry[0], params=lru_entry[1])
 

@@ -39,8 +39,10 @@ from litellm.litellm_core_utils.chat_completion_agentic_loop import replay_bille
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.base_llm.sandbox.transformation import CodeExecutionResult
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_UserTable, UserAPIKeyAuth
+from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import _ensure_litellm_metadata
 from litellm.proxy.proxy_server import ProxyConfig
 from litellm.responses.streaming_iterator import MockResponsesAPIStreamingIterator, drain_logging_tasks
 from litellm.types.integrations.custom_logger import (
@@ -1476,6 +1478,10 @@ _PROXY_ROUTES: Final = (
 )
 
 
+_KEY_A: Final = UserAPIKeyAuth(api_key="hash-key-a")
+_KEY_B: Final = UserAPIKeyAuth(api_key="hash-key-b")
+
+
 def _proxy_request(route: str) -> Request:
     return Request(
         {
@@ -1496,7 +1502,7 @@ async def _proxy_hooked_kwargs(
     route: str,
     body: Mapping[str, object],
     call_type: CallTypes,
-    key_hash: str | None,
+    caller: UserAPIKeyAuth,
 ) -> dict[str, object]:
     data: Final = await add_litellm_data_to_request(
         data={
@@ -1506,7 +1512,7 @@ async def _proxy_hooked_kwargs(
             **body,
         },
         request=_proxy_request(route),
-        user_api_key_dict=UserAPIKeyAuth(api_key=key_hash),
+        user_api_key_dict=caller,
         proxy_config=ProxyConfig(),
         general_settings={},
     )
@@ -1517,46 +1523,136 @@ async def _proxy_hooked_kwargs(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("route", "body", "call_type"), _PROXY_ROUTES)
-async def test_proxy_keys_sharing_a_session_id_get_separate_sandboxes(route, body, call_type):
+async def test_proxy_keys_sharing_a_session_id_get_separate_sandboxes(
+    route: str, body: Mapping[str, object], call_type: CallTypes
+):
     logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox())
     session_body: Final = {**body, "metadata": {"session_id": "shared-session"}}
 
-    key_a: Final = await _proxy_hooked_kwargs(logger, route, session_body, call_type, key_hash="hash-key-a")
-    key_a_again: Final = await _proxy_hooked_kwargs(logger, route, session_body, call_type, key_hash="hash-key-a")
-    key_b: Final = await _proxy_hooked_kwargs(logger, route, session_body, call_type, key_hash="hash-key-b")
+    key_a: Final = await _proxy_hooked_kwargs(logger, route, session_body, call_type, _KEY_A)
+    key_a_again: Final = await _proxy_hooked_kwargs(logger, route, session_body, call_type, _KEY_A)
+    key_b: Final = await _proxy_hooked_kwargs(logger, route, session_body, call_type, _KEY_B)
 
     assert key_a[_SESSION_SCOPED_KEY] is True and key_b[_SESSION_SCOPED_KEY] is True
     assert key_a[_SANDBOX_KEY] == key_a_again[_SANDBOX_KEY]
     assert key_a[_SANDBOX_KEY] != key_b[_SANDBOX_KEY]
 
 
+def _cli_login(user_id: str) -> UserAPIKeyAuth:
+    login: Final = ExperimentalUIJWTToken.get_key_object_from_ui_hash_key(
+        ExperimentalUIJWTToken.get_cli_jwt_auth_token(
+            LiteLLM_UserTable(user_id=user_id, user_email=user_id, user_role="internal_user")
+        )
+    )
+    assert login is not None
+    return login
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("route", "body", "call_type"), _PROXY_ROUTES)
-async def test_a_key_hash_in_the_request_body_does_not_pick_the_sandbox(route, body, call_type):
+async def test_two_cli_logins_of_one_user_sharing_a_session_id_get_separate_sandboxes(
+    route: str, body: Mapping[str, object], call_type: CallTypes, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-for-cli-login-tests")
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox())
+    session_body: Final = {**body, "metadata": {"session_id": "shared-session"}}
+    first_login: Final = _cli_login("same-user")
+    second_login: Final = _cli_login("same-user")
+
+    first: Final = await _proxy_hooked_kwargs(logger, route, session_body, call_type, first_login)
+    first_again: Final = await _proxy_hooked_kwargs(logger, route, session_body, call_type, first_login)
+    second: Final = await _proxy_hooked_kwargs(logger, route, session_body, call_type, second_login)
+
+    assert first_login.key_alias == second_login.key_alias
+    assert first[_SESSION_SCOPED_KEY] is True and second[_SESSION_SCOPED_KEY] is True
+    assert first[_SANDBOX_KEY] == first_again[_SANDBOX_KEY]
+    assert first[_SANDBOX_KEY] != second[_SANDBOX_KEY]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "body", "call_type"), _PROXY_ROUTES)
+async def test_jwt_callers_reuse_their_session_sandbox_per_user_and_team(
+    route: str, body: Mapping[str, object], call_type: CallTypes
+):
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox())
+    session_body: Final = {**body, "metadata": {"session_id": "shared-session"}}
+
+    async def sandbox_key(user_id: str, team_id: str) -> object:
+        caller: Final = UserAPIKeyAuth(api_key=None, user_id=user_id, team_id=team_id)
+        return (await _proxy_hooked_kwargs(logger, route, session_body, call_type, caller))[_SANDBOX_KEY]
+
+    first: Final = await sandbox_key("jwt-user-1", "team-x")
+
+    assert await sandbox_key("jwt-user-1", "team-x") == first
+    assert await sandbox_key("jwt-user-1", "team-y") != first
+    assert await sandbox_key("jwt-user-2", "team-x") != first
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_adding_litellm_metadata_keeps_a_keys_chat_session_sandbox():
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox())
+
+    async def sandbox_key(caller: UserAPIKeyAuth, *, guarded: bool) -> object:
+        data: Final = await add_litellm_data_to_request(
+            data={
+                "model": "gpt-5",
+                "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}],
+                "custom_llm_provider": "openai",
+                "messages": [{"role": "user", "content": "run it"}],
+                "metadata": {"session_id": "shared-session"},
+            },
+            request=_proxy_request("/v1/chat/completions"),
+            user_api_key_dict=caller,
+            proxy_config=ProxyConfig(),
+            general_settings={},
+        )
+        if guarded:
+            _ensure_litellm_metadata(data, caller)
+        hooked: Final = await logger.async_pre_call_deployment_hook(data, CallTypes.acompletion)
+        assert hooked is not None
+        return hooked[_SANDBOX_KEY]
+
+    unguarded: Final = await sandbox_key(_KEY_A, guarded=False)
+
+    assert await sandbox_key(_KEY_A, guarded=True) == unguarded
+    assert await sandbox_key(_KEY_B, guarded=True) != unguarded
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "body", "call_type"), _PROXY_ROUTES)
+async def test_a_key_hash_in_the_request_body_does_not_pick_the_sandbox(
+    route: str, body: Mapping[str, object], call_type: CallTypes
+):
     logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox())
     session_body: Final = {**body, "metadata": {"session_id": "shared-session"}}
     forged_body: Final = {
         **body,
         "user_api_key_hash": "hash-key-a",
-        "metadata": {"session_id": "shared-session", "user_api_key_hash": "hash-key-a"},
-        "litellm_metadata": {"user_api_key_hash": "hash-key-a"},
+        "metadata": {
+            "session_id": "shared-session",
+            "user_api_key_hash": "hash-key-a",
+            "user_api_key_auth": {"api_key": "hash-key-a"},
+        },
+        "litellm_metadata": {"user_api_key_hash": "hash-key-a", "user_api_key_auth": {"api_key": "hash-key-a"}},
     }
 
-    honest: Final = await _proxy_hooked_kwargs(logger, route, session_body, call_type, key_hash="hash-key-b")
-    forged: Final = await _proxy_hooked_kwargs(logger, route, forged_body, call_type, key_hash="hash-key-b")
+    honest: Final = await _proxy_hooked_kwargs(logger, route, session_body, call_type, _KEY_B)
+    forged: Final = await _proxy_hooked_kwargs(logger, route, forged_body, call_type, _KEY_B)
 
     assert forged[_SANDBOX_KEY] == honest[_SANDBOX_KEY]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("route", "body", "call_type"), _PROXY_ROUTES)
-async def test_a_proxy_call_without_a_key_identity_gets_a_fresh_sandbox(route, body, call_type):
+async def test_a_proxy_call_without_a_key_identity_gets_a_fresh_sandbox(
+    route: str, body: Mapping[str, object], call_type: CallTypes
+):
     sandbox: Final = FakeSandbox()
     logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=sandbox)
     session_body: Final = {**body, "metadata": {"session_id": "shared-session"}}
 
-    first: Final = await _proxy_hooked_kwargs(logger, route, session_body, call_type, key_hash=None)
-    second: Final = await _proxy_hooked_kwargs(logger, route, session_body, call_type, key_hash=None)
+    first: Final = await _proxy_hooked_kwargs(logger, route, session_body, call_type, UserAPIKeyAuth())
+    second: Final = await _proxy_hooked_kwargs(logger, route, session_body, call_type, UserAPIKeyAuth())
 
     assert first[_SANDBOX_KEY] != second[_SANDBOX_KEY]
     plan: Final = await _build_plan_from_kwargs(logger, first)
@@ -1567,7 +1663,7 @@ async def test_a_proxy_call_without_a_key_identity_gets_a_fresh_sandbox(route, b
 
 
 class _NumberedSandbox(FakeSandbox):
-    async def acreate_sandbox(self, **kwargs):
+    async def acreate_sandbox(self, **kwargs: object):
         self.create_calls.append(kwargs)
         return FakeHandle(sandbox_id=f"sbx_{len(self.create_calls)}")
 
@@ -1592,7 +1688,9 @@ def _plan_container_id(plan: AgenticLoopPlan) -> object:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("route", "body", "call_type"), _PROXY_ROUTES)
-async def test_another_keys_session_churn_does_not_evict_a_keys_session_sandbox(route, body, call_type):
+async def test_another_keys_session_churn_does_not_evict_a_keys_session_sandbox(
+    route: str, body: Mapping[str, object], call_type: CallTypes
+):
     from litellm.integrations.code_interpreter_interception.handler import _SESSION_SCOPED_PER_IDENTITY_CAP
 
     logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=_NumberedSandbox())
@@ -1600,17 +1698,52 @@ async def test_another_keys_session_churn_does_not_evict_a_keys_session_sandbox(
         {"_agentic_loop_api_surface": CHAT_COMPLETION_AGENTIC_SURFACE} if call_type == CallTypes.acompletion else {}
     )
 
-    async def session_container(key_hash: str, session_id: str) -> object:
+    async def session_container(caller: UserAPIKeyAuth, session_id: str) -> object:
         kwargs: Final = await _proxy_hooked_kwargs(
-            logger, route, {**body, "metadata": {"session_id": session_id}}, call_type, key_hash=key_hash
+            logger, route, {**body, "metadata": {"session_id": session_id}}, call_type, caller
         )
         return _plan_container_id(await _build_plan_from_kwargs(logger, {**kwargs, **loop_surface}))
 
-    first: Final = await session_container("hash-key-a", "a-session")
+    first: Final = await session_container(_KEY_A, "a-session")
     for index in range(_SESSION_SCOPED_PER_IDENTITY_CAP):
-        await session_container("hash-key-b", f"b-session-{index}")
+        await session_container(_KEY_B, f"b-session-{index}")
 
-    assert await session_container("hash-key-a", "a-session") == first
+    assert await session_container(_KEY_A, "a-session") == first
+
+
+@pytest.mark.asyncio
+async def test_session_sandboxes_across_many_keys_stay_under_the_worker_cap():
+    from litellm.integrations.code_interpreter_interception.handler import (
+        _SESSION_SCOPED_PER_IDENTITY_CAP,
+        _SESSION_SCOPED_PER_WORKER_CAP,
+    )
+
+    sandbox: Final = _NumberedSandbox()
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=sandbox)
+    keys_at_their_cap: Final = _SESSION_SCOPED_PER_WORKER_CAP // _SESSION_SCOPED_PER_IDENTITY_CAP
+
+    async def open_session(key_hash: str, session_id: str) -> object:
+        kwargs: Final = await _proxy_hooked_kwargs(
+            logger,
+            "/v1/responses",
+            {"input": "run it", "metadata": {"session_id": session_id}},
+            CallTypes.aresponses,
+            UserAPIKeyAuth(api_key=key_hash),
+        )
+        return _plan_container_id(await _build_plan_from_kwargs(logger, kwargs))
+
+    oldest: Final = await open_session("hash-key-0", "session-0")
+    for key_index in range(keys_at_their_cap):
+        for session_index in range(_SESSION_SCOPED_PER_IDENTITY_CAP):
+            if (key_index, session_index) != (0, 0):
+                await open_session(f"hash-key-{key_index}", f"session-{session_index}")
+    assert sandbox.delete_calls == []
+
+    await open_session("hash-key-new", "session-0")
+
+    assert len(sandbox.create_calls) == _SESSION_SCOPED_PER_WORKER_CAP + 1
+    assert len(sandbox.delete_calls) == 1
+    assert await open_session("hash-key-0", "session-0") != oldest
 
 
 @pytest.mark.asyncio
