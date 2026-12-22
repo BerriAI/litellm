@@ -29,6 +29,8 @@ pub enum CostProvider {
     Bedrock,
     #[strum(serialize = "bedrock_mantle")]
     BedrockMantle,
+    #[strum(serialize = "azure")]
+    Azure,
     #[strum(serialize = "azure_ai")]
     AzureAi,
     #[strum(serialize = "vertex_ai")]
@@ -39,12 +41,16 @@ pub enum CostProvider {
     Bivia,
     #[strum(serialize = "cloudflare")]
     Cloudflare,
+    #[strum(serialize = "databricks")]
+    Databricks,
     #[strum(serialize = "empiriolabs")]
     EmpirioLabs,
     #[strum(serialize = "eu_jev")]
     EuJev,
     #[strum(serialize = "fireworks_ai")]
     FireworksAi,
+    #[strum(serialize = "gemini")]
+    Gemini,
     #[strum(serialize = "hosted_vllm")]
     HostedVllm,
     #[strum(serialize = "laya")]
