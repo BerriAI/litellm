@@ -17,6 +17,8 @@ from pydantic import ConfigDict, TypeAdapter
 import litellm
 from litellm.litellm_core_utils.core_helpers import finite_cost
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, set_hidden_params
+from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts_for_map_key
+from litellm.litellm_core_utils.reasoning_effort_strength import nearest_declared_reasoning_effort
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget, with_class_defaults
 from litellm.secret_managers.main import get_secret_str
@@ -90,6 +92,13 @@ class OpenrouterConfig(OpenAIGPTConfig):
         model: str,
         drop_params: bool,
     ) -> dict[str, object]:
+        if non_default_params.get("reasoning_effort") == "max":
+            catalog_levels: Final = declared_reasoning_efforts_for_map_key(f"openrouter/{model}") or ()
+            non_default_params = {
+                **non_default_params,
+                "reasoning_effort": nearest_declared_reasoning_effort("max", catalog_levels),
+            }
+
         mapped_openai_params: Final = super().map_openai_params(non_default_params, optional_params, model, drop_params)
 
         # OpenRouter-only parameters

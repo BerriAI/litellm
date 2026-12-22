@@ -601,9 +601,19 @@ def test_openrouter_non_reasoning_models_support_reasoning_params():
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("effort", ["max", "xhigh"])
-def test_openrouter_sends_the_reasoning_effort_the_caller_asked_for(effort: str, stream: bool):
-    sent_bodies = []
+@pytest.mark.parametrize(
+    ("model", "requested", "sent"),
+    [
+        ("z-ai/glm-5.4", "max", "max"),
+        ("z-ai/glm-5.4", "xhigh", "xhigh"),
+        ("elorian/glimpse", "max", "xhigh"),
+        ("elorian/glimpse", "medium", "medium"),
+    ],
+)
+def test_openrouter_lowers_max_only_for_a_model_whose_catalog_levels_leave_it_out(
+    model: str, requested: str, sent: str, stream: bool
+):
+    sent_bodies: Final[list[dict[str, object]]] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
         sent_bodies.append(json.loads(request.content))
@@ -615,21 +625,21 @@ def test_openrouter_sends_the_reasoning_effort_the_caller_asked_for(effort: str,
                 "id": "gen-1",
                 "object": "chat.completion",
                 "created": 1700000000,
-                "model": "z-ai/glm-5.4",
+                "model": model,
                 "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}],
             },
         )
 
     litellm.completion(
-        model="openrouter/z-ai/glm-5.4",
+        model=f"openrouter/{model}",
         messages=[{"role": "user", "content": "hi"}],
-        reasoning_effort=effort,
+        reasoning_effort=requested,
         stream=stream,
         api_key="<API_KEY>",
         client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond))),
     )
 
-    assert [body["reasoning_effort"] for body in sent_bodies] == [effort]
+    assert [body["reasoning_effort"] for body in sent_bodies] == [sent]
 
 
 def test_openrouter_reasoning_effort_max_does_not_mutate_caller_dict():
