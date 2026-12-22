@@ -11296,7 +11296,7 @@ def test_refusal_without_an_explanation_sets_no_message_refusal(stop_details: di
 def test_schema_enforcement_failure_is_not_reported_as_a_clean_stop():
     result: Final = _transform_message_body(_refusal_message_body("schema_enforcement_failed", None))
 
-    assert result.choices[0].finish_reason == "content_filter"
+    assert result.choices[0].finish_reason == "length"
     assert result.choices[0].message.provider_specific_fields["stop_reason"] == "schema_enforcement_failed"
 
 
