@@ -48,6 +48,8 @@ from litellm.types.utils import GenericGuardrailAPIInputs
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy._prisma import prisma_with_empty_config
 
+pytestmark = pytest.mark.usefixtures("python_decisions")
+
 if sys.version_info >= (3, 14):
     from compression import zstd
 else:

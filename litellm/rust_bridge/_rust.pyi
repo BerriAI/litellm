@@ -2582,6 +2582,22 @@ def ocr(
 def aocr(
     call: NativeCall,
 ) -> Execution: ...
+def decisions(
+    call: NativeCall,
+) -> Execution: ...
+def adecisions(
+    call: NativeCall,
+) -> Execution: ...
+def systemone(
+    call: NativeCall,
+) -> Execution: ...
+def asystemone(
+    call: NativeCall,
+) -> Execution: ...
+def decisions_resolve(model: str, custom_llm_provider: str | None) -> tuple[str, str] | None: ...
+def decisions_reads_body(
+    system_one: bool, body: Mapping[str, object], model: str, custom_llm_provider: str | None
+) -> bool: ...
 def ocr_health_check_document(model: str, custom_llm_provider: str | None) -> dict[str, object]: ...
 def ocr_passthrough_response(model: str, endpoint: str, body: bytes) -> dict[str, object] | None: ...
 def embedding(
@@ -2930,10 +2946,12 @@ __all__ = [
     "TransactionBuffer",
     "WindowCount",
     "acompletion",
+    "adecisions",
     "aembedding",
     "amessages",
     "aocr",
     "aresponses",
+    "asystemone",
     "atranscription",
     "auth_allowed_routes_grant",
     "auth_database_unavailable_caller",
@@ -2954,6 +2972,9 @@ __all__ = [
     "claude_code_picker_accepts",
     "claude_code_read_back",
     "completion",
+    "decisions",
+    "decisions_reads_body",
+    "decisions_resolve",
     "drain_post_call_redis_batches",
     "embedding",
     "fips_build",
@@ -2973,6 +2994,7 @@ __all__ = [
     "reserve_process_for_forking",
     "responses",
     "rust_log_lines_delivered",
+    "systemone",
     "trace_encode_error",
     "transcription",
     "unsupported_tls_settings",

@@ -1,5 +1,4 @@
 import asyncio
-import warnings
 from collections.abc import Mapping
 from functools import partial
 from typing import Final
@@ -58,11 +57,6 @@ def _request_fields(
             prompt_cache_key=prompt_cache_key,
             prompt_cache_options=prompt_cache_options,
         )
-    warnings.warn(
-        "litellm.decisions(state=...) is deprecated, call litellm.systemone for the System One request format",
-        UserWarning,
-        stacklevel=5,
-    )
     return SystemOneRequestFields(
         state=_STATE_ADAPTER.validate_python(kwargs["state"]),
         questions=_SYSTEMONE_QUESTIONS_ADAPTER.validate_python(questions),

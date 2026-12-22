@@ -6257,6 +6257,7 @@ _CLAIRIC_TEST_CONNECTION: Final = (
     ),
     ids=("decisions", "legacy-evaluation", "extraction"),
 )
+@pytest.mark.usefixtures("python_decisions")
 def test_test_model_connection_accepts_decision_and_extraction_modes(
     monkeypatch,
     mode: Literal["evaluation", "decisions", "extraction"],

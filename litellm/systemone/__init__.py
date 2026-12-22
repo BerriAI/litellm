@@ -1,3 +1,3 @@
-from litellm.systemone.main import asystemone, systemone
+from litellm.systemone.dispatch import asystemone, systemone
 
 __all__ = ["asystemone", "systemone"]

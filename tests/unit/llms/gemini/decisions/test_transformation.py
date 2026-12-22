@@ -20,6 +20,8 @@ from litellm.types.decisions import (
     UnsupportedDecisionsRequest,
 )
 
+pytestmark = pytest.mark.usefixtures("python_decisions")
+
 
 @pytest.fixture
 def request_ir() -> DecisionsIRRequest:

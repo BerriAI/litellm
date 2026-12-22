@@ -16,6 +16,8 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import in_memory
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.systemone.main import _prepare_systemone_call
 
+pytestmark = pytest.mark.usefixtures("python_decisions")
+
 QUESTION_TEXT: Final = "Is this about a billing problem?"
 CONNECTION: Final = {
     "model": "hosted_vllm/jev-fake",

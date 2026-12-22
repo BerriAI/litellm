@@ -41,6 +41,7 @@ use super::agentic::HookedRequest;
 use super::plan::MessagesPlan;
 use super::safeguards::SafeguardsHost;
 use super::transport::{HostedTransport, python_failure};
+use crate::routes::model_catalog::MODEL_CAPABILITIES_MODULE;
 use crate::{
     errors::{RequestMarker, raises_bad_request, route_failure},
     marshal::{
@@ -195,7 +196,6 @@ const MESSAGES_CREDENTIAL_FAILURE: &str = "messages_credential_failure";
 const REPLAYED_CREDENTIAL_FAILURE: &str = "replay";
 /// No usable credentials, which the host raises as botocore's `NoCredentialsError` unless an STS call failed.
 const UNAVAILABLE_CREDENTIALS: &str = "unavailable";
-pub(super) const MODEL_CAPABILITIES_MODULE: &str = "litellm.rust_bridge.host.model_capabilities";
 
 fn merge_headers(
     forwarded: Option<Map<String, Value>>,

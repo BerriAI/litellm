@@ -1,0 +1,206 @@
+use std::convert::Infallible;
+
+use litellm_auth::VertexParams;
+use litellm_core_utils::decline::Decline;
+use litellm_host_python::{InvokeError, PythonBinding, PythonHostCalls, PythonOwned, json_from_py};
+use litellm_inference_decisions::{
+    Error, resolve,
+    route::Decisions,
+    types::{
+        CallerFormat, CatalogFacts, DecisionsReply, DecisionsRequest, DecisionsResponseBody,
+        DeploymentCapabilities,
+    },
+};
+use litellm_llms_types::formats::decisions::{OpenAIDecisionResponse, SystemOneResponse};
+use litellm_secret_value::SecretValue;
+use pyo3::{
+    exceptions::PyException,
+    gc::{PyTraverseError, PyVisit},
+    prelude::*,
+    types::PyDict,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use super::{HOST_MODULE, body};
+use crate::{
+    errors::{RequestMarker, route_failure},
+    marshal::{optional_timeout, public_json_response},
+    routes::{RequestView, model_catalog::live_catalog},
+};
+
+/// The call as the Python host module's `native_call` settles it
+#[derive(Deserialize)]
+struct NativeRequest {
+    format: CallerFormat,
+    body: Value,
+    model: String,
+    custom_llm_provider: Option<String>,
+    api_base: Option<String>,
+    api_key: Option<String>,
+    extra_headers: Vec<(String, String)>,
+    timeout_seconds: Option<f64>,
+    caller_drop_params: bool,
+    drop_params: bool,
+    model_info: Map<String, Value>,
+    vertex: VertexParams,
+}
+
+/// The reply as the Python host module's `response` reads it
+#[derive(Serialize)]
+struct NativeReply<'a> {
+    systemone: Option<&'a SystemOneResponse>,
+    openai: Option<&'a OpenAIDecisionResponse>,
+    custom_llm_provider: &'a str,
+    model: &'a str,
+    response_model: Option<&'a str>,
+    provider_cost: Option<f64>,
+}
+
+pub(super) struct DecisionsPythonHost {
+    view: RequestView,
+    format: CallerFormat,
+}
+
+impl DecisionsPythonHost {
+    pub fn new(view: RequestView, format: CallerFormat) -> Self {
+        Self { view, format }
+    }
+
+    fn request(
+        &mut self,
+        py: Python<'_>,
+        arguments: &Bound<'_, PyDict>,
+    ) -> Result<DecisionsRequest, InvokeError<Error>> {
+        self.view
+            .resolve(py, arguments)
+            .map_err(InvokeError::Python)?;
+        let settled = py
+            .import(HOST_MODULE)
+            .and_then(|module| module.getattr("native_call"))
+            .and_then(|call| {
+                call.call1((
+                    self.format == CallerFormat::SystemOne,
+                    self.view.request(py)?,
+                ))
+            })
+            .map_err(InvokeError::Python)?;
+        let unreadable = || declined("decisions request python reads");
+        let settled: NativeRequest = json_from_py(&settled)
+            .ok()
+            .and_then(|settled| serde_json::from_value(settled).ok())
+            .ok_or_else(unreadable)?;
+        let body = body::read(
+            settled.format,
+            settled.body,
+            &settled.model,
+            settled.custom_llm_provider.as_deref(),
+        )
+        .ok_or_else(unreadable)?;
+        let (provider, upstream_model) =
+            resolve(&settled.model, settled.custom_llm_provider.as_deref())
+                .ok_or_else(|| declined("decisions provider not ported"))?;
+        let catalog = live_catalog(py).map_err(InvokeError::Python)?;
+        Ok(DecisionsRequest {
+            body,
+            catalog: CatalogFacts::read(&catalog, upstream_model, Some(provider)),
+            model: settled.model,
+            custom_llm_provider: settled.custom_llm_provider,
+            api_base: settled.api_base,
+            api_key: settled.api_key.map(SecretValue::new),
+            extra_headers: settled.extra_headers,
+            provider_specific_header: None,
+            timeout: optional_timeout(settled.timeout_seconds),
+            caller_drop_params: settled.caller_drop_params,
+            drop_params: settled.drop_params,
+            deployment: DeploymentCapabilities::read(&settled.model_info),
+            vertex: settled.vertex,
+            pricing: None,
+        })
+    }
+
+    fn map_failure(&self, py: Python<'_>, error: PyErr) -> PyResult<PyErr> {
+        if !error.is_instance_of::<PyException>(py) {
+            return Ok(error);
+        }
+        py.import(HOST_MODULE)?
+            .getattr("map_failure")?
+            .call1((error.value(py), self.view.request(py)?))
+            .map(PyErr::from_value)
+    }
+}
+
+fn declined(reason: &'static str) -> InvokeError<Error> {
+    InvokeError::Rust(Error::Declined(Decline::new(reason)))
+}
+
+impl PythonBinding for DecisionsPythonHost {
+    type Protocol = Decisions;
+    type Failure = PyErr;
+    type Decoded = DecisionsRequest;
+
+    fn decode_request(
+        &mut self,
+        py: Python<'_>,
+        arguments: &Bound<'_, PyDict>,
+    ) -> Result<DecisionsRequest, InvokeError<Error>> {
+        self.request(py, arguments)
+    }
+
+    fn encode_response(&mut self, py: Python<'_>, reply: DecisionsReply) -> PyResult<Py<PyAny>> {
+        let (systemone, openai) = match &reply.body {
+            DecisionsResponseBody::SystemOne(body) => (Some(body), None),
+            DecisionsResponseBody::OpenAi(body) => (None, Some(body)),
+        };
+        public_json_response(
+            py,
+            HOST_MODULE,
+            &NativeReply {
+                systemone,
+                openai,
+                custom_llm_provider: reply.custom_llm_provider,
+                model: &reply.model,
+                response_model: reply.response_model.as_deref(),
+                provider_cost: reply.provider_cost,
+            },
+        )
+    }
+
+    fn encode_stream_head(&mut self, _: Python<'_>, head: Infallible) -> PyResult<Py<PyAny>> {
+        match head {}
+    }
+
+    fn encode_chunk(&mut self, _: Python<'_>, chunk: Infallible) -> PyResult<Py<PyAny>> {
+        match chunk {}
+    }
+
+    fn map_error(&self, py: Python<'_>, error: Error) -> PyResult<PyErr> {
+        route_failure(py, error, RequestMarker::Decisions, |rust| {
+            self.map_failure(py, rust)
+        })
+    }
+
+    fn host_error(error: &PyErr) -> Error {
+        crate::routes::inference::host_call_error(error)
+    }
+}
+
+impl PythonHostCalls<Decisions> for DecisionsPythonHost {
+    fn handle_host_call(
+        &mut self,
+        _: Python<'_>,
+        op: Infallible,
+    ) -> Result<(), InvokeError<Error>> {
+        match op {}
+    }
+}
+
+impl PythonOwned for DecisionsPythonHost {
+    fn close(&mut self, _: Python<'_>) {
+        self.view.close();
+    }
+
+    fn traverse(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+        self.view.traverse(visit)
+    }
+}

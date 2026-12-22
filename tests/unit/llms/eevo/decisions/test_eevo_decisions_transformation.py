@@ -13,6 +13,8 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.eevo.decisions.transformation import EevoDecisionsConfig
 from litellm.types.decisions import DecisionsResponse
 
+pytestmark = pytest.mark.usefixtures("python_decisions")
+
 _EEVO_URL: Final = "https://eevo.io/api/v1/systemone"
 _EU_EEVO_URL: Final = "https://eu.eevo.io/api/v1/systemone"
 _STATE: Final = "A customer was charged twice for one order and asks for the duplicate back."
@@ -585,7 +587,10 @@ async def test_a_box_question_eevo_finds_nothing_for_answers_a_null_box_on_both_
 @pytest.mark.asyncio
 async def test_a_box_eevo_finds_without_a_confidence_is_rejected(respx_mock: respx.MockRouter) -> None:
     respx_mock.post(_EEVO_URL).respond(
-        json={"answers": {"label": {"type": "box", "found": 0.9, "box": dict(_LABEL_BOX)}}, "usage": {"input_tokens": 9}}
+        json={
+            "answers": {"label": {"type": "box", "found": 0.9, "box": dict(_LABEL_BOX)}},
+            "usage": {"input_tokens": 9},
+        }
     )
 
     with pytest.raises(litellm.InternalServerError, match="needs a confidence"):
