@@ -105,8 +105,7 @@ def test_user_list_pages_tied_sort_values_by_user_id(
         for index in (4, 2, 5, 1, 3, 0)
     )
     write_rows(
-        "UPDATE \"LiteLLM_UserTable\" SET created_at = timestamp '2030-01-01', user_email = NULL "
-        "WHERE user_id LIKE %s",
+        "UPDATE \"LiteLLM_UserTable\" SET created_at = timestamp '2030-01-01', user_email = NULL WHERE user_id LIKE %s",
         (f"{prefix}-%",),
     )
     pages: Final = tuple(
@@ -148,8 +147,10 @@ def test_user_filter_and_scim_pages_order_tied_creation_times_by_user_id(gateway
         page.text for page in filter_pages + scim_pages
     ]
     listed: Final = {
-        "/user/filter/ui": tuple(user["user_id"] for page in filter_pages for user in page.json()),
-        "/scim/v2/Users": tuple(user["id"] for page in scim_pages for user in page.json()["Resources"]),
+        "/user/filter/ui": tuple(user["user_id"] for user in chain.from_iterable(page.json() for page in filter_pages)),
+        "/scim/v2/Users": tuple(
+            user["id"] for user in chain.from_iterable(page.json()["Resources"] for page in scim_pages)
+        ),
     }
     assert listed == {"/user/filter/ui": tuple(sorted(ids)), "/scim/v2/Users": tuple(sorted(ids))}
 
@@ -170,7 +171,8 @@ def test_scim_group_pages_order_tied_creation_times_by_team_id(gateway: Gateway,
         for start in (1, 3, 5)
     )
     assert all(page.status_code == 200 for page in pages), [page.text for page in pages]
-    assert tuple(group["id"] for page in pages for group in page.json()["Resources"]) == tuple(sorted(ids))
+    groups: Final = chain.from_iterable(page.json()["Resources"] for page in pages)
+    assert tuple(group["id"] for group in groups) == tuple(sorted(ids))
 
 
 @pytest.mark.parametrize("field", ("status", "key_count"))
