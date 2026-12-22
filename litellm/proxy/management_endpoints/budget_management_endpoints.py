@@ -15,10 +15,12 @@ All /budget management endpoints
 import math
 from collections.abc import Mapping
 from datetime import datetime, timezone
+from itertools import chain
 from typing import (
     TYPE_CHECKING,
     Annotated,
     Final,
+    Literal,
     Protocol,
     cast,  # noqa: TID251  # generated Prisma transactions need a structural protocol boundary
 )
@@ -41,12 +43,18 @@ from litellm.proxy.auth.customer_hierarchy_auth import (
     forget_customer_organization_aliases,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
+from litellm.proxy.common_utils.cache_invalidation_pubsub import (
+    broadcast_evictions,
+    evict_and_broadcast,
+    evict_local,
+    evict_shared,
+)
 from litellm.proxy.common_utils.timezone_utils import (
     get_budget_reset_settings,
     get_budget_reset_time,
     keeps_budget_reset,
 )
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # legacy module exports
     ROLLOVER_BUDGET_FIELDS,
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -91,6 +99,48 @@ class _UnlinkedTeam(BaseModel, frozen=True):
 
 
 _UNLINKED_TEAM_ROWS: Final = TypeAdapter(tuple[_UnlinkedTeam, ...])
+_OBJECTS_ON_BUDGET: Final = """SELECT 'key' AS kind, token AS id, NULL AS team_id FROM "LiteLLM_VerificationToken" WHERE budget_id = $1
+UNION ALL SELECT 'end_user', user_id, NULL FROM "LiteLLM_EndUserTable" WHERE budget_id = $1
+UNION ALL SELECT 'org', organization_id, NULL FROM "LiteLLM_OrganizationTable" WHERE budget_id = $1
+UNION ALL SELECT 'project', project_id, NULL FROM "LiteLLM_ProjectTable" WHERE budget_id = $1
+UNION ALL SELECT 'tag', tag_name, NULL FROM "LiteLLM_TagTable" WHERE budget_id = $1
+UNION ALL SELECT 'model_access_group', access_group_name, NULL FROM "LiteLLM_ModelAccessGroupBudgetTable" WHERE budget_id = $1
+UNION ALL SELECT 'team_membership', user_id, team_id FROM "LiteLLM_TeamMembership" WHERE budget_id = $1"""
+
+
+class _ObjectOnBudget(BaseModel, frozen=True):
+    kind: Literal["key", "end_user", "org", "project", "tag", "model_access_group"]
+    id: str
+
+    def cache_keys(self) -> tuple[str, ...]:
+        match self.kind:
+            case "key":
+                return (AuthObject.virtual_key(self.id).key,)
+            case "end_user":
+                return (AuthObject.end_user(self.id).key,)
+            case "org":
+                return (AuthObject.org(self.id).key, AuthObject.org_with_budget(self.id).key)
+            case "project":
+                return (AuthObject.project(self.id).key,)
+            case "tag":
+                return (AuthObject.tag(self.id).key,)
+            case "model_access_group":
+                return (AuthObject.model_access_group(self.id).key,)
+
+
+class _MembershipOnBudget(BaseModel, frozen=True):
+    kind: Literal["team_membership"]
+    id: str
+    team_id: str
+
+    def cache_keys(self) -> tuple[str, ...]:
+        return (
+            AuthObject.team_membership(team_id=self.team_id, user_id=self.id).key,
+            AuthObject.team_membership_reservation(user_id=self.id, team_id=self.team_id).key,
+        )
+
+
+_OBJECTS_ON_BUDGET_ROWS: Final = TypeAdapter(tuple[_ObjectOnBudget | _MembershipOnBudget, ...])
 _MODEL_LIMIT_COLUMNS: Final = frozenset({"model_tpm_limit", "model_rpm_limit"})
 
 
@@ -125,6 +175,31 @@ def _validate_member_rollover(budget: TeamMemberBudgetWrite) -> None:
             status_code=400,
             detail="Member rollover requires a reset period and a positive member budget below the rollover cap.",
         )
+
+
+async def _evict_objects_on_budget(
+    prisma_client: PrismaClient, budget_id: str, user_api_key_cache: UserApiKeyCache
+) -> None:
+    """Auth serves these objects with the budget's limits joined in, so each keeps the old limits until it is evicted."""
+    try:
+        rows: Final = _OBJECTS_ON_BUDGET_ROWS.validate_python(
+            await prisma_client.writer_db.query_raw(_OBJECTS_ON_BUDGET, budget_id)
+        )
+    except Exception:  # noqa: BLE001  # the budget is already saved, so a failed lookup must not fail the request
+        verbose_proxy_logger.warning(
+            "Could not list what uses the updated budget; its old limits may apply until the cache expires",
+            exc_info=True,
+        )
+        return
+    cache_keys: Final = (
+        AuthObject.default_end_user_budget(budget_id).key,
+        *chain.from_iterable(row.cache_keys() for row in rows),
+    )
+    evict_local(cache_keys, user_api_key_cache)
+    for offset in range(0, len(cache_keys), IN_LIST_CHUNK_SIZE):
+        chunk = cache_keys[offset : offset + IN_LIST_CHUNK_SIZE]
+        await evict_shared(chunk, user_api_key_cache)
+        await broadcast_evictions(chunk)
 
 
 async def _write_budget_update(
@@ -395,6 +470,7 @@ async def update_budget(
         budget_obj.budget_limits if isinstance(budget_obj, BudgetWriteRequest) else None,
     )
     await evict_and_broadcast((AuthObject.customer_app_budget(budget_obj.budget_id).key,), user_api_key_cache)
+    await _evict_objects_on_budget(prisma_client, budget_obj.budget_id, user_api_key_cache)
     members: Final = await CustomerMemberRepository(prisma_client).table.find_many(
         where={
             "OR": (

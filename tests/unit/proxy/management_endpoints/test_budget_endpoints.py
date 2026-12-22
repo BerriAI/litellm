@@ -431,6 +431,60 @@ async def test_update_budget_evicts_team_member_default_budget_cache(client_and_
         await cache.async_delete_cache(key=cache_key.key)
 
 
+_ON_BUDGET: Final = (
+    ({"kind": "key", "id": "hashed", "team_id": None}, (AuthObject.virtual_key("hashed"),)),
+    ({"kind": "end_user", "id": "cust", "team_id": None}, (AuthObject.end_user("cust"),)),
+    ({"kind": "org", "id": "org-1", "team_id": None}, (AuthObject.org("org-1"), AuthObject.org_with_budget("org-1"))),
+    ({"kind": "project", "id": "proj", "team_id": None}, (AuthObject.project("proj"),)),
+    ({"kind": "tag", "id": "tag-1", "team_id": None}, (AuthObject.tag("tag-1"),)),
+    ({"kind": "model_access_group", "id": "group", "team_id": None}, (AuthObject.model_access_group("group"),)),
+    (
+        {"kind": "team_membership", "id": "user-1", "team_id": "team-1"},
+        (
+            AuthObject.team_membership(team_id="team-1", user_id="user-1"),
+            AuthObject.team_membership_reservation(user_id="user-1", team_id="team-1"),
+        ),
+    ),
+)
+
+
+def test_update_budget_evicts_everything_on_the_budget_here_and_on_other_workers(
+    client_and_mocks: tuple[TestClient, MagicMock, MagicMock], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lowered shared tier kept admitting traffic for about 50 s, while /key/update applied at once."""
+    client, mock_prisma, _ = client_and_mocks
+    evicted: Final = (
+        AuthObject.default_end_user_budget("tier"),
+        *(cached for _, objects in _ON_BUDGET for cached in objects),
+    )
+    unrelated: Final = AuthObject.virtual_key("other")
+    cache: Final = UserApiKeyCache()
+    for cached in (*evicted, unrelated):
+        cache.set_cache(cached, {"max_budget": 50.0}, local_only=True)
+    monkeypatch.setattr(ps, "user_api_key_cache", cache)
+    mock_prisma.db.query_raw = AsyncMock(return_value=[row for row, _ in _ON_BUDGET])
+    channel: Final = MagicMock(broadcast_evictions=AsyncMock())
+    monkeypatch.setattr(ps.proxy_config, "cache_invalidation", channel)
+
+    response: Final = client.post("/budget/update", json={"budget_id": "tier", "max_budget": 1.0})
+
+    assert response.status_code == 200, response.text
+    assert [cached.key for cached in evicted if cache.get_cache(cached, local_only=True) is not None] == []
+    assert cache.get_cache(unrelated, local_only=True) == {"max_budget": 50.0}
+    assert set(channel.broadcast_evictions.await_args.args[0]) == {cached.key for cached in evicted}
+
+
+def test_update_budget_succeeds_when_its_users_cannot_be_listed(
+    client_and_mocks: tuple[TestClient, MagicMock, MagicMock],
+) -> None:
+    client, mock_prisma, _ = client_and_mocks
+    mock_prisma.db.query_raw = AsyncMock(side_effect=RuntimeError("database went away"))
+
+    response: Final = client.post("/budget/update", json={"budget_id": "tier", "max_budget": 1.0})
+
+    assert response.status_code == 200, response.text
+
+
 @pytest.mark.asyncio
 async def test_new_and_update_budget_persist_tpd_limit(client_and_mocks):
     client, _, mock_table = client_and_mocks
