@@ -33,9 +33,11 @@ jobs:
         module: [aws, gcp]
         terraform: ["1.13.3"]
         include:
-          # Oldest release the aws module's required_version allows.
           - module: aws
             terraform: "1.9.0"
+          - module: gcp
+            terraform: "1.11.4"
+            test_args: -filter=tests/deps_only.tftest.hcl
     defaults:
       run:
         working-directory: litellm/deploy/terraform/litellm/${{ matrix.module }}
@@ -60,5 +62,7 @@ jobs:
 
       # Plan-only, mock_provider-backed: no cloud credentials, no API calls.
       - name: test
-        run: terraform test
+        env:
+          TEST_ARGS: ${{ matrix.test_args }}
+        run: terraform test $TEST_ARGS
 
