@@ -13,6 +13,7 @@ mod error;
 mod group_usage;
 mod headers;
 mod hooks;
+pub mod latest_alias;
 pub mod messages;
 mod model_restamp;
 mod observed_stream;
