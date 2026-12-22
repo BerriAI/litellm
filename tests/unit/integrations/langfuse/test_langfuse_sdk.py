@@ -1533,6 +1533,58 @@ def test_exporter_names_the_server_floor_when_the_otlp_route_is_missing(monkeypa
     assert "HTTP 404" in caplog.text and "3.63.0" in caplog.text
 
 
+@pytest.mark.parametrize(
+    "public_key,secret_key,missing",
+    [
+        (None, None, "public key, secret key"),
+        (None, "example-secret", "public key"),
+        ("example-public", None, "secret key"),
+        ("example-public", "", "secret key"),
+    ],
+    ids=["no-keys", "secret-only", "public-only", "empty-secret"],
+)
+def test_channel_missing_a_credential_fails_each_flush_without_any_request(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    public_key: str | None,
+    secret_key: str | None,
+    missing: str,
+) -> None:
+    """A missing key used to reach the exporter as the string ``None``, so every batch was posted and refused."""
+    requests: Final[list[httpx.Request]] = []
+    handler: Final = HTTPHandler(client=_recording_transport(requests))
+    monkeypatch.setattr("litellm.integrations.langfuse.langfuse_sdk.get_httpx_client", lambda: handler)
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        tracing: Final = _acquire(public_key=public_key, secret_key=secret_key, mock_mode=False)
+        try:
+            flushed: Final = tuple(
+                (tracing.tracer.start_span(name, attributes={A.OBSERVATION_INPUT: IMAGE_URI}).end(), tracing.flush())[1]
+                for name in ("first", "second")
+            )
+        finally:
+            release_langfuse_tracing(tracing, grace_seconds=0.0)
+
+    assert flushed == (False, False)
+    assert requests == []
+    assert caplog.text.count(f"(missing: {missing})") == 1
+
+
+def test_channel_with_both_credentials_still_posts_each_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    requests: Final[list[httpx.Request]] = []
+    handler: Final = HTTPHandler(client=_recording_transport(requests, status=200))
+    monkeypatch.setattr("litellm.integrations.langfuse.langfuse_sdk.get_httpx_client", lambda: handler)
+
+    tracing: Final = _acquire(public_key="example-public", secret_key="example-secret", mock_mode=False)
+    try:
+        tracing.tracer.start_span("only").end()
+        assert tracing.flush() is True
+    finally:
+        release_langfuse_tracing(tracing, grace_seconds=0.0)
+
+    assert [request.url.path for request in requests] == ["/api/public/otel/v1/traces"]
+
+
 def _finished_span_named(name: object):
     provider = TracerProvider()
     span = provider.get_tracer("t").start_span("placeholder")
