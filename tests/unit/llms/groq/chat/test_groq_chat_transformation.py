@@ -321,6 +321,56 @@ class TestGroqStructuredOutputs:
         assert result["tool_choice"]["function"]["name"] == "json_tool_call"
         assert result.get("json_mode") is True
 
+    @pytest.mark.parametrize("stream", (False, True))
+    def test_structured_output_workaround_answer_ends_with_stop(self, stream: bool):
+        def answer(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-1",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "llama-3.3-70b-versatile",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_1",
+                                        "type": "function",
+                                        "function": {"name": "json_tool_call", "arguments": '{"name": "Ada"}'},
+                                    }
+                                ],
+                            },
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                },
+            )
+
+        reply: Final = litellm.completion(
+            model="groq/llama-3.3-70b-versatile",
+            messages=[{"role": "user", "content": "name?"}],
+            response_format={
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "person",
+                    "schema": {"type": "object", "properties": {"name": {"type": "string"}}},
+                },
+            },
+            api_key="test",
+            stream=stream,
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(answer))),
+        )
+        choice: Final = (litellm.stream_chunk_builder(list(reply)) if stream else reply).choices[0]
+
+        assert choice.message.content == '{"name": "Ada"}'
+        assert not choice.message.tool_calls
+        assert choice.finish_reason == "stop"
+
     def test_structured_output_passes_through_for_native_models(self):
         """
         Test that structured outputs pass through directly for models that

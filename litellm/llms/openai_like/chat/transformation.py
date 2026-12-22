@@ -86,10 +86,11 @@ class OpenAILikeChatConfig(OpenAIGPTConfig):
 
     @staticmethod
     def _json_mode_convert_choice(choice: object, json_mode: bool) -> object:
-        message: Final = OpenAILikeChatConfig._json_mode_convert_tool_response_to_message(
-            require_get(choice).get("message"), json_mode
-        )
-        return {**unpackable_mapping(choice), "message": message}
+        tool_call_message: Final = require_get(choice).get("message")
+        message: Final = OpenAILikeChatConfig._json_mode_convert_tool_response_to_message(tool_call_message, json_mode)
+        if message is tool_call_message or require_get(choice).get("finish_reason") != "tool_calls":
+            return {**unpackable_mapping(choice), "message": message}
+        return {**unpackable_mapping(choice), "message": message, "finish_reason": "stop"}
 
     @staticmethod
     def _json_mode_convert_choices(response_json: object, json_mode: bool) -> object:
