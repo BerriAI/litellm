@@ -128,8 +128,6 @@ class _ModelTableClient(Protocol):
 
     async def find_unique(self, *, where: Mapping[str, object]) -> _DeploymentRow | None: ...
 
-    async def update(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> object: ...
-
 
 class _ModelTableBatchActions(Protocol):
     def update(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> None: ...
@@ -446,7 +444,6 @@ async def _tag_deployment_with_access_group(
     model_id: str,
     model_info: object,
     access_group: str,
-    prisma_client: PrismaClient,
 ) -> tuple[str, Mapping[str, object]] | None:
     """Write `access_group` into one deployment's model_info; returns the
     (model_id, updated model_info) pair when a write happened, None when the
@@ -456,10 +453,7 @@ async def _tag_deployment_with_access_group(
     )
     if updated_model_info is None:
         return None
-    await _model_table(prisma_client).update(
-        where={"model_id": model_id},
-        data={"model_info": json.dumps(updated_model_info)},
-    )
+    await ProxyModelRepository().set_model_info(model_id, updated_model_info)
     verbose_proxy_logger.debug("Updated deployment %s with access group: %s", model_id, access_group)
     return (model_id, updated_model_info)
 
@@ -613,7 +607,6 @@ async def _strip_access_group_from_deployment(
     model_id: str,
     model_info: object,
     access_group: str,
-    prisma_client: PrismaClient,
 ) -> tuple[str, Mapping[str, object]] | None:
     """Remove `access_group` from one deployment's model_info; returns the
     (model_id, updated model_info) pair when a write happened, None when the
@@ -623,10 +616,7 @@ async def _strip_access_group_from_deployment(
     )
     if updated_model_info is None:
         return None
-    await _model_table(prisma_client).update(
-        where={"model_id": model_id},
-        data={"model_info": json.dumps(updated_model_info)},
-    )
+    await ProxyModelRepository().set_model_info(model_id, updated_model_info)
     return (model_id, updated_model_info)
 
 
@@ -665,7 +655,6 @@ async def update_deployments_with_access_group(
             model_id=deployment.model_id,
             model_info=deployment.model_info,
             access_group=access_group,
-            prisma_client=prisma_client,
         )
         for deployment in deployments
     ]
@@ -691,7 +680,6 @@ async def update_specific_deployments_with_access_group(
             model_id=model_id,
             model_info=(await _find_deployment_or_400(model_id=model_id, prisma_client=prisma_client)),
             access_group=access_group,
-            prisma_client=prisma_client,
         )
         for model_id in model_ids
     ]
@@ -1263,7 +1251,6 @@ async def delete_access_group(
                 model_id=deployment.model_id,
                 model_info=deployment.model_info,
                 access_group=access_group,
-                prisma_client=prisma_client,
             )
             for deployment in all_deployments
         ]

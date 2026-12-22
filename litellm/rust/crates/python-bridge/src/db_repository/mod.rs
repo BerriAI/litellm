@@ -60,6 +60,13 @@ fn json_list<T: serde::Serialize>(values: &[T]) -> pyo3::PyResult<Vec<String>> {
     values.iter().map(litellm_host_python::json_dumps).collect()
 }
 
+/// `text` as the JSON a column stores, passed through unparsed.
+fn json_document(column: &str, text: String) -> pyo3::PyResult<Box<serde_json::value::RawValue>> {
+    serde_json::value::RawValue::from_string(text).map_err(|error| {
+        pyo3::exceptions::PyValueError::new_err(format!("{column} is not JSON: {error}"))
+    })
+}
+
 fn side(use_writer: bool) -> litellm_repositories::Side {
     if use_writer {
         litellm_repositories::Side::Writer
