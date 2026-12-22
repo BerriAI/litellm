@@ -27,6 +27,8 @@ pub enum LlmProviders {
     Coralbricks,
     #[strum(serialize = "cortecs")]
     Cortecs,
+    #[strum(serialize = "custom_openai")]
+    CustomOpenai,
     #[strum(serialize = "cysuo")]
     Cysuo,
     #[strum(serialize = "dashscope")]
@@ -35,10 +37,14 @@ pub enum LlmProviders {
     Deepseek,
     #[strum(serialize = "edenai")]
     Edenai,
+    #[strum(serialize = "hosted_vllm")]
+    HostedVllm,
     #[strum(serialize = "hostinger_router")]
     HostingerRouter,
     #[strum(serialize = "inferenceapis")]
     Inferenceapis,
+    #[strum(serialize = "litellm_proxy")]
+    LitellmProxy,
     #[strum(serialize = "meta")]
     Meta,
     #[strum(serialize = "minimax")]
