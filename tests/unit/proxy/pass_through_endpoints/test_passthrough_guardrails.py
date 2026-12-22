@@ -207,7 +207,9 @@ class TestJsonPathExtractorEvaluate:
             ),
         ],
     )
-    def test_nested_wildcards_collect_every_match(self, data, expr, expected):
+    def test_nested_wildcards_collect_every_match(
+        self, data: dict[str, object], expr: str, expected: list[str] | None
+    ) -> None:
         assert JsonPathExtractor.evaluate(data, expr) == expected
 
     def test_missing_key_returns_none(self):
