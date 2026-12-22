@@ -22,8 +22,11 @@ tries again. Verified against opencode 1.14.41, 1.15.5, 1.15.6 and 1.19.3.
 OpenCode 2 has no --pure and runs a repo's .opencode/plugin/*.js at startup, so OpenCode2HarnessConfig
 turns project config off instead. That also stops opencode reading the repo's AGENTS.md, so the one in
 the sandbox folder is passed as an instructions file. Export and import moved under `opencode session`
-with a new JSON shape. It also lets tools leave the sandbox folder by default, so read-only and edit
-deny that. Verified against opencode 2.4.3 and 2.6.7.
+with a new JSON shape. It lets tools leave the sandbox folder by default and adds tools that start sessions
+in other folders, so read-only and edit allow a fixed list of tools instead. OpenCode names a file inside
+the sandbox folder by its relative path, so the deny on absolute paths only stops edits outside it.
+Verified against opencode 2.1.0, 2.2.0, 2.3.0, 2.4.3 and 2.6.7. 2.0.x is refused, because it sends a
+`store` parameter that LiteLLM rejects for providers without one.
 """
 
 from __future__ import annotations
@@ -40,7 +43,7 @@ from typing import TYPE_CHECKING, ClassVar, Final
 
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
 
-from litellm.harness.errors import CapabilityUnsupported, HarnessError, OptionsMismatch
+from litellm.harness.errors import CapabilityUnsupported, HarnessError, HarnessInstallFailed, OptionsMismatch
 from litellm.harness.options import OpenCodeOptions
 from litellm.harness.types import (
     Capabilities,
@@ -77,7 +80,8 @@ if TYPE_CHECKING:
     from litellm.harness.context import SessionContext
 
 OPENCODE_BINARY: Final = "opencode"
-OPENCODE_MAJOR_VERSION: Final = re.compile(r"\bv?(\d+)\.\d+\.\d+")
+OPENCODE_VERSION: Final = re.compile(r"\bv?(\d+)\.(\d+)\.\d+")
+OPENCODE_2_MIN_VERSION: Final = (2, 1)
 OPENCODE_PROVIDER_ID: Final = "litellm"
 OPENCODE_PROVIDER_NPM: Final = "@ai-sdk/openai-compatible"
 # A fixed title skips opencode's extra title-generation model call on the first turn.
@@ -145,6 +149,16 @@ PERMISSION_RULES: Final[Mapping[str, Mapping[str, str]]] = MappingProxyType(
     }
 )
 
+# The mode rules above go on top of these. `opencode run` rejects opencode's own ask for .env files, so they
+# are denied here too.
+OPENCODE_2_RESTRICTED_RULES: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "*": "deny",
+        "read": {"*": "allow", "*.env": "deny", "*.env.*": "deny", "*.env.example": "allow"},
+        **dict.fromkeys(("glob", "grep", "skill", "subagent", "todowrite", "websearch", "execute"), "allow"),
+    }
+)
+
 # opencode gates write, edit and apply_patch with the single `edit` permission.
 NORMALIZED_TO_NATIVE: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
     {
@@ -168,6 +182,8 @@ NATIVE_TO_NORMALIZED: Final[Mapping[str, str]] = MappingProxyType(
         "patch": "edit",
         "apply_patch": "edit",
         "bash": "bash",
+        "shell": "bash",
+        "subagent": "task",
         "glob": "glob",
         "grep": "grep",
         "list": "ls",
@@ -182,6 +198,7 @@ OPENCODE_BUILTIN_TOOLS: Final = frozenset(
         "task",
         "todowrite",
         "todoread",
+        "execute",
         "skill",
         "invalid",
         "question",
@@ -366,10 +383,9 @@ def _tool_events(part: Mapping[str, object]) -> Sequence[Event]:
 def _error_message(error: object) -> str:
     if not isinstance(error, dict):
         return str(error or "opencode reported an error")
-    data = error.get("data")
-    if isinstance(data, dict) and data.get("message"):
-        return str(data["message"])
-    return str(error.get("name") or "opencode reported an error")
+    fields: Final = _as_dict(error)
+    message: Final = _as_dict(fields.get("data")).get("message") or fields.get("message") or fields.get("name")
+    return str(message or "opencode reported an error")
 
 
 def validate_user_config(config: Mapping[str, object]) -> None:
@@ -408,6 +424,13 @@ def permission_rules(permissions: PermissionMode, disable_tools: Sequence[str]) 
     return dict(rules)  # mutable-ok: opencode config JSON
 
 
+def mcp_server_names(config: Mapping[str, object]) -> Iterator[str]:
+    """Configured MCP servers, as opencode 2 spells them in tool names."""
+    servers: Final = _as_dict(config.get("mcp"))
+    for name in itertools.chain(servers, _as_dict(servers.get("servers"))):
+        yield re.sub(r"[^a-zA-Z0-9_-]", "_", str(name))
+
+
 def takes_images(model: str, through_gateway: bool) -> bool:
     """Whether opencode is told the model takes images. It swaps every image for a note that the model cannot read
     it otherwise, so only a model LiteLLM's model map lists without vision is left that way. The map is read without
@@ -422,12 +445,10 @@ def build_opencode_config(
     images: bool,
     base_url: str,
     token_path: str,
-    permissions: PermissionMode,
-    disable_tools: Sequence[str] = (),
+    permission: Mapping[str, object],
     user_config: Mapping[str, object] | None = None,
     instructions_paths: Sequence[str] = (),
     skills_path: str | None = None,
-    external_directory: Mapping[str, str] = MappingProxyType({}),
 ) -> Mapping[str, object]:
     """The full opencode config: user config underneath, LiteLLM-managed keys on top."""
     user: Final = user_config or MappingProxyType({})
@@ -459,10 +480,7 @@ def build_opencode_config(
         "enabled_providers": [OPENCODE_PROVIDER_ID],  # mutable-ok: opencode config JSON
         "model": qualified,
         "small_model": qualified,
-        "permission": {
-            **permission_rules(permissions, disable_tools),
-            **({"external_directory": dict(external_directory)} if external_directory else {}),
-        },
+        "permission": permission,
         "autoupdate": False,
         "share": "disabled",
     }
@@ -497,8 +515,12 @@ class OpenCodeHarnessConfig(BaseCLIHarnessConfig[OpenCodeOptions, OpenCodeStream
         return HarnessVersionRequest(argv=(OPENCODE_BINARY, "--version"), env=self.get_options(ctx).env)
 
     def for_version(self, version_output: str) -> BaseCLIHarnessConfig[OpenCodeOptions, OpenCodeStreamState]:
-        version: Final = OPENCODE_MAJOR_VERSION.search(version_output)
-        return OpenCode2HarnessConfig() if version is not None and int(version[1]) >= 2 else OpenCodeHarnessConfig()
+        found: Final = OPENCODE_VERSION.search(version_output)
+        if found is None or int(found[1]) < 2:
+            return OpenCodeHarnessConfig()
+        if (int(found[1]), int(found[2])) < OPENCODE_2_MIN_VERSION:
+            raise HarnessInstallFailed(f"opencode {found[0]} is not supported. Upgrade to opencode 2.1.0 or later")
+        return OpenCode2HarnessConfig()
 
     def get_install_hint(self) -> str:
         return "npm install -g opencode-ai (or brew install sst/tap/opencode)"
@@ -507,9 +529,8 @@ class OpenCodeHarnessConfig(BaseCLIHarnessConfig[OpenCodeOptions, OpenCodeStream
         """Repo instructions files opencode has to be told about because it does not find them itself."""
         return ()
 
-    def get_external_directory_rules(self, ctx: SessionContext, private_dir: str) -> Mapping[str, str]:
-        """Rules for paths outside the sandbox folder, or none when opencode's own defaults already block them."""
-        return MappingProxyType({})
+    def get_permission_rules(self, ctx: SessionContext, private_dir: str) -> Mapping[str, object]:
+        return permission_rules(ctx.permissions, ctx.disable_tools)
 
     def validate_environment(self, ctx: SessionContext) -> None:
         options: OpenCodeOptions = self.get_options(ctx)
@@ -534,15 +555,13 @@ class OpenCodeHarnessConfig(BaseCLIHarnessConfig[OpenCodeOptions, OpenCodeStream
             images=takes_images(model, through_gateway=ctx.gateway is not None),
             base_url=ctx.sandbox.host_url(ctx.endpoint.port).rstrip("/") + "/v1",
             token_path=f"{private_dir}/{TOKEN_FILENAME}",
-            permissions=ctx.permissions,
-            disable_tools=ctx.disable_tools,
+            permission=self.get_permission_rules(ctx, private_dir),
             user_config=options.config,
             instructions_paths=(
                 *self.get_project_instructions_paths(ctx.sandbox.workdir),
                 *((f"{private_dir}/{INSTRUCTIONS_FILENAME}",) if instructions is not None else ()),
             ),
             skills_path=f"{private_dir}/skills" if ctx.skills else None,
-            external_directory=self.get_external_directory_rules(ctx, private_dir),
         )
         xdg: Final = MappingProxyType(
             {f"XDG_{sub.upper()}_HOME": f"{private_dir}/{XDG_DIRNAME}/{sub}" for sub in XDG_SUBDIRS}
@@ -651,10 +670,18 @@ class OpenCode2HarnessConfig(OpenCodeHarnessConfig):
     def get_project_instructions_paths(self, workdir: str) -> Sequence[str]:
         return (f"{workdir.rstrip('/')}/{PROJECT_INSTRUCTIONS_FILENAME}",)
 
-    def get_external_directory_rules(self, ctx: SessionContext, private_dir: str) -> Mapping[str, str]:
+    def get_permission_rules(self, ctx: SessionContext, private_dir: str) -> Mapping[str, object]:
+        mode_rules: Final = permission_rules(ctx.permissions, ctx.disable_tools)
         if ctx.permissions == "full":
-            return MappingProxyType({})
-        return MappingProxyType({"*": "deny", f"{private_dir}/skills/*": "allow"})
+            return mode_rules
+        readable: Final = (f"{private_dir}/skills/*", f"{private_dir}/{XDG_DIRNAME}/data/opencode/tool-output/*")
+        return {
+            **OPENCODE_2_RESTRICTED_RULES,
+            **{f"{server}_*": "allow" for server in mcp_server_names(self.get_options(ctx).config)},
+            **mode_rules,
+            "edit": {"*": mode_rules["edit"], "/*": "deny"},
+            "external_directory": dict.fromkeys(readable, "allow"),
+        }
 
     def transform_session_setup(self, ctx: SessionContext, private_dir: str) -> HarnessSessionSetup:
         setup: Final = super().transform_session_setup(ctx, private_dir)

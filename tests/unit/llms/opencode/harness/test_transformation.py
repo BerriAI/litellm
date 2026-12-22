@@ -2,6 +2,7 @@ import asyncio
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Final
 
@@ -374,7 +375,7 @@ def test_build_config_merges_user_config_under_managed_keys():
         images=True,
         base_url="http://h:1/v1",
         token_path="/tmp/p/token",
-        permissions="full",
+        permission=permission_rules("full", ()),
         user_config={"instructions": ["RULES.md"], "compaction": {"auto": False}},
         instructions_paths=("/tmp/p/instructions.md",),
         skills_path="/tmp/p/skills",
@@ -978,7 +979,7 @@ async def first_turn(version: CompletedRun | SandboxError, **kwargs) -> dict:
     return sandbox.execs[0]
 
 
-@pytest.mark.parametrize("printed", ["opencode v2.4.3\n", "2.0.0\n", "10.1.0\n"])
+@pytest.mark.parametrize("printed", ["opencode v2.4.3\n", "2.1.0\n", "10.1.0\n"])
 async def test_opencode_2_turn_blocks_plugins_without_the_removed_pure_flag(printed: str) -> None:
     turn: Final = await first_turn(CompletedRun(printed, "", 0))
     assert "--pure" not in turn["cmd"]
@@ -1016,16 +1017,70 @@ async def test_turn_keeps_pure_unless_opencode_says_it_is_2(version: CompletedRu
     assert "instructions" not in json.loads(turn["env"]["OPENCODE_CONFIG_CONTENT"])
 
 
-@pytest.mark.parametrize("permissions", ["read-only", "edit"])
-async def test_opencode_2_restricted_modes_stay_inside_the_sandbox_folder(permissions: str) -> None:
-    turn: Final = await first_turn(OPENCODE_2, permissions=permissions)
-    rules: Final = json.loads(turn["env"]["OPENCODE_CONFIG_CONTENT"])["permission"]["external_directory"]
-    assert list(rules.items()) == [("*", "deny"), ("/tmp/oc-1/skills/*", "allow")]
+def first_permission(turn: Mapping[str, Mapping[str, str]]) -> dict[str, object]:
+    return json.loads(turn["env"]["OPENCODE_CONFIG_CONTENT"])["permission"]
 
 
-async def test_opencode_2_full_mode_may_leave_the_sandbox_folder() -> None:
-    turn: Final = await first_turn(OPENCODE_2, permissions="full")
-    assert json.loads(turn["env"]["OPENCODE_CONFIG_CONTENT"])["permission"] == {"*": "allow"}
+def is_allowed(rules: Mapping[str, object], action: str, resource: str = "x") -> bool:
+    """Whether the last rule that matches allows it, the way opencode 2 reads them."""
+    flat: Final = [
+        (name, *rule)
+        for name, value in rules.items()
+        for rule in (value.items() if isinstance(value, dict) else [("*", value)])
+    ]
+    matching: Final = [
+        effect for name, pattern, effect in flat if fnmatchcase(action, name) and fnmatchcase(resource, pattern)
+    ]
+    return matching[-1] == "allow"
+
+
+@pytest.mark.parametrize(("permissions", "may_edit"), [("read-only", False), ("edit", True)])
+async def test_opencode_2_restricted_modes_allow_only_known_tools_in_the_sandbox_folder(
+    permissions: str, may_edit: bool
+) -> None:
+    rules: Final = first_permission(await first_turn(OPENCODE_2, permissions=permissions))
+    assert is_allowed(rules, "edit", "src/a.py") is may_edit
+    assert not is_allowed(rules, "edit", "/home/me/another-worktree")
+    assert all(is_allowed(rules, tool) for tool in ("read", "glob", "grep", "skill", "subagent"))
+    assert not any(is_allowed(rules, tool) for tool in ("bash", "opencode_session_create", "a_tool_added_later"))
+    assert is_allowed(rules, "external_directory", "/tmp/oc-1/skills/s/*")
+    assert not is_allowed(rules, "external_directory", "/etc/*")
+    assert not is_allowed(rules, "external_directory", f"/tmp/oc-1/{TOKEN_FILENAME}")
+    assert not is_allowed(rules, "read", "app/.env")
+
+
+async def test_opencode_2_restricted_modes_keep_disabled_tools_off_and_configured_mcp_servers_on() -> None:
+    options: Final = OpenCodeOptions(config={"mcp": {"my docs": {"type": "local", "command": ["docs"]}}})
+    turn: Final = await first_turn(OPENCODE_2, permissions="read-only", disable_tools=["read"], options=options)
+    rules: Final = first_permission(turn)
+    assert not is_allowed(rules, "read")
+    assert is_allowed(rules, "my_docs_search")
+
+
+async def test_opencode_2_full_mode_allows_everything() -> None:
+    assert first_permission(await first_turn(OPENCODE_2, permissions="full")) == {"*": "allow"}
+
+
+@pytest.mark.parametrize("printed", ["opencode v2.0.0\n", "2.0.32\n"])
+async def test_opencode_2_0_is_refused_with_the_version_to_upgrade_to(printed: str) -> None:
+    with pytest.raises(HarnessInstallFailed, match=r"Upgrade to opencode 2\.1\.0"):
+        await started(FakeSandbox(version=CompletedRun(printed, "", 0)))
+
+
+@pytest.mark.parametrize(("native", "name"), [("shell", "bash"), ("subagent", "task")])
+def test_opencode_2_tool_names_match_the_opencode_1_ones(native: str, name: str) -> None:
+    part: Final = {"tool": native, "callID": "c1", "state": {"status": "completed", "input": {}, "output": "ok"}}
+    call: Final = CONFIG.transform_stream_line({"type": "tool_use", "part": part}, CONFIG.create_stream_state())[0]
+    assert isinstance(call, ToolCall)
+    assert (call.name, call.native_name, call.builtin) == (name, native, True)
+
+
+def test_opencode_2_provider_error_reaches_the_caller() -> None:
+    state: Final = CONFIG.create_stream_state()
+    error: Final = {"type": "provider.invalid-request", "message": "model does not exist"}
+    CONFIG.transform_stream_line({"type": "error", "error": error}, state)
+    with pytest.raises(HarnessTurnError, match="model does not exist"):
+        CONFIG.transform_turn_response(make_ctx(), state, 0, ())
 
 
 async def test_version_is_read_from_the_opencode_that_options_env_puts_on_the_path() -> None:
