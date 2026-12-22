@@ -279,9 +279,10 @@ class InMemoryCache(BaseCache):
         with self._increment_lock:
             # keep read-modify-write atomic
             init_value: Final = self.get_cache(key=key) or 0
-            value = init_value + value
-            self.set_cache(key, value, **kwargs)
-            return value
+            new_value: Final = init_value + value
+            set_kwargs: Final = {**kwargs, "replace_ttl": True} if kwargs.get("refresh_ttl") is True else kwargs
+            self.set_cache(key, new_value, **set_kwargs)
+            return new_value
 
     async def async_get_cache(self, key, **kwargs: object):
         return self.get_cache(key=key, **kwargs)

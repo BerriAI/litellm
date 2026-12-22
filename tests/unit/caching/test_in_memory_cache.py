@@ -452,6 +452,26 @@ async def test_counter_writes_keep_the_live_window_expiry(write: str) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("write", ["increment_cache", "async_increment"])
+async def test_increment_with_refresh_ttl_extends_live_window_expiry(write: str) -> None:
+    now: Final = {"t": 1_000.0}
+    cache: Final = InMemoryCache(clock=lambda: now["t"])
+
+    async def write_once() -> float:
+        if write == "increment_cache":
+            return cache.increment_cache("marker", 1, ttl=60, refresh_ttl=True)
+        return await cache.async_increment("marker", 1, ttl=60, refresh_ttl=True)
+
+    assert await write_once() == 1
+    now["t"] += 40
+    assert await write_once() == 2
+    now["t"] += 30
+    assert cache.get_cache("marker") == 2
+    now["t"] += 31
+    assert cache.get_cache("marker") is None
+
+
+@pytest.mark.asyncio
 async def test_async_get_ttl_reports_seconds_left_until_the_key_expires() -> None:
     now: Final = {"t": 1_797_000_000.0}
     cache: Final = InMemoryCache(clock=lambda: now["t"])

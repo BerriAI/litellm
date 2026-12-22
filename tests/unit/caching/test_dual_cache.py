@@ -976,3 +976,31 @@ async def test_dual_cache_debug_output_still_includes_cached_values_when_verbose
     assert "async get cache: cache key: k; local_only: False" in out
     assert "in_memory_result: formatted-cached-value" in out
     assert out.count("get cache: cache result: formatted-cached-value") == 2
+
+
+@pytest.mark.asyncio
+async def test_async_increment_cache_forwards_refresh_ttl_to_in_memory_cache() -> None:
+    now: Final = {"t": 1_000.0}
+    in_memory: Final = InMemoryCache(clock=lambda: now["t"])
+    cache: Final = DualCache(in_memory_cache=in_memory)
+
+    assert await cache.async_increment_cache("marker", 1, ttl=60, refresh_ttl=True) == 1
+    now["t"] += 40
+    assert await cache.async_increment_cache("marker", 1, ttl=60, refresh_ttl=True) == 2
+    now["t"] += 30
+    assert in_memory.get_cache("marker") == 2
+    now["t"] += 31
+    assert in_memory.get_cache("marker") is None
+
+
+@pytest.mark.asyncio
+async def test_async_increment_cache_preserves_window_ttl_when_refresh_ttl_is_false() -> None:
+    now: Final = {"t": 1_000.0}
+    in_memory: Final = InMemoryCache(clock=lambda: now["t"])
+    cache: Final = DualCache(in_memory_cache=in_memory)
+
+    assert await cache.async_increment_cache("window", 1, ttl=60, refresh_ttl=False) == 1
+    now["t"] += 40
+    assert await cache.async_increment_cache("window", 1, ttl=60, refresh_ttl=False) == 2
+    now["t"] += 21
+    assert in_memory.get_cache("window") is None

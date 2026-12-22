@@ -526,7 +526,7 @@ class DualCache(BaseCache):
         result: float | None = None
         try:
             if self.in_memory_cache is not None:
-                result = await self.in_memory_cache.async_increment(key, value, **kwargs)
+                result = await self.in_memory_cache.async_increment(key, value, refresh_ttl=refresh_ttl, **kwargs)
 
             if self.redis_cache is not None and local_only is False:
                 result = await self.redis_cache.async_increment(
