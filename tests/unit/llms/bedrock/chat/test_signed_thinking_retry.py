@@ -211,6 +211,24 @@ def test_resend_sends_the_same_extra_body_fields_as_the_first_call(
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_resend_keeps_the_deployments_user_continue_message(asynchronous: bool) -> None:
+    bedrock: Final = _rejecting_signed_thinking(_SIGNATURE_REJECTION)
+
+    answer: Final = _send(
+        _PROFILE_ARN,
+        bedrock,
+        _SIGNED_HISTORY[:2],
+        asynchronous=asynchronous,
+        user_continue_message={"role": "user", "content": "Please go on."},
+    )
+
+    assert answer == "13:10"
+    assert [body["messages"][-1] for body in bedrock.bodies] == [
+        {"role": "user", "content": [{"text": "Please go on."}]},
+        {"role": "user", "content": [{"text": "Please go on."}]},
+    ]
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 def test_resend_keeps_a_tool_call_turn_and_drops_signed_thinking_from_its_content(asynchronous: bool) -> None:
     tool_call_history: Final = (
         _QUESTION,
