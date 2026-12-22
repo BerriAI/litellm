@@ -175,7 +175,9 @@ fn guardrail_entry(entry: &Value) -> Value {
             json!({
                 "mapping": true,
                 "modes": if mode.is_array() { mode } else { Value::Array(vec![mode]) },
-                "duration": members.get("duration").cloned().unwrap_or(Value::Null),
+                "duration": get(entry, "duration"),
+                "start_time": get(entry, "start_time"),
+                "end_time": get(entry, "end_time"),
             })
         }
         _ => json!({"mapping": false}),

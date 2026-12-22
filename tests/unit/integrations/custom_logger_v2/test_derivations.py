@@ -1206,21 +1206,25 @@ def test_guardrail_info_keeps_what_prometheus_iterates(
 
 
 @pytest.mark.parametrize(
-    "mode",
-    [("pre_call",), ["pre_call"], ["pre_call", "during_call"], "post_call", 7, None, ["pre_call", 7]],
+    ("mode", "additive"),
+    [
+        (("pre_call",), False),
+        (["pre_call"], True),
+        (["pre_call", "during_call"], False),
+        ("post_call", True),
+        (7, False),
+        (None, False),
+        (["pre_call", 7], True),
+    ],
     ids=repr,
 )
-def test_guardrail_modes_select_the_str_modes_prometheus_counts_as_additive(mode: object) -> None:
-    from litellm.integrations.prometheus import PrometheusLogger
-
+def test_guardrail_modes_select_the_str_modes_prometheus_counts_as_additive(mode: object, additive: bool) -> None:
     payload: Final = {"guardrail_information": {"guardrail_mode": mode}}
     entries: Final = derivations.guardrail_info(HookArgs(request={"standard_logging_object": payload}))
     assert entries is not None
     modes: Final = frozenset(item for item in entries[0].modes or () if isinstance(item, str))
 
-    assert (bool(modes) and modes <= PrometheusLogger._ADDITIVE_GUARDRAIL_MODES) is (
-        PrometheusLogger._guardrail_is_additive({"guardrail_mode": mode})  # pyright: ignore[reportArgumentType]  # the shapes guardrails write
-    )
+    assert (bool(modes) and modes <= {"pre_call", "post_call"}) is additive
 
 
 @pytest.mark.parametrize(

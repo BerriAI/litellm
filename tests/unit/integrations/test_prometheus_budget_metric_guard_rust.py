@@ -15,6 +15,13 @@ from prometheus_client import REGISTRY
 import litellm
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.types.integrations.prometheus import NoOpMetric
+from tests.unit.integrations.prometheus_rust_support import enable_rust_prometheus
+
+
+@pytest.fixture(autouse=True)
+def rust_prometheus(monkeypatch):
+    enable_rust_prometheus(monkeypatch)
+
 
 _BUDGET_EXCLUDED_CONFIG = [
     {

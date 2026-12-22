@@ -7,7 +7,7 @@ use litellm_callbacks::CallbackError;
 use serde_json::Value;
 
 use crate::{
-    attempt::AttemptFacts,
+    attempt::{AttemptFacts, py},
     emit::{Emitter, callback_error},
     labels::LabelValues,
     success::{LogLine, Success, get, metadata, metadata_item},
@@ -50,6 +50,8 @@ impl Failure<'_> {
         .with("model", facts.model.clone())
         .with("team", team)
         .with("team_alias", team_alias)
+        .with("project_id", py(identity.project_id.as_ref()))
+        .with("project_alias", py(identity.project_alias.as_ref()))
         .with("user", user_id)
         .with(
             "model_id",
