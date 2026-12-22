@@ -8926,7 +8926,8 @@ async def test_update_general_settings_store_model_in_db_false():
 
 
 @pytest.mark.asyncio
-async def test_update_general_settings_propagates_apply_user_budget_to_team_keys():
+@pytest.mark.parametrize("setting", ["apply_user_budget_to_team_keys", "exclude_team_spend_from_user_spend"])
+async def test_update_general_settings_propagates_the_team_key_user_spend_opt_ins(setting):
     """The Admin UI toggle writes to the DB config, so the flag has to be in the
     runtime propagation allowlist. The reverted skip_user_budget_on_team_key was
     exposed in /config/list but never propagated, so its toggle did nothing."""
@@ -8935,11 +8936,11 @@ async def test_update_general_settings_propagates_apply_user_budget_to_team_keys
     proxy_config = ProxyConfig()
 
     with patch("litellm.proxy.proxy_server.general_settings", {}):
-        await proxy_config._update_general_settings(db_general_settings={"apply_user_budget_to_team_keys": "true"})
+        await proxy_config._update_general_settings(db_general_settings={setting: "true"})
 
         import litellm.proxy.proxy_server as ps
 
-        assert ps.general_settings["apply_user_budget_to_team_keys"] is True
+        assert ps.general_settings[setting] is True
 
 
 @pytest.mark.asyncio
