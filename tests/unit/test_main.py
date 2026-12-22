@@ -17586,6 +17586,35 @@ def test_inception_fim_with_only_a_caller_authorization_header_never_receives_th
     assert route.call_count == 0
 
 
+def test_inception_fim_on_a_caller_base_still_sends_the_global_litellm_key(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    monkeypatch.setattr(litellm, "api_key", "global-litellm-value")
+    route: Final = respx_mock.post("https://provider.internal/v1/fim/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "cmpl-1",
+                "object": "text_completion",
+                "created": 1,
+                "model": "some-model",
+                "choices": [{"index": 0, "text": "pong", "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+
+    litellm.completion(
+        model="text-completion-inception/some-model",
+        messages=[{"role": "user", "content": "ping"}],
+        api_base="https://provider.internal/v1",
+    )
+
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer global-litellm-value"]]
+
+
 def test_xinference_chat_honors_the_global_api_base(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch):
     _clear_provider_credentials(monkeypatch)
     monkeypatch.setenv("XINFERENCE_API_BASE", "https://xinference.internal/v1")

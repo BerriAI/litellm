@@ -3585,7 +3585,7 @@ def _complete_text_completion_inception(
         api_key = api_key or litellm.inception_key or get_secret_str("INCEPTION_API_KEY")
     if (
         no_inception_key_error := missing_openai_compatible_provider_key_error(
-            "text-completion-inception", model, api_key, client is not None
+            "text-completion-inception", model, api_key or litellm.api_key, client is not None
         )
     ) is not None:
         raise no_inception_key_error
