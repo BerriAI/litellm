@@ -57,6 +57,8 @@ attributes! {
     /// What depends on the Anthropic API serving the model.
     anthropic_provider_config: AnthropicProviderCostMapConfig,
     audio_transcription_config: String,
+    /// Maximum total pixels (width * height) accepted on Azure AI image generation requests.
+    azure_ai_max_image_pixels: u64 as Count,
     bedrock_converse_reasoning_signer: String,
     bedrock_converse_supports_strict_tools: bool,
     bedrock_invoke_takes_openai_chat_body: bool,
@@ -648,6 +650,8 @@ mod tests {
     #[rstest]
     #[case::count_written_as_text("max_tokens", json!("8192"), true)]
     #[case::negative_count("max_tokens", json!(-1), false)]
+    #[case::azure_ai_max_image_pixels("azure_ai_max_image_pixels", json!(4194304), true)]
+    #[case::azure_ai_max_image_pixels_invalid("azure_ai_max_image_pixels", json!(-1), false)]
     #[case::known_mode("mode", json!("chat"), true)]
     #[case::unknown_mode("mode", json!("chatt"), false)]
     #[case::negative_dbu("input_dbu_cost_per_token", json!(-1), false)]

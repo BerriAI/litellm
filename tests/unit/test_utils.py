@@ -1263,6 +1263,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_anthropic_compaction": {"type": "boolean"},
             "supports_audio_input": {"type": "boolean"},
             "supports_audio_output": {"type": "boolean"},
+            "azure_ai_max_image_pixels": {"type": "integer", "minimum": 1},
             "gemini_native_audio": {"type": "boolean"},
             "gemini_audio_only_live": {"type": "boolean"},
             "supports_embedding_image_input": {"type": "boolean"},

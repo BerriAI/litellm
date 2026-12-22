@@ -15989,6 +15989,7 @@
         "supports_tool_choice": true
     },
     "azure_ai/MAI-Image-2.5": {
+        "azure_ai_max_image_pixels": 1056768,
         "input_cost_per_image_token": 8e-06,
         "input_cost_per_token": 5e-06,
         "litellm_provider": "azure_ai",
@@ -16006,6 +16007,7 @@
         "max_input_tokens": 32000
     },
     "azure_ai/MAI-Image-2.5-Flash": {
+        "azure_ai_max_image_pixels": 1056768,
         "input_cost_per_image_token": 1.75e-06,
         "input_cost_per_token": 1.75e-06,
         "litellm_provider": "azure_ai",
@@ -16023,6 +16025,7 @@
         "max_input_tokens": 32000
     },
     "azure_ai/MAI-Image-2.5-Pro": {
+        "azure_ai_max_image_pixels": 1056768,
         "successor_model": "azure_ai/MAI-Image-2.6",
         "deprecation_date": "2026-11-24",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement#microsoft",
@@ -86876,6 +86879,7 @@
         "source": "https://techcommunity.microsoft.com/blog/azure-ai-foundry-blog/deepseek-v4-1-flash-is-coming-to-microsoft-foundry/4556431"
     },
     "azure_ai/MAI-Image-2.6": {
+        "azure_ai_max_image_pixels": 1056768,
         "deprecation_date": "2027-05-01",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement#microsoft",
         "input_cost_per_image_token": 8e-06,
@@ -86891,6 +86895,7 @@
         ]
     },
     "azure_ai/MAI-Image-2.6-Flash": {
+        "azure_ai_max_image_pixels": 1056768,
         "deprecation_date": "2027-05-01",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement#microsoft",
         "input_cost_per_image_token": 2.5e-06,
@@ -127902,6 +127907,7 @@
         "source": "https://prices.azure.com/api/retail/prices?$filter=productName%20eq%20'MAI%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
     },
     "azure_ai/MAI-Image-2.7": {
+        "azure_ai_max_image_pixels": 4194304,
         "input_cost_per_image_token": 8e-06,
         "input_cost_per_token": 5e-06,
         "litellm_provider": "azure_ai",
@@ -127914,6 +127920,7 @@
         ]
     },
     "azure_ai/MAI-Image-2.7-Flash": {
+        "azure_ai_max_image_pixels": 4194304,
         "input_cost_per_image_token": 2.5e-06,
         "input_cost_per_token": 1.75e-06,
         "litellm_provider": "azure_ai",
