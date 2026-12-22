@@ -275,7 +275,17 @@ def test_completion_failure_body_types_the_status_it_answers_with(
     assert (error["type"], error["param"], error["code"]) == (expected_type, None, str(expected_status))
 
 
-def test_a_provider_failure_names_the_completion_deployment_that_failed(client, auth_as, provider_rejecting_router):
+class _CopyingPreCallHook(CustomLogger):
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        return {**data, "metadata": dict(data["metadata"])}
+
+
+@pytest.mark.parametrize("pre_call_hooks", [[], [_CopyingPreCallHook()]], ids=["no-hook", "hook-copies-request"])
+def test_a_provider_failure_names_the_completion_deployment_that_failed(
+    client, auth_as, provider_rejecting_router, monkeypatch, pre_call_hooks
+):
+    monkeypatch.setattr(litellm, "callbacks", pre_call_hooks)
+    monkeypatch.setattr(ProxyLogging, "_callback_capabilities_cache", {})
     with auth_as():
         response = client.post("/v1/completions", json={"model": "gpt-3.5-turbo-instruct", "prompt": "hi"})
 
