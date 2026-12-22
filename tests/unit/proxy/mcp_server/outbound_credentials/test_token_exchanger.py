@@ -38,6 +38,7 @@ _ENTRA_CONFIG = TokenExchangeConfig(
     profile="entra_obo",
     token_exchange_endpoint="https://login.microsoftonline.com/tid/oauth2/v2.0/token",
     audience="ignored-in-entra-obo",
+    resource="https://ignored.example.com",
     subject_token_type="urn:ietf:params:oauth:token-type:jwt",
     client_id="cid",
     client_secret=SecretStr("csec"),
@@ -218,6 +219,34 @@ async def test_invalidate_targets_only_the_matching_tenant():
     await exchanger.exchange("jwt", _SERVER, _CONFIG, tenant_id="globex")
     await exchanger.exchange("jwt", _SERVER, _CONFIG, tenant_id="acme")
     assert len(post.calls) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("audience", [None, "api://internal"])
+async def test_exchange_binds_cached_token_to_resource(audience: str | None) -> None:
+    post = _RecordingPost({"access_token": "exchanged", "expires_in": 3600})
+    exchanger = OboTokenExchanger(post, clock=_Clock())
+    first = "https://api.example.com/one"
+    second = "https://api.example.com/two"
+    for resource in (first, first, second, None):
+        config = _CONFIG.model_copy(update={"audience": audience, "resource": resource})
+        result = await exchanger.exchange("caller", _spec(config), config)
+        assert isinstance(result, Ok)
+
+    expected = {
+        "grant_type": _GRANT,
+        "subject_token": "caller",
+        "subject_token_type": _CONFIG.subject_token_type,
+        "client_id": "cid",
+        "client_secret": "csec",
+        "scope": "s1 s2",
+        **({"audience": audience} if audience else {}),
+    }
+    assert [form for _, form in post.calls] == [
+        {**expected, "resource": first},
+        {**expected, "resource": second},
+        expected,
+    ]
 
 
 @pytest.mark.asyncio

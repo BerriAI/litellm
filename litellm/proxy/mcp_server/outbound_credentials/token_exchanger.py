@@ -141,6 +141,7 @@ def _cache_key(subject_token: str, tenant_id: str, config: TokenExchangeConfig) 
             config.profile,
             config.token_exchange_endpoint or "",
             config.audience or "",
+            config.resource or "",
             config.subject_token_type,
             config.client_id or "",
             secret,
@@ -169,6 +170,7 @@ def _rfc8693_form(
     subject_token: str,
     subject_token_type: str,
     audience: str | None,
+    resource: str | None,
     scopes: tuple[str, ...],
 ) -> dict[str, str]:
     return {
@@ -176,6 +178,7 @@ def _rfc8693_form(
         "subject_token": subject_token,
         "subject_token_type": subject_token_type,
         **({"audience": audience} if audience else {}),
+        **({"resource": resource} if resource else {}),
         **({"scope": " ".join(scopes)} if scopes else {}),
     }
 
@@ -207,6 +210,7 @@ def _build_exchange_form(
     subject_token: str,
     subject_token_type: str,
     audience: str | None,
+    resource: str | None,
     scopes: tuple[str, ...],
 ) -> dict[str, str]:
     match profile:
@@ -215,6 +219,7 @@ def _build_exchange_form(
                 subject_token=subject_token,
                 subject_token_type=subject_token_type,
                 audience=audience,
+                resource=resource,
                 scopes=scopes,
             )
         case "entra_obo":
@@ -298,6 +303,7 @@ class OboTokenExchanger:
                 subject_token=subject_token,
                 subject_token_type=config.subject_token_type,
                 audience=config.audience,
+                resource=config.resource,
                 scopes=config.scopes,
             ),
             **client_auth.body,

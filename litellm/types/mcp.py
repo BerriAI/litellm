@@ -274,9 +274,9 @@ class MCPCredentials(TypedDict, total=False):
 
     upstream_resource: str | None
     """
-    Optional RFC 8707 resource indicator sent on the upstream oauth2 legs (authorize, both token
-    grants, and the client_credentials fetch). Omitted when unset, which is the default; "auto"
-    derives the canonical URI from the server's url; any other value is sent verbatim.
+    Optional RFC 8707 resource indicator for upstream OAuth and RFC 8693 token exchange.
+    Omitted when unset. "auto" derives the canonical URI from the server URL.
+    For oauth2_token_exchange, config.yaml also accepts ``resource``, which takes precedence.
     Distinct from ``id_jag_resource``, which is the same parameter on the ID-JAG exchange, and from
     ``audience``, which is the RFC 8693 token-exchange parameter.
     """
