@@ -167,7 +167,9 @@ def review_diff(base: AgentSnapshot | None, proposed: AgentSnapshot) -> FrozenJs
 def suggested_change(base: AgentSnapshot | None, proposed: AgentSnapshot) -> FrozenJsonObject:
     """The visible part of what an author proposed, ready to edit and submit again. A null removes a setting."""
     new: Final = leaves(proposed)
-    kept: Final = frozenset(chain.from_iterable((path, *_sections(path)) for path in new))
+    # A column that was cleared is not kept, so it is cleared as a whole again and the names it held are not listed.
+    cleared: Final = {(column,) for column, value in proposed.columns().items() if value is None}
+    kept: Final = frozenset(chain.from_iterable((path, *_sections(path)) for path in new.keys() - cleared))
 
     def target(path: Path, leaf: Leaf | None) -> Path:
         # A section that went away as a whole would stay behind empty if only its settings were removed.
@@ -178,7 +180,11 @@ def suggested_change(base: AgentSnapshot | None, proposed: AgentSnapshot) -> Fro
         return (leaf is None and path in kept) or any(_has_content(new.get(section)) for section in _sections(path))
 
     def listed(path: Path) -> bool:
-        return path[1] in PARAMS and (len(path) == 2 or PARAMS[path[1]] != "oauth" or path[2] in OAUTH_PARAMS)
+        return (
+            len(path) == 1
+            or path[1] in PARAMS
+            and (len(path) == 2 or PARAMS[path[1]] != "oauth" or path[2] in OAUTH_PARAMS)
+        )
 
     def resubmittable(path: Path, leaf: Leaf | None) -> bool:
         if path[0] not in _PROPOSABLE or (path[0] == "agent_name" and base is not None):

@@ -259,3 +259,16 @@ def test_a_new_agent_reports_only_what_it_sets() -> None:
     assert diff["protected_changes"] == ()
     assert "rpm_limit" not in diff["changed_public_fields"]
     assert "litellm_params.model" in diff["changed_public_fields"]
+
+
+def test_clearing_every_header_does_not_name_them_to_the_author() -> None:
+    base: Final = agent(static_headers={"X-One": "a", "X-Two": "b"}, extra_headers=["X-Three"])
+    cleared: Final = agent(static_headers=None, extra_headers=None)
+    assert suggested_change(base, cleared) == {"static_headers": None, "extra_headers": None}
+    one_left: Final = agent(static_headers={"X-Two": "b"}, extra_headers=["X-Three"])
+    assert suggested_change(base, one_left) == {"static_headers": {"X-One": None}}
+
+
+def test_clearing_every_provider_setting_is_suggested_as_a_whole() -> None:
+    base: Final = agent(litellm_params={"max_retries": 1, "api_key": SECRET})
+    assert suggested_change(base, agent(litellm_params=None)) == {"litellm_params": None}
