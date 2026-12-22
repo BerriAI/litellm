@@ -125,7 +125,7 @@ from litellm.proxy.auth.auth_checks import (
     key_model_aliases_for_auth_check,
     team_model_aliases_for_auth_check,
 )
-from litellm.proxy.auth.auth_utils import deployment_clientside_auth_params
+from litellm.proxy.auth.auth_utils import deployment_clientside_auth_params, get_request_route
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401  # legacy module exports
     _get_bearer_token,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -2851,7 +2851,9 @@ async def assemblyai_proxy_route(
     [Docs](https://api.assemblyai.com)
     """
     # Set base URL based on the route
-    assembly_region: Final = AssemblyAIPassthroughLoggingHandler.get_assembly_region_from_url(url=str(request.url))
+    assembly_region: Final = AssemblyAIPassthroughLoggingHandler.get_assembly_region_from_route(
+        get_request_route(request)
+    )
     base_target_url: Final = AssemblyAIPassthroughLoggingHandler.get_assembly_base_url_from_region(
         region=assembly_region
     )

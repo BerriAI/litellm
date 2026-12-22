@@ -12,12 +12,15 @@ from starlette.types import Message
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import assemblyai_proxy_route
+from litellm.types.router import DeploymentTypedDict
 from litellm.types.utils import StandardLoggingPayload
 
 _KEY: Final = "synthetic-assemblyai-key"
 _UPSTREAM: Final = "https://api.assemblyai.com/v2/transcript"
+_EU_UPSTREAM: Final = "https://api.eu.assemblyai.com/v2/transcript"
 _AUDIO_URL: Final = "https://assembly.ai/wildfires.mp3"
 
 
@@ -43,7 +46,7 @@ class _SuccessRecorder(CustomLogger):
             self.loop.call_soon_threadsafe(self.logged.set)
 
 
-def _request(method: str, path: str, body: bytes = b"") -> Request:
+def _request(method: str, path: str, body: bytes = b"", root_path: str = "") -> Request:
     scope: Final = {
         "type": "http",
         "http_version": "1.1",
@@ -51,7 +54,7 @@ def _request(method: str, path: str, body: bytes = b"") -> Request:
         "scheme": "http",
         "path": path,
         "raw_path": path.encode(),
-        "root_path": "",
+        "root_path": root_path,
         "query_string": b"",
         "headers": [(b"content-type", b"application/json")],
         "client": ("127.0.0.1", 51234),
@@ -170,3 +173,91 @@ async def test_assemblyai_transcribe_with_non_admin_key_logs_key_identity(
     assert logged["metadata"]["user_api_key_user_id"] == "non-admin-user"
     assert logged["metadata"]["user_api_key_team_id"] == "non-admin-team"
     assert logged["custom_llm_provider"] == "assemblyai"
+
+
+@pytest.mark.parametrize("root_path", ["", "/litellm"])
+@pytest.mark.asyncio
+async def test_assemblyai_eu_route_creates_and_logs_the_transcript_on_the_eu_host(
+    respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch, root_path: str
+) -> None:
+    recorder: Final = _install_recorder(monkeypatch, "tr_eu")
+    create_route: Final = respx_mock.post(_EU_UPSTREAM).mock(
+        return_value=httpx.Response(200, json={"id": "tr_eu", "status": "queued", "audio_url": _AUDIO_URL})
+    )
+    poll_route: Final = respx_mock.get(f"{_EU_UPSTREAM}/tr_eu").mock(
+        return_value=httpx.Response(200, json={"id": "tr_eu", "status": "completed", "text": "fires near town"})
+    )
+
+    response: Final = await assemblyai_proxy_route(
+        endpoint="v2/transcript",
+        request=_request(
+            "POST",
+            f"{root_path}/eu.assemblyai/v2/transcript",
+            json.dumps({"audio_url": _AUDIO_URL}).encode(),
+            root_path,
+        ),
+        fastapi_response=Response(),
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-master", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+    logged: Final = await _wait_for_success_log(recorder)
+
+    assert isinstance(response, Response)
+    assert response.status_code == 200, response.body
+    assert create_route.call_count == 1
+    assert poll_route.call_count == 1
+    logged_response: Final = logged["response"]
+    assert isinstance(logged_response, dict)
+    assert logged_response["status"] == "completed"
+
+
+def _regional_deployment(region: str, api_base: str) -> DeploymentTypedDict:
+    return {
+        "model_name": f"assemblyai-{region}",
+        "litellm_params": {
+            "model": "assemblyai/best",
+            "api_key": f"{region}-key",
+            "api_base": api_base,
+            "use_in_pass_through": True,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("prefix", "endpoint", "upstream_host", "expected_key"),
+    [
+        ("/assemblyai/", "v2/transcript/eu.assemblyai", "https://api.assemblyai.com", "us-key"),
+        ("/eu.assemblyai/", "v2/transcript/tr_1", "https://api.eu.assemblyai.com", "eu-key"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_assemblyai_route_sends_each_region_its_own_credentials(
+    respx_mock: respx.MockRouter,
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+    prefix: str,
+    endpoint: str,
+    upstream_host: str,
+    expected_key: str,
+) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            _regional_deployment("us", "https://api.assemblyai.com"),
+            _regional_deployment("eu", "https://api.eu.assemblyai.com"),
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    upstream_route: Final = respx_mock.get(f"{upstream_host}/{endpoint}").mock(
+        return_value=httpx.Response(200, json={"id": "tr_1"})
+    )
+
+    response: Final = await assemblyai_proxy_route(
+        endpoint=endpoint,
+        request=_request("GET", f"{prefix}{endpoint}"),
+        fastapi_response=Response(),
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-master", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+
+    assert isinstance(response, Response)
+    assert response.status_code == 200, response.body
+    assert upstream_route.call_count == 1
+    assert upstream_route.calls[0].request.headers["authorization"] == expected_key

@@ -41,7 +41,7 @@ class AssemblyAITranscriptResponse(TypedDict, total=False):
 class AssemblyAIPassthroughLoggingHandler:
     def __init__(self):
         self.assembly_ai_base_url = "https://api.assemblyai.com"
-        self.assembly_ai_eu_base_url = "https://eu.assemblyai.com"
+        self.assembly_ai_eu_base_url = "https://api.eu.assemblyai.com"
         """
         The base URL for the AssemblyAI API
         """
@@ -297,15 +297,22 @@ class AssemblyAIPassthroughLoggingHandler:
     @staticmethod
     def get_assembly_region_from_url(url: str | None) -> Literal["eu"] | None:
         """
-        Get the region from the URL
+        Get the region from the upstream AssemblyAI URL
         """
         if url is None:
             return None
-        if urlparse(url).hostname == "eu.assemblyai.com":
+        if urlparse(url).hostname == "api.eu.assemblyai.com":
             return "eu"
         return None
 
     _get_assembly_region_from_url = get_assembly_region_from_url
+
+    @staticmethod
+    def get_assembly_region_from_route(route: str) -> Literal["eu"] | None:
+        """
+        Get the region from the proxy route the request was sent to
+        """
+        return "eu" if route.startswith("/eu.assemblyai/") else None
 
     @staticmethod
     def get_assembly_base_url_from_region(region: Literal["eu"] | None) -> str:
