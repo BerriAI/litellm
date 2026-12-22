@@ -3,6 +3,7 @@ use std::error::Error as StdError;
 use litellm_auth::gcp::google::GoogleLoginFailure;
 use litellm_error::{Report, Source};
 use litellm_inference::Error;
+use litellm_llms::base_llm::decisions::error::DecisionsRefusal;
 use pyo3::{
     exceptions::{PyRuntimeError, PyTypeError, PyValueError},
     prelude::*,
@@ -30,6 +31,8 @@ pyo3::create_exception!(
     "The OCR route could not reach the caller's document, so the provider was never called."
 );
 
+/// Which public exception Python raises for a Decisions call that failed in Rust.
+const DECISIONS_FAILURE: &str = "decisions_failure";
 const MESSAGES_REQUEST_ERROR: &str = "messages_request_error";
 /// The rejection is a parameter the model does not support, which Python raises as
 /// `UnsupportedParamsError`.
@@ -281,6 +284,39 @@ pub(crate) fn by_fault(is_request: bool, error: &(dyn StdError + 'static)) -> Py
 pub(crate) enum RequestMarker {
     Unmarked,
     Messages,
+    Decisions,
+}
+
+fn decisions_error(py: Python<'_>, error: &Error) -> PyResult<PyErr> {
+    let refusal = match error
+        .rejected_request()
+        .and_then(|rejection| rejection.downcast_ref::<litellm_llms::ErrorDetail>())
+    {
+        Some(litellm_llms::ErrorDetail::Decisions(refusal)) => Some(refusal),
+        _ => None,
+    };
+    let failure = match (refusal, error.timeout()) {
+        (Some(DecisionsRefusal::UnsupportedParams { .. }), _) => "unsupported_params",
+        (Some(DecisionsRefusal::ImageFetch { .. }), _) => "image_fetch",
+        (Some(_), _) => "bad_request",
+        (None, Some(true)) => "connect_timeout",
+        (None, Some(false)) => "read_timeout",
+        (None, None) if error.is_missing_credential() => "missing_credential",
+        (None, None) if error.refused_response().is_some() => "invalid_response",
+        (None, None) => "transport",
+    };
+    let unreadable = error.refused_response().and_then(StdError::source);
+    let rust = match (refusal, unreadable) {
+        (Some(refusal), _) => PyValueError::new_err(refusal.to_string()),
+        (None, Some(reason)) => PyValueError::new_err(Report::new(reason).to_string()),
+        (None, None) => by_fault(error.is_request(), error),
+    };
+    let value = rust.value(py);
+    value.setattr(DECISIONS_FAILURE, failure)?;
+    if let Some(login) = litellm_error::find::<GoogleLoginFailure>(error) {
+        value.setattr(MESSAGES_GOOGLE_LOGIN_FAILURE, google_login_failure(login))?;
+    }
+    Ok(rust)
 }
 
 /// Maps a route failure once. A core decline and a Python exception raised inside the call are
@@ -440,6 +476,7 @@ pub(crate) fn route_failure(
             }
             rust
         }
+        (RequestMarker::Decisions, _) => decisions_error(py, &error)?,
         (RequestMarker::Unmarked, _) => by_fault(error.is_request(), &error),
     };
     public(rust)

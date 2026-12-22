@@ -115,6 +115,7 @@ from litellm.utils import (
     add_custom_logger_callback_to_specific_event,
     async_post_call_failure_deployment_hook,
     async_post_call_success_deployment_hook,
+    after_deployment_hooks,
     async_pre_call_deployment_hook,
     calculate_max_parallel_requests,
     check_valid_key,
@@ -13775,6 +13776,40 @@ async def test_pre_deployment_hooks_run_in_order_and_a_returned_dict_replaces_th
     assert last.seen[0][0] is replaced
     assert result is replaced
     assert first.seen[0][1] is CallTypes.acompletion
+
+
+@pytest.mark.parametrize(
+    ("mark", "hooks_run"),
+    (
+        pytest.param(after_deployment_hooks, 0, id="ran_before_the_fallback"),
+        pytest.param(lambda kwargs: {**kwargs, "_deployment_hooks_ran": True}, 1, id="a_value_a_caller_sent"),
+    ),
+)
+async def test_only_litellm_itself_can_say_the_deployment_hooks_already_ran(
+    monkeypatch: pytest.MonkeyPatch, mark: Callable[[Mapping[str, object]], Mapping[str, object]], hooks_run: int
+) -> None:
+    class Hook(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.ran: int = 0
+
+        async def async_pre_call_deployment_hook(
+            self, kwargs: dict[str, object], call_type: CallTypes | None
+        ) -> None:  # mutable-ok: the hook contract
+            self.ran += 1
+
+    hook: Final = Hook()
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+    seen: Final[list[Mapping[str, object]]] = []
+
+    async def acompletion(**kwargs: object) -> ModelResponse:  # kwargs-ok: stands in for the public call
+        seen.append(kwargs)
+        return ModelResponse()
+
+    _ = await client(acompletion)(**mark({"model": "m", "messages": []}))
+
+    assert hook.ran == hooks_run
+    assert "_deployment_hooks_ran" not in seen[0]
 
 
 @pytest.mark.parametrize("inert", [False, True])

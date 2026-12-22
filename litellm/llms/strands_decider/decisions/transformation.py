@@ -100,6 +100,37 @@ def _runtime_headers(
     }
 
 
+def agentcore_headers(
+    *,
+    api_base: str,
+    url: str,
+    headers: Mapping[str, str],
+    body: str,
+    has_api_key: bool,
+    litellm_params: Mapping[str, object],
+    aws: BaseAWSLLM | None = None,
+) -> Mapping[str, str]:
+    """The headers of a call to an AgentCore runtime, signed over `body` unless the call carries its own key."""
+    runtime: Final = agentcore_runtime(api_base)
+    if runtime is None:
+        return headers
+    session_headers: Final = _runtime_headers(headers, runtime, litellm_params)
+    if has_api_key:
+        return session_headers
+    signer: Final = aws if aws is not None else BaseAWSLLM()
+    signed: Final = sign_aws_json_post(
+        get_credentials=partial(
+            signer.resolve_credentials, AwsAuthParams.model_validate(litellm_params), runtime.region
+        ),
+        service_name="bedrock-agentcore",
+        aws_region_name=runtime.region,
+        url=url,
+        body=body,
+        headers=session_headers,
+    )
+    return dict(signed.headers.items())
+
+
 class StrandsDeciderDecisionsConfig(BaseDecisionsConfig):
     api_key_env = ("STRANDS_DECIDER_API_KEY",)
     api_base_env = ("STRANDS_DECIDER_API_BASE",)
@@ -124,24 +155,17 @@ class StrandsDeciderDecisionsConfig(BaseDecisionsConfig):
         api_key: str | None,
         litellm_params: Mapping[str, object],
     ) -> tuple[Mapping[str, str], bytes | None]:
-        runtime: Final = agentcore_runtime(api_base)
-        if runtime is None:
-            return headers, None
-        session_headers: Final = _runtime_headers(headers, runtime, litellm_params)
-        if api_key is not None:
-            return session_headers, None
         payload: Final = json.dumps(body)
-        signed: Final = sign_aws_json_post(
-            get_credentials=partial(
-                self._aws.resolve_credentials, AwsAuthParams.model_validate(litellm_params), runtime.region
-            ),
-            service_name="bedrock-agentcore",
-            aws_region_name=runtime.region,
+        signed_headers: Final = agentcore_headers(
+            api_base=api_base,
             url=url,
+            headers=headers,
             body=payload,
-            headers=session_headers,
+            has_api_key=api_key is not None,
+            litellm_params=litellm_params,
+            aws=self._aws,
         )
-        return dict(signed.headers.items()), payload.encode()
+        return signed_headers, payload.encode() if self.signs_with_aws(api_base) and api_key is None else None
 
     def transform_decisions_response(
         self,

@@ -2502,6 +2502,7 @@ class _EndUserLogged(CustomLogger):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("python_decisions")
 @pytest.mark.parametrize(
     "model, sends_end_user",
     [
@@ -2582,6 +2583,7 @@ def _openai_decision_answers(request: httpx.Request) -> httpx.Response:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("python_decisions")
 @pytest.mark.parametrize(
     ("end_user", "reaches_openai"),
     (("end-user-7", True), (CLAUDE_CODE_END_USER, False)),

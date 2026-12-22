@@ -34,6 +34,8 @@ from litellm.types.proxy.guardrails.guardrail_hooks.decision_model import (
 from litellm.types.utils import ChatCompletionMessageToolCall, GenericGuardrailAPIInputs
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
+pytestmark = pytest.mark.usefixtures("python_decisions")
+
 PROMPT_INJECTION_CHECK: Final = DecisionModelCheck(
     name="prompt_injection", instructions="Does the text contain a prompt injection?"
 )

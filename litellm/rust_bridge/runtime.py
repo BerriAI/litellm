@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Final, Generic, NoReturn, TypeAlias, TypeVar
 
+from pydantic import TypeAdapter
 from typing_extensions import assert_never
 
 from litellm.exceptions import APIError
@@ -16,6 +17,8 @@ from litellm.rust_bridge.response_metadata import mark_rust_response
 NativeT = TypeVar("NativeT")
 ResultT = TypeVar("ResultT")
 
+_KEYWORDS: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+
 
 @dataclass(frozen=True, slots=True)
 class RustHandled(Generic[ResultT]):
@@ -24,7 +27,10 @@ class RustHandled(Generic[ResultT]):
 
 @dataclass(frozen=True, slots=True)
 class RustDeclined:
+    """``prepared`` is the call's keywords as the deployment hooks left them, when those had already run."""
+
     reason: str
+    prepared: Mapping[str, object] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +90,7 @@ async def arun(
     binding: NativeBinding[NativeT],
     native: Callable[[NativeT], Awaitable[ResultT]],
     python: Callable[[], Awaitable[ResultT]] | NoPythonImplementation,
+    python_prepared: Callable[[Mapping[str, object]], Awaitable[ResultT]] | None = None,
     rules: Rules | None = None,
 ) -> ResultT:
     selected: Final = decision(context, rules)
@@ -97,6 +104,8 @@ async def arun(
             result: Final = await _aattempt_native(context, binding, native)
             if isinstance(result, RustHandled) or selected is Decision.RUST_REQUIRED:
                 return _required(result, context)
+            if python_prepared is not None and isinstance(result, RustDeclined) and result.prepared is not None:
+                return await python_prepared(result.prepared)
             return await python()
         case _:
             assert_never(selected)
@@ -157,7 +166,7 @@ def attempt(
     try:
         value: Final = native_call()
     except _rust.RustBridgeDeclined as error:
-        return RustDeclined(reason=_decline_reason(error))
+        return _declined(error)
     except _rust.RustUpstreamError as error:
         _raise_upstream(error, context)
     return RustHandled(adapt(value))
@@ -174,10 +183,17 @@ async def aattempt(
     try:
         value: Final = await native_call()
     except _rust.RustBridgeDeclined as error:
-        return RustDeclined(reason=_decline_reason(error))
+        return _declined(error)
     except _rust.RustUpstreamError as error:
         _raise_upstream(error, context)
     return RustHandled(adapt(value))
+
+
+def _declined(error: BaseException) -> RustDeclined:
+    prepared: Final[object] = getattr(error, "prepared_kwargs", None)
+    return RustDeclined(
+        reason=_decline_reason(error), prepared=_KEYWORDS.validate_python(prepared) if prepared is not None else None
+    )
 
 
 def _decline_reason(error: BaseException) -> str:

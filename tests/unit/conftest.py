@@ -195,6 +195,9 @@ from litellm.router_utils.global_callback_holders import (  # noqa: E402  # same
     live_check_owners,
     routers_holding_global_callbacks,
 )
+from litellm.rust_bridge import catalog  # noqa: E402  # same import-time dependency
+from litellm.rust_bridge.catalog import Route, RouteRule  # noqa: E402  # same import-time dependency
+from litellm.rust_bridge.configuration import Rollout  # noqa: E402  # same import-time dependency
 
 LOOPBACK_HOSTS: Final = ["127.0.0.1", "::1", "localhost"]
 ISOLATED_LOGGERS: Final = (
@@ -489,6 +492,12 @@ def isolate_host_environment(isolated_aws_config_files: tuple[Path, Path]) -> It
             environment.delenv(name, raising=False)
         environment.setenv("LITELLM_CLI_DISABLE_KEYRING", "1")
         yield
+
+
+@pytest.fixture
+def python_decisions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Serves Decisions from Python for a test that replaces the HTTP client only Python's handler uses."""
+    monkeypatch.setattr(catalog, "RULES", (RouteRule(Route.DECISIONS, Rollout.PYTHON_ONLY), *catalog.RULES))
 
 
 @pytest.fixture(autouse=True)

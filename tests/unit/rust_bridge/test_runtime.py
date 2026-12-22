@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from typing import Final, Protocol
 
 import pytest
@@ -532,3 +532,39 @@ async def test_route_without_python_rejects_rules_that_could_select_python(
         await run_without_python(rollout, calls, asynchronous=asynchronous, context=context)
 
     assert calls.calls == ()
+
+
+@pytest.mark.parametrize(
+    ("prepared", "served"),
+    (
+        pytest.param(None, ({"model": "m"},), id="declined_before_the_hooks"),
+        pytest.param({"model": "hooked"}, ({"model": "hooked"},), id="declined_after_them"),
+    ),
+)
+async def test_python_serves_a_declined_call_with_the_keywords_its_hooks_left(
+    prepared: Mapping[str, object] | None, served: tuple[Mapping[str, object], ...]
+) -> None:
+    error: Final = RustBridgeDeclined("python serves it")
+    if prepared is not None:
+        setattr(error, "prepared_kwargs", prepared)  # noqa: B010  # rust sets it on the exception it raises
+    calls: Final = recorder(error)
+    seen: Final[list[Mapping[str, object]]] = []  # mutable-ok: records what python was called with
+
+    async def python(kwargs: Mapping[str, object]) -> str:
+        seen.append(kwargs)
+        return PYTHON
+
+    async def rust(fn: Callable[[], str]) -> str:
+        return fn()
+
+    result: Final = await runtime.arun(
+        CONTEXT,
+        binding=binding(calls.rust),
+        native=rust,
+        python=lambda: python({"model": "m"}),
+        python_prepared=python,
+        rules=rules(Rollout.RUST_OPT_OUT),
+    )
+
+    assert result == PYTHON
+    assert tuple(seen) == served

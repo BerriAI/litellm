@@ -32,6 +32,8 @@ from litellm.types.decisions import (
     OpenAIDecisionResponse,
 )
 
+pytestmark = pytest.mark.usefixtures("python_decisions")
+
 
 @pytest.mark.parametrize(
     ("environment", "connection"),

@@ -1,46 +1,14 @@
-use std::sync::{Arc, Mutex, PoisonError};
-
-use litellm_host_python::json_from_py;
 use litellm_llms::{
     anthropic::model_capabilities::{bedrock_model_capabilities, messages_route_capabilities},
     base_llm::messages::context::{BedrockCapabilities, MessagesModelCapabilities},
     vertex_ai::common_utils::supported_regions,
 };
-use litellm_model_catalog::Catalog;
 use pyo3::{
-    exceptions::PyValueError,
     prelude::*,
     types::{PyBool, PyMapping},
 };
 
-use super::host::MODEL_CAPABILITIES_MODULE;
-
-type Version = (usize, usize, u64);
-
-static LIVE: Mutex<Option<(Version, Arc<Catalog>)>> = Mutex::new(None);
-
-fn live_catalog(py: Python<'_>) -> PyResult<Arc<Catalog>> {
-    let known = LIVE.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    let (version, document): (Version, Option<Bound<'_, PyAny>>) = py
-        .import(MODEL_CAPABILITIES_MODULE)?
-        .getattr("model_cost_document")?
-        .call1((known.as_ref().map(|(version, _)| *version),))?
-        .extract()?;
-    let Some(document) = document else {
-        return known
-            .map(|(_, catalog)| catalog)
-            .ok_or_else(|| PyValueError::new_err("the model map came back without a document"));
-    };
-    let body = serde_json::to_vec(&json_from_py(&document)?)
-        .map_err(|error| PyValueError::new_err(error.to_string()))?;
-    let catalog = Arc::new(
-        py.detach(|| Catalog::parse(&body))
-            .map_err(|error| PyValueError::new_err(error.to_string()))?
-            .value,
-    );
-    *LIVE.lock().unwrap_or_else(PoisonError::into_inner) = Some((version, Arc::clone(&catalog)));
-    Ok(catalog)
-}
+use crate::routes::model_catalog::live_catalog;
 
 /// The live model map's `supported_regions` for a Claude on Vertex AI model.
 pub(super) fn vertex_supported_regions(py: Python<'_>, model: &str) -> PyResult<Vec<String>> {

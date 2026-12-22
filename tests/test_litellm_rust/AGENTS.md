@@ -44,7 +44,7 @@
 
 # Layout
 
-- One folder per route (`ocr/`, `messages/`, `responses/`, `chat_completions/`), all using the same file names
+- One folder per route (`ocr/`, `messages/`, `responses/`, `chat_completions/`, `decisions/`), all using the same file names
   - `test_dispatch.py` which path the rules pick for each public call, and that the call reaches the native route
   - `test_requests.py` Python inputs that reach the wire
   - `test_failures.py` errors raised to the caller and rejection before provider IO

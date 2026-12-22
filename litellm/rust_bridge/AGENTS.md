@@ -49,8 +49,9 @@
 # Fallback
 
 - Native admission may pick Python before execution starts
-- A caller or deployment `api_base` the native URL parser reads otherwise than httpx and aiohttp (no host, credentials in the URL, a port Python cannot read, a missing http(s) scheme, whitespace, control or non-ASCII characters) goes to Python's client through `_unsendable_api_base` in `host/routes/messages.py`. The native parser can read a host out of such a base where Python refuses it, sending the operator's key to a host the configuration did not name or mean
-- A failure after execution starts is terminal and never triggers fallback
+- A caller or deployment `api_base` the native URL parser reads otherwise than httpx and aiohttp (no host, credentials in the URL, a port Python cannot read, a missing http(s) scheme, whitespace, control or non-ASCII characters) goes to Python's client through `is_unsendable_api_base` in `api_base.py`, on Messages and Decisions. The native parser can read a host out of such a base where Python refuses it, sending the operator's key to a host the configuration did not name or mean
+- A native Decisions call may also decline after its deployment hook ran and before it asks a provider for anything, once it has read the request the hook left. The decline carries the prepared keywords (`prepared_kwargs`), and `PublicDispatch` hands them to Python marked with `after_deployment_hooks`, so the setup and the hook run once
+- Any other failure after execution starts is terminal and never triggers fallback
 - Creating an unstarted native coroutine acquires no clients or credentials and captures no execution context
 
 # The `LITELLM_RUST` switch

@@ -26,6 +26,8 @@ from litellm.types.decisions import (
 from litellm.types.utils import LlmProviders
 from litellm.utils import ProviderConfigManager, Rules, function_setup
 
+pytestmark = pytest.mark.usefixtures("python_decisions")
+
 QUESTIONS: Final = {
     "available": {"type": "noul", "instructions": "Is this product available?"},
     "tier": {"type": "choice", "instructions": "Which tier is offered?", "criteria": {"free": "Free", "paid": "Paid"}},

@@ -161,6 +161,10 @@ mod _rust {
     #[pymodule_export]
     use crate::routes::clickhouse_spend::{ClickHouseSpendConfig, RustClickHouseSpendStorage};
     #[pymodule_export]
+    use crate::routes::decisions::{
+        adecisions, asystemone, decisions, decisions_resolve, systemone,
+    };
+    #[pymodule_export]
     use crate::routes::embeddings::{aembedding, embedding};
     #[pymodule_export]
     use crate::routes::messages::{amessages, messages, messages_optional_params};
@@ -237,6 +241,11 @@ mod tests {
                 "aocr",
                 "ocr_health_check_document",
                 "ocr_passthrough_response",
+                "decisions",
+                "adecisions",
+                "systemone",
+                "asystemone",
+                "decisions_resolve",
                 "embedding",
                 "aembedding",
                 "transcription",
