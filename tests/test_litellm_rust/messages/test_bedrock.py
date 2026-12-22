@@ -9,6 +9,7 @@ import struct
 import threading
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import replace
 from pathlib import Path
 from typing import Final, cast  # noqa: TID251  # narrows the untyped Messages entries to their call shape
@@ -23,8 +24,8 @@ from litellm.anthropic_beta_headers_manager import reload_beta_headers_config
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils import model_cost_table
 from litellm.llms.bedrock.base_aws_llm import AwsAuthError
+from litellm.llms.bedrock.chat import inference_profile_pricing
 from litellm.llms.bedrock.chat.inference_profile_pricing import (
-    INFERENCE_PROFILE_LOOKUP_TIMEOUT,
     INFERENCE_PROFILE_LOOKUPS_IN_FLIGHT,
     request_profile_pricing,
 )
@@ -71,6 +72,7 @@ def no_ambient_bedrock_auth(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 _OBJECT: Final = TypeAdapter(dict[str, object])
+_HANG_GUARD_SECONDS: Final = 60.0
 _RUST_ENTRY: Final = cast(  # cast-ok: the public entry's call shape, which dispatch sends to Rust
     Callable[..., Awaitable[object]], litellm.anthropic.messages.acreate
 )
@@ -177,7 +179,7 @@ class _GuardrailBilling(CustomLogger):
         self.billed.append(_OBJECT.validate_python(kwargs.get("standard_logging_object")).get("guardrail_information"))
 
     async def wait_for(self, count: int) -> None:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(_HANG_GUARD_SECONDS):
             while len(self.billed) < count:
                 await asyncio.sleep(0.01)
 
@@ -459,9 +461,13 @@ class _Billing(CustomLogger):
         self.billed.append(_OBJECT.validate_python(kwargs.get("standard_logging_object")))
 
     async def wait_for(self, count: int) -> None:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(_HANG_GUARD_SECONDS):
             while len(self.billed) < count:
                 await asyncio.sleep(0.01)
+
+
+def _lookups_wait_for_their_release() -> AbstractContextManager[None]:
+    return rebound(inference_profile_pricing, "INFERENCE_PROFILE_LOOKUP_TIMEOUT", _HANG_GUARD_SECONDS)
 
 
 def _fresh_profile_arn() -> str:
@@ -608,18 +614,23 @@ async def test_bedrock_invoke_profile_arn_returns_while_its_lookup_hangs_and_a_l
     billing: Final = _Billing()
     released: Final = threading.Event()
 
-    with recording_service() as control_plane, rebound(litellm, "callbacks", [billing]):
+    with (
+        recording_service() as control_plane,
+        rebound(litellm, "callbacks", [billing]),
+        _lookups_wait_for_their_release(),
+    ):
         control_plane.expected_requests = None
-        control_plane.enqueue(
-            replace(_profile_running(_PROFILE_MODEL), hold=Hold(released, INFERENCE_PROFILE_LOOKUP_TIMEOUT))
-        )
+        control_plane.enqueue(replace(_profile_running(_PROFILE_MODEL), hold=Hold(released, _HANG_GUARD_SECONDS)))
         by_arn: Final = {
             "model": f"bedrock/invoke/anthropic/{arn}",
             "aws_bedrock_control_plane_endpoint": control_plane.base_url,
         }
         await _answer(server, stream, model=f"bedrock/invoke/{_PROFILE_MODEL}")
+        await billing.wait_for(1)
         await _answer(server, stream, **by_arn)
+        await billing.wait_for(2)
         released.set()
+        await _until(lambda: _settled(str(by_arn["model"]), by_arn))
         await _answer(server, stream, **by_arn)
         await billing.wait_for(3)
         lookups: Final = [sent.path for sent in control_plane.requests]
@@ -644,11 +655,13 @@ def test_bedrock_invoke_profile_lookup_outlives_the_event_loop_of_the_call_that_
     billing: Final = _Billing()
     released: Final = threading.Event()
 
-    with recording_service() as control_plane, rebound(litellm, "callbacks", [billing]):
+    with (
+        recording_service() as control_plane,
+        rebound(litellm, "callbacks", [billing]),
+        _lookups_wait_for_their_release(),
+    ):
         control_plane.expected_requests = None
-        control_plane.enqueue(
-            replace(_profile_running(_PROFILE_MODEL), hold=Hold(released, INFERENCE_PROFILE_LOOKUP_TIMEOUT))
-        )
+        control_plane.enqueue(replace(_profile_running(_PROFILE_MODEL), hold=Hold(released, _HANG_GUARD_SECONDS)))
         by_arn: Final = {
             "model": f"bedrock/invoke/anthropic/{arn}",
             "aws_bedrock_control_plane_endpoint": control_plane.base_url,
@@ -656,6 +669,7 @@ def test_bedrock_invoke_profile_lookup_outlives_the_event_loop_of_the_call_that_
         asyncio.run(_billed_answer(server, billing, 1, model=f"bedrock/invoke/{_PROFILE_MODEL}"))
         asyncio.run(_billed_answer(server, billing, 2, **by_arn))
         released.set()
+        asyncio.run(_until(lambda: _settled(str(by_arn["model"]), by_arn)))
         asyncio.run(_billed_answer(server, billing, 3, **by_arn))
         lookups: Final = [sent.path for sent in control_plane.requests]
 
@@ -723,6 +737,66 @@ async def test_bedrock_invoke_profile_arn_with_a_model_id_costs_what_that_model_
     assert_served_natively(server, count=2)
 
 
+async def _ask(
+    surface: str, where: str, server: RecordingServer, python_served: RecordingServer, **deployment: object
+) -> None:
+    stream: Final = surface == "messages-stream"
+    chat: Final = {"api_base": python_served.base_url, **AWS, **deployment}
+    match (surface, where):
+        case ("chat", "router"):
+            router: Final = litellm.Router(model_list=[{"model_name": "profile", "litellm_params": chat}])
+            await router.acompletion(model="profile", messages=[{"role": "user", "content": "hi"}])
+        case ("chat", _):
+            await litellm.acompletion(messages=[{"role": "user", "content": "hi"}], **chat)
+        case (_, "router"):
+            await _answer_through_router(server, stream, {}, **deployment)
+        case _:
+            await _answer(server, stream, **deployment)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ("chat", "messages", "messages-stream"))
+@pytest.mark.parametrize("where", ("call", "named-credential", "router"))
+async def test_bedrock_profile_arn_given_as_the_model_id_is_priced_as_the_model_the_profile_runs(
+    server: RecordingServer, surface: str, where: str
+) -> None:
+    server.default_response = _answered(surface == "messages-stream")
+    server.expected_requests = 0 if surface == "chat" else 2
+    arn: Final = _fresh_profile_arn()
+    billing: Final = _Billing()
+    model_id: Final = {"model_id": arn}
+
+    with (
+        recording_service() as control_plane,
+        recording_service() as python_served,
+        rebound(litellm, "credential_list", _named({**AWS, **model_id})),
+        rebound(litellm, "callbacks", [billing]),
+    ):
+        control_plane.expected_requests = None
+        control_plane.default_response = _profile_running(_PROFILE_MODEL)
+        python_served.expected_requests = 2 if surface == "chat" else 0
+        python_served.default_response = ResponseSpec(body=MESSAGES_RESPONSE)
+        await _ask(
+            surface,
+            where,
+            server,
+            python_served,
+            model=f"bedrock/invoke/anthropic/my-claude-{uuid.uuid4().hex}",
+            aws_bedrock_control_plane_endpoint=control_plane.base_url,
+            **({"litellm_credential_name": "bedrock-deployment"} if where == "named-credential" else model_id),
+        )
+        await _ask(surface, "call", server, python_served, model=f"bedrock/invoke/{_PROFILE_MODEL}")
+        await billing.wait_for(2)
+        lookups: Final = [sent.path for sent in control_plane.requests]
+        invoked: Final = [sent.path for sent in (python_served if surface == "chat" else server).requests]
+
+    by_arn_cost, by_model_id_cost = (float(str(billed["response_cost"])) for billed in billing.billed)
+    assert by_model_id_cost > 0
+    assert math.isclose(by_arn_cost, by_model_id_cost)
+    assert lookups == [f"/inference-profiles/{quote(arn, safe='')}"]
+    assert invoked[0].startswith(f"/model/{quote(arn, safe='')}/invoke")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", (False, True), ids=("invoke", "stream"))
 @pytest.mark.parametrize(
@@ -763,41 +837,49 @@ async def test_bedrock_invoke_costs_the_rates_its_call_sets(
 
 
 async def _until(happened: Callable[[], bool]) -> None:
-    async with asyncio.timeout(INFERENCE_PROFILE_LOOKUP_TIMEOUT):
+    async with asyncio.timeout(_HANG_GUARD_SECONDS):
         while not happened():
             await asyncio.sleep(0.01)
 
 
+async def _answer_by(server: RecordingServer, stream: bool, through: str, **by_arn: object) -> None:
+    if through.startswith("router"):
+        await _answer_through_router(server, stream, {}, **by_arn)
+    else:
+        await _answer(server, stream, **by_arn)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", (False, True), ids=("invoke", "stream"))
+@pytest.mark.parametrize("through", ("call", "router", "call-with-pre-request-hook", "router-with-pre-request-hook"))
 async def test_bedrock_invoke_profile_arn_is_priced_by_a_lookup_that_settles_before_bedrock_answers(
-    server: RecordingServer, stream: bool
+    server: RecordingServer, stream: bool, through: str
 ) -> None:
     looked_up: Final = threading.Event()
     answered: Final = threading.Event()
     server.enqueue(_answered(stream))
-    server.enqueue(replace(_answered(stream), hold=Hold(answered, 2 * INFERENCE_PROFILE_LOOKUP_TIMEOUT)))
+    server.enqueue(replace(_answered(stream), hold=Hold(answered, _HANG_GUARD_SECONDS)))
     billing: Final = _Billing()
 
-    with recording_service() as control_plane, rebound(litellm, "callbacks", [billing]):
+    with recording_service() as control_plane, _lookups_wait_for_their_release():
+        hooks: Final = (_LooksUpProfilesAt(control_plane.base_url),) if through.endswith("pre-request-hook") else ()
         control_plane.expected_requests = None
-        control_plane.enqueue(
-            replace(_profile_running(_PROFILE_MODEL), hold=Hold(looked_up, INFERENCE_PROFILE_LOOKUP_TIMEOUT))
-        )
+        control_plane.enqueue(replace(_profile_running(_PROFILE_MODEL), hold=Hold(looked_up, _HANG_GUARD_SECONDS)))
         by_arn: Final = {
             "model": f"bedrock/invoke/anthropic/{_fresh_profile_arn()}",
             "aws_bedrock_control_plane_endpoint": control_plane.base_url,
         }
         profile: Final = request_profile_pricing(str(by_arn["model"]), "bedrock", {**AWS, **by_arn})
         assert profile is not None
-        await _answer(server, stream, model=f"bedrock/invoke/{_PROFILE_MODEL}")
-        late: Final = asyncio.create_task(_answer(server, stream, **by_arn))
-        await _until(lambda: len(server.requests) == 2)
-        looked_up.set()
-        await _until(lambda: profile.settled_model_id() is not None)
-        answered.set()
-        await late
-        await billing.wait_for(2)
+        with rebound(litellm, "callbacks", [billing, *hooks]):
+            await _answer(server, stream, model=f"bedrock/invoke/{_PROFILE_MODEL}")
+            late: Final = asyncio.create_task(_answer_by(server, stream, through, **by_arn))
+            await _until(lambda: len(server.requests) == 2)
+            looked_up.set()
+            await _until(lambda: profile.settled_model_id() is not None)
+            answered.set()
+            await late
+            await billing.wait_for(2)
 
     by_model_id, by_arn_cost = (float(str(billed["response_cost"])) for billed in billing.billed)
     assert by_model_id > 0
@@ -845,13 +927,14 @@ async def test_bedrock_invoke_profile_lookups_for_many_aws_sessions_never_run_mo
     model: Final = f"bedrock/invoke/anthropic/{_fresh_profile_arn()}"
     tokens: Final = tuple(f"session-{index}" for index in range(2 * INFERENCE_PROFILE_LOOKUPS_IN_FLIGHT + 1))
 
-    with recording_service() as control_plane:
+    with recording_service() as control_plane, _lookups_wait_for_their_release():
         control_plane.expected_requests = INFERENCE_PROFILE_LOOKUPS_IN_FLIGHT + 1
         control_plane.default_response = replace(
-            _profile_running(_PROFILE_MODEL), hold=Hold(stalled, INFERENCE_PROFILE_LOOKUP_TIMEOUT)
+            _profile_running(_PROFILE_MODEL), hold=Hold(stalled, _HANG_GUARD_SECONDS)
         )
         sessions: Final = tuple(_as_session(model, control_plane, token) for token in tokens)
         await asyncio.gather(*(_answer(server, False, **session) for session in sessions))
+        await _until(lambda: len(control_plane.requests) >= INFERENCE_PROFILE_LOOKUPS_IN_FLIGHT)
         stalled_lookups: Final = len(control_plane.requests)
         stalled.set()
         await _until(
@@ -874,23 +957,33 @@ _CONVERSE_RESPONSE: Final = {
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("route", "key", "surface"),
+    ("route", "key", "surface", "given_as"),
     (
         *(
-            ("invoke/anthropic/", key, surface)
-            for key, surface in itertools.product(
-                ("{arn}", "bedrock/{arn}", "bedrock/converse/{arn}"), ("chat", "messages", "messages-stream")
+            ("invoke/anthropic/", key, surface, given_as)
+            for key, surface, given_as in itertools.product(
+                ("{arn}", "bedrock/{arn}", "bedrock/converse/{arn}"),
+                ("chat", "messages", "messages-stream"),
+                ("model", "model_id"),
             )
         ),
-        ("nova/", "bedrock/{arn}", "chat"),
+        *(("invoke/anthropic/", "{model}", surface, "model_id") for surface in ("chat", "messages", "messages-stream")),
+        ("nova/", "bedrock/{arn}", "chat", "model"),
     ),
 )
 async def test_bedrock_profile_arn_costs_the_cost_map_row_that_spares_it_the_lookup(
-    server: RecordingServer, monkeypatch: pytest.MonkeyPatch, route: str, key: str, surface: str
+    server: RecordingServer, monkeypatch: pytest.MonkeyPatch, route: str, key: str, surface: str, given_as: str
 ) -> None:
     arn: Final = _fresh_profile_arn()
+    named: Final = (
+        {"model": f"bedrock/{route}{arn}"}
+        if given_as == "model"
+        else {"model": f"bedrock/{route}my-claude-{uuid.uuid4().hex}", "model_id": arn}
+    )
     monkeypatch.setitem(
-        litellm.model_cost, key.format(arn=arn), {**_ROW_RATES, "litellm_provider": "bedrock", "mode": "chat"}
+        litellm.model_cost,
+        key.format(arn=arn, model=named["model"]),
+        {**_ROW_RATES, "litellm_provider": "bedrock", "mode": "chat"},
     )
     model_cost_table.changed_in_place()
     stream: Final = surface == "messages-stream"
@@ -908,10 +1001,7 @@ async def test_bedrock_profile_arn_costs_the_cost_map_row_that_spares_it_the_loo
         python_served.default_response = ResponseSpec(
             body=MESSAGES_RESPONSE if route.startswith("invoke") else _CONVERSE_RESPONSE
         )
-        deployment: Final = {
-            "model": f"bedrock/{route}{arn}",
-            "aws_bedrock_control_plane_endpoint": control_plane.base_url,
-        }
+        deployment: Final = {**named, "aws_bedrock_control_plane_endpoint": control_plane.base_url}
         if surface == "chat":
             await litellm.acompletion(
                 messages=[{"role": "user", "content": "hi"}], api_base=python_served.base_url, **AWS, **deployment

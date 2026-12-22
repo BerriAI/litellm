@@ -41,7 +41,10 @@ fn run_messages(py: Python<'_>, call: RustCall<'_>, asynchronous: bool) -> PyRes
             std::sync::Arc::clone(&hooked_request),
         ))
         .with(hooks)
-        .with(profile_lookup::ProfileLookup::new(&call.base));
+        .with(profile_lookup::ProfileLookup::new(
+            &call.base,
+            std::sync::Arc::clone(&hooked_request),
+        ));
     let modify_params = ModifyParams::new(&call.args, &call.kwargs)?;
     crate::routes::run_public_call_after_policy(
         py,

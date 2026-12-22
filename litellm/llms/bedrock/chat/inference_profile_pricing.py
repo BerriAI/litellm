@@ -359,6 +359,11 @@ def _credential_identity(request_params: Mapping[str, object], api_key: str | No
     return hashlib.sha256(repr(credentials).encode()).hexdigest()
 
 
+def _invoked_profile_arn(model: str, invoked_model_id: object) -> re.Match[str] | None:
+    invoked: Final = model if invoked_model_id is None else invoked_model_id
+    return _APPLICATION_PROFILE_ARN.search(invoked) if isinstance(invoked, str) else None
+
+
 def application_profile_pricing(
     model: str,
     request_params: Mapping[str, object],
@@ -367,11 +372,16 @@ def application_profile_pricing(
     client: HTTPHandler | AsyncHTTPHandler | None,
     models: InferenceProfileModels = INFERENCE_PROFILE_MODELS,
 ) -> ApplicationProfilePricing | None:
-    match: Final = _APPLICATION_PROFILE_ARN.search(model)
-    if match is None or isinstance(request_params.get("model_id"), str):
+    invoked_model_id: Final = request_params.get("model_id")
+    match: Final = _invoked_profile_arn(model, invoked_model_id)
+    if match is None:
         return None
+    model_rate_key: Final = _rate_key((model, strip_bedrock_routing_prefix(model)))
+    if model_rate_key is not None and invoked_model_id is not None:
+        return None
+    arn: Final = match["arn"]
     return ApplicationProfilePricing(
-        arn=match["arn"],
+        arn=arn,
         profile_region=match["region"],
         model=model,
         request_params=MappingProxyType(dict(request_params)),
@@ -380,12 +390,11 @@ def application_profile_pricing(
         client=client if isinstance(client, HTTPHandler) else None,
         models=models,
         identity=_credential_identity(request_params, api_key),
-        rate_key=_rate_key(model, match["arn"]),
+        rate_key=model_rate_key or _rate_key((arn, f"bedrock/{arn}", f"bedrock/converse/{arn}")),
     )
 
 
-def _rate_key(model: str, arn: str) -> str | None:
-    names: Final = (model, strip_bedrock_routing_prefix(model), arn, f"bedrock/{arn}", f"bedrock/converse/{arn}")
+def _rate_key(names: tuple[str, ...]) -> str | None:
     keys: Final = (cached_cost_map_key(name, LlmProviders.BEDROCK.value) for name in dict.fromkeys(names))
     return next((key for key in keys if key is not None and cost_map_key_prices_anything(key)), None)
 
@@ -393,8 +402,7 @@ def _rate_key(model: str, arn: str) -> str | None:
 def priced_by_profile(model: str, invoked_model_id: object) -> bool:
     return (
         BedrockModelInfo.get_bedrock_route(model) in ("invoke", "converse")
-        and _APPLICATION_PROFILE_ARN.search(model) is not None
-        and not isinstance(invoked_model_id, str)
+        and _invoked_profile_arn(model, invoked_model_id) is not None
     )
 
 

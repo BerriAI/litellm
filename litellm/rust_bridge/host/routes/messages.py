@@ -63,7 +63,7 @@ from litellm.litellm_core_utils.litellm_logging import (
     use_custom_pricing_for_model,
 )
 from litellm.litellm_core_utils.model_latest_aliases import is_model_latest_alias
-from litellm.litellm_core_utils.per_call_pricing import per_call_model_info
+from litellm.litellm_core_utils.per_call_pricing import per_call_model_info, request_set_prices
 from litellm.litellm_core_utils.provider_affinity import (
     ANTHROPIC_MESSAGES_PROTOCOL_HEADERS,
     add_provider_affinity_header,
@@ -1758,16 +1758,20 @@ def _with_call_settings(
     if mock is not None:
         return replace(configured, model=model, mock_response=mock)
     model_id: Final = _invoked_model_id(request)
+    profile: Final = _profile_pricing(request) if isinstance(logger, LiteLLMLoggingObj) else None
+    profile_model: Final = None if profile is None else profile.settled_model_id()
     if isinstance(logger, LiteLLMLoggingObj):
         logger.set_price_region(_bedrock_price_region(request))
-        _price_like_chat(request, logger, model_id)
+        _price_like_chat(request, logger, model_id, profile_model)
     return replace(
         configured,
         model=model,
         stream_cost_model=_stream_cost_model(request),
         extra_headers=_affinity_extra_headers(request, model, explicit_provider),
         mcp_gateway=_takes_mcp_gateway(request),
-        pricing=_pricing_identity(request, logger),
+        pricing=_pricing_identity(
+            request, logger, profile_model, profile_pending=profile is not None and profile_model is None
+        ),
     )
 
 
@@ -1793,21 +1797,26 @@ def _invoked_model_id(request: Mapping[str, object]) -> str | None:
     )
 
 
-def _price_like_chat(request: Mapping[str, object], logger: LiteLLMLoggingObj, model_id: str | None) -> None:
+def _price_like_chat(
+    request: Mapping[str, object], logger: LiteLLMLoggingObj, model_id: str | None, profile_model: str | None
+) -> None:
     provider: Final = _resolved_provider(request)
     logger.set_per_call_pricing(
-        None if provider is None else per_call_model_info(_requested_model(request), provider, request, "chat")
+        None if provider is None else per_call_model_info(_requested_model(request), provider, request, "chat"),
+        request_set_prices(request),
     )
     if model_id is not None:
         logger.price_as_invoked_model(model_id)
+    if profile_model is not None:
+        logger.price_as_base_model(profile_model)
+
+
+def _priced_by_rates(request: Mapping[str, object]) -> bool:
+    return use_custom_pricing_for_model(litellm_params=request) or router_pricing_provider(request) is not None
 
 
 def _priced_another_way(request: Mapping[str, object]) -> bool:
-    return (
-        _invoked_model_id(request) is not None
-        or use_custom_pricing_for_model(litellm_params=request)
-        or router_pricing_provider(request) is not None
-    )
+    return _invoked_model_id(request) is not None or _priced_by_rates(request)
 
 
 def _configured_base_model(request: Mapping[str, object]) -> str | None:
@@ -1826,41 +1835,38 @@ def profile_lookup(request: Mapping[str, object]) -> Coroutine[object, object, s
 
 
 def _profile_lookup(request: Mapping[str, object]) -> Coroutine[object, object, str | None] | None:
-    resolved: Final = _with_named_credential(request)
-    if (
-        resolved.get("mock_response") is not None
-        or _priced_another_way(resolved)
-        or _configured_base_model(resolved) is not None
-    ):
-        return None
-    pricing: Final = _profile_pricing(resolved)
+    pricing: Final = _profile_pricing(request)
     return None if pricing is None else pricing.amodel_id()
 
 
-def _profile_pricing(resolved: Mapping[str, object]) -> ApplicationProfilePricing | None:
+def _profile_pricing(request: Mapping[str, object]) -> ApplicationProfilePricing | None:
+    resolved: Final = _with_named_credential(request)
+    if (
+        resolved.get("mock_response") is not None
+        or _priced_by_rates(resolved)
+        or _configured_base_model(resolved) is not None
+    ):
+        return None
     return request_profile_pricing(str(resolved["model"]), _resolved_provider(resolved), resolved)
-
-
-def _profile_model(request: Mapping[str, object], logger: LiteLLMLoggingObj) -> str | None:
-    pricing: Final = _profile_pricing(_with_named_credential(request))
-    model_id: Final = None if pricing is None else pricing.settled_model_id()
-    if model_id is not None:
-        logger.price_as_base_model(model_id)
-    return model_id
 
 
 def price_if_settled(request: Mapping[str, object]) -> None:
     logger: Final = request.get("litellm_logging_obj")
-    if isinstance(logger, LiteLLMLoggingObj):
-        _profile_model(request, logger)
+    pricing: Final = _profile_pricing(request) if isinstance(logger, LiteLLMLoggingObj) else None
+    model_id: Final = None if pricing is None else pricing.settled_model_id()
+    if isinstance(logger, LiteLLMLoggingObj) and model_id is not None:
+        logger.price_as_base_model(model_id)
 
 
-def _pricing_identity(request: Mapping[str, object], logger: object) -> PricingIdentity | None:
+def _pricing_identity(
+    request: Mapping[str, object], logger: object, profile_model: str | None, profile_pending: bool
+) -> PricingIdentity | None:
     """What the Rust route prices the call with, or ``None`` for a call ``completion_cost`` prices another way: custom
-    pricing, a pricing provider override or an invoked Bedrock model id. The deployment facts come from this attempt's
-    routed request, since on the proxy the logger still names the previous attempt's deployment during a retry or a
+    pricing, a pricing provider override, an invoked Bedrock model id, or a profile lookup still running, whose model
+    ``price_if_settled`` hands the logger once Bedrock answers. The deployment facts come from this attempt's routed
+    request, since on the proxy the logger still names the previous attempt's deployment during a retry or a
     fallback."""
-    if not isinstance(logger, LiteLLMLoggingObj) or _priced_another_way(request):
+    if not isinstance(logger, LiteLLMLoggingObj) or profile_pending or _priced_another_way(request):
         return None
     # Let the same logger price stream events and final spend. The native meter only
     # knows token rates and cannot tell covered usage from paid overage.
@@ -1872,7 +1878,7 @@ def _pricing_identity(request: Mapping[str, object], logger: object) -> PricingI
     configured_base_model: Final = _configured_base_model(request)
     return PricingIdentity(
         deployment_id=priced_router_model_id(request),
-        base_model=configured_base_model if configured_base_model is not None else _profile_model(request, logger),
+        base_model=configured_base_model if configured_base_model is not None else profile_model,
         region=resolve_mantle_region_for_cost(custom_llm_provider=provider, litellm_params=request, model=model)
         or (logger.price_region if provider == "bedrock" else None),
         vertex_location=resolve_vertex_location_for_cost(

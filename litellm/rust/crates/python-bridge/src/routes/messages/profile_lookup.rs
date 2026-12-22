@@ -1,3 +1,5 @@
+use std::sync::PoisonError;
+
 use litellm_host::{hooks::CallHooks, lifecycle::ExecutionEvent};
 use litellm_host_python::{
     Error, HookStep, PythonCallEvent, PythonOwned, PythonRuntime, effective_py_args,
@@ -8,21 +10,32 @@ use pyo3::{
     types::PyDict,
 };
 
-use super::host::ROUTE_HOST_MODULE;
+use super::{agentic::HookedRequest, host::ROUTE_HOST_MODULE};
 
 pub(super) struct ProfileLookup {
     base: Option<Py<PyDict>>,
     arguments: Option<Py<PyDict>>,
     looked_up: Option<Py<PyDict>>,
+    hooked: HookedRequest,
 }
 
 impl ProfileLookup {
-    pub(super) fn new(base: &Bound<'_, PyDict>) -> Self {
+    pub(super) fn new(base: &Bound<'_, PyDict>, hooked: HookedRequest) -> Self {
         Self {
             base: Some(base.clone().unbind()),
             arguments: None,
             looked_up: None,
+            hooked,
         }
+    }
+
+    fn priced_request(&self, py: Python<'_>) -> Option<Py<PyDict>> {
+        self.hooked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .or(self.looked_up.as_ref())
+            .map(|request| request.clone_ref(py))
     }
 
     fn resume(
@@ -66,10 +79,8 @@ impl CallHooks<PythonRuntime> for ProfileLookup {
         py: Python<'_>,
         event: PythonCallEvent<'_>,
     ) -> PyResult<HookStep<Self, ()>> {
-        if let (
-            PythonCallEvent::Execution(ExecutionEvent::ProviderResponseReceived { .. }),
-            Some(request),
-        ) = (event, &self.looked_up)
+        if let PythonCallEvent::Execution(ExecutionEvent::ProviderResponseReceived { .. }) = event
+            && let Some(request) = self.priced_request(py)
         {
             py.import(ROUTE_HOST_MODULE)?
                 .getattr("price_if_settled")?

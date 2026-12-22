@@ -592,7 +592,7 @@ def warn_on_unpriced_bedrock_application_profile(deployment: Deployment) -> str 
     if profile_arn is None:
         return None
     params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.litellm_params.model_dump(exclude_none=True))
-    if not _bedrock_profile(params, model) or priced_by_profile(model, params.get("model_id")):
+    if not _bedrock_profile(params, model):
         return None
     params_base_model: Final = params.get("base_model")
     base_model_field, billed_base_model = (
@@ -600,15 +600,15 @@ def warn_on_unpriced_bedrock_application_profile(deployment: Deployment) -> str 
         if isinstance(params_base_model, str) and params_base_model
         else ("model_info.base_model", deployment.model_info.base_model)
     )
-    billed_model: Final = base_model_for_pricing(billed_base_model) or _invoked_cost_map_model(deployment, params)
-    if base_model_declares_rates(billed_model, "bedrock"):
-        return None
     custom_pricing: Final = {
         field: value
         for field in CustomPricingLiteLLMParams.model_fields
         if (value := params.get(field, deployment.model_info.get(field))) is not None
     }
-    if cost_map_entry_prices_anything(custom_pricing):
+    if not billed_base_model and not custom_pricing and priced_by_profile(model, params.get("model_id")):
+        return None
+    billed_model: Final = base_model_for_pricing(billed_base_model) or _invoked_cost_map_model(deployment, params)
+    if base_model_declares_rates(billed_model, "bedrock") or cost_map_entry_prices_anything(custom_pricing):
         return None
     model_name: Final = deployment.model_info.team_public_model_name or deployment.model_name
     warning: Final = (
