@@ -100,9 +100,10 @@ export const buildPartialViewPayload = (
   const together = (table: typeof SENT_TOGETHER) => edited.flatMap((key) => table[key] ?? []);
   const sent = [...edited, ...together(SENT_TOGETHER)];
 
-  const info = editedEntries(next.payload.mcp_info, saved.payload.mcp_info);
+  const editedInfo = editedEntries(next.payload.mcp_info, saved.payload.mcp_info);
   // With the name cleared, the builder names the server after its URL, which here may be only the host.
-  if (opened.url && info.server_name === opened.url) info.server_name = null;
+  const namedAfterUrl = !values.server_name && opened.url && editedInfo.server_name === opened.url;
+  const info = namedAfterUrl ? { ...editedInfo, server_name: null } : editedInfo;
   const newer = changedKeys(latest, opened).filter((key) => key !== "mcp_info");
   const newerInfo = changedKeys(latest.mcp_info, opened.mcp_info);
   const compared = [...sent, ...together(COMPARED_WITH)];

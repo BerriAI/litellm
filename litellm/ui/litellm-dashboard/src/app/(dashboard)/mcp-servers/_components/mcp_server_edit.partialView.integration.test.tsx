@@ -208,12 +208,16 @@ describe("MCPServerEdit that shows part of the server", () => {
     setSecureItem("litellm-mcp-oauth-result", JSON.stringify({ state: "s1", code: "c" }));
     const formValues = { ...SERVER, description: "mine", static_headers: [{ header: "X-Key", value: "[hidden]" }] };
     setSecureItem(EDIT_OAUTH_UI_STATE_KEY, JSON.stringify({ serverId: "srv_1", formValues, opened: SERVER }));
-    render(editor(SERVER, true));
+    const partial = render(editor(SERVER, true));
     await waitFor(() => expect(screen.getByLabelText("Description")).toHaveValue("mine"));
     const expected = { server_id: "srv_1", description: "mine", mcp_info: { description: "mine" } };
     expect(await saveAndReadBody()).toEqual(expected);
     expect(networking.exchangeMcpOAuthToken).not.toHaveBeenCalled();
     expect(networking.storeMCPOAuthUserCredential).not.toHaveBeenCalled();
+    partial.unmount();
+    render(editor(SERVER));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(networking.exchangeMcpOAuthToken).not.toHaveBeenCalled();
   });
 
   it("drops a draft that was made while the whole server was visible", async () => {

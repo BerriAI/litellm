@@ -207,6 +207,12 @@ describe("buildPartialViewPayload", () => {
     expect(sent({ server_name: "" })).toEqual(expected);
   });
 
+  it("keeps a typed name that matches the shown URL", () => {
+    const name = "https://mcp.example.com";
+    const expected = { server_id: "srv", server_name: name, alias: "search", mcp_info: { server_name: name } };
+    expect(sent({ server_name: name })).toEqual(expected);
+  });
+
   it.each([
     ["the same field", { rpm: 60 }, { rpm: 77 }],
     ["the same info", { description: "mine" }, { mcp_info: { ...OPENED.mcp_info, description: "theirs" } }],
