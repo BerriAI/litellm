@@ -14319,6 +14319,7 @@
       "description": "任何能访问网关的人都可在没有 LiteLLM 密钥的情况下调用此服务器。调用方的 Authorization 请求头会原样转发至上游，密钥和团队级速率限制及费用追踪不再适用，认证完全由上游负责。如果仍需 LiteLLM 认证，请选择 OAuth 委托。"
     },
     "servers": {
+      "permissionsUnavailable": "无法加载您的权限。您的角色允许的某些操作可能未显示。请重新加载页面重试。",
       "sort": {
         "label": "排序",
         "options": {

@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, it, expect, vi, beforeEach } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { NuqsTestingAdapter, type OnUrlUpdateFunction } from "nuqs/adapters/testing";
-import { chooseSelectOption, fireEvent } from "@/../tests/test-utils";
+import { chooseSelectOption, fireEvent, jsonResponse } from "@/../tests/test-utils";
 import MCPServers from "./mcp_servers";
 import type { MCPServer } from "@/components/mcp_tools/types";
 import * as networking from "@/components/networking";
@@ -42,6 +42,7 @@ vi.mock("@/components/networking", () => ({
   fetchMCPGatewaySessions: vi.fn(),
   terminateMCPGatewaySessions: vi.fn(),
   getUiConfig: vi.fn().mockResolvedValue({}),
+  getUiSettings: vi.fn().mockResolvedValue({}),
   getMCPSemanticFilterSettings: vi.fn().mockResolvedValue({}),
 }));
 
@@ -501,5 +502,100 @@ describe("MCPServers catalog install", () => {
     renderPage("", { userRole: "proxy_admin" });
     await userEvent.click(await screen.findByRole("button", { name: /Add New MCP Server/ }));
     expect(await screen.findByRole("button", { name: "Install Notion" })).toBeInTheDocument();
+  });
+});
+
+const PERMISSIONS_PATH = "/management/v1/users/me/permissions";
+
+const stubPermissions = (answer: () => Response) =>
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const url = input instanceof Request ? input.url : String(input);
+    return url.includes(PERMISSIONS_PATH) ? answer() : jsonResponse({});
+  });
+
+const permissionRequests = () =>
+  vi
+    .mocked(globalThis.fetch)
+    .mock.calls.filter(([input]) => (input instanceof Request ? input.url : String(input)).includes(PERMISSIONS_PATH));
+
+const UNAVAILABLE = /Your permissions could not be loaded/;
+
+const tabNames = () => screen.getAllByRole("tab").map((tab) => tab.textContent);
+
+const headerButtons = () =>
+  ["Import from JSON", "+ Add New MCP Server", "+ Submit MCP Server"].filter((name) =>
+    screen.queryByRole("button", { name }),
+  );
+
+const cardMenuItems = async () => {
+  const trigger = screen.queryAllByRole("button", { name: /actions/i })[0];
+  if (!trigger) return [];
+  await userEvent.click(trigger);
+  return (await screen.findAllByRole("menuitem")).map((item) => item.textContent);
+};
+
+const EVERYONE_TABS = ["All Servers", "Toolsets", "Connect"];
+const ADMIN_TABS = [...EVERYONE_TABS, "Semantic Filter", "Tool Search", "Network Settings", "Submitted MCPs"];
+const ADMIN_BUTTONS = ["Import from JSON", "+ Add New MCP Server"];
+
+describe("MCPServers with roles", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    window.sessionStorage.clear();
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue(urlServers);
+    vi.mocked(networking.fetchMCPServerHealth).mockResolvedValue([]);
+    vi.mocked(networking.getUiSettings).mockResolvedValue({ enable_roles: true });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.mocked(networking.getUiSettings).mockResolvedValue({});
+  });
+
+  const admin = { isViewOnly: false, buttons: ADMIN_BUTTONS, canDelete: true };
+  const member = { tabs: EVERYONE_TABS, buttons: ["+ Submit MCP Server"], canDelete: false };
+
+  it.each([
+    { ...admin, userRole: "Admin", tabs: [...ADMIN_TABS, "Live Connections"] },
+    { ...admin, userRole: "Admin", tabs: [...ADMIN_TABS, "Live Connections"], isViewOnly: true, canDelete: false },
+    { ...admin, userRole: "org_admin", tabs: ADMIN_TABS },
+    { ...member, userRole: "Internal User", isViewOnly: false },
+    { ...member, userRole: "Internal Viewer", isViewOnly: true },
+  ])(
+    "with roles off shows $userRole (view only: $isViewOnly) main's controls and asks for no permissions",
+    async ({ userRole, isViewOnly, tabs, buttons, canDelete }) => {
+      vi.mocked(networking.getUiSettings).mockResolvedValue({});
+      stubPermissions(() => jsonResponse({ permissions: ["mcp.server.delete"] }));
+      const props = { userRole, isViewOnly };
+
+      renderPage("", props);
+      await screen.findByText("Alpha");
+
+      expect(tabNames()).toEqual(tabs);
+      expect(headerButtons()).toEqual(buttons);
+      expect((await cardMenuItems()).includes("Delete")).toBe(canDelete);
+      expect(permissionRequests()).toEqual([]);
+      expect(screen.queryByText(UNAVAILABLE)).not.toBeInTheDocument();
+    },
+  );
+
+  it("shows the settings of a server to someone who may see its configuration", async () => {
+    stubPermissions(() => jsonResponse({ permissions: ["mcp.server.read", "mcp.server.config.read"] }));
+
+    renderPage("?server=alpha", { userRole: "Internal User" });
+
+    expect(await screen.findByRole("tab", { name: "Settings" })).toBeInTheDocument();
+  });
+
+  it("says once that permissions could not be loaded and keeps the page as it was", async () => {
+    stubPermissions(() => jsonResponse({ error: "unavailable" }, 500));
+
+    renderPage("", { userRole: "org_admin" });
+
+    expect(await screen.findByText(UNAVAILABLE)).toBeInTheDocument();
+    expect(screen.getAllByText(UNAVAILABLE)).toHaveLength(1);
+    expect(tabNames()).toEqual(ADMIN_TABS);
+    expect(headerButtons()).toEqual(ADMIN_BUTTONS);
+    expect((await cardMenuItems()).includes("Delete")).toBe(true);
   });
 });
