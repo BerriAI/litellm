@@ -74,6 +74,7 @@ from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.integrations.custom_logger_v2.selection import RequestSelection
 from litellm.litellm_core_utils.core_helpers import (
     apply_best_effort_alias,
+    as_object_list,
     as_str_mapping,
     attribute_or_none,
     decoded_json_object,
@@ -508,7 +509,7 @@ from litellm.types.litellm_params import (
     PROMPT_MANAGEMENT_APPLIED_FIELD,
     STREAM_USAGE_INJECTED_FIELD,
 )
-from litellm.types.llms.anthropic import ANTHROPIC_API_HEADERS
+from litellm.types.llms.anthropic import ANTHROPIC_ADVISOR_TOOL_TYPE, ANTHROPIC_API_HEADERS
 from litellm.types.router import (
     BaggageMappedTagsStamp,
     ForwardedClientHeaders,
@@ -4233,6 +4234,11 @@ async def add_litellm_data_to_request(
         user_api_key_dict=user_api_key_dict,
     )
 
+    _update_advisor_models_if_team_alias_exists(
+        data=cast(dict[str, object], data),  # cast-ok: request body is a str-keyed JSON object
+        user_api_key_dict=user_api_key_dict,
+    )
+
     # Key Model Aliases
     _update_model_if_key_alias_exists(
         data=data,
@@ -4753,6 +4759,29 @@ def _update_model_if_team_alias_exists(
         _warn_stale_team_alias_once(rewrite.warning.key, rewrite.warning.message, *rewrite.warning.args)
     if rewrite.target is not None:
         data["model"] = rewrite.target
+
+
+def _advisor_tool_with_team_alias(tool: object, user_api_key_dict: UserAPIKeyAuth, llm_router: Router | None) -> object:
+    fields: Final = as_str_mapping(tool)
+    if fields is None or fields.get("type") != ANTHROPIC_ADVISOR_TOOL_TYPE:
+        return tool
+    target: Final = team_alias_target(fields.get("model"), user_api_key_dict, llm_router)
+    return tool if target is None else {**fields, "model": target}
+
+
+def _update_advisor_models_if_team_alias_exists(
+    data: dict[str, object],  # mutable-ok: request preparation rewrites the body tools in place
+    user_api_key_dict: UserAPIKeyAuth,
+) -> None:
+    """Point each native advisor tool's model at the team's alias target, as is done for ``model``."""
+    tools: Final = as_object_list(data.get("tools"))
+    if not tools or not user_api_key_dict.team_model_aliases:
+        return
+    from litellm.proxy.proxy_server import llm_router
+
+    data["tools"] = [  # rebind-ok: data is an out-param
+        _advisor_tool_with_team_alias(tool, user_api_key_dict, llm_router) for tool in tools
+    ]
 
 
 @dataclass(frozen=True, slots=True)

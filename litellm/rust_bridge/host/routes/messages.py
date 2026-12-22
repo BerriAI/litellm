@@ -412,7 +412,7 @@ def body_params(
 ) -> Mapping[str, object]:
     """`shapes_invoke_tools` is set by Rust for a Bedrock invoke call, whose Python transform shapes the caller's
     own tool dicts in place."""
-    fields: Final = _with_native_advisor_models(_body_fields(request))
+    fields: Final = _with_native_advisor_models(_body_fields(request), request)
     if shapes_invoke_tools:
         _shape_bedrock_tools(fields.get("tools"), str(request["model"]).removeprefix("bedrock/"))
     if not detectors.cache_control_injection(NativeCall(args=(), kwargs=request, base={})):
@@ -422,14 +422,18 @@ def body_params(
         **fields,
         "messages": messages,
         **({"system": system} if "system" in fields else {}),
-        **({"tools": with_resolved_native_advisor_models(tools)} if tools is not None and "tools" in fields else {}),
+        **(
+            {"tools": with_resolved_native_advisor_models(tools, request)}
+            if tools is not None and "tools" in fields
+            else {}
+        ),
     }
 
 
-def _with_native_advisor_models(fields: Mapping[str, object]) -> Mapping[str, object]:
+def _with_native_advisor_models(fields: Mapping[str, object], request: Mapping[str, object]) -> Mapping[str, object]:
     if "tools" not in fields:
         return fields
-    return {**fields, "tools": with_resolved_native_advisor_models(fields["tools"])}
+    return {**fields, "tools": with_resolved_native_advisor_models(fields["tools"], request)}
 
 
 def _with_deployment_effort(params: Mapping[str, object], request: Mapping[str, object]) -> Mapping[str, object]:

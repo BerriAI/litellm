@@ -169,7 +169,6 @@ from ..common_utils import (
     refusal_params,
     requests_thinking,
     requires_native_compaction_beta,
-    resolve_native_advisor_model,
     stop_reason_provider_specific_fields,
     strip_advisor_blocks_from_messages,
     tool_search_result_renamed,
@@ -177,6 +176,7 @@ from ..common_utils import (
     validated_object_list,
     validated_object_mapping,
     with_mcp_toolsets,
+    with_resolved_native_advisor_models,
     without_stale_tool_search_results,
 )
 
@@ -1668,7 +1668,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             _advisor_tool: Final = AnthropicAdvisorTool(
                 type=ANTHROPIC_ADVISOR_TOOL_TYPE,
                 name="advisor",
-                model=resolve_native_advisor_model(advisor_model),
+                model=advisor_model,
             )
             if _tool_dict.get("max_uses") is not None:
                 _advisor_tool["max_uses"] = _tool_dict["max_uses"]
@@ -3152,8 +3152,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             )
             or []
         )
-        tools: Final = self.add_code_execution_tool(messages=anthropic_messages, tools=_tools)
-        if len(tools) > 1:
+        tools: Final = with_resolved_native_advisor_models(
+            self.add_code_execution_tool(messages=anthropic_messages, tools=_tools), litellm_params
+        )
+        if tools:
             optional_params["tools"] = tools
 
         ## Load Config

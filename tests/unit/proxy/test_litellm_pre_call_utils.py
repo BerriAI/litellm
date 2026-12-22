@@ -3403,7 +3403,10 @@ _GUESSED_TEAM_REDACTION_WARNING: Final = (
     "callback_settings, success_callback, callback_vars, warnings",
     [
         pytest.param(
-            {"success_callback": ["langfuse"], "callback_vars": {"bogus_var": "x", "langfuse_secret_key": "stored-marker-value"}},
+            {
+                "success_callback": ["langfuse"],
+                "callback_vars": {"bogus_var": "x", "langfuse_secret_key": "stored-marker-value"},
+            },
             [],
             {},
             (f"{_INVALID_TEAM_VARS_WARNING}callback_vars.bogus_var",),
@@ -3412,7 +3415,11 @@ _GUESSED_TEAM_REDACTION_WARNING: Final = (
         pytest.param(
             {
                 "success_callback": ["langfuse"],
-                "callback_vars": {"langfuse_hosst": "x", "langfuse_secret_key": "stored-marker-value", "turn_off_message_logging": "true"},
+                "callback_vars": {
+                    "langfuse_hosst": "x",
+                    "langfuse_secret_key": "stored-marker-value",
+                    "turn_off_message_logging": "true",
+                },
             },
             [],
             {"turn_off_message_logging": "true"},
@@ -3420,7 +3427,10 @@ _GUESSED_TEAM_REDACTION_WARNING: Final = (
             id="unknown-callback-var-keeps-only-the-redaction-flag",
         ),
         pytest.param(
-            {"success_callback": ["langfuse"], "callback_vars": {"langfuse_secret_key": "os.environ/LANGFUSE_SECRET_KEY"}},
+            {
+                "success_callback": ["langfuse"],
+                "callback_vars": {"langfuse_secret_key": "os.environ/LANGFUSE_SECRET_KEY"},
+            },
             [],
             {},
             (f"{_INVALID_TEAM_VARS_WARNING}callback_vars.langfuse_secret_key",),
@@ -3429,7 +3439,10 @@ _GUESSED_TEAM_REDACTION_WARNING: Final = (
         pytest.param(
             {
                 "success_callback": ["langfuse"],
-                "callback_vars": {"turn_off_message_logging": "os.environ/REDACT", "langfuse_secret_key": "stored-marker-value"},
+                "callback_vars": {
+                    "turn_off_message_logging": "os.environ/REDACT",
+                    "langfuse_secret_key": "stored-marker-value",
+                },
             },
             ["langfuse"],
             {"turn_off_message_logging": "True", "langfuse_secret_key": "stored-marker-value"},
@@ -3705,7 +3718,9 @@ def test_refused_request_keeps_the_key_disabled_callbacks(team_setting: dict[str
 @pytest.mark.parametrize(
     "callback_settings, success_callback, failure_callback",
     [
-        pytest.param({"success_callback": ["langfuse"], "callback_vars": None}, ["langfuse"], [], id="null-callback-vars"),
+        pytest.param(
+            {"success_callback": ["langfuse"], "callback_vars": None}, ["langfuse"], [], id="null-callback-vars"
+        ),
         pytest.param({"success_callback": ["langfuse"]}, ["langfuse"], [], id="missing-callback-vars"),
         pytest.param(
             {"success_callback": None, "failure_callback": ["langfuse"], "callbacks": None},
@@ -9005,6 +9020,22 @@ def test_team_alias_targeting_live_team_deployment_still_rewrites(monkeypatch):
         _update_model_if_team_alias_exists(data=test_data, user_api_key_dict=user_api_key_dict)
 
     assert test_data.get("model") == "model_name_team-1_live-uuid"
+
+
+def test_team_alias_rewrites_the_native_advisor_tool_model_and_no_other_tool():
+    from litellm.proxy.litellm_pre_call_utils import _update_advisor_models_if_team_alias_exists
+
+    advisor_tool: Final = {"type": "advisor_20260301", "name": "advisor", "model": "team-alias"}
+    other_tool: Final = {"type": "custom", "name": "lookup", "model": "team-alias"}
+    test_data: Final = {"model": "claude-sonnet-5", "tools": [advisor_tool, other_tool]}
+    user_api_key_dict: Final = UserAPIKeyAuth(
+        api_key="test_key", team_id="team-1", team_model_aliases={"team-alias": "shared-advisor"}
+    )
+
+    with patch("litellm.proxy.proxy_server.llm_router", None):
+        _update_advisor_models_if_team_alias_exists(data=test_data, user_api_key_dict=user_api_key_dict)
+
+    assert test_data["tools"] == [{**advisor_tool, "model": "shared-advisor"}, other_tool]
 
 
 def test_warn_stale_team_alias_once_logs_once_per_key(monkeypatch):

@@ -943,7 +943,8 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         # Prevents Anthropic 400: advisor_tool_result in history requires advisor tool.
         # A thread continue turn omits tools by contract and the stored tools still apply, so it keeps them.
         tools: Final = with_resolved_native_advisor_models(
-            anthropic_messages_optional_request_params.get("tools")  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the request params arrive as a bare dict
+            anthropic_messages_optional_request_params.get("tools"),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the request params arrive as a bare dict
+            {bucket: litellm_params.get(bucket) for bucket in ("metadata", "litellm_metadata")},
         )
         _tools: Final = tools if isinstance(tools, list) else []
         _has_advisor: Final = any(isinstance(t, dict) and t.get("type") == ANTHROPIC_ADVISOR_TOOL_TYPE for t in _tools)
