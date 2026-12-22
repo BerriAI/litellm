@@ -100,7 +100,7 @@ class TestMCPRegistryFile:
             assert server["transport"] != "stdio", f"{server['name']} is stdio and takes no auth_type"
             assert server["auth_type"] in {auth.value for auth in MCPAuth}, server["name"]
 
-    @pytest.mark.parametrize("name", ["notion", "linear", "granola", "attio", "pylon"])
+    @pytest.mark.parametrize("name", ["notion", "linear", "granola", "attio", "pylon", "mint"])
     def test_hosted_oauth_servers_prefill_streamable_http_and_oauth(self, registry_path: str, name: str) -> None:
         with open(registry_path, "r") as f:
             data: Final = json.load(f)
