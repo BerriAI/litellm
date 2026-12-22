@@ -48,7 +48,7 @@ def test_bedrock_mantle_context_overflow_returns_400_saying_prompt_is_too_long(g
         assert response.status_code == 400, response.text
         error: Final = _JSON_OBJECT.validate_json(response.content)["error"]
         assert isinstance(error, dict), response.text
-        assert error["code"] == "400", response.text
+        assert error["code"] == "context_length_exceeded", response.text
         message: Final = error["message"]
         assert isinstance(message, str), response.text
         assert f"prompt is too long: {_PROMPT_TOKENS} tokens > {_MODEL_MAXIMUM} maximum" in message, response.text
