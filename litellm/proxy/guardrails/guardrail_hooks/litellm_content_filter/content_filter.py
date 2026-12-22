@@ -16,7 +16,7 @@ import time
 from collections.abc import AsyncGenerator, AsyncIterable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
-from functools import partial
+from functools import cache, partial
 from re import Pattern
 from typing import TYPE_CHECKING, Final, Literal, Optional, TypedDict, TypeVar, cast
 
@@ -189,6 +189,8 @@ class _StreamedChoiceState:
     latest_detections: tuple[ContentFilterDetection, ...] = ()
     next_trim_len: int = 0
     finished: bool = False
+    excused_categories: frozenset[str] = frozenset()
+    trimmed: bool = False
 
 
 def _end_of_stream_chunk(
@@ -247,8 +249,8 @@ async def _stream_then_end_of_stream_chunk(
 class _StreamedScanPlan:
     context_chars: int
     holdback_chars: int
-    exception_phrases: tuple[str, ...]
     conditional_words: tuple[str, ...]
+    exception_phrases: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -327,7 +329,40 @@ class CategoryFileData(TypedDict, total=False):
 def _contains_whole_phrase(phrase: str, text: str) -> bool:
     leading_boundary: Final = r"\b" if re.match(r"\w", phrase) else ""
     trailing_boundary: Final = r"\b" if re.search(r"\w$", phrase) else ""
-    return re.search(leading_boundary + re.escape(phrase) + trailing_boundary, text) is not None
+    return _compiled(leading_boundary + re.escape(phrase) + trailing_boundary).search(text) is not None
+
+
+@cache
+def _compiled(pattern: str) -> Pattern[str]:
+    return re.compile(pattern)
+
+
+_SPACED_WORD_CHAR: Final = r"[^\W\u3040-\u9fff\uac00-\ud7af\uf900-\ufaff]"
+_EXCEPTION_CUT_SEARCH_CHARS: Final = 64
+
+
+@cache
+def _exception_pattern(phrase: str) -> str:
+    leading_boundary: Final = f"(?<!{_SPACED_WORD_CHAR})" if re.match(_SPACED_WORD_CHAR, phrase) else ""
+    trailing_boundary: Final = (
+        f"(?:s|es|d|ed|ing)?(?!{_SPACED_WORD_CHAR})" if re.search(f"{_SPACED_WORD_CHAR}$", phrase) else ""
+    )
+    return leading_boundary + re.escape(phrase) + trailing_boundary
+
+
+def _contains_exception_phrase(phrase: str, text: str) -> bool:
+    return phrase in text and _compiled(_exception_pattern(phrase)).search(text) is not None
+
+
+def _exception_may_start_text(phrase: str, text: str) -> bool:
+    return phrase.startswith(text[: len(phrase)])
+
+
+def _exception_starts_before(phrase: str, text: str, cut: int, from_stream_start: bool) -> bool:
+    return phrase in text and any(
+        found.start() <= cut and (found.start() > 0 or from_stream_start)
+        for found in _compiled(_exception_pattern(phrase)).finditer(text)
+    )
 
 
 # Helper data structure for category-based detection
@@ -437,11 +472,10 @@ class ContentFilterGuardrail(CustomGuardrail):
         self.image_model = image_model
         # Store loaded categories
         self.loaded_categories: dict[str, CategoryConfig] = {}
-        self.category_keywords: dict[
-            str, tuple[str, str, ContentFilterAction]
-        ] = {}  # keyword -> (category, severity, action)
+        # keyword -> (category, severity, action) of every enabled category enforcing it, in load order
+        self.category_keywords: dict[str, tuple[tuple[str, str, ContentFilterAction], ...]] = {}
         # Always-block keywords are checked after exceptions (exceptions take precedence)
-        self.always_block_category_keywords: dict[str, tuple[str, str, ContentFilterAction]] = {}
+        self.always_block_category_keywords: dict[str, tuple[tuple[str, str, ContentFilterAction], ...]] = {}
         # Store conditional categories (identifier_words + block_words)
         self.conditional_categories: dict[str, ConditionalCategoryConfig] = {}
 
@@ -707,9 +741,8 @@ class ContentFilterGuardrail(CustomGuardrail):
                         severity = keyword_data.get("severity", "high")
                         if self._should_apply_severity(severity, severity_threshold):
                             self.always_block_category_keywords[keyword] = (
-                                category_name,
-                                severity,
-                                category_action,
+                                *self.always_block_category_keywords.get(keyword, ()),
+                                (category_name, severity, category_action),
                             )
 
                 # Add regular keywords from this category
@@ -720,9 +753,8 @@ class ContentFilterGuardrail(CustomGuardrail):
                     # Check if keyword meets severity threshold
                     if self._should_apply_severity(severity, severity_threshold):
                         self.category_keywords[keyword] = (
-                            category_name,
-                            severity,
-                            category_action,
+                            *self.category_keywords.get(keyword, ()),
+                            (category_name, severity, category_action),
                         )
 
                 verbose_proxy_logger.info(
@@ -1121,8 +1153,33 @@ class ContentFilterGuardrail(CustomGuardrail):
                 return (matched_text, pattern_name, action)
         return None
 
+    def _categories_with_exception(self, text_lower: str) -> frozenset[str]:
+        return frozenset(
+            name
+            for name, category in self.loaded_categories.items()
+            if any(_contains_exception_phrase(exception, text_lower) for exception in category.exceptions)
+        )
+
+    def _categories_excused_before(self, text: str, cut: int, from_stream_start: bool) -> frozenset[str]:
+        text_lower: Final = text.lower()
+        lowered_cut: Final = len(text[:cut].lower())
+        return frozenset(
+            name
+            for name, category in self.loaded_categories.items()
+            if any(
+                _exception_starts_before(exception, text_lower, lowered_cut, from_stream_start)
+                for exception in category.exceptions
+            )
+        )
+
+    @staticmethod
+    def _unexcused_enforcer(
+        enforcers: tuple[tuple[str, str, ContentFilterAction], ...], excused_categories: frozenset[str]
+    ) -> tuple[str, str, ContentFilterAction] | None:
+        return next((enforcer for enforcer in reversed(enforcers) if enforcer[0] not in excused_categories), None)
+
     def _check_conditional_categories(
-        self, text: str, exceptions: list[str]
+        self, text: str, excused_categories: frozenset[str] = frozenset()
     ) -> tuple[str, str, str, ContentFilterAction] | None:
         """
         Check text for conditional category matches (identifier + block word in same sentence).
@@ -1132,18 +1189,11 @@ class ContentFilterGuardrail(CustomGuardrail):
 
         Args:
             text: Text to check
-            exceptions: List of exception phrases to ignore
+            excused_categories: Categories whose exception phrases excuse this text
 
         Returns:
             Tuple of (matched_phrase, category, severity, action) if match found, None otherwise
         """
-        text_lower: Final = text.lower()
-
-        # First check if any exception applies
-        for exception in exceptions:
-            if exception in text_lower:
-                return None
-
         # Split text into sentences for more precise matching
         # Simple sentence splitting on common terminators
         sentences: Final = SENTENCE_TERMINATORS.split(text)
@@ -1155,19 +1205,8 @@ class ContentFilterGuardrail(CustomGuardrail):
             action = config["action"]
             severity = config["severity"]
 
-            # Check category-specific exceptions
-            category_obj = self.loaded_categories.get(category_name)
-            if category_obj:
-                exception_found = False
-                for exception in category_obj.exceptions:
-                    if exception in text_lower:
-                        verbose_proxy_logger.debug(
-                            "Category exception '%s' found for %s, skipping", exception, category_name
-                        )
-                        exception_found = True
-                        break
-                if exception_found:
-                    continue
+            if category_name in excused_categories:
+                continue
 
             # Check each sentence for identifier + block word combination
             for sentence in sentences:
@@ -1201,7 +1240,7 @@ class ContentFilterGuardrail(CustomGuardrail):
                     else:
                         # Single word - use word boundary
                         pattern = r"\b" + re.escape(block_word) + r"\b"
-                        if re.search(pattern, sentence_lower):
+                        if _compiled(pattern).search(sentence_lower):
                             block_word_found = block_word
                             break
 
@@ -1215,7 +1254,7 @@ class ContentFilterGuardrail(CustomGuardrail):
         return None
 
     def _check_phrase_patterns(
-        self, text: str, exceptions: list[str]
+        self, text: str, excused_categories: frozenset[str] = frozenset()
     ) -> tuple[str, str, str, ContentFilterAction] | None:
         """
         Check text against phrase patterns from loaded categories.
@@ -1225,83 +1264,65 @@ class ContentFilterGuardrail(CustomGuardrail):
 
         Args:
             text: Text to check
-            exceptions: List of exception phrases to ignore
+            excused_categories: Categories whose exception phrases excuse this text
 
         Returns:
             Tuple of (matched_pattern, category, severity, action) if match found, None otherwise
         """
-        text_lower: Final = text.lower()
-
-        for exception in exceptions:
-            if exception in text_lower:
-                return None
-
         for category_name, config in self.loaded_categories.items():
-            if not config.phrase_patterns:
+            if not config.phrase_patterns or category_name in excused_categories:
                 continue
 
-            # Check category-specific exceptions
-            for exception in config.exceptions:
-                if exception in text_lower:
-                    break
-            else:
-                # Determine action for this category
-                action = ContentFilterAction(config.default_action)
-                # Check if we have a configured action in conditional_categories
-                if category_name in self.conditional_categories:
-                    action = self.conditional_categories[category_name]["action"]
+            # Determine action for this category
+            action = ContentFilterAction(config.default_action)
+            # Check if we have a configured action in conditional_categories
+            if category_name in self.conditional_categories:
+                action = self.conditional_categories[category_name]["action"]
 
-                for pattern_str, pattern in config.phrase_patterns:
-                    if pattern.search(text):
-                        verbose_proxy_logger.warning("Phrase pattern match in %s: '%s'", category_name, pattern_str)
-                        return (
-                            f"phrase: {pattern_str}",
-                            category_name,
-                            "high",
-                            action,
-                        )
+            for pattern_str, pattern in config.phrase_patterns:
+                if pattern.search(text):
+                    verbose_proxy_logger.warning("Phrase pattern match in %s: '%s'", category_name, pattern_str)
+                    return (
+                        f"phrase: {pattern_str}",
+                        category_name,
+                        "high",
+                        action,
+                    )
 
         return None
 
     def _check_category_keywords(
-        self, text: str, exceptions: list[str]
+        self, text: str, excused_categories: frozenset[str] = frozenset()
     ) -> tuple[str, str, str, ContentFilterAction] | None:
         """
         Check text for category keywords.
 
         Args:
             text: Text to check
-            exceptions: List of exception phrases to ignore
+            excused_categories: Categories whose exception phrases excuse this text
 
         Returns:
             Tuple of (keyword, category, severity, action) if match found, None otherwise
         """
         text_lower: Final = text.lower()
 
-        # Check exceptions first — they take precedence over always-block keywords too.
-        for exception in exceptions:
-            if exception in text_lower:
-                verbose_proxy_logger.debug("Exception phrase '%s' found, skipping category keyword check", exception)
-                return None
-
-        # Always-block keywords are checked after exceptions.
-        for keyword, (
-            category,
-            severity,
-            action,
-        ) in self.always_block_category_keywords.items():
+        for keyword, enforcers in self.always_block_category_keywords.items():
+            if all(enforcer[0] in excused_categories for enforcer in enforcers):
+                continue
             keyword_pattern_str = self._keyword_to_regex_pattern(keyword)
             if " " in keyword:
-                keyword_found = bool(re.search(keyword_pattern_str, text_lower))
+                keyword_found = bool(_compiled(keyword_pattern_str).search(text_lower))
             else:
                 keyword_pattern = r"\b" + keyword_pattern_str + r"\b"
-                keyword_found = bool(re.search(keyword_pattern, text_lower))
-            if keyword_found:
-                verbose_proxy_logger.debug("Always-block keyword '%s' found in category '%s'", keyword, category)
-                return (keyword, category, severity, action)
+                keyword_found = bool(_compiled(keyword_pattern).search(text_lower))
+            if keyword_found and (enforcer := self._unexcused_enforcer(enforcers, excused_categories)):
+                verbose_proxy_logger.debug("Always-block keyword '%s' found in category '%s'", keyword, enforcer[0])
+                return (keyword, *enforcer)
 
         # Check category keywords
-        for keyword, (category, severity, action) in self.category_keywords.items():
+        for keyword, enforcers in self.category_keywords.items():
+            if all(enforcer[0] in excused_categories for enforcer in enforcers):
+                continue
             # Convert asterisks (*) in keywords to regex wildcards
             # Asterisks are used in the source data to obfuscate profanity (e.g., "fu*c*k" -> "fuck")
             # We treat * as a wildcard matching zero or one character
@@ -1313,32 +1334,17 @@ class ContentFilterGuardrail(CustomGuardrail):
             if " " in keyword:
                 # Multi-word phrase - use substring matching with wildcards
                 keyword_pattern = keyword_pattern_str
-                keyword_found = bool(re.search(keyword_pattern, text_lower))
+                keyword_found = bool(_compiled(keyword_pattern).search(text_lower))
             else:
                 # Single word - use word boundary matching to match whole words only
                 keyword_pattern = r"\b" + keyword_pattern_str + r"\b"
-                keyword_found = bool(re.search(keyword_pattern, text_lower))
+                keyword_found = bool(_compiled(keyword_pattern).search(text_lower))
 
-            if keyword_found:
-                # Check if this keyword has exceptions
-                category_obj = self.loaded_categories.get(category)
-                if category_obj:
-                    # Check category-specific exceptions
-                    exception_found = False
-                    for exception in category_obj.exceptions:
-                        if exception in text_lower:
-                            verbose_proxy_logger.debug(
-                                "Category exception '%s' found for keyword '%s', skipping", exception, keyword
-                            )
-                            exception_found = True
-                            break
-                    if exception_found:
-                        continue
-
+            if keyword_found and (enforcer := self._unexcused_enforcer(enforcers, excused_categories)):
                 verbose_proxy_logger.debug(
-                    "Category keyword '%s' found in category '%s' with severity %s", keyword, category, severity
+                    "Category keyword '%s' found in category '%s' with severity %s", keyword, *enforcer[:2]
                 )
-                return (keyword, category, severity, action)
+                return (keyword, *enforcer)
         return None
 
     def _check_blocked_words(self, text: str) -> tuple[str, ContentFilterAction, str | None] | None:
@@ -1587,7 +1593,12 @@ class ContentFilterGuardrail(CustomGuardrail):
 
         return text
 
-    def _filter_single_text(self, text: str, detections: list[ContentFilterDetection] | None = None) -> str:
+    def _filter_single_text(
+        self,
+        text: str,
+        detections: list[ContentFilterDetection] | None = None,
+        excused_categories: frozenset[str] = frozenset(),
+    ) -> str:
         """
         Apply all content filtering checks to a single text.
 
@@ -1599,6 +1610,7 @@ class ContentFilterGuardrail(CustomGuardrail):
         Args:
             text: Text to filter
             detections: Optional list to append detection information
+            excused_categories: Categories an exception phrase earlier in a stream already excused
 
         Returns:
             Filtered text (with masking applied if action is MASK)
@@ -1606,25 +1618,22 @@ class ContentFilterGuardrail(CustomGuardrail):
         Raises:
             HTTPException: If sensitive content is detected and action is BLOCK
         """
-        # Collect all exceptions from loaded categories
-        all_exceptions: Final[list[str]] = []
-        for category in self.loaded_categories.values():
-            all_exceptions.extend(category.exceptions)
+        excused: Final = excused_categories | self._categories_with_exception(text.lower())
 
         # Check conditional categories first
-        conditional_match: Final = self._check_conditional_categories(text, all_exceptions)
+        conditional_match: Final = self._check_conditional_categories(text, excused)
         if conditional_match:
             matched_phrase, category_name, severity, action = conditional_match
             self._handle_conditional_match(matched_phrase, category_name, severity, action, detections)
 
         # Check phrase patterns (regex-based paraphrase detection)
-        phrase_match: Final = self._check_phrase_patterns(text, all_exceptions)
+        phrase_match: Final = self._check_phrase_patterns(text, excused)
         if phrase_match:
             matched_phrase, category_name, severity, action = phrase_match
             self._handle_conditional_match(matched_phrase, category_name, severity, action, detections)
 
         # Check category keywords
-        category_keyword_match: Final = self._check_category_keywords(text, all_exceptions)
+        category_keyword_match: Final = self._check_category_keywords(text, excused)
         if category_keyword_match:
             keyword, category_name, severity, action = category_keyword_match
             text = self._handle_category_keyword_match(keyword, category_name, severity, action, text, detections)
@@ -1649,6 +1658,7 @@ class ContentFilterGuardrail(CustomGuardrail):
         return text
 
     @staticmethod
+    @cache
     def _keyword_to_regex_pattern(keyword: str) -> str:
         """
         Convert a keyword into a safe regex pattern.
@@ -2216,26 +2226,29 @@ class ContentFilterGuardrail(CustomGuardrail):
                 ),
                 default=CONTENT_FILTER_STREAMING_HOLDBACK_CHARS,
             ),
-            exception_phrases=tuple(
-                phrase for category in self.loaded_categories.values() for phrase in category.exceptions
-            ),
             conditional_words=tuple(
                 word
                 for config in self.conditional_categories.values()
                 for word in (*config["identifier_words"], *config["block_words"])
             ),
+            exception_phrases=tuple(
+                itertools.chain.from_iterable(category.exceptions for category in self.loaded_categories.values())
+            ),
         )
 
     @staticmethod
-    def _cut_breaks_wider_context(buffered_text: str, head: str, tail: str, plan: _StreamedScanPlan) -> bool:
-        buffered_lower: Final = buffered_text.lower()
-        tail_lower: Final = tail.lower()
-        if any(phrase in buffered_lower and phrase not in tail_lower for phrase in plan.exception_phrases):
-            return True
+    def _cut_breaks_wider_context(head: str, tail: str, plan: _StreamedScanPlan) -> bool:
         cut_sentence: Final = (
-            SENTENCE_TERMINATORS.split(head.lower())[-1] + SENTENCE_TERMINATORS.split(tail_lower, maxsplit=1)[0]
+            SENTENCE_TERMINATORS.split(head.lower())[-1] + SENTENCE_TERMINATORS.split(tail.lower(), maxsplit=1)[0]
         )
         return any(word in cut_sentence for word in plan.conditional_words)
+
+    @staticmethod
+    def _cut_splits_exception(text: str, cut: int, plan: _StreamedScanPlan) -> bool:
+        tail_lower: Final = text[cut:].lower()
+        return re.match(_SPACED_WORD_CHAR, text[cut - 1 : cut].lower()) is not None and any(
+            _exception_may_start_text(phrase, tail_lower) for phrase in plan.exception_phrases
+        )
 
     def _trim_streamed_choice_buffer(
         self, state: _StreamedChoiceState, masked_text: str, plan: _StreamedScanPlan
@@ -2244,9 +2257,12 @@ class ContentFilterGuardrail(CustomGuardrail):
         Bound the per-choice buffer rescanned on every streamed chunk.
 
         Once the buffer exceeds twice the scan context, drop everything but the last
-        context-sized tail, provided no exception phrase or unfinished conditional sentence
-        would leave the buffer, the two halves mask to the same output as the whole (so no
-        match or phrase straddles the cut), and the dropped prefix has already been yielded.
+        context-sized tail, moving the cut back a few characters when the tail would otherwise
+        open with a whole or unfinished exception phrase cut out of a longer word, provided no
+        unfinished conditional sentence would leave the buffer, the two halves mask to the same
+        output as the whole (so no match or phrase straddles the cut), and the dropped prefix
+        has already been yielded. A category an exception
+        phrase in the dropped prefix excuses stays excused for the rest of the stream.
         Otherwise keep the buffer and retry once it has grown by another context length.
 
         Detections found in the dropped prefix move to the state's committed detections.
@@ -2254,14 +2270,28 @@ class ContentFilterGuardrail(CustomGuardrail):
         if len(state.buffered_text) <= max(2 * plan.context_chars, state.next_trim_len):
             return state
         deferred: Final = replace(state, next_trim_len=len(state.buffered_text) + plan.context_chars)
-        head: Final = state.buffered_text[: -plan.context_chars]
-        tail: Final = state.buffered_text[-plan.context_chars :]
-        if self._cut_breaks_wider_context(state.buffered_text, head, tail, plan):
+        end: Final = len(state.buffered_text) - plan.context_chars
+        cut: Final = next(
+            (
+                candidate
+                for candidate in range(end, max(end - _EXCEPTION_CUT_SEARCH_CHARS, 0), -1)
+                if not self._cut_splits_exception(state.buffered_text, candidate, plan)
+            ),
+            None,
+        )
+        if cut is None:
             return deferred
+        head: Final = state.buffered_text[:cut]
+        tail: Final = state.buffered_text[cut:]
+        if self._cut_breaks_wider_context(head, tail, plan):
+            return deferred
+        excused: Final = state.excused_categories | self._categories_excused_before(
+            state.buffered_text, len(head), from_stream_start=not state.trimmed
+        )
         head_detections: Final[list[ContentFilterDetection]] = []  # mutable-ok: filled by _filter_single_text
         try:
-            masked_head: Final = self._filter_single_text(head, detections=head_detections)
-            masked_tail: Final = self._filter_single_text(tail)
+            masked_head: Final = self._filter_single_text(head, detections=head_detections, excused_categories=excused)
+            masked_tail: Final = self._filter_single_text(tail, excused_categories=excused)
         except Exception:
             return deferred
         if masked_head + masked_tail != masked_text or len(masked_head) > state.yielded_masked_text_len:
@@ -2272,6 +2302,8 @@ class ContentFilterGuardrail(CustomGuardrail):
             yielded_masked_text_len=state.yielded_masked_text_len - len(masked_head),
             committed_detections=state.committed_detections + tuple(head_detections),
             next_trim_len=0,
+            excused_categories=excused,
+            trimmed=True,
         )
 
     @staticmethod
@@ -2335,7 +2367,11 @@ class ContentFilterGuardrail(CustomGuardrail):
                     scan_started = time.perf_counter()
 
                     try:
-                        masked_text = self._filter_single_text(text_to_scan, detections=choice_detections)
+                        masked_text = self._filter_single_text(
+                            text_to_scan,
+                            detections=choice_detections,
+                            excused_categories=previous_state.excused_categories,
+                        )
                         if is_final and masked_text.endswith(" "):
                             masked_text = masked_text[:-1]
                         latest_detections = tuple(choice_detections)
