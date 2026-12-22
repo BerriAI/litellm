@@ -109,6 +109,22 @@ async def test_non_streaming_request_is_served_from_cache(local_cache, request_k
 
 
 @pytest.mark.asyncio
+async def test_editing_a_reply_leaves_the_cached_reply_unchanged(local_cache, request_kwargs, monkeypatch):
+    fake_handler = _CountingHandler([_anthropic_response("msg_1", "ALPHA")])
+    monkeypatch.setattr(handler, "anthropic_messages_handler", fake_handler)
+
+    async def reply_text_then_append_footer() -> str:
+        reply = await handler.anthropic_messages(**request_kwargs)
+        text = reply["content"][0]["text"]
+        reply["content"][0]["text"] = f"{text} [checked]"
+        await asyncio.sleep(0)
+        return text
+
+    assert [await reply_text_then_append_footer() for _ in range(3)] == ["ALPHA", "ALPHA", "ALPHA"]
+    assert len(fake_handler.calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_cache_key_separates_different_system_prompts(local_cache, request_kwargs, monkeypatch):
     """`system` has no OpenAI equivalent; if it is dropped from the cache key the
     second request is answered with the first system prompt's response."""

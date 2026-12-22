@@ -65,6 +65,20 @@ async def test_store_response_keeps_an_entry_without_the_rust_marker_unchanged()
     assert await _stored(response) == response
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("store", [store_response, store_verbatim])
+async def test_editing_a_served_reply_leaves_the_stored_entry_unchanged(store: Callable[..., None]) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    block: Final = {"type": "text", "text": "hello"}
+
+    store(cache, {"id": "msg_5", "type": "message", "content": [block]}, **_REQUEST)
+    block["text"] = "edited"
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+
+    stored: Final = await cache.async_get_cache(**_REQUEST)
+    assert stored == {"id": "msg_5", "type": "message", "content": [{"type": "text", "text": "hello"}]}
+
+
 async def _events() -> AsyncIterator[bytes]:
     yield b"event: message_stop\ndata: {}\n\n"
 

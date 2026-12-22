@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import weakref
 from collections.abc import AsyncIterator, Callable, Mapping
 from typing import TYPE_CHECKING, Final, cast  # noqa: TID251  # bounded cast of the served response
@@ -50,9 +51,10 @@ def store_response(
 
     if is_response_without_output(response):
         return
+    entry: Final = _python_entry(copy.deepcopy(response))
     create_cache_write_task(
         lambda: cache.async_add_cache(  # pyright: ignore[reportUnknownMemberType]  # Cache.async_add_cache leaves its result untyped
-            _python_entry(response),
+            entry,
             **kwargs,  # pyright: ignore[reportArgumentType]  # the cache call's own keyword arguments, as Python passes them
         )
     )
@@ -68,9 +70,10 @@ def store_verbatim(
 
     if is_response_without_output(response):
         return
+    entry: Final = copy.deepcopy(response)
     create_cache_write_task(
         lambda: cache.async_add_cache(  # pyright: ignore[reportUnknownMemberType]  # Cache.async_add_cache leaves its result untyped
-            response,
+            entry,
             **kwargs,  # pyright: ignore[reportArgumentType]  # the cache call's own keyword arguments, as Python passes them
         )
     )

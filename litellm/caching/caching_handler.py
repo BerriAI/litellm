@@ -15,6 +15,7 @@ In each method it will call the appropriate method from caching.py
 """
 
 import asyncio
+import copy
 import datetime
 import inspect
 import time
@@ -412,6 +413,10 @@ def _without_stored_entry_fields(cached_result: object) -> object:
     return {key: value for key, value in entry.items() if key not in _STORED_ENTRY_FIELDS}
 
 
+def _own_copy(result: object) -> object:
+    return copy.deepcopy(result) if isinstance(result, dict) else result
+
+
 def _entry_prompt_follows_key(cached_result: object) -> bool:
     entry: Final = as_str_mapping(cached_result)
     return entry is not None and entry.get(CACHE_ENTRY_PROMPT_FOLLOWS_KEY) is True
@@ -666,7 +671,7 @@ class LLMCachingHandler:
         cache_check_end_time: Final = time.perf_counter()
         if _is_cache_miss(stored):
             return CacheRead(kwargs=read_kwargs, checked=True, cached_result=stored)
-        cached_result: Final = _without_stored_entry_fields(stored)
+        cached_result: Final = _own_copy(_without_stored_entry_fields(stored))
         verbose_logger.debug("Cache Hit!")
         end_time: Final = datetime.datetime.now()
         provider_model, custom_llm_provider, _, _ = litellm.get_llm_provider(
@@ -1547,9 +1552,10 @@ class LLMCachingHandler:
                         )
                     )
             else:
+                stored_result: Final = _own_copy(result)
                 create_cache_write_task(
                     lambda: cache.async_add_cache(
-                        _with_bridged_model_prefix(result, new_kwargs.get("litellm_logging_obj")),
+                        _with_bridged_model_prefix(stored_result, new_kwargs.get("litellm_logging_obj")),
                         **_CacheCallKwargs(**new_kwargs, **lookup_cache_key),
                     )
                 )
