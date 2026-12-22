@@ -791,3 +791,48 @@ def test_azure_chat_stream_reassembles_tool_call_arguments():
     assert tool_call.function.name == "get_current_weather"
     assert json.loads(tool_call.function.arguments) == {"city": "Boston"}
     assert response.choices[0].finish_reason == "tool_calls"
+
+
+@pytest.mark.parametrize("is_async", [True, False])
+@pytest.mark.parametrize(
+    ("call", "path", "request_body"),
+    [
+        ("speech", "/openai/deployments/tts/audio/speech", {"model": "azure/tts", "input": "hi", "voice": "alloy"}),
+        (
+            "create_fine_tuning_job",
+            "/openai/fine_tuning/jobs",
+            {"model": "gpt-4o", "training_file": "file-1", "custom_llm_provider": "azure"},
+        ),
+    ],
+)
+async def test_azure_speech_and_fine_tuning_use_the_requested_timeout_and_max_retries(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    is_async: bool,
+    call: str,
+    path: str,
+    request_body: Mapping[str, str],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    api_base: Final = "https://azure-call-options.test"
+    route: Final = respx_mock.post(path__regex=f".*{path}$").mock(
+        return_value=httpx.Response(500, json={"error": {"message": "boom"}})
+    )
+    request: Final = {
+        **request_body,
+        "api_key": "<API_KEY>",
+        "api_base": api_base,
+        "api_version": "2024-10-21",
+        "timeout": 7.0,
+        "max_retries": 0,
+    }
+
+    with pytest.raises(Exception, match="boom"):
+        if is_async:
+            await getattr(litellm, f"a{call}")(**request)
+        else:
+            getattr(litellm, call)(**request)
+
+    assert route.call_count == 1
+    assert route.calls[0].request.extensions["timeout"]["read"] == 7.0
