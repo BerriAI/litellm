@@ -98,6 +98,8 @@ class Feature(str, Enum):
     MODEL_ALIAS_MAP = "model_alias_map"
     """A model that litellm.model_alias_map rewrites before the call."""
     LATEST_ALIAS = "latest_alias"
+    GITHUB_COPILOT_SESSION = "github_copilot_session"
+    """A named credential or GitHub App login, whose session Python attaches and refreshes."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,6 +227,12 @@ RULES: Final[Rules] = (
         targets=frozenset({Target.CHAT_COMPLETIONS, Target.RESPONSES}),
     ),
     RouteRule(Route.MESSAGES, Rollout.PYTHON_ONLY, features=MESSAGES_PYTHON_FEATURES),
+    RouteRule(
+        Route.MESSAGES,
+        Rollout.PYTHON_ONLY,
+        providers=frozenset({"github_copilot"}),
+        features=frozenset({Feature.GITHUB_COPILOT_SESSION}),
+    ),
     # Every other provider's deployment that lists /v1/messages in its model_info stays on Python.
     RouteRule(
         Route.MESSAGES,
@@ -248,6 +256,7 @@ RULES: Final[Rules] = (
                 "databricks",
                 "deepseek",
                 "edenai",
+                "github_copilot",
                 "minimax",
                 "tencent",
                 "vertex_ai",

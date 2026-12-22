@@ -1029,7 +1029,9 @@ def test_e2e_per_user_requests_carry_the_configured_client_headers(
         _ = call(litellm_credential_name="copilot-cred", secret_fields=_secret_fields("user-a", "gho_a"))
 
     upstream: Final = next(r for r in requests if r.url.host.endswith("githubcopilot.com")).headers
-    assert (upstream.get_list("user-agent"), "editor-version" in upstream) == (["configured-client/2.0"], False), upstream
+    assert (upstream.get_list("user-agent"), "editor-version" in upstream) == (["configured-client/2.0"], False), (
+        upstream
+    )
 
 
 def test_e2e_embedding_per_user_credential(per_user_credential):
@@ -1306,6 +1308,7 @@ def test_e2e_responses_shared_mode_still_uses_authenticator(tmp_path, monkeypatc
 
 @pytest.mark.asyncio
 async def test_e2e_anthropic_messages_shared_mode_still_uses_authenticator():
+    from litellm.llms.anthropic.messages.native import handler as python_messages
     from litellm.llms.github_copilot.authenticator import Authenticator
 
     with (
@@ -1313,7 +1316,7 @@ async def test_e2e_anthropic_messages_shared_mode_still_uses_authenticator():
         patch.object(Authenticator, "get_api_key", return_value="shared-copilot-token"),
         patch.object(Authenticator, "get_api_base", return_value="https://api.githubcopilot.com"),
     ):
-        response = await litellm.anthropic.messages.acreate(
+        response = await python_messages.anthropic_messages(
             model="github_copilot/claude-haiku-4.5",
             max_tokens=16,
             messages=[{"role": "user", "content": "hi"}],
