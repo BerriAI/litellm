@@ -2202,6 +2202,16 @@ def _resolve_responses_ws_session_limit_seconds() -> float:
         return default
 
 
+_RESPONSES_WS_FIRST_FRAME_TYPES: Final = frozenset(
+    {
+        "response.create",
+        "content_part_buffer.create",
+        "content_part_buffer.append",
+        "content_part_buffer.delete",
+    }
+)
+
+
 async def _read_ws_model_from_first_frame(
     websocket: WebSocket,
     query_model: str | None = None,
@@ -2229,10 +2239,13 @@ async def _read_ws_model_from_first_frame(
         await websocket.close(code=1008, reason="Invalid JSON in first message")
         return None
 
-    if first_event is None or first_event.get("type") != "response.create":
+    first_type: Final = first_event.get("type") if first_event is not None else None
+    if not isinstance(first_type, str) or first_type not in _RESPONSES_WS_FIRST_FRAME_TYPES:
         await websocket.send_text(
             responses_ws_error_frame(
-                400, "invalid_request_error", "First message must be a response.create JSON object."
+                400,
+                "invalid_request_error",
+                "First message must be a response.create or content_part_buffer JSON object.",
             )
         )
         await websocket.close(code=1008, reason="Invalid first message")

@@ -591,6 +591,21 @@
     "numericDateTime": "{{val, numericdatetime}}"
   },
   "agents": {
+    "changes": {
+      "differences": "What would change",
+      "previous": "Before",
+      "notSet": "Not set",
+      "proposedValue": "Proposed",
+      "destination": "Destination",
+      "headers": "Header names",
+      "protected": "Protected values",
+      "unchanged": "No protected values changed.",
+      "protection": {
+        "added": "Added",
+        "removed": "Removed",
+        "modified": "Changed"
+      }
+    },
     "killSwitchConfig": {
       "authTypes": {
         "none": "None",
@@ -11941,6 +11956,7 @@
         "percentYes": "{{percentage}}% yes",
         "yes": "Yes",
         "selectedChoice": "Selected choice",
+        "selectedChoices": "Selected choices",
         "confidence": "{{percentage}}% confidence",
         "score": "Score",
         "refused": "Model refused to answer",

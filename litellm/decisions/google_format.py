@@ -13,6 +13,7 @@ from litellm.types.decisions import (
     DecisionAnswer,
     DecisionsResponse,
     DecisionsUsage,
+    MultiChoiceAnswer,
     NoulAnswer,
     ScoreAnswer,
 )
@@ -323,7 +324,7 @@ def _derived_confidence(answer: DecisionAnswer) -> float | None:
             return max(answer.probabilities.values(), default=None)
         case ScoreAnswer():
             return _score_confidence(answer)
-        case BoxAnswer():
+        case BoxAnswer() | MultiChoiceAnswer():
             return None
         case _:
             assert_never(answer)

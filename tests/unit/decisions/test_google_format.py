@@ -84,6 +84,22 @@ def test_a_score_answer_without_numbered_level_probabilities_to_measure_gets_no_
     assert "confidence" not in google["answers"]["q"]
 
 
+def test_a_multi_select_choice_answer_keeps_its_choices_and_gets_no_single_confidence() -> None:
+    answer: Final = {
+        "type": "choice",
+        "multiple": True,
+        "choices": ["a", "c"],
+        "probabilities": {"a": 0.8, "b": 0.1, "c": 0.6},
+    }
+    response: Final = DecisionsResponse.model_validate(
+        {"model": "decider", "answers": {"q": answer}, "usage": {"input_tokens": 9, "output_tokens": 1}}
+    )
+
+    google: Final = google_response(response)
+
+    assert google["answers"]["q"] == answer
+
+
 @pytest.mark.parametrize(
     ("usage", "total_tokens"),
     (({"input_tokens": 9, "output_tokens": 1}, 10), ({"input_tokens": 9, "output_tokens": 1, "total_tokens": 12}, 12)),
