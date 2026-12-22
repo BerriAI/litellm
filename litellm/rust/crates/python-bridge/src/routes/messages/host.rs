@@ -192,10 +192,6 @@ const MESSAGES_LOGGED_MODEL: &str = "messages_logged_model";
 /// resolving its provider, as Python's `get_llm_provider` raises it, and `bedrock` for a Mantle
 /// refusal the inherited Bedrock invoke transform raises as `BadRequestError`.
 const MESSAGES_PROVIDER: &str = "messages_provider";
-const MESSAGES_CREDENTIAL_FAILURE: &str = "messages_credential_failure";
-const REPLAYED_CREDENTIAL_FAILURE: &str = "replay";
-/// No usable credentials, which the host raises as botocore's `NoCredentialsError` unless an STS call failed.
-const UNAVAILABLE_CREDENTIALS: &str = "unavailable";
 pub(super) const MODEL_CAPABILITIES_MODULE: &str = "litellm.rust_bridge.host.model_capabilities";
 
 fn merge_headers(
@@ -1142,12 +1138,6 @@ impl MessagesPythonHost {
                     value.setattr(crate::errors::MESSAGES_LATE_REJECTION, true)?;
                     value.setattr(MESSAGES_RAISED_MODEL, "")?;
                 }
-                if value
-                    .getattr_opt(MESSAGES_CREDENTIAL_FAILURE)?
-                    .is_some_and(|kind| kind.eq(REPLAYED_CREDENTIAL_FAILURE).unwrap_or(false))
-                {
-                    value.setattr(MESSAGES_CREDENTIAL_FAILURE, UNAVAILABLE_CREDENTIALS)?;
-                }
             } else if let Some(models) = self.mantle_models(py)? {
                 let value = rust.value(py);
                 value.setattr(MESSAGES_PROVIDER_MODEL, models.sent)?;
@@ -1156,14 +1146,6 @@ impl MessagesPythonHost {
                     // Python's Mantle configs inherit the Bedrock invoke transform, which raises
                     // its `BadRequestError` naming `bedrock`.
                     value.setattr(MESSAGES_PROVIDER, BEDROCK_PROVIDER)?;
-                }
-                // The Mantle routes map a credential Rust could not acquire from a fixed class
-                // list, never by running Python's signing again.
-                if value
-                    .getattr_opt(MESSAGES_CREDENTIAL_FAILURE)?
-                    .is_some_and(|kind| kind.eq(REPLAYED_CREDENTIAL_FAILURE).unwrap_or(false))
-                {
-                    value.setattr(MESSAGES_CREDENTIAL_FAILURE, UNAVAILABLE_CREDENTIALS)?;
                 }
             }
             Ok(self.map_failure(py, rust))

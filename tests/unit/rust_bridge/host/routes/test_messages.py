@@ -14,7 +14,6 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from types import MappingProxyType
 from typing import Final
 
@@ -306,6 +305,8 @@ def test_stream_hidden_params_carry_whether_the_native_relay_serves_the_stream(r
 
 _ADAPTIVE_OPUS: Final = "anthropic/claude-opus-4-7"
 _BEDROCK_INVOKE: Final = "bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+_BEDROCK_MANTLE: Final = "bedrock_mantle/anthropic.claude-sonnet-5-5"
+_MANTLE_ROUTE: Final = "bedrock/mantle/anthropic.claude-sonnet-5-5"
 _AWS: Final = MappingProxyType(
     {"aws_access_key_id": "test-access-key", "aws_secret_access_key": "test-secret-key", "aws_region_name": "us-east-1"}
 )
@@ -3324,52 +3325,20 @@ def _credential_failure(kind: str) -> RuntimeError:
 
 
 @pytest.mark.usefixtures("no_aws_credentials")
-@pytest.mark.parametrize("kind", ("no_credentials", "replay"))
-def test_a_bedrock_credential_failure_answers_401_with_what_python_signing_raises(kind: str) -> None:
-    from botocore.exceptions import NoCredentialsError
-
+@pytest.mark.parametrize(
+    ("model", "provider"),
+    ((_BEDROCK_INVOKE, "bedrock"), (_MANTLE_ROUTE, "bedrock"), (_BEDROCK_MANTLE, "bedrock_mantle")),
+    ids=("invoke", "mantle-route", "mantle"),
+)
+@pytest.mark.parametrize("kind", ("no_credentials", "profile_not_found", "sso_login", "sso_login_refused"))
+def test_a_bedrock_call_the_caller_has_to_sign_in_for_answers_401(kind: str, model: str, provider: str) -> None:
     mapped: Final = messages_host.map_failure(
-        _credential_failure(kind), {"model": _BEDROCK_INVOKE, "messages": [], "aws_region_name": "us-east-1"}, "bedrock"
+        _credential_failure(kind), {"model": model, "messages": [], "aws_region_name": "us-east-1"}, provider
     )
 
     assert type(mapped) is litellm.AuthenticationError
     assert mapped.status_code == 401
-    assert type(mapped.__context__) is NoCredentialsError
     assert mapped.__traceback__ is not None
-
-
-@pytest.mark.usefixtures("no_aws_credentials")
-def test_a_bedrock_sso_profile_without_a_usable_token_answers_401(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    config: Final = tmp_path / "config"
-    config.write_text(
-        "[profile logged-out-sso]\n"
-        "sso_session = litellm-unit-test-session-never-logged-in\n"
-        "sso_account_id = 111111111111\n"
-        "sso_role_name = Dev\n"
-        "[sso-session litellm-unit-test-session-never-logged-in]\n"
-        "sso_start_url = https://example.awsapps.com/start\n"
-        "sso_region = us-west-2\n"
-    )
-    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
-
-    mapped: Final = messages_host.map_failure(
-        _credential_failure("replay"),
-        {
-            "model": _BEDROCK_INVOKE,
-            "messages": [],
-            "aws_region_name": "us-east-1",
-            "aws_profile_name": "logged-out-sso",
-        },
-        "bedrock",
-    )
-
-    from botocore.exceptions import SSOTokenLoadError
-
-    assert type(mapped) is litellm.AuthenticationError
-    assert mapped.status_code == 401
-    assert type(mapped.__context__) is SSOTokenLoadError
 
 
 @pytest.mark.usefixtures("no_aws_credentials")
@@ -3384,15 +3353,21 @@ def test_a_bedrock_sso_profile_without_a_usable_token_answers_401(
         ),
         pytest.param(
             StsFailure("rejected", "AssumeRoleWithWebIdentity", "ExpiredTokenException", "expired"),
-            "ClientError",
+            "ExpiredTokenException",
             None,
             id="expired-token",
+        ),
+        pytest.param(
+            StsFailure("rejected", "AssumeRoleWithWebIdentity", "IDPCommunicationError", "no answer"),
+            "IDPCommunicationErrorException",
+            None,
+            id="class-named-unlike-its-code",
         ),
         pytest.param(
             StsFailure("invalid_web_identity_token", "", "", "bad"), "AwsAuthError", 401, id="invalid-web-identity"
         ),
         pytest.param(StsFailure("unreachable", "", "", ""), "EndpointConnectionError", None, id="sts-unreachable"),
-        pytest.param(None, "AuthenticationError", 401, id="no-sts-call"),
+        pytest.param(None, "ValueError", None, id="no-sts-call"),
     ),
 )
 def test_a_bedrock_mantle_sts_failure_raises_the_class_the_mantle_signer_lets_through(
@@ -3400,7 +3375,7 @@ def test_a_bedrock_mantle_sts_failure_raises_the_class_the_mantle_signer_lets_th
 ) -> None:
     from botocore.exceptions import ClientError
 
-    rust_error: Final = _credential_failure("replay")
+    rust_error: Final = _credential_failure("unavailable")
     rust_error.messages_sts_failure = sts_failure  # pyright: ignore[reportAttributeAccessIssue]  # set by the Rust host
 
     mapped: Final = messages_host.map_failure(
@@ -3437,52 +3412,25 @@ def test_an_access_key_without_its_secret_answers_401_with_the_partial_credentia
 
 @pytest.mark.usefixtures("no_aws_credentials")
 @pytest.mark.parametrize(
-    ("token", "kind", "status", "text"),
+    ("kind", "status", "text"),
     [
-        (
-            "os.environ/AWS_WEB_IDENTITY_TOKEN_REFERENCE",
-            "web_identity_reference",
-            400,
-            "Invalid web identity token reference.",
-        ),
-        (
-            "oidc-secret-that-is-not-set",
-            "missing_web_identity_token",
-            401,
-            "OIDC token could not be retrieved from secret manager.",
-        ),
+        ("web_identity_reference", 400, "Invalid web identity token reference."),
+        ("missing_web_identity_token", 401, "OIDC token could not be retrieved from secret manager."),
     ],
     ids=("environment-reference", "unresolved-token"),
 )
-@pytest.mark.parametrize("replayed", (False, True), ids=("typed", "replayed"))
 def test_a_bedrock_web_identity_failure_raises_the_aws_auth_error_python_raises(
-    token: str, kind: str, status: int, text: str, replayed: bool
+    kind: str, status: int, text: str
 ) -> None:
     from litellm.llms.bedrock.base_aws_llm import AwsAuthError
 
-    request: Final[dict[str, object]] = {
-        "model": _BEDROCK_INVOKE,
-        "messages": [],
-        "aws_region_name": "us-east-1",
-        "aws_web_identity_token": token,
-        "aws_role_name": "arn:aws:iam::123456789012:role/bedrock",
-        "aws_session_name": "litellm-session",
-    }
-
-    mapped: Final = messages_host.map_failure(_credential_failure("replay" if replayed else kind), request, "bedrock")
+    mapped: Final = messages_host.map_failure(
+        _credential_failure(kind), {"model": _BEDROCK_INVOKE, "messages": []}, "bedrock"
+    )
 
     assert type(mapped) is AwsAuthError
     assert mapped.status_code == status
     assert str(mapped) == text
-
-
-def test_a_bedrock_credential_failure_python_would_sign_through_keeps_the_native_mapping() -> None:
-    mapped: Final = messages_host.map_failure(
-        _credential_failure("replay"), {"model": _BEDROCK_INVOKE, "messages": [], **_AWS}, "bedrock"
-    )
-
-    assert isinstance(mapped, litellm.APIConnectionError | litellm.InternalServerError)
-    assert mapped.llm_provider == "bedrock"  # pyright: ignore[reportUnknownMemberType]  # the public error leaves llm_provider untyped
 
 
 @pytest.mark.usefixtures("no_aws_credentials")
@@ -3706,10 +3654,6 @@ def test_a_bedrock_web_search_rejection_raises_the_bad_request_the_invoke_config
     assert str(mapped) == f"litellm.BadRequestError: {text}"
     assert mapped.llm_provider == "bedrock"  # pyright: ignore[reportUnknownMemberType]  # the public error leaves llm_provider untyped
     assert mapped.model == "us.anthropic.claude-sonnet-4-5-20250929-v1:0"  # pyright: ignore[reportUnknownMemberType]  # the public error leaves model untyped
-
-
-_BEDROCK_MANTLE: Final = "bedrock_mantle/anthropic.claude-sonnet-5-5"
-_MANTLE_ROUTE: Final = "bedrock/mantle/anthropic.claude-sonnet-5-5"
 
 
 _WEB_SEARCH_REFUSAL: Final = "Bedrock does not support Anthropic's server-side web search tool"
@@ -3986,7 +3930,7 @@ def test_a_mantle_route_credential_failure_logs_the_model_id_rust_names() -> Non
 @pytest.mark.parametrize(
     ("sts_failure", "raised"),
     (
-        pytest.param(None, "AuthenticationError", id="no-credentials"),
+        pytest.param(None, "CredentialRetrievalError", id="no-sts-call"),
         pytest.param(
             StsFailure("rejected", "AssumeRole", "AccessDenied", "denied"), "ClientError", id="assume-role-denied"
         ),
@@ -4196,31 +4140,11 @@ async def test_anthropic_messages_drops_diagnostics_a_provider_rejects_when_aske
     assert "diagnostics" not in bodies[0]
 
 
-@pytest.fixture
-def unavailable_container_credentials(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            self.send_response(503)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-
-        def log_message(self, format: str, *args: object) -> None:
-            pass
-
-    server: Final = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    monkeypatch.setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", f"http://127.0.0.1:{server.server_port}/credentials")
-    yield
-    server.shutdown()
-
-
-@pytest.mark.usefixtures("no_aws_credentials", "unavailable_container_credentials")
-@pytest.mark.parametrize("kind", ("unavailable", "replay"))
-def test_a_bedrock_mantle_credential_source_outage_stays_the_retryable_mantle_value_error(kind: str) -> None:
+def test_a_bedrock_mantle_credential_source_outage_stays_the_retryable_mantle_value_error() -> None:
     from litellm.llms.bedrock_mantle.common_utils import MANTLE_AUTH_FAILED
 
     mapped: Final = messages_host.map_failure(
-        _credential_failure(kind),
+        _credential_failure("unavailable"),
         {"model": _BEDROCK_MANTLE, "messages": [], "aws_region_name": "us-east-1"},
         "bedrock_mantle",
     )
@@ -4229,46 +4153,13 @@ def test_a_bedrock_mantle_credential_source_outage_stays_the_retryable_mantle_va
     assert str(mapped) == MANTLE_AUTH_FAILED
 
 
-@pytest.mark.usefixtures("no_aws_credentials")
-def test_a_bedrock_mantle_sso_profile_without_a_usable_token_answers_401(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from botocore.exceptions import SSOTokenLoadError
-
-    config: Final = tmp_path / "config"
-    config.write_text(
-        "[profile logged-out-sso]\n"
-        "sso_session = litellm-unit-test-session-never-logged-in\n"
-        "sso_account_id = 111111111111\n"
-        "sso_role_name = Dev\n"
-        "[sso-session litellm-unit-test-session-never-logged-in]\n"
-        "sso_start_url = https://example.awsapps.com/start\n"
-        "sso_region = us-west-2\n"
-    )
-    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
-
-    mapped: Final = messages_host.map_failure(
-        _credential_failure("unavailable"),
-        {
-            "model": _BEDROCK_MANTLE,
-            "messages": [],
-            "aws_region_name": "us-east-1",
-            "aws_profile_name": "logged-out-sso",
-        },
-        "bedrock_mantle",
-    )
-
-    assert type(mapped) is litellm.AuthenticationError
-    assert type(mapped.__context__) is SSOTokenLoadError
-
-
-@pytest.mark.usefixtures("no_aws_credentials", "unavailable_container_credentials")
-def test_a_mantle_route_credential_source_outage_stays_the_retryable_credential_error() -> None:
+@pytest.mark.parametrize("model", (_BEDROCK_INVOKE, _MANTLE_ROUTE), ids=("invoke", "mantle-route"))
+def test_a_bedrock_credential_source_outage_stays_the_retryable_credential_error(model: str) -> None:
     from botocore.exceptions import CredentialRetrievalError
 
     mapped: Final = messages_host.map_failure(
         _credential_failure("unavailable"),
-        {"model": _MANTLE_ROUTE, "messages": [], "aws_region_name": "us-east-1"},
+        {"model": model, "messages": [], "aws_region_name": "us-east-1"},
         "bedrock",
     )
 
