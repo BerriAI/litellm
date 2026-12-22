@@ -412,12 +412,16 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
                 )
                 thinking_blocks = _signed_thinking_blocks(msg)
                 written_order = _thinking_and_text_in_written_order(msg, content)
+                text_blocks: list[object] = (  # mutable-ok: JSON wire blocks
+                    [*copy.deepcopy(content)]
+                    if isinstance(content, list)
+                    else [{"type": "text", "text": content}]
+                    if content
+                    else []
+                )
+                answer_blocks = [*thinking_blocks, *text_blocks] if written_order is None else written_order
                 if tool_calls:
-                    content_blocks: list[dict[str, object]] = [  # mutable-ok: JSON wire blocks
-                        *(written_order or thinking_blocks)
-                    ]
-                    if content and written_order is None:
-                        content_blocks.append({"type": "text", "text": content})
+                    tool_use_blocks: list[dict[str, object]] = []  # mutable-ok: JSON wire blocks
                     for tc in iter_items(tool_calls):
                         func = tc.get("function", {}) if isinstance(tc, dict) else getattr(tc, "function", {})
                         tc_id = tc.get("id", "") if isinstance(tc, dict) else getattr(tc, "id", "")
@@ -429,7 +433,7 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
                             input_data = json.loads(func_args) if isinstance(func_args, str) else func_args
                         except (json.JSONDecodeError, TypeError):
                             input_data = {}
-                        content_blocks.append(
+                        tool_use_blocks.append(
                             {
                                 "type": "tool_use",
                                 "id": tc_id,
@@ -437,19 +441,9 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
                                 "input": input_data,
                             }
                         )
-                    conversation.append({"role": "assistant", "content": content_blocks})
-                elif written_order is not None:
-                    conversation.append({"role": "assistant", "content": written_order})
-                elif thinking_blocks:
-                    thinking_content = (
-                        [
-                            *thinking_blocks,
-                            *copy.deepcopy(content),
-                        ]
-                        if isinstance(content, list)
-                        else [*thinking_blocks, *([{"type": "text", "text": content}] if content else [])]
-                    )
-                    conversation.append({"role": "assistant", "content": thinking_content})
+                    conversation.append({"role": "assistant", "content": [*answer_blocks, *tool_use_blocks]})
+                elif thinking_blocks or written_order is not None:
+                    conversation.append({"role": "assistant", "content": answer_blocks})
                 else:
                     conversation.append({"role": "assistant", "content": content})
             elif role == "tool":
