@@ -11,7 +11,7 @@ export const useMCPServers = (teamId?: string | null, userId?: string | null) =>
   const filters = { ...(teamId ? { teamId } : {}), ...(userId ? { userId } : {}) };
   return useQuery<MCPServer[]>({
     queryKey: mcpServersKeys.list(Object.keys(filters).length > 0 ? { filters } : undefined),
-    queryFn: async () => await fetchMCPServers(accessToken!, teamId, undefined, userId),
+    queryFn: async () => await fetchMCPServers(accessToken!, { teamId, userId, scope: "expand" }),
     enabled: !!accessToken,
   });
 };

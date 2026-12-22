@@ -2559,6 +2559,7 @@ class UserHeaderMapping(LiteLLMPydanticObjectBase):
 
 
 UserMCPManagementMode = Literal["restricted", "view_all"]
+MCPServerListScope: TypeAlias = Literal["expand"]
 
 
 class PluginConfig(LiteLLMPydanticObjectBase):

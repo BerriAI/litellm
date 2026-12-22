@@ -60,7 +60,7 @@ describe("MCPServerPermissions", () => {
     expect(screen.getByText("2")).toBeInTheDocument();
 
     // Verify API was called
-    expect(networking.fetchMCPServers).toHaveBeenCalledWith(mockAccessToken);
+    expect(networking.fetchMCPServers).toHaveBeenCalledWith(mockAccessToken, { scope: "expand" });
   });
 
   it("should display expandable tool permissions for servers when they exist", async () => {
@@ -331,7 +331,7 @@ describe("MCPServerPermissions", () => {
     });
 
     // Verify error was logged
-    expect(networking.fetchMCPServers).toHaveBeenCalledWith(mockAccessToken);
+    expect(networking.fetchMCPServers).toHaveBeenCalledWith(mockAccessToken, { scope: "expand" });
   });
 
   it("should not fetch server details when accessToken is not provided", () => {
@@ -485,7 +485,7 @@ describe("MCPServerPermissions", () => {
     const row = await screen.findByText(/DW_MCP/);
     expect(screen.getByText("1")).toBeInTheDocument();
     expect(screen.queryByText("No MCP servers, access groups, or toolsets configured")).not.toBeInTheDocument();
-    expect(networking.fetchMCPServers).toHaveBeenCalledWith(mockAccessToken);
+    expect(networking.fetchMCPServers).toHaveBeenCalledWith(mockAccessToken, { scope: "expand" });
 
     await user.hover(row);
     expect(

@@ -534,7 +534,11 @@ describe("MCPServers", () => {
 
     // Verify the API was called
     // Note: useMCPServers uses useAuthorized() internally, which returns "123" from global mock
-    expect(networking.fetchMCPServers).toHaveBeenCalledWith("123", undefined, undefined, undefined);
+    expect(networking.fetchMCPServers).toHaveBeenCalledWith("123", {
+      teamId: undefined,
+      userId: undefined,
+      scope: "expand",
+    });
   });
 
   it("should fetch and merge health status for servers", async () => {

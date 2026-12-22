@@ -67,7 +67,7 @@ export function MCPServerPermissions({
     const fetchMCPServerDetails = async () => {
       if (accessToken && serverIdCount > 0) {
         try {
-          const response = await fetchMCPServers(accessToken);
+          const response = await fetchMCPServers(accessToken, { scope: "expand" });
           if (response && Array.isArray(response)) {
             setMCPServerDetails(response);
           } else if (response.data && Array.isArray(response.data)) {

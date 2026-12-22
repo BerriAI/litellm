@@ -93683,6 +93683,8 @@ export interface operations {
                 user_id?: string | null;
                 /** @description Annotate each returned server with connected_app_reachable: whether a connected app authorized by the calling user (a gateway OAuth session) is served this server on the aggregate MCP endpoint. */
                 connected_app_view?: boolean;
+                /** @description Pass 'expand' to list the full MCP server catalog for an eligible proxy admin, for management screens that grant servers to others. Without it, the list holds the servers the caller's own credential can use. Ignored for other callers. */
+                scope?: "expand" | null;
             };
             header?: never;
             path?: never;
@@ -94681,7 +94683,10 @@ export interface operations {
     };
     list_mcp_user_env_var_status_v1_mcp_user_env_vars_status_get: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Pass 'expand' to list the full MCP server catalog for an eligible proxy admin, for management screens that grant servers to others. Without it, the list holds the servers the caller's own credential can use. Ignored for other callers. */
+                scope?: "expand" | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -94695,6 +94700,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MCPUserEnvVarsStatus"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

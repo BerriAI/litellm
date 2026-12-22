@@ -4558,11 +4558,18 @@ export interface ConnectFlowStatus {
 export const fetchConnectFlow = async (flowHandle: string): Promise<ConnectFlowStatus> =>
   apiClient.get(`/authorize/flow`, { query: { flow: flowHandle }, credentials: "include" });
 
+export type MCPServerListScope = "expand";
+
+export interface FetchMCPServersOptions {
+  teamId?: string | null;
+  connectedAppView?: boolean;
+  userId?: string | null;
+  scope?: MCPServerListScope;
+}
+
 export const fetchMCPServers = async (
   accessToken: string,
-  teamId?: string | null,
-  connectedAppView?: boolean,
-  userId?: string | null,
+  { teamId, connectedAppView, userId, scope }: FetchMCPServersOptions = {},
 ) => {
   try {
     return await apiClient.get(`/v1/mcp/server`, {
@@ -4571,6 +4578,7 @@ export const fetchMCPServers = async (
         team_id: teamId || undefined,
         connected_app_view: connectedAppView || undefined,
         user_id: userId || undefined,
+        scope,
       },
     });
   } catch (error) {
@@ -7638,11 +7646,17 @@ export const clearMCPUserEnvVars = async (accessToken: string, serverId: string)
   return apiClient.delete<MCPUserEnvVarsStatus>(`/v1/mcp/server/${serverId}/user-env-vars`, { accessToken });
 };
 
-export const listMCPUserEnvVarStatus = async (accessToken: string): Promise<MCPUserEnvVarsStatus[]> => {
+export const listMCPUserEnvVarStatus = async (
+  accessToken: string,
+  scope?: MCPServerListScope,
+): Promise<MCPUserEnvVarsStatus[]> => {
   // Best-effort status badges: a failure here must not break the page, so fall
   // back to an empty list rather than surfacing the error to the caller.
   try {
-    return await apiClient.get<MCPUserEnvVarsStatus[]>("/v1/mcp/user-env-vars/status", { accessToken });
+    return await apiClient.get<MCPUserEnvVarsStatus[]>("/v1/mcp/user-env-vars/status", {
+      accessToken,
+      query: { scope },
+    });
   } catch {
     return [];
   }

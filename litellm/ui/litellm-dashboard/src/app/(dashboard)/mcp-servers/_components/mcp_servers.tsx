@@ -228,7 +228,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
   // red "N user fields missing" footer on each card with no per-row request.
   const { data: envVarStatuses, refetch: refetchEnvVarStatus } = useQuery<MCPUserEnvVarsStatus[]>({
     queryKey: ["mcpUserEnvVarStatus"],
-    queryFn: () => listMCPUserEnvVarStatus(accessToken!),
+    queryFn: () => listMCPUserEnvVarStatus(accessToken!, "expand"),
     enabled: !controlPlane && !!accessToken,
   });
 

@@ -276,7 +276,7 @@ const MCPAppsPanel: React.FC<Props> = ({
     let current = true;
     const isCurrentLoad = () => current;
 
-    fetchMCPServers(accessToken, undefined, connectMode)
+    fetchMCPServers(accessToken, { connectedAppView: connectMode })
       .then(async (serverData) => {
         if (!isCurrentLoad()) return;
         const list: MCPServer[] = Array.isArray(serverData) ? serverData : serverData?.data ?? [];

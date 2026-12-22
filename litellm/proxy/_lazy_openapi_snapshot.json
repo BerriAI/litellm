@@ -49390,6 +49390,25 @@
                 "title": "Connected App View",
                 "type": "boolean"
               }
+            },
+            {
+              "description": "Pass 'expand' to list the full MCP server catalog for an eligible proxy admin, for management screens that grant servers to others. Without it, the list holds the servers the caller's own credential can use. Ignored for other callers.",
+              "in": "query",
+              "name": "scope",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "const": "expand",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Pass 'expand' to list the full MCP server catalog for an eligible proxy admin, for management screens that grant servers to others. Without it, the list holds the servers the caller's own credential can use. Ignored for other callers.",
+                "title": "Scope"
+              }
             }
           ],
           "responses": {
@@ -51058,6 +51077,27 @@
         "get": {
           "description": "Per-user MCP env var status across every server the user can access. Used by the dashboard to highlight servers with missing per-user vars.",
           "operationId": "list_mcp_user_env_var_status_v1_mcp_user_env_vars_status_get",
+          "parameters": [
+            {
+              "description": "Pass 'expand' to list the full MCP server catalog for an eligible proxy admin, for management screens that grant servers to others. Without it, the list holds the servers the caller's own credential can use. Ignored for other callers.",
+              "in": "query",
+              "name": "scope",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "const": "expand",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Pass 'expand' to list the full MCP server catalog for an eligible proxy admin, for management screens that grant servers to others. Without it, the list holds the servers the caller's own credential can use. Ignored for other callers.",
+                "title": "Scope"
+              }
+            }
+          ],
           "responses": {
             "200": {
               "content": {
@@ -51072,6 +51112,16 @@
                 }
               },
               "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
             }
           },
           "security": [

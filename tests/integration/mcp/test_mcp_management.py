@@ -1,12 +1,13 @@
 import itertools
 import uuid
 from functools import partial
+from hashlib import sha256
 from pathlib import Path
 from typing import Final
 
 import pytest
 import yaml
-from integration._support.client import JSON_OBJECT, Gateway, eventually
+from integration._support.client import JSON_OBJECT, Gateway, eventually, string_value
 from integration._support.database import read_rows
 from integration._support.mcp import (
     ARTIFACTS_SERVER_ID,
@@ -23,7 +24,7 @@ from integration._support.mcp import (
     tool_names,
 )
 from integration._support.process import owned_proxy
-from pydantic import BaseModel, JsonValue
+from pydantic import BaseModel, JsonValue, TypeAdapter
 
 from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
@@ -31,6 +32,7 @@ from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 pytestmark: Final = pytest.mark.shares_worker_state
 
 ADD: Final = {"a": 4, "b": 5}
+ENV_VAR_STATUS: Final = TypeAdapter(list[dict[str, JsonValue]])
 
 
 def _dashboard_ui_session_token(user_id: str) -> str:
@@ -38,10 +40,119 @@ def _dashboard_ui_session_token(user_id: str) -> str:
     return ExperimentalUIJWTToken.get_experimental_ui_login_jwt_auth_token(user)
 
 
-def _servers(gateway: Gateway, key: str | None = None) -> dict[str, dict[str, object]]:
-    response: Final = gateway.client.get("/v1/mcp/server", headers={"x-litellm-api-key": key or gateway.key})
+def _servers(gateway: Gateway, key: str | None = None, *, expand: bool = False) -> dict[str, dict[str, object]]:
+    response: Final = gateway.client.get(
+        "/v1/mcp/server",
+        headers={"x-litellm-api-key": key or gateway.key},
+        params={"scope": "expand"} if expand else None,
+    )
     assert response.status_code == 200, response.text
     return {server["server_id"]: server for server in response.json()}
+
+
+def test_admin_can_grant_a_server_outside_their_personal_mcp_list(
+    gateway: Gateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-integration-salt")
+    group: Final = f"model-group-{uuid.uuid4().hex}"
+    admin_id: Final = f"admin-{uuid.uuid4().hex}"
+    config: Final = yaml.safe_load((Path(__file__).resolve().parents[1] / "proxy_config.yaml").read_text())
+    config["general_settings"]["access_group_rules"] = [
+        {"attribute": "user_id", "equals": admin_id, "access_group": group}
+    ]
+    path: Final = tmp_path / "admin-access-group.yaml"
+    path.write_text(yaml.safe_dump(config))
+    with mcp_peer() as peer, owned_proxy(gateway, tmp_path, {}, config=path) as proxy, proxy.scenario() as scenario:
+        created: Final = proxy.request(
+            "POST", "/v1/access_group", {"access_group_name": group, "access_model_names": [scenario.model()]}
+        )
+        assert created.status_code == 201, created.text
+        group_id: Final = string_value(created.json()["access_group_id"])
+        scenario.cleanups.callback(proxy.request, "DELETE", f"/v1/access_group/{group_id}")
+        first: Final = register_mcp(scenario, peer, "first" + uuid.uuid4().hex)
+        second: Final = register_mcp(scenario, peer, "second" + uuid.uuid4().hex)
+        admin: Final = scenario.user(
+            user_id=admin_id, user_role="proxy_admin", object_permission={"mcp_servers": [first]}
+        )
+        session: Final = ExperimentalUIJWTToken.get_experimental_ui_login_jwt_auth_token(
+            LiteLLM_UserTable(user_id=admin, user_role="proxy_admin", models=[])
+        )
+        plain_key: Final = scenario.key(user_id=admin)
+        group_key: Final = scenario.key(user_id=admin, access_group_ids=[group_id])
+        scoped_key: Final = scenario.key(user_id=admin, object_permission={"mcp_servers": [first]})
+        vector_key: Final = scenario.key(user_id=admin, object_permission={"vector_stores": ["store"]})
+        stored: Final = proxy.rows(
+            'SELECT p.mcp_servers FROM "LiteLLM_VerificationToken" t JOIN "LiteLLM_ObjectPermissionTable" p'
+            " ON p.object_permission_id = t.object_permission_id WHERE t.token = %s",
+            (sha256(vector_key.encode()).hexdigest(),),
+        )
+        assert stored == [{"mcp_servers": []}]
+        for credential in (session, plain_key, scoped_key, vector_key):
+            assert {first, second} <= _servers(proxy, credential, expand=True).keys()
+        assert {first, second}.intersection(_servers(proxy, session)) == {first}
+        for credential in (plain_key, scoped_key, vector_key):
+            listed: Final = _servers(proxy, credential).keys()
+            for server in (first, second):
+                callable_server: Final = call_tool(proxy, credential, server, "add", ADD).status_code == 200
+                assert (server in listed) is callable_server, (credential, server)
+        assert second not in _servers(proxy, group_key, expand=True)
+        for credential in (session, scoped_key, vector_key):
+            assert call_tool(proxy, credential, second, "add", ADD).status_code == 403
+        assert call_tool(proxy, scoped_key, first, "add", ADD).status_code == 200
+
+        recipient: Final = scenario.user(user_role="internal_user")
+        recipient_session: Final = _dashboard_ui_session_token(recipient)
+        assert second not in _servers(proxy, recipient_session)
+        granted: Final = proxy.request(
+            "POST", "/user/update", {"user_id": recipient, "object_permission": {"mcp_servers": [second]}}, key=session
+        )
+        assert granted.status_code == 200, granted.text
+        assert {first, second}.intersection(_servers(proxy, recipient_session)) == {second}
+
+
+def test_admin_keys_bound_to_a_team_or_organization_keep_their_scoped_server_list(gateway: Gateway) -> None:
+    with mcp_peer() as peer, gateway.scenario() as scenario:
+        granted: Final = register_mcp(scenario, peer, "granted" + uuid.uuid4().hex)
+        hidden: Final = register_mcp(scenario, peer, "hidden" + uuid.uuid4().hex)
+        admin: Final = scenario.user(user_role="proxy_admin", object_permission={"mcp_servers": [granted]})
+        team: Final = scenario.team(object_permission={"mcp_servers": [granted]})
+        organization: Final = scenario.organization()
+        team_key: Final = scenario.key(user_id=admin, team_id=team)
+        assert {granted, hidden}.intersection(_servers(gateway, team_key, expand=True)) == {granted}
+        org_key: Final = scenario.key(user_id=admin, organization_id=organization)
+        assert hidden not in _servers(gateway, org_key, expand=True)
+        assert {granted, hidden} <= _servers(gateway, scenario.key(user_id=admin), expand=True).keys()
+
+
+def test_admin_env_var_status_covers_servers_outside_their_personal_grant(gateway: Gateway) -> None:
+    with mcp_peer() as peer, gateway.scenario() as scenario:
+        granted: Final = register_mcp(scenario, peer, "granted" + uuid.uuid4().hex)
+        needs_token: Final = register_mcp(
+            scenario,
+            peer,
+            "token" + uuid.uuid4().hex,
+            auth_type="none",
+            env_vars=[{"name": "USER_TOKEN", "scope": "user", "description": "per-user token"}],
+            static_headers={"Authorization": "Bearer ${USER_TOKEN}"},
+        )
+        grant: Final = {"mcp_servers": [granted]}
+        admin: Final = scenario.key(user_id=scenario.user(user_role="proxy_admin", object_permission=grant))
+        member: Final = scenario.key(user_id=scenario.user(user_role="internal_user", object_permission=grant))
+
+        def missing(key: str, *, expand: bool = False) -> dict[str, JsonValue]:
+            response: Final = gateway.request(
+                "GET", "/v1/mcp/user-env-vars/status", key=key, params={"scope": "expand"} if expand else None
+            )
+            assert response.status_code == 200, response.text
+            return {
+                string_value(entry["server_id"]): entry["missing_count"]
+                for entry in ENV_VAR_STATUS.validate_json(response.content)
+                if entry["server_id"] in {granted, needs_token}
+            }
+
+        assert missing(admin, expand=True) == {needs_token: 1}
+        assert missing(admin) == {}
+        assert missing(member, expand=True) == {}
 
 
 def test_non_admin_key_cannot_create_edit_or_delete_servers(gateway: Gateway) -> None:
