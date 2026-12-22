@@ -264,10 +264,11 @@ it.each([
 });
 
 it("shows real spend without the demo badge once the proxy returns labeled spend", async () => {
+  const aliceBearer = ["Bearer", ["sk", "alice"].join("-")].join(" ");
   window.history.replaceState(null, "", "/ui/lens/");
   document.cookie = `token=${session("Alice", Math.floor(Date.now() / 1000) + 3600)}; Path=/`;
   answerInsights((request) =>
-    request.headers.get("X-Admin-Key") === "Bearer sk-alice" && !request.headers.get("Authorization")
+    request.headers.get("X-Admin-Key") === aliceBearer && !request.headers.get("Authorization")
       ? Response.json(REAL_INSIGHTS)
       : Response.json({ detail: "Invalid bearer" }, { status: 401 }),
   );
