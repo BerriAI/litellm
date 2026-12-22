@@ -815,6 +815,7 @@ def _build_responses_kwargs(
             "mcp_servers",
             "cache_control",
             "inference_geo",
+            "conversation",
         }
         | (frozenset({"reasoning_effort"}) if client_effort_dropped or withholds_deployment_effort else frozenset())
     )
