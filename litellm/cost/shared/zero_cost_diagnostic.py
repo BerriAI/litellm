@@ -108,6 +108,14 @@ def _is_explicit_zero(value: object) -> bool:
     return not isinstance(value, bool) and isinstance(value, (int, float)) and value == 0
 
 
+def prices_text_tokens(pricing_entry: Mapping[str, object]) -> bool:
+    """Whether a text request on this entry can cost anything, known before the request reports any usage."""
+    declared_free: Final = all(
+        _is_explicit_zero(pricing_entry.get(key)) for key in (_TEXT_INPUT_RATE, _TEXT_OUTPUT_RATE)
+    )
+    return not declared_free and _declares_a_rate(pricing_entry)
+
+
 def _pricing_for_usage(usage: Usage, pricing_entry: Mapping[str, object]) -> Mapping[str, object]:
     tiered_pricing: Final = pricing_entry.get("tiered_pricing")
     if not isinstance(tiered_pricing, list):

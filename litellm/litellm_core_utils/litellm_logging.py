@@ -109,6 +109,7 @@ from litellm.cost.shared.zero_cost_diagnostic import (
     diagnose_zero_cost,
     is_explicitly_free_usage,
     is_priced_zero_token_usage,
+    prices_text_tokens,
     zero_cost_warning,
 )
 from litellm.exceptions import (
@@ -3628,6 +3629,32 @@ class Logging(LiteLLMLoggingBaseClass):
         self.zero_cost_warned = True
         verbose_logger.warning(finding[1])
 
+    def _pricing_entry(
+        self, result: object, model: str, router_model_id: str | None
+    ) -> tuple[str, Mapping[str, object]] | None:
+        custom_llm_provider: Final = self.model_call_details.get("custom_llm_provider")
+        return pricing_entry_for_cost_calc(
+            model=model,
+            completion_response=result,
+            custom_llm_provider=self.get_router_pricing_provider() or custom_llm_provider,
+            custom_pricing=self.custom_pricing_for(result),
+            base_model=get_base_model_from_metadata(model_call_details=self.model_call_details),
+            router_model_id=router_model_id or self.get_router_model_id(),
+            region_name=self.region_for_cost(custom_llm_provider, model),
+            litellm_logging_obj=self,
+        )
+
+    def _prices_usage(self, result: object, litellm_model_name: str | None, router_model_id: str | None) -> bool:
+        try:
+            pricing: Final = self._pricing_entry(result, litellm_model_name or self.model, router_model_id)
+        except Exception as e:  # noqa: BLE001  # the pricing helpers raise plain Exception
+            verbose_logger.debug("pricing lookup for the stream-start cost skipped: %s", e)
+            return False
+        entry: Final = self._per_call_pricing(self.custom_pricing_for(result)) or (
+            {} if pricing is None else pricing[1]
+        )
+        return prices_text_tokens(entry)
+
     def _zero_cost_finding(
         self,
         result: object,
@@ -3647,16 +3674,7 @@ class Logging(LiteLLMLoggingBaseClass):
             return None
         model: Final = litellm_model_name or self.model
         custom_llm_provider: Final = self.model_call_details.get("custom_llm_provider")
-        pricing: Final = pricing_entry_for_cost_calc(
-            model=model,
-            completion_response=result,
-            custom_llm_provider=self.get_router_pricing_provider() or custom_llm_provider,
-            custom_pricing=self.custom_pricing_for(result),
-            base_model=get_base_model_from_metadata(model_call_details=self.model_call_details),
-            router_model_id=router_model_id or self.get_router_model_id(),
-            region_name=self.region_for_cost(custom_llm_provider, model),
-            litellm_logging_obj=self,
-        )
+        pricing: Final = self._pricing_entry(result, model, router_model_id)
         diagnostic: Final = (
             None
             if pricing is None
@@ -4038,20 +4056,23 @@ class Logging(LiteLLMLoggingBaseClass):
         self.model_call_details["response_cost"] = failed_cost - repeated_fixed_margin
         self.cost_breakdown = breakdown_less_repeated_fixed_margin(failed_breakdown, repeated_fixed_margin)
 
-    def defer_fixed_margin_to_stream_end(self, stream_start_cost: float | None) -> float | None:
-        """Take the fixed margin back out of the cost a stream was priced at before it reported any usage.
+    def stream_start_cost_without_fixed_margin(
+        self,
+        result: object,
+        stream_start_cost: float | None,
+        litellm_model_name: str | None,
+        router_model_id: str | None,
+    ) -> float | None:
+        """The cost a stream was priced at before it reported any usage, less the fixed margin.
 
         The fixed margin is a per-request fee charged with the stream's final cost. Left in, the proxy would advertise
-        the fee alone as the cost of the whole request."""
-        from litellm.responses.mcp.round_billing import breakdown_less_repeated_fixed_margin
-
+        the fee alone as the cost of the whole request. A model whose tokens are free keeps it, since the fee is then
+        the whole bill."""
         if stream_start_cost is None or self.cost_breakdown is None or self.cost_breakdown.get("original_cost"):
             return stream_start_cost
-        fixed_margin: Final = min(_fixed_margin(self.cost_breakdown), stream_start_cost)
-        if fixed_margin <= 0:
+        if not self._prices_usage(result, litellm_model_name, router_model_id):
             return stream_start_cost
-        self.cost_breakdown = breakdown_less_repeated_fixed_margin(self.cost_breakdown, fixed_margin)
-        return stream_start_cost - fixed_margin
+        return stream_start_cost - min(_fixed_margin(self.cost_breakdown), stream_start_cost)
 
     def record_billed_rounds_for_failure(self, spend: BilledRoundsSpend, served_tier: str | None = None) -> None:
         """Bill every round of a fully streamed request on the failure log when a post-call hook rejects it."""

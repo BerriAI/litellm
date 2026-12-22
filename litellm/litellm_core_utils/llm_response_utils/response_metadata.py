@@ -198,14 +198,6 @@ def _is_fresh_stream_head(result: object, logging_obj: LiteLLMLoggingObject, cac
     return logging_obj.stream is True and cache_hit is not True and not isinstance(result, BaseModel)
 
 
-def _stream_start_cost(
-    result: object, logging_obj: LiteLLMLoggingObject, cache_hit: bool | None, response_cost: float | None
-) -> float | None:
-    if _is_fresh_stream_head(result, logging_obj, cache_hit):
-        return logging_obj.defer_fixed_margin_to_stream_end(response_cost)
-    return response_cost
-
-
 class ResponseMetadata:
     """
     Handles setting and managing `_hidden_params`, `response_time_ms`, and `litellm_overhead_time_ms` for LiteLLM responses
@@ -219,6 +211,16 @@ class ResponseMetadata:
     def supports_response_time(self) -> bool:
         """Check if response type supports timing metrics"""
         return isinstance(self.result, (ModelResponse, EmbeddingResponse, TranscriptionResponse))
+
+    def _response_cost(
+        self, logging_obj: LiteLLMLoggingObject, model: str | None, model_id: str | None, cache_hit: bool | None
+    ) -> float | None:
+        response_cost: Final = logging_obj.response_cost_calculator(
+            result=self.result, litellm_model_name=model, router_model_id=model_id, cache_hit=cache_hit
+        )
+        if _is_fresh_stream_head(self.result, logging_obj, cache_hit):
+            return logging_obj.stream_start_cost_without_fixed_margin(self.result, response_cost, model, model_id)
+        return response_cost
 
     def set_hidden_params(
         self,
@@ -241,19 +243,7 @@ class ResponseMetadata:
         cost_params: Final = (
             {}
             if isinstance(self.result, PricedAtStreamEnd)
-            else {
-                "response_cost": _stream_start_cost(
-                    self.result,
-                    logging_obj,
-                    cache_hit,
-                    logging_obj.response_cost_calculator(
-                        result=self.result,
-                        litellm_model_name=model,
-                        router_model_id=model_id,
-                        cache_hit=cache_hit,
-                    ),
-                )
-            }
+            else {"response_cost": self._response_cost(logging_obj, model, model_id, cache_hit)}
         )
         new_params: Final = {
             "litellm_call_id": getattr(logging_obj, "litellm_call_id", None),
