@@ -8058,6 +8058,76 @@ async def test_transport_read_error_before_finish_reason_raises(logging_obj: Log
     assert fabricated_finish_reasons == []
 
 
+class _ResetAfterBodyStream(httpx.SyncByteStream):
+    def __init__(self, body: bytes, error: httpx.TransportError) -> None:
+        self._body: Final = body
+        self._error: Final = error
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield self._body
+        raise self._error
+
+
+def _sync_completion_stream_reset_after(
+    finish_reasons: Sequence[str | None], error: httpx.TransportError
+) -> CustomStreamWrapper:
+    body: Final = b"".join(
+        b"data: "
+        + json.dumps(
+            {
+                "id": "chatcmpl-reset",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "gpt-4o",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {} if finish_reason else {"role": "assistant", "content": "Hello"},
+                        "finish_reason": finish_reason,
+                    }
+                ],
+            }
+        ).encode()
+        + b"\n\n"
+        for finish_reason in finish_reasons
+    )
+    transport: Final = httpx.MockTransport(
+        lambda _: httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, stream=_ResetAfterBodyStream(body, error)
+        )
+    )
+    return litellm.completion(
+        model="openai/gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        client=OpenAI(api_key="<API_KEY>", http_client=httpx.Client(transport=transport), max_retries=0),
+    )
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(httpx.ReadError("connection reset"), id="read-error"),
+        pytest.param(httpx.RemoteProtocolError("peer closed connection"), id="remote-protocol-error"),
+    ],
+)
+def test_sync_stream_ends_normally_when_the_connection_drops_after_the_finish_reason(
+    error: httpx.TransportError,
+) -> None:
+    chunks: Final = tuple(_sync_completion_stream_reset_after((None, "stop"), error))
+
+    choices: Final = tuple(chunk.choices[0] for chunk in chunks if chunk.choices)
+    assert [choice.delta.content for choice in choices if choice.delta.content] == ["Hello"]
+    assert [choice.finish_reason for choice in choices if choice.finish_reason] == ["stop"]
+
+
+def test_sync_stream_raises_when_the_connection_drops_before_the_finish_reason() -> None:
+    stream: Final = _sync_completion_stream_reset_after((None,), httpx.ReadError("connection reset"))
+
+    with pytest.raises(MidStreamFallbackError):
+        tuple(stream)
+
+
 def test_openai_custom_tool_call_stream_deltas_survive_conversion(logging_obj: Logging):
     """
     Regression test: OpenAI chat completions custom tool calls stream as
