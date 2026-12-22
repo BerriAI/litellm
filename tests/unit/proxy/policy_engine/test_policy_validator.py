@@ -8,10 +8,11 @@ Tests validation of:
 
 from types import SimpleNamespace
 from typing import Optional, Set
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
+from litellm.proxy._types import LiteLLM_VerificationToken
 from litellm.proxy.policy_engine.policy_validator import PolicyValidator
 from litellm.types.proxy.policy_engine import (
     Policy,
@@ -33,16 +34,15 @@ class _FakeTable:
 
 
 class _FakeDB:
-    def __init__(self, teams: Set[str], keys: Set[str]):
+    def __init__(self, teams: Set[str]):
         self.litellm_teamtable = _FakeTable(teams, "team_alias")
-        self.litellm_verificationtoken = _FakeTable(keys, "key_alias")
 
 
 class _FakePrisma:
     """Injected prisma client so PolicyValidator can be unit-tested without a DB."""
 
-    def __init__(self, teams: Set[str] = frozenset(), keys: Set[str] = frozenset()):
-        self.db = _FakeDB(teams, keys)
+    def __init__(self, teams: Set[str] = frozenset()):
+        self.db = _FakeDB(teams)
 
 
 class _FakeRouter:
@@ -168,9 +168,10 @@ class TestAttachmentScopeValidation:
         assert {e.value for e in errors} == {"ops-?", "heal*care"}
 
     @pytest.mark.asyncio
-    async def test_keys_and_models_are_validated_too(self):
+    async def test_keys_and_models_are_validated_too(self, rust_auth_stores):
+        rust_auth_stores.key_lookup.keys.append(LiteLLM_VerificationToken(token="hash", key_alias="prod-key"))
         validator = PolicyValidator(
-            prisma_client=_FakePrisma(keys={"prod-key"}),
+            prisma_client=_FakePrisma(),
             llm_router=_FakeRouter(model_names={"gpt-4o"}),
         )
         errors = await validator.find_invalid_scope_entries(
@@ -184,6 +185,12 @@ class TestAttachmentScopeValidation:
         assert ("keys", "prod-key") not in flagged
         assert ("models", "gpt-4o") not in flagged
         assert ("models", "bedrock/*") not in flagged  # wildcard model allowed through
+
+    @pytest.mark.asyncio
+    async def test_a_key_lookup_that_fails_assumes_the_alias_is_valid(self, rust_auth_stores):
+        rust_auth_stores.key_lookup.error = RuntimeError("database unreachable")
+        validator = PolicyValidator(prisma_client=_FakePrisma())
+        assert await validator.find_invalid_scope_entries(policy_name="p", keys=["any-key"]) == []
 
     @pytest.mark.asyncio
     async def test_no_scope_entries_returns_no_errors(self):

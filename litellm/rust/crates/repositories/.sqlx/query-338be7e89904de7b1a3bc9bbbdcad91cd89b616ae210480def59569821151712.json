@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT token\nFROM \"LiteLLM_VerificationToken\"\nWHERE user_id = $1\n  AND team_id IS NOT DISTINCT FROM $2\n  AND team_id IS DISTINCT FROM $3\n  AND expires IS NULL\n  AND blocked IS NOT TRUE\n  AND (\n      CASE jsonb_typeof(metadata)\n          WHEN 'string' THEN (metadata #>> '{}')::jsonb\n          ELSE metadata\n      END\n  ) -> 'auto_registered' IS DISTINCT FROM 'true'::jsonb\nORDER BY created_at DESC\nLIMIT 1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "token",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_VerificationToken\"",
+            "name": "token"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "338be7e89904de7b1a3bc9bbbdcad91cd89b616ae210480def59569821151712"
+}
