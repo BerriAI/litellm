@@ -209,7 +209,9 @@ RULES: Final[Rules] = (
     RouteRule(
         Route.MESSAGES,
         Rollout.RUST_REQUIRED,
-        providers=frozenset({"anthropic", "azure_ai", "bedrock", "bedrock_mantle", "minimax", "tencent", "vertex_ai"}),
+        providers=frozenset(
+            {"anthropic", "azure_ai", "bedrock", "bedrock_mantle", "edenai", "minimax", "tencent", "vertex_ai"}
+        ),
         targets=frozenset({Target.MESSAGES}),
     ),
     RouteRule(Route.MESSAGES, Rollout.PYTHON_ONLY),

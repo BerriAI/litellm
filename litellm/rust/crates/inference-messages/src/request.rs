@@ -530,6 +530,7 @@ fn transform_context(shaping: &MessagesShaping) -> MessagesTransformContext {
     MessagesTransformContext {
         drops_unsupported_params: shaping.settings.drops_unsupported_params,
         global_drop_params: shaping.settings.global_drop_params,
+        proxy_serves_safeguards: shaping.settings.proxy_serves_safeguards,
         claude_base_model: shaping
             .settings
             .base_model

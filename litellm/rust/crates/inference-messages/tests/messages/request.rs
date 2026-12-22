@@ -1432,7 +1432,7 @@ async fn reasoning_auto_summary_marks_active_thinking_on_the_wire(
 #[tokio::test]
 async fn reasoning_is_translated_by_the_model_capabilities(
     call: MessagesCall,
-    #[values("anthropic", "minimax")] provider: &str,
+    #[values("anthropic", "edenai", "minimax")] provider: &str,
     #[case] capabilities: MessagesModelCapabilities,
     #[case] fields: Value,
     #[case] expected: Value,
@@ -1783,7 +1783,7 @@ async fn vertex_ai_addresses_the_model_in_the_url_and_not_in_the_body(
 #[tokio::test]
 async fn an_invalid_request_fails_before_sending(
     call: MessagesCall,
-    #[values("anthropic", "minimax")] provider: &str,
+    #[values("anthropic", "edenai", "minimax")] provider: &str,
     #[case] fields: Value,
 ) {
     let upstream = upstream([message_response()]).await;
@@ -1959,7 +1959,7 @@ async fn provider_validation_runs_before_caller_parameter_removal(
 
 #[rstest]
 #[tokio::test]
-async fn edenai_preserves_native_thinking_and_strips_billing_and_cache_extensions(
+async fn edenai_keeps_native_thinking_without_a_temperature_and_strips_billing_and_cache_extensions(
     call: MessagesCall,
 ) {
     let upstream = upstream([message_response()]).await;
@@ -1986,7 +1986,7 @@ async fn edenai_preserves_native_thinking_and_strips_billing_and_cache_extension
         sent.json(),
         json!({
             "model": MODEL, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}],
-            "thinking": thinking, "temperature": 0.25,
+            "thinking": thinking,
             "system": [{"type": "text", "text": "keep", "cache_control": {"type": "ephemeral"}}],
         })
     );

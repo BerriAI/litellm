@@ -55,6 +55,25 @@ def test_capabilities_come_from_the_model_map_under_the_callers_provider(monkeyp
     }
 
 
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider"),
+    (("edenai/vendor-test-model", None), ("vendor-test-model", "edenai")),
+    ids=("prefixed", "provider-passed"),
+)
+def test_a_resold_model_reads_its_vendors_row(
+    monkeypatch: pytest.MonkeyPatch, model: str, custom_llm_provider: str | None
+) -> None:
+    _flag_model(monkeypatch, "vendor-test-model", supports_reasoning=True, supports_minimal_reasoning_effort=True)
+
+    capabilities: Final = anthropic_model_capabilities(model, custom_llm_provider)
+
+    assert capabilities["supports_reasoning"]
+    assert capabilities["effort_tiers"] == {
+        "minimal": True,
+        **dict.fromkeys(("low", "medium", "high", "xhigh", "max"), False),
+    }
+
+
 def test_unmapped_model_keeps_sampling_params_and_no_reasoning_features() -> None:
     capabilities: Final = anthropic_model_capabilities("anthropic/not-a-real-model", None)
 

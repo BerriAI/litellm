@@ -14,6 +14,7 @@ from litellm.litellm_core_utils.get_model_cost_map import FALLBACK_GENERALIZATIO
 from litellm.litellm_core_utils.model_cost_table import ModelCostVersion, model_cost_version
 
 _DECODED_JSON: Final = TypeAdapter(object)
+_RESELLS_UNDER_THE_VENDORS_NAME: Final = frozenset({"edenai"})
 
 
 class _Held:
@@ -39,6 +40,12 @@ def _resolved_provider(model: str, custom_llm_provider: str | None) -> tuple[str
     except Exception:  # noqa: BLE001  # an unroutable model still shapes as a bare Anthropic id
         return model, custom_llm_provider or "anthropic"
     return resolved_model, provider
+
+
+def _probed_model(model: str, resolved_model: str, provider: str) -> str:
+    """The name the model map is read under: a reseller has no rows of its own, so its prefix has to go for the
+    vendor's row to be found."""
+    return resolved_model if provider in _RESELLS_UNDER_THE_VENDORS_NAME else model
 
 
 def _fingerprint(model: str, custom_llm_provider: str | None, resolved_model: str, provider: str) -> _Fingerprint:
@@ -72,7 +79,9 @@ def anthropic_model_capabilities(model: str, custom_llm_provider: str | None) ->
     every request."""
     resolved_model, provider = _resolved_provider(model, custom_llm_provider)
     cached: Final = _capabilities(
-        _fingerprint(model, custom_llm_provider, resolved_model, provider), resolved_model, provider
+        _fingerprint(_probed_model(model, resolved_model, provider), custom_llm_provider, resolved_model, provider),
+        resolved_model,
+        provider,
     )
     tiers: Final = as_str_mapping(cached["effort_tiers"])
     return {**cached, "effort_tiers": dict(tiers) if tiers is not None else cached["effort_tiers"]}

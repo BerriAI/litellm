@@ -107,6 +107,8 @@ pub struct MessagesSettings {
     #[serde(default)]
     pub global_drop_params: bool,
     #[serde(default)]
+    pub proxy_serves_safeguards: bool,
+    #[serde(default)]
     pub intercepted: bool,
     #[serde(default)]
     pub mcp_gateway: bool,

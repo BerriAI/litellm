@@ -4,6 +4,7 @@ use litellm_host_python::{PythonHostCalls, PythonOwned};
 use parking_lot::Mutex;
 
 use bytes::Bytes;
+use litellm_cost::candidates::CostProvider;
 use litellm_host::protocol::Reply;
 use litellm_host_python::{
     InvokeError, PythonBinding, effective_py_args, from_py, json_from_py, to_py,
@@ -213,8 +214,11 @@ const ENABLE_TOKEN_REFRESH: &str = "enable_azure_ad_token_refresh";
 
 const BEDROCK_PROVIDER: &str = "bedrock";
 
+/// The one provider whose Python Messages config is not a native Messages route.
+const EDENAI_PROVIDER: &str = "edenai";
+
 /// The providers beside Azure AI whose Python Messages config reads `litellm.api_key`.
-const MODULE_API_KEY_PROVIDERS: [&str; 2] = ["minimax", "tencent"];
+const MODULE_API_KEY_PROVIDERS: [&str; 3] = [EDENAI_PROVIDER, "minimax", "tencent"];
 const BEDROCK_PASSTHROUGH_PARAMS: [&str; 2] = ["model_id", "guardrailConfig"];
 const BEDROCK_METADATA_PARAMS: [&str; 2] = ["metadata", "litellm_metadata"];
 const BEDROCK_SPEND_LOGS_METADATA: &str = "spend_logs_metadata";
@@ -420,6 +424,12 @@ fn request_beta_headers_config() {
             error.write_unraisable(py, None);
         }
     });
+}
+
+/// Whether Rust's price table covers the provider. Python prices every other one, streamed cost
+/// included.
+fn is_priced_in_rust(provider: Option<&str>) -> bool {
+    provider.is_none_or(|provider| provider.parse::<CostProvider>().is_ok())
 }
 
 fn module_global<'py>(py: Python<'py>, name: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
@@ -810,6 +820,7 @@ impl MessagesPythonHost {
             py,
             arguments,
             custom_llm_provider.as_deref(),
+            custom_llm_provider.as_deref() != Some(EDENAI_PROVIDER),
             settled_headers,
             &mut unencodable_request_header,
         )?;
@@ -857,6 +868,10 @@ impl MessagesPythonHost {
             },
             _ => VertexShaping::default(),
         };
+        let pricing = settings
+            .settings
+            .pricing
+            .filter(|_| is_priced_in_rust(custom_llm_provider.as_deref()));
         let shaping = MessagesShaping {
             capabilities,
             vertex,
@@ -864,8 +879,8 @@ impl MessagesPythonHost {
             cache_limits: Default::default(),
             settings: MessagesSettings {
                 whole_sse_frames: settings.stream_cost_model.is_some(),
-                inject_stream_cost: settings.stream_cost_model.is_some()
-                    && settings.settings.pricing.is_some(),
+                inject_stream_cost: settings.stream_cost_model.is_some() && pricing.is_some(),
+                pricing,
                 presanitized,
                 intercepted: self.may_intercept(py)?,
                 unencodable_request_header,
@@ -952,6 +967,7 @@ impl MessagesPythonHost {
         py: Python<'_>,
         arguments: &Bound<'_, PyDict>,
         provider: Option<&str>,
+        native: bool,
         settled: SettledHeaders,
         unencodable: &mut Option<Vec<u8>>,
     ) -> PyResult<Option<ProviderSpecificHeaders>> {
@@ -961,15 +977,28 @@ impl MessagesPythonHost {
         else {
             return Ok(None);
         };
+        let scoped = |provider: &str| {
+            py.import(PROVIDER_SPECIFIC_HEADERS_MODULE)?
+                .getattr("ProviderSpecificHeaderUtils")?
+                .call_method1("get_provider_specific_headers", (&value, provider, native))
+        };
         if unencodable.is_none()
             && let Some(provider) = provider
-            && let Ok(scoped) = py
-                .import(PROVIDER_SPECIFIC_HEADERS_MODULE)?
-                .getattr("ProviderSpecificHeaderUtils")?
-                .call_method1("get_provider_specific_headers", (&value, provider, true))
+            && let Ok(scoped) = scoped(provider)
         {
             ascii_headers(&scoped, unencodable, settled)?;
         }
+        // The headers a provider takes only on its own Messages route are left out here, since the
+        // route reads every scope as one of its own.
+        let value = match provider.filter(|_| !native) {
+            Some(provider) => {
+                let own = PyDict::new(py);
+                own.set_item("custom_llm_provider", provider)?;
+                own.set_item("extra_headers", scoped(provider)?)?;
+                own.into_any()
+            }
+            None => value,
+        };
         from_py(&ascii_scoped_headers(&value, settled)?).map(Some)
     }
 
@@ -1239,13 +1268,14 @@ impl MessagesPythonHost {
         let settings = self
             .host_settings(py, arguments)
             .map_err(InvokeError::Python)?;
-        self.stream_cost_model = settings
-            .stream_cost_model
-            .clone()
-            .filter(|_| settings.settings.pricing.is_none());
-        self.projection(py, arguments, settings)
+        let stream_cost_model = settings.stream_cost_model.clone();
+        let call = self
+            .projection(py, arguments, settings)
             .map_err(|error| InvokeError::Python(self.map_failure(py, error)))?
-            .map_err(InvokeError::Rust)
+            .map_err(InvokeError::Rust)?;
+        self.stream_cost_model =
+            stream_cost_model.filter(|_| call.shaping.settings.pricing.is_none());
+        Ok(call)
     }
 
     fn begin_pre_request(
@@ -1558,6 +1588,18 @@ mod tests {
     }
 
     #[rstest]
+    #[case::anthropic(Some("anthropic"), true)]
+    #[case::minimax(Some("minimax"), true)]
+    #[case::edenai(Some("edenai"), false)]
+    #[case::undecided(None, true)]
+    fn only_the_providers_rust_prices_leave_python_out(
+        #[case] provider: Option<&str>,
+        #[case] priced: bool,
+    ) {
+        assert_eq!(is_priced_in_rust(provider), priced);
+    }
+
+    #[rstest]
     #[case::metadata("metadata")]
     #[case::litellm_metadata("litellm_metadata")]
     fn bedrock_identity_settings_project_into_aws_credentials(#[case] bucket: &str) {
@@ -1806,6 +1848,7 @@ mod tests {
     #[rstest]
     #[case::a_provider_that_reads_it(Some("minimax"), json!({"api_key": "module"}), Some("module"))]
     #[case::tencent_reads_it(Some("tencent"), json!({"api_key": "module"}), Some("module"))]
+    #[case::edenai_reads_it(Some("edenai"), json!({"api_key": "module"}), Some("module"))]
     #[case::empty(Some("minimax"), json!({"api_key": ""}), None)]
     #[case::unset(Some("minimax"), json!({}), None)]
     #[case::a_provider_that_does_not(Some("anthropic"), json!({"api_key": "module"}), None)]
