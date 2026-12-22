@@ -93,7 +93,12 @@ class OpenrouterConfig(OpenAIGPTConfig):
         drop_params: bool,
     ) -> dict[str, object]:
         if non_default_params.get("reasoning_effort") == "max":
-            catalog_levels: Final = declared_reasoning_efforts_for_map_key(f"openrouter/{model}") or ()
+            base_model, _, _ = model.partition(":")  # variants such as :nitro have no catalog row of their own
+            catalog_levels: Final = (
+                declared_reasoning_efforts_for_map_key(f"openrouter/{model}")
+                or declared_reasoning_efforts_for_map_key(f"openrouter/{base_model}")
+                or ()
+            )
             non_default_params = {
                 **non_default_params,
                 "reasoning_effort": nearest_declared_reasoning_effort("max", catalog_levels),

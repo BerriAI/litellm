@@ -607,6 +607,7 @@ def test_openrouter_non_reasoning_models_support_reasoning_params():
         ("z-ai/glm-5.4", "max", "max"),
         ("z-ai/glm-5.4", "xhigh", "xhigh"),
         ("elorian/glimpse", "max", "xhigh"),
+        ("elorian/glimpse:nitro", "max", "xhigh"),
         ("elorian/glimpse", "medium", "medium"),
     ],
 )
