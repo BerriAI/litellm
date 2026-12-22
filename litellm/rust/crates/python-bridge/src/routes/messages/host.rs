@@ -10,7 +10,8 @@ use litellm_host_python::{
 };
 use litellm_inference_messages::{
     DecodingError, Error, MessagesCall, MessagesHostCall, MessagesSettings, MessagesShaping,
-    UnencodableHeader, UnsendableUrl, VertexShaping, litellm_params, messages_body,
+    UnencodableHeader, UnsendableUrl, VertexShaping, filters_beta_headers, litellm_params,
+    messages_body,
     route::{Messages, MessagesStreamHead},
 };
 use litellm_llms::{
@@ -774,14 +775,9 @@ impl MessagesPythonHost {
             .map(|value| python_timeout_seconds(py, value.unbind()))
             .transpose()?
             .flatten();
-        let filters_beta: bool = py
-            .import(ROUTE_HOST_MODULE)?
-            .getattr("filters_beta_headers")?
-            .call1((&model, custom_llm_provider.as_deref(), api_base.as_deref()))?
-            .extract()?;
         install_loaded_beta_headers_config(py)?;
         let settled_headers = SettledHeaders {
-            filters_beta,
+            filters_beta: filters_beta_headers(&model, custom_llm_provider.as_deref()),
             replaces_labels: custom_llm_provider.as_deref() == Some(VERTEX_AI_PROVIDER)
                 && !vertex_label_fields(py)?.is_empty(),
         };

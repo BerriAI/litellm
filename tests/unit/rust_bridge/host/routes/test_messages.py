@@ -337,18 +337,6 @@ def test_azure_ad_token_is_the_one_python_mints(
     assert messages_host.azure_ad_token(arguments) == expected
 
 
-@pytest.mark.parametrize(
-    ("model", "provider", "expected"),
-    [
-        pytest.param("anthropic/claude-sonnet-4-5", "anthropic", False, id="anthropic"),
-        pytest.param("azure_ai/claude-sonnet-4-5", "azure_ai", True, id="azure_ai"),
-        pytest.param(_BEDROCK_INVOKE, "bedrock", True, id="bedrock_invoke"),
-    ],
-)
-def test_filters_beta_headers_is_what_the_provider_config_says(model: str, provider: str, expected: bool) -> None:
-    assert messages_host.filters_beta_headers(model, provider, None) is expected
-
-
 def test_the_beta_map_stays_unloaded_until_a_filter_asks_and_then_loads_off_the_calling_thread(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
