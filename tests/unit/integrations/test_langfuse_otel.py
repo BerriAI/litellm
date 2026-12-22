@@ -1402,6 +1402,16 @@ class TestDerivedTraceFields:
             "user_api_key_alias:k1",
         ]
 
+    def test_default_tags_leave_out_key_and_team_identity_when_redaction_is_on(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(litellm, "langfuse_default_tags", ["user_api_key_alias", "team_alias", "environment"])
+        monkeypatch.setattr(litellm, "redact_user_api_key_info", True)
+        metadata: Final = {"user_api_key_alias": "k1", "team_alias": "team-a", "environment": "prod"}
+        attributes: Final = _emitted({"call_type": "acompletion", "litellm_params": {"metadata": metadata}})
+
+        assert json.loads(str(attributes["langfuse.trace.tags"])) == ["environment:prod"]
+
     @pytest.mark.parametrize(
         ("metadata", "expected"),
         [

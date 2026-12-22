@@ -5398,10 +5398,27 @@ def get_optional_params_transcription(
 
     sends_through_openai_sdk: Final = custom_llm_provider in ("openai", "azure")
     drops_unsupported_params: Final = normalized_drop_params is True or litellm.drop_params is True
+    provider_config: Final = (
+        ProviderConfigManager.get_provider_audio_transcription_config(
+            model=model,
+            provider=LlmProviders(custom_llm_provider),
+        )
+        if custom_llm_provider is not None
+        else None
+    )
+    provider_keywords: Final = (
+        ("keywords",)
+        if provider_config is not None and "keywords" in provider_config.get_supported_openai_params(model=model)
+        else ()
+    )
     transcription_params: Final = (
         OPENAI_TRANSCRIPTION_PARAMS
         if sends_through_openai_sdk or drops_unsupported_params or custom_llm_provider == "gnani"
-        else [param for param in OPENAI_TRANSCRIPTION_PARAMS if param not in _OPENAI_SDK_ONLY_TRANSCRIPTION_PARAMS]
+        else [
+            param
+            for param in OPENAI_TRANSCRIPTION_PARAMS
+            if param not in _OPENAI_SDK_ONLY_TRANSCRIPTION_PARAMS or param in provider_keywords
+        ]
     )
     extra_openai_params: Final = GNANI_REJECTED_OPENAI_TRANSCRIPTION_PARAMS if custom_llm_provider == "gnani" else ()
     default_params: Final = {
@@ -5438,13 +5455,6 @@ def get_optional_params_transcription(
                         message=f"Setting `{k}` is not supported by {custom_llm_provider}. To drop it from the call, set `litellm.drop_params = True`.",
                     )
             return non_default_params
-
-    provider_config: BaseAudioTranscriptionConfig | None = None
-    if custom_llm_provider is not None:
-        provider_config = ProviderConfigManager.get_provider_audio_transcription_config(
-            model=model,
-            provider=LlmProviders(custom_llm_provider),
-        )
 
     if custom_llm_provider == "openai" or custom_llm_provider == "azure":
         optional_params = non_default_params

@@ -19069,8 +19069,10 @@ export interface paths {
          * Get Per User Analytics
          * @description Get per-user analytics including successful requests, tokens, and spend by individual users.
          *
-         *     This endpoint provides usage metrics broken down by individual users based on their
-         *     tag activity during the last 30 days ending on UTC today + 1 day.
+         *     This endpoint provides usage metrics broken down by individual users during the last 30 days
+         *     ending on UTC today + 1 day. Without a tag filter each request is counted once. With a tag
+         *     filter a request is counted once per selected tag it carries, since the daily tag rollup
+         *     keeps no per-request data.
          *
          *     Args:
          *         tag_filter: Optional filter to specific tag (legacy)
@@ -86414,7 +86416,7 @@ export interface operations {
                 request_id?: string | null;
                 /** @description Time from which to start viewing key spend */
                 start_date?: string | null;
-                /** @description Time till which to view key spend */
+                /** @description Last UTC day, in YYYY-MM-DD, to view key spend for. The whole day is included */
                 end_date?: string | null;
                 /** @description When start_date and end_date are provided, summarize=true returns aggregated data by date (legacy behavior), summarize=false returns filtered individual logs */
                 summarize?: boolean;
@@ -86522,6 +86524,8 @@ export interface operations {
                 model_group?: string | null;
                 /** @description Filter logs by exact key alias match */
                 key_alias?: string | null;
+                /** @description Filter logs by the project the request's key belongs to now, or belonged to when it was deleted */
+                project_id?: string | null;
                 /** @description Filter logs by end user */
                 end_user?: string | null;
                 /** @description Filter logs by error code (e.g., '404', '500') */
@@ -86644,6 +86648,8 @@ export interface operations {
                 model_group?: string | null;
                 /** @description Filter logs by exact key alias match */
                 key_alias?: string | null;
+                /** @description Filter logs by the project the request's key belongs to now, or belonged to when it was deleted */
+                project_id?: string | null;
                 /** @description Filter logs by end user */
                 end_user?: string | null;
                 /** @description Filter logs by error code (e.g., '404', '500') */
