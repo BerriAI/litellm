@@ -1,87 +1,33 @@
-from __future__ import annotations
-
-import json
-from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from itertools import chain
-from typing import TYPE_CHECKING, Annotated, Final, TypeAlias, TypeVar
+from typing import Final
 
 from fastapi import HTTPException
-from pydantic import AwareDatetime, BeforeValidator, StrictBool, StrictStr, TypeAdapter, ValidationError
 
-from litellm.proxy._types import UI_TEAM_ID, LitellmUserRoles, UserAPIKeyAuth
-from litellm.proxy.agent_endpoints.agent_transaction import is_contention, is_outage
+from litellm.proxy._types import UI_TEAM_ID, LiteLLM_TeamTable, LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
 from litellm.proxy.agent_endpoints.auth.agent_permission_handler import (
+    AgentAccess,
+    AgentPolicyUnavailable,
     AgentRequestHandler,
     RestrictedAgentAccess,
+    UnrestrictedAgentAccess,
     agent_access_default_deny,
 )
-from litellm.proxy.agent_endpoints.change_refusal import RefusalCode, Refused
+from litellm.proxy.agent_endpoints.change_refusal import Refused
+from litellm.proxy.agent_endpoints.identity_store import AgentIdentityStore
+from litellm.proxy.auth.auth_checks import TeamNotFoundError, get_team_object
+from litellm.proxy.mcp_server.ui_session_utils import clone_user_api_key_auth_with_team
+from litellm.proxy.utils import PrismaClient
+from litellm.types.agents import AgentResponse
+from litellm.types.proxy.agent_identity import AgentIdentityFailure
 
-if TYPE_CHECKING:
-    from litellm.proxy.db.prisma_client import PrismaTransaction
-
-T = TypeVar("T")
 MEMBERSHIP_REQUIRED: Final = Refused("membership_required", "Select an active team you belong to.", "team_id")
+_NOT_A_PERSON: Final = Refused("forbidden", "An agent's key or an impersonating token cannot propose changes.")
 _AGENT_NOT_ALLOWED: Final = Refused("agent_not_allowed", "Choose an agent your team and key can access.", "resource_id")
+_MEMBERSHIP_UNAVAILABLE: Final = Refused("membership_unavailable", "Could not verify team membership. Try again.")
+_ACCESS_UNAVAILABLE: Final = Refused("access_unavailable", "Could not verify access to this agent. Try again.")
 _VIEWERS: Final = (LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, LitellmUserRoles.INTERNAL_USER_VIEW_ONLY)
-_PERMISSION_TABLE: Final = '"LiteLLM_ObjectPermissionTable"'
-_TEAM: Final = (
-    "SELECT created_at, blocked, members_with_roles, access_group_ids, object_permission_id "
-    'FROM "LiteLLM_TeamTable" WHERE team_id = $1'
-)
-_GROUPS: Final = (
-    'SELECT access_agent_ids FROM "LiteLLM_AccessGroupTable" '
-    'WHERE access_group_id = ANY($1::text[]) ORDER BY access_group_id COLLATE "C"'
-)
-_PERMISSION: Final = f"SELECT agents, agent_access_groups FROM {_PERMISSION_TABLE} WHERE object_permission_id = $1"
-_AGENT_IN_GROUPS: Final = (
-    'SELECT agent_id FROM "LiteLLM_AgentsTable" WHERE agent_id = $1 AND agent_access_groups && $2::text[]'
-)
-
-
-def _names(value: object) -> object:
-    return value or ()
-
-
-def _decoded(value: object) -> object:
-    """Older teams store their members as JSON text, and a team without members as null or an empty object."""
-    parsed: Final[object] = json.loads(value) if isinstance(value, str) else value
-    return parsed or ()
-
-
-_Names: TypeAlias = Annotated[tuple[StrictStr, ...], BeforeValidator(_names)]
-
-
-@dataclass(frozen=True, slots=True)
-class _Member:
-    user_id: StrictStr | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class _Team:
-    created_at: AwareDatetime
-    blocked: StrictBool
-    members_with_roles: Annotated[tuple[_Member, ...], BeforeValidator(_decoded)]
-    access_group_ids: _Names
-    object_permission_id: StrictStr | None
-
-
-@dataclass(frozen=True, slots=True)
-class _Permission:
-    agents: _Names = ()
-    agent_access_groups: _Names = ()
-
-
-@dataclass(frozen=True, slots=True)
-class _Group:
-    access_agent_ids: _Names
-
-
-_TEAM_ROW: Final = TypeAdapter(_Team)
-_PERMISSION_ROW: Final = TypeAdapter(_Permission)
-_GROUP_ROWS: Final = TypeAdapter(tuple[_Group, ...])
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,102 +38,88 @@ class TeamIdentity:
     created_at: datetime
 
 
-@dataclass(frozen=True, slots=True)
-class TeamAccess:
-    """The agents a team could use at one moment, for a user who was then its member."""
+async def access_of_author(
+    client: PrismaClient, auth: UserAPIKeyAuth, team_id: str, agent_id: str, *, creating: bool
+) -> TeamIdentity | Refused:
+    """The team this key may propose a change to ``agent_id`` for, or why it may not.
 
-    team: TeamIdentity
-    permission_id: str | None
-    agents: tuple[str, ...]
-    agent_groups: tuple[str, ...]
-    access_groups: tuple[str, ...]
-    grouped_agents: frozenset[str]
-    default_deny: bool
-
-    def reaches(self, agent_id: str) -> bool:
-        if self.agents or self.agent_groups or self.access_groups:
-            return agent_id in self.agents or agent_id in self.grouped_agents
-        return not self.default_deny
-
-
-async def check_key(auth: UserAPIKeyAuth, team_id: str, agent_id: str | None) -> Refused | None:
-    """Whether this key may speak for the team, and reach the agent. Current membership is checked separately."""
+    The key's user must be a member of the team, and unless ``creating``, the team and the key must both be able to
+    call the agent. It is stricter than calling in these ways: view-only users, agents' own keys and impersonating
+    tokens are refused, and under ``agent_access_default_deny`` a team with no agent rules is refused even when the
+    key grants the agent. It reads outside any transaction, so call it before opening one.
+    """
     if auth.user_role in _VIEWERS or team_id == UI_TEAM_ID:
         return MEMBERSHIP_REQUIRED
-    # A delegated token names its user but no team.
-    delegated: Final = auth.impersonated_by is not None and auth.team_id is None
-    if not delegated and auth.team_id not in (team_id, UI_TEAM_ID):
+    if auth.agent_id is not None or auth.impersonated_by is not None:
+        return _NOT_A_PERSON
+    # A dashboard session's key names no real team, so its user picks one of their own.
+    if not auth.user_id or auth.team_id not in (team_id, UI_TEAM_ID):
         return MEMBERSHIP_REQUIRED
-    if agent_id is None:
-        return None
-    unavailable: Final = Refused("access_unavailable", "Could not verify the key's access.")
+    team: Final = await _team_of_member(client, team_id, auth.user_id)
+    if isinstance(team, Refused):
+        return team
+    if team.created_at is None:
+        return _MEMBERSHIP_UNAVAILABLE
+    identity: Final = TeamIdentity(team_id, team.created_at)
+    if creating:
+        return identity
     # Authentication leaves a permission it could not load empty, which would read as no restriction.
     if auth.object_permission_id is not None and auth.object_permission is None:
-        return unavailable
+        return _ACCESS_UNAVAILABLE
     try:
-        key: Final = await AgentRequestHandler.get_allowed_agents_for_key(auth, strict=True)
+        refusal: Final = await _call_refusal(client, clone_user_api_key_auth_with_team(auth, team_id), team, agent_id)
     except HTTPException:
-        return unavailable
-    return _AGENT_NOT_ALLOWED if isinstance(key, RestrictedAgentAccess) and agent_id not in key.agent_ids else None
+        return _ACCESS_UNAVAILABLE
+    return identity if refusal is None else refusal
 
 
-async def _first_row(tx: PrismaTransaction, query: str, *values: object) -> Mapping[str, object] | None:
-    return next(iter(await tx.query_raw(query, *values)), None)
+async def _team_of_member(client: PrismaClient, team_id: str, user_id: str) -> LiteLLM_TeamTable | Refused:
+    from litellm.proxy.proxy_server import proxy_logging_obj, user_api_key_cache
 
-
-async def _team_of_member(tx: PrismaTransaction, team_id: str, user_id: str) -> _Team | None:
-    row: Final = await _first_row(tx, _TEAM, team_id)
-    if row is None:
-        return None
-    team: Final = _TEAM_ROW.validate_python(row)
-    return team if not team.blocked and any(member.user_id == user_id for member in team.members_with_roles) else None
-
-
-async def _access(tx: PrismaTransaction, team_id: str, team: _Team, agent_id: str) -> TeamAccess:
-    groups: Final = team.access_group_ids
-    members: Final = _GROUP_ROWS.validate_python(await tx.query_raw(_GROUPS, sorted(set(groups))) if groups else ())
-    permission: Final = (
-        _Permission()
-        if team.object_permission_id is None
-        else _PERMISSION_ROW.validate_python(await _first_row(tx, _PERMISSION, team.object_permission_id))
-    )
-    declared: Final = permission.agent_access_groups
-    in_group: Final = bool(declared) and await _first_row(tx, _AGENT_IN_GROUPS, agent_id, list(declared))
-    own: Final[tuple[str, ...]] = (agent_id,) if in_group else ()
-    return TeamAccess(
-        team=TeamIdentity(team_id, team.created_at),
-        permission_id=team.object_permission_id,
-        agents=permission.agents,
-        agent_groups=declared,
-        access_groups=groups,
-        grouped_agents=frozenset(chain(own, chain.from_iterable(group.access_agent_ids for group in members))),
-        default_deny=agent_access_default_deny(),
-    )
-
-
-async def _or_unavailable(read: Awaitable[T], code: RefusalCode, message: str) -> T | Refused:
     try:
-        return await read
-    except ValidationError:
-        return Refused(code, message)
-    except Exception as exc:
-        if is_contention(exc) or not is_outage(exc):
-            raise
-        return Refused(code, message)
+        team: Final = await get_team_object(
+            team_id, client, user_api_key_cache, proxy_logging_obj=proxy_logging_obj, check_db_only=True
+        )
+    except TeamNotFoundError:
+        return MEMBERSHIP_REQUIRED
+    except HTTPException:
+        return _MEMBERSHIP_UNAVAILABLE
+    member: Final = any(member.user_id == user_id for member in team.members_with_roles)
+    return team if member and not team.blocked else MEMBERSHIP_REQUIRED
 
 
-async def access_of_author(
-    tx: PrismaTransaction, team_id: str, author: str, agent_id: str, *, creating: bool
-) -> TeamAccess | Refused:
-    """The access of the team ``author`` proposes for."""
-    team: Final = await _or_unavailable(
-        _team_of_member(tx, team_id, author),
-        "membership_unavailable",
-        "Could not verify team membership. Try again.",
+async def _call_refusal(
+    client: PrismaClient, auth: UserAPIKeyAuth, team: LiteLLM_TeamTable, agent_id: str
+) -> Refused | None:
+    """Why calling the agent with ``auth`` would be refused, decided by the functions that guard the call."""
+    target: Final = await AgentIdentityStore.from_client(client).agent(agent_id)
+    team_access: Final = await AgentRequestHandler._owner_team_agent_grants(  # pyright: ignore[reportPrivateUsage]  # the per-team decision has no public seam
+        team, strict=True
     )
-    if isinstance(team, Refused) or team is None:
-        return team or MEMBERSHIP_REQUIRED
-    access: Final = await _or_unavailable(
-        _access(tx, team_id, team, agent_id), "access_unavailable", "Could not verify team access. Try again."
+    if isinstance(target, AgentIdentityFailure) or isinstance(team_access, AgentPolicyUnavailable):
+        return _ACCESS_UNAVAILABLE
+    if isinstance(team_access, UnrestrictedAgentAccess) and agent_access_default_deny():
+        return _AGENT_NOT_ALLOWED
+
+    async def loaded(_: UserAPIKeyAuth | None, *, strict: bool) -> AgentAccess:
+        return team_access
+
+    access: Final = await AgentRequestHandler.resolve_key_team_agent_access(
+        auth, strict=True, lookup_team_access=loaded
     )
-    return access if isinstance(access, Refused) or creating or access.reaches(agent_id) else _AGENT_NOT_ALLOWED
+    return None if _reaches(access, target, agent_id) else _AGENT_NOT_ALLOWED
+
+
+def _reaches(access: AgentAccess, target: AgentResponse | None, agent_id: str) -> bool:
+    registered: Final = global_agent_registry.get_agent_by_id(agent_id)
+    if target is None and registered is not None and registered.identity_managed:
+        return False
+    if target is not None and target.identity_managed:
+        # A managed agent is called only when it is enabled and something names it.
+        if not target.enabled or target.identity is None or not target.identity.active:
+            return False
+        return isinstance(access, RestrictedAgentAccess) and target.agent_id in access.agent_ids
+    if isinstance(access, UnrestrictedAgentAccess):
+        return True
+    stable_id: Final = global_agent_registry.stable_agent_id(agent_id)
+    return not global_agent_registry.ids_for_agent(stable_id).isdisjoint(access.agent_ids)

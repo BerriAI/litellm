@@ -1,123 +1,131 @@
 from __future__ import annotations
 
-import asyncio
-from collections.abc import Sequence
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Final, cast
 
 import pytest
 from fastapi import HTTPException
 
-from litellm.proxy._types import UI_TEAM_ID, LiteLLM_ObjectPermissionTable, LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy._types import UI_TEAM_ID, LiteLLM_TeamTable, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.agent_endpoints import team_grant
 from litellm.proxy.agent_endpoints.auth.agent_permission_handler import AgentRequestHandler
 from litellm.proxy.agent_endpoints.change_refusal import Refused
-from litellm.proxy.agent_endpoints.team_grant import MEMBERSHIP_REQUIRED, TeamAccess, access_of_author, check_key
+from litellm.proxy.agent_endpoints.team_grant import MEMBERSHIP_REQUIRED, TeamIdentity, access_of_author
 
 if TYPE_CHECKING:
-    from litellm.proxy.db.prisma_client import PrismaTransaction
+    from litellm.proxy.utils import PrismaClient
 
-_TEAM: Final = {
-    "created_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
-    "blocked": False,
-    "members_with_roles": [{"user_id": "alice", "role": "user"}],
-    "access_group_ids": None,
-    "object_permission_id": "permission",
-}
+_CREATED: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+_CLIENT: Final = cast("PrismaClient", object())
 
 
-class _Rows:
-    """The row each query finds, in the order they are read. None finds no row, and an exception is raised."""
-
-    def __init__(self, answers: Sequence[object]) -> None:
-        self._answers: Final = iter(answers)
-
-    async def query_raw(self, query: str, *values: object) -> Sequence[object]:
-        answer: Final = next(self._answers)
-        if isinstance(answer, BaseException):
+def _team_answers(monkeypatch: pytest.MonkeyPatch, answer: LiteLLM_TeamTable | Exception) -> None:
+    async def read(*args: object, **kwargs: object) -> LiteLLM_TeamTable:
+        assert kwargs["check_db_only"] is True
+        if isinstance(answer, Exception):
             raise answer
-        return () if answer is None else (answer,)
+        return answer
+
+    monkeypatch.setattr(team_grant, "get_team_object", read)
 
 
-async def _access(*answers: object) -> TeamAccess | Refused:
-    tx: Final = cast("PrismaTransaction", _Rows(answers))
-    return await access_of_author(tx, "team", "alice", "agent", creating=False)
-
-
-def _key(*agents: str, **fields: object) -> UserAPIKeyAuth:
-    permission: Final = LiteLLM_ObjectPermissionTable(object_permission_id="p", agents=list(agents))
-    return UserAPIKeyAuth(
-        team_id="team", object_permission_id="p", object_permission=permission if agents else None, **fields
+def _team(created_at: datetime | None = _CREATED) -> LiteLLM_TeamTable:
+    return LiteLLM_TeamTable(
+        team_id="team", created_at=created_at, members_with_roles=[{"user_id": "alice", "role": "user"}]
     )
 
 
+def _alice(**fields: object) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth.model_validate({"user_id": "alice", "team_id": "team", **fields})
+
+
+async def _answer(auth: UserAPIKeyAuth, team_id: str = "team", *, creating: bool = True) -> TeamIdentity | Refused:
+    return await access_of_author(_CLIENT, auth, team_id, "agent", creating=creating)
+
+
 @pytest.mark.parametrize(
-    ("answers", "code"),
+    ("auth", "team_id"),
     [
-        ((asyncio.TimeoutError(),), "membership_unavailable"),
-        (({**_TEAM, "created_at": "yesterday"},), "membership_unavailable"),
-        ((_TEAM, asyncio.TimeoutError()), "access_unavailable"),
-        ((_TEAM, None), "access_unavailable"),
-        ((_TEAM, {"agents": 7}), "access_unavailable"),
+        (_alice(user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY), "team"),
+        (_alice(user_role=LitellmUserRoles.INTERNAL_USER_VIEW_ONLY), "team"),
+        (_alice(team_id="another"), "team"),
+        (_alice(team_id=None), "team"),
+        (_alice(user_id=None), "team"),
+        (_alice(user_id=""), "team"),
+        (_alice(team_id=UI_TEAM_ID), UI_TEAM_ID),
     ],
-    ids=["team_timeout", "team_shape", "permission_timeout", "permission_missing", "permission_shape"],
+    ids=["view_only_admin", "view_only_user", "another_team", "no_team", "no_user", "empty_user", "dashboard_team"],
 )
 @pytest.mark.asyncio
-async def test_access_data_that_cannot_be_read_refuses(answers: tuple[object, ...], code: str) -> None:
-    answer: Final = await _access(*answers)
-    assert isinstance(answer, Refused) and answer.code == code
-
-
-@pytest.mark.parametrize("answers", [(RuntimeError("bug"),), (_TEAM, RuntimeError("bug"))], ids=["team", "access"])
-@pytest.mark.asyncio
-async def test_a_bug_while_reading_access_is_raised_and_grants_nothing(answers: tuple[object, ...]) -> None:
-    with pytest.raises(RuntimeError, match="bug"):
-        await _access(*answers)
+async def test_a_key_that_cannot_speak_for_the_team_is_refused(
+    monkeypatch: pytest.MonkeyPatch, auth: UserAPIKeyAuth, team_id: str
+) -> None:
+    _team_answers(monkeypatch, _team())
+    assert await _answer(auth, team_id) == MEMBERSHIP_REQUIRED
 
 
 @pytest.mark.parametrize(
     "auth",
-    [
-        UserAPIKeyAuth(team_id="team", user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY),
-        UserAPIKeyAuth(team_id="team", user_role=LitellmUserRoles.INTERNAL_USER_VIEW_ONLY),
-        UserAPIKeyAuth(team_id="another"),
-        UserAPIKeyAuth(),
-    ],
-    ids=["view_only_admin", "view_only_user", "another_team", "no_team"],
+    [_alice(agent_id="own"), _alice().model_copy(update={"impersonated_by": "service"})],
+    ids=["agent_key", "impersonation"],
 )
 @pytest.mark.asyncio
-async def test_a_key_that_cannot_speak_for_the_team_is_refused(auth: UserAPIKeyAuth) -> None:
-    assert await check_key(auth, "team", None) == MEMBERSHIP_REQUIRED
+async def test_an_agent_key_or_an_impersonating_token_is_refused(
+    monkeypatch: pytest.MonkeyPatch, auth: UserAPIKeyAuth
+) -> None:
+    _team_answers(monkeypatch, _team())
+    answer: Final = await _answer(auth)
+    assert isinstance(answer, Refused) and answer.code == "forbidden"
 
 
 @pytest.mark.asyncio
-async def test_the_dashboard_and_delegated_tokens_may_speak_for_a_team_but_nobody_for_the_dashboard() -> None:
-    assert await check_key(UserAPIKeyAuth(team_id=UI_TEAM_ID), "team", None) is None
-    delegated: Final = UserAPIKeyAuth().model_copy(update={"impersonated_by": "admin"})
-    assert await check_key(delegated, "team", None) is None
-    assert await check_key(UserAPIKeyAuth(team_id=UI_TEAM_ID), UI_TEAM_ID, None) == MEMBERSHIP_REQUIRED
+async def test_a_member_proposes_a_new_agent_for_their_team_also_from_the_dashboard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _team_answers(monkeypatch, _team())
+    assert await _answer(_alice()) == TeamIdentity("team", _CREATED)
+    assert await _answer(_alice(team_id=UI_TEAM_ID)) == TeamIdentity("team", _CREATED)
+
+
+@pytest.mark.parametrize(
+    "team",
+    [HTTPException(503, "Team policy is unavailable"), _team(created_at=None)],
+    ids=["read_failed", "no_creation_time"],
+)
+@pytest.mark.asyncio
+async def test_a_team_that_cannot_be_read_is_refused(
+    monkeypatch: pytest.MonkeyPatch, team: LiteLLM_TeamTable | Exception
+) -> None:
+    _team_answers(monkeypatch, team)
+    answer: Final = await _answer(_alice())
+    assert isinstance(answer, Refused) and answer.code == "membership_unavailable"
 
 
 @pytest.mark.asyncio
-async def test_a_restricted_key_reaches_only_its_agents() -> None:
-    assert await check_key(_key("agent"), "team", "agent") is None
-    outside: Final = await check_key(_key("agent"), "team", "elsewhere")
-    assert isinstance(outside, Refused) and outside.code == "agent_not_allowed"
-    assert await check_key(UserAPIKeyAuth(team_id="team"), "team", "elsewhere") is None
-
-
-@pytest.mark.asyncio
-async def test_a_key_whose_permission_did_not_load_reaches_nothing() -> None:
-    answer: Final = await check_key(_key(), "team", "agent")
+async def test_a_key_whose_permission_did_not_load_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    _team_answers(monkeypatch, _team())
+    answer: Final = await _answer(_alice(object_permission_id="key"), creating=False)
     assert isinstance(answer, Refused) and answer.code == "access_unavailable"
 
 
 @pytest.mark.asyncio
-async def test_a_key_policy_that_cannot_be_read_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def unreadable(auth: UserAPIKeyAuth, *, strict: bool) -> None:
-        assert strict
+async def test_a_grant_that_cannot_be_read_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def unreadable(*args: object, **kwargs: object) -> None:
         raise HTTPException(503, "Agent invocation policy is unavailable")
 
-    monkeypatch.setattr(AgentRequestHandler, "get_allowed_agents_for_key", unreadable)
-    answer: Final = await team_grant.check_key(UserAPIKeyAuth(team_id="team"), "team", "agent")
+    _team_answers(monkeypatch, _team())
+    monkeypatch.setattr(team_grant, "_call_refusal", unreadable)
+    answer: Final = await _answer(_alice(), creating=False)
     assert isinstance(answer, Refused) and answer.code == "access_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_a_bug_while_reading_grants_is_raised_and_allows_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def broken(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("bug")
+
+    _team_answers(monkeypatch, _team())
+    monkeypatch.setattr(AgentRequestHandler, "resolve_key_team_agent_access", broken)
+    monkeypatch.setattr(team_grant.AgentIdentityStore, "from_client", lambda client: type("S", (), {"agent": broken})())
+    with pytest.raises(RuntimeError, match="bug"):
+        await _answer(_alice(), creating=False)
