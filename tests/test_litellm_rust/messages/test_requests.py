@@ -107,9 +107,16 @@ async def test_provider_specific_headers_scoped_to_anthropic_reach_the_wire(serv
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", ("edenai/openai/gpt-5", "aiand/any-model"))
+@pytest.mark.parametrize(
+    ("model", "extra"),
+    (
+        ("edenai/openai/gpt-5", {}),
+        ("aiand/any-model", {}),
+        ("hosted_vllm/any-model", {"model_info": {"supported_endpoints": ["/v1/messages"]}}),
+    ),
+)
 async def test_headers_scoped_to_a_native_messages_route_never_reach_other_routes(
-    server: RecordingServer, model: str
+    server: RecordingServer, model: str, extra: dict[str, object]
 ) -> None:
     provider: Final = model.partition("/")[0]
     await call(
@@ -123,6 +130,7 @@ async def test_headers_scoped_to_a_native_messages_route_never_reach_other_route
                 "native_anthropic_messages_only": True,
             },
         ],
+        **extra,
     )
 
     _, headers = sent(server)
