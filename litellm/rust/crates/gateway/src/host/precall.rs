@@ -33,7 +33,7 @@ use serde_json::{Map, Value};
 use tokio::sync::OnceCell;
 
 use super::model_info::RustModelInfoHost;
-use crate::prompt_estimate::Countable;
+use crate::prompt_estimate::{Countable, SystemBlock};
 
 /// A deployment's context window, and whether its own `model_info.max_input_tokens` caps it below
 /// the cost map's.
@@ -147,7 +147,7 @@ pub(super) async fn merged_info(
 
 /// The estimate runs off the event loop, since it tokenizes the whole prompt.
 async fn tokens(prompt: &Prompt<'_>) -> Option<i64> {
-    let countable = Countable::of(prompt)?;
+    let countable = Countable::of(prompt, SystemBlock::Counted)?;
     tokio::task::spawn_blocking(move || countable.tokens())
         .await
         .ok()

@@ -39,6 +39,7 @@ litellm-redis-store.workspace = true
 litellm-cache.workspace = true
 litellm-core-utils.workspace = true
 litellm-cost.workspace = true
+litellm-callbacks.workspace = true
 jiff = { version = "0.2.37", default-features = false, features = ["std"] }
 litellm-router-types.workspace = true
 litellm-secrets.workspace = true
@@ -59,7 +60,6 @@ veil.workspace = true
 litellm-cost = { workspace = true, features = ["test-support"] }
 litellm-redis-client.workspace = true
 litellm-redis-testing.workspace = true
-litellm-callbacks.workspace = true
 litellm-gateway.workspace = true
 litellm-cache-memory.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
