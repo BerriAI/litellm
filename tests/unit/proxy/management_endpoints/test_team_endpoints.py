@@ -18144,8 +18144,8 @@ async def test_get_team_spend_by_user_folds_the_daily_rollup_per_team_and_key_ow
         teams=[alpha, beta],
         key_spend=[
             _team_key_spend("team-alpha", "sk-alice", 0.5, 3),
-            _team_key_spend("team-alpha", "sk-alice-deleted", 0.25, 2),
             _team_key_spend("team-alpha", "cli-session-bob", 0.25, 2),
+            _team_key_spend("team-alpha", "sk-alice-deleted", 0.25, 2),
             _team_key_spend("team-beta", "sk-alice", 0.125, 1),
         ],
         keys=[_team_spend_by_user_key("sk-alice", "alice")],
