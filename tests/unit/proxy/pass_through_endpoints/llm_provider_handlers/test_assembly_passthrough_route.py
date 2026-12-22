@@ -226,6 +226,32 @@ async def test_assemblyai_upload_forwards_binary_body_unchanged(
 
 
 @pytest.mark.asyncio
+async def test_assemblyai_upload_with_trailing_slash_reaches_assemblyai_with_the_binary_body(
+    respx_mock: respx.MockRouter,
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ASSEMBLYAI_API_KEY", _KEY)
+    upload_route: Final = respx_mock.post("https://api.assemblyai.com/v2/upload/").mock(
+        return_value=httpx.Response(404, text="Not found")
+    )
+    audio: Final = bytes(range(256)) * 8192
+    request: Final = _request("POST", "/assemblyai/v2/upload/", audio, "application/octet-stream")
+
+    response: Final = await assemblyai_proxy_route(
+        endpoint="v2/upload/",
+        request=request,
+        fastapi_response=Response(),
+        user_api_key_dict=await _authenticated(request, monkeypatch),
+    )
+
+    assert isinstance(response, Response)
+    assert response.status_code == 404, response.body
+    assert upload_route.call_count == 1
+    assert upload_route.calls[0].request.content == audio
+
+
+@pytest.mark.asyncio
 async def test_assemblyai_multipart_upload_is_refused_instead_of_storing_the_form_wrapper(
     respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:

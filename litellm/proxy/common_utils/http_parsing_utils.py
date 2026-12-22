@@ -847,7 +847,9 @@ _ASSEMBLYAI_UPLOAD_ROUTES: Final[frozenset[str]] = frozenset({"/assemblyai/v2/up
 
 
 def is_assemblyai_upload(route: str, content_type: str) -> bool:
-    return route in _ASSEMBLYAI_UPLOAD_ROUTES and _normalize_media_type(content_type) != "multipart/form-data"
+    return (
+        route.rstrip("/") in _ASSEMBLYAI_UPLOAD_ROUTES and _normalize_media_type(content_type) != "multipart/form-data"
+    )
 
 
 def is_opaque_pass_through_request(route: str, content_type: str) -> bool:
