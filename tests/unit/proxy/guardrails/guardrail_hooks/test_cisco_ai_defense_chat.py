@@ -40,6 +40,7 @@ from tests.unit.proxy.guardrails.guardrail_hooks._cisco_ai_defense_test_utils im
     patch,
     pytest,
 )
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Final
 
 from openai.types.responses import ResponseFunctionWebSearch
@@ -1762,7 +1763,9 @@ class TestCiscoAIDefenseResponsesAPIBypass:
         ],
     )
     @pytest.mark.asyncio
-    async def test_pre_call_scans_only_well_formed_request_messages(self, data, expected):
+    async def test_pre_call_scans_only_well_formed_request_messages(
+        self, data: dict[str, object], expected: list[dict[str, str]]
+    ) -> None:
         g = _make_guardrail()
         post_mock = AsyncMock(return_value=_safe_response())
         with _patch_inspection_post(g, post_mock):
@@ -3173,8 +3176,10 @@ def _sent_roles(inspect: AsyncMock) -> list[list[str]]:
     return [[message["role"] for message in call.kwargs["json"]["messages"]] for call in inspect.await_args_list]
 
 
-def _fake_ai_defense(redact: bool = False):
-    async def _inspect(url: str, headers: object, json: dict, follow_redirects: bool | None) -> Response:
+def _fake_ai_defense(redact: bool = False) -> Callable[..., Awaitable[Response]]:
+    async def _inspect(
+        url: str, headers: object, json: Mapping[str, list[dict[str, str]]], follow_redirects: bool | None
+    ) -> Response:
         return _ai_defense_verdict(json["messages"], redact)
 
     return _inspect
@@ -3261,7 +3266,9 @@ class TestCiscoAIDefenseTrailingAssistantTurn:
         ],
     )
     @pytest.mark.asyncio
-    async def test_pre_call_inspects_trailing_assistant_turn_as_prompt(self, call_type, data):
+    async def test_pre_call_inspects_trailing_assistant_turn_as_prompt(
+        self, call_type: str, data: dict[str, object]
+    ) -> None:
         g = _make_guardrail()
         with _patch_inspection_post(g, _fake_ai_defense()):
             with pytest.raises(HTTPException) as exc:
@@ -3380,7 +3387,9 @@ class TestCiscoAIDefenseTrailingAssistantTurn:
         ],
     )
     @pytest.mark.asyncio
-    async def test_pre_call_keeps_assistant_reply_as_history_when_newest_message_has_no_text(self, call_type, data):
+    async def test_pre_call_keeps_assistant_reply_as_history_when_newest_message_has_no_text(
+        self, call_type: str, data: dict[str, object]
+    ) -> None:
         g = _make_guardrail()
         inspect = AsyncMock(side_effect=_fake_ai_defense())
         with _patch_inspection_post(g, inspect):
@@ -3404,7 +3413,9 @@ class TestCiscoAIDefenseTrailingAssistantTurn:
         ],
     )
     @pytest.mark.asyncio
-    async def test_unmappable_mask_on_trailing_assistant_turn_leaves_request_unchanged(self, redact_reply):
+    async def test_unmappable_mask_on_trailing_assistant_turn_leaves_request_unchanged(
+        self, redact_reply: Response
+    ) -> None:
         g = _make_guardrail()
         messages = [
             {"role": "user", "content": "Finish this sentence."},
@@ -3412,7 +3423,9 @@ class TestCiscoAIDefenseTrailingAssistantTurn:
         ]
         data = {"messages": [dict(message) for message in messages]}
 
-        async def _inspect(url: str, headers: object, json: dict, follow_redirects: bool | None) -> Response:
+        async def _inspect(
+            url: str, headers: object, json: Mapping[str, list[dict[str, str]]], follow_redirects: bool | None
+        ) -> Response:
             return redact_reply if json["messages"][-1]["role"] == "user" else _safe_response()
 
         with _patch_inspection_post(g, _inspect):
@@ -3457,10 +3470,48 @@ class TestCiscoAIDefenseTrailingAssistantTurn:
                 ],
                 id="responses_input",
             ),
+            pytest.param(
+                {
+                    "messages": [
+                        {"role": "user", "name": "alice", "content": f"My card is {_CARD}"},
+                        {"role": "assistant", "content": "Sure"},
+                    ]
+                },
+                "messages",
+                [
+                    {"role": "user", "name": "alice", "content": "My card is [REDACTED]"},
+                    {"role": "assistant", "content": "Sure"},
+                ],
+                id="chat_message_fields",
+            ),
+            pytest.param(
+                {
+                    "input": [
+                        {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": f"My card is {_CARD}"}],
+                        },
+                        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Sure"}]},
+                    ]
+                },
+                "input",
+                [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "My card is [REDACTED]"}],
+                    },
+                    {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Sure"}]},
+                ],
+                id="responses_item_fields",
+            ),
         ],
     )
     @pytest.mark.asyncio
-    async def test_redact_keeps_trailing_assistant_turn_as_assistant_message(self, data, field, expected):
+    async def test_redact_keeps_trailing_assistant_turn_as_assistant_message(
+        self, data: dict[str, object], field: str, expected: list[dict[str, object]]
+    ) -> None:
         g = _make_guardrail()
         with _patch_inspection_post(g, _fake_ai_defense(redact=True)):
             await g.async_pre_call_hook(
@@ -3470,6 +3521,85 @@ class TestCiscoAIDefenseTrailingAssistantTurn:
                 call_type="completion",
             )
         assert data[field] == expected
+
+    @pytest.mark.parametrize(
+        "messages",
+        [
+            pytest.param(
+                [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": f"My card is {_CARD}"},
+                            {"type": "image_url", "image_url": {"url": "https://example.com/card.png"}},
+                        ],
+                    },
+                    {"role": "assistant", "content": "Sure"},
+                ],
+                id="text_and_image_message",
+            ),
+            pytest.param(
+                [
+                    {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]},
+                    {"role": "user", "content": f"My card is {_CARD}"},
+                    {"role": "assistant", "content": "Sure"},
+                ],
+                id="image_only_message",
+            ),
+            pytest.param(
+                [
+                    {"role": "user", "content": "Look up my card."},
+                    {
+                        "role": "assistant",
+                        "content": "Sure",
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "lookup", "arguments": f'{{"card": "{_CARD}"}}'},
+                            }
+                        ],
+                    },
+                ],
+                id="tool_call_arguments",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_mask_on_trailing_assistant_turn_never_drops_request_content(
+        self, messages: list[dict[str, object]]
+    ) -> None:
+        g = _make_guardrail()
+        data = {"messages": [dict(message) for message in messages]}
+        with _patch_inspection_post(g, _fake_ai_defense(redact=True)):
+            with pytest.raises(HTTPException) as exc:
+                await g.async_pre_call_hook(
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    cache=DualCache(),
+                    data=data,
+                    call_type="completion",
+                )
+        assert exc.value.status_code == 400
+        assert data["messages"] == messages
+
+    @pytest.mark.asyncio
+    async def test_monitor_mode_keeps_each_check_verdict_in_request_metadata(self) -> None:
+        g = _make_guardrail(on_flagged_action="monitor")
+        data = {
+            "messages": [
+                {"role": "user", "content": "Finish this sentence."},
+                {"role": "assistant", "content": f"Sure {_RESPONSE_RULE_MARKER}"},
+            ]
+        }
+        with _patch_inspection_post(g, _fake_ai_defense()):
+            await g.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(),
+                cache=DualCache(),
+                data=data,
+                call_type="completion",
+            )
+        assert data["metadata"]["cisco_ai_defense_chat_input_is_safe"] is False
+        assert data["metadata"]["cisco_ai_defense_chat_input_trailing_assistant_is_safe"] is True
 
     @pytest.mark.asyncio
     async def test_post_call_still_inspects_model_answer_as_response(self):
