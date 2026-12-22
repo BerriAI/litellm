@@ -7168,6 +7168,7 @@ async def atext_completion(*args: object, **kwargs) -> TextCompletionResponse | 
                 stream_options=kwargs.get("stream_options"),
                 usage_injected_by_proxy="_litellm_strip_stream_usage" in kwargs
                 and kwargs["_litellm_strip_stream_usage"] is True,
+                source_stream=response if isinstance(response, CustomStreamWrapper) else None,
             )
         else:
             ## OpenAI / Azure Text Completion Returns here
