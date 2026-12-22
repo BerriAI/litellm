@@ -271,3 +271,13 @@ def test_a_text_driven_video_pays_for_its_speech_when_created(
 
     assert created.status == "queued"
     assert (created.hidden_params.get("response_cost") or 0.0) == pytest.approx(cost)
+
+
+def test_speech_without_a_model_pays_the_default_models_rate(boson_rates: None):
+    with respx.mock:
+        respx.post(_VIDEOS).mock(return_value=httpx.Response(200, json=_video("queued")))
+        created: Final = litellm.video_generation(
+            model="boson/higgs-avatar", prompt="", ref_image=_FACE, input_tts={"input": "Hello"}
+        )
+
+    assert created.hidden_params["response_cost"] == pytest.approx(5 * 0.001)

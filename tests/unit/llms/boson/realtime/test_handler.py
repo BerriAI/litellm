@@ -4,6 +4,8 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+import litellm
+from litellm.cost.realtime.calculator import handle_realtime_transcription_cost_calculation
 from litellm.realtime_api import main as realtime_main
 
 _KEY: Final = "boson-unit-test"
@@ -93,3 +95,25 @@ async def test_realtime_session_uses_the_caller_api_base_and_key(monkeypatch: py
 
     assert connect.url == "wss://boson-gateway.example/v1/realtime?model=higgs-realtime-1.5"
     assert connect.headers == {"Authorization": "Bearer caller-key"}
+
+
+def test_transcribing_the_input_of_a_session_costs_its_seconds(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "boson/higgs-stt-3.1",
+        {"litellm_provider": "boson", "mode": "audio_transcription", "input_cost_per_second": 0.01},
+    )
+    session: Final = {"audio": {"input": {"transcription": {"model": "higgs-stt-3.1"}}}}
+
+    assert handle_realtime_transcription_cost_calculation(
+        results=[
+            {"type": "session.updated", "session": session},
+            {
+                "type": "conversation.item.input_audio_transcription.completed",
+                "transcript": "Hello",
+                "usage": {"type": "duration", "seconds": 6.0},
+            },
+        ],
+        custom_llm_provider="boson",
+        litellm_model_name="higgs-realtime-1.5",
+    ) == pytest.approx(0.06)

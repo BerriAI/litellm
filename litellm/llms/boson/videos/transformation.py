@@ -89,7 +89,7 @@ def _speech_cost(request_data: Mapping[str, object] | None) -> float:
     sent: Final = (request_data or {}).get("input_tts")
     speech: Final = _FIELDS.validate_python(sent) if isinstance(sent, Mapping) else {}
     text: Final = speech.get("input")
-    rate: Final = _rates(str(speech.get("model"))).get("input_cost_per_character")
+    rate: Final = _rates(str(speech.get("model") or _DEFAULT_SPEECH_MODEL)).get("input_cost_per_character")
     if not isinstance(text, str) or not isinstance(rate, (int, float)):
         return 0.0
     return boson_billed_characters(text) * rate
