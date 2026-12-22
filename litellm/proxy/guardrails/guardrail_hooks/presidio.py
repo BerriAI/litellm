@@ -26,7 +26,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import reduce
@@ -566,6 +566,39 @@ async def _scanned_together(scans: Iterable[Awaitable[_ScanT]]) -> tuple[_ScanT,
             scan.add_done_callback(_error_retrieved)
 
 
+_ACCEPT_JSON: Final = MappingProxyType({"Accept": "application/json"})
+
+
+async def _pooled_response(
+    stack: AsyncExitStack, request: AbstractAsyncContextManager[aiohttp.ClientResponse]
+) -> aiohttp.ClientResponse | None:
+    """The response to the request on a pooled connection, or None when Presidio dropped that connection."""
+    try:
+        return await stack.enter_async_context(request)
+    except aiohttp.ClientConnectorError:
+        raise
+    except (aiohttp.ServerDisconnectedError, aiohttp.ClientOSError):
+        return None
+
+
+@asynccontextmanager
+async def _posted_to_presidio(
+    session: aiohttp.ClientSession, url: str, payload: Mapping[str, object], timeout: aiohttp.ClientTimeout
+) -> AsyncGenerator[aiohttp.ClientResponse, None]:
+    """The response to the POST, sent once more on a new connection when Presidio drops the pooled one."""
+    async with AsyncExitStack() as stack:
+        pooled: Final = await _pooled_response(
+            stack, session.post(url, json=payload, headers=_ACCEPT_JSON, timeout=timeout)
+        )
+        yield (
+            pooled
+            if pooled is not None
+            else await stack.enter_async_context(
+                aiohttp.request("POST", url, json=payload, headers=_ACCEPT_JSON, timeout=timeout)
+            )
+        )
+
+
 async def _with_cut_keys_detected(
     parts: Sequence[_TextPart], analyze_results: _Detections, detect: Callable[[str], Awaitable[_Detections]]
 ) -> _Detections:
@@ -1044,11 +1077,11 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                     verbose_proxy_logger.warning("Presidio analyzer %s, returning empty list", reason)
                     return []
 
-                async with session.post(
+                async with _posted_to_presidio(
+                    session,
                     analyze_url,
-                    json=analyze_payload,
-                    headers={"Accept": "application/json"},
-                    timeout=(
+                    analyze_payload,
+                    (
                         aiohttp.ClientTimeout(total=self.timeout)
                         if isinstance(self.timeout, (int, float))
                         else aiohttp.client.DEFAULT_TIMEOUT
@@ -1332,11 +1365,11 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 "text": text,
                 "analyzer_results": analyze_results,
             }
-            async with session.post(
+            async with _posted_to_presidio(
+                session,
                 anonymize_url,
-                json=anonymize_payload,
-                headers={"Accept": "application/json"},
-                timeout=(
+                anonymize_payload,
+                (
                     aiohttp.ClientTimeout(total=self.timeout)
                     if isinstance(self.timeout, (int, float))
                     else aiohttp.client.DEFAULT_TIMEOUT

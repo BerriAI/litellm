@@ -74,6 +74,21 @@ def _anonymizer(meeting: _Meeting | None) -> Callable[[Request], Reply]:
     return anonymize
 
 
+def _dropping_each_text_once(respond: Callable[[Request], Reply]) -> Callable[[Request], Reply]:
+    """Drops the connection without answering the first time a text arrives, and answers it after that."""
+    seen: Final[set[str]] = set()
+    lock: Final = threading.Lock()
+
+    def respond_or_drop(request: Request) -> Reply:
+        text: Final = json.loads(request.body)["text"]
+        with lock:
+            first: Final = text not in seen
+            seen.add(text)
+        return Reply(drop_connection=True) if first else respond(request)
+
+    return respond_or_drop
+
+
 @contextmanager
 def _presidio(
     gateway: Gateway,
@@ -83,9 +98,14 @@ def _presidio(
     chunk_size_bytes: int | None = None,
     mode: str = "pre_call",
     scope: str | None = None,
+    drop_each_text_once: bool = False,
 ) -> Iterator[tuple[str, Wire, Wire]]:
     name: Final = f"presidio-{uuid.uuid4().hex}"
-    with wire_server(_analyzer(analyze_meeting)) as analyzer, wire_server(_anonymizer(anonymize_meeting)) as anonymizer:
+    wrap: Final = _dropping_each_text_once if drop_each_text_once else (lambda respond: respond)
+    with (
+        wire_server(wrap(_analyzer(analyze_meeting)), keep_alive=drop_each_text_once) as analyzer,
+        wire_server(wrap(_anonymizer(anonymize_meeting)), keep_alive=drop_each_text_once) as anonymizer,
+    ):
         created: Final = gateway.request(
             "POST",
             "/guardrails",
@@ -241,3 +261,17 @@ def test_the_messages_of_one_logging_only_request_reach_the_analyzer_together(ga
             f"the analyzer held {meeting.peak} of the request's {len(texts)} messages at once"
         )
         assert _forwarded_user_texts(gateway) == [list(texts)]
+
+
+def test_a_scan_presidio_drops_without_answering_is_sent_once_more_and_the_request_goes_through(
+    gateway: Gateway,
+) -> None:
+    with (
+        _presidio(gateway, drop_each_text_once=True) as (guardrail, analyzer, anonymizer),
+        gateway.scenario() as scenario,
+    ):
+        mark: Final = uuid.uuid4().hex
+        response: Final = _chat(gateway, scenario.model(), guardrail, f"{mark} card {CARD}")
+        assert response.status_code == 200, response.text
+        assert (len(analyzer.drain()), len(anonymizer.drain())) == (2, 2), "each scan was dropped once and sent again"
+        assert _forwarded_user_texts(gateway) == [[f"{mark} card <CREDIT_CARD>"]]

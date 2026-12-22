@@ -2611,7 +2611,11 @@ async def test_apply_to_output_streaming_anthropic_sse_bytes_cut_off_by_an_upstr
         ),
         _anthropic_sse(
             "content_block_delta",
-            {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": '{"command": "l'}},
+            {
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "input_json_delta", "partial_json": '{"command": "l'},
+            },
         ),
         _anthropic_sse("error", upstream_error),
     )
@@ -2653,7 +2657,11 @@ async def test_apply_to_output_streaming_anthropic_sse_bytes_mask_the_text_besid
         ),
         _anthropic_sse(
             "content_block_delta",
-            {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": '{"command" "ls"'}},
+            {
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "input_json_delta", "partial_json": '{"command" "ls"'},
+            },
         ),
         _anthropic_sse("content_block_stop", {"type": "content_block_stop", "index": 1}),
         _anthropic_sse("error", upstream_error),
@@ -3244,7 +3252,11 @@ _REPLY_WITH_THINKING_SEARCH_AND_A_TOOL_CALL: Final = (
     ),
     _anthropic_sse(
         "content_block_start",
-        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}},
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "thinking", "thinking": "", "signature": ""},
+        },
     ),
     _anthropic_sse(
         "content_block_delta",
@@ -3284,7 +3296,10 @@ _REPLY_WITH_THINKING_SEARCH_AND_A_TOOL_CALL: Final = (
         {
             "type": "content_block_delta",
             "index": 3,
-            "delta": {"type": "citations_delta", "citation": {"type": "web_search_result_location", "cited_text": "sun"}},
+            "delta": {
+                "type": "citations_delta",
+                "citation": {"type": "web_search_result_location", "cited_text": "sun"},
+            },
         },
     ),
     _block_stop_sse(3),
@@ -3460,9 +3475,7 @@ def _tool_verdicts(*tool_use_ids: str) -> list[dict[str, object]]:
                 {"type": "refusal", "category": "cyber", "explanation": f"Calls {_PHONE}"},
                 _tool_verdicts("toolu_0", "toolu_1"),
             ),
-            _verdict_end_sse(
-                {"type": "refusal", "category": "cyber", "explanation": None}, _tool_verdicts("toolu_1")
-            ),
+            _verdict_end_sse({"type": "refusal", "category": "cyber", "explanation": None}, _tool_verdicts("toolu_1")),
         ),
         (_verdict_end_sse(None, {"explanation": f"Calls {_PHONE}"}), _verdict_end_sse(None, None)),
     ],
@@ -3560,7 +3573,10 @@ def _tool_input_of(chunks: Iterable[object]) -> object:
     [
         ('{"number": 2125550147, "vip": true}', {"number": "<PHONE_NUMBER>", "vip": True}),
         ('{"number": -2125550147}', {"number": "-<PHONE_NUMBER>"}),
-        ('{"numbers": [2125550147, 7], "note": "call 2125550147"}', {"numbers": ["<PHONE_NUMBER>", 7], "note": "call <PHONE_NUMBER>"}),
+        (
+            '{"numbers": [2125550147, 7], "note": "call 2125550147"}',
+            {"numbers": ["<PHONE_NUMBER>", 7], "note": "call <PHONE_NUMBER>"},
+        ),
     ],
 )
 async def test_apply_to_output_streaming_anthropic_sse_masks_a_number_in_a_tool_input_as_a_string(
@@ -3949,7 +3965,9 @@ async def test_tool_calls_without_text_pii_are_sent_as_is_where_the_config_does_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("entities", [None, {}], ids=["unset", "empty"])
-@pytest.mark.parametrize(("mode", "scope"), [("post_call", None), ("pre_call", "both")], ids=["post_call", "scope-both"])
+@pytest.mark.parametrize(
+    ("mode", "scope"), [("post_call", None), ("pre_call", "both")], ids=["post_call", "scope-both"]
+)
 @pytest.mark.parametrize("endpoint", [*_NON_STREAMED_TOOL_INPUTS, "messages_streamed"])
 async def test_tool_calls_without_text_pii_are_sent_as_is_where_the_config_lists_no_entities(
     endpoint: str,
@@ -4079,7 +4097,11 @@ def _chat_request_with_a_history_tool_call(arguments: dict[str, object]) -> dict
                 "role": "assistant",
                 "content": None,
                 "tool_calls": [
-                    {"id": "call_1", "type": "function", "function": {"name": "call", "arguments": json.dumps(arguments)}}
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "call", "arguments": json.dumps(arguments)},
+                    }
                 ],
             },
             {"role": "tool", "tool_call_id": "call_1", "content": "done"},
@@ -4092,7 +4114,10 @@ def _messages_request_with_a_history_tool_call(arguments: dict[str, object]) -> 
     return {
         "messages": [
             {"role": "user", "content": "call my number"},
-            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "call", "input": arguments}]},
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "toolu_1", "name": "call", "input": arguments}],
+            },
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "done"}]},
         ]
     }
@@ -4134,7 +4159,9 @@ async def test_a_tool_call_in_the_request_history_is_masked_wherever_the_request
 @pytest.mark.asyncio
 @pytest.mark.parametrize("endpoint", _HISTORY_TOOL_ARGUMENTS)
 async def test_pii_in_a_tool_call_in_the_request_history_is_blocked(endpoint: str):
-    async with _initialized_output_guardrail("pre_call", None, {PiiEntityType.PHONE_NUMBER: PiiAction.BLOCK}) as guardrail:
+    async with _initialized_output_guardrail(
+        "pre_call", None, {PiiEntityType.PHONE_NUMBER: PiiAction.BLOCK}
+    ) as guardrail:
         with pytest.raises(BlockedPiiEntityError):
             await _HISTORY_TOOL_ARGUMENTS[endpoint](guardrail, {"number": _PHONE})
 
@@ -4237,7 +4264,7 @@ STREAMS_WITH_A_NON_OBJECT_LINE_AND_NO_ANTHROPIC_FRAME: Final = {
     "list-type": (b'data: {"type": []}\n\n', b'data: {"text": "4111"}\n\n'),
     "dict-type": (b'data: {"type": {"a": 1}}\n\n', b'data: {"text": "4111"}\n\n'),
     "error-frame-with-a-list-type": (b'event: error\ndata: {"type": []}\n\n', b'data: {"text": "4111"}\n\n'),
-    "cut-character-at-the-end": (b'data: [5]\xe2',),
+    "cut-character-at-the-end": (b"data: [5]\xe2",),
     "word-then-non-object-before-gemini": (b"data: hello\n\n", b"data: 5\n\n", _GEMINI_TEXT_FRAME),
     "null-then-non-object-before-gemini": (b"data: null\n\n", b"data: 5\n\n", _GEMINI_TEXT_FRAME),
     "word-then-list-type-before-gemini": (b"data: hello\n\n", b'data: {"type": []}\n\n', _GEMINI_TEXT_FRAME),
@@ -5787,7 +5814,9 @@ def test_unmask_sse_bytes_chunk_handles_malformed_json():
 )
 def test_unmask_sse_bytes_chunk_unmasks_the_next_event_past_one_it_cannot_decode(undecodable_payload: bytes):
     undecodable_line = b"data: " + undecodable_payload
-    masked_delta = b'data: {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hi <PERSON_1>"}}'
+    masked_delta = (
+        b'data: {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hi <PERSON_1>"}}'
+    )
 
     result = OPTIONAL_PresidioPIIMasking._unmask_sse_bytes_chunk(
         undecodable_line + b"\n\n" + masked_delta + b"\n\n", {"<PERSON_1>": "Bobby"}
@@ -6809,7 +6838,13 @@ _PERSON_NAME: Final = re.compile(r"\b[A-Z][a-z]+ [A-Z][a-z]+\b")
 
 def _person_spans(text: str) -> list[dict]:
     return [
-        {"entity_type": "PERSON", "start": match.start(), "end": match.end(), "score": 0.85, "analysis_explanation": None}
+        {
+            "entity_type": "PERSON",
+            "start": match.start(),
+            "end": match.end(),
+            "score": 0.85,
+            "analysis_explanation": None,
+        }
         for match in _PERSON_NAME.finditer(text)
     ]
 
@@ -7015,9 +7050,7 @@ def test_validate_environment_missing_http(base_url):
         if not (base_url.startswith("https://") or base_url.startswith("http://")):
             expected_url = "http://" + base_url
 
-        assert (
-            pii_masking.presidio_anonymizer_api_base == f"{expected_url}/anonymize/"
-        ), "Got={}, Expected={}".format(
+        assert pii_masking.presidio_anonymizer_api_base == f"{expected_url}/anonymize/", "Got={}, Expected={}".format(
             pii_masking.presidio_anonymizer_api_base, f"{expected_url}/anonymize/"
         )
         assert pii_masking.presidio_analyzer_api_base == f"{expected_url}/analyze/"
@@ -7057,20 +7090,13 @@ async def test_output_parsing():
     new_response = await pii_masking.async_post_call_success_hook(
         user_api_key_dict=UserAPIKeyAuth(),
         data={
-            "messages": [
-                {"role": "system", "content": "You are an helpfull assistant"}
-            ],
-            "metadata": {
-                "pii_tokens": {"<PERSON>": "Jane Doe", "<PHONE_NUMBER>": "034453334"}
-            },
+            "messages": [{"role": "system", "content": "You are an helpfull assistant"}],
+            "metadata": {"pii_tokens": {"<PERSON>": "Jane Doe", "<PHONE_NUMBER>": "034453334"}},
         },
         response=response,
     )
 
-    assert (
-        new_response.choices[0].message.content
-        == "Hello Jane Doe! How can I assist you today?"
-    )
+    assert new_response.choices[0].message.content == "Hello Jane Doe! How can I assist you today?"
 
 
 input_a_anonymizer_results = {
@@ -7113,9 +7139,7 @@ async def test_presidio_pii_masking_input_a():
     """
     Tests to see if correct parts of sentence anonymized
     """
-    pii_masking = OPTIONAL_PresidioPIIMasking(
-        mock_testing=True, mock_redacted_text=input_a_anonymizer_results
-    )
+    pii_masking = OPTIONAL_PresidioPIIMasking(mock_testing=True, mock_redacted_text=input_a_anonymizer_results)
 
     _api_key = "sk-98765"
     user_api_key_dict = UserAPIKeyAuth(api_key=_api_key)
@@ -7144,9 +7168,7 @@ async def test_presidio_pii_masking_input_b():
     """
     Tests to see if correct parts of sentence anonymized
     """
-    pii_masking = OPTIONAL_PresidioPIIMasking(
-        mock_testing=True, mock_redacted_text=input_b_anonymizer_results
-    )
+    pii_masking = OPTIONAL_PresidioPIIMasking(mock_testing=True, mock_redacted_text=input_b_anonymizer_results)
 
     _api_key = "sk-98765"
     user_api_key_dict = UserAPIKeyAuth(api_key=_api_key)
@@ -7233,16 +7255,12 @@ async def test_presidio_language_configuration():
     assert analyze_request_es["language"] == "es"
     assert analyze_request_es["text"] == test_text_es
 
-    presidio_guardrail_default = OPTIONAL_PresidioPIIMasking(
-        pii_entities_config={}, mock_testing=True
-    )
+    presidio_guardrail_default = OPTIONAL_PresidioPIIMasking(pii_entities_config={}, mock_testing=True)
 
     test_text_en = "My phone number is +1 555-123-4567"
 
-    analyze_request_default = (
-        presidio_guardrail_default._get_presidio_analyze_request_payload(
-            text=test_text_en, presidio_config=None, request_data={}
-        )
+    analyze_request_default = presidio_guardrail_default._get_presidio_analyze_request_payload(
+        text=test_text_en, presidio_config=None, request_data={}
     )
 
     assert analyze_request_default["language"] == "en"
@@ -7254,9 +7272,7 @@ async def test_presidio_language_configuration_with_per_request_override():
     """Test that per-request language configuration overrides the default configured language"""
     litellm.turn_on_debug()
 
-    presidio_guardrail = OPTIONAL_PresidioPIIMasking(
-        pii_entities_config={}, presidio_language="de", mock_testing=True
-    )
+    presidio_guardrail = OPTIONAL_PresidioPIIMasking(pii_entities_config={}, presidio_language="de", mock_testing=True)
 
     test_text = "Test text with PII"
 
@@ -7327,7 +7343,9 @@ class _InMemoryPresidioTransport(asyncio.Transport):
         if not separator:
             return
         request_line, *header_lines = head.decode().split("\r\n")
-        headers: Final = {name.lower(): value.strip() for name, _, value in (line.partition(":") for line in header_lines)}
+        headers: Final = {
+            name.lower(): value.strip() for name, _, value in (line.partition(":") for line in header_lines)
+        }
         if len(body) < int(headers.get("content-length", "0")):
             return
         self._received = b""
@@ -7491,9 +7509,7 @@ async def test_legacy_pii_masking_config_registers_logging_only_guardrail(monkey
     assert pii_masking_obj is not None
     assert hasattr(pii_masking_obj, "logging_only")
     assert pii_masking_obj.event_hook == GuardrailEventHooks.logging_only
-    assert pii_masking_obj.should_run_guardrail(
-        data={}, event_type=GuardrailEventHooks.logging_only
-    )
+    assert pii_masking_obj.should_run_guardrail(data={}, event_type=GuardrailEventHooks.logging_only)
 
 
 async def _one_session(guardrail: OPTIONAL_PresidioPIIMasking) -> aiohttp.ClientSession:
@@ -7535,7 +7551,9 @@ async def test_apply_guardrail_records_its_verdict_on_a_request_dict_that_starts
     )
     request_data: Final[dict[str, object]] = {}
 
-    await guardrail.apply_guardrail(inputs={"texts": ["my name is Jane"]}, request_data=request_data, input_type="request")
+    await guardrail.apply_guardrail(
+        inputs={"texts": ["my name is Jane"]}, request_data=request_data, input_type="request"
+    )
 
     recorded: Final = request_data["metadata"]["standard_logging_guardrail_information"]
     assert [record["guardrail_name"] for record in recorded] == ["presidio-pii"]
@@ -7805,6 +7823,24 @@ async def _no_gate(text: str) -> None:
     return None
 
 
+def _phone_and_card_findings(text: str) -> list[PresidioAnalyzeResponseItem]:
+    return [
+        PresidioAnalyzeResponseItem(
+            entity_type=entity_type.value,
+            start=match.start(),
+            end=match.end(),
+            score=0.75,
+            analysis_explanation=None,
+        )
+        for entity_type, pattern in _ENTITY_PATTERNS
+        for match in pattern.finditer(text)
+    ]
+
+
+def _phones_masked(text: str) -> _PresidioAnonymizeReply:
+    return _PresidioAnonymizeReply(text=_PHONE_PATTERN.sub("<PHONE_NUMBER>", text), items=())
+
+
 @asynccontextmanager
 async def _guardrail_over_gated_presidio(
     action: PiiAction,
@@ -7818,24 +7854,12 @@ async def _guardrail_over_gated_presidio(
     async def analyze(request: web.Request) -> web.Response:
         text: Final = _ANALYZE_REQUEST.validate_json(await request.read()).get("text") or ""
         await before_analyze_reply(text)
-        return web.json_response(
-            [
-                PresidioAnalyzeResponseItem(
-                    entity_type=entity_type.value,
-                    start=match.start(),
-                    end=match.end(),
-                    score=0.75,
-                    analysis_explanation=None,
-                )
-                for entity_type, pattern in _ENTITY_PATTERNS
-                for match in pattern.finditer(text)
-            ]
-        )
+        return web.json_response(_phone_and_card_findings(text))
 
     async def anonymize(request: web.Request) -> web.Response:
         text: Final = _ANONYMIZE_REQUEST.validate_json(await request.read())["text"]
         await before_anonymize_reply(text)
-        return web.json_response(_PresidioAnonymizeReply(text=_PHONE_PATTERN.sub("<PHONE_NUMBER>", text), items=()))
+        return web.json_response(_phones_masked(text))
 
     app: Final = web.Application()
     app.router.add_post("/analyze", analyze)
@@ -8069,3 +8093,79 @@ async def test_cancelling_a_numbered_scan_that_waits_its_turn_leaves_the_scan_ah
         masked: Final = (await first, await third)
 
     assert masked == ("first: call <PHONE_NUMBER_1>", "third: call <PHONE_NUMBER_2>")
+
+
+async def _http_request(reader: asyncio.StreamReader) -> tuple[str, bytes]:
+    head: Final = await reader.readuntil(b"\r\n\r\n")
+    length: Final = re.search(rb"(?i)\r\ncontent-length: *(\d+)", head)
+    assert length is not None, head
+    return head.split(b" ")[1].decode(), await reader.readexactly(int(length[1]))
+
+
+@asynccontextmanager
+async def _presidio_answering_once_per_connection(held_until: int) -> AsyncIterator[tuple[str, list[str]]]:
+    """A local Presidio that answers the first request on each connection and drops the connection on the next one.
+
+    It holds the first `held_until` requests until all of them are in, so they arrive on that many connections.
+    Yields its base URL and the paths of the requests it dropped."""
+    dropped: Final[list[str]] = []
+    arrived: Final[list[str]] = []
+    all_in: Final = asyncio.Event()
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            path, body = await _http_request(reader)
+            arrived.append(path)
+            if len(arrived) >= held_until:
+                all_in.set()
+            await all_in.wait()
+            text: Final = json.loads(body)["text"]
+            reply: Final = json.dumps(
+                _phone_and_card_findings(text) if path == "/analyze" else _phones_masked(text)
+            ).encode()
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(reply)
+            )
+            writer.write(reply)
+            await writer.drain()
+            dropped.append((await _http_request(reader))[0])
+        except asyncio.IncompleteReadError:
+            pass
+        finally:
+            writer.close()
+
+    server: Final = await asyncio.start_server(serve, "127.0.0.1", 0)
+    try:
+        yield f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/", dropped
+    finally:
+        server.close()
+
+
+@pytest.mark.asyncio
+async def test_a_scan_presidio_drops_on_a_pooled_connection_is_sent_again_on_a_new_connection(
+    mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
+) -> None:
+    async with _presidio_answering_once_per_connection(held_until=3) as (base, dropped):
+        guardrail: Final = OPTIONAL_PresidioPIIMasking(
+            presidio_analyzer_api_base=base,
+            presidio_anonymizer_api_base=base,
+            pii_entities_config={PiiEntityType.PHONE_NUMBER: PiiAction.MASK},
+        )
+
+        async def masked(text: str) -> str:
+            result: Final = await guardrail.async_pre_call_hook(
+                user_api_key_dict=mock_user_api_key,
+                cache=mock_cache,
+                data={"messages": [{"role": "user", "content": text}]},
+                call_type="completion",
+            )
+            return result["messages"][0]["content"]
+
+        try:
+            warmed: Final = await asyncio.gather(*(masked(f"warm-up {index}") for index in range(3)))
+            scanned: Final = await masked(f"call {_PHONE}")
+        finally:
+            await guardrail._close_http_session()
+
+    assert (warmed, scanned) == (["warm-up 0", "warm-up 1", "warm-up 2"], "call <PHONE_NUMBER>")
+    assert dropped == ["/analyze", "/anonymize"], "both calls of the scan went out on a pooled connection first"
