@@ -14,7 +14,7 @@ import logging
 import math
 import time
 import traceback
-from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
@@ -430,6 +430,13 @@ def _hash_cache_key_fragments(fragments: Iterable[str]) -> str:
     hash_hex: Final = digest.hexdigest()
     verbose_logger.debug("Hashed cache key (SHA-256): %s", hash_hex)
     return hash_hex
+
+
+async def _stored_entries(
+    backend: BaseCache, keys: Iterator[object], lookup_kwargs: Mapping[str, object]
+) -> AsyncIterator[object]:
+    for key in keys:
+        yield await backend.async_get_cache(key, **lookup_kwargs)
 
 
 @contextmanager
@@ -981,20 +988,55 @@ class Cache:
         self._set_preset_cache_key_in_kwargs(preset_cache_key=hashed_cache_key, **kwargs_for_preset)
         return hashed_cache_key
 
-    def _hashed_request_cache_key(self, kwargs: Mapping[str, object]) -> str:
+    def _hashed_request_cache_key(self, kwargs: Mapping[str, object], *, pre_sort: bool = False) -> str:
         return self.scoped_cache_key(
             self._add_namespace_to_cache_key(
-                _hash_cache_key_fragments(self._cache_key_fragments(dict(kwargs))), **kwargs
+                _hash_cache_key_fragments(self._cache_key_fragments(dict(kwargs), pre_sort=pre_sort)), **kwargs
             ),
             kwargs,
         )
 
-    def _keyed_param_values(self, kwargs: dict[str, object], is_semantic_cache: bool) -> Iterator[tuple[str, object]]:
+    @staticmethod
+    def _first_stored_entry(backend: BaseCache, keys: Iterator[object], lookup_kwargs: Mapping[str, object]) -> object:
+        return next(
+            (entry for key in keys if (entry := backend.get_cache(key, **lookup_kwargs)) is not None),
+            None,
+        )
+
+    @staticmethod
+    async def _async_first_stored_entry(
+        backend: BaseCache, keys: Iterator[object], lookup_kwargs: Mapping[str, object]
+    ) -> object:
+        return await anext(
+            (entry async for entry in _stored_entries(backend, keys, lookup_kwargs) if entry is not None), None
+        )
+
+    def _keys_to_read(self, cache_key: object, kwargs: Mapping[str, object]) -> Iterator[object]:
+        """``cache_key``, then the key a release from before cache keys were sorted stored this request under, so
+        the entries it saved still hit after an upgrade."""
+        yield cache_key
+        request: Final = kwargs.get(PRE_SORT_CACHE_KEY_KWARG)
+        if not isinstance(request, PreSortKeyRequest) or self._builds_its_own_cache_key():
+            return
+        pre_sort_key: Final = self._hashed_request_cache_key(request.kwargs, pre_sort=True)
+        if pre_sort_key != cache_key:
+            yield pre_sort_key
+
+    def _builds_its_own_cache_key(self) -> bool:
+        return (
+            self._is_semantic_cache()
+            or "get_cache_key" in vars(self)
+            or type(self).get_cache_key is not Cache.get_cache_key
+        )
+
+    def _keyed_param_values(
+        self, kwargs: dict[str, object], is_semantic_cache: bool, pre_sort: bool
+    ) -> Iterator[tuple[str, object]]:
         combined_kwargs: Final = ModelParamHelper.get_all_llm_api_params()
         scope_excluded_params: Final[frozenset[str]] = (
             self._SEMANTIC_CACHE_SCOPE_EXCLUDED_PARAMS if is_semantic_cache else frozenset()
         )
-        for param in sorted(kwargs, key=_cache_key_param_order):
+        for param in tuple(kwargs) if pre_sort else sorted(kwargs, key=_cache_key_param_order):
             if param in scope_excluded_params:
                 continue
             if (
@@ -1015,12 +1057,12 @@ class Cache:
             elif param == "extra_body" and (forwarded := _extra_body_beyond_always_keyed_params(kwargs[param])):
                 yield param, forwarded
 
-    def _cache_key_fragments(self, kwargs: dict[str, object]) -> Iterator[str]:
+    def _cache_key_fragments(self, kwargs: dict[str, object], *, pre_sort: bool = False) -> Iterator[str]:
         is_semantic_cache: Final = self._is_semantic_cache()
-        for param, param_value in self._keyed_param_values(kwargs, is_semantic_cache):
+        for param, param_value in self._keyed_param_values(kwargs, is_semantic_cache, pre_sort):
             yield f"{param}: "
-            yield from _format_fragments(param_value, order_objects=param in _STRUCTURED_CACHE_PARAMS)
-        if isinstance(endpoint := kwargs.get(CACHE_KEY_ENDPOINT_KWARG), CallTypes):
+            yield from _format_fragments(param_value, order_objects=not pre_sort and param in _STRUCTURED_CACHE_PARAMS)
+        if not pre_sort and isinstance(endpoint := kwargs.get(CACHE_KEY_ENDPOINT_KWARG), CallTypes):
             yield f"endpoint: {endpoint.value}"
         if is_semantic_cache:
             yield self._get_semantic_cache_tenant_scope(kwargs)
@@ -1299,7 +1341,9 @@ class Cache:
                     cache_lookup_kwargs: Final = self._response_cache_lookup_kwargs(
                         backend, self._get_safe_cache_lookup_kwargs(kwargs), max_age
                     )
-                    cached_result: Final[object] = backend.get_cache(cache_key, **cache_lookup_kwargs)
+                    cached_result: Final = self._first_stored_entry(
+                        backend, self._keys_to_read(cache_key, kwargs), cache_lookup_kwargs
+                    )
                     self._update_metadata_from_cache_lookup_kwargs(
                         original_kwargs=kwargs,
                         cache_lookup_kwargs=cache_lookup_kwargs,
@@ -1325,8 +1369,12 @@ class Cache:
                 if cache_key is not None:
                     max_age: Final = self.response_cache_max_age(kwargs)
                     backend: Final[BaseCache] = self.cache if dynamic_cache_object is None else dynamic_cache_object
-                    cache_lookup_kwargs: Final = self._response_cache_lookup_kwargs(backend, kwargs, max_age)
-                    cached_result: Final[object] = await backend.async_get_cache(cache_key, **cache_lookup_kwargs)
+                    cache_lookup_kwargs: Final = self._response_cache_lookup_kwargs(
+                        backend, {k: v for k, v in kwargs.items() if k != PRE_SORT_CACHE_KEY_KWARG}, max_age
+                    )
+                    cached_result: Final = await self._async_first_stored_entry(
+                        backend, self._keys_to_read(cache_key, kwargs), cache_lookup_kwargs
+                    )
                     return self.get_cache_logic(cached_result=cached_result, max_age=max_age)
         except Exception:
             print_verbose(f"An exception occurred: {traceback.format_exc()}")

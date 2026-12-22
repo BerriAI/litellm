@@ -59,7 +59,9 @@ from litellm.types.caching import (
     CACHE_KEY_ENDPOINT_KWARG,
     CACHED_STREAM_EVENTS_KEY,
     EMBEDDING_CACHE_FORMAT_VERSION,
+    PRE_SORT_CACHE_KEY_KWARG,
     CachedEmbedding,
+    PreSortKeyRequest,
 )
 from litellm.types.integrations.custom_logger import converted_stream_requested
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -394,6 +396,10 @@ def _request_cache_key(request_kwargs: Mapping[str, object]) -> object:
     if caller_key is None or litellm.cache is None:
         return caller_key
     return litellm.cache.scoped_cache_key(str(caller_key), request_kwargs)
+
+
+def _pre_sort_key_kwargs(call_kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    return {} if "cache_key" in call_kwargs else {PRE_SORT_CACHE_KEY_KWARG: PreSortKeyRequest(dict(call_kwargs))}
 
 
 def _is_cache_miss(cached_result: object) -> bool:
@@ -769,6 +775,7 @@ class LLMCachingHandler:
                 self._remember_skipped_read_cache_key(original_function=original_function, kwargs=new_kwargs, args=())
                 return CachingHandlerResponse(cached_result=None)
             self._remember_lookup_cache_key(new_kwargs)
+            pre_sort_key: Final = _pre_sort_key_kwargs(new_kwargs)
             if new_kwargs.get("stream") is True and "cache_key" not in new_kwargs:
                 new_kwargs["cache_key"] = self.preset_cache_key or self._endpoint_cache_key(litellm.cache, new_kwargs)
             self.request_kwargs = _drop_logging_obj_from_kwargs(new_kwargs)
@@ -776,7 +783,7 @@ class LLMCachingHandler:
             logging_obj.reset_caching_details()
             with response_cache_phase("get"):
                 cached_result = litellm.cache.get_cache(
-                    **_CacheCallKwargs(**{**new_kwargs, **self.known_cache_key_kwargs(new_kwargs)})
+                    **_CacheCallKwargs(**{**new_kwargs, **self.known_cache_key_kwargs(new_kwargs), **pre_sort_key})
                 )
             if is_response_without_output(cached_result):
                 verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")
@@ -1262,6 +1269,7 @@ class LLMCachingHandler:
         self.request_kwargs = _drop_logging_obj_from_kwargs(new_kwargs)
         if _is_response_cache_excluded(model=model, kwargs=new_kwargs):
             return None
+        pre_sort_key: Final = _pre_sort_key_kwargs(new_kwargs)
         if new_kwargs.get("stream") is True and "cache_key" not in new_kwargs:
             new_kwargs["cache_key"] = self._endpoint_cache_key(litellm.cache, new_kwargs)
         cached_result: object | None = None
@@ -1274,12 +1282,14 @@ class LLMCachingHandler:
             new_kwargs["input"] = self.handle_kwargs_input_list_or_str(new_kwargs)
             tasks: Final[list[Awaitable[object]]] = []
             for idx, i in enumerate(new_kwargs["input"]):
-                preset_cache_key = litellm.cache.get_cache_key(**kwargs_for_input(new_kwargs, i, idx))
+                input_kwargs = kwargs_for_input(new_kwargs, i, idx)
+                preset_cache_key = litellm.cache.get_cache_key(**input_kwargs)
                 tasks.append(
                     litellm.cache.async_get_cache(
                         cache_key=preset_cache_key,
                         dynamic_cache_object=self.dual_cache,
                         **scoped_controls,
+                        **_pre_sort_key_kwargs(input_kwargs),
                     )
                 )
             with response_cache_phase("get"):
@@ -1302,6 +1312,7 @@ class LLMCachingHandler:
                         dynamic_cache_object=self.dual_cache,
                         cache_key=self.preset_cache_key,
                         **request_kwargs,
+                        **pre_sort_key,
                     )
             else:  # fallback for caches that don't support async
                 self.preset_cache_key = request_cache_key or self._endpoint_cache_key(litellm.cache, request_kwargs)
@@ -1310,6 +1321,7 @@ class LLMCachingHandler:
                         dynamic_cache_object=self.dual_cache,
                         cache_key=self.preset_cache_key,
                         **request_kwargs,
+                        **pre_sort_key,
                     )
         if is_response_without_output(cached_result):
             verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")

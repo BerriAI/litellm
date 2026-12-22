@@ -4763,3 +4763,136 @@ def test_a_chat_call_that_sends_the_internal_endpoint_marker_still_gets_the_save
     )
 
     assert served.choices[0].message.content == "saved answer"
+
+
+def _key_before_cache_keys_were_sorted(key_text: str) -> str:
+    return hashlib.sha256(key_text.encode()).hexdigest()
+
+
+_UNSORTED_CHAT_REQUEST: Final = {
+    "model": "gpt-4o-mini",
+    "messages": [{"role": "user", "content": "summarise ticket 4182"}],
+    "temperature": 0,
+    "max_tokens": 20,
+}
+_UNSORTED_CHAT_KEY_TEXT: Final = (
+    "model: gpt-4o-minimessages: [{'role': 'user', 'content': 'summarise ticket 4182'}]temperature: 0max_tokens: 20"
+)
+_UNSORTED_CHAT_KEY: Final = _key_before_cache_keys_were_sorted(_UNSORTED_CHAT_KEY_TEXT)
+_SAVED_BEFORE_UPGRADE: Final = {
+    "id": "chatcmpl-1",
+    "choices": [{"message": {"role": "assistant", "content": "saved before the upgrade"}}],
+}
+
+
+@pytest.fixture
+def upgraded_local_cache(monkeypatch: pytest.MonkeyPatch) -> Cache:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    monkeypatch.setattr(litellm, "cache", cache)
+    return cache
+
+
+@pytest.mark.parametrize("stream", (False, True))
+def test_a_chat_answer_saved_before_cache_keys_were_sorted_is_still_served(
+    stream: bool, upgraded_local_cache: Cache
+) -> None:
+    upgraded_local_cache.add_cache(
+        _SAVED_BEFORE_UPGRADE,
+        cache_key=_key_before_cache_keys_were_sorted(f"{_UNSORTED_CHAT_KEY_TEXT}stream: {stream}"),
+    )
+
+    served: Final = completion(**_UNSORTED_CHAT_REQUEST, stream=stream, caching=True, mock_response="billed again")
+
+    chunks: Final = list(served) if stream else []
+    text: Final = "".join(c.choices[0].delta.content or "" for c in chunks) or served.choices[0].message.content
+    assert text == "saved before the upgrade"
+
+
+@pytest.mark.asyncio
+async def test_an_async_chat_answer_saved_before_cache_keys_were_sorted_is_still_served(
+    upgraded_local_cache: Cache,
+) -> None:
+    upgraded_local_cache.add_cache(_SAVED_BEFORE_UPGRADE, cache_key=_UNSORTED_CHAT_KEY)
+
+    served: Final = await litellm.acompletion(**_UNSORTED_CHAT_REQUEST, caching=True, mock_response="billed again")
+
+    assert served.choices[0].message.content == "saved before the upgrade"
+
+
+def test_an_answer_saved_after_the_upgrade_is_served_ahead_of_one_saved_before_it(upgraded_local_cache: Cache) -> None:
+    upgraded_local_cache.add_cache(_SAVED_BEFORE_UPGRADE, cache_key=_UNSORTED_CHAT_KEY)
+    completion(**dict(sorted(_UNSORTED_CHAT_REQUEST.items())), caching=True, mock_response="saved after")
+
+    served: Final = completion(**_UNSORTED_CHAT_REQUEST, caching=True, mock_response="billed again")
+
+    assert served.choices[0].message.content == "saved after"
+
+
+def test_a_call_with_its_own_cache_key_never_reads_the_key_from_before_cache_keys_were_sorted(
+    upgraded_local_cache: Cache,
+) -> None:
+    upgraded_local_cache.add_cache(_SAVED_BEFORE_UPGRADE, cache_key=_UNSORTED_CHAT_KEY)
+
+    served: Final = completion(
+        **_UNSORTED_CHAT_REQUEST, cache_key="the caller's own key", caching=True, mock_response="the caller's answer"
+    )
+
+    assert served.choices[0].message.content == "the caller's answer"
+
+
+@pytest.mark.asyncio
+async def test_an_embedding_saved_before_cache_keys_were_sorted_is_still_served(upgraded_local_cache: Cache) -> None:
+    request: Final = {"model": "text-embedding-3-small", "input": "ticket 4182", "encoding_format": "float"}
+    upgraded_local_cache.add_cache(
+        {
+            "embedding": [0.25, 0.5],
+            "index": 0,
+            "object": "embedding",
+            "model": "text-embedding-3-small",
+            "prompt_tokens": 10,
+            "prompt_tokens_details": None,
+            "format_version": EMBEDDING_CACHE_FORMAT_VERSION,
+        },
+        cache_key=_key_before_cache_keys_were_sorted(
+            "model: text-embedding-3-smallinput: ticket 4182encoding_format: float"
+        ),
+    )
+
+    served: Final = await litellm.aembedding(**request, caching=True, mock_response=[0.75, 1.0])
+
+    assert served.data[0]["embedding"] == [0.25, 0.5]
+
+
+@pytest.mark.asyncio
+async def test_a_messages_call_never_reads_a_chat_answer_saved_before_cache_keys_were_sorted(
+    upgraded_local_cache: Cache,
+) -> None:
+    upgraded_local_cache.add_cache(_SAVED_BEFORE_UPGRADE, cache_key=_UNSORTED_CHAT_KEY)
+    messages_call: Final = LLMCachingHandler(
+        original_function=litellm.anthropic_messages, request_kwargs={}, start_time=_FIXED_START
+    )
+
+    served: Final = await messages_call._retrieve_from_cache(
+        call_type=CallTypes.anthropic_messages.value, kwargs=dict(_UNSORTED_CHAT_REQUEST), args=()
+    )
+
+    assert served is None
+
+
+@pytest.mark.asyncio
+async def test_a_messages_answer_saved_before_cache_keys_were_sorted_is_still_served(
+    upgraded_local_cache: Cache,
+) -> None:
+    saved: Final = {CACHED_STREAM_EVENTS_KEY: [f"event: content_block_delta\ndata: {_MESSAGES_ENDPOINT_DELTA}\n\n"]}
+    upgraded_local_cache.add_cache(
+        saved, cache_key=_key_before_cache_keys_were_sorted(f"{_UNSORTED_CHAT_KEY_TEXT}stream: True")
+    )
+    messages_call: Final = LLMCachingHandler(
+        original_function=litellm.anthropic_messages, request_kwargs={}, start_time=_FIXED_START
+    )
+
+    served: Final = await messages_call._retrieve_from_cache(
+        call_type=CallTypes.anthropic_messages.value, kwargs={**_UNSORTED_CHAT_REQUEST, "stream": True}, args=()
+    )
+
+    assert served == saved

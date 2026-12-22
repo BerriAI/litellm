@@ -1,4 +1,5 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from enum import Enum
 from typing import Final, Literal, Optional, Union
 
@@ -159,6 +160,14 @@ EMBEDDING_CACHE_FORMAT_VERSION: Final = 2
 
 CACHED_STREAM_EVENTS_KEY: Final = "litellm_cached_anthropic_sse_events"
 CACHE_KEY_ENDPOINT_KWARG: Final = f"{INTERNAL_KWARG_PREFIX}cache_key_endpoint"
+PRE_SORT_CACHE_KEY_KWARG: Final = f"{INTERNAL_KWARG_PREFIX}pre_sort_cache_key"
+
+
+@dataclass(frozen=True, slots=True)
+class PreSortKeyRequest:
+    """The call kwargs a release from before cache keys were sorted hashed in the order the caller sent them"""
+
+    kwargs: Mapping[str, object]
 
 
 class CachedEmbedding(TypedDict):
