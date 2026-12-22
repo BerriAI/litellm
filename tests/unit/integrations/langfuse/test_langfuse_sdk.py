@@ -1582,6 +1582,7 @@ def test_callback_built_with_one_key_missing_sends_no_span_export(
     requests: Final[list[httpx.Request]] = []
     handler: Final = HTTPHandler(client=_recording_transport(requests))
     monkeypatch.setattr("litellm.integrations.langfuse.langfuse_sdk.get_httpx_client", lambda: handler)
+    monkeypatch.setattr("litellm.integrations.langfuse.langfuse.get_httpx_client", lambda: handler)
     monkeypatch.setenv(present, "example-value")
     monkeypatch.delenv(absent, raising=False)
     monkeypatch.delenv("LANGFUSE_MOCK", raising=False)
@@ -1594,7 +1595,7 @@ def test_callback_built_with_one_key_missing_sends_no_span_export(
     finally:
         release_langfuse_tracing(tracing, grace_seconds=0.0)
 
-    assert requests == []
+    assert [request for request in requests if request.method == "POST"] == []
 
 
 def test_channel_with_both_credentials_still_posts_each_batch(monkeypatch: pytest.MonkeyPatch) -> None:
