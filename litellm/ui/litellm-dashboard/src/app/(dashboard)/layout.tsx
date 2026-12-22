@@ -1,5 +1,6 @@
 "use client";
 
+import { PreviewRoleBanner } from "@/components/PreviewRoleBanner";
 import React, { Suspense, useState, useRef, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { DashboardHeader } from "@/components/DashboardHeader";
@@ -309,6 +310,7 @@ function DashboardShell({ children }: { children: React.ReactNode }) {
                 <DeploymentHealthBanner handle={deploymentHealthHandle} />
                 <DeploymentHealthPanel handle={deploymentHealthHandle} />
                 <UserBanner accessToken={accessToken} />
+                <PreviewRoleBanner />
               </>
             )}
             <div
