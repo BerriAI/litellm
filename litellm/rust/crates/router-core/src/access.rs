@@ -156,29 +156,46 @@ pub fn filter_reserved(
     (kept, blocking)
 }
 
-/// `_filter_deployments_by_model_access_groups`: a caller whose allowed models (`models` plus
-/// `team_models`) reach `model` only through access groups is kept to the deployments in those
-/// groups. `model_groups` are the access groups the rows listed for `model` carry.
+/// `_filter_deployments_by_model_access_groups`: a caller that reaches `model` only through access
+/// groups is kept to the deployments in those groups. A key's own `key_models` decide when they
+/// restrict the key and reach `model`; otherwise its `allowed_models` (`models` plus
+/// `team_models`) do. `model_groups` are the access groups the rows listed for `model` carry.
 pub fn filter_by_access_groups(
     model: &str,
     deployments: Vec<Arc<Deployment>>,
+    key_models: &[String],
     allowed_models: &[String],
     model_groups: impl FnOnce() -> BTreeSet<String>,
 ) -> Vec<Arc<Deployment>> {
     if deployments.is_empty() || allowed_models.is_empty() {
         return deployments;
     }
-    let allowed = |name: &str| allowed_models.iter().any(|m| m == name);
-    let every = allowed_models
-        .iter()
-        .any(|m| ModelEntry::of(m) == ModelEntry::Special(SpecialModel::Every));
-    if allowed(model) || every {
+    let special = |list: &[String], kind| {
+        list.iter()
+            .any(|m| ModelEntry::of(m) == ModelEntry::Special(kind))
+    };
+    let whole =
+        |list: &[String]| list.iter().any(|m| m == model) || special(list, SpecialModel::Every);
+    let key =
+        Some(key_models).filter(|key| !key.is_empty() && !special(key, SpecialModel::TeamModels));
+    if whole(key.unwrap_or(allowed_models)) {
         return deployments;
     }
-    let groups: BTreeSet<String> = model_groups()
-        .into_iter()
-        .filter(|group| allowed(group))
-        .collect();
+    let model_groups = model_groups();
+    let granted = |list: &[String]| -> BTreeSet<&String> {
+        model_groups
+            .iter()
+            .filter(|group| list.contains(group))
+            .collect()
+    };
+    let key_groups = key.map(granted).unwrap_or_default();
+    let groups = if !key_groups.is_empty() {
+        key_groups
+    } else if whole(allowed_models) {
+        return deployments;
+    } else {
+        granted(allowed_models)
+    };
     if groups.is_empty() {
         return deployments;
     }

@@ -1,5 +1,5 @@
 //! Salt-key encryption of the values the Python proxy stores in the DB, such as model params and credentials,
-//! byte-compatible with `litellm/proxy/common_utils/encrypt_decrypt_utils.py` with `general_settings.fips_mode` off or on
+//! byte-compatible with `litellm/proxy/common_utils/encrypt_decrypt_utils.py` with fips_mode off or on
 #![forbid(unsafe_code)]
 
 mod approved;

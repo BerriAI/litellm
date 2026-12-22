@@ -720,7 +720,7 @@ async def test_fill_missing_api_key_aliases_resolves_cli_session_keys_without_a_
 
 
 @pytest.mark.asyncio
-async def test_recover_cli_session_key_metadata_names_the_user_of_a_jwt_session_key_only_when_the_suffix_is_a_real_user():
+async def test_recover_cli_session_key_metadata_names_the_user_of_a_jwt_session_key_only_if_the_suffix_is_a_real_user():
     mock_prisma = MagicMock()
     mock_prisma.db.litellm_usertable.find_many = AsyncMock(
         return_value=[SimpleNamespace(user_id="alice", user_email="alice@example.com", teams=[])]

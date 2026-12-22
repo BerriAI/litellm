@@ -535,7 +535,7 @@ def test_missing_user_keeps_explicit_key_and_team_grants(
     import uuid
 
     from integration._support.database import read_rows, scratch_database
-    from integration._support.mcp import McpCaller, register_mcp, tool_calls
+    from integration._support.mcp import ARTIFACT_TOOL_NAMES, McpCaller, register_mcp, tool_calls
 
     with scratch_database() as database_url:
         monkeypatch.setenv("DATABASE_URL", database_url)
@@ -570,7 +570,9 @@ def test_missing_user_keeps_explicit_key_and_team_grants(
                         private.drain()
                         listing = caller.list_tools()
                         assert listing.ok, listing
-                        assert len(listing.tools) == 3, listing
+                        upstream_tools: Final = {"allowed-add0", "allowed-add1", "allowed-add2"}
+                        expected: Final = upstream_tools | ARTIFACT_TOOL_NAMES if entry == "mcp" else upstream_tools
+                        assert sorted(listing.tools) == sorted(expected), listing
                         name = next(name for name in listing.tools if name.endswith("add2"))
                         called = caller.call(name, {"a": 3, "b": 4})
                         assert called.ok and called.text == "7", called

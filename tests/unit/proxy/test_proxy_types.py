@@ -1,13 +1,16 @@
 import asyncio
+import hashlib
 import importlib
 import json
 import socket
 import subprocess
+from typing import Final
 from unittest import mock
 from unittest.mock import AsyncMock, MagicMock, mock_open, patch
 
 import click
 import httpx
+import jwt
 import pytest
 import yaml
 from fastapi import FastAPI
@@ -102,6 +105,44 @@ def test_user_api_key_auth_hashes_authorization_header_form_of_key():
         assert not from_header.api_key.lower().startswith("bearer")
 
 
+@pytest.mark.parametrize("user_id", ["alice", "jane.doe@example.com"])
+def test_user_api_key_auth_keeps_its_own_users_jwt_session_key_as_api_key_and_token(user_id: str) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    session_key: Final = f"jwt-session-{user_id}"
+    rebuilt: Final = UserAPIKeyAuth(user_id=user_id, api_key=session_key)
+
+    assert (rebuilt.api_key, rebuilt.token) == (session_key, session_key)
+
+
+_SIGNED_JWT: Final = jwt.encode({"sub": "alice"}, "a-signing-secret-only-this-test-knows", algorithm="HS256")
+
+
+@pytest.mark.parametrize(
+    ("user_id", "api_key"),
+    [
+        pytest.param("alice", _SIGNED_JWT, id="a_jwt"),
+        pytest.param("alice", f"Bearer {_SIGNED_JWT}", id="a_jwt_in_its_header_form"),
+        pytest.param("bob", "jwt-session-jane.doe@example.com", id="another_users_jwt_session_key"),
+        pytest.param(None, "jwt-session-jane.doe@example.com", id="a_jwt_session_key_and_no_user"),
+        pytest.param(
+            "jane.doe@example.com",
+            "Bearer jwt-session-jane.doe@example.com",
+            id="its_own_jwt_session_key_in_its_header_form",
+        ),
+    ],
+)
+def test_user_api_key_auth_hashes_a_three_part_value_that_is_not_its_own_users_jwt_session_key(
+    user_id: str | None, api_key: str
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    hashed: Final = "hashed-jwt-" + hashlib.sha256(api_key.removeprefix("Bearer ").encode()).hexdigest()
+    rebuilt: Final = UserAPIKeyAuth(user_id=user_id, api_key=api_key)
+
+    assert (rebuilt.api_key, rebuilt.token) == (hashed, hashed)
+
+
 def test_proxy_exception_str_returns_message():
     """ProxyException must stringify to its message: OTEL's
     ``span.record_exception`` and ``str(exc)``-based logging read the string
@@ -136,15 +177,13 @@ def test_key_request_router_settings_keeps_enable_tag_filtering():
     assert dumped["num_retries"] == 2
 
 
-def test_update_key_request_requires_key_or_key_alias():
-    """``/key/update`` can be addressed by ``key`` or by ``key_alias``;
-    a request with neither has no way to identify the target key and must
-    fail validation before hitting the endpoint."""
+def test_update_key_request_requires_a_selector():
+    """A request without a key, alias, or fleet key ID fails validation before hitting the endpoint."""
     import pydantic
 
     from litellm.proxy._types import UpdateKeyRequest
 
-    with pytest.raises(pydantic.ValidationError, match="either key or key_alias must be provided"):
+    with pytest.raises(pydantic.ValidationError, match="one of key, key_alias, or fleet_key_id must be provided"):
         UpdateKeyRequest(max_budget=10.0)
 
     by_key = UpdateKeyRequest(key="sk-9876")

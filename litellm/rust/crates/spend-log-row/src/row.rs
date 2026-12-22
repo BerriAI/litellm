@@ -114,13 +114,26 @@ pub fn is_sha256_hex(value: &str) -> bool {
     SHA256_HEX.is_match(value)
 }
 
+/// The key a request from the JWT of `user_id` is logged under when the JWT maps to no virtual
+/// key, as `get_logged_api_key` names it.
+pub fn jwt_session_key(user_id: &str) -> String {
+    format!("{JWT_SESSION_KEY_PREFIX}-{user_id}")
+}
+
+/// Whether `value` is spelled as a JWT user's session key, which no key row is stored under.
+pub fn is_jwt_session_key(value: &str) -> bool {
+    value
+        .strip_prefix(JWT_SESSION_KEY_PREFIX)
+        .is_some_and(|rest| rest.starts_with('-'))
+}
+
 fn is_non_secret_key_value(value: &str, key_alias: &Value, user_id: &str) -> bool {
     NON_SECRET_KEY_ALIASES.contains(&value)
         || is_sha256_hex(value)
         || HASHED_JWT.is_match(value)
         || (value.starts_with(&format!("{CLI_SESSION_KEY_PREFIX}-"))
             && matches!(key_alias, Value::Str(alias) if alias == value))
-        || (!user_id.is_empty() && value == format!("{JWT_SESSION_KEY_PREFIX}-{user_id}"))
+        || (!user_id.is_empty() && value == jwt_session_key(user_id))
 }
 
 fn redact_logged_api_key(
@@ -180,6 +193,12 @@ fn scrub_raw_model_from_error_information(information: &Value, raw_model: &str) 
                         Value::Str(scrub_raw_model_from_error_text(content, &spellings)),
                     )
                 }
+                (Value::Str(name), Value::Dict(_)) if name == "provider_specific_fields" => (
+                    key.clone(),
+                    crate::privacy::map_nested_error_strings(value, &[], &|content| {
+                        scrub_raw_model_from_error_text(content, &spellings)
+                    }),
+                ),
                 _ => (key.clone(), value.clone()),
             })
             .collect(),
@@ -716,7 +735,11 @@ pub(crate) fn build(
         Some(found @ Value::Dict(_)) => text_of(get_or_none(found, "namespaced_tool_name")),
         _ => None,
     };
-    let agent_id = first_non_empty(kwargs.agent_id.as_deref(), || auth.agent_id.clone());
+    let agent_id = if truthy(&kwargs.agent_id) {
+        text_of(&kwargs.agent_id)
+    } else {
+        auth.agent_id.clone()
+    };
     let billing_agent_id = clean.get("billing_agent_id").and_then(text_of);
     let requester_ip_address = clean.get("requester_ip_address").and_then(text_of);
     let prompt_tokens = usage_token_count("prompt_tokens");

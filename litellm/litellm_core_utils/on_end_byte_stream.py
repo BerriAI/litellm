@@ -3,6 +3,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from typing import Final, TypeAlias
 
+import anyio
 import httpx
 
 
@@ -46,6 +47,10 @@ class OnEndAsyncByteStream(httpx.AsyncByteStream):
             raise mapped from error
         except Exception as error:
             await self.afail(error)
+            raise
+        except BaseException:
+            with anyio.CancelScope(shield=True), contextlib.suppress(BaseException):
+                await self.aclose()
             raise
         await self._end(StreamCompleted())
 
