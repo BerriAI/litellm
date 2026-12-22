@@ -103,7 +103,9 @@ class OAuthScopeResponse:
 
     @staticmethod
     def _listing_challenge(server_name: str) -> MCPUpstreamAuthError:
-        return MCPUpstreamAuthError(status_code=401, www_authenticate=None, server_name=server_name, managed_reauth=True)
+        return MCPUpstreamAuthError(
+            status_code=401, www_authenticate=None, server_name=server_name, managed_reauth=True
+        )
 
     def _refuse(self, error: MCPUpstreamAuthError) -> None:
         if self.pending:
