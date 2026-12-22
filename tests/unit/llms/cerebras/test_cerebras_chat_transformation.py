@@ -1,3 +1,5 @@
+from typing import Final
+
 import pytest
 
 import litellm
@@ -65,12 +67,12 @@ def test_map_openai_params_preserves_max_retries_zero_falsy() -> None:
 
 
 def test_transform_request_drops_provider_specific_fields_from_replayed_assistant_message() -> None:
-    replayed = {
+    replayed: Final = {
         "role": "assistant",
         "content": "391",
         "provider_specific_fields": {"reasoning_details": [{"type": "reasoning.text", "text": "17 * 23", "index": 0}]},
     }
-    request = CerebrasConfig().transform_request(
+    request: Final = CerebrasConfig().transform_request(
         model="llama-3.3-70b",
         messages=[{"role": "user", "content": "17 * 23?"}, replayed, {"role": "user", "content": "plus 1?"}],
         optional_params={},
