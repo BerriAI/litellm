@@ -1,6 +1,9 @@
 //! Why a Decisions request is refused before anything is sent. Each is the caller's fault and
 //! surfaces as a 400
 
+use litellm_python_compat::json::loaded_repr;
+use serde_json::json;
+
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum DecisionsRefusal {
     #[error("Invalid Decisions request: {}", litellm_error::Report::new(.0))]
@@ -14,7 +17,8 @@ pub enum DecisionsRefusal {
     #[error("{reason}")]
     Connection { reason: String },
     #[error(
-        "{provider} does not support parameters: {names:?}, for model={model}. To drop these, set `litellm.drop_params=True` or for proxy:\n\n`litellm_settings:\n drop_params: true`\n"
+        "{provider} does not support parameters: {}, for model={model}. To drop these, set `litellm.drop_params=True` or for proxy:\n\n`litellm_settings:\n drop_params: true`\n",
+        loaded_repr(&json!(names))
     )]
     UnsupportedParams {
         provider: String,
@@ -22,7 +26,8 @@ pub enum DecisionsRefusal {
         names: Vec<&'static str>,
     },
     #[error(
-        "{provider} does not support parameters: {names:?}, for model={model}, and dropping them leaves no {missing}"
+        "{provider} does not support parameters: {}, for model={model}, and dropping them leaves no {missing}",
+        loaded_repr(&json!(names))
     )]
     NothingLeftAfterDrop {
         provider: String,
@@ -54,15 +59,30 @@ pub enum DecisionsRefusal {
         max: usize,
         got: usize,
     },
-    #[error("Error: Unable to fetch image from URL. url={location}")]
+    #[error("Error: Unable to fetch image from URL. {fault}url={location}")]
     ImageFetch {
-        /// The URL's host and path, without the query a signed URL carries its signature in
+        fault: ImageFetchFault,
+        /// The URL without the query a signed URL carries its signature in
         location: String,
         #[source]
         cause: Option<litellm_error::Source>,
     },
     #[error("Decisions provider '{provider}' cannot serve this request: {reason}")]
     CannotServe { provider: String, reason: String },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, thiserror::Error)]
+pub enum ImageFetchFault {
+    #[error(
+        "The proxy could not resolve this host or its URL policy rejected it; an admin can check the proxy log and \
+         `user_url_allowed_hosts` in litellm_settings. "
+    )]
+    Rejected,
+    #[error("Status code: {0}, ")]
+    Status(u16),
+    #[default]
+    #[error("")]
+    Unread,
 }
 
 /// A request that breaks the Decisions format's own rules

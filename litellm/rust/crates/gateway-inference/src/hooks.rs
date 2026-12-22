@@ -457,12 +457,16 @@ pub(crate) async fn post_call<E: Endpoint, K: CallHooks>(
         E::keep_output(outcome);
         hooks.post_call_success().await?;
         hooks.response_headers().await;
+        let mut usage = E::counts(outcome).and_then(E::usage);
+        if let Some(usage) = &mut usage {
+            usage.extra.extend(E::usage_extra(outcome));
+        }
         return Ok(PostCall {
             success_log: Some(ServedCall {
                 model_group,
                 deployment,
                 response_id: E::response_id(outcome),
-                charge: Charge::complete(E::counts(outcome).and_then(E::usage), served_cost()),
+                charge: Charge::complete(usage, served_cost()),
                 first_event: None,
             }),
         });

@@ -5,7 +5,7 @@ use std::{marker::PhantomData, time::Duration};
 
 use axum::{
     Json,
-    http::HeaderMap,
+    http::{HeaderMap, Uri},
     response::{IntoResponse, Response},
 };
 use litellm_inference::Error as InferenceError;
@@ -66,6 +66,9 @@ pub const SYSTEMONE_FIELDS: [&str; 7] = [
 
 /// The request options some providers read and the others are not sent
 pub use litellm_llms::bivia::decisions::transformation::PROVIDER_REQUEST_FIELDS;
+
+/// `COMPLETION_HTTP_FALLBACK_SECONDS`, what Python gives a call nothing else sets a timeout for
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// The client headers the proxy forwards to TypeSafe alone
 const TYPESAFE_DANGER_ZONE_HEADER_PREFIX: &str = "typesafe-danger-zone-";
@@ -208,7 +211,8 @@ impl<'a, H: Host, F: Format> DecisionsAttempt<'a, H, F> {
                 attempt.timeout,
                 false,
                 self.gateway.messages_settings.request_timeout(),
-            ),
+            )
+            .or(Some(DEFAULT_REQUEST_TIMEOUT)),
             caller_drop_params: routing::caller_drops_params(drop_params, deployment),
             drop_params: routing::drops_params(
                 self.gateway.messages_settings.global_drop_params,
@@ -260,8 +264,9 @@ fn invalid(detail: ErrorDetail) -> Error {
 }
 
 /// Whether a `/v1/systemone` (`systemone`) or `/v1/decisions` body reads as the route's request
-/// type, as the route reads it before any `drop_params` rule. Under `drop_params` Python thins a
-/// value of the wrong type out of a field it validates after routing (`prompt_cache_key`,
+/// type and keeps its format's rules, as the route reads it before any `drop_params` rule. Python
+/// answers a body that does not in pydantic's words. Under `drop_params` it also thins a value of
+/// the wrong type out of a field it validates after routing (`prompt_cache_key`,
 /// `prompt_cache_options`, `images`, `assets`) and serves the rest, where the route refuses the
 /// whole body, so such a body is Python's
 pub fn reads_body(systemone: bool, body: &Map<String, Value>) -> bool {
@@ -271,11 +276,12 @@ pub fn reads_body(systemone: bool, body: &Map<String, Value>) -> bool {
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect(),
     );
-    if systemone {
-        SystemOne::body(body).is_ok()
+    let read = if systemone {
+        SystemOne::body(body)
     } else {
-        OpenAi::body(body).is_ok()
-    }
+        OpenAi::body(body)
+    };
+    read.is_ok_and(|body| litellm_inference_decisions::keeps_its_formats_rules(&body))
 }
 
 /// Whether the route serves a call to `deployment` itself, which on Vertex AI depends on the mode
@@ -333,6 +339,23 @@ fn extra_headers(headers: Option<&Value>) -> Vec<(String, String)> {
         .collect()
 }
 
+/// `_reported_api_base` for a deployment that names no base: the origin of a Vertex AI call, what
+/// `get_api_base` knows of the providers `get_llm_provider` resolves a base for, and nothing else.
+fn reported_api_base(provider: &str, api_base: &str, model: &str) -> Option<String> {
+    match provider {
+        "vertex_ai" => {
+            let called: Uri = api_base.parse().ok()?;
+            Some(format!("{}://{}", called.scheme()?, called.authority()?))
+        }
+        "gemini" => Some(format!("{api_base}/v1beta/models/{model}:generateContent")),
+        "azure_ai" | "empiriolabs" | "fireworks_ai" | "hosted_vllm" | "litellm_proxy"
+        | "lm_studio" | "ollama" | "openai" | "perplexity" | "vercel_ai_gateway" => {
+            Some(api_base.to_owned())
+        }
+        _ => None,
+    }
+}
+
 /// The counts as Python's success log reads a Decisions `usage`, the Responses API way: the whole
 /// input, cache reads and writes included, as `prompt_tokens`, with the cache reads and writes also
 /// named beside it
@@ -365,17 +388,25 @@ fn deployment_capabilities(deployment: &Deployment) -> DeploymentCapabilities {
     }
 }
 
-/// What the model catalog says about the deployment's model, read under `provider/model` first
-/// and the bare model second, as Python's model info lookup reads it
-fn catalog_facts(catalog: &Catalog, model: &str, provider: Option<&str>) -> CatalogFacts {
+/// The catalog's row of a deployment's model, read under `provider/model` first and the bare model
+/// second, as Python's model info lookup reads it
+pub(crate) fn catalog_row<'a>(
+    catalog: &'a Catalog,
+    model: &str,
+    provider: Option<&str>,
+) -> Option<&'a Map<String, Value>> {
     let bare = model
         .split_once('/')
         .filter(|(prefix, _)| Some(*prefix) == provider)
         .map_or(model, |(_, rest)| rest);
-    let Some(fields) = provider
+    provider
         .and_then(|provider| catalog.get(&format!("{provider}/{bare}")))
         .or_else(|| catalog.get(bare))
-    else {
+}
+
+/// What the model catalog says about the deployment's model
+fn catalog_facts(catalog: &Catalog, model: &str, provider: Option<&str>) -> CatalogFacts {
+    let Some(fields) = catalog_row(catalog, model, provider) else {
         return CatalogFacts::default();
     };
     let flag = |name: &str| fields.get(name).and_then(Value::as_bool).unwrap_or(false);
@@ -424,6 +455,21 @@ impl<H: Host, F: Format> Endpoint for DecisionsAttempt<'_, H, F> {
         Some(logged_usage(counts))
     }
 
+    fn usage_extra(output: &DecisionsReply) -> Map<String, Value> {
+        match &output.body {
+            DecisionsResponseBody::SystemOne(body) => body
+                .usage
+                .as_ref()
+                .map(|usage| usage.extra.clone())
+                .unwrap_or_default(),
+            DecisionsResponseBody::OpenAi(_) => Map::new(),
+        }
+    }
+
+    fn api_base(output: &DecisionsReply) -> Option<String> {
+        reported_api_base(output.custom_llm_provider, &output.api_base, &output.model)
+    }
+
     /// Neither Decisions format answers with an id
     fn response_id(_output: &DecisionsReply) -> Option<String> {
         None
@@ -434,7 +480,11 @@ impl<H: Host, F: Format> Endpoint for DecisionsAttempt<'_, H, F> {
     }
 
     fn configured_timeout<G: Host>(gateway: &Gateway<G>, _: &str) -> Option<Duration> {
-        gateway.messages_settings.request_timeout()
+        gateway
+            .messages_settings
+            .request_timeout()
+            .or(gateway.router.settings().timeout)
+            .or(Some(DEFAULT_REQUEST_TIMEOUT))
     }
 
     fn render(output: DecisionsReply, reported: ReportedModel<'_>) -> Result<Response, Error> {
@@ -487,6 +537,33 @@ mod tests {
     use super::*;
 
     type Parse = fn(Value) -> Result<DecisionsBody, serde_json::Error>;
+
+    #[rstest]
+    #[case::vertex_names_the_origin(
+        "vertex_ai",
+        "https://aiplatform.eu.rep.googleapis.com/v1/projects/p/locations/eu",
+        Some("https://aiplatform.eu.rep.googleapis.com")
+    )]
+    #[case::gemini_names_its_chat_url(
+        "gemini",
+        "https://generativelanguage.googleapis.com",
+        Some("https://generativelanguage.googleapis.com/v1beta/models/some-model:generateContent")
+    )]
+    #[case::openai("openai", "https://api.openai.com", Some("https://api.openai.com"))]
+    #[case::ollama("ollama", "http://localhost:11434", Some("http://localhost:11434"))]
+    #[case::hosted_vllm("hosted_vllm", "http://env.test/base", Some("http://env.test/base"))]
+    #[case::openrouter("openrouter", "https://openrouter.ai/api", None)]
+    #[case::typesafe("typesafe", "https://api.typesafe.ai", None)]
+    fn a_deployment_with_no_base_is_told_what_get_api_base_knows(
+        #[case] provider: &str,
+        #[case] api_base: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        assert_eq!(
+            reported_api_base(provider, api_base, "some-model").as_deref(),
+            expected
+        );
+    }
 
     #[rstest]
     #[case::openai(

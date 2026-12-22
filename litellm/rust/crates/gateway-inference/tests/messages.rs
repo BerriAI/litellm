@@ -1116,6 +1116,60 @@ async fn the_body_is_read_as_json_whatever_the_content_type(
     assert_eq!(response.status(), 200);
 }
 
+#[rstest]
+#[case::complete(false)]
+#[case::stream(true)]
+#[tokio::test]
+async fn the_tokens_of_a_deployment_only_the_catalog_limits_are_counted(#[case] streaming: bool) {
+    let upstream = MockServer::start().await;
+    let answer = if streaming {
+        ResponseTemplate::new(200).set_body_raw(
+            concat!(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_test\",",
+                "\"type\":\"message\",\"role\":\"assistant\",\"model\":\"test-model\",\"content\":[],",
+                "\"stop_reason\":null,\"usage\":{\"input_tokens\":4,\"output_tokens\":0}}}\n\n",
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,",
+                "\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,",
+                "\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},",
+                "\"usage\":{\"output_tokens\":1}}\n\n",
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            ),
+            "text/event-stream",
+        )
+    } else {
+        ResponseTemplate::new(200).set_body_json(json!({"id": "msg_test", "type": "message",
+            "role": "assistant", "model": "test-model", "content": [], "stop_reason": "end_turn",
+            "usage": {"input_tokens": 4, "output_tokens": 1}}))
+    };
+    Mock::given(method("POST"))
+        .respond_with(answer)
+        .mount(&upstream)
+        .await;
+    let (app, gateway) =
+        support::app_and_gateway("anthropic/test-model", &upstream.uri(), json!({}));
+    gateway.install(support::cost_map(json!({"test-model": {
+        "litellm_provider": "anthropic", "mode": "chat", "tpm": 1000, "rpm": 10,
+    }})));
+    let call = |stream: bool| {
+        support::post(
+            app.clone(),
+            "/v1/messages",
+            json!({"model": "public/model", "max_tokens": 16, "stream": stream,
+                "messages": [{"role": "user", "content": "hi"}]}),
+        )
+    };
+
+    let first = call(streaming).await;
+    axum::body::to_bytes(first.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let second = call(true).await;
+
+    assert_eq!(second.headers()["x-ratelimit-remaining-tokens"], "995");
+}
+
 /// The custom headers a served `/v1/messages` response carries: the deployment's model, the
 /// provider's headers, and for a stream, whose response Python builds from the stream's hidden
 /// params, the api base.

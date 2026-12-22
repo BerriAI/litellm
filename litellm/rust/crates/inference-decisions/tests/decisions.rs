@@ -339,6 +339,26 @@ async fn a_provider_not_ported_is_declined(mut call: DecisionsRequest, #[case] m
 
 #[rstest]
 #[tokio::test]
+async fn the_reply_names_the_base_the_call_was_sent_to(mut call: DecisionsRequest) {
+    let server = upstream(systemone_answers(
+        json!({"urgent": {"type": "noul", "noul": 0.9}}),
+    ))
+    .await;
+    call.api_base = None;
+
+    let reply = route(RecordingSecrets::new([(
+        "HOSTED_VLLM_API_BASE",
+        server.uri().as_str(),
+    )]))
+    .execute(call, &(), None)
+    .await
+    .unwrap();
+
+    assert_eq!(reply.api_base, server.uri());
+}
+
+#[rstest]
+#[tokio::test]
 async fn the_key_comes_from_the_environment_and_is_required(mut call: DecisionsRequest) {
     call.model = "eu_jev/judge-1".to_owned();
     call.api_key = None;
@@ -434,24 +454,33 @@ async fn a_remote_image_is_sent_inline_to_a_provider_that_needs_it(mut call: Dec
 }
 
 #[rstest]
+#[case::not_served("", "Status code: 404, ")]
+#[case::rejected(
+    "user:pass@",
+    "The proxy could not resolve this host or its URL policy rejected it; an admin can check the proxy log and `user_url_allowed_hosts` in litellm_settings. "
+)]
 #[tokio::test]
-async fn an_image_that_cannot_be_fetched_is_refused_without_its_query(mut call: DecisionsRequest) {
+async fn an_image_that_cannot_be_fetched_is_refused_without_its_query(
+    mut call: DecisionsRequest,
+    #[case] userinfo: &str,
+    #[case] why: &str,
+) {
     let server = upstream(ResponseTemplate::new(404)).await;
+    let host = server.address();
     call.api_base = Some(server.uri());
     call.body = systemone(json!({
         "model": "judge",
         "state": "s",
-        "images": [format!("{}/cat.png?signature=abc", server.uri())],
+        "images": [format!("http://{userinfo}{host}/cat.png?signature=abc")],
         "questions": {"urgent": {"type": "noul", "instructions": "Is it urgent?"}},
     }));
 
     let error = decide(call).await.unwrap_err();
 
-    let DecisionsRefusal::ImageFetch { location, cause } = refusal(error) else {
-        panic!("expected an image fetch refusal");
-    };
-    assert_eq!(location, "127.0.0.1/cat.png");
-    assert!(cause.is_some());
+    assert_eq!(
+        refusal(error).to_string(),
+        format!("Error: Unable to fetch image from URL. {why}url=http://{host}/cat.png")
+    );
 }
 
 #[rstest]

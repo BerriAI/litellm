@@ -49,7 +49,7 @@ pub(super) fn is_rate_limit(error_str: &str, status: Option<u16>) -> bool {
 }
 
 /// `ExceptionCheckers.is_error_str_context_window_exceeded`.
-pub(super) fn is_context_window_exceeded(error_str: &str) -> bool {
+pub fn is_context_window_exceeded(error_str: &str) -> bool {
     let lower = error_str.to_lowercase();
     if lower.contains("string_above_max_length") {
         return false;
@@ -62,6 +62,7 @@ pub(super) fn is_context_window_exceeded(error_str: &str) -> bool {
         &[
             "exceed context limit",
             "this model's maximum context length is",
+            "requested token count exceeds the model's maximum context length",
             "string too long. expected a string with maximum length",
             "model's maximum context limit",
             "is longer than the model's context length",
@@ -69,13 +70,16 @@ pub(super) fn is_context_window_exceeded(error_str: &str) -> bool {
             "`inputs` tokens + `max_new_tokens` must be",
             "exceeds the available context size",
             "exceeds the maximum number of tokens allowed",
+            "\"code\": \"context_length_exceeded\"",
+            "prompt is too long",
         ],
     ) || (lower.contains("current length is") && lower.contains("while limit is"))
         || (lower.contains("maximum input length is") && lower.contains("tokens"))
+        || (lower.contains("input too long:") && lower.contains("input tokens, limit is"))
 }
 
 /// The integer `error.code` of a JSON error body, read the way Python's `int()` would.
-pub(super) fn body_error_code(error_str: &str) -> Option<i64> {
+pub fn body_error_code(error_str: &str) -> Option<i64> {
     let body: Value = serde_json::from_str(error_str).ok()?;
     let Some(Value::Object(error)) = body.as_object()?.get("error") else {
         return None;
@@ -153,6 +157,14 @@ mod tests {
         "invalid 'user': string too long. expected a string with maximum length",
         false
     )]
+    #[case::requested_tokens(
+        "Requested token count exceeds the model's maximum context length",
+        true
+    )]
+    #[case::the_openai_code(r#"{"error": {"code": "context_length_exceeded"}}"#, true)]
+    #[case::a_long_prompt("prompt is too long: 9 tokens > 8 maximum", true)]
+    #[case::input_too_long("Input too long: 9 input tokens, limit is 8", true)]
+    #[case::input_too_long_with_no_limit("Input too long: 9", false)]
     #[case::unrelated("rejected", false)]
     fn context_window_detection(#[case] text: &str, #[case] expected: bool) {
         assert_eq!(is_context_window_exceeded(text), expected);
