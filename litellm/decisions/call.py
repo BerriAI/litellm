@@ -2,7 +2,8 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from functools import partial
+from functools import cache, partial
+from itertools import chain
 from types import MappingProxyType
 from typing import Annotated, Final, Literal, TypeAlias
 
@@ -24,6 +25,7 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
 )
 from litellm.litellm_core_utils.routing_common_utils import provider_for_generic_call
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.base_llm.decisions.message_assets import fits_an_asset
 from litellm.llms.base_llm.decisions.transformation import (
     BaseDecisionsConfig,
     DecisionsResponseValidationError,
@@ -39,6 +41,7 @@ from litellm.llms.base_llm.decisions.transformation import (
     with_images_where,
     with_inlined_images,
     with_readable_raw_prompt_cache_breakpoints,
+    with_request_images_where,
     without_json_input,
     without_prompt_cache_breakpoints,
     without_raw_prompt_cache_breakpoints,
@@ -296,6 +299,18 @@ class OpenAIDecisionRequestFields:
 RequestFields: TypeAlias = SystemOneRequestFields | OpenAIDecisionRequestFields
 
 
+def _dropped_request_image_positions(fields: RequestFields, drops_params: bool) -> frozenset[int]:
+    match fields:
+        case SystemOneRequestFields() if drops_params:
+            return frozenset(
+                position
+                for position, image in enumerate(_image_entries(fields.images), start=1)
+                if _valid_image(image) is None
+            )
+        case _:
+            return frozenset()
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class DecisionsCall:
     model: str
@@ -352,6 +367,24 @@ def validate_router_connection(model: str, provider: str | None, request: Mappin
         provider_config.validate_client_connection(api_base, api_key if isinstance(api_key, str) else None)
     except ValueError as error:
         raise litellm.BadRequestError(message=str(error), model=model, llm_provider=provider) from error
+
+
+@cache
+def _provider_request_fields() -> tuple[str, ...]:
+    return tuple(
+        sorted(
+            frozenset(
+                chain.from_iterable(
+                    get_decisions_provider_config("", provider).provider_request_fields
+                    for provider in supported_decisions_providers()
+                )
+            )
+        )
+    )
+
+
+def _sent_provider_fields(kwargs: Mapping[str, object], names: Sequence[str]) -> Mapping[str, object]:
+    return MappingProxyType({name: kwargs[name] for name in names if kwargs.get(name) is not None})
 
 
 class _UserConfigDeployment(BaseModel):
@@ -412,15 +445,28 @@ def _validate_deployment_connection(litellm_params: Mapping[str, object]) -> Non
 
 
 def _ir_request(
-    request: DecisionsRequestFormat, safety_identifier: str | None, drop_params: bool
+    request: DecisionsRequestFormat,
+    safety_identifier: str | None,
+    drop_params: bool,
+    dropped_image_positions: frozenset[int],
+    provider_fields: Mapping[str, object],
 ) -> DecisionsIRRequest:
     match request:
         case DecisionsRequestBody():
             return replace(
-                systemone_request_to_ir(request), safety_identifier=safety_identifier, drop_params=drop_params
+                systemone_request_to_ir(request),
+                safety_identifier=safety_identifier,
+                drop_params=drop_params,
+                dropped_image_positions=dropped_image_positions,
+                provider_fields=provider_fields,
             )
         case OpenAIDecisionRequestBody():
-            return replace(openai_request_to_ir(request), drop_params=drop_params)
+            return replace(
+                openai_request_to_ir(request),
+                drop_params=drop_params,
+                dropped_image_positions=dropped_image_positions,
+                provider_fields=provider_fields,
+            )
         case _:
             assert_never(request)
 
@@ -706,7 +752,7 @@ def _without_malformed_images(
     malformed: Final = sum(1 for image in input_images(ir_request.input) if not _is_well_formed_image(image))
     if not malformed:
         return ir_request
-    well_formed: Final = replace(ir_request, input=with_images_where(ir_request.input, _is_well_formed_image))
+    well_formed: Final = with_request_images_where(ir_request, _is_well_formed_image)
     if not drops_params or _leaves_no_input(well_formed.input):
         return _MalformedImages(count=malformed)
     return well_formed
@@ -802,10 +848,14 @@ def _jsonable_fallback(value: object) -> object:
     return dict(_LOGGED_FIELDS_ADAPTER.validate_python(value)) if isinstance(value, Mapping) else str(value)
 
 
-def _logged_request_message(caller_request: object) -> ChatCompletionUserMessage:
-    caller_fields: Final = _LOGGED_FIELDS_ADAPTER.validate_python(
-        to_jsonable_python(caller_request, fallback=_jsonable_fallback, bytes_mode="base64")
+def _jsonable_fields(fields: object) -> Mapping[str, object]:
+    return _LOGGED_FIELDS_ADAPTER.validate_python(
+        to_jsonable_python(fields, fallback=_jsonable_fallback, bytes_mode="base64")
     )
+
+
+def _logged_request_message(caller_request: object, provider_fields: Mapping[str, object]) -> ChatCompletionUserMessage:
+    caller_fields: Final = {**_jsonable_fields(caller_request), **_jsonable_fields(dict(provider_fields))}
     sent_fields: Final = json.dumps(
         dict((name, value) for name, value in caller_fields.items() if value not in (None, [], {}))
     )
@@ -816,7 +866,9 @@ def log_caller_request(kwargs: Mapping[str, object], caller_request: object) -> 
     """Record every request field the caller sent as the logged `messages`, before any validation."""
     logging_obj: Final = kwargs.get("litellm_logging_obj")
     if isinstance(logging_obj, LiteLLMLoggingObj):
-        logging_obj.update_messages([_logged_request_message(caller_request)])
+        logging_obj.update_messages(
+            [_logged_request_message(caller_request, _sent_provider_fields(kwargs, _provider_request_fields()))]
+        )
 
 
 def _config_for_shape(provider_config: BaseDecisionsConfig, fields: RequestFields) -> BaseDecisionsConfig:
@@ -867,9 +919,12 @@ def prepare_call(
         headers: Final = decisions_outbound_headers(extra_headers, provider, kwargs)
         support: Final = _resolved_support(provider_config, canonical_model, provider, headers, kwargs, fields)
         request_safety_identifier: Final = _request_safety_identifier(safety_identifier, provider_config, kwargs)
-        request: Final = _fields_without_unsupported_breakpoints(
+        sent_fields: Final = _fields_without_unsupported_breakpoints(
             _fields_without_unsupported_media(fields, support, kwargs), provider_config
-        ).validate(safety_identifier=request_safety_identifier, drops_params=_drops_params(kwargs))
+        )
+        request: Final = sent_fields.validate(
+            safety_identifier=request_safety_identifier, drops_params=_drops_params(kwargs)
+        )
     except ValidationError as error:
         raise litellm.BadRequestError(
             message=f"Invalid Decisions request: {error}",
@@ -900,7 +955,14 @@ def prepare_call(
 
     caller_ir_request: Final = _without_malformed_images(
         _without_unsupported_breakpoints(
-            _ir_request(request, request_safety_identifier, _caller_drops_params(kwargs)), provider_config
+            _ir_request(
+                request,
+                request_safety_identifier,
+                _caller_drops_params(kwargs),
+                _dropped_request_image_positions(sent_fields, _drops_params(kwargs)),
+                _sent_provider_fields(kwargs, provider_config.provider_request_fields),
+            ),
+            provider_config,
         ),
         _drops_params(kwargs),
     )
@@ -1066,9 +1128,9 @@ def _checked_image_types(call: DecisionsCall) -> DecisionsCall:
     )
     if not unsupported:
         return call
-    supported: Final = with_images_where(call.ir_request.input, partial(_has_media_type_in, media_types))
-    if _drops_params(call.litellm_params) and not _leaves_no_input(supported):
-        return replace(call, ir_request=replace(call.ir_request, input=supported))
+    supported: Final = with_request_images_where(call.ir_request, partial(_has_media_type_in, media_types))
+    if _drops_params(call.litellm_params) and not _leaves_no_input(supported.input):
+        return replace(call, ir_request=supported)
     raise litellm.BadRequestError(
         message=(
             f"{call.custom_llm_provider} takes only {', '.join(sorted(media_types))} images, "
@@ -1079,9 +1141,28 @@ def _checked_image_types(call: DecisionsCall) -> DecisionsCall:
     )
 
 
+def _checked_image_encoding(call: DecisionsCall) -> DecisionsCall:
+    if not call.provider_config.sends_images_as_assets:
+        return call
+    unfit: Final = sum(1 for image in input_images(call.ir_request.input) if not fits_an_asset(image))
+    if not unfit:
+        return call
+    fitting: Final = with_request_images_where(call.ir_request, fits_an_asset)
+    if _drops_params(call.litellm_params) and not _leaves_no_input(fitting.input):
+        return replace(call, ir_request=fitting)
+    raise litellm.BadRequestError(
+        message=(
+            f"{call.custom_llm_provider} takes image base64 only in the base64 alphabet, and {unfit} image(s) "
+            "have other characters, such as a line break"
+        ),
+        model=call.requested_model,
+        llm_provider=call.custom_llm_provider,
+    )
+
+
 def _checked_image_count(call: DecisionsCall) -> DecisionsCall:
     max_images: Final = call.provider_config.max_images
-    image_count: Final = len(input_images(call.ir_request.input))
+    image_count: Final = len(input_images(call.ir_request.input)) + len(call.ir_request.assets)
     if max_images is None or image_count <= max_images:
         return call
     raise litellm.BadRequestError(
@@ -1091,11 +1172,22 @@ def _checked_image_count(call: DecisionsCall) -> DecisionsCall:
     )
 
 
+def _decoded_base64_bytes(data: str) -> int:
+    return len(data.rstrip("=")) * 3 // 4
+
+
 def _decoded_image_bytes(image: DecisionsImage) -> int:
     if isinstance(image, DecisionsBase64Image):
-        return len(image.base64.rstrip("=")) * 3 // 4
+        return _decoded_base64_bytes(image.base64)
     marker_at: Final = image.lower().find(_BASE64_MARKER)
-    return 0 if marker_at < 0 else len(image[marker_at + len(_BASE64_MARKER) :].rstrip("=")) * 3 // 4
+    return 0 if marker_at < 0 else _decoded_base64_bytes(image[marker_at + len(_BASE64_MARKER) :])
+
+
+def _image_sizes(request: DecisionsIRRequest) -> tuple[int, ...]:
+    return (
+        *(_decoded_image_bytes(image) for image in input_images(request.input)),
+        *(_decoded_base64_bytes(asset.data_base64) for asset in request.assets.values()),
+    )
 
 
 def _byte_limit(limit: int) -> str:
@@ -1103,7 +1195,7 @@ def _byte_limit(limit: int) -> str:
 
 
 def _image_size_error(call: DecisionsCall) -> str | None:
-    sizes: Final = tuple(_decoded_image_bytes(image) for image in input_images(call.ir_request.input))
+    sizes: Final = _image_sizes(call.ir_request)
     largest: Final = max(sizes, default=0)
     per_image: Final = call.provider_config.max_image_bytes
     total: Final = call.provider_config.max_total_image_bytes
@@ -1208,7 +1300,7 @@ def _map_upstream_exception(error: Exception, call: DecisionsCall) -> Exception:
 
 
 async def asend(call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionResponse:
-    supported: Final = _checked_image_count(_checked_image_types(call))
+    supported: Final = _checked_image_count(_checked_image_encoding(_checked_image_types(call)))
     inlined: Final = _checked_image_sizes(_checked_image_types(await _async_with_remote_images_inlined(supported)))
     body: Final = _request_body(inlined)
     try:
@@ -1232,7 +1324,7 @@ async def asend(call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionRespon
 
 
 def send(call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionResponse:
-    supported: Final = _checked_image_count(_checked_image_types(call))
+    supported: Final = _checked_image_count(_checked_image_encoding(_checked_image_types(call)))
     inlined: Final = _checked_image_sizes(_checked_image_types(_with_remote_images_inlined(supported)))
     body: Final = _request_body(inlined)
     try:

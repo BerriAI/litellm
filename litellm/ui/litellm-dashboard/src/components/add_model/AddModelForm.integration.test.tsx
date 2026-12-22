@@ -123,6 +123,15 @@ vi.mock("@/app/(dashboard)/hooks/providers/useProviderFields", () => ({
         ],
       },
       {
+        provider: "Anthropic",
+        provider_display_name: "Anthropic",
+        litellm_provider: "anthropic",
+        credential_fields: [
+          { key: "api_base", label: "Upstream API Base", field_type: "text" },
+          { key: "api_key", label: "API Key", field_type: "password" },
+        ],
+      },
+      {
         provider: "OpenAI",
         provider_display_name: "OpenAI",
         litellm_provider: "openai",
@@ -816,6 +825,34 @@ describe("AddModelForm", () => {
       expect(vi.mocked(modelCreateCall).mock.calls[0][1].litellm_params).toMatchObject({
         api_key: "delegated-token",
       });
+    });
+
+    it("saves Claude subscription OAuth on an Anthropic credential and attaches only its name", async () => {
+      const user = userEvent.setup();
+      vi.mocked(credentialCreateCall).mockClear();
+      const props = await renderAsAdmin(Providers.Anthropic);
+      await chooseSelectOption(user, screen.getByRole("combobox", { name: "Auth Type:" }), "Claude subscription OAuth");
+      await user.click(screen.getByRole("button", { name: "Create credential" }));
+      const dialog = within(await screen.findByRole("dialog"));
+      expect(dialog.getByPlaceholderText("Select a provider")).toHaveValue(Providers.Anthropic);
+      fireEvent.change(dialog.getByLabelText("Credential Name:"), { target: { value: "personal-claude" } });
+      fireEvent.change(dialog.getByLabelText(/Subscription OAuth token/), {
+        target: { value: "os.environ/CLAUDE_SUBSCRIPTION_TOKEN" },
+      });
+      await user.click(dialog.getByRole("button", { name: "Add Credential" }));
+      await waitFor(() =>
+        expect(credentialCreateCall).toHaveBeenCalledWith("test-access-token", {
+          credential_name: "personal-claude",
+          credential_values: {
+            anthropic_auth_type: "claude_subscription",
+            api_key: "os.environ/CLAUDE_SUBSCRIPTION_TOKEN",
+          },
+          credential_info: { custom_llm_provider: Providers.Anthropic },
+        }),
+      );
+      expect(props.form.getValues("litellm_credential_name")).toBe("personal-claude");
+      expect(props.mountedValues()).not.toHaveProperty("anthropic_auth_type");
+      expect(props.mountedValues()).not.toHaveProperty("api_key");
     });
 
     it("creates a per-user GitHub credential and attaches it without sending its auth type inline", async () => {

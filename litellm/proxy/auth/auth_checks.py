@@ -49,6 +49,7 @@ from litellm.cost.shared.pricing_bridge import rate_card
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+from litellm.litellm_core_utils.prompt_templates.file_id_utils import configuration_update_tool_definitions
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.tool_fields import DropPolicy
 from litellm.llms.base_llm.managed_resources.utils import (
@@ -8848,7 +8849,12 @@ def _tools(tools: object) -> tuple[object, ...]:
 
 
 def _request_tools(request_body: Mapping[str, object]) -> tuple[object, ...]:
-    return (*_tools(request_body.get("tools")), *additional_tools_in_input(request_body.get("input")))
+    request_input: Final = request_body.get("input")
+    return (
+        *_tools(request_body.get("tools")),
+        *additional_tools_in_input(request_input),
+        *configuration_update_tool_definitions(request_input),
+    )
 
 
 def _tool_vector_store_ids(tool: object) -> tuple[str, ...]:
@@ -9223,7 +9229,17 @@ def _proxy_auth_settings(proxy: _ProxyAuthSettings) -> Mapping[str, object]:
     return proxy.general_settings
 
 
+def names_vector_stores(request_body: Mapping[str, object]) -> bool:
+    return request_body.get("vector_store_ids") is not None or any(
+        "vector_store_ids" in (as_str_mapping(tool) or {}) for tool in _request_tools(request_body)
+    )
+
+
 async def vector_store_access_check_for_caller(store_ids: tuple[str, ...], caller: UserAPIKeyAuth) -> None:
+    await vector_store_access_check_for_request({"vector_store_ids": list(store_ids)}, caller)
+
+
+async def vector_store_access_check_for_request(request_body: Mapping[str, object], caller: UserAPIKeyAuth) -> None:
     from litellm.proxy import proxy_server
     from litellm.proxy._types import UI_TEAM_ID
     from litellm.proxy.auth.user_api_key_auth import team_object_from_token
@@ -9271,7 +9287,7 @@ async def vector_store_access_check_for_caller(store_ids: tuple[str, ...], calle
         else None
     )
     await vector_store_access_check(
-        request_body={"vector_store_ids": list(store_ids)},
+        request_body=request_body,
         team_object=team,
         valid_token=caller,
         user_object=user,

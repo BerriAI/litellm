@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { FormProvider, useForm } from "react-hook-form";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { toast } from "@/lib/toast";
 import { renderWithProviders } from "../../tests/test-utils";
 import { alertingSettingsCall, getCallbackConfigsCall, getCallbacksCall, setCallbacksCall } from "./networking";
 import Settings, { backendCallbackLogoSrc, CallbackSelector } from "./settings";
@@ -91,7 +92,7 @@ describe("Settings", () => {
     expect(await screen.findByRole("tab", { name: "Alerting Types" })).toHaveAttribute("aria-selected", "true");
   });
 
-  it("saves a cleared Slack webhook alongside the inherited default and selected alerts", async () => {
+  it("saves a cleared Slack webhook alongside the inherited default without resending unchanged alerts", async () => {
     const fallback = "https://example.invalid/default";
     const custom = "https://example.invalid/exceptions";
     mockGetCallbacksCall.mockResolvedValue({
@@ -119,10 +120,96 @@ describe("Settings", () => {
             llm_exceptions: "",
             llm_too_slow: fallback,
           }),
-          alert_types: ["llm_exceptions"],
         },
       }),
     );
+  });
+
+  const openAlertingTypes = async (activeAlerts: string[]) => {
+    mockGetCallbacksCall.mockResolvedValue({
+      callbacks: [],
+      available_callbacks: {},
+      alerts: [{ name: "slack", variables: {}, active_alerts: activeAlerts }],
+    });
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+    const save = screen.getByRole("button", { name: "Save Changes", exact: true });
+    await waitFor(() => expect(save).toBeEnabled());
+    const row = await screen.findByRole("row", { name: /LLM Exceptions/i });
+    return { save, toggle: within(row).getByRole("switch") };
+  };
+  const sentSettings = () => vi.mocked(setCallbacksCall).mock.calls.map(([, payload]) => payload.general_settings);
+
+  it("shows the success message after a save succeeds", async () => {
+    const success = vi.spyOn(toast, "success");
+    const { save } = await openAlertingTypes(["llm_exceptions"]);
+
+    fireEvent.click(save);
+
+    await waitFor(() => expect(success).toHaveBeenCalledWith("Alerts updated successfully"));
+  });
+
+  it("shows only the error when a save fails, and sends the change again on retry", async () => {
+    const success = vi.spyOn(toast, "success");
+    const failed = vi.spyOn(toast, "fromError");
+    const failure = new Error("database unavailable");
+    vi.mocked(setCallbacksCall).mockRejectedValueOnce(failure);
+    const { save, toggle } = await openAlertingTypes(["llm_exceptions"]);
+
+    fireEvent.click(toggle);
+    fireEvent.click(save);
+    await waitFor(() => expect(failed).toHaveBeenCalledWith(failure));
+    await waitFor(() => expect(save).toBeEnabled());
+    expect(success).not.toHaveBeenCalled();
+
+    fireEvent.click(save);
+    await waitFor(() => expect(success).toHaveBeenCalledTimes(1));
+    expect(sentSettings().map((settings) => settings.alert_types)).toEqual([[], []]);
+  });
+
+  it("keeps Save disabled while the settings are loading", async () => {
+    mockGetCallbacksCall.mockReturnValue(new Promise(() => {}));
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+
+    expect(screen.getByRole("button", { name: "Save Changes", exact: true })).toBeDisabled();
+  });
+
+  it("keeps Save disabled while a save is running", async () => {
+    const pending = Promise.withResolvers<void>();
+    vi.mocked(setCallbacksCall).mockReturnValueOnce(pending.promise);
+    const { save } = await openAlertingTypes(["llm_exceptions"]);
+
+    fireEvent.click(save);
+    await waitFor(() => expect(save).toBeDisabled());
+    fireEvent.click(save);
+    await act(async () => pending.resolve());
+
+    await waitFor(() => expect(save).toBeEnabled());
+    expect(setCallbacksCall).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves alert_types out when the selection ends where it started", async () => {
+    const { save, toggle } = await openAlertingTypes(["llm_exceptions"]);
+
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    fireEvent.click(save);
+
+    await waitFor(() => expect(setCallbacksCall).toHaveBeenCalledTimes(1));
+    expect(sentSettings()[0]).not.toHaveProperty("alert_types");
+  });
+
+  it("sends a changed selection once, then leaves it out of the next save", async () => {
+    const { save, toggle } = await openAlertingTypes(["llm_exceptions"]);
+
+    fireEvent.click(toggle);
+    fireEvent.click(save);
+    await waitFor(() => expect(setCallbacksCall).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(save).toBeEnabled());
+    fireEvent.click(save);
+    await waitFor(() => expect(setCallbacksCall).toHaveBeenCalledTimes(2));
+
+    expect(sentSettings()[0]).toHaveProperty("alert_types", []);
+    expect(sentSettings()[1]).not.toHaveProperty("alert_types");
   });
 
   it("opens callback creation from inside the Logging Callbacks tab only", async () => {

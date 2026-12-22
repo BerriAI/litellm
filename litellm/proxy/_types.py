@@ -39,6 +39,7 @@ from typing_extensions import (
 
 from litellm._uuid import uuid
 from litellm.constants import DEFAULT_STAGGER_WINDOW_SECONDS, KEY_EXPIRY_ALERT_MAX_DAYS, MCP_STDIO_ALLOWED_COMMANDS
+from litellm.exceptions import CONTEXT_LENGTH_EXCEEDED_CODE
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     OTEL_DESTINATION_VALIDATORS,
     validate_arize_otlp_protocol_value,
@@ -46,7 +47,7 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     validate_langfuse_span_scope_value,
     validate_no_callback_env_reference,
 )
-from litellm.litellm_core_utils.routing_common_utils import carries_fallback_failure
+from litellm.litellm_core_utils.routing_common_utils import extract_fallback_failure_detail
 from litellm.models.budget import BudgetLimitList, BudgetLimits, BudgetRolloverCap
 from litellm.proxy.auth.access_group_rules import AccessGroupRule, _validate_rules
 from litellm.proxy.common_utils.budget_alerts import OrganizationBudgetMetadata
@@ -231,6 +232,7 @@ class LitellmTableNames(str, enum.Enum):
     UI_SETTINGS_TABLE_NAME = "LiteLLM_UISettings"
     AGENT_TABLE_NAME = "LiteLLM_AgentsTable"
     GUARDRAILS_TABLE_NAME = "LiteLLM_GuardrailsTable"
+    MCP_TOOLSET_TABLE_NAME = "LiteLLM_MCPToolsetTable"
 
 
 from litellm.types.integrations.slack_alerting import (
@@ -691,6 +693,7 @@ class LiteLLMRoutes(enum.Enum):
     team_service_account_key_routes = (
         KeyManagementRoutes.KEY_GENERATE.value,
         KeyManagementRoutes.KEY_UPDATE.value,
+        KeyManagementRoutes.KEY_DELETE.value,
     )
 
     management_routes = (
@@ -943,6 +946,8 @@ class LiteLLMRoutes(enum.Enum):
         # sharing or deleting needs the owner or a proxy admin.
         "/artifact/list",
         "/artifact/{artifact_id}",
+        "/artifact/{artifact_id}/comments",
+        "/artifact/{artifact_id}/comments/{comment_id}",
         "/lens",
         "/lens/{path:path}",
         "/telemetry/ui_events",
@@ -2272,6 +2277,8 @@ class AddTeamCallback(LiteLLMPydanticObjectBase):
             if key not in CALLBACK_VAR_NAMES:
                 raise ValueError(f"Invalid callback variable: {key}. Must be one of {set(CALLBACK_VAR_NAMES)}")
             if key in OTEL_DESTINATION_VARS and not isinstance(value, str):
+                raise ValueError(f"{key} must be a string, got {type(value).__name__}")
+            if key == "arize_project_name" and value is not None and not isinstance(value, str):
                 raise ValueError(f"{key} must be a string, got {type(value).__name__}")
             if value is None and not is_stored_entry:
                 continue
@@ -3929,6 +3936,7 @@ class TokenCountRequest(LiteLLMPydanticObjectBase):
     response_format: JsonValue = None
     web_search_options: JsonValue = None
     instructions: JsonValue = None
+    extra_body: JsonValue = None
     system_instruction: JsonValue = Field(
         default=None,
         validation_alias=AliasChoices("systemInstruction", "system_instruction"),
@@ -4304,16 +4312,29 @@ class ManagementEndpointLoggingPayload(LiteLLMPydanticObjectBase):
     end_time: datetime | None = None
 
 
+# Litellm router.py returns "No healthy deployment available" when there are no deployments available
+# Should map to 429 errors https://github.com/BerriAI/litellm/issues/2487
+_NO_DEPLOYMENT_MESSAGES: Final = ("No healthy deployment available", "No deployments available")
+_RATE_LIMIT_ERROR_PREFIX: Final = "litellm.RateLimitError: "
+
+
+def _is_router_no_deployment_error(detail: str) -> bool:
+    return detail.removeprefix(_RATE_LIMIT_ERROR_PREFIX).startswith(_NO_DEPLOYMENT_MESSAGES)
+
+
 def proxy_exception_status_code(message: str, code: str) -> str:
-    if carries_fallback_failure(message):
-        return code
-    # Litellm router.py returns "No healthy deployment available" when there are no deployments available
-    # Should map to 429 errors https://github.com/BerriAI/litellm/issues/2487
-    if "No healthy deployment available" in message or "No deployments available" in message:
+    fallback_failure: Final = extract_fallback_failure_detail(message)
+    if fallback_failure is not None:
+        return "429" if _is_router_no_deployment_error(fallback_failure) else code
+    if any(no_deployment in message for no_deployment in _NO_DEPLOYMENT_MESSAGES):
         return "429"
     if RouterErrors.no_deployments_with_tag_routing.value in message:
         return "401"
     return code
+
+
+def openai_error_body_code(carried_code: object, status_code: str) -> str:
+    return CONTEXT_LENGTH_EXCEEDED_CODE if carried_code == CONTEXT_LENGTH_EXCEEDED_CODE else status_code
 
 
 class ProxyException(Exception):
@@ -4353,7 +4374,7 @@ class ProxyException(Exception):
             "message": self.message,
             "type": self.type,
             "param": self.param,
-            "code": self.code,
+            "code": openai_error_body_code(self.openai_code, self.code),
         }
         if self.provider_specific_fields:
             error_dict["provider_specific_fields"] = self.provider_specific_fields
@@ -5749,6 +5770,12 @@ class DefaultInternalUserParams(LiteLLMPydanticObjectBase):
     max_parallel_requests: int | None = Field(
         default=None, ge=0, le=2_147_483_647, description="Default maximum parallel requests for new users"
     )
+    tpm_limit: int | None = Field(
+        default=None, ge=0, le=2**53 - 1, description="Default tokens per minute limit for new users"
+    )
+    rpm_limit: int | None = Field(
+        default=None, ge=0, le=2**53 - 1, description="Default requests per minute limit for new users"
+    )
     models: list[str] | None = Field(default=None, description="Default list of models that new users can access")
 
     teams: list[str] | list[NewUserRequestTeam] | None = Field(
@@ -5761,7 +5788,7 @@ class StoredDefaultInternalUserParams(DefaultInternalUserParams):
     __doc__ = DefaultInternalUserParams.__doc__
     model_config = ConfigDict(frozen=True)
 
-    _read_parallel_limit = field_validator("max_parallel_requests", mode="wrap")(_none_when_invalid)
+    _read_limits = field_validator("max_parallel_requests", "tpm_limit", "rpm_limit", mode="wrap")(_none_when_invalid)
 
 
 class BaseDailySpendTransaction(TypedDict):

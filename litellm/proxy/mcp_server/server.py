@@ -1335,9 +1335,12 @@ if MCP_AVAILABLE:
             # return_exceptions=True: a per-server probe failure (incl. CancelledError
             # bubbled from anyio task group teardown on connection refused) must not
             # cancel sibling probes or 500 the gateway initialize request.
+            caller: Final = operations.prepare_context(*get_auth_context()) if is_initialize else None
             await asyncio.gather(
                 *[
-                    operations.global_mcp_server_manager.ensure_upstream_initialize_instructions_cached(s)
+                    operations.global_mcp_server_manager.ensure_upstream_initialize_instructions_cached(
+                        s, caller=caller, scope_servers=allowed
+                    )
                     for s in allowed
                     if s is not None and not s.uses_auth_profile
                 ],
