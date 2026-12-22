@@ -10,6 +10,8 @@ use axum::{
     http::{HeaderMap, header::USER_AGENT, request::Parts},
     response::Response,
 };
+use futures_util::future::BoxFuture;
+use litellm_call_scope::spawn_in_call;
 use litellm_core_utils::get_llm_provider_logic::LlmProviders;
 use litellm_gateway_auth::Authenticated;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
@@ -101,6 +103,19 @@ pub(crate) trait Endpoint: RouteAttempt {
 
     /// The output that served the call as the response the client reads.
     fn render(output: Self::Output, reported: ReportedModel<'_>) -> Result<Response, Error>;
+}
+
+/// Runs `answer`, a call answered whole, to its end even when its client leaves first, as the proxy
+/// does, so what the provider bills for it is still logged and charged.
+pub(crate) async fn to_its_end(
+    errors: ErrorFormat,
+    answer: BoxFuture<'static, Response>,
+) -> Response {
+    match spawn_in_call(answer).await {
+        Ok(response) => response,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(_) => Ended::from(Error::Internal).response(errors, None),
+    }
 }
 
 /// Serves `body` as one call of the route `build` makes of it. A body that could not be read is
@@ -284,9 +299,30 @@ fn rate_limited_provider(
 
 #[cfg(test)]
 mod tests {
+    use axum::{http::StatusCode, response::IntoResponse};
+    use futures_util::FutureExt;
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case::messages(ErrorFormat::Anthropic)]
+    #[case::ocr(ErrorFormat::OpenAi)]
+    fn a_call_cancelled_by_a_shutdown_ends_on_an_error_instead_of_a_panic(
+        #[case] errors: ErrorFormat,
+    ) {
+        let stopped = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let handle = stopped.handle().clone();
+        drop(stopped);
+        let _stopped = handle.enter();
+
+        let answer = async { StatusCode::OK.into_response() }.boxed();
+        let response = to_its_end(errors, answer).now_or_never().unwrap();
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
 
     #[rstest]
     #[case::a_provider_prefix("anthropic/claude-sonnet-4-5", Some("anthropic"))]

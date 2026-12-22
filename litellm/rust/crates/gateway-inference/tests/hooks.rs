@@ -338,6 +338,38 @@ async fn a_stream_the_client_drops_before_its_first_event_tells_neither_log() {
     );
 }
 
+#[rstest]
+#[tokio::test]
+async fn a_complete_call_the_client_leaves_before_its_answer_is_logged_with_what_it_used() {
+    let upstream = upstream_returning(message().set_delay(Duration::from_millis(300))).await;
+    let recording = Recording::silent();
+
+    tokio::select! {
+        response = send_message(app(&upstream, &recording), false) => {
+            panic!("answered before the client left: {response:?}")
+        }
+        () = async {
+            while upstream.received_requests().await.unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        } => {}
+    }
+
+    let seen = recording.seen(4).await;
+    assert_eq!(
+        (hooks(&seen), seen.last().map(|(_, read)| read.clone())),
+        (
+            vec![
+                Hook::PreCall,
+                Hook::PostCallSuccess,
+                Hook::ResponseHeaders,
+                Hook::AttemptEnded
+            ],
+            Some(ended("success", 108, 14, 100))
+        )
+    );
+}
+
 #[tokio::test]
 async fn what_the_hooks_change_reaches_the_provider_and_the_client() {
     let upstream = MockServer::start().await;
