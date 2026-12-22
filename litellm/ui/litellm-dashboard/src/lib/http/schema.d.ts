@@ -38915,6 +38915,8 @@ export interface components {
             bind_password?: string | null;
             /** Ca Cert Path */
             ca_cert_path?: string | null;
+            /** Disabled User Filter */
+            disabled_user_filter?: string | null;
             /**
              * Dry Run
              * @default false

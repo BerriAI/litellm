@@ -1,10 +1,10 @@
 import importlib
 import ssl
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from threading import Event
 from types import MappingProxyType
-from typing import Final, Protocol, TypeAlias, runtime_checkable
+from typing import Final, Protocol, TypeAlias, TypeVar, runtime_checkable
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, StrictStr, TypeAdapter
@@ -14,6 +14,7 @@ from litellm.types.proxy.ldap_sync import LDAPSyncSettings
 
 _ITEMS: Final = TypeAdapter(Iterable[object])
 _STRINGS: Final = TypeAdapter(tuple[StrictStr, ...])
+_ReadT = TypeVar("_ReadT")
 _GROUP_CLASSES: Final = frozenset({"group", "groupofnames", "groupofuniquenames", "posixgroup"})
 _PERSON_CLASSES: Final = frozenset({"person", "organizationalperson", "inetorgperson", "user", "posixaccount"})
 
@@ -249,9 +250,74 @@ def _read_group(
     return DirectoryGroup(team_id, name, tuple(identity for identity in identities if isinstance(identity, str)))
 
 
-def read_directory(
-    settings: LDAPSyncSettings, connection: LDAPConnection | None = None, stop: Event | None = None
-) -> DirectoryResult:
+def _read_groups(client: LDAPConnection, settings: LDAPSyncSettings, cancellation: Event) -> DirectoryResult:
+    raw: Final = client.extend.standard.paged_search(
+        search_base=settings.group_search_base,
+        search_filter=settings.group_filter,
+        search_scope="SUBTREE",
+        attributes=(settings.group_id_attribute, settings.group_name_attribute, settings.member_attribute),
+        paged_size=500,
+        time_limit=settings.timeout_seconds,
+        generator=True,
+    )
+    items: Final = tuple(_checked_items(raw, cancellation))
+    _check_cancelled(cancellation)
+    if client.result.get("result") != 0:
+        return DirectoryError("LDAP group search did not complete successfully")
+    entries: Final = _entries(items)
+    if isinstance(entries, DirectoryError):
+        return entries
+    group_ids: Final = tuple(
+        group_id for entry in entries if (group_id := _one(entry, settings.group_id_attribute)) is not None
+    )
+    if len(group_ids) != len(frozenset(group_ids)):
+        return DirectoryError("LDAP group IDs are not unique within the selected groups")
+    members: Final = MappingProxyType(
+        {
+            value: _resolve_member(client, settings, value, cancellation)
+            for value in dict.fromkeys(_member_values(settings, entries))
+        }
+    )
+    groups: Final = tuple(_read_group(settings, entry, members) for entry in entries)
+    _check_cancelled(cancellation)
+    return groups
+
+
+def _read_disabled_identities(
+    client: LDAPConnection, settings: LDAPSyncSettings, cancellation: Event
+) -> frozenset[str] | DirectoryError:
+    if settings.disabled_user_filter is None:
+        return frozenset()
+    raw: Final = client.extend.standard.paged_search(
+        search_base=settings.user_search_base,
+        search_filter=settings.disabled_user_filter,
+        search_scope="SUBTREE",
+        attributes=(settings.user_match_attribute, "objectClass"),
+        paged_size=500,
+        time_limit=settings.timeout_seconds,
+        generator=True,
+    )
+    items: Final = tuple(_checked_items(raw, cancellation))
+    _check_cancelled(cancellation)
+    if client.result.get("result") != 0:
+        return DirectoryError("LDAP disabled user search did not complete successfully")
+    entries: Final = _entries(items)
+    if isinstance(entries, DirectoryError):
+        return entries
+    return frozenset(
+        identity
+        for entry in entries
+        if frozenset(value.lower() for value in _values(entry, "objectClass")) & _PERSON_CLASSES
+        and (identity := _one(entry, settings.user_match_attribute)) is not None
+    )
+
+
+def _read(
+    reader: Callable[[LDAPConnection, LDAPSyncSettings, Event], _ReadT | DirectoryError],
+    settings: LDAPSyncSettings,
+    connection: LDAPConnection | None,
+    stop: Event | None,
+) -> _ReadT | DirectoryError:
     cancellation: Final = stop if stop is not None else Event()
     try:
         _check_cancelled(cancellation)
@@ -265,37 +331,21 @@ def read_directory(
             if not client.bind():
                 return DirectoryError("LDAP bind failed")
             _check_cancelled(cancellation)
-            raw: Final = client.extend.standard.paged_search(
-                search_base=settings.group_search_base,
-                search_filter=settings.group_filter,
-                search_scope="SUBTREE",
-                attributes=(settings.group_id_attribute, settings.group_name_attribute, settings.member_attribute),
-                paged_size=500,
-                time_limit=settings.timeout_seconds,
-                generator=True,
-            )
-            items: Final = tuple(_checked_items(raw, cancellation))
-            _check_cancelled(cancellation)
-            if client.result.get("result") != 0:
-                return DirectoryError("LDAP group search did not complete successfully")
-            entries: Final = _entries(items)
-            if isinstance(entries, DirectoryError):
-                return entries
-            group_ids: Final = tuple(
-                group_id for entry in entries if (group_id := _one(entry, settings.group_id_attribute)) is not None
-            )
-            if len(group_ids) != len(frozenset(group_ids)):
-                return DirectoryError("LDAP group IDs are not unique within the selected groups")
-            members: Final = MappingProxyType(
-                {
-                    value: _resolve_member(client, settings, value, cancellation)
-                    for value in dict.fromkeys(_member_values(settings, entries))
-                }
-            )
-            groups: Final = tuple(_read_group(settings, entry, members) for entry in entries)
-            _check_cancelled(cancellation)
-            return groups
+            return reader(client, settings, cancellation)
         finally:
             _ = client.unbind()
     except Exception as exc:  # noqa: BLE001  # SDK errors must abort safely without exposing bind credentials
         return DirectoryError(f"LDAP read failed ({type(exc).__name__})")
+
+
+def read_directory(
+    settings: LDAPSyncSettings, connection: LDAPConnection | None = None, stop: Event | None = None
+) -> DirectoryResult:
+    return _read(_read_groups, settings, connection, stop)
+
+
+def read_disabled_identities(
+    settings: LDAPSyncSettings, connection: LDAPConnection | None = None, stop: Event | None = None
+) -> frozenset[str] | DirectoryError:
+    """The ``user_match_attribute`` of every user entry ``disabled_user_filter`` selects under ``user_search_base``."""
+    return _read(_read_disabled_identities, settings, connection, stop)

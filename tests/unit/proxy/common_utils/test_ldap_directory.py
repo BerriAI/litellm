@@ -12,6 +12,7 @@ from litellm.proxy.common_utils.ldap_directory import (
     DirectoryGroup,
     open_ldap_connection,
     read_directory,
+    read_disabled_identities,
 )
 from litellm.types.proxy.ldap_sync import LDAPSyncSettings
 
@@ -25,6 +26,8 @@ SETTINGS: Final = LDAPSyncSettings(
 )
 ALICE: Final = "uid=alice,ou=people,dc=example,dc=org"
 BOB: Final = "uid=bob,ou=people,dc=example,dc=org"
+DISABLED_FILTER: Final = "(userAccountControl:1.2.840.113556.1.4.803:=2)"
+DEPROVISIONING: Final = SETTINGS.model_copy(update={"disabled_user_filter": DISABLED_FILTER})
 
 
 def entry(dn: str, **attributes: object) -> Mapping[str, object]:
@@ -48,8 +51,13 @@ class Connection:
         tls_ok: bool = True,
         stop_after_search: Event | None = None,
         raising: Mapping[str, tuple[int | None, Exception]] | None = None,
+        disabled: Iterable[Mapping[str, object]] = (),
+        disabled_result_code: int = 0,
     ) -> None:
         self.groups = groups
+        self.disabled = disabled
+        self.disabled_result_code = disabled_result_code
+        self.paged_searches: list[tuple[str, str]] = []  # mutable-ok: records each paged search base and filter
         self.users = users or {}
         self.raising = raising or {}
         self.result_code = result_code
@@ -88,6 +96,10 @@ class Connection:
         generator: bool,
     ) -> object:
         self.requested_attributes.append(tuple(attributes))
+        self.paged_searches.append((search_base, search_filter))
+        if search_filter == DISABLED_FILTER:
+            self.result = {"result": self.disabled_result_code}
+            return self.disabled
         return self.groups
 
     def search(
@@ -310,6 +322,8 @@ def test_disabled_configuration_needs_no_connection_details():
         {"schedule": "0 0 31 2 *"},
         {"max_run_seconds": 0},
         {"max_run_seconds": 86401},
+        {"disabled_user_filter": "userAccountControl=2"},
+        {"disabled_user_filter": ""},
     ],
 )
 def test_invalid_configuration_is_rejected(updates: Mapping[str, object]):
@@ -439,3 +453,49 @@ def test_real_client_leaves_ranged_memberships_for_our_completeness_guard():
     result: Final = read_directory(SETTINGS, connection)
     assert isinstance(result, tuple) and isinstance(result[0], DirectoryError)
     assert connection.searches == []
+
+
+def test_disabled_filter_selects_user_identities_under_the_user_search_base():
+    connection: Final = Connection(
+        [],
+        disabled=[
+            user("alice@example.org"),
+            entry(BOB, mail=["bob@example.org"], objectClass=["top", "inetOrgPerson"]),
+        ],
+    )
+    assert read_disabled_identities(DEPROVISIONING, connection) == frozenset({"alice@example.org", "bob@example.org"})
+    assert connection.paged_searches == [(SETTINGS.user_search_base, DISABLED_FILTER)]
+    assert connection.closed
+
+
+def test_disabled_entries_without_one_user_identity_are_not_reported():
+    connection: Final = Connection(
+        [],
+        disabled=[
+            entry(ALICE, objectClass=["person"]),
+            entry(BOB, mail=["bob@example.org", "robert@example.org"], objectClass=["person"]),
+            entry("cn=host,ou=people,dc=example,dc=org", mail=["host@example.org"], objectClass=["device"]),
+        ],
+    )
+    assert read_disabled_identities(DEPROVISIONING, connection) == frozenset()
+
+
+def test_no_disabled_filter_reports_nobody_without_searching():
+    connection: Final = Connection([], disabled=[user("alice@example.org")])
+    assert read_disabled_identities(SETTINGS, connection) == frozenset()
+    assert connection.paged_searches == []
+
+
+@pytest.mark.parametrize("code", [4, 10, 50])
+def test_partial_disabled_user_results_are_rejected(code: int):
+    connection: Final = Connection([], disabled=[user("alice@example.org")], disabled_result_code=code)
+    assert read_disabled_identities(DEPROVISIONING, connection) == DirectoryError(
+        "LDAP disabled user search did not complete successfully"
+    )
+
+
+def test_referral_in_disabled_user_results_is_rejected():
+    connection: Final = Connection(
+        [], disabled=[user("alice@example.org"), {"type": "searchResRef", "uri": ["ldap://other.example.org"]}]
+    )
+    assert isinstance(read_disabled_identities(DEPROVISIONING, connection), DirectoryError)

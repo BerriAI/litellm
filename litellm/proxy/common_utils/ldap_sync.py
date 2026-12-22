@@ -1,20 +1,35 @@
 import asyncio
 import math
-from collections.abc import Awaitable, Callable, Mapping
+from collections import Counter
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from threading import Event
-from typing import Final, Protocol
+from typing import Final, Protocol, TypeVar
 
 from fastapi import Request
 from pydantic import BaseModel, ConfigDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import APSCHEDULER_MISFIRE_GRACE_TIME
-from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
-from litellm.proxy.common_utils.ldap_directory import DirectoryError, DirectoryGroup, LDAPConnection, read_directory
+from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+from litellm.models.user import LiteLLM_UserTable
+from litellm.proxy._types import LitellmTableNames, LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.auth.host.facts import deactivated
+from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
+from litellm.proxy.common_utils.ldap_directory import (
+    DirectoryError,
+    DirectoryGroup,
+    LDAPConnection,
+    read_directory,
+    read_disabled_identities,
+)
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
+from litellm.proxy.management_endpoints.scim.scim_v2 import (
+    _set_user_keys_blocked,  # pyright: ignore[reportPrivateUsage]  # same key block SCIM deactivation applies
+)
 from litellm.proxy.management_endpoints.team_endpoints import new_team
+from litellm.proxy.management_helpers.audit_logs import create_object_audit_log
 from litellm.proxy.management_helpers.team_roster_sync import (
     MembersMissing,
     RosterSync,
@@ -30,6 +45,16 @@ from litellm.types.proxy.ldap_sync import CronScheduleTrigger, LDAPSyncSettings,
 LDAP_SYNC_JOB_ID: Final = "ldap_team_sync"
 LOCK_EXTEND_TTL_SECONDS: Final = 60
 LOCK_EXTEND_INTERVAL_SECONDS: Final = 30.0
+LDAP_SYNC_ACTOR_NAME: Final = "ldap_sync"
+
+
+class _UserMetadata(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    metadata: Mapping[str, object] | None = None
+
+
+_ReadT = TypeVar("_ReadT")
 
 
 class LDAPScheduler(Protocol):
@@ -61,40 +86,48 @@ async def _wait_for_stop(stop: asyncio.Event, timeout: float) -> bool:
     return True
 
 
+def _normalized(identity: str, settings: LDAPSyncSettings) -> str:
+    return identity.casefold() if settings.litellm_match_field == "user_email" else identity
+
+
+async def _matched_users(
+    users: UserRepository, identities: Sequence[str], settings: LDAPSyncSettings
+) -> tuple[tuple[str, LiteLLM_UserTable], ...]:
+    """Each LiteLLM user matching one of the directory ``identities``, paired with its normalized identity."""
+    rows: Final = (
+        await users.find_by_emails(identities)
+        if settings.litellm_match_field == "user_email"
+        else await users.find_many_in(settings.litellm_match_field, identities)
+    )
+    identified: Final = (
+        (
+            row.user_email
+            if settings.litellm_match_field == "user_email"
+            else row.user_id
+            if settings.litellm_match_field == "user_id"
+            else row.sso_user_id,
+            row,
+        )
+        for row in rows
+    )
+    return tuple((_normalized(identity, settings), row) for identity, row in identified if identity is not None)
+
+
 async def resolve_user_ids(
     users: UserRepository, group: DirectoryGroup, settings: LDAPSyncSettings
 ) -> frozenset[str] | DirectoryError:
-    rows: Final = (
-        await users.find_by_emails(group.identities)
-        if settings.litellm_match_field == "user_email"
-        else await users.find_many_in(settings.litellm_match_field, group.identities)
-    )
-    identities: Final = tuple(
-        row.user_email
-        if settings.litellm_match_field == "user_email"
-        else row.user_id
-        if settings.litellm_match_field == "user_id"
-        else row.sso_user_id
-        for row in rows
-    )
-    normalized: Final = tuple(
-        identity.casefold() if settings.litellm_match_field == "user_email" else identity
-        for identity in identities
-        if identity is not None
-    )
+    matched: Final = await _matched_users(users, group.identities, settings)
+    normalized: Final = tuple(identity for identity, _ in matched)
     if len(normalized) != len(frozenset(normalized)):
         return DirectoryError("Multiple LiteLLM users match one LDAP identity")
-    expected: Final = frozenset(
-        identity.casefold() if settings.litellm_match_field == "user_email" else identity
-        for identity in group.identities
-    )
+    expected: Final = frozenset(_normalized(identity, settings) for identity in group.identities)
     verbose_proxy_logger.info(
         "LDAP sync team_id=%s matched_users=%d unmatched_users=%d",
         group.team_id,
-        len(rows),
+        len(matched),
         len(expected - frozenset(normalized)),
     )
-    return frozenset(row.user_id for row in rows)
+    return frozenset(row.user_id for _, row in matched)
 
 
 class LDAPSync:
@@ -168,7 +201,7 @@ class LDAPSync:
             group.team_id,
             RosterTarget(member_ids),
             actor,
-            "ldap_sync",
+            LDAP_SYNC_ACTOR_NAME,
             self.user_api_key_cache,
             self.proxy_logging_obj,
         )
@@ -187,29 +220,94 @@ class LDAPSync:
             "user disappeared before membership update" if isinstance(outcome, MembersMissing) else "team disappeared",
         )
 
-    async def _sync(self, *, lease_seconds: int, time_budget_seconds: float) -> None:
-        loop: Final = asyncio.get_running_loop()
-        deadline: Final = loop.time() + time_budget_seconds
-        cancellation: Final = Event()
-        directory_settings: Final = self.settings.model_copy(
-            update={"timeout_seconds": min(self.settings.timeout_seconds, max(1, lease_seconds // 4))}
+    async def _deactivate(self, user: LiteLLM_UserTable) -> None:
+        before: Final = _UserMetadata.model_validate(user, from_attributes=True).metadata or {}
+        metadata: Final = {**before, "scim_active": False}
+        await self.users.table.update(where={"user_id": user.user_id}, data={"metadata": safe_dumps(metadata)})
+        await evict_and_broadcast(cache_keys=(user.user_id,), user_api_key_cache=self.user_api_key_cache)
+        blocked_keys: Final = await _set_user_keys_blocked(user_id=user.user_id, blocked=True)
+        await create_object_audit_log(
+            object_id=user.user_id,
+            action="updated",
+            litellm_changed_by=None,
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
+            litellm_proxy_admin_name=LDAP_SYNC_ACTOR_NAME,
+            table_name=LitellmTableNames.USER_TABLE_NAME,
+            before_value=safe_dumps({"metadata": before}),
+            after_value=safe_dumps({"metadata": metadata}),
         )
+        verbose_proxy_logger.info(
+            "LDAP sync deactivated user_id=%s and blocked %d key(s): directory account is disabled",
+            user.user_id,
+            blocked_keys,
+        )
+
+    async def deprovision_disabled(self, identities: frozenset[str], deadline: float) -> None:
+        matched: Final = await _matched_users(self.users, sorted(identities), self.settings)
+        matches_per_identity: Final = Counter(identity for identity, _ in matched)
+        for identity, user in matched:
+            if deactivated(user):
+                continue
+            if matches_per_identity[identity] > 1:
+                verbose_proxy_logger.warning(
+                    "LDAP sync left user_id=%s active: multiple LiteLLM users match one disabled LDAP identity",
+                    user.user_id,
+                )
+                continue
+            if self.settings.dry_run:
+                verbose_proxy_logger.info("LDAP sync dry_run deactivate user_id=%s", user.user_id)
+                continue
+            if asyncio.get_running_loop().time() >= deadline:
+                verbose_proxy_logger.warning(
+                    "LDAP sync reached its time budget before deactivating every disabled user; "
+                    "retrying next scheduled run"
+                )
+                return
+            try:
+                await self._deactivate(user)
+            except Exception as exc:  # noqa: BLE001  # isolate failed users so later users are still deactivated
+                verbose_proxy_logger.warning(
+                    "LDAP sync failed to deactivate user_id=%s (%s); retrying next scheduled run",
+                    user.user_id,
+                    type(exc).__name__,
+                )
+
+    async def _read(
+        self,
+        reader: Callable[[LDAPSyncSettings, LDAPConnection | None, Event], _ReadT | DirectoryError],
+        settings: LDAPSyncSettings,
+        deadline: float,
+    ) -> _ReadT | None:
+        cancellation: Final = Event()
         try:
             # Only the read is cancelled on timeout; it performs no writes.
             snapshot: Final = await asyncio.wait_for(
-                asyncio.to_thread(
-                    read_directory, directory_settings, connection=self.directory_connection, stop=cancellation
-                ),
-                timeout=time_budget_seconds,
+                asyncio.to_thread(reader, settings, self.directory_connection, cancellation),
+                timeout=max(0.0, deadline - asyncio.get_running_loop().time()),
             )
         except asyncio.TimeoutError:
             verbose_proxy_logger.warning("LDAP sync timed out reading the directory; retrying next scheduled run")
-            return
+            return None
         finally:
             cancellation.set()
         if isinstance(snapshot, DirectoryError):
             verbose_proxy_logger.warning("LDAP sync aborted: %s", snapshot.reason)
+            return None
+        return snapshot
+
+    async def _sync(self, *, lease_seconds: int, time_budget_seconds: float) -> None:
+        loop: Final = asyncio.get_running_loop()
+        deadline: Final = loop.time() + time_budget_seconds
+        directory_settings: Final = self.settings.model_copy(
+            update={"timeout_seconds": min(self.settings.timeout_seconds, max(1, lease_seconds // 4))}
+        )
+        snapshot: Final = await self._read(read_directory, directory_settings, deadline)
+        if snapshot is None:
             return
+        if self.settings.disabled_user_filter is not None:
+            disabled: Final = await self._read(read_disabled_identities, directory_settings, deadline)
+            if disabled:
+                await self.deprovision_disabled(disabled, deadline)
         for group in snapshot:
             # Stop between teams rather than cancelling a team's write midway.
             if loop.time() >= deadline:

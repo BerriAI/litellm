@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import hashlib
+import json
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -112,6 +113,19 @@ class _Rows:
         self._ran("find_unique")
         return next((_Record.model_validate(r) for r in self.rows if _matches(r, where)), None)
 
+    async def create(self, data: Mapping[str, object]) -> _Record:
+        self._ran("create")
+        self.rows.append(dict(data))
+        return _Record.model_validate(data)
+
+    async def update(self, where: Mapping[str, object], data: Mapping[str, object]) -> _Record | None:
+        self._ran("update")
+        row: Final = next((r for r in self.rows if _matches(r, where)), None)
+        if row is None:
+            return None
+        row.update(data)
+        return _Record.model_validate(row)
+
     async def delete_many(self, where: Mapping[str, object]) -> int:
         self._ran("delete_many")
         before = len(self.rows)
@@ -141,6 +155,12 @@ class _UserTable:
     ) -> list[_UserRow]:
         self.ledger.statements.append("usertable.find_many")
         return [u for u in self.rows.values() if _matches(u.model_dump(), where)]
+
+    async def update(self, where: Mapping[str, str], data: Mapping[str, str]) -> _UserRow:
+        self.ledger.statements.append("usertable.update")
+        updated: Final = self.rows[where["user_id"]].model_copy(update={"metadata": json.loads(data["metadata"])})
+        self.rows[updated.user_id] = updated
+        return updated
 
     async def update_many(self, where: Mapping[str, object], data: Mapping[str, Mapping[str, Sequence[str]]]) -> int:
         self.ledger.statements.append("usertable.update_many")
@@ -205,6 +225,7 @@ class _Db:
         self.litellm_verificationtoken = _Rows("verificationtoken", ledger, tokens)
         self.litellm_deletedverificationtoken = _Rows("deletedverificationtoken", ledger)
         self.litellm_budgettable = _Rows("budgettable", ledger, budgets)
+        self.litellm_auditlog = _Rows("auditlog", ledger)
 
     @asynccontextmanager
     async def tx(self):
