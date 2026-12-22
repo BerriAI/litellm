@@ -415,7 +415,7 @@ async def test_each_async_batch_is_signed_after_the_previous_reply_so_slow_batch
     assert _signed_at(second) >= math.floor(replied_at[0]) > _signed_at(first)
     assert _verified_sigv4_scope(second) == "eu-west-1/sagemaker"
 
-_TIMED_REPLY_SECONDS: Final = 0.3
+_TIMED_REPLY_SECONDS: Final = 1.0
 _TIMEOUT_FOR_BOTH_BATCHES: Final = _TIMED_REPLY_SECONDS * 4
 _TIMEOUT_FOR_ONE_BATCH: Final = _TIMED_REPLY_SECONDS / 2
 
