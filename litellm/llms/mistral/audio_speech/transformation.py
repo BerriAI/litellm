@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Final
 import httpx
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
+from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.url_utils import ensure_api_route, join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.text_to_speech.transformation import (
@@ -63,6 +64,8 @@ class MistralTextToSpeechConfig(BaseTextToSpeechConfig):
         "prompt_cache_key",
         "watermarking",
     )
+    FIELDS_REJECTED_BY_FIRST_GENERATION_MODELS: Final[frozenset[str]] = frozenset({"expressiveness", "phoneme_hints"})
+    FIRST_GENERATION_MODELS: Final[frozenset[str]] = frozenset({"voxtral-mini-tts-2603", "voxtral-mini-tts-latest"})
 
     def get_supported_openai_params(
         self, model: str
@@ -101,8 +104,17 @@ class MistralTextToSpeechConfig(BaseTextToSpeechConfig):
             for key, value in (("response_format", response_format), ("ref_audio", ref_audio))
             if isinstance(value, str)
         }
+        caller_kwargs: Final = kwargs or {}
+        dropped_fields: Final = (
+            self.FIELDS_REJECTED_BY_FIRST_GENERATION_MODELS
+            if model.removeprefix("mistral/") in self.FIRST_GENERATION_MODELS
+            and (drop_params or drops_unsupported_params(caller_kwargs.get("drop_params")))
+            else frozenset[str]()
+        )
         forwarded_params: Final = {
-            key: value for key in self.FORWARDED_REQUEST_FIELDS if kwargs and (value := kwargs.get(key)) is not None
+            key: value
+            for key in self.FORWARDED_REQUEST_FIELDS
+            if key not in dropped_fields and (value := caller_kwargs.get(key)) is not None
         }
         return mapped_voice, {**mapped_params, **forwarded_params}
 

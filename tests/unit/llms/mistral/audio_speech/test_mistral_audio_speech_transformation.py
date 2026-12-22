@@ -310,11 +310,11 @@ def test_transform_response_rejects_a_request_body_that_is_not_a_json_object(
         )
 
 
-def _speech_body_sent_to_mistral(**speech_kwargs: object) -> dict[str, object]:
+def _speech_body_sent_to_mistral(model: str = "voxtral-mini-tts-3-0", **speech_kwargs: object) -> dict[str, object]:
     with respx.mock() as upstream:
         route: Final = upstream.post(SPEECH_URL).respond(json={"audio_data": base64.b64encode(b"audio").decode()})
         litellm.speech(
-            model="mistral/voxtral-mini-tts-3-0",
+            model=f"mistral/{model}",
             input="Hello.",
             voice="en_paul_neutral",
             api_key="test-key",
@@ -337,3 +337,33 @@ def test_speech_sends_mistral_voice_options_the_caller_set():
 def test_speech_sends_no_mistral_voice_option_the_caller_left_unset_or_does_not_own():
     body: Final = _speech_body_sent_to_mistral(watermarking=None, metadata={"team": "qa"}, unknown_option=1)
     assert set(body) == {"model", "input", "voice_id"}
+
+
+_ALL_VOICE_OPTIONS: Final = {
+    "expressiveness": 2.0,
+    "phoneme_hints": {"LiteLLM": ["l", "aɪ", "t"]},
+    "prompt_cache_key": "greeting",
+    "watermarking": True,
+}
+
+
+@pytest.mark.parametrize("model", ["voxtral-mini-tts-2603", "voxtral-mini-tts-latest"])
+def test_speech_with_drop_params_leaves_out_the_options_first_generation_models_reject(model: str):
+    body: Final = _speech_body_sent_to_mistral(model, drop_params=True, **_ALL_VOICE_OPTIONS)
+    assert {key: body.get(key) for key in _ALL_VOICE_OPTIONS} == {
+        "expressiveness": None,
+        "phoneme_hints": None,
+        "prompt_cache_key": "greeting",
+        "watermarking": True,
+    }
+
+
+@pytest.mark.parametrize(
+    ("model", "drop_params"),
+    [("voxtral-mini-tts-2603", False), ("voxtral-mini-tts-3-0", True), ("voxtral-mini-tts-4-0", True)],
+)
+def test_speech_sends_every_voice_option_unless_drop_params_is_set_on_a_first_generation_model(
+    model: str, drop_params: bool
+):
+    body: Final = _speech_body_sent_to_mistral(model, drop_params=drop_params, **_ALL_VOICE_OPTIONS)
+    assert {key: body.get(key) for key in _ALL_VOICE_OPTIONS} == _ALL_VOICE_OPTIONS
