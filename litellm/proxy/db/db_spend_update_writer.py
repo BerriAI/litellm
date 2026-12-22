@@ -106,7 +106,10 @@ from litellm.proxy.spend_tracking.savings import (
 )
 from litellm.proxy.spend_tracking.session_spend_total import SessionSpendTotals
 from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
-from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_enabled
+from litellm.proxy.spend_tracking.spend_logs_ledger_setting import (
+    note_customer_organization_charged,
+    spend_logs_ledger_enabled,
+)
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.transaction_buffer import TransactionBufferStore
@@ -954,6 +957,8 @@ class DBSpendUpdateWriter:
         customer_hierarchy: Final = customer_hierarchy_ids_from_request(request_fields)
         charged_customers: Final = charged_customer_hierarchy(request_fields, customer_hierarchy)
         use_ledger: Final = spend_logs_ledger_enabled(proxy_settings)
+        if charged_customers is not None and charged_customers.customer_org_id is not None:
+            _ = note_customer_organization_charged()
         if kwargs is not None:
             kwargs[ACCOUNTING_LEDGER_KWARG] = use_ledger  # rebind-ok: spend counters leave ledger windows to the worker
         try:

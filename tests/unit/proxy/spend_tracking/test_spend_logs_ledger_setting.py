@@ -7,12 +7,18 @@ import litellm.proxy.proxy_server as ps
 from litellm.proxy.spend_tracking.rust_spend_log_rows import uses_spend_logs_ledger
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import (
     capture_spend_logs_ledger_setting,
+    note_customer_organization_charged,
     spend_logs_ledger_drains,
     spend_logs_ledger_enabled,
 )
 
 _LEDGER_OFF: Final = {"use_spend_logs_ledger": False}
 _LEDGER_ON: Final = {"use_spend_logs_ledger": True}
+
+
+@pytest.fixture(autouse=True)
+def no_customer_charged_by_this_process() -> None:
+    note_customer_organization_charged()()
 
 
 @pytest.fixture
