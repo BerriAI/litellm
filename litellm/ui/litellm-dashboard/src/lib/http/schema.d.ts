@@ -86404,7 +86404,7 @@ export interface operations {
                 request_id?: string | null;
                 /** @description Time from which to start viewing key spend */
                 start_date?: string | null;
-                /** @description Time till which to view key spend */
+                /** @description Last UTC day, in YYYY-MM-DD, to view key spend for. The whole day is included */
                 end_date?: string | null;
                 /** @description When start_date and end_date are provided, summarize=true returns aggregated data by date (legacy behavior), summarize=false returns filtered individual logs */
                 summarize?: boolean;
