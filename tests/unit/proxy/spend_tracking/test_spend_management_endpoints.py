@@ -8720,6 +8720,7 @@ def test_ui_view_request_response_opens_request_id_containing_slashes(
         ("/spend/logs/ui/?start_date=2026-01-01", "/spend/logs/ui?start_date=2026-01-01"),
         ("/spend/logs/ui/call-1/", "/spend/logs/ui/call-1"),
         ("/spend/logs/ui/resp/3fef/e14e/", "/spend/logs/ui/resp/3fef/e14e"),
+        ("/spend/logs/ui/a%25b%3Fc%23d/?start_date=2026-01-01", "/spend/logs/ui/a%25b%3Fc%23d?start_date=2026-01-01"),
     ],
 )
 def test_ui_view_request_response_still_redirects_trailing_slash(

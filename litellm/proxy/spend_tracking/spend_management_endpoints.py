@@ -21,11 +21,13 @@ from typing import (
     TypeVar,
     cast,  # noqa: TID251  # custom-logger and cold-storage payloads are untyped JSON
 )
+from urllib.parse import quote
 
 import fastapi
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import RedirectResponse
 from pydantic import TypeAdapter
+from starlette.datastructures import URL
 from typing_extensions import ReadOnly, TypedDict, assert_never
 
 import litellm
@@ -3462,7 +3464,8 @@ async def ui_view_request_response_for_request_id(
     from litellm.proxy.proxy_server import prisma_client
 
     if request_id == "" or request_id.endswith("/"):
-        return RedirectResponse(url=str(request.url.replace(path=request.url.path.rstrip("/"))))
+        target: Final = URL(path=quote(request.scope["path"].rstrip("/")), query=request.scope["query_string"].decode())
+        return RedirectResponse(url=str(target))
 
     window: Final = _SpendLogWindow(start=_parse_spend_log_ui_date(start_date), end=_parse_spend_log_ui_date(end_date))
     caller_is_admin: Final = is_admin_view_safe(user_api_key_dict=user_api_key_dict)
