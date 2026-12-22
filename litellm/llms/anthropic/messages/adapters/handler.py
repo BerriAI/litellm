@@ -31,6 +31,7 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
 from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level
 from litellm.litellm_core_utils.tool_fields import (
     ROUTES_WITHOUT_MCP_SERVERS,
+    drop_policy,
     drops_mcp_servers,
     tools_without_mcp_servers,
 )
@@ -1042,9 +1043,12 @@ class LiteLLMMessagesToCompletionTransformationHandler:
                 else set()
             )
         )
-        # NOTE: extra_kwargs was already coerced from None to {} at the top of
-        # this method (line ~220). It is guaranteed to be a dict here.
-        for key, value in extra_kwargs.items():
+        from litellm.completion_extras.litellm_responses_transformation.transformation import without_background
+
+        forwarded_kwargs: Final = (
+            without_background(extra_kwargs) if drop_policy(extra_kwargs).drops("background") else extra_kwargs
+        )
+        for key, value in forwarded_kwargs.items():
             if key == "litellm_logging_obj" and value is not None and isinstance(value, LiteLLMLoggingObject):
                 from litellm.types.utils import CallTypes
 

@@ -1725,6 +1725,28 @@ def test_tool_result_text_block_without_text_still_reaches_the_model_as_empty_te
     ]
 
 
+def _responses_upstream(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, api_base: str = "https://api.openai.com/v1"
+) -> respx.Route:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-background-test")
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    return respx_mock.post(f"{api_base}/responses").respond(status_code=200, json=TEXT_RESPONSE)
+
+
+async def _send_messages(api_base: str = "https://api.openai.com/v1", **request_fields: object) -> object:
+    return await LiteLLMMessagesToResponsesAPIHandler.async_anthropic_messages_handler(
+        max_tokens=64,
+        messages=MESSAGES,
+        model="openai/gpt-6.3-astra",
+        custom_llm_provider="openai",
+        api_base=api_base,
+        **request_fields,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["non-stream", "stream"])
 @pytest.mark.parametrize(
     "background_request",
     [
@@ -1734,19 +1756,23 @@ def test_tool_result_text_block_without_text_still_reaches_the_model_as_empty_te
         pytest.param({"background": 0}, id="background-zero"),
     ],
 )
-def test_background_answers_400_without_drop_params(background_request: Mapping[str, object]) -> None:
+async def test_background_answers_400_on_openai_without_drop_params(
+    background_request: Mapping[str, object],
+    stream: bool,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = _responses_upstream(respx_mock, monkeypatch)
+
     with pytest.raises(litellm.UnsupportedParamsError) as rejected:
-        _build_responses_kwargs(
-            model="openai/gpt-5.6",
-            extra_kwargs={**OPENAI_API, **background_request},
-            max_tokens=1024,
-            messages=MESSAGES,
-        )
+        await _send_messages(stream=stream, **background_request)
 
     assert rejected.value.status_code == 400
     assert "['background']" in rejected.value.message
+    assert upstream.call_count == 0
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("drop_setting", "global_drop_params"),
     [
@@ -1755,53 +1781,73 @@ def test_background_answers_400_without_drop_params(background_request: Mapping[
         pytest.param({}, True, id="litellm.drop_params"),
     ],
 )
-def test_dropped_background_never_reaches_the_responses_request(
-    drop_setting: Mapping[str, object], global_drop_params: bool, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "background_request",
+    [
+        pytest.param(
+            {
+                "background": True,
+                "background_options": {"completion_window": "8h"},
+                "extra_body": {"truncation": "auto"},
+            },
+            id="top-level",
+        ),
+        pytest.param(
+            {
+                "extra_body": {
+                    "background": True,
+                    "background_options": {"completion_window": "8h"},
+                    "truncation": "auto",
+                }
+            },
+            id="extra-body",
+        ),
+    ],
+)
+async def test_dropped_background_and_its_options_never_reach_openai(
+    drop_setting: Mapping[str, object],
+    global_drop_params: bool,
+    background_request: Mapping[str, object],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", global_drop_params)
-    responses_kwargs: Final = _build_responses_kwargs(
-        model="openai/gpt-5.6",
-        extra_kwargs={
-            **OPENAI_API,
-            **drop_setting,
-            "background": True,
-            "extra_body": {"background": True, "service_tier": "priority"},
-        },
-        max_tokens=1024,
-        messages=MESSAGES,
-    )
 
-    assert "background" not in responses_kwargs
-    assert responses_kwargs["extra_body"] == {"service_tier": "priority"}
-    assert responses_kwargs["max_output_tokens"] == 1024
+    upstream: Final = _responses_upstream(respx_mock, monkeypatch)
+
+    await _send_messages(**drop_setting, **background_request)
+
+    body: Final = json.loads(upstream.calls.last.request.content)
+    assert {"background", "background_options"}.isdisjoint(body)
+    assert body["truncation"] == "auto"
 
 
-def test_dropped_background_keeps_the_system_prompt_in_caller_extra_body_instructions() -> None:
-    responses_kwargs: Final = _build_responses_kwargs(
-        model="openai/gpt-6.2-sol",
-        system="Be brief.",
-        extra_kwargs={
-            **OPENAI_API,
-            "drop_params": True,
-            "extra_body": {"instructions": "Caller instructions", "background": True, "truncation": "auto"},
-        },
-        max_tokens=1024,
-        messages=MESSAGES,
-    )
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "background_request",
+    [{"background": False}, {"extra_body": {"background": False}}],
+    ids=["top-level", "extra-body"],
+)
+async def test_background_false_reaches_openai_as_the_caller_set_it(
+    background_request: Mapping[str, object], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    upstream: Final = _responses_upstream(respx_mock, monkeypatch)
 
-    assert responses_kwargs["extra_body"] == {"instructions": "Be brief.\nCaller instructions", "truncation": "auto"}
+    await _send_messages(**background_request)
+
+    assert json.loads(upstream.calls.last.request.content)["background"] is False
 
 
-def test_background_false_still_succeeds_without_reaching_the_responses_request() -> None:
-    responses_kwargs: Final = _build_responses_kwargs(
-        model="openai/gpt-5.6",
-        extra_kwargs={**OPENAI_API, "background": False, "extra_body": {"background": False}},
-        max_tokens=1024,
-        messages=MESSAGES,
-    )
+@pytest.mark.asyncio
+async def test_background_reaches_a_server_not_known_to_start_background_runs(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api_base: Final = str(OTHER_HOST["api_base"])
+    upstream: Final = _responses_upstream(respx_mock, monkeypatch, api_base)
 
-    assert "background" not in responses_kwargs
-    assert responses_kwargs["extra_body"] == {}
+    await _send_messages(api_base, background=True)
+
+    assert json.loads(upstream.calls.last.request.content)["background"] is True
 
 
 REASONING_MODEL: Final = "gpt-bridge-reasoning-cost"

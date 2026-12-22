@@ -285,29 +285,41 @@ def _forwarded_kwargs(extra_kwargs: Mapping[str, object] | None) -> Mapping[str,
     return extra_kwargs or {}
 
 
-def _requests_background(forwarded_kwargs: Mapping[str, object]) -> bool:
-    extra_body: Final = as_str_mapping(forwarded_kwargs.get("extra_body")) or {}
-    return any(
-        value is not None and value is not False
-        for value in (forwarded_kwargs.get("background"), extra_body.get("background"))
+def _without_dropped_background(forwarded_kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        requests_background_run,
+        without_background,
     )
 
+    if not requests_background_run(forwarded_kwargs) or not drop_policy(forwarded_kwargs).drops("background"):
+        return forwarded_kwargs
+    return without_background(forwarded_kwargs)
 
-def _without_background(extra_body: Mapping[str, object]) -> Mapping[str, object]:
-    return {key: value for key, value in extra_body.items() if key != "background"}
 
+def _reject_unretrievable_background_run(model: str, forwarded_kwargs: Mapping[str, object]) -> None:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import requests_background_run
+    from litellm.responses.main import native_responses_dispatch
 
-def _reject_background_mode(model: str, forwarded_kwargs: Mapping[str, object]) -> None:
-    if not _requests_background(forwarded_kwargs) or drop_policy(forwarded_kwargs).drops("background"):
+    if not requests_background_run(forwarded_kwargs):
         return
-    provider: Final = forwarded_kwargs.get("custom_llm_provider")
+    provider_hint: Final = forwarded_kwargs.get("custom_llm_provider")
+    provider: Final = provider_hint if isinstance(provider_hint, str) else litellm.get_llm_provider(model=model)[1]
+    dispatch: Final = native_responses_dispatch(
+        model,
+        provider,
+        model_info_with_request_base_model(forwarded_kwargs),
+        optional_str(forwarded_kwargs.get("api_base") or forwarded_kwargs.get("base_url")),
+    )
+    if dispatch is None or not dispatch.starts_background_runs():
+        return
     raise litellm.UnsupportedParamsError(
         model=model,
-        llm_provider=provider if isinstance(provider, str) else None,
+        llm_provider=provider,
         message=(
             f"/v1/messages does not support parameters: ['background'], for model={model}. "
             "A background run answers with a response id the Anthropic Messages API has no way to retrieve. "
-            "To drop it, set `litellm.drop_params=True` or for proxy:\n\n`litellm_settings:\n drop_params: true`\n"
+            "To drop it, pass `additional_drop_params=['background']`, set `litellm.drop_params=True`, "
+            "or for proxy:\n\n`litellm_settings:\n drop_params: true`\n"
         ),
     )
 
@@ -645,7 +657,9 @@ def _build_responses_kwargs(
     """
     from litellm.responses.bridge_check import drop_refused_forwarded_reasoning
 
-    forwarded_kwargs: Final = drop_refused_forwarded_reasoning(_forwarded_kwargs(extra_kwargs), model=model)
+    forwarded_kwargs: Final = _without_dropped_background(
+        drop_refused_forwarded_reasoning(_forwarded_kwargs(extra_kwargs), model=model)
+    )
     target_provider: Final = forwarded_kwargs.get("custom_llm_provider")
     unsupported_param_error: Final = previous_response_id_error(forwarded_kwargs)
     if unsupported_param_error is not None:
@@ -655,7 +669,7 @@ def _build_responses_kwargs(
             llm_provider=target_provider if isinstance(target_provider, str) else None,
         )
     reject_malformed_text(messages, model, forwarded_kwargs)
-    _reject_background_mode(model, forwarded_kwargs)
+    _reject_unretrievable_background_run(model, forwarded_kwargs)
     explicitly_dropped: Final = drop_policy(forwarded_kwargs).additional_drop_params
     explicitly_drops_mcp_servers: Final = "mcp_servers" in explicitly_dropped
     sent_mcp_servers: Final = None if explicitly_drops_mcp_servers else mcp_servers
@@ -761,10 +775,7 @@ def _build_responses_kwargs(
         combined_instructions: Final = joined_instructions(system_instructions, forwarded_kwargs)
         responses_kwargs["instructions"] = combined_instructions
         if "instructions" in caller_extra_body:
-            responses_kwargs["extra_body"] = {
-                **_without_background(caller_extra_body),
-                "instructions": combined_instructions,
-            }
+            responses_kwargs["extra_body"] = {**caller_extra_body, "instructions": combined_instructions}
 
     provider_hint: Final = forwarded_kwargs.get("custom_llm_provider")
     provider: Final = provider_hint if isinstance(provider_hint, str) else None
@@ -807,7 +818,6 @@ def _build_responses_kwargs(
         CONVERTED_STREAM_KEYS
         | {
             "anthropic_messages",
-            "background",
             "mcp_servers",
             "cache_control",
             "inference_geo",
@@ -827,8 +837,6 @@ def _build_responses_kwargs(
                 # Responses API result back to a ModelResponse for the row.
                 setattr(value, "call_type", CallTypes.anthropic_messages.value)
             responses_kwargs[key] = value
-        elif key == "extra_body" and key not in responses_kwargs and (extra_body := as_str_mapping(value)) is not None:
-            responses_kwargs[key] = _without_background(extra_body)
         elif key not in excluded and key not in responses_kwargs and value is not None:
             responses_kwargs[key] = value
 

@@ -86,6 +86,58 @@ async def test_openai_messages_forwards_stop_sequences_to_chat_completions(
         assert "stop_sequences" not in body
 
 
+CHAT_COMPLETION: Final = {
+    "id": "chatcmpl-background",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "gpt-4o-mini",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "drop_setting",
+    [{"drop_params": True}, {"additional_drop_params": ["background"]}],
+    ids=["drop_params", "additional_drop_params"],
+)
+@pytest.mark.parametrize(
+    "background_request",
+    [
+        {"background": True, "background_options": {"completion_window": "8h"}},
+        {"extra_body": {"background": True, "background_options": {"completion_window": "8h"}}},
+    ],
+    ids=["top-level", "extra-body"],
+)
+@pytest.mark.parametrize("chat_route", ["stop-sequences", "chat-completions-url-flag"])
+async def test_openai_messages_on_the_chat_route_drops_background_under_drop_params(
+    monkeypatch: pytest.MonkeyPatch,
+    chat_route: str,
+    background_request: Mapping[str, object],
+    drop_setting: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        litellm, "use_chat_completions_url_for_anthropic_messages", chat_route == "chat-completions-url-flag"
+    )
+    route_fields: Final = {"stop_sequences": ["STOPPROBE"]} if chat_route == "stop-sequences" else {}
+    with respx.mock as upstream:
+        chat: Final = upstream.post("https://api.openai.com/v1/chat/completions").respond(200, json=CHAT_COMPLETION)
+        result: Final = await litellm.anthropic.messages.acreate(
+            model="openai/gpt-4o-mini",
+            max_tokens=80,
+            messages=[{"role": "user", "content": "hi"}],
+            api_key="test-api-key",
+            **route_fields,
+            **background_request,
+            **drop_setting,
+        )
+
+    assert result["content"] == [{"type": "text", "text": "done"}]
+    assert {"background", "background_options"}.isdisjoint(json.loads(chat.calls.last.request.content))
+
+
 CONTAINER_RESPONSE: Final = {
     "id": "resp_container",
     "object": "response",

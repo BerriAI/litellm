@@ -980,14 +980,20 @@ def requests_background_run(params: Mapping[str, object]) -> bool:
     )
 
 
+_BACKGROUND_RUN_FIELDS: Final = frozenset({"background", "background_options"})
+
+
 def without_background(
     optional_params: Mapping[str, object],
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
-    kept: Final = {key: value for key, value in optional_params.items() if key != "background"}
+    kept: Final = {key: value for key, value in optional_params.items() if key not in _BACKGROUND_RUN_FIELDS}
     extra_body: Final = as_str_mapping(optional_params.get("extra_body"))
-    if extra_body is None or "background" not in extra_body:
+    if extra_body is None or _BACKGROUND_RUN_FIELDS.isdisjoint(extra_body):
         return kept
-    return {**kept, "extra_body": {key: value for key, value in extra_body.items() if key != "background"}}
+    return {
+        **kept,
+        "extra_body": {key: value for key, value in extra_body.items() if key not in _BACKGROUND_RUN_FIELDS},
+    }
 
 
 def unretrievable_background_run(
