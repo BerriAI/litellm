@@ -13,8 +13,8 @@ from typing import TYPE_CHECKING, Final
 import httpx
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
+from litellm._logging import verbose_logger
 from litellm.litellm_core_utils import model_cost_table
-from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.url_utils import ensure_api_route, join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.text_to_speech.transformation import (
@@ -107,15 +107,16 @@ class MistralTextToSpeechConfig(BaseTextToSpeechConfig):
             if isinstance(value, str)
         }
         caller_kwargs: Final = kwargs or {}
-        dropped_fields: Final = (
-            self._fields_the_cost_map_marks_unsupported(model)
-            if drop_params or drops_unsupported_params(caller_kwargs.get("drop_params"))
-            else frozenset[str]()
-        )
+        requested_params: Final = {
+            key: value for key in self.FORWARDED_REQUEST_FIELDS if (value := caller_kwargs.get(key)) is not None
+        }
+        unsupported_fields: Final = sorted(self._fields_the_cost_map_marks_unsupported(model) & requested_params.keys())
+        if unsupported_fields:
+            verbose_logger.warning(
+                "Mistral model %s does not support %s, so LiteLLM is not sending them", model, unsupported_fields
+            )
         forwarded_params: Final = {
-            key: value
-            for key in self.FORWARDED_REQUEST_FIELDS
-            if key not in dropped_fields and (value := caller_kwargs.get(key)) is not None
+            key: value for key, value in requested_params.items() if key not in unsupported_fields
         }
         return mapped_voice, {**mapped_params, **forwarded_params}
 
