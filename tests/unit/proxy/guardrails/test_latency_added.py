@@ -262,11 +262,12 @@ async def test_each_record_of_one_run_counts_only_the_loop_time_inside_it() -> N
     async def guardrail() -> None:
         document_started: Final = clock.now
         clock.now += 0.25
-        _log(request, GuardrailEventHooks.during_call, clock.now, start_time=document_started, duration=0.25)
         await _vendor_reply(clock, 0.5)
+        _log(request, GuardrailEventHooks.during_call, clock.now, start_time=document_started, duration=0.75)
         text_started: Final = clock.now
+        await _vendor_reply(clock, 0.5)
         clock.now += 0.125
-        _log(request, GuardrailEventHooks.during_call, clock.now, start_time=text_started, duration=0.125)
+        _log(request, GuardrailEventHooks.during_call, clock.now, start_time=text_started, duration=0.625)
 
     await _timed(beside, guardrail, clock)
     beside.record_latency_added()
