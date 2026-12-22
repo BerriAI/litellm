@@ -12238,12 +12238,12 @@ def _declared_endpoints(info: Mapping[str, object] | None) -> tuple[str, ...] | 
     )
 
 
-def _shared_supported_endpoints(infos: Iterable[Mapping[str, object] | None]) -> tuple[str, ...]:
-    """The endpoints every info that declares `supported_endpoints` agrees on, in the
-    first declaration's order, so a listed name never advertises an endpoint that one
-    of its deployments would reject.
+def _shared_supported_endpoints(declarations: Iterable[tuple[str, ...] | None]) -> tuple[str, ...]:
+    """The endpoints every declared `supported_endpoints` list agrees on, in the first
+    declaration's order, so a listed name never advertises an endpoint that one of its
+    deployments would reject.
     """
-    declared: Final = tuple(endpoints for endpoints in map(_declared_endpoints, infos) if endpoints is not None)
+    declared: Final = tuple(endpoints for endpoints in declarations if endpoints is not None)
     if not declared:
         return ()
     return tuple(endpoint for endpoint in declared[0] if all(endpoint in other for other in declared[1:]))
@@ -12334,13 +12334,15 @@ def create_model_info_response(
     if max_output_tokens is not None:
         base["max_output_tokens"] = max_output_tokens
 
-    routable_infos: Final = (
-        llm_router.registry().group(lookup_model, field="deployment_model_info", team_id=team_id)
+    routable_endpoints: Final = (
+        llm_router.registry().group(lookup_model, field="supported_endpoints", team_id=team_id)
         if llm_router is not None
         else ()
     )
     supported_endpoints: Final = _shared_supported_endpoints(
-        routable_infos if routable_infos else tuple(candidates[0] for candidates in candidate_sets if candidates)
+        routable_endpoints
+        if routable_endpoints
+        else (_declared_endpoints(candidates[0]) for candidates in candidate_sets if candidates)
     )
     listed: Final[ModelInfoResponse] = (
         {**base, "supported_endpoints": supported_endpoints} if supported_endpoints else base

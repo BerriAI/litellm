@@ -71,7 +71,7 @@ from litellm.types.router import (
 )
 from litellm.types.utils import COST_MAP_LOOKUP_KEY, ModelInfo, echoed_cost_map_fields
 from litellm.types.utils import ModelInfo as ModelMapInfo
-from litellm.utils import get_utc_datetime, is_generalized_model_info
+from litellm.utils import catalog_with_runtime_registrations, get_utc_datetime, is_generalized_model_info
 
 if TYPE_CHECKING:
     from litellm.router_rust.surface.registry import GroupCounters
@@ -176,6 +176,16 @@ def _widest_limit(model_infos: Sequence[Mapping[str, object]], field: str) -> in
         if limit is not None
     )
     return max(limits) if limits else None
+
+
+def _endpoint_list(endpoints: object) -> tuple[str, ...] | None:
+    if not isinstance(endpoints, (list, tuple)):
+        return None
+    return tuple(
+        endpoint
+        for endpoint in cast("Sequence[object]", endpoints)  # cast-ok: isinstance leaves the item type unknown
+        if isinstance(endpoint, str)
+    )
 
 
 def _operator_max_input_tokens(deployment: Mapping[str, object]) -> int | None:
@@ -286,6 +296,7 @@ class HostModelInfo:
     _core_usage_store: RouterUsage
     _has_wildcard_catalog: bool
     _group_counters_cache: dict[str, "GroupCounters"]  # mutable-ok: by model group
+    _deployment_catalog_keys: dict[tuple[str, str], str | None]  # mutable-ok: by deployment id and model
 
     def _live_handle(self) -> "RouterCoreHandle | None": ...  # the registry's: the handle ``RustCore`` set
 
@@ -893,6 +904,45 @@ class HostModelInfo:
         return tuple(
             _operator_max_input_tokens(deployment) for deployment in self._routable_deployments(model_name, team_id)
         )
+
+    def _core_get_routable_supported_endpoints(
+        self, model_name: str, team_id: str | None = None
+    ) -> tuple[tuple[str, ...] | None, ...]:
+        """
+        Return the supported_endpoints of each deployment a request from team_id to
+        model_name can route to (see _routable_deployments), in model_list order: the
+        list its own model_info declares, else the one the catalog holds for its
+        underlying model, else None. A list another deployment of the same underlying
+        model declared is never read.
+
+        Returns an empty tuple for wildcard-expanded or unknown names.
+        """
+        return tuple(
+            self._deployment_supported_endpoints(deployment)
+            for deployment in self._routable_deployments(model_name, team_id)
+        )
+
+    def _deployment_supported_endpoints(self, deployment: Mapping[str, object]) -> tuple[str, ...] | None:
+        model_info: Final = _configured_model_info(deployment)
+        declared: Final = _endpoint_list(model_info.get("supported_endpoints"))
+        if declared is not None:
+            return declared
+        catalog_key: Final = self._deployment_catalog_key(model_info.get("id"), deployment)
+        catalog_entry: Final = None if catalog_key is None else catalog_with_runtime_registrations().get(catalog_key)
+        return None if catalog_entry is None else _endpoint_list(catalog_entry.get("supported_endpoints"))
+
+    def _deployment_catalog_key(self, deployment_id: object, deployment: Mapping[str, object]) -> str | None:
+        model: Final = (as_str_mapping(deployment.get("litellm_params")) or {}).get("model")
+        if not isinstance(deployment_id, str) or not isinstance(model, str):
+            return None
+        cache_key: Final = (deployment_id, model)
+        if cache_key in self._deployment_catalog_keys:
+            return self._deployment_catalog_keys[cache_key]
+        resolved: Final = as_str_mapping(self._routable_deployment_model_info(deployment))
+        found: Final = None if resolved is None else resolved.get(COST_MAP_LOOKUP_KEY)
+        catalog_key: Final = found if isinstance(found, str) else None
+        self._deployment_catalog_keys[cache_key] = catalog_key
+        return catalog_key
 
     def _group_usage_counters(self, model_group: str) -> tuple[tuple[UsageCounter, ...], ...] | None:
         """This minute's tpm and rpm counters of every deployment in ``model_group`` (can be a wildcard route),
