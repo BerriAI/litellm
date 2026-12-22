@@ -5684,8 +5684,10 @@ class LiteLLM_JWTAuth(LiteLLMPydanticObjectBase):
             "If True, when a configured team_id_jwt_field / team_ids_jwt_field "
             "claim is present but does not resolve to any known team, defer to "
             "the single-team DB fallback (caller's only team membership) "
-            "instead of raising. Default False preserves strict claim-based "
-            "authorization."
+            "instead of raising. With team_id_upsert on, a caller without exactly "
+            "one team membership gets a 401 when the claimed team, or the "
+            "team_id_default team when the token has no claim, cannot be created. "
+            "Default False preserves strict claim-based authorization."
         ),
     )
     fallback_to_db_teams: bool = Field(
