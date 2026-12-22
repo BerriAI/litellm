@@ -200,7 +200,7 @@ from litellm.llms.openai.common_utils import get_openai_credentials
 from litellm.llms.openai_like.common_utils import (
     accepts_openai_key,
     missing_json_provider_key_error,
-    raise_if_openai_compatible_provider_key_missing,
+    missing_openai_compatible_provider_key_error,
     with_canonical_authorization,
 )
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
@@ -2411,9 +2411,12 @@ def _complete_text_completion_openai(
     api_key = api_key or litellm.api_key or _openai_key_fallback(custom_llm_provider)
 
     headers = with_canonical_authorization(custom_llm_provider, headers or litellm.headers)
-    raise_if_openai_compatible_provider_key_missing(
-        custom_llm_provider, model, api_key, client is not None, _FORWARDED_HEADERS_ADAPTER.validate_python(headers)
-    )
+    if (
+        no_text_completion_key_error := missing_openai_compatible_provider_key_error(
+            custom_llm_provider, model, api_key, client is not None, _FORWARDED_HEADERS_ADAPTER.validate_python(headers)
+        )
+    ) is not None:
+        raise no_text_completion_key_error
 
     ## LOAD CONFIG - if set
     config: Final = litellm.OpenAITextCompletionConfig.get_config()
@@ -2655,7 +2658,11 @@ def _complete_custom_openai(
     timeout: Final = ctx.timeout
 
     # for deepinfra/perplexity/anyscale/groq/friendliai we check in get_llm_provider and pass in the api base from there
-    api_base = _resolve_openai_api_base(api_base)
+    api_base = (
+        api_base or get_secret_str("XINFERENCE_API_BASE") or "http://127.0.0.1:9997/v1"
+        if custom_llm_provider == "xinference"
+        else _resolve_openai_api_base(api_base)
+    )
     if oauth_token is None and (missing_key_error := _missing_provider_key_error(ctx)) is not None:
         raise missing_key_error
     _validate_vispark_api_key(
@@ -2711,14 +2718,17 @@ def _complete_custom_openai(
             else dict(copilot_headers)
         )
 
-    raise_if_openai_compatible_provider_key_missing(
-        custom_llm_provider,
-        model,
-        api_key,
-        isinstance(client, (openai.OpenAI, openai.AsyncOpenAI)),
-        _FORWARDED_HEADERS_ADAPTER.validate_python(headers),
-        _FORWARDED_HEADERS_ADAPTER.validate_python(extra_headers),
-    )
+    if (
+        no_provider_key_error := missing_openai_compatible_provider_key_error(
+            custom_llm_provider,
+            model,
+            api_key,
+            isinstance(client, (openai.OpenAI, openai.AsyncOpenAI)),
+            _FORWARDED_HEADERS_ADAPTER.validate_python(headers),
+            _FORWARDED_HEADERS_ADAPTER.validate_python(extra_headers),
+        )
+    ) is not None:
+        raise no_provider_key_error
 
     request_headers: Final = headers
     attribution_source: Final = (
@@ -3573,13 +3583,12 @@ def _complete_text_completion_inception(
     # caller passes their own key.
     if passed_api_base is None or api_key:
         api_key = api_key or litellm.inception_key or get_secret_str("INCEPTION_API_KEY")
-    raise_if_openai_compatible_provider_key_missing(
-        "text-completion-inception",
-        model,
-        api_key,
-        client is not None,
-        _FORWARDED_HEADERS_ADAPTER.validate_python(headers),
-    )
+    if (
+        no_inception_key_error := missing_openai_compatible_provider_key_error(
+            "text-completion-inception", model, api_key, client is not None
+        )
+    ) is not None:
+        raise no_inception_key_error
 
     _response = openai_text_completions.completion(
         model=model,

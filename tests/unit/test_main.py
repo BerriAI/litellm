@@ -17495,3 +17495,60 @@ def test_openai_compatible_provider_sends_its_own_key_when_the_openai_key_is_als
     )
 
     assert route.calls.last.request.headers["authorization"] == "Bearer cerebras-value"
+
+
+def test_xinference_key_goes_to_the_xinference_base_not_the_openai_one(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("XINFERENCE_API_KEY", "xinference-value")
+    monkeypatch.setenv("XINFERENCE_API_BASE", "https://xinference.internal/v1")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://openai.internal/v1")
+    openai_route: Final = respx_mock.route(host="openai.internal").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+    xinference_route: Final = respx_mock.post("https://xinference.internal/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    litellm.completion(model="xinference/some-model", messages=[{"role": "user", "content": "ping"}])
+
+    assert openai_route.call_count == 0
+    assert xinference_route.calls.last.request.headers["authorization"] == "Bearer xinference-value"
+
+
+def test_caller_authorization_header_replaces_the_openai_key_for_another_provider(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    route: Final = respx_mock.post("https://provider.internal/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    litellm.completion(
+        model="cerebras/some-model",
+        messages=[{"role": "user", "content": "ping"}],
+        api_base="https://provider.internal/v1",
+        extra_headers={"Authorization": "Bearer caller-value"},
+    )
+
+    assert [call.request.headers["authorization"] for call in route.calls] == ["Bearer caller-value"]
+
+
+def test_inception_fim_with_only_a_caller_authorization_header_never_receives_the_openai_key(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    route: Final = respx_mock.route().mock(return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY))
+
+    with pytest.raises(litellm.AuthenticationError):
+        litellm.completion(
+            model="text-completion-inception/some-model",
+            messages=[{"role": "user", "content": "ping"}],
+            api_base="https://provider.internal/v1",
+            headers={"Authorization": "Bearer caller-value"},
+        )
+
+    assert route.call_count == 0

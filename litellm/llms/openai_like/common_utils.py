@@ -104,18 +104,18 @@ def accepts_openai_key(custom_llm_provider: str | None) -> bool:
     return custom_llm_provider is None or custom_llm_provider in _OPENAI_KEY_PROVIDERS
 
 
-def raise_if_openai_compatible_provider_key_missing(
+def missing_openai_compatible_provider_key_error(
     custom_llm_provider: str | None,
     model: str,
     api_key: str | None,
     uses_openai_client: bool,
     *forwarded_headers: Mapping[str, object] | None,
-) -> None:
+) -> AuthenticationError | None:
     if api_key or uses_openai_client or accepts_openai_key(custom_llm_provider):
-        return
+        return None
     if any(_sets_authorization(headers) for headers in forwarded_headers):
-        return
-    raise AuthenticationError(
+        return None
+    return AuthenticationError(
         message=f"No API key found for {custom_llm_provider}. Set its API key environment variable or pass api_key",
         llm_provider=custom_llm_provider or "",
         model=model,
