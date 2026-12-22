@@ -183,3 +183,30 @@ async def test_should_batch_by_row_count():
         lines = chunk.split(b"\n")
         data_lines = [line for line in lines[1:] if line.strip()]
         assert len(data_lines) <= VANTAGE_MAX_ROWS_PER_UPLOAD
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("row_size", [1, 1000])
+async def test_a_day_that_outgrows_one_upload_replaces_its_smaller_version(row_size: int) -> None:
+    uploads: dict[str, bytes] = {}
+
+    async def post(url: str, *, headers: dict[str, str], files: dict[str, tuple[str, bytes, str]]) -> MagicMock:
+        filename, content, _ = files["csv"]
+        uploads[filename] = content
+        return MagicMock()
+
+    client = MagicMock()
+    client.post = post
+    dest = FocusVantageDestination(prefix="exports", config=_config())
+    row_counts = (10, VANTAGE_MAX_ROWS_PER_UPLOAD, 2 * VANTAGE_MAX_ROWS_PER_UPLOAD + 1)
+
+    with patch(MOCK_TARGET, return_value=client):
+        for row_count in row_counts:
+            rows = [f"{number:05d}".ljust(row_size, "x") for number in reversed(range(row_count))]
+            content = "\n".join(("ChargeCategory", *rows, "")).encode()
+            await dest.deliver(content=content, time_window=_window(), filename="usage.csv")
+
+            held = [line for upload in uploads.values() for line in upload.decode().splitlines()[1:]]
+            assert sorted(held) == sorted(rows)
+            assert all(len(upload) <= VANTAGE_MAX_BYTES_PER_UPLOAD for upload in uploads.values())
+            assert all(upload.startswith(b"ChargeCategory\n") for upload in uploads.values())

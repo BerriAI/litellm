@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Final
 
 from litellm._logging import verbose_logger
@@ -86,6 +86,33 @@ def _strip_unsupported_columns(csv_bytes: bytes) -> bytes:
     return output.getvalue().encode("utf-8")
 
 
+def _split_csv(csv_bytes: bytes) -> Iterator[bytes]:
+    """Yield CSVs that each repeat the header and stay within the Vantage row and size limits.
+
+    A row that exceeds the size limit on its own cannot be split further and is skipped with a warning.
+    """
+    header, *lines = csv_bytes.split(b"\n")
+    empty_size: Final = len(header) + 1
+    batch: list[bytes] = []
+    batch_size = empty_size
+    for line in lines:
+        if not line.strip():
+            continue
+        line_size = len(line) + 1
+        if empty_size + line_size > VANTAGE_MAX_BYTES_PER_UPLOAD:
+            verbose_logger.warning("Vantage destination: skipping oversized row (%d bytes)", line_size)
+            continue
+        if batch and (
+            len(batch) == VANTAGE_MAX_ROWS_PER_UPLOAD or batch_size + line_size > VANTAGE_MAX_BYTES_PER_UPLOAD
+        ):
+            yield b"\n".join((header, *batch, b""))
+            batch, batch_size = [], empty_size
+        batch.append(line)
+        batch_size += line_size
+    if batch:
+        yield b"\n".join((header, *batch, b""))
+
+
 class FocusVantageDestination(FocusDestination):
     """Upload FOCUS CSV exports to the Vantage cost-import API."""
 
@@ -165,97 +192,19 @@ class FocusVantageDestination(FocusDestination):
     async def _upload_batched(self, client: AsyncHTTPHandler, csv_bytes: bytes, filename: str) -> None:
         """Split the CSV into batches and upload each.
 
+        The first batch keeps the plain filename, so a file that outgrows one upload still replaces its
+        earlier, smaller version.
+
         Continues uploading remaining batches even if one fails, then raises
         the first error encountered so callers know the export was partial.
         """
-        lines: Final = csv_bytes.split(b"\n")
-        header: Final = lines[0]
-        data_lines: Final = [line for line in lines[1:] if line.strip()]
-
         first_error: Exception | None = None
-        batch_num = 0
-        for start in range(0, len(data_lines), VANTAGE_MAX_ROWS_PER_UPLOAD):
-            batch_lines = data_lines[start : start + VANTAGE_MAX_ROWS_PER_UPLOAD]
-            batch_csv = header + b"\n" + b"\n".join(batch_lines) + b"\n"
-
-            try:
-                # If a single batch still exceeds 2 MB, split further by size
-                if len(batch_csv) > VANTAGE_MAX_BYTES_PER_UPLOAD:
-                    await self._upload_size_limited(client, header, batch_lines, filename, batch_num)
-                else:
-                    batch_filename = f"{filename}.part{batch_num}"
-                    await self._upload_csv(client, batch_csv, batch_filename)
-            except Exception as e:
-                verbose_logger.error("Vantage destination: batch %d failed: %s", batch_num, e)
-                if first_error is None:
-                    first_error = e
-            batch_num += 1
-
-        if first_error is not None:
-            raise first_error
-
-    async def _upload_size_limited(
-        self,
-        client: AsyncHTTPHandler,
-        header: bytes,
-        data_lines: list[bytes],
-        filename: str,
-        batch_offset: int,
-    ) -> None:
-        """Upload lines in chunks that stay under the 2 MB size limit.
-
-        Individual rows that exceed the limit on their own are skipped with
-        a warning — they cannot be split further.  Sub-batch failures are
-        recorded and the first error is re-raised after all sub-batches have
-        been attempted, consistent with ``_upload_batched``.
-        """
-        current_chunk: list[bytes] = []
-        current_size = len(header) + 1  # header + newline
-        sub_batch = 0
-        header_size: Final = len(header) + 1
-        first_error: Exception | None = None
-
-        for line in data_lines:
-            line_size = len(line) + 1  # line + newline
-
-            # Skip individual rows that exceed the limit on their own
-            if header_size + line_size > VANTAGE_MAX_BYTES_PER_UPLOAD:
-                verbose_logger.warning(
-                    "Vantage destination: skipping oversized row (%d bytes)",
-                    line_size,
-                )
-                continue
-
-            if current_size + line_size > VANTAGE_MAX_BYTES_PER_UPLOAD and current_chunk:
-                batch_csv = header + b"\n" + b"\n".join(current_chunk) + b"\n"
-                batch_filename = f"{filename}.part{batch_offset}_{sub_batch}"
-                try:
-                    await self._upload_csv(client, batch_csv, batch_filename)
-                except Exception as e:
-                    verbose_logger.error(
-                        "Vantage destination: sub-batch %s failed: %s",
-                        batch_filename,
-                        e,
-                    )
-                    if first_error is None:
-                        first_error = e
-                current_chunk = []
-                current_size = header_size
-                sub_batch += 1
-            current_chunk.append(line)
-            current_size += line_size
-
-        if current_chunk:
-            batch_csv = header + b"\n" + b"\n".join(current_chunk) + b"\n"
-            batch_filename = f"{filename}.part{batch_offset}_{sub_batch}"
+        for batch_num, batch_csv in enumerate(_split_csv(csv_bytes)):
+            batch_filename = f"{filename}.part{batch_num}" if batch_num else filename
             try:
                 await self._upload_csv(client, batch_csv, batch_filename)
             except Exception as e:
-                verbose_logger.error(
-                    "Vantage destination: sub-batch %s failed: %s",
-                    batch_filename,
-                    e,
-                )
+                verbose_logger.error("Vantage destination: batch %s failed: %s", batch_filename, e)
                 if first_error is None:
                     first_error = e
 
