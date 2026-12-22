@@ -1222,6 +1222,27 @@ def test_shared_schema_normalization_utilities():
     assert normalize_tool_schema("not_a_dict") == "not_a_dict"
 
 
+def test_normalize_json_schema_types_normalizes_union_type_lists() -> None:
+    from litellm.litellm_core_utils.json_validation_rule import normalize_json_schema_types
+
+    schema: Final[dict[str, object]] = {
+        "type": ["OBJECT", "NULL"],
+        "properties": {
+            "name": {"type": ["STRING", "NULL"]},
+            "count": {"type": ["INTEGER", "NUMBER", "string"]},
+            "tags": {"type": "ARRAY", "items": {"type": ["STRING", "BOOLEAN"]}},
+        },
+    }
+    assert normalize_json_schema_types(schema) == {
+        "type": ["object", "null"],
+        "properties": {
+            "name": {"type": ["string", "null"]},
+            "count": {"type": ["integer", "number", "string"]},
+            "tags": {"type": "array", "items": {"type": ["string", "boolean"]}},
+        },
+    }
+
+
 @pytest.mark.asyncio
 async def test_google_generate_content_with_openai():
     """ """
