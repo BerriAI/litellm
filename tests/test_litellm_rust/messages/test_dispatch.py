@@ -1065,7 +1065,7 @@ async def test_other_providers_keep_python_for_the_same_features(
 @pytest.mark.parametrize(
     ("model", "model_info", "native"),
     (
-        pytest.param("azure_ai/Phi-4", {"supported_endpoints": ["/v1/messages"]}, False, id="non-claude-passthrough"),
+        pytest.param("azure_ai/Phi-4", {"supported_endpoints": ["/v1/messages"]}, True, id="non-claude-passthrough"),
         pytest.param("azure_ai/Phi-4", None, False, id="non-claude-chat-bridge"),
         pytest.param("azure_ai/sonnet-prod", None, False, id="alias-without-claude"),
         pytest.param(
@@ -1116,7 +1116,7 @@ async def test_azure_ai_runs_on_rust_only_where_its_claude_config_serves_the_cal
         pytest.param(
             "azure_ai/Phi-4",
             {"model_info": {"supported_endpoints": ["/v1/messages"]}},
-            False,
+            True,
             id="azure-ai-non-claude-passthrough",
         ),
         pytest.param(BEDROCK_INVOKE_MODEL, {}, True, id="bedrock-invoke"),

@@ -1898,6 +1898,7 @@ mod tests {
                 MessagesTransformContext {
                     thinking: ThinkingContext {
                         capabilities: sampling_removed(),
+                        deployment: Default::default(),
                         budgets: ThinkingBudgets {
                             low: 2000,
                             ..ThinkingBudgets::default()

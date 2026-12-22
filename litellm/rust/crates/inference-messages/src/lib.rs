@@ -28,7 +28,7 @@ use litellm_llms_types::recognized::Recognized;
 use litellm_secrets::source::SecretSource;
 use std::sync::Arc;
 
-use crate::common_utils::messages_provider;
+use crate::common_utils::{deployment_provider, messages_provider};
 
 pub use common_utils::merge_messages_header_sources;
 pub use encoding::DecodingError;
@@ -46,8 +46,8 @@ pub use transport::{
     Delivered, Transport, TransportRequest, TransportResponse, UnencodableHeader, UnsendableUrl,
 };
 pub use types::{
-    MessagesBody, MessagesCall, MessagesCallResponse, MessagesSettings, MessagesShaping,
-    VertexShaping, litellm_params, messages_body,
+    DeploymentPassthrough, MessagesBody, MessagesCall, MessagesCallResponse, MessagesSettings,
+    MessagesShaping, VertexShaping, litellm_params, messages_body,
 };
 pub use usage::{Unpriced, detect_unpriced, searches};
 pub use workload_identity::WorkloadIdentity;
@@ -279,8 +279,12 @@ impl MessagesRoute {
             call.custom_llm_provider.as_deref(),
             "messages",
         )?;
-        let config = messages_provider(provider.provider, provider.model)
-            .ok_or_else(|| Error::InvalidProvider(<&str>::from(provider.provider).to_string()))?;
+        let config = match call.shaping.settings.deployment_passthrough {
+            Some(passthrough) => deployment_provider(provider.provider, passthrough),
+            None => messages_provider(provider.provider, provider.model).ok_or_else(|| {
+                Error::InvalidProvider(<&str>::from(provider.provider).to_string())
+            })?,
+        };
         Ok(ResolvedProvider {
             config,
             model: provider.model.to_owned(),

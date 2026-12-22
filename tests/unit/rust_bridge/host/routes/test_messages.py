@@ -130,6 +130,7 @@ def test_settings_project_caller_configuration_without_resolving_a_model(monkeyp
         "detached_drain_limit": None,
         "connect_retry": False,
         "proxy_serves_safeguards": False,
+        "deployment_passthrough": None,
         "pricing": None,
     }
 
@@ -741,6 +742,80 @@ def test_a_missing_key_names_the_env_var_of_the_provider_called(provider: str, e
 
     assert isinstance(mapped, litellm.AuthenticationError)
     assert env_name in str(mapped)
+
+
+@pytest.mark.parametrize(
+    ("model", "model_info", "expected"),
+    (
+        ("hosted_vllm/m", {"supported_endpoints": ["/v1/messages"]}, {"cache_control_ttl": False, "thinking": {}}),
+        (
+            "azure_ai/Phi-4",
+            {
+                "supported_endpoints": ["/v1/messages"],
+                "cache_control_ttl": True,
+                "thinking_always_on": True,
+                "supports_between_tools_thinking": True,
+            },
+            {
+                "cache_control_ttl": True,
+                "thinking": {"thinking_always_on": True, "supports_between_tools_thinking": True},
+            },
+        ),
+        ("azure_ai/claude-sonnet-4-5", {"supported_endpoints": ["/v1/messages"]}, None),
+        ("hosted_vllm/m", {"supported_endpoints": ["/v1/chat/completions"]}, None),
+        ("hosted_vllm/m", None, None),
+    ),
+)
+@pytest.mark.parametrize("mock_response", (None, "hello"))
+def test_a_deployment_serving_messages_itself_hands_its_declared_flags_to_rust(
+    model: str,
+    model_info: Mapping[str, object] | None,
+    expected: Mapping[str, object] | None,
+    mock_response: str | None,
+) -> None:
+    request: Final = {
+        "model": model,
+        "messages": [],
+        "max_tokens": 1,
+        "api_base": "https://host.test",
+        "model_info": model_info,
+        "mock_response": mock_response,
+    }
+
+    assert messages_host.settings(request, request)["deployment_passthrough"] == expected
+
+
+def test_a_deployment_serving_messages_itself_without_a_base_is_refused_as_python_refuses_it() -> None:
+    request: Final = {
+        "model": "hosted_vllm/m",
+        "messages": [],
+        "max_tokens": 1,
+        "model_info": {"supported_endpoints": ["/v1/messages"]},
+    }
+
+    with pytest.raises(ValueError, match="api_base is required to forward"):
+        messages_host.settings(request, request)
+
+
+@pytest.mark.parametrize(
+    ("extra", "answered_by"),
+    (
+        ({"mock_response": "hello"}, "mock_response"),
+        ({"tools": [{"type": "mcp", "server_url": "litellm_proxy"}]}, "mcp_gateway"),
+    ),
+)
+def test_a_deployment_serving_messages_itself_needs_no_base_when_the_provider_is_not_called(
+    extra: Mapping[str, object], answered_by: str
+) -> None:
+    request: Final = {
+        "model": "hosted_vllm/m",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 1,
+        "model_info": {"supported_endpoints": ["/v1/messages"]},
+        **extra,
+    }
+
+    assert messages_host.settings(request, request)[answered_by]
 
 
 def test_a_native_read_timeout_maps_to_the_public_timeout_with_python_text() -> None:

@@ -38,7 +38,7 @@ use litellm_llms::base_llm::{
         resolve_auth,
     },
     messages::{
-        context::MessagesTransformContext,
+        context::{MessagesTransformContext, ThinkingContext},
         final_turn::final_turn_opens_with_unsigned_thinking,
         tools::ToolCustomField,
         transformation::{BaseMessagesConfig, FederatedEnvironment},
@@ -534,7 +534,16 @@ fn secret_lookup<'a>(
 }
 
 fn transform_context(shaping: &MessagesShaping) -> MessagesTransformContext {
+    let context = MessagesTransformContext::new(shaping.capabilities, shaping.settings.drop_params);
     MessagesTransformContext {
+        thinking: ThinkingContext {
+            deployment: shaping
+                .settings
+                .deployment_passthrough
+                .map(|passthrough| passthrough.thinking)
+                .unwrap_or_default(),
+            ..context.thinking
+        },
         drops_unsupported_params: shaping.settings.drops_unsupported_params,
         global_drop_params: shaping.settings.global_drop_params,
         proxy_serves_safeguards: shaping.settings.proxy_serves_safeguards,
@@ -543,7 +552,7 @@ fn transform_context(shaping: &MessagesShaping) -> MessagesTransformContext {
             .base_model
             .as_deref()
             .is_some_and(is_claude_model),
-        ..MessagesTransformContext::new(shaping.capabilities, shaping.settings.drop_params)
+        ..context
     }
 }
 
