@@ -627,51 +627,6 @@ class TestSlackAlerting(unittest.TestCase):
         self.slack_alerting.update_values(alerting_args={"slack_alerting": "True"})
         assert self.slack_alerting.periodic_started == True
 
-    @patch("litellm.integrations.SlackAlerting.slack_alerting.datetime")
-    def test_alert_type_in_formatted_message(self, mock_datetime):
-        # Setup mocks
-        mock_datetime.now.return_value.strftime.return_value = "12:34:56"
-
-        # Import required types
-        from litellm.types.integrations.slack_alerting import AlertType
-
-        # Create a simple test message to check formatting
-        alert_type = AlertType.llm_exceptions
-        level = "Medium"
-        message = "Test alert message"
-        current_time = "12:34:56"
-
-        # Test the specific formatting logic we're interested in
-        alert_type_formatted = f"Alert type: `{alert_type.name}`\n"
-        formatted_message = (
-            f"{alert_type_formatted}\n Level: `{level}`\nTimestamp: `{current_time}`\n\nMessage: {message}"
-        )
-
-        # Verify alert_type is in the formatted message as expected
-        self.assertIn("Alert type: `llm_exceptions`", formatted_message)
-        self.assertIn("Level: `Medium`", formatted_message)
-        self.assertIn("Timestamp: `12:34:56`", formatted_message)
-        self.assertIn("Message: Test alert message", formatted_message)
-
-    def test_original_redis_error_reproduction(self):
-        """Test that reproduces the original Redis serialization error."""
-        # This test verifies that the original error would occur without our fix
-        outage_value = {
-            "alerts": [408],
-            "deployment_ids": {"zapier-multi-provider-gemini-2.5-flash-1ite-vertex"},
-            "last_updated_at": 1760601633.6620142,
-            "major_alert_sent": False,
-            "minor_alert_sent": False,
-            "provider_region_id": "vertex_aius-east1",
-        }
-
-        # This should raise a TypeError due to set not being JSON serializable
-        with self.assertRaises(TypeError) as context:
-            json.dumps(outage_value)
-
-        # Verify the specific error message
-        self.assertIn("Object of type set is not JSON serializable", str(context.exception))
-
     def test_fixed_redis_serialization(self):
         """Test that our fix resolves the Redis serialization error."""
         # Same data that caused the original error
@@ -1753,3 +1708,90 @@ async def test_key_created_email_reports_failure_when_the_smtp_server_refuses(mo
     )
 
     assert delivered is False
+
+
+@pytest.mark.asyncio
+async def test_key_created_email_carries_the_usable_key_instead_of_its_hash(monkeypatch):
+    sent_html: Final[list[str]] = []
+
+    async def capture_email(receiver_email, subject, html):
+        sent_html.append(html)
+        return True
+
+    monkeypatch.setattr("litellm.proxy.utils.send_email", capture_email)
+
+    delivered = await SlackAlerting(alerting=["email"]).send_key_created_or_user_invited_email(
+        webhook_event=WebhookEvent(
+            event="key_created",
+            event_group=Litellm_EntityType.KEY,
+            event_message="API Key Created",
+            token="hashed-token",
+            spend=0.0,
+            max_budget=None,
+            user_id="alice",
+            user_email="alice@example.com",
+        ),
+        virtual_key="usable-virtual-key",
+    )
+
+    assert delivered is True
+    assert "usable-virtual-key" in sent_html[0]
+    assert "hashed-token" not in sent_html[0]
+
+
+@pytest.mark.asyncio
+async def test_key_created_email_shows_a_custom_key_with_markup_characters_as_typed(monkeypatch):
+    sent_html: Final[list[str]] = []
+
+    async def capture_email(receiver_email, subject, html):
+        sent_html.append(html)
+        return True
+
+    monkeypatch.setattr("litellm.proxy.utils.send_email", capture_email)
+
+    await SlackAlerting(alerting=["email"]).send_key_created_or_user_invited_email(
+        webhook_event=WebhookEvent(
+            event="key_created",
+            event_group=Litellm_EntityType.KEY,
+            event_message="API Key Created",
+            token="hashed-token",
+            spend=0.0,
+            max_budget=None,
+            user_id="alice",
+            user_email="alice@example.com",
+        ),
+        virtual_key="custom<b>&key",
+    )
+
+    assert "custom&lt;b&gt;&amp;key" in sent_html[0]
+    assert "custom<b>&key" not in sent_html[0]
+
+
+@pytest.mark.asyncio
+async def test_key_created_email_leaves_the_key_out_when_the_operator_turns_it_off(monkeypatch):
+    sent_html: Final[list[str]] = []
+
+    async def capture_email(receiver_email, subject, html):
+        sent_html.append(html)
+        return True
+
+    monkeypatch.setattr("litellm.proxy.utils.send_email", capture_email)
+    monkeypatch.setenv("EMAIL_INCLUDE_API_KEY", "false")
+
+    await SlackAlerting(alerting=["email"]).send_key_created_or_user_invited_email(
+        webhook_event=WebhookEvent(
+            event="key_created",
+            event_group=Litellm_EntityType.KEY,
+            event_message="API Key Created",
+            token="hashed-token",
+            spend=0.0,
+            max_budget=None,
+            user_id="alice",
+            user_email="alice@example.com",
+        ),
+        virtual_key="usable-virtual-key",
+    )
+
+    assert "usable-virtual-key" not in sent_html[0]
+    assert "hashed-token" not in sent_html[0]
+    assert "retrieve from dashboard" in sent_html[0]

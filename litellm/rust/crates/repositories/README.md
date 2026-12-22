@@ -53,6 +53,7 @@ crates/repositories/
 - A write of more than one statement runs in `Database::transaction`, inside `Database::run`. It commits when the steps return `Ok` and rolls back otherwise, so the retry `run` makes on a stale plan starts from nothing
 - A write to a team's roster takes `pg_advisory_xact_lock(hashtext(team_id))` first, then any user row, the order the Python management endpoints lock in. The roster is a JSON column both sides rewrite, so skipping the lock loses updates and another order can deadlock
 - Row types use `#[macro_rules_attribute::apply(crate::db_row)]` for the shared derives. Add `Serialize` by hand only when a row goes to the host unchanged, with `utc_timestamp` on its timestamp fields and `RawJson` for JSON columns the host parses itself
+- A row built with `to_jsonb` and handed to the host as `RawJson` overrides each `timestamp` column, not a `timestamptz` one, with `to_char` in the `+00:00` format `find_key_owners.sql` uses. `to_jsonb` writes a `timestamp` without an offset, which the host reads as a naive time, and a cast through `AT TIME ZONE 'UTC'` writes the session's offset
 - A helper used by more than one repository lives at the crate root as `pub(crate)`. Anything used by one repository stays in its folder
 - When two repositories need the same row, prefer each owning the query it needs. Raise a row type to `pub(crate)` only when both really run the same query
 

@@ -17,6 +17,7 @@ from litellm.anthropic_interface.exceptions import (
 )
 from litellm.integrations.custom_guardrail import ModifyResponseException
 from litellm.litellm_core_utils.agentic_followup_failure import is_agentic_followup_failure
+from litellm.litellm_core_utils.core_helpers import apply_best_effort_alias
 from litellm.litellm_core_utils.tool_fields import first_validation_error
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.anthropic.count_tokens.transformation import COUNT_TOKEN_OPTION_NAMES, without_dropped_paths
@@ -186,7 +187,7 @@ async def anthropic_response(
     )
 
     data: Final = await read_request_body(request=request)
-    base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
+    base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data, route_type="anthropic_messages")
     try:
         result: Final = await base_llm_response_processor.base_process_llm_request(
             request=request,
@@ -250,6 +251,7 @@ async def anthropic_response(
             user_api_key_dict=user_api_key_dict,
             original_exception=answered,
             request_data=base_llm_response_processor.data,
+            dispatched_call_type=base_llm_response_processor.route_type,
         )
         log_llm_api_exception(answered, base_llm_response_processor.litellm_call_id)
 
@@ -313,6 +315,11 @@ _COUNTED_LITELLM_PARAMS: Final = (
     "previous_response_id",
     "conversation",
     "truncation",
+    "instructions",
+    "stop_sequences",
+    "reasoning_effort",
+    "reasoning_summary",
+    "reasoningSummary",
 )
 
 
@@ -393,7 +400,8 @@ async def _count_tokens(
 
     try:
         request_data: Final = await read_request_body(request=request)
-        data: Final[dict] = {**request_data}
+        data: Final = dict[str, JsonValue](request_data)
+        apply_best_effort_alias(data)
 
         # Extract required fields
         model_name: Final = data.get("model")

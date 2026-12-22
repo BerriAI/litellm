@@ -91,7 +91,7 @@ def test_update_values_stores_alerting_state(proxy_logging):
 
 def test_update_values_with_only_redis_cache_does_not_touch_slack(proxy_logging):
     proxy_logging.slack_alerting_instance = MagicMock()
-    redis = MagicMock()
+    redis = MagicMock(store_settings=None)
     proxy_logging.update_values(redis_cache=redis)
     proxy_logging.slack_alerting_instance.update_values.assert_not_called()
     assert proxy_logging.internal_usage_cache.dual_cache.redis_cache is redis

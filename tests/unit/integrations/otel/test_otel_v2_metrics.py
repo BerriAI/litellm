@@ -140,9 +140,7 @@ def _build_call(
 
 def _logger(reader, *, enable_metrics: bool):
     return OpenTelemetryV2(
-        config=OpenTelemetryV2Config(
-            exporter="in_memory", enable_metrics=enable_metrics
-        ),
+        config=OpenTelemetryV2Config(exporter="in_memory", enable_metrics=enable_metrics),
         meter_provider=MeterProvider(metric_readers=[reader]),
     )
 
@@ -166,9 +164,7 @@ def _drive_success(reader, callback_settings_attributes=None, **call_overrides):
     logger = _logger(reader, enable_metrics=True)
     previous = litellm.callback_settings
     if callback_settings_attributes is not None:
-        litellm.callback_settings = {
-            "otel": {"attributes": callback_settings_attributes}
-        }
+        litellm.callback_settings = {"otel": {"attributes": callback_settings_attributes}}
     try:
         kwargs, response_obj, start, end = _build_call(**call_overrides)
         asyncio.run(logger.async_log_success_event(kwargs, response_obj, start, end))
@@ -194,6 +190,140 @@ def test_all_six_metrics_emitted_when_enabled():
     cost_points = metrics[TOKEN_COST]
     assert len(cost_points) == 1
     assert cost_points[0].sum == pytest.approx(RESPONSE_COST)
+
+
+@pytest.mark.parametrize("response_cost", [0, 0.0, 0.0123])
+def test_cost_metric_records_every_known_cost_including_zero(response_cost: float):
+    reader = InMemoryMetricReader()
+    kwargs, response_obj, start, end = _build_call()
+    kwargs["response_cost"] = response_cost
+    asyncio.run(_logger(reader, enable_metrics=True).async_log_success_event(kwargs, response_obj, start, end))
+
+    metrics = _metrics_by_name(reader)
+    cost_points = metrics.get(TOKEN_COST, [])
+    assert len(cost_points) == 1
+    assert cost_points[0].count == 1
+    assert cost_points[0].sum == pytest.approx(response_cost)
+    assert cost_points[0].attributes == metrics[OPERATION_DURATION][0].attributes
+
+
+def test_cost_metric_is_skipped_when_the_cost_is_unknown():
+    reader = InMemoryMetricReader()
+    kwargs, response_obj, start, end = _build_call()
+    kwargs["response_cost"] = None
+    asyncio.run(_logger(reader, enable_metrics=True).async_log_success_event(kwargs, response_obj, start, end))
+
+    metrics = _metrics_by_name(reader)
+    assert TOKEN_COST not in metrics
+    assert OPERATION_DURATION in metrics
+
+
+_UNFINISHED_BATCH_POLL: Final = {
+    "call_type": "aretrieve_batch",
+    "polled_batch_id": "batch_1",
+    "polled_batch_cost_is_final": False,
+}
+_FINISHED_BATCH_POLL: Final = {**_UNFINISHED_BATCH_POLL, "polled_batch_cost_is_final": True}
+
+
+@pytest.mark.parametrize("call", [{"call_type": "aget_responses"}, _UNFINISHED_BATCH_POLL])
+def test_cost_metric_is_skipped_when_zero_stands_for_a_cost_charged_elsewhere(call: dict[str, object]):
+    reader = InMemoryMetricReader()
+    kwargs, response_obj, start, end = _build_call()
+    kwargs.update(call, response_cost=0.0)
+    asyncio.run(_logger(reader, enable_metrics=True).async_log_success_event(kwargs, response_obj, start, end))
+
+    metrics = _metrics_by_name(reader)
+    assert TOKEN_COST not in metrics
+    assert OPERATION_DURATION in metrics
+
+
+def test_cost_metric_records_the_batch_poll_that_settles_the_cost():
+    reader = InMemoryMetricReader()
+    kwargs, response_obj, start, end = _build_call()
+    kwargs.update(_FINISHED_BATCH_POLL, response_cost=0.0)
+    asyncio.run(_logger(reader, enable_metrics=True).async_log_success_event(kwargs, response_obj, start, end))
+
+    cost_points = _metrics_by_name(reader).get(TOKEN_COST, [])
+    assert [(dp.count, dp.sum) for dp in cost_points] == [(1, 0.0)]
+
+
+def test_cost_metric_is_skipped_when_zero_stands_for_an_unknown_price():
+    reader = InMemoryMetricReader()
+    kwargs, response_obj, start, end = _build_call()
+    kwargs.update(response_cost=0.0, response_price_is_known=False)
+    asyncio.run(_logger(reader, enable_metrics=True).async_log_success_event(kwargs, response_obj, start, end))
+
+    metrics = _metrics_by_name(reader)
+    assert TOKEN_COST not in metrics
+    assert OPERATION_DURATION in metrics
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("pricing", "expected"),
+    [({}, []), ({"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}, [(1, 0.0)])],
+    ids=["no price", "priced at zero"],
+)
+def test_cost_metric_of_a_real_call_tells_a_free_model_from_one_without_a_price(
+    monkeypatch: pytest.MonkeyPatch, stream: bool, pricing: dict[str, float], expected: list[tuple[int, float]]
+):
+    reader = InMemoryMetricReader()
+    monkeypatch.setattr(litellm, "callbacks", [_logger(reader, enable_metrics=True)])
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "deployment",
+                "litellm_params": {
+                    "model": "openai/model-missing-from-the-cost-map",
+                    "api_key": "unused",
+                    "mock_response": "hello",
+                    **pricing,
+                },
+            }
+        ]
+    )
+
+    async def call() -> None:
+        response = await router.acompletion(
+            model="deployment", messages=[{"role": "user", "content": "hi"}], stream=stream
+        )
+        if stream:
+            async for _ in response:
+                pass
+        for _ in range(100):
+            if OPERATION_DURATION in _metrics_by_name(reader):
+                return
+            await asyncio.sleep(0.05)
+
+    asyncio.run(call())
+
+    metrics = _metrics_by_name(reader)
+    assert OPERATION_DURATION in metrics
+    assert [(dp.count, dp.sum) for dp in metrics.get(TOKEN_COST, [])] == expected
+
+
+def test_cost_metric_records_a_call_priced_at_zero_by_its_own_arguments(monkeypatch: pytest.MonkeyPatch):
+    reader = InMemoryMetricReader()
+    monkeypatch.setattr(litellm, "callbacks", [_logger(reader, enable_metrics=True)])
+
+    async def call() -> None:
+        await litellm.acompletion(
+            model="openai/model-missing-from-the-cost-map",
+            messages=[{"role": "user", "content": "hi"}],
+            mock_response="hello",
+            input_cost_per_token=0.0,
+            output_cost_per_token=0.0,
+        )
+        for _ in range(100):
+            if OPERATION_DURATION in _metrics_by_name(reader):
+                return
+            await asyncio.sleep(0.05)
+
+    asyncio.run(call())
+
+    assert [(dp.count, dp.sum) for dp in _metrics_by_name(reader).get(TOKEN_COST, [])] == [(1, 0.0)]
 
 
 def test_time_to_first_token_is_streaming_only():
@@ -322,9 +452,7 @@ def test_a_metric_ineligible_filter_name_is_reported_not_silently_dropped(caplog
     with caplog.at_level("WARNING"):
         _drive_success(
             InMemoryMetricReader(),
-            callback_settings_attributes={
-                "include_list": [MODEL_KEY, "metadata.requester_ip_address"]
-            },
+            callback_settings_attributes={"include_list": [MODEL_KEY, "metadata.requester_ip_address"]},
         )
 
     reported = [
@@ -424,6 +552,8 @@ def test_success_attributes_are_capped_at_the_ceiling():
         for dp in metrics[name]:
             leaked = set(dp.attributes) - set(BOUNDED_KEYS) - {TOKEN_TYPE}
             assert not leaked, f"{name} leaked {leaked}"
+
+
 def test_provider_is_labelled_with_semconv_provider_name():
     """Every recorded point carries gen_ai.provider.name holding the semconv
     provider value (bedrock -> aws.bedrock), the key the GenAI convention and the
@@ -508,6 +638,36 @@ def test_agent_message_is_not_labelled_as_chat(call_type):
             assert dp.attributes[OPERATION_KEY] == "invoke_agent"
 
 
+@pytest.mark.parametrize(
+    "call_type",
+    [
+        "create_skill",
+        "acreate_skill",
+        "list_skills",
+        "alist_skills",
+        "get_skill",
+        "aget_skill",
+        "delete_skill",
+        "adelete_skill",
+    ],
+)
+def test_skills_call_is_skills_management_and_carries_no_model(call_type: str) -> None:
+    reader: Final = InMemoryMetricReader()
+    kwargs, response_obj, start, end = _build_call(call_type=call_type)
+
+    asyncio.run(
+        _logger(reader, enable_metrics=True).async_log_success_event(
+            {**kwargs, "model": None}, response_obj, start, end
+        )
+    )
+
+    points: Final = _metrics_by_name(reader)[OPERATION_DURATION]
+    assert points
+    for dp in points:
+        assert dp.attributes[OPERATION_KEY] == "litellm.skills_management"
+        assert MODEL_KEY not in dp.attributes
+
+
 def test_passthrough_operation_labels_the_metrics() -> None:
     reader: Final = InMemoryMetricReader()
     kwargs, response_obj, start, end = _build_call(call_type="pass_through_endpoint")
@@ -555,9 +715,7 @@ def test_metrics_reach_operator_configured_global_provider(monkeypatch):
 def test_resolve_meter_provider_prefers_injected():
     """An injected provider is used verbatim, never replaced by the global."""
     injected = MeterProvider(metric_readers=[InMemoryMetricReader()])
-    resolved = resolve_meter_provider(
-        OpenTelemetryV2Config(exporter="in_memory"), injected
-    )
+    resolved = resolve_meter_provider(OpenTelemetryV2Config(exporter="in_memory"), injected)
     assert resolved is injected
     injected.shutdown()
 
@@ -603,7 +761,7 @@ def test_token_type_rejected_from_either_list(attributes, monkeypatch):
     recorder rather than silently ignored, so the misconfig is caught at all."""
     recorder = _recorder(monkeypatch, attributes)
     kwargs, response_obj, start, end = _build_call()
-    with pytest.raises(ValueError, match='otel\\.attributes: gen_ai\\.token\\.type is a structural') as exc_info:
+    with pytest.raises(ValueError, match="otel\\.attributes: gen_ai\\.token\\.type is a structural") as exc_info:
         recorder.record(kwargs, response_obj, start, end)
     # The dedicated discriminator guard, not the generic unknown-name path: assert
     # the specific reason so dropping that guard (and falling through to "unknown

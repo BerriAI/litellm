@@ -37,14 +37,17 @@ from litellm.proxy.db.db_spend_update_writer import (
     DBSpendUpdateWriter,
     _spend_tables_left_to_send,
     _SpendTableName,
+    request_uses_spend_logs_ledger,
 )
+from litellm.proxy.spend_tracking.spend_logs_ledger_setting import capture_spend_logs_ledger_setting
+from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyIds
 from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import DailySpendUpdateQueue
 from litellm.proxy.db.db_transaction_queue.redis_update_buffer import RedisUpdateBuffer
 from litellm.proxy.db.db_transaction_queue.spend_update_queue import SpendUpdateQueue
 from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     build_window_spend_transaction,
 )
-from litellm.proxy.db.rollup_lock_timeout import ROLLUP_LOCK_TIMEOUT_SQL
+from litellm.proxy.db.rollup_lock_timeout import rollup_lock_timeout_sql
 from litellm.proxy.spend_tracking.session_spend_total import SessionSpendTotals
 from litellm.proxy.spend_tracking.spend_event import (
     SpendEvent,
@@ -625,7 +628,7 @@ class _RecordingDb:
         self._execute_raw = execute_raw
 
     async def execute_raw(self, query: str, *args: object) -> int:
-        if query == ROLLUP_LOCK_TIMEOUT_SQL:
+        if query == rollup_lock_timeout_sql():
             self.session_settings.append((query, args))
             return 0
         self.statements.append((query, args))
@@ -1441,6 +1444,30 @@ async def test_update_customer_hierarchy_db_enqueues_one_increment_per_level():
     assert aggregated["customer_member_list_transactions"] == {"member-1": 0.25}
     assert aggregated["customer_team_list_transactions"] == {"team-1": 0.25}
     assert aggregated["customer_org_list_transactions"] == {"org-1": 0.25}
+
+
+@pytest.mark.parametrize("bucket", ("metadata", "litellm_metadata"))
+def test_a_request_is_charged_to_its_customer_usage_attribution_unless_auth_stamped_an_organization(
+    bucket: str,
+) -> None:
+    from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
+    from litellm.proxy.spend_tracking.customer_cost_margin import charged_customer_hierarchy
+    from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyIds
+
+    stamp: Final = CustomerUsageAttribution(
+        customer_org_id="org-1", customer_team_id="team-1", customer_member_id="member-1"
+    ).model_dump_json()
+    request: Final = {"litellm_params": {bucket: {CUSTOMER_USAGE_METADATA_KEY: stamp}}}
+
+    assert charged_customer_hierarchy(request, None) == CustomerHierarchyIds(
+        customer_org_id="org-1", customer_team_id="team-1", customer_member_id="member-1"
+    )
+    stamped_by_auth: Final = CustomerHierarchyIds(customer_org_id="org-2")
+    assert charged_customer_hierarchy(request, stamped_by_auth) is stamped_by_auth
+    assert charged_customer_hierarchy(request, CustomerHierarchyIds(app_id="app")) == CustomerHierarchyIds(
+        customer_org_id="org-1", customer_team_id="team-1", customer_member_id="member-1", app_id="app"
+    )
+    assert charged_customer_hierarchy({"litellm_params": {bucket: {}}}, None) is None
 
 
 @pytest.mark.asyncio
@@ -6263,7 +6290,7 @@ def _lock_timeout_error() -> PrismaDataError:
 @pytest.mark.asyncio
 async def test_daily_spend_upsert_runs_under_the_rollup_lock_timeout():
     """The bulk daily upsert opens its transaction by bounding how long it may wait on
-    rows another pod holds; the setting is transaction-local and bound as a parameter.
+    rows another pod holds; the setting is transaction-local.
     """
     prisma_client = _RecordingPrisma()
     daily_spend_transactions = {
@@ -6291,7 +6318,7 @@ async def test_daily_spend_upsert_runs_under_the_rollup_lock_timeout():
         entity_id_field="user_id",
     )
 
-    assert prisma_client.db.session_settings == [(ROLLUP_LOCK_TIMEOUT_SQL, (f"{SPEND_ROLLUP_LOCK_TIMEOUT_MS}ms",))]
+    assert prisma_client.db.session_settings == [(f"SET LOCAL lock_timeout = {SPEND_ROLLUP_LOCK_TIMEOUT_MS}", ())]
     assert len(prisma_client.db.statements) == 1
     assert daily_spend_transactions == {}
 
@@ -6684,3 +6711,93 @@ async def test_a_row_without_a_caller_session_or_cost_adds_nothing(litellm_param
 
     assert await totals.read("hashed-key", "cc-session-1") is None
     assert await totals.read("hashed-key", "minted-1") is None
+
+
+_CUSTOMER: Final = CustomerHierarchyIds(customer_org_id="org-1")
+_APP_ONLY: Final = CustomerHierarchyIds(app_id="app-1")
+
+
+@pytest.mark.parametrize(
+    ("settings", "charged", "ledger"),
+    [
+        ({}, None, False),
+        ({}, _APP_ONLY, False),
+        ({}, _CUSTOMER, True),
+        ({"use_spend_logs_ledger": False}, None, False),
+        ({"use_spend_logs_ledger": False}, _CUSTOMER, True),
+        ({"use_spend_logs_ledger": True}, None, True),
+        ({"use_spend_logs_ledger": True}, _CUSTOMER, True),
+    ],
+)
+def test_unless_the_ledger_is_on_only_a_request_charged_to_a_customer_organization_stores_a_delivery(
+    settings: dict[str, bool], charged: CustomerHierarchyIds | None, ledger: bool
+) -> None:
+    capture_spend_logs_ledger_setting({"use_spend_logs_ledger": False})()
+
+    assert request_uses_spend_logs_ledger(settings, charged) is ledger
+NOT_A_STRING_AGENT_IDS: Final = (
+    pytest.param({"a": 1}, id="dict"),
+    pytest.param([{"a": 1}], id="list_of_dicts"),
+    pytest.param(("a",), id="tuple"),
+    pytest.param({"a"}, id="set"),
+    pytest.param(7, id="int"),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent_id", NOT_A_STRING_AGENT_IDS)
+async def test_an_agent_id_that_is_not_a_string_enqueues_no_agent_spend_and_the_flush_keeps_the_other_entities(
+    agent_id: object,
+) -> None:
+    writer: Final = DBSpendUpdateWriter()
+    await writer.spend_update_queue.add_update(
+        update=SpendUpdateQueueItem(entity_type=Litellm_EntityType.KEY, entity_id="key-1", response_cost=0.25)
+    )
+
+    await writer._update_agent_db(
+        response_cost=0.25,
+        agent_id=agent_id,  # pyright: ignore[reportArgumentType]  # request values are untyped
+        prisma_client=MagicMock(),
+    )
+
+    transactions: Final = await writer.spend_update_queue.flush_and_get_aggregated_db_spend_update_transactions()
+    assert transactions["key_list_transactions"] == {"key-1": 0.25}
+    assert transactions["agent_list_transactions"] == {}
+
+
+@pytest.mark.asyncio
+async def test_update_database_conforms_post_logging_payload_overrides() -> None:
+    writer: Final = DBSpendUpdateWriter()
+    writer._batch_database_updates = AsyncMock()
+    prisma: Final = _tool_usage_prisma()
+
+    with (
+        patch(
+            "litellm.proxy.proxy_server.disable_spend_logs", False
+        ),  # test-quality-ok: update_database reads this proxy_server module global at call time; no injection seam
+        patch(
+            "litellm.proxy.proxy_server.prisma_client", prisma
+        ),  # test-quality-ok: update_database reads this proxy_server module global at call time; no injection seam
+        patch(
+            "litellm.proxy.proxy_server.litellm_proxy_budget_name", "test-budget"
+        ),  # test-quality-ok: update_database reads this proxy_server module global at call time; no injection seam
+    ):
+        await writer.update_database(
+            token="test-token",
+            user_id="test-user",
+            end_user_id=None,
+            team_id=["t1"],  # pyright: ignore[reportArgumentType]  # simulates untyped list from request/header
+            org_id=["o1"],  # pyright: ignore[reportArgumentType]  # simulates untyped list from request/header
+            kwargs={"model": "gpt-4", "custom_llm_provider": "openai"},
+            completion_response={},
+            start_time=datetime.now(timezone.utc),
+            end_time=datetime.now(timezone.utc),
+            response_cost=[1.0],  # pyright: ignore[reportArgumentType]  # simulates untyped list from caller
+        )
+        await asyncio.sleep(0)
+
+    assert len(prisma.spend_log_transactions) == 1
+    queued_row: Final = prisma.spend_log_transactions[0]
+    assert queued_row["spend"] == 0
+    assert queued_row["team_id"] is None
+    assert queued_row["organization_id"] is None
