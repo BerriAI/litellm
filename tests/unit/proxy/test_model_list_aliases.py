@@ -669,6 +669,14 @@ async def test_a_team_alias_to_an_undiscoverable_model_its_team_does_not_list_st
     assert retrieval.value.status_code == 404
 
 
+async def _retrieval_status(model_id: str, user_api_key_dict: UserAPIKeyAuth) -> int:
+    try:
+        await proxy_server.model_info(model_id=model_id, user_api_key_dict=user_api_key_dict)
+    except HTTPException as error:
+        return error.status_code
+    return 200
+
+
 async def _rows_by_id(
     user_api_key_dict: UserAPIKeyAuth, request: Request | None = None
 ) -> dict[str, dict[str, object]]:
@@ -894,6 +902,29 @@ async def test_a_key_alias_named_like_a_model_a_listing_callback_hides_stays_hid
     with pytest.raises(HTTPException) as retrieval:
         await proxy_server.model_info(model_id="gpt-4.1", user_api_key_dict=caller)
     assert retrieval.value.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("alias", "listed", "retrieval_status"), [("fast", ["model-b", "fast"], 200), ("model-c", ["model-b"], 404)]
+)
+async def test_an_allow_list_callback_judges_a_team_alias_listed_in_place_of_its_target_by_the_models_it_names(
+    router: Router, monkeypatch: pytest.MonkeyPatch, alias: str, listed: list[str], retrieval_status: int
+) -> None:
+    allowing_router: Final = Router(
+        model_list=[_deployment("model-a"), _deployment("model-b"), _deployment("model-c", model="openai/gpt-4.1")]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", allowing_router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", allowing_router.model_list)
+    monkeypatch.setattr(litellm, "callbacks", [_ListingAllowList(frozenset({"model-a", "model-b"}))])
+    ProxyLogging._callback_capabilities_cache.clear()
+    caller: Final = _team_member(
+        models=["model-a", "model-b"], team_models=["model-b"], team_model_aliases={alias: "model-a"}
+    )
+
+    assert await _v1_models(caller) == listed
+    assert list(await _model_group_rows(caller)) == listed
+    assert await _retrieval_status(alias, caller) == retrieval_status
 
 
 @pytest.mark.asyncio

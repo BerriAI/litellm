@@ -12791,9 +12791,16 @@ async def _listing_callback_verdict(
     entries: Sequence[tuple[str, str]],
     caller_aliases: CallerAliases,
     internal_to_public: Mapping[str, str],
+    team_aliases: Collection[str],
 ) -> _ListingCallbackVerdict:
     router_aliases: Final = llm_router.registry().aliases() if llm_router is not None else {}
-    judged_names: Final = (*listed_names, *_named_like_models(added_alias_names(entries, caller_aliases)))
+    listed_aliases: Final = frozenset(internal_to_public.get(alias, alias) for alias in team_aliases)
+    judged_names: Final = (
+        *(name for name in listed_names if name not in listed_aliases),
+        *_named_like_models(
+            (*(name for name in listed_names if name in listed_aliases), *added_alias_names(entries, caller_aliases))
+        ),
+    )
     target_reads: Final = MappingProxyType(
         {
             target: frozenset(
@@ -12944,6 +12951,7 @@ async def _key_model_listing(
         translated_entries,
         caller_aliases,
         TeamModelNameTranslator.build_internal_to_public_map(llm_router, general_settings_view()),
+        available.team_alias_targets,
     )
     listed_entries: Final = tuple(entry for entry in translated_entries if entry[0] not in verdict.hidden)
     alias_lookup_id: Final = partial(team_alias_lookup_id, aliases=caller_aliases, entries=listed_entries)
@@ -13337,6 +13345,7 @@ async def model_info(
         offered_entries,
         caller_aliases,
         internal_to_public,
+        available.team_alias_targets,
     )
     if hidden_names or verdict.hidden:
         all_models = [
@@ -19697,6 +19706,7 @@ async def model_group_info(
         TeamModelNameTranslator.public_name_entries(listed_group_names, internal_to_public),
         caller_aliases,
         internal_to_public,
+        available.team_alias_targets,
     )
     kept_entries: Final = tuple(
         (name, name) for name in listed_group_names if internal_to_public.get(name, name) not in verdict.hidden
