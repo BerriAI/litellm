@@ -2244,6 +2244,8 @@ def _response_by_value(response: ResponsesAPIResponse) -> ResponsesAPIResponse:
 
 
 def _converts_to_chat_usage(usage: Mapping[str, object]) -> bool:
+    if ResponseAPILoggingUtils.usage_counts_need_estimate(usage):
+        return False
     try:
         _ = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
     except ValueError:
