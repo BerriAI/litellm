@@ -17471,6 +17471,30 @@ def test_initialize_jwt_auth_refuses_a_global_audience_or_jwks_url_naming_an_uns
         )
 
 
+def test_initialize_jwt_auth_refuses_a_spiffe_trust_domain_naming_an_unset_variable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pydantic import ValidationError
+
+    from litellm.proxy.proxy_server import ProxyConfig, ProxyStartupEvent
+
+    monkeypatch.delenv("UNSET_SPIFFE_TRUST_DOMAIN", raising=False)
+    monkeypatch.setattr(proxy_server_module, "litellm_jwtauth", proxy_server_module.litellm_jwtauth)
+    issuer: Final = {
+        "issuer": "https://spire.example",
+        "audience": "litellm",
+        "spiffe_trust_domain": "os.environ/UNSET_SPIFFE_TRUST_DOMAIN",
+    }
+    general_settings: Final = ProxyConfig()._check_for_os_environ_vars(
+        config={"enable_jwt_auth": True, "litellm_jwtauth": {"issuers": [issuer]}}
+    )
+
+    with pytest.raises(ValidationError, match="spiffe_trust_domain"):
+        ProxyStartupEvent.initialize_jwt_auth(
+            general_settings=general_settings, prisma_client=None, user_api_key_cache=DualCache()
+        )
+
+
 def test_spend_capture_rate_check_job_validates_the_boot_settings_and_reads_them_again_on_every_run(monkeypatch):
     monkeypatch.setenv("LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION", "true")
     from pydantic import ValidationError
