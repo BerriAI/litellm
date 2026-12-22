@@ -114,13 +114,26 @@ pub fn is_sha256_hex(value: &str) -> bool {
     SHA256_HEX.is_match(value)
 }
 
+/// The key a request from the JWT of `user_id` is logged under when the JWT maps to no virtual
+/// key, as `get_logged_api_key` names it.
+pub fn jwt_session_key(user_id: &str) -> String {
+    format!("{JWT_SESSION_KEY_PREFIX}-{user_id}")
+}
+
+/// Whether `value` is spelled as a JWT user's session key, which no key row is stored under.
+pub fn is_jwt_session_key(value: &str) -> bool {
+    value
+        .strip_prefix(JWT_SESSION_KEY_PREFIX)
+        .is_some_and(|rest| rest.starts_with('-'))
+}
+
 fn is_non_secret_key_value(value: &str, key_alias: &Value, user_id: &str) -> bool {
     NON_SECRET_KEY_ALIASES.contains(&value)
         || is_sha256_hex(value)
         || HASHED_JWT.is_match(value)
         || (value.starts_with(&format!("{CLI_SESSION_KEY_PREFIX}-"))
             && matches!(key_alias, Value::Str(alias) if alias == value))
-        || (!user_id.is_empty() && value == format!("{JWT_SESSION_KEY_PREFIX}-{user_id}"))
+        || (!user_id.is_empty() && value == jwt_session_key(user_id))
 }
 
 fn redact_logged_api_key(
