@@ -732,32 +732,45 @@ impl Sessions {
         &self,
         page: SpendLogSessionPage,
     ) -> Vec<Value> {
-        let pairs: Vec<(String, String)> = rows(
+        let picks = rows(
             &read::<Q>(&self.database.client, &self.database.config, &page)
                 .await
                 .unwrap(),
-        )
-        .iter()
-        .map(|pick| {
-            (
-                pick["session_key"].as_str().unwrap().to_owned(),
-                pick["session_api_key"].as_str().unwrap().to_owned(),
-            )
-        })
-        .collect();
-        let named: Vec<(&str, &str)> = pairs
+        );
+        let named: Vec<(&str, &str)> = picks
             .iter()
-            .map(|(session, key)| (session.as_str(), key.as_str()))
+            .map(|pick| {
+                (
+                    pick["session_key"].as_str().unwrap(),
+                    pick["session_api_key"].as_str().unwrap(),
+                )
+            })
             .collect();
-        let whole = self.picked(page.sessions, &named).await;
+        let blank: Vec<&str> = picks
+            .iter()
+            .filter(|pick| integer(&pick["blank"]) == 1)
+            .map(|pick| pick["session_key"].as_str().unwrap())
+            .collect();
+        let whole = self.picked_by(page.sessions, &named, &blank).await;
         named
             .iter()
             .filter_map(|pair| whole.iter().find(|row| session_of(row) == *pair).cloned())
             .collect()
     }
 
-    /// The page rows of the named `(session, api key)` pairs, ordered by `request_id`.
+    /// The page rows of the named `(session, api key)` pairs, ordered by `request_id`, each name
+    /// also looked up as the `request_id` of a request without a session.
     async fn picked(&self, sessions: SessionFilter, pairs: &[(&str, &str)]) -> Vec<Value> {
+        let requests: Vec<&str> = pairs.iter().map(|pair| pair.0).collect();
+        self.picked_by(sessions, pairs, &requests).await
+    }
+
+    async fn picked_by(
+        &self,
+        sessions: SessionFilter,
+        pairs: &[(&str, &str)],
+        requests: &[&str],
+    ) -> Vec<Value> {
         let mut picked = rows(
             &read::<SpendLogSessionsPicked>(
                 &self.database.client,
@@ -766,6 +779,7 @@ impl Sessions {
                     sessions,
                     picked_sessions: pairs.iter().map(|pair| pair.0.into()).collect(),
                     picked_api_keys: pairs.iter().map(|pair| pair.1.into()).collect(),
+                    picked_requests: requests.iter().map(|&request| request.into()).collect(),
                 },
             )
             .await
@@ -1489,6 +1503,64 @@ async fn session_drawer_reads_only_the_granules_that_hold_the_session(
         "{read}"
     );
     database.close().await;
+}
+
+/// A page of a thousand sessions reads them by name through the `session_id` skip index, which
+/// rules out most granules even when that many names are asked for at once.
+#[rstest]
+#[tokio::test]
+async fn page_of_a_thousand_sessions_reads_a_small_part_of_the_table(
+    #[future(awt)] database: Database,
+) {
+    const ROWS: u64 = 2_000_000;
+    ensure_schema(&database.client, &database.config)
+        .await
+        .unwrap();
+    let name = database.config.storage().database().to_owned();
+    database
+        .execute(&format!(
+            "INSERT INTO `{name}`.spend_logs (request_id, team_id, api_key, session_id, \
+             start_time, end_time) SELECT concat('req-', toString(number)), 'team-1', 'key-1', \
+             concat(if(number < 1000, 'target-', 'hay-'), toString(number)), \
+             now64(3) - toIntervalMillisecond(number * 30), \
+             now64(3) - toIntervalMillisecond(number * 30) FROM numbers({ROWS})"
+        ))
+        .await;
+    let targets: Vec<String> = (0..1000).map(|index| format!("target-{index}")).collect();
+    let pairs: Vec<(&str, &str)> = targets
+        .iter()
+        .map(|target| (target.as_str(), "key-1"))
+        .collect();
+    let sessions = Sessions { database, start: 0 };
+    let picked = sessions
+        .picked_by(
+            SessionFilter {
+                filter: SpendLogFilter {
+                    start_ms: 0,
+                    end_ms: i64::from(i32::MAX) * 1_000,
+                    ..SpendLogFilter::default()
+                },
+                ..SessionFilter::default()
+            },
+            &pairs,
+            &[],
+        )
+        .await;
+    assert_eq!(picked.len(), 1000);
+    sessions.database.execute("SYSTEM FLUSH LOGS").await;
+    let read = sessions
+        .database
+        .read(&format!(
+            "SELECT read_rows FROM system.query_log WHERE type = 'QueryFinish' \
+             AND has(databases, '{name}') AND query LIKE '%arrayZip%' \
+             ORDER BY event_time_microseconds DESC LIMIT 1"
+        ))
+        .await;
+    assert!(
+        integer(&read["data"][0]["read_rows"]) < ROWS as i64 / 4,
+        "{read}"
+    );
+    sessions.database.close().await;
 }
 
 /// More sessions than a URL can name, each under its own key, read whole by name.
