@@ -4,6 +4,8 @@ import { usePathname } from "next/navigation";
 import { AuthProvider } from "@/contexts/AuthContext";
 import { recordUiEvent } from "@/lib/telemetry/uiEvents";
 import Layout from "./layout";
+import { setPreviewRole } from "./hooks/previewRole";
+import React, { act } from "react";
 
 const { replaceMock } = vi.hoisted(() => ({ replaceMock: vi.fn() }));
 
@@ -238,6 +240,27 @@ describe("(dashboard) Layout", () => {
     const wrapperClasses = [...((await screen.findByText("Route content")).parentElement?.classList ?? [])];
     expect(wrapperClasses).toEqual(expect.arrayContaining(present));
     expect(wrapperClasses.filter((name) => absent.includes(name))).toEqual([]);
+  });
+
+  it("remounts the page when the previewed role changes so role-dependent page state starts fresh", async () => {
+    function PageWithState() {
+      const [clicks, setClicks] = React.useState(0);
+      return <button onClick={() => setClicks(clicks + 1)}>clicked {clicks}</button>;
+    }
+    render(
+      <AuthProvider>
+        <Layout>
+          <PageWithState />
+        </Layout>
+      </AuthProvider>,
+    );
+    pendingUiConfig.resolve();
+    fireEvent.click(await screen.findByRole("button", { name: "clicked 0" }));
+    expect(screen.getByRole("button", { name: "clicked 1" })).toBeInTheDocument();
+
+    act(() => setPreviewRole("internal_user"));
+    expect(screen.getByRole("button", { name: "clicked 0" })).toBeInTheDocument();
+    act(() => setPreviewRole(null));
   });
 
   it("does not mount route content until getUiConfig has resolved", async () => {
