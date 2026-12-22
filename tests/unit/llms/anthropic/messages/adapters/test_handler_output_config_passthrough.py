@@ -360,6 +360,22 @@ def test_a_malformed_tool_choice_is_a_400_that_names_the_target_model_and_provid
 
 
 @pytest.mark.parametrize("tool_choice", [{}, {"type": "web_search"}, {"name": "get_weather"}])
+def test_the_count_tokens_probe_builds_the_chat_request_without_a_malformed_tool_choice(
+    tool_choice: dict[str, object],
+) -> None:
+    chat_kwargs: Final = LiteLLMMessagesToCompletionTransformationHandler.chat_completion_kwargs(
+        {"model": "mistral-small-latest", "custom_llm_provider": "mistral"},
+        [_WEATHER_TOOL],
+        {"tool_choice": tool_choice},
+        None,
+    )
+
+    assert chat_kwargs is not None
+    assert "tool_choice" not in chat_kwargs
+    assert [tool["function"]["name"] for tool in chat_kwargs["tools"]] == ["get_weather"]
+
+
+@pytest.mark.parametrize("tool_choice", [{}, {"type": "web_search"}, {"name": "get_weather"}])
 def test_additional_drop_params_leaves_out_a_listed_malformed_tool_choice(tool_choice: dict[str, object]) -> None:
     completion_kwargs, _ = _call_prepare(
         extra_kwargs={"custom_llm_provider": "mistral", "additional_drop_params": ["tool_choice"]},

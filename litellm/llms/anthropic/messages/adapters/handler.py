@@ -1164,7 +1164,9 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         if not isinstance(model, str):
             return None
         thinking: Final = as_str_mapping(request_options.get("thinking"))
-        tool_choice: Final = as_str_mapping(request_options.get("tool_choice"))
+        tool_choice: Final = anthropic_tool_choice_to_send(
+            as_str_mapping(request_options.get("tool_choice")), dropped=True, model=model, llm_provider=None
+        )
         requested_output_format: Final = as_str_mapping(output_format)
         output_config: Final = request_options.get("output_config")
         try:
