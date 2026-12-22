@@ -28,6 +28,7 @@ from litellm.proxy.auth.auth_utils import (
     is_authentication_failure,
     refusals_fail_authentication,
     _allow_model_level_clientside_configurable_parameters,
+    _check_valid_ip,
     _get_customer_id_from_standard_headers,
     abbreviate_api_key,
     check_complete_credentials,
@@ -99,6 +100,55 @@ def test_key_ip_allowlist_enforces_the_resolved_address(
         with pytest.raises(HTTPException) as denial:
             enforce_key_ip_allowlist(allowlist, request, use_xff)
         assert denial.value.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "allowlist,peer,forwarded,use_xff,permitted",
+    [
+        (["192.0.2.7"], "192.0.2.7", None, False, True),
+        (["192.0.2.7"], "::ffff:192.0.2.7", None, False, True),
+        (["::ffff:192.0.2.7"], "192.0.2.7", None, False, True),
+        (["192.0.2.7"], "::ffff:192.0.2.8", None, False, False),
+        (["192.0.2.0/24"], "192.0.2.255", None, False, True),
+        (["192.0.2.0/24"], "::ffff:192.0.2.7", None, False, True),
+        (["192.0.2.0/24"], "192.0.3.0", None, False, False),
+        (["2001:db8::/32"], "2001:db8::7", None, False, True),
+        (["2001:db8::/32"], "2001:db9::7", None, False, False),
+        (["2001:db8::7"], "2001:0db8:0:0:0:0:0:7", None, False, True),
+        (["::/0"], "::ffff:192.0.2.7", None, False, False),
+        (["not-an-address", "192.0.2.0/24"], "192.0.2.7", None, False, True),
+        (["not-an-address", "192.0.2.0/33"], "192.0.2.7", None, False, False),
+        ([3221225991], "192.0.2.7", None, False, False),
+        (["192.0.2.0/255.255.255.0"], "192.0.2.7", None, False, False),
+        (["192.0.2.7/0.0.0.0"], "198.51.100.1", None, False, False),
+        (["192.0.2.0/0.0.0.255"], "192.0.2.7", None, False, False),
+        (["fe80::1%3"], "fe80::1%3", None, False, True),
+        (["fe80::1%3"], "fe80::1%4", None, False, False),
+        (["fe80::1%3"], "fe80::1", None, False, False),
+        (["fe80::/10"], "fe80::1%3", None, False, False),
+        (["192.0.2.7"], "198.51.100.1", "::ffff:192.0.2.7%3", True, False),
+        (["192.0.2.0/24"], "198.51.100.1", "::ffff:192.0.2.7%3", True, False),
+        (["192.0.2.0/24"], "198.51.100.1", "192.0.2.7", True, True),
+        (["192.0.2.0/24"], "192.0.2.7", "198.51.100.1", True, False),
+        (["192.0.2.0/24"], "192.0.2.7", "192.0.2.7, 192.0.2.8", True, False),
+        (["192.0.2.7, 192.0.2.8"], "198.51.100.1", "192.0.2.7, 192.0.2.8", True, True),
+        (["0.0.0.0/0"], "192.0.2.7", "", True, False),
+        (["0.0.0.0/0"], None, None, False, False),
+        ([], "192.0.2.7", None, False, False),
+    ],
+)
+def test_general_allowed_ips_matches_addresses_and_ranges(
+    allowlist: list[object], peer: str | None, forwarded: str | None, use_xff: bool, permitted: bool
+) -> None:
+    request: Final = Request(
+        {
+            "type": "http",
+            "client": (peer, 8000) if peer is not None else None,
+            "headers": [(b"x-forwarded-for", forwarded.encode())] if forwarded is not None else [],
+        }
+    )
+
+    assert _check_valid_ip(allowlist, request, use_xff)[0] is permitted
 
 
 @pytest.mark.parametrize(
@@ -6212,6 +6262,25 @@ class TestIsRequestBodySafeBlocksVertexTargetOverrides:
         with pytest.raises(ValueError, match=r"vertex_location|api_base"):
             is_request_body_safe(request_body, {}, router, model, route="/v1/chat/completions")
 
+    def test_claude_on_google_cloud_needs_the_vertex_opt_in(self) -> None:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "claude-gcp",
+                    "litellm_params": {"model": "anthropic_google_cloud/claude-haiku-5-5", "workspace_id": "wrkspc_1"},
+                }
+            ]
+        )
+
+        with pytest.raises(ValueError, match="vertex_project"):
+            is_request_body_safe(
+                {"model": "claude-gcp", "vertex_project": "other-project"},
+                {},
+                router,
+                "claude-gcp",
+                route="/v1/chat/completions",
+            )
+
     def test_many_fallback_entries_on_one_wildcard_are_checked_in_linear_time(self) -> None:
         router: Final = Router(
             model_list=[{"model_name": "*", "litellm_params": {"model": "openai/*", "api_key": "k"}}]
@@ -6534,6 +6603,16 @@ def test_get_model_from_request_vertex_ai_passthrough(request_data, route, expec
 
     model = get_model_from_request(request_data, route)
     assert model == expected_model
+
+
+def test_request_cannot_select_subscription_billing() -> None:
+    with pytest.raises(ValueError, match="anthropic_auth_type"):
+        is_request_body_safe(
+            request_body={"model": "anthropic/claude-sonnet-5-5", "anthropic_auth_type": "claude_subscription"},
+            general_settings={},
+            llm_router=None,
+            model="anthropic/claude-sonnet-5-5",
+        )
 
 
 @pytest.mark.parametrize(

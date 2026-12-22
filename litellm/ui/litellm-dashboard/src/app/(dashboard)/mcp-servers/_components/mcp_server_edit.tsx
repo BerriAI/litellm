@@ -136,6 +136,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
   const [toolNameToDescription, setToolNameToDescription] = useState<Record<string, string>>({});
   const [pendingRestoredValues, setPendingRestoredValues] = useState<Record<string, any> | null>(null);
   const [logoUrl, setLogoUrl] = useState<string | undefined>(mcpServer.mcp_info?.logo_url || undefined);
+  const [logoPending, setLogoPending] = useState(false);
   const authType = mountedValues.auth_type as string | undefined;
   const transportType = mountedValues.transport as string | undefined;
   const isStdioTransport = transportType === "stdio";
@@ -693,7 +694,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
   };
 
   const submitForm = async () => {
-    if (isOAuthPending) return;
+    if (isOAuthPending || logoPending) return;
     const isSameSession = captureProxySession();
     const isValid = await form.trigger(mountedPaths(registry) as string[]);
     if (!isValid) {
@@ -853,7 +854,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
                     />
                   )}
                 </MountedFormField>
-                <MCPLogoSelector value={logoUrl} onChange={setLogoUrl} />
+                <MCPLogoSelector value={logoUrl} onChange={setLogoUrl} onPendingChange={setLogoPending} />
                 <MountedFormField
                   label={t("mcpServers.serverEdit.fields.transport")}
                   name="transport"
@@ -1326,7 +1327,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
                   <Button variant="outline" onClick={handleCancel}>
                     {t("mcpServers.serverEdit.actions.cancel")}
                   </Button>
-                  <Button type="submit" disabled={isOAuthPending}>
+                  <Button type="submit" disabled={isOAuthPending || logoPending}>
                     {t("mcpServers.serverEdit.actions.save")}
                   </Button>
                 </div>
@@ -1343,7 +1344,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
               <Button variant="outline" onClick={handleCancel}>
                 {t("mcpServers.serverEdit.actions.cancel")}
               </Button>
-              <Button onClick={() => void submitForm()} disabled={isOAuthPending}>
+              <Button onClick={() => void submitForm()} disabled={isOAuthPending || logoPending}>
                 {t("mcpServers.serverEdit.actions.save")}
               </Button>
             </div>

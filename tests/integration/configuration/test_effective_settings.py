@@ -1153,6 +1153,24 @@ def test_moyai_page_defaults_on_and_persists_admin_opt_out(gateway: Gateway, tmp
         assert object_value(saved["source"])["enable_moyai_ui"] == "db"
 
 
+def test_ui_settings_without_a_database_come_from_config_and_defaults(gateway: Gateway, tmp_path: Path) -> None:
+    config: Final = tmp_path / "config.yaml"
+    config.write_text("general_settings:\n  master_key: os.environ/LITELLM_MASTER_KEY\n  disable_blog_posts: true\n")
+    with owned_proxy_process(
+        gateway,
+        tmp_path,
+        {"STORE_MODEL_IN_DB": "False"},
+        config=config,
+        remove_environment=("DATABASE_URL", "DATABASE_URL_READ_REPLICA"),
+        database_setup=(),
+    ) as proxy:
+        settings: Final = proxy.gateway.get("/get/ui_settings")
+    values: Final = object_value(settings["values"])
+    source: Final = object_value(settings["source"])
+    assert (values["disable_blog_posts"], source["disable_blog_posts"]) == (True, "config")
+    assert (values["enable_moyai_ui"], source["enable_moyai_ui"]) == (True, "default")
+
+
 def _default_settings_config(tmp_path: Path, *, litellm_settings: dict[str, JsonValue] | None = None) -> Path:
     config: Final = tmp_path / "default-settings.yaml"
     config.write_text(
@@ -1220,10 +1238,17 @@ def test_default_team_settings_preserve_member_caps_on_save_and_restart(gateway:
     }
 
 
-def test_default_user_settings_save_max_parallel_requests_for_new_users(gateway: Gateway, tmp_path: Path) -> None:
+def test_default_user_settings_save_rate_limits_for_new_users(gateway: Gateway, tmp_path: Path) -> None:
     config: Final = _default_settings_config(tmp_path)
-    defaults: Final = {"user_role": "internal_user", "max_parallel_requests": 5, "max_budget": 25}
-    with scratch_database("default_user_max_parallel") as database_url, wire_server(_idp_reply) as idp:
+    limits: Final = {"max_parallel_requests": 5, "tpm_limit": 2400, "rpm_limit": 60}
+    defaults: Final = {"user_role": "internal_user", "max_budget": 25, **limits}
+    out_of_range: Final = (
+        ("max_parallel_requests", -1),
+        ("tpm_limit", -1),
+        ("tpm_limit", 2**53),
+        ("rpm_limit", 2**53),
+    )
+    with scratch_database("default_user_rate_limits") as database_url, wire_server(_idp_reply) as idp:
         environment: Final = {
             "DATABASE_URL": database_url,
             "GENERIC_CLIENT_ID": CLIENT_ID,
@@ -1236,41 +1261,82 @@ def test_default_user_settings_save_max_parallel_requests_for_new_users(gateway:
         with owned_proxy(
             gateway, tmp_path / "save", environment, config=config, workers=2, remove_environment=("PROXY_BASE_URL",)
         ) as proxy:
-            negative: Final = proxy.request(
-                "PATCH", "/update/internal_user_settings", {"user_role": "internal_user", "max_parallel_requests": -1}
-            )
-            assert negative.status_code == 422, negative.text
             saved: Final = proxy.request("PATCH", "/update/internal_user_settings", defaults)
             assert saved.status_code == 200, saved.text
             assert object_value(saved.json()["settings"]) == defaults
+            refused: Final = {
+                f"{field}={value}": proxy.request(
+                    "PATCH", "/update/internal_user_settings", {"user_role": "internal_user", field: value}
+                ).status_code
+                for field, value in out_of_range
+            }
+            assert refused == dict.fromkeys(refused, 422)
 
         with owned_proxy(
             gateway, tmp_path / "reload", environment, config=config, workers=2, remove_environment=("PROXY_BASE_URL",)
         ) as restarted:
             values: Final = object_value(restarted.get("/get/internal_user_settings")["values"])
             user: Final = restarted.post("/user/new", {"user_role": "internal_user", "auto_create_key": False})
-            assert (values.get("max_parallel_requests"), user.get("max_parallel_requests")) == (5, 5)
 
             subject: Final = f"sso-default-cap-{uuid.uuid4().hex}"
             signed_in: Final = _sign_in(restarted, subject)
             assert signed_in.status_code == 303, signed_in.text
             info: Final = object_value(restarted.get(f"/user/info?user_id={subject}")["user_info"])
-            assert (info["max_parallel_requests"], info["max_budget"], info["user_role"]) == (5, 25, "internal_user")
+            assert (info["max_budget"], info["user_role"]) == (25, "internal_user")
+
+    assert {
+        "settings": {field: values.get(field) for field in limits},
+        "/user/new": {field: user.get(field) for field in limits},
+        "sso": {field: info.get(field) for field in limits},
+    } == dict.fromkeys(("settings", "/user/new", "sso"), limits)
 
 
-def test_internal_user_settings_read_invalid_legacy_parallel_limit(gateway: Gateway, tmp_path: Path) -> None:
+def test_config_owned_default_user_rate_limits_show_in_settings_and_refuse_saves(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    yaml_defaults: Final = {
+        "user_role": "internal_user",
+        "max_budget": 10,
+        "max_parallel_requests": 4,
+        "tpm_limit": 1200,
+        "rpm_limit": 30,
+    }
+    config: Final = _default_settings_config(tmp_path, litellm_settings={"default_internal_user_params": yaml_defaults})
+    with scratch_database("config_owned_user_rate_limits") as database_url:
+        with owned_proxy(gateway, tmp_path, {"DATABASE_URL": database_url}, config=config, workers=2) as proxy:
+            values: Final = object_value(proxy.get("/get/internal_user_settings")["values"])
+            edited: Final = {**yaml_defaults, "tpm_limit": 5000}
+            refused: Final = proxy.request("PATCH", "/update/internal_user_settings", edited)
+
+    assert {field: values.get(field) for field in yaml_defaults} == yaml_defaults
+    assert refused.status_code == 400, refused.text
+    assert object_value(refused.json()["detail"])["keys"] == ["default_internal_user_params"], refused.text
+
+
+def test_internal_user_settings_read_invalid_legacy_rate_limits(gateway: Gateway, tmp_path: Path) -> None:
     config: Final = _default_settings_config(
         tmp_path,
         litellm_settings={
-            "default_internal_user_params": {"user_role": "internal_user", "max_budget": 25, "max_parallel_requests": -1}
+            "default_internal_user_params": {
+                "user_role": "internal_user",
+                "max_budget": 25,
+                "max_parallel_requests": -1,
+                "tpm_limit": -1,
+                "rpm_limit": "many",
+            }
         },
     )
-    with scratch_database("legacy_user_parallel_limit") as database_url:
+    expected: Final = {
+        "user_role": "internal_user",
+        "max_budget": 25,
+        "max_parallel_requests": None,
+        "tpm_limit": None,
+        "rpm_limit": None,
+    }
+    with scratch_database("legacy_user_rate_limits") as database_url:
         with owned_proxy(gateway, tmp_path, {"DATABASE_URL": database_url}, config=config, workers=2) as proxy:
             values: Final = object_value(proxy.get("/get/internal_user_settings")["values"])
-            assert (values["user_role"], values["max_budget"], values.get("max_parallel_requests")) == (
-                "internal_user", 25, None
-            )
+            assert {field: values.get(field) for field in expected} == expected
 
 
 def _push_schema_with_environment_variables_revision_trigger() -> None:

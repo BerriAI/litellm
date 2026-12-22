@@ -48,7 +48,11 @@ from fastapi import FastAPI, HTTPException, WebSocket
 from fastapi.testclient import TestClient
 from starlette.testclient import WebSocketTestSession
 
+from litellm.caching.dual_cache import DualCache
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.proxy.proxy_server import (  # Replace with the actual module where your FastAPI router is defined
@@ -1293,6 +1297,37 @@ def test_bedrock_embedding(mock_aembedding, client_no_auth):
         assert len(result["data"][0]["embedding"]) > 10  # this usually has len==1536 so
     except Exception as e:
         pytest.fail(f"LiteLLM Proxy test failed. Exception - {str(e)}")
+
+
+class _PassthroughBlockGuardrail(CustomGuardrail):
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict[str, object],
+        call_type: str,
+    ) -> None:
+        self.raise_passthrough_exception(violation_message="Blocked by word policy.", request_data=data)
+
+
+@mock_patch_aembedding()
+def test_embedding_guardrail_passthrough_block_answers_400(
+    mock_aembedding: mock.AsyncMock, client_no_auth: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    guardrail: Final = _PassthroughBlockGuardrail(
+        guardrail_name="passthrough-block", event_hook=GuardrailEventHooks.pre_call, default_on=True
+    )
+    monkeypatch.setattr(litellm, "callbacks", [*litellm.callbacks, guardrail])
+
+    response: Final = client_no_auth.post(
+        "/v1/embeddings", json={"model": "amazon-embeddings", "input": ["blocked text"]}
+    )
+
+    assert (response.status_code, mock_aembedding.await_count) == (400, 0), response.text
+    assert response.json()["error"]["provider_specific_fields"] == {
+        "error": "Violated guardrail policy",
+        "reason": "Blocked by word policy.",
+    }, response.text
 
 
 @pytest.mark.skip(reason="AWS Suspended Account")
@@ -3256,90 +3291,6 @@ def test_add_litellm_data_for_backend_llm_call_ignores_forged_client_side_timeou
     assert "client_side_timeout" not in data
 
 
-@pytest.mark.parametrize(
-    "ui_exists, ui_has_content",
-    [
-        (True, True),  # UI path exists and has content
-        (True, False),  # UI path exists but is empty
-        (False, False),  # UI path doesn't exist
-    ],
-)
-def test_non_root_ui_path_logic(monkeypatch, tmp_path, ui_exists, ui_has_content):
-    """
-    Test the non-root Docker UI path detection logic.
-
-    Tests that when LITELLM_NON_ROOT is set to "true":
-    - If UI path exists and has content, it should be used
-    - If UI path doesn't exist or is empty, proper error logging occurs
-    """
-    import tempfile
-    import shutil
-    from unittest.mock import MagicMock
-
-    # Create a temporary directory to act as /tmp/litellm_ui
-    test_ui_path = tmp_path / "litellm_ui"
-
-    if ui_exists:
-        test_ui_path.mkdir(parents=True, exist_ok=True)
-        if ui_has_content:
-            # Create some dummy files to simulate built UI
-            (test_ui_path / "index.html").write_text("<html></html>")
-            (test_ui_path / "app.js").write_text("console.log('test');")
-
-    # Mock the environment variable and os.path operations
-    monkeypatch.setenv("LITELLM_NON_ROOT", "true")
-
-    # Create a mock logger to capture log messages
-    mock_logger = MagicMock()
-
-    # We need to reimport or reload the relevant code section
-    # Since this is module-level code, we'll test the logic directly
-    ui_path = None
-    non_root_ui_path = str(test_ui_path)
-
-    # Simulate the logic from proxy_server.py lines 909-920
-    if os.getenv("LITELLM_NON_ROOT", "").lower() == "true":
-        if os.path.exists(non_root_ui_path) and os.listdir(non_root_ui_path):
-            mock_logger.info(
-                f"Using pre-built UI for non-root Docker: {non_root_ui_path}"
-            )
-            mock_logger.info(
-                f"UI files found: {len(os.listdir(non_root_ui_path))} items"
-            )
-            ui_path = non_root_ui_path
-        else:
-            mock_logger.error(
-                f"UI not found at {non_root_ui_path}. UI will not be available."
-            )
-            mock_logger.error(
-                f"Path exists: {os.path.exists(non_root_ui_path)}, Has content: {os.path.exists(non_root_ui_path) and bool(os.listdir(non_root_ui_path))}"
-            )
-
-    # Verify behavior based on test parameters
-    if ui_exists and ui_has_content:
-        # UI should be found and used
-        assert ui_path == non_root_ui_path
-        assert mock_logger.info.call_count == 2
-        mock_logger.info.assert_any_call(
-            f"Using pre-built UI for non-root Docker: {non_root_ui_path}"
-        )
-        # Verify the second info call mentions the number of items
-        info_calls = [call[0][0] for call in mock_logger.info.call_args_list]
-        assert any("UI files found:" in call and "items" in call for call in info_calls)
-        assert mock_logger.error.call_count == 0
-    else:
-        # UI should not be found, error should be logged
-        assert ui_path is None
-        assert mock_logger.error.call_count == 2
-        mock_logger.error.assert_any_call(
-            f"UI not found at {non_root_ui_path}. UI will not be available."
-        )
-        # Verify the second error call has path existence info
-        error_calls = [call[0][0] for call in mock_logger.error.call_args_list]
-        assert any("Path exists:" in call for call in error_calls)
-        assert mock_logger.info.call_count == 0
-
-
 @pytest.mark.asyncio
 async def test_get_config_callbacks_with_all_types(client_no_auth):
     """
@@ -4867,6 +4818,32 @@ def test_claude_gateway_settings_are_yaml_only_and_cleared_on_reload() -> None:
     assert f"general_settings.{key} can only be set in the YAML config file" in response.text
 
 
+def test_skill_hub_refresh_tokens_are_yaml_owned_and_redacted_from_config_reads_and_audit_logs() -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy.proxy_server import (
+        ProxyConfig,
+        _dump_redacted_config,
+        _redact_general_setting_value,
+    )
+
+    key: Final = "skill_hub_refresh_tokens"
+    token: Final = "unit-test-" + "git-host-token"
+    tokens: Final = {"gitlab.example.com": token}
+    config: Final = ProxyConfig()
+    config._load_yaml_settings_stores({"general_settings": {key: tokens}})
+    assert config.skill_hub_refresh_tokens == tokens
+    with pytest.raises(HTTPException, match="YAML"):
+        config.reject_config_owned_writes(section_name="general_settings", changed_keys={key: {}})
+    config.settings.apply_db_row("general_settings", {key: {"gitlab.example.com": token + "-from-db"}})
+    assert config.skill_hub_refresh_tokens == tokens
+    config._load_yaml_settings_stores({})
+    assert config.skill_hub_refresh_tokens is None
+
+    assert _redact_general_setting_value(key, {**tokens}, is_full_admin=False) == "REDACTED"
+    assert token not in str(_dump_redacted_config({key: {**tokens}}))
+
+
 def test_agentcore_runtime_allowlist_is_yaml_owned_and_cleared_on_reload() -> None:
     from fastapi import HTTPException
 
@@ -4883,6 +4860,24 @@ def test_agentcore_runtime_allowlist_is_yaml_owned_and_cleared_on_reload() -> No
     assert config.agentcore_caller_token_runtime_arns == {arn}
     config._load_yaml_settings_stores({})
     assert not config.agentcore_caller_token_runtime_arns
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_fail_startup_on_invalid_guardrail_write_is_refused_when_the_yaml_leaves_it_unset(value: bool) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    config: Final = ProxyConfig()
+    config._load_yaml_settings_stores({"general_settings": {}})
+    with pytest.raises(
+        HTTPException,
+        match=r"general_settings\.fail_startup_on_invalid_guardrail can only be set in the YAML config file",
+    ) as refused:
+        config.reject_config_owned_writes(
+            section_name="general_settings", changed_keys={"fail_startup_on_invalid_guardrail": value}
+        )
+    assert refused.value.status_code == 400
 
 
 @pytest.mark.parametrize(
@@ -4902,6 +4897,10 @@ def test_agentcore_runtime_allowlist_is_yaml_owned_and_cleared_on_reload() -> No
         ("GET", "/v1/skills"),
         ("GET", "/v1/skills/skill-1"),
         ("DELETE", "/v1/skills/skill-1"),
+        ("POST", "/queue/chat/completions"),
+        ("POST", "/cache/delete"),
+        ("POST", "/assemblyai/v2/transcript"),
+        ("POST", "/eu.assemblyai/v2/transcript"),
     ],
 )
 def test_a_form_labelled_json_body_auth_already_read_answers_a_415_naming_the_json_header(
@@ -4933,3 +4932,51 @@ def test_a_form_labelled_json_body_auth_already_read_answers_a_415_naming_the_js
         "param": "content-type",
         "code": "415",
     }
+
+
+@pytest.mark.parametrize(
+    "method,path",
+    [
+        ("POST", "/key/delete"),
+        ("POST", "/v2/key/info"),
+        ("POST", "/user/update"),
+        ("POST", "/customer/new"),
+        ("POST", "/end_user/new"),
+        ("POST", "/team/member_delete"),
+        ("POST", "/team/member_update"),
+        ("POST", "/team/team-1/callback"),
+        ("POST", "/project/new"),
+        ("POST", "/project/update"),
+        ("POST", "/credentials"),
+    ],
+)
+def test_a_form_labelled_json_body_on_a_management_model_route_answers_the_422_naming_the_body(
+    method: str, path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    monkeypatch.setitem(litellm.proxy.proxy_server.app.dependency_overrides, user_api_key_auth, UserAPIKeyAuth)
+
+    client: Final = TestClient(litellm.proxy.proxy_server.app, raise_server_exceptions=False)
+    response: Final = client.request(
+        method, path, content=b'{"model": "m"}', headers={"content-type": "application/x-www-form-urlencoded"}
+    )
+
+    assert response.status_code == 422, response.text
+    assert [(error["type"], error["loc"]) for error in response.json()["detail"]] == [
+        ("model_attributes_type", ["body"])
+    ]
+
+
+@pytest.mark.parametrize("model_name", ["OrganizationMemberDeleteRequest", "OrganizationMemberUpdateRequest"])
+def test_raw_bytes_given_to_an_organization_member_request_model_raise_a_validation_error(model_name: str) -> None:
+    """The organization member routes sit behind the enterprise check, so their models are validated directly."""
+    import pydantic
+
+    import litellm.proxy._types
+
+    with pytest.raises(pydantic.ValidationError) as raised:
+        getattr(litellm.proxy._types, model_name).model_validate(b'{"model": "m"}')
+
+    assert [error["type"] for error in raised.value.errors()] == ["model_type"]

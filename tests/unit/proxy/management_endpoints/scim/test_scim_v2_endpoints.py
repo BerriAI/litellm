@@ -7937,3 +7937,34 @@ async def test_get_users_lists_users_for_blank_filters(
     assert [(user["id"], user["userName"]) for user in body["Resources"]] == [("existing-user", "existing@example.com")]
     assert users.find_many.call_args.kwargs["where"] == {}
     assert users.count.call_args.kwargs["where"] == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "status_code"),
+    [
+        ("/scim/v2/ServiceProviderConfig", 200),
+        ("/scim/v2/ResourceTypes", 200),
+        ("/scim/v2/Schemas", 200),
+        ("/scim/v2/Users", 200),
+        ("/scim/v2/Groups", 200),
+        ("/scim/v2/Schemas/urn:unknown:schema", 404),
+    ],
+)
+async def test_scim_responses_carry_a_single_scim_content_type(
+    proxy_scim_client: AsyncClient,
+    proxy_admin_caller: None,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    status_code: int,
+) -> None:
+    table: Final = MagicMock()
+    table.find_many = AsyncMock(return_value=[])
+    table.count = AsyncMock(return_value=0)
+    _proxy_database(monkeypatch, users=table, teams=table)
+
+    async with proxy_scim_client as client:
+        response: Final = await client.get(path)
+
+    assert response.status_code == status_code, response.text
+    assert response.headers.get_list("content-type") == ["application/scim+json"]

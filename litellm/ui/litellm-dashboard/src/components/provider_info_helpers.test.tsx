@@ -282,6 +282,7 @@ describe("provider_info_helpers", () => {
       const knownLogolessProviders = [
         Providers.AUTO_ROUTER,
         Providers.Bespoke,
+        Providers.Bivia,
         Providers.BYTEZ,
         Providers.CLARIFAI,
         Providers.Cognition,
@@ -327,6 +328,16 @@ describe("provider_info_helpers", () => {
     it("should resolve the Tencent provider to its bundled logo", () => {
       const { logo } = getProviderLogoAndName("tencent");
       expect(logo).toContain("tencent");
+    });
+
+    it("should resolve the eevo slug and Eevo enum key to the Eevo name and bundled logo", () => {
+      const fromSlug = getProviderLogoAndName("eevo");
+      expect(fromSlug.displayName).toBe(Providers.Eevo);
+      expect(fromSlug.logo).toContain("eevo");
+
+      const fromEnumKey = getProviderLogoAndName("Eevo");
+      expect(fromEnumKey.displayName).toBe(Providers.Eevo);
+      expect(fromEnumKey.logo).toBe(fromSlug.logo);
     });
 
     it("should resolve the typesafe slug and TypeSafe enum key to the TypeSafe name and bundled logo", () => {
@@ -474,6 +485,8 @@ describe("provider_info_helpers", () => {
     it.each([
       [Providers.Laya, "laya/english"],
       [Providers.Bespoke, "bespoke/nimble"],
+      [Providers.Eevo, "eevo/eevo-1"],
+      [Providers.Bivia, "bivia/dec-1"],
     ])("should return the %s decisions model placeholder", (provider, placeholder) => {
       expect(getPlaceholder(provider)).toBe(placeholder);
     });
@@ -719,6 +732,17 @@ describe("provider_info_helpers", () => {
       expect(result).toContain("bedrock_mantle/openai.gpt-5.5");
       expect(result).not.toContain("bedrock-base");
       expect(result).not.toContain("bedrock-converse-model");
+    });
+
+    it("should keep Anthropic and Anthropic on Google Cloud models in separate lists", () => {
+      const modelMap = {
+        "claude-opus-5-5": { litellm_provider: "anthropic" },
+        "anthropic_google_cloud/claude-opus-5-5": { litellm_provider: "anthropic_google_cloud" },
+      };
+      expect(getProviderModels("Anthropic" as Providers, modelMap)).toEqual(["claude-opus-5-5"]);
+      expect(getProviderModels("ANTHROPIC_GOOGLE_CLOUD" as Providers, modelMap)).toEqual([
+        "anthropic_google_cloud/claude-opus-5-5",
+      ]);
     });
 
     it("should include fireworks_ai-embedding-models when called with 'FireworksAI' provider key", () => {
