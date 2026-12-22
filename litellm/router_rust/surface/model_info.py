@@ -179,27 +179,29 @@ def _declared_provider(deployment: Mapping[str, object]) -> str | None:
     return declared_provider(model if isinstance(model, str) else None, provider if isinstance(provider, str) else None)
 
 
-def _bare_model(deployment: Mapping[str, object]) -> str | None:
+def _bare_model(deployment: Mapping[str, object], *, reads_params_base_model: bool) -> str | None:
     """The unprefixed cost map row a deployment reads: its `base_model`, else its model without the provider
-    when that bare row exists and the deployment declares no provider or the row is its provider's own"""
+    when the deployment declares no provider or that bare row is its provider's own"""
     params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
-    base_model: Final = _configured_model_info(deployment).get("base_model")
+    base_model: Final = _configured_model_info(deployment).get("base_model") or (
+        params.get("base_model") if reads_params_base_model else None
+    )
     if isinstance(base_model, str):
         return base_model
     model: Final = params.get("model")
     if not isinstance(model, str):
         return None
     bare: Final = model.partition("/")[2] or model
-    entry: Final = raw_cost_map_entry(bare)
-    if entry is None:
-        return None
     provider: Final = _declared_provider(deployment)
-    return bare if provider is None or entry.get("litellm_provider") == provider else None
+    return bare if provider is None or (raw_cost_map_entry(bare) or {}).get("litellm_provider") == provider else None
 
 
-def _provider_base_model_rows(deployments: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, str], ...]:
+def _provider_base_model_rows(
+    deployments: Sequence[Mapping[str, object]], *, reads_params_base_model: bool
+) -> tuple[Mapping[str, str], ...]:
     """Each deployment's provider row, dropped where another provider's deployment in the group names the
-    same bare model: the group reports one answer for both, and only the bare row describes them both"""
+    same bare model: the group reports one answer for both, and only the bare row describes them both.
+    Only the model listing reads a `base_model` set in `litellm_params`, so only it matches on one"""
     rows: Final = tuple(_provider_base_model_row(deployment) for deployment in deployments)
     if not any(rows):
         return rows
@@ -207,7 +209,11 @@ def _provider_base_model_rows(deployments: Sequence[Mapping[str, object]]) -> tu
     named: Final = sorted(
         (
             (model, provider)
-            for model, provider in zip(map(_bare_model, deployments), providers, strict=True)
+            for model, provider in zip(
+                (_bare_model(d, reads_params_base_model=reads_params_base_model) for d in deployments),
+                providers,
+                strict=True,
+            )
             if model is not None
         ),
         key=itemgetter(0),
@@ -468,7 +474,9 @@ class HostModelInfo:
         )
         wire: Final = _Wire()
         group: Final = _GroupBuild(
-            model_list=model_list, team_id=team_id, provider_base_model_rows=_provider_base_model_rows(model_list)
+            model_list=model_list,
+            team_id=team_id,
+            provider_base_model_rows=_provider_base_model_rows(model_list, reads_params_base_model=False),
         )
         call: Final = self._core_handle().model_group_info(
             {
@@ -894,7 +902,9 @@ class HostModelInfo:
         call: Final = self._core_handle().model_listing_info(
             [
                 wire.to_wire(_priced_under_its_provider(deployment, provider_row))
-                for deployment, provider_row in zip(deployments, _provider_base_model_rows(deployments), strict=True)
+                for deployment, provider_row in zip(
+                    deployments, _provider_base_model_rows(deployments, reads_params_base_model=True), strict=True
+                )
             ]
         )
         done: Final = _drive_model_info(call, partial(self._answer_model_info_lookup, wire=wire))
