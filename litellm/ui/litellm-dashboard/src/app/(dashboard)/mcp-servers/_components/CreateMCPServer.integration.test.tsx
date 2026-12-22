@@ -284,7 +284,7 @@ describe("CreateMCPServer", () => {
       });
 
       // Leave auth value empty and submit
-      vi.mocked(networking.createMCPServer).mockResolvedValue({
+      const savedServer = {
         server_id: "new-server-1",
         server_name: "Test_Server",
         alias: "Test_Server",
@@ -295,7 +295,8 @@ describe("CreateMCPServer", () => {
         created_by: "user-1",
         updated_at: "2024-01-01T00:00:00Z",
         updated_by: "user-1",
-      });
+      };
+      vi.mocked(networking.createMCPServer).mockResolvedValue(savedServer);
 
       const submitButton = screen.getByRole("button", { name: "Add MCP Server" });
       await act(async () => {
@@ -326,7 +327,7 @@ describe("CreateMCPServer", () => {
       });
 
       // Leave auth value empty and submit
-      vi.mocked(networking.createMCPServer).mockResolvedValue({
+      const savedServer = {
         server_id: "new-server-1",
         server_name: "Test_Server",
         alias: "Test_Server",
@@ -337,7 +338,8 @@ describe("CreateMCPServer", () => {
         created_by: "user-1",
         updated_at: "2024-01-01T00:00:00Z",
         updated_by: "user-1",
-      });
+      };
+      vi.mocked(networking.createMCPServer).mockResolvedValue(savedServer);
 
       const submitButton = screen.getByRole("button", { name: "Add MCP Server" });
       await act(async () => {
@@ -370,7 +372,7 @@ describe("CreateMCPServer", () => {
       const authInput = screen.getByPlaceholderText("Enter token or secret");
       fireEvent.change(authInput, { target: { value: "my-secret-key" } });
 
-      vi.mocked(networking.createMCPServer).mockResolvedValue({
+      const savedServer = {
         server_id: "new-server-1",
         server_name: "My_Server",
         alias: "My_Server",
@@ -381,7 +383,8 @@ describe("CreateMCPServer", () => {
         created_by: "user-1",
         updated_at: "2024-01-01T00:00:00Z",
         updated_by: "user-1",
-      });
+      };
+      vi.mocked(networking.createMCPServer).mockResolvedValue(savedServer);
 
       const submitButton = screen.getByRole("button", { name: "Add MCP Server" });
       await act(async () => {
