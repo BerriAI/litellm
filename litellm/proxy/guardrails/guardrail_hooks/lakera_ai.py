@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.abspath("../.."))  # Adds the parent directory to the
 import json
 import sys
 from collections.abc import Mapping
-from typing import Final, Literal
+from typing import Final, Literal, cast  # noqa: TID251  # the guardrail request body is untyped
 
 import httpx
 from fastapi import HTTPException
@@ -32,6 +32,7 @@ from litellm.llms.custom_httpx.http_handler import (
     httpxSpecialProvider,
 )
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.guardrails._content_utils import build_inspection_messages
 from litellm.proxy.guardrails.guardrail_helpers import should_proceed_based_on_metadata
 from litellm.secret_managers.main import get_secret
 from litellm.types.guardrails import (
@@ -247,7 +248,13 @@ class lakeraAI_Moderation(CustomGuardrail):
                 }
             )
         elif "input" in data and isinstance(data["input"], list):
-            text = "\n".join(data["input"])
+            inspected: Final = build_inspection_messages(data)
+            raw_input: Final = cast("list[object]", data["input"])  # cast-ok: the request body is untyped
+            text = (
+                "\n".join(message["content"] for message in inspected)
+                if inspected
+                else "\n".join(item for item in raw_input if isinstance(item, str))
+            )
             _json_data = json.dumps(
                 {
                     "input": text,
