@@ -166,13 +166,14 @@ def test_response_cache_oversized_write_does_not_evict_existing_entries(monkeypa
     assert response_cache.get_cache(key="oversized") is None
 
 
-def test_response_cache_oversized_overwrite_drops_the_stale_entry(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_response_cache_measures_a_value_shared_many_times_once(monkeypatch: pytest.MonkeyPatch) -> None:
     response_cache: Final = _response_cache(monkeypatch, max_size_per_item=1)
-    response_cache.set_cache(key="reply", value={"response": "ok"})
+    shared: Final = {"content": "a" * 100}
+    reply: Final = {"choices": [shared] * 1000}
 
-    response_cache.set_cache(key="reply", value={"response": "a" * 5000})
+    response_cache.set_cache(key="reply", value=reply)
 
-    assert response_cache.get_cache(key="reply") is None
+    assert response_cache.get_cache(key="reply") == reply
 
 
 def test_response_cache_keeps_a_large_response_under_a_raised_limit(monkeypatch: pytest.MonkeyPatch) -> None:

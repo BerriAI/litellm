@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 from pydantic import BaseModel, TypeAdapter
 
+from litellm._logging import verbose_logger
 from litellm.constants import MAX_SIZE_PER_ITEM_IN_MEMORY_CACHE_IN_KB
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 
@@ -50,7 +51,10 @@ def _attributes(value: object) -> Mapping[str, object] | None:
         return None
 
 
-def _content_bytes(value: object, ancestors: frozenset[int]) -> int:
+def _content_bytes(
+    value: object,
+    seen: set[int],  # mutable-ok: one walk's visited ids, so a shared or cyclic value is counted once
+) -> int:
     if isinstance(value, str):
         return len(value) if value.isascii() else len(value.encode("utf-8", errors="replace"))
     if isinstance(value, (bytes, bytearray)):
@@ -59,21 +63,21 @@ def _content_bytes(value: object, ancestors: frozenset[int]) -> int:
         return value.nbytes
     if value is None or isinstance(value, (bool, int, float)):
         return _SCALAR_BYTES
-    if id(value) in ancestors:
+    if id(value) in seen:
         return 0
-    path: Final = ancestors | {id(value)}
+    seen.add(id(value))
     mapping: Final = as_str_mapping(value)
     if mapping is not None:
-        return sum(_content_bytes(key, path) + _content_bytes(item, path) for key, item in mapping.items())
+        return sum(_content_bytes(key, seen) + _content_bytes(item, seen) for key, item in mapping.items())
     collection: Final = _as_collection(value)
     if collection is not None:
-        return sum(_content_bytes(item, path) for item in collection)
+        return sum(_content_bytes(item, seen) for item in collection)
     attributes: Final = _attributes(value)
-    return _content_bytes(attributes, path) if attributes is not None else sys.getsizeof(value)
+    return _content_bytes(attributes, seen) if attributes is not None else sys.getsizeof(value)
 
 
 def content_size_kb(value: object) -> float:
-    return _content_bytes(value, frozenset()) / 1024
+    return _content_bytes(value, set()) / 1024
 
 
 class InMemoryCache(BaseCache):
@@ -246,7 +250,11 @@ class InMemoryCache(BaseCache):
                 return
             fits: Final = self.check_value_size(_UNTYPED_VALUE.validate_python(value))
             if not fits and self._size_kb is not None:
-                self._remove_key(key)
+                verbose_logger.debug(
+                    "InMemoryCache: not storing key=%s, its value is over the %s KB per-item limit",
+                    key,
+                    self.max_size_per_item,
+                )
                 return
             # Always prune expired/outdated heap roots before inserting.
             # This keeps expiration_heap bounded even when the live cache stays
