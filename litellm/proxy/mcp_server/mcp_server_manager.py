@@ -7695,6 +7695,7 @@ class MCPServerManager:
                             status_code=401,
                             www_authenticate=www_authenticate,
                             server_name=server_label,
+                            client_reauth=True,
                         ) from e
 
             tool_call_coro = _call_tool_via_client(client, call_tool_params)
@@ -8113,6 +8114,7 @@ class MCPServerManager:
                 and mcp_server.transport in (MCPTransport.http, MCPTransport.sse)
             )
             or checks_forwarded_token(mcp_server)
+            or scope_response.awaits_forwarded_token
         ):
             scope_response.allow()
 
@@ -8147,7 +8149,7 @@ class MCPServerManager:
                 forwarded_headers=openapi_forwarded_headers,
                 authorization=auth_header_value,
             )
-            if scope_response is not None:
+            if scope_response is not None and not scope_response.awaits_forwarded_token:
                 scope_response.allow()
 
             async def _call_openapi_via_handler():
