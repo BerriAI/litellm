@@ -1726,6 +1726,37 @@
     "default_model_placeholder": "gpt-3.5-turbo"
   },
   {
+    "provider": "Eevo",
+    "provider_display_name": "Eevo",
+    "litellm_provider": "eevo",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "EEVO_API_BASE, else https://eevo.io/api",
+        "tooltip": "Eevo endpoint. Use eu.eevo.io to run requests in the EU region. Leave empty to use the proxy's EEVO_API_BASE, else the global region.",
+        "required": false,
+        "field_type": "select",
+        "options": [
+          "https://eevo.io/api",
+          "https://eu.eevo.io/api"
+        ],
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "eevo/eevo-1"
+  },
+  {
     "provider": "EU_JEV",
     "provider_display_name": "eu/jev",
     "litellm_provider": "eu_jev",

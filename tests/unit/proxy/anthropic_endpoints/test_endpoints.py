@@ -44,55 +44,33 @@ from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import ModelResponseStream, TokenCountResponse
 
 
-class TestAnthropicEndpoints(unittest.TestCase):
-    @patch("litellm.litellm_core_utils.safe_json_dumps.safe_dumps")
-    @pytest.mark.asyncio
-    async def test_async_data_generator_anthropic_dict_handling(self, mock_safe_dumps):
-        """Test async_data_generator_anthropic handles dictionary chunks properly"""
-        # Setup
-        mock_response = AsyncMock()
-        mock_response.__aiter__.return_value = [
+@pytest.mark.asyncio
+async def test_sse_data_generator_frames_dict_chunks_and_passes_text_through() -> None:
+    async def upstream() -> AsyncIterator[dict[str, object] | str]:
+        for chunk in (
             {"type": "message_start", "message": {"id": "msg_123"}},
             "text chunk data",
             {"type": "content_block_delta", "delta": {"text": "more data"}},
             "text chunk data again",
-        ]
+        ):
+            yield chunk
 
-        mock_user_api_key_dict = MagicMock()
-        mock_request_data = {}
-        mock_proxy_logging_obj = MagicMock()
-        mock_proxy_logging_obj.async_post_call_streaming_hook = AsyncMock(
-            side_effect=lambda **kwargs: kwargs["response"]
+    result: Final = [
+        chunk
+        async for chunk in ProxyBaseLLMRequestProcessing.async_sse_data_generator(
+            response=upstream(),
+            user_api_key_dict=UserAPIKeyAuth(),
+            request_data={},
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
         )
+    ]
 
-        # Configure safe_dumps to return a properly formatted JSON string
-        mock_safe_dumps.side_effect = lambda chunk: json.dumps(chunk)
-
-        # Execute
-        result = [
-            chunk
-            async for chunk in ProxyBaseLLMRequestProcessing.async_sse_data_generator(
-                response=mock_response,
-                user_api_key_dict=mock_user_api_key_dict,
-                request_data=mock_request_data,
-                proxy_logging_obj=mock_proxy_logging_obj,
-            )
-        ]
-
-        # Verify
-        expected_result = [
-            'data: {"type": "message_start", "message": {"id": "msg_123"}}\n\n',
-            "text chunk data",
-            'data: {"type": "content_block_delta", "delta": {"text": "more data"}}\n\n',
-            "text chunk data again",
-        ]
-
-        self.assertEqual(result, expected_result)
-
-        # Assert safe_dumps was called for dictionary objects
-        mock_safe_dumps.assert_any_call({"type": "message_start", "message": {"id": "msg_123"}})
-        mock_safe_dumps.assert_any_call({"type": "content_block_delta", "delta": {"text": "more data"}})
-        assert mock_safe_dumps.call_count == 2  # Called twice, once for each dict object
+    assert result == [
+        'data: {"type": "message_start", "message": {"id": "msg_123"}}\n\n',
+        "text chunk data",
+        'data: {"type": "content_block_delta", "delta": {"text": "more data"}}\n\n',
+        "text chunk data again",
+    ]
 
 
 _BLOCK_CALL_ID: Final = "messages-block"

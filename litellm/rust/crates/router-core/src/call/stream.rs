@@ -96,6 +96,8 @@ pub struct StreamPolicy {
     pub refusal_fallback: bool,
     /// Whether a `context_window_fallbacks` chain still has a target for the stream's group.
     pub context_window_fallback: bool,
+    /// Whether a fallback the walk runs for a context window error still has a target.
+    pub context_window_takeover: bool,
     /// `_stream_retry_budget` for the failure kind asked about: the budget, and whether a retry
     /// policy governs the retry.
     pub retry_budget: Option<(u32, bool)>,
@@ -260,6 +262,7 @@ impl Router {
             can_fall_back: stream_can_fall_back(&snapshot, request, origin),
             refusal_fallback: refusal_fallback_available(&snapshot, request, origin),
             context_window_fallback: context_window_fallback_available(&snapshot, request, origin),
+            context_window_takeover: context_window_takeover_available(&snapshot, request, origin),
             retry_budget: kind.map(|kind| stream_retry_budget(&snapshot, request, origin, kind)),
         }
     }
@@ -673,10 +676,27 @@ fn stream_can_fall_back(
     if request.disable_fallbacks {
         return false;
     }
-    if snapshot.settings.enable_weighted_failover {
+    if snapshot.settings.enable_weighted_failover
+        || has_higher_order_level(snapshot, request, origin)
+    {
         return true;
     }
-    // `_stream_order_levels`, the levels the fallback walk sees for the group.
+    let lists = Lists::of(snapshot, request);
+    let lookup = origin.lookup(snapshot, request);
+    if let Some(chain) = content_policy_targets(&lists, &lookup)
+        && origin.has_unattempted(request, chain)
+    {
+        return true;
+    }
+    regular_fallback_available(snapshot, request, origin, &lists, &lookup)
+}
+
+/// `_stream_order_levels`: whether the fallback walk sees an order level above the stream's.
+fn has_higher_order_level(
+    snapshot: &RouterStateSnapshot,
+    request: &RouterRequest,
+    origin: &StreamOrigin,
+) -> bool {
     let listing_team = request.listing_team_id.as_deref();
     let members: Vec<_> = group_members(snapshot, &origin.target.group, listing_team)
         .into_iter()
@@ -690,19 +710,17 @@ fn stream_can_fall_back(
         .collect();
     orders.sort_unstable();
     orders.dedup();
-    if orders.len() > 1 {
-        let current = origin.target.order.unwrap_or(orders[0]);
-        if orders.iter().any(|order| *order > current) {
-            return true;
-        }
-    }
-    let lists = Lists::of(snapshot, request);
-    let lookup = origin.lookup(snapshot, request);
-    if let Some(chain) = content_policy_targets(&lists, &lookup)
-        && origin.has_unattempted(request, chain)
-    {
-        return true;
-    }
+    let current = origin.target.order.or(orders.first().copied());
+    orders.len() > 1 && orders.iter().any(|order| Some(*order) > current)
+}
+
+fn regular_fallback_available(
+    snapshot: &RouterStateSnapshot,
+    request: &RouterRequest,
+    origin: &StreamOrigin,
+    lists: &Lists<'_>,
+    lookup: &[&str],
+) -> bool {
     if !lists.has_regular() && folded_defaults(snapshot, request).is_empty() {
         return false;
     }
@@ -712,7 +730,87 @@ fn stream_can_fall_back(
     {
         return true;
     }
-    origin.has_unattempted(request, regular_targets(snapshot, request, &lists, &lookup))
+    origin.has_unattempted(request, regular_targets(snapshot, request, lists, lookup))
+}
+
+/// Whether the fallback walk would try a target of `chain`: the depth is under `max_fallbacks`,
+/// and a target is left that is not the bare name of a group already tried. A dict target that
+/// carries more than its `model` is its own attempt, so on the first hop it counts in the failed
+/// group too. A later hop does not know which dict targets were tried and the walk restarts
+/// from the head of the chain, so there the chain counts only when the target the walk would run
+/// next names a group other than the stream's own and the requested one.
+fn chain_is_runnable(
+    snapshot: &RouterStateSnapshot,
+    request: &RouterRequest,
+    origin: &StreamOrigin,
+    chain: Vec<FallbackTarget>,
+) -> bool {
+    let max_fallbacks = request
+        .max_fallbacks
+        .unwrap_or(snapshot.settings.max_fallbacks);
+    if origin.depth >= max_fallbacks {
+        return false;
+    }
+    let failed = origin
+        .target
+        .routed
+        .as_deref()
+        .unwrap_or(&origin.target.group);
+    let mut untried = chain
+        .iter()
+        .map(FallbackTarget::identity)
+        .filter(|target| !matches!(target, FallbackTarget::Name(name) if name == failed));
+    if origin.depth == 0 {
+        return untried.next().is_some();
+    }
+    let tried = [origin.target.group.as_str(), request.model.as_str()];
+    untried
+        .find(|target| !matches!(target, FallbackTarget::Name(name) if tried.contains(&name.as_str())))
+        .is_some_and(|next| next.model().is_some_and(|model| !tried.contains(&model)))
+}
+
+/// The chain the group matched in `context_window_fallbacks` is the only one the walk runs for a
+/// context window error, and without a match it runs the order levels and the regular fallbacks.
+fn context_window_takeover_available(
+    snapshot: &RouterStateSnapshot,
+    request: &RouterRequest,
+    origin: &StreamOrigin,
+) -> bool {
+    if request.disable_fallbacks {
+        return false;
+    }
+    let lists = Lists::of(snapshot, request);
+    let lookup = origin.lookup(snapshot, request);
+    let matched = lists
+        .context_window
+        .and_then(|list| list.lookup_groups(&lookup, lists.keys));
+    let chain = match matched {
+        Some(chain) => chain,
+        None => {
+            if has_higher_order_level(snapshot, request, origin) {
+                return origin.depth
+                    < request
+                        .max_fallbacks
+                        .unwrap_or(snapshot.settings.max_fallbacks);
+            }
+            match lists.fallbacks {
+                Some(list) if list.is_client_side(lists.keys) => list.as_chain(),
+                Some(list) => list
+                    .lookup_groups(&lookup, lists.keys)
+                    .unwrap_or_else(|| default_targets(snapshot, request)),
+                None => default_targets(snapshot, request),
+            }
+        }
+    };
+    chain_is_runnable(snapshot, request, origin, chain)
+}
+
+fn default_targets(snapshot: &RouterStateSnapshot, request: &RouterRequest) -> Vec<FallbackTarget> {
+    folded_defaults(snapshot, request)
+        .iter()
+        .cloned()
+        .map(FallbackTarget::Name)
+        .collect()
 }
 
 fn context_window_fallback_available(

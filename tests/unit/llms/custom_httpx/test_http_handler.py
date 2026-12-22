@@ -666,6 +666,28 @@ async def test_get_async_httpx_client_reuses_httpx_across_shared_sessions(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("aiohttp_off_first", [True, False])
+async def test_get_async_httpx_client_follows_a_runtime_aiohttp_switch(
+    monkeypatch: pytest.MonkeyPatch, aiohttp_off_first: bool
+) -> None:
+    from litellm.llms.custom_httpx.aiohttp_transport import LiteLLMAiohttpTransport
+    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+    from litellm.types.utils import LlmProviders
+
+    monkeypatch.delenv("DISABLE_AIOHTTP_TRANSPORT", raising=False)
+    monkeypatch.delenv("LITELLM_HTTP2", raising=False)
+    async with ClientSession() as session:
+        for aiohttp_off in (aiohttp_off_first, not aiohttp_off_first):
+            monkeypatch.setattr(litellm, "disable_aiohttp_transport", aiohttp_off)
+            client: Final = get_async_httpx_client(
+                llm_provider=LlmProviders.MISTRAL,
+                shared_session=session if aiohttp_off else None,
+            )
+            uses_aiohttp: Final = isinstance(client.client._transport, LiteLLMAiohttpTransport)
+            assert uses_aiohttp is not aiohttp_off, "the client must use the transport that is set at lookup time"
+
+
+@pytest.mark.asyncio
 async def test_get_async_httpx_client_shares_one_client_across_sessions_it_cannot_use():
     from litellm.constants import AIOHTTP_KEEPALIVE_TIMEOUT
     from litellm.llms.custom_httpx.http_handler import get_async_httpx_client

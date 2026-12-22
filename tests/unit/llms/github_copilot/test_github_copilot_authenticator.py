@@ -1,6 +1,7 @@
 import asyncio
 import os
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Final
@@ -11,6 +12,7 @@ import litellm
 import pytest
 import respx
 
+from litellm.litellm_core_utils.asyncify import T_Retval, handing_human_steps_to
 from litellm.llms.github_copilot.authenticator import Authenticator, github_api_headers
 from litellm.llms.github_copilot.common_utils import GetAccessTokenError, GetDeviceCodeError
 from litellm.llms.github_copilot.per_user_auth import github_copilot_shared_login_api_base
@@ -281,6 +283,25 @@ def test_get_access_token_refuses_device_code_login_in_worker_thread() -> None:
     assert exc.value.status_code == 401
     assert "worker thread" in str(exc.value)
     login.assert_not_called()
+
+
+def test_get_access_token_hands_its_device_code_login_to_the_thread_that_can_block() -> None:
+    auth: Final = Authenticator()
+    handed: Final[list[Callable[[], object]]] = []
+
+    def run_for_a_human(step: Callable[[], T_Retval]) -> T_Retval:
+        handed.append(step)
+        return step()
+
+    with (
+        patch("builtins.open", side_effect=FileNotFoundError),
+        patch.object(auth, "_login", return_value="tok"),
+    ):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            token: Final = pool.submit(handing_human_steps_to, run_for_a_human, auth.get_access_token).result()
+
+    assert token == "tok"
+    assert len(handed) == 1
 
 
 @pytest.mark.parametrize("encoding", ["utf-16", "utf-16-le", "utf-8-sig"])

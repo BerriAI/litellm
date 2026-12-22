@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict
 
 import litellm
 from litellm.exceptions import BadRequestError
+from litellm.caching.caching import Cache
 from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.constants import (
     DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
@@ -736,6 +737,37 @@ def test_transform_request_accepts_an_openai_message_object_in_history() -> None
     assert [message.get("content") for message in outgoing] == ["Earlier question", "Earlier answer", "Next question"]
 
 
+@pytest.mark.parametrize(
+    "trailing_turns",
+    [
+        pytest.param([], id="message-object-is-the-last-message"),
+        pytest.param(
+            [{"role": "assistant", "content": "", "reasoning_content": "Plan."}],
+            id="message-object-is-exposed-by-a-dropped-reasoning-turn",
+        ),
+    ],
+)
+def test_transform_request_json_object_accepts_an_openai_message_object_in_history(
+    trailing_turns: list[AllMessageValues],
+) -> None:
+    earlier_answer: Final = ChatCompletionMessage(role="assistant", content="Earlier answer in JSON")
+
+    outgoing: Final = _outgoing_messages(
+        "databricks-gpt-oss-120b",
+        [
+            {"role": "user", "content": "Earlier question"},
+            cast(AllMessageValues, earlier_answer),  # cast-ok: SDK callers pass response messages back as history
+            *trailing_turns,
+        ],
+        _JSON_OBJECT,
+    )
+
+    assert outgoing == [
+        {"role": "user", "content": "Earlier question"},
+        {"role": "assistant", "content": "Earlier answer in JSON"},
+    ]
+
+
 def test_transform_request_json_object_keeps_earlier_turns_as_sent() -> None:
     earlier_turn: Final[AllMessageValues] = {
         "role": "user",
@@ -825,20 +857,14 @@ def _reasoning_summary_block(text: str) -> dict[str, object]:
         pytest.param(
             "databricks-gpt-oss-120b",
             {"role": "assistant", "content": "", "thinking_blocks": [_THINKING_BLOCK]},
-            [
-                {"role": "user", "content": _TWO_TEXT_BLOCKS},
-                {"role": "assistant", "content": [_reasoning_summary_block("Plan the reply.")]},
-            ],
-            id="hosted-thinking-only-turn-is-replayed-not-dropped",
+            [{"role": "user", "content": "Reply in JSON"}],
+            id="hosted-trailing-thinking-only-turn-is-dropped-not-replayed",
         ),
         pytest.param(
             "databricks-gpt-oss-120b",
             {"role": "assistant", "content": None, "reasoning_content": "Plan."},
-            [
-                {"role": "user", "content": _TWO_TEXT_BLOCKS},
-                {"role": "assistant", "content": [_reasoning_summary_block("Plan.")]},
-            ],
-            id="hosted-reasoning-only-turn-is-replayed-not-dropped",
+            [{"role": "user", "content": "Reply in JSON"}],
+            id="hosted-trailing-reasoning-only-turn-is-dropped-not-replayed",
         ),
     ],
 )
@@ -847,8 +873,8 @@ def test_transform_request_json_object_joins_the_message_before_a_dropped_assist
     dropped_turn: AllMessageValues,
     expected: list[dict[str, object]],
 ) -> None:
-    """json_object mode may only rewrite messages up to the last one that will actually be sent, so its
-    drop prediction must match `_transform_messages`: hosted models replay reasoning instead of dropping."""
+    """Databricks reads the json_object "json" check off the last message sent, so a trailing assistant turn
+    with nothing but reasoning is dropped for every model and the turn before it carries the instruction."""
     assert (
         _outgoing_messages(
             model,
@@ -4226,3 +4252,35 @@ def test_non_streamed_response_keeps_the_message_alongside_generated_images(resp
     message: Final = next(item for item in response.output if item.type == "message")
     images: Final = [item.result for item in response.output if item.type == "image_generation_call"]
     assert ([part.text for part in message.content], images) == (["Here you go."], ["YXBwbGU="])
+
+
+@pytest.mark.usefixtures("_databricks_httpx_transport")
+def test_cached_sync_stream_keeps_the_message_alongside_generated_images(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    deltas: Final = (
+        {"content": [{"type": "text", "text": "Here you go."}]},
+        {"content": [_generated_image_block("YXBwbGU=")]},
+    )
+    provider: Final = respx_mock.post(DATABRICKS_CHAT_COMPLETIONS_URL).respond(
+        content=_sse_stream(deltas, "stop"), headers={"content-type": "text/event-stream"}
+    )
+
+    def completed_output() -> list[tuple[str, str]]:
+        events: Final = litellm.responses(
+            model="databricks/databricks-gemini-3-1-flash-image",
+            input="Draw an apple.",
+            api_base=DATABRICKS_API_BASE,
+            api_key=DATABRICKS_API_KEY,
+            stream=True,
+            caching=True,
+        )
+        output: Final = next(event.response.output for event in events if event.type == "response.completed")
+        return [(item.type, item.content[0].text if item.type == "message" else item.result) for item in output]
+
+    from_provider: Final = completed_output()
+    from_cache: Final = completed_output()
+
+    assert provider.call_count == 1
+    assert from_cache == from_provider == [("message", "Here you go."), ("image_generation_call", "YXBwbGU=")]
