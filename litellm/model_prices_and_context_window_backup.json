@@ -79573,6 +79573,9 @@
         "supports_system_messages": true,
         "supports_tool_choice": true
     },
+    "pareto/glm-5.3-flash": {
+        "alias_of": "pareto/z-ai/glm-5.3-flash"
+    },
     "xai/grok-4.20-0309-non-reasoning": {
         "supported_modalities": ["text", "image"],
         "cache_read_input_token_cost": 2e-07,

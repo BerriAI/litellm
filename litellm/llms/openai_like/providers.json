@@ -427,7 +427,7 @@
       "store": [false],
       "background": [false]
     },
-    "responses_unsupported_params": ["previous_response_id"],
+    "responses_unsupported_params": ["previous_response_id", "prompt"],
     "provider_info": {
       "supports_function_calling": true,
       "supports_reasoning": true

@@ -14,6 +14,7 @@ from litellm.llms.openai_like.json_loader import JSONProviderRegistry, SimplePro
 from litellm.types.utils import Usage
 
 GLM: Final = "z-ai/glm-5.3-flash"
+GLM_ALIAS: Final = "glm-5.3-flash"
 DEEPSEEK: Final = "deepseek/deepseek-v4.1-flash"
 DEEPSEEK_1214: Final = "deepseek/deepseek-v4.1-flash-1214"
 PARETO_MODELS: Final = tuple(sorted(f"pareto/{model}" for model in (GLM, DEEPSEEK, DEEPSEEK_1214)))
@@ -235,7 +236,12 @@ def test_a_chat_value_pareto_rejects_answers_400_or_drops_under_drop_params(
 
 @pytest.mark.parametrize(
     ("param", "rejected", "accepted"),
-    [("store", True, False), ("background", True, False), ("previous_response_id", "resp_1", None)],
+    [
+        ("store", True, False),
+        ("background", True, False),
+        ("previous_response_id", "resp_1", None),
+        ("prompt", {"id": "pmpt_1"}, None),
+    ],
 )
 def test_a_responses_value_pareto_rejects_answers_400_or_drops_under_drop_params(
     pareto: SimpleProviderConfig, param: str, rejected: object, accepted: object
@@ -268,7 +274,18 @@ def test_a_responses_value_pareto_rejects_answers_400_or_drops_under_drop_params
 def test_pareto_models_lists_every_priced_model() -> None:
     from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
 
-    assert set(get_known_models_from_wildcard("pareto/*")) == set(PARETO_MODELS)
+    assert set(get_known_models_from_wildcard("pareto/*")) == {*PARETO_MODELS, f"pareto/{GLM_ALIAS}"}
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_pareto_glm_alias_is_billed_like_the_full_model_id() -> None:
+    alias_cost: Final = litellm.cost_per_token(
+        model=f"pareto/{GLM_ALIAS}", prompt_tokens=1_000, completion_tokens=1_000
+    )
+    full_cost: Final = litellm.cost_per_token(model=f"pareto/{GLM}", prompt_tokens=1_000, completion_tokens=1_000)
+
+    assert alias_cost == full_cost
+    assert all(cost > 0 for cost in full_cost)
 
 
 def test_pareto_is_available_in_add_model_form() -> None:
