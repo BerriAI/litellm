@@ -405,6 +405,14 @@ class BaseConfig(ABC):
         """
         return headers, None
 
+    def serialized_request(self, request_data: Mapping[str, object]) -> str | None:
+        """
+        OPTIONAL
+
+        The exact body to send, for providers where whitespace between fields matters. None sends `request_data` as usual
+        """
+        return None
+
     def get_complete_url(
         self,
         api_base: str | None,

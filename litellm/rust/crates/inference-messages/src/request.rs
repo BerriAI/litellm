@@ -80,6 +80,7 @@ pub(super) struct ProviderCall {
     pub(super) ascii_request_headers: bool,
     pub(super) connect_retry: bool,
     pub(super) requested_pricing: RequestedPricing,
+    pub(super) static_prefix_min_bytes: usize,
 }
 
 /// What a provider call may authenticate with beyond its config: the shared token caches, a
@@ -360,6 +361,7 @@ pub(super) async fn provider_call(
         ascii_request_headers: shaping.settings.ascii_request_headers,
         connect_retry: shaping.settings.connect_retry,
         requested_pricing,
+        static_prefix_min_bytes: shaping.vertex.static_prefix_min_bytes,
     })
 }
 
@@ -946,7 +948,7 @@ mod tests {
 
     use super::*;
     use crate::{MessagesSettings, MessagesShaping, common_utils::messages_provider};
-    use litellm_inference::outbound::{raw_leaf_body, serialized_outbound_request};
+    use litellm_inference::outbound::serialized_outbound_request;
     use litellm_inference::provider::resolve_llm_provider;
     use litellm_llms::base_llm::auth::Authenticated;
 
@@ -2072,7 +2074,9 @@ mod tests {
                 signer: call.signer,
             },
             &call.wire.url,
-            raw_leaf_body(&call.wire.body).unwrap(),
+            litellm_host::raw_json::to_vec(&call.wire.body)
+                .unwrap()
+                .into(),
             None,
         )
         .unwrap();
@@ -2139,7 +2143,9 @@ mod tests {
                 signer: call.signer,
             },
             &call.wire.url,
-            raw_leaf_body(&call.wire.body).unwrap(),
+            litellm_host::raw_json::to_vec(&call.wire.body)
+                .unwrap()
+                .into(),
             None,
         )
         .unwrap();

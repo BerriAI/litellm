@@ -1,4 +1,5 @@
 use litellm_auth::VertexParams;
+use litellm_inference_messages::VertexShaping;
 use litellm_llms::base_llm::messages::context::{MessagesModelCapabilities, SupportedEffortTiers};
 use litellm_llms_types::{
     headers::{ProviderSpecificHeader, ProviderSpecificHeaders},
@@ -1703,6 +1704,79 @@ async fn vertex_ai_addresses_the_model_in_the_url_and_not_in_the_body(
     let body = request.json();
     assert_eq!(body.get("model"), None);
     assert_eq!(body["anthropic_version"], json!("vertex-2023-10-16"));
+}
+
+async fn sent_to_vertex(call: MessagesCall, vertex: VertexShaping, fields: Value) -> Vec<u8> {
+    let upstream = upstream([message_response()]).await;
+    run_with_google_token(with_fields(
+        MessagesCall {
+            custom_llm_provider: Some("vertex_ai".into()),
+            litellm_params: LitellmParams {
+                vertex: VertexParams {
+                    vertex_project: Some("proj".into()),
+                    vertex_location: Some("global".into()),
+                    ..VertexParams::default()
+                },
+                ..LitellmParams::default()
+            },
+            api_base: Some(upstream.uri()),
+            shaping: MessagesShaping {
+                vertex,
+                ..MessagesShaping::default()
+            },
+            ..with_model(call, "claude-sonnet-5-5")
+        },
+        fields,
+    ))
+    .await
+    .expect("messages call succeeds");
+    only_request(&upstream).await.body
+}
+
+fn caching_turn(turn: u32) -> Value {
+    json!({
+        "messages": [{"role": "user", "content": format!("Turn {turn}")}],
+        "system": [{"type": "text", "text": "Très bref.", "cache_control": {"type": "ephemeral"}}],
+        "tools": [{"name": "lookup", "input_schema": {"type": "object"}}],
+        "max_tokens": 16 + turn
+    })
+}
+
+#[rstest]
+#[tokio::test]
+async fn small_cached_vertex_prompts_fill_the_routing_prefix(
+    #[from(call)] first_call: MessagesCall,
+    #[from(call)] second_call: MessagesCall,
+) {
+    let first = sent_to_vertex(first_call, VertexShaping::default(), caching_turn(1)).await;
+    let second = sent_to_vertex(second_call, VertexShaping::default(), caching_turn(2)).await;
+
+    assert_eq!(first[..16_384], second[..16_384]);
+    assert!(second[16_384..].starts_with(br#","messages":[{"role":"user","content":"Turn 2"}]"#));
+    let body: Value = serde_json::from_slice(&second).expect("padded body is json");
+    assert_eq!(body["system"], caching_turn(2)["system"]);
+    assert_eq!(body["tools"], caching_turn(2)["tools"]);
+}
+
+#[rstest]
+#[case::zero(0, caching_turn(1))]
+#[case::already_long_enough(64, caching_turn(1))]
+#[case::not_cached(16_384, json!({"system": "Be brief."}))]
+#[case::no_static_fields(16_384, json!({"messages": [{"role": "user", "content": [
+    {"type": "text", "text": "Hi", "cache_control": {"type": "ephemeral"}}
+]}]}))]
+#[tokio::test]
+async fn vertex_bodies_that_gain_nothing_stay_unpadded(
+    call: MessagesCall,
+    #[case] static_prefix_min_bytes: usize,
+    #[case] fields: Value,
+) {
+    let vertex = VertexShaping {
+        static_prefix_min_bytes,
+        ..VertexShaping::default()
+    };
+    let sent = sent_to_vertex(call, vertex, fields).await;
+    assert!(!sent.windows(2).any(|pair| pair == b"  "));
 }
 
 #[rstest]

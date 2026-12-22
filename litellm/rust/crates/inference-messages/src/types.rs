@@ -75,13 +75,29 @@ pub struct MessagesShaping {
     pub settings: MessagesSettings,
 }
 
-/// What a Python host knows of a Claude on Vertex AI call that the login and URL depend on.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// What a host knows of a Claude on Vertex AI call that the login, URL and body layout depend on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VertexShaping {
     /// The model map's `supported_regions`, which Python's `VertexBase.get_vertex_region`
     /// routes the call by.
     #[serde(default)]
     pub supported_regions: Vec<String>,
+    /// Python's `litellm.vertex_claude_static_prefix_min_bytes`, 0 when the padding is off.
+    #[serde(default = "default_static_prefix_min_bytes")]
+    pub static_prefix_min_bytes: usize,
+}
+
+const fn default_static_prefix_min_bytes() -> usize {
+    16_384
+}
+
+impl Default for VertexShaping {
+    fn default() -> Self {
+        Self {
+            supported_regions: Vec::new(),
+            static_prefix_min_bytes: default_static_prefix_min_bytes(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

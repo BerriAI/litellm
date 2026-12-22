@@ -40,7 +40,7 @@ use super::{
 use litellm_inference::{
     caching::{CacheRequest, CallCache},
     context::CallContext,
-    outbound::{ExchangeObserver, TimedExchange, raw_leaf_body, serialized_outbound_request},
+    outbound::{ExchangeObserver, TimedExchange, serialized_outbound_request},
 };
 
 pub(super) async fn lookup_cached_response(
@@ -510,7 +510,10 @@ async fn send_recovering<'a>(
             headers: request.wire.headers.clone(),
             signer: request.signer.clone(),
         };
-        let sent_body = raw_leaf_body(&body)?;
+        let sent_body = config
+            .wire_bytes(&body, request.static_prefix_min_bytes)
+            .map(Bytes::from)
+            .map_err(litellm_http::Error::request_body)?;
         let exchange = exchanges
             .filter(|_| transport.is_none())
             .map(TimedExchange::start);

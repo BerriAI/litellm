@@ -1,4 +1,4 @@
-use litellm_host::interceptors::RetriedRequest;
+use litellm_host::{interceptors::RetriedRequest, raw_json};
 use litellm_llms_types::formats::messages::{
     MessagesOptionalParams, MessagesRequest, MessagesResponse,
 };
@@ -202,6 +202,14 @@ pub trait MessagesDialect {
     /// Python's configs `pop("model")` when the model is addressed by the URL.
     fn wire_body(&self, body: Value) -> Value {
         body
+    }
+    /// The bytes of `body`, for a host where the whitespace between fields matters.
+    fn wire_bytes(
+        &self,
+        body: &Value,
+        _static_prefix_min_bytes: usize,
+    ) -> serde_json::Result<Vec<u8>> {
+        raw_json::to_vec(body)
     }
     /// The model Python's handler logs the call under, once `get_llm_provider` has resolved it.
     fn logged_model(&self, model: &str) -> String {

@@ -2,6 +2,8 @@
 //! the body, model in the URL, Vertex's betas and labels), sent with a Google access token to the
 //! project and region the call resolves.
 
+use std::collections::BTreeMap;
+
 use crate::anthropic::messages::handler::shape_anthropic_messages_request;
 use crate::vertex_ai::common_utils::vertex_region;
 use litellm_auth::VertexParams;
@@ -9,7 +11,7 @@ use litellm_auth_gcp::{
     VertexConfig, get_vertex_ai_project, get_vertex_ai_project_from_credentials, secret_names,
     vertex::vertex_location,
 };
-use litellm_host::interceptors::RetriedRequest;
+use litellm_host::{interceptors::RetriedRequest, raw_json};
 use litellm_http::request::{header_value, without_headers};
 use litellm_llms_types::{
     formats::messages::{MessagesOptionalParams, MessagesRequest, MessagesTool, OutputConfig},
@@ -231,6 +233,14 @@ impl MessagesDialect for VertexAiMessagesConfig {
     /// Vertex addresses the model in the URL and rejects it in the body.
     fn wire_body(&self, body: Value) -> Value {
         lead_with_prompt_cache_prefix(without_model(body))
+    }
+
+    fn wire_bytes(
+        &self,
+        body: &Value,
+        static_prefix_min_bytes: usize,
+    ) -> serde_json::Result<Vec<u8>> {
+        with_padded_static_prefix(body, static_prefix_min_bytes)
     }
 }
 
@@ -489,6 +499,34 @@ fn lead_with_prompt_cache_prefix(body: Value) -> Value {
         }
         other => other,
     }
+}
+
+/// Pads `tools` and `system` with whitespace up to `min_bytes`. According to Google's Vertex AI
+/// support, Vertex picks the serving region from a hash of the first 16,384 body bytes, and each
+/// region has its own prompt cache. Without padding, each new message of a small prompt changes
+/// that hash.
+fn with_padded_static_prefix(body: &Value, min_bytes: usize) -> serde_json::Result<Vec<u8>> {
+    let serialized = raw_json::to_vec(body)?;
+    let static_fields: BTreeMap<&str, &Value> = body
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(field, value)| (field.as_str(), value))
+        .take_while(|(field, _)| FIELDS_STATIC_ACROSS_TURNS.contains(field))
+        .collect();
+    let static_end = raw_json::to_vec(&static_fields)?.len() - 1;
+    if static_fields.is_empty()
+        || static_end >= min_bytes
+        || !contains(&serialized, br#""cache_control""#)
+    {
+        return Ok(serialized);
+    }
+    let (static_prefix, rest) = serialized.split_at(static_end);
+    Ok([static_prefix, &b" ".repeat(min_bytes - static_end), rest].concat())
+}
+
+fn contains(bytes: &[u8], needle: &[u8]) -> bool {
+    bytes.windows(needle.len()).any(|window| window == needle)
 }
 
 fn vertex_version<'a>(

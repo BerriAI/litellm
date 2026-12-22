@@ -38,6 +38,7 @@ class ProviderDefaults:
     bedrock_session_tag_fields: object
     bedrock_session_name_fields: object
     vertex_request_label_fields: object
+    vertex_claude_static_prefix_min_bytes: object
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +159,7 @@ def provider_defaults() -> ProviderDefaults:
         bedrock_session_tag_fields=litellm.bedrock_session_tag_fields,
         bedrock_session_name_fields=litellm.bedrock_session_name_fields,
         vertex_request_label_fields=litellm.vertex_request_label_fields,
+        vertex_claude_static_prefix_min_bytes=litellm.vertex_claude_static_prefix_min_bytes,
     )
 
 

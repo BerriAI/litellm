@@ -506,16 +506,18 @@ class AnthropicChatCompletion(BaseLLM):
         litellm_params: object = None,
         logger_fn: object = None,
         headers={},
+        provider_config: "BaseConfig | None" = None,
     ):
         from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 
         data["stream"] = True
+        serialized: Final = provider_config.serialized_request(data) if provider_config is not None else None
 
         completion_stream, headers = await make_call(
             client=client,
             api_base=api_base,
             headers=headers,
-            data=json.dumps(data),
+            data=serialized if serialized is not None else json.dumps(data),
             model=model,
             messages=messages,
             logging_obj=logging_obj,
@@ -562,12 +564,14 @@ class AnthropicChatCompletion(BaseLLM):
         client: AsyncHTTPHandler | None = None,
     ) -> Union[ModelResponse, "CustomStreamWrapper"]:
         async_handler: Final = client or get_async_httpx_client(llm_provider=litellm.LlmProviders.ANTHROPIC)
+        serialized: Final = provider_config.serialized_request(data)
 
         try:
             response: Final = await async_handler.post(
                 api_base,
                 headers=headers,
-                json=data,
+                data=serialized,
+                json=data if serialized is None else None,
                 timeout=timeout,
                 logging_obj=logging_obj,
             )
@@ -762,6 +766,7 @@ class AnthropicChatCompletion(BaseLLM):
                     litellm_params=litellm_params,
                     logger_fn=logger_fn,
                     headers=request_headers,
+                    provider_config=config,
                     timeout=timeout,
                     client=(client if client is not None and isinstance(client, AsyncHTTPHandler) else None),
                 )
@@ -794,11 +799,14 @@ class AnthropicChatCompletion(BaseLLM):
                 stream is True
             ):  # if function call - fake the streaming (need complete blocks for output parsing in openai format)
                 data["stream"] = stream
+            serialized: Final = config.serialized_request(_STR_KEYED_MAPPING.validate_python(data))
+            request_body: Final = serialized if serialized is not None else json.dumps(data)
+            if stream is True:
                 completion_stream, response_headers = make_sync_call(
                     client=client,
                     api_base=api_base,
                     headers=request_headers,
-                    data=json.dumps(data),
+                    data=request_body,
                     model=model,
                     messages=messages,
                     logging_obj=logging_obj,
@@ -829,7 +837,7 @@ class AnthropicChatCompletion(BaseLLM):
                 response: Final = sync_client.post(
                     api_base,
                     headers=request_headers,
-                    data=json.dumps(data),
+                    data=request_body,
                     timeout=timeout,
                     logging_obj=logging_obj,
                 )

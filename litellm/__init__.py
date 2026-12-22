@@ -233,6 +233,7 @@ bedrock_request_metadata_fields: Optional[Sequence[str]] = (
     None  # allow-list of `user_api_key_*` fields (+ `spend_logs_metadata`) sent as Bedrock `requestMetadata`
 )
 vertex_request_label_fields: Optional[Sequence[str]] = None
+vertex_claude_static_prefix_min_bytes: int | None = 16_384  # 0 turns the padding off
 bedrock_session_tag_fields: Optional[Sequence[str]] = None
 bedrock_session_name_fields: Optional[Sequence[str]] = None
 store_audit_logs: bool | None = None
