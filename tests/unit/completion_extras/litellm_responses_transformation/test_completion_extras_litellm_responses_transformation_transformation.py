@@ -3393,6 +3393,39 @@ _PATCH: Final = "*** Begin Patch\n*** End Patch"
             {0: _PATCH},
             id="custom_tool_streamed_input_is_not_repeated_by_done_events",
         ),
+        pytest.param(
+            [
+                _tool_added(0),
+                _tool_arguments_delta(0, ""),
+                _tool_arguments_delta(0, '{"a":5,'),
+                _tool_arguments_delta(0, '"b":7}'),
+                _tool_arguments_done(0, _ADD_5_7),
+                _tool_item_done(0, _ADD_5_7),
+            ],
+            {0: _ADD_5_7},
+            id="empty_arguments_delta_before_streamed_deltas",
+        ),
+        pytest.param(
+            [
+                _tool_added(0),
+                _tool_arguments_delta(0, ""),
+                _tool_arguments_done(0, _ADD_5_7),
+                _tool_item_done(0, _ADD_5_7),
+            ],
+            {0: _ADD_5_7},
+            id="empty_arguments_delta_before_arguments_only_in_done_events",
+        ),
+        pytest.param(
+            [
+                _custom_tool_added(0),
+                _custom_tool_input_delta(0, ""),
+                _custom_tool_input_delta(0, _PATCH),
+                _custom_tool_input_done(0, _PATCH),
+                _custom_tool_item_done(0, _PATCH),
+            ],
+            {0: _PATCH},
+            id="empty_custom_tool_input_delta_before_streamed_input",
+        ),
     ],
 )
 def test_streamed_tool_call_arguments_match_upstream_whichever_event_carries_them(
@@ -3413,6 +3446,21 @@ def test_streamed_tool_call_arguments_match_upstream_whichever_event_carries_the
         for index in {tc.index for tc in tool_call_deltas}
     }
     assert assembled == expected_arguments
+
+
+@pytest.mark.parametrize(
+    "event_type", ["response.function_call_arguments.delta", "response.custom_tool_call_input.delta"]
+)
+def test_tool_arguments_delta_event_without_a_delta_is_rejected(event_type: str) -> None:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+
+    iterator: Final = OpenAiResponsesToChatCompletionStreamIterator(streaming_response=None, sync_stream=True)
+    iterator.chunk_parser(_tool_added(0))
+
+    with pytest.raises(ValueError, match="Invalid function argument delta"):
+        iterator.chunk_parser({"type": event_type, "output_index": 0})
 
 
 def test_text_plus_tool_calls_sequence():
@@ -9330,3 +9378,33 @@ def test_bounded_call_id_fields_gives_a_long_id_repeated_across_items_one_replac
 
     assert len(set(sent_ids)) == 1 and sent_ids[0] != long_id, sent_ids
     assert isinstance(sent_ids[0], str) and len(sent_ids[0]) <= 64, sent_ids
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "adds_persistent_requirements"),
+    [("xai", "grok-4.20-multi-agent-latest", False), ("openai", "gpt-6.3-astra", True)],
+)
+def test_bridge_adds_the_clock_and_deadline_only_for_a_backend_that_takes_persistent_reasoning(
+    provider: str, model: str, adds_persistent_requirements: bool
+) -> None:
+    persistent: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
+    request: Final = LiteLLMResponsesTransformationHandler().transform_request(
+        model=model,
+        messages=[
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "hi"},
+            {"role": "user", "content": "and again"},
+        ],
+        optional_params={"reasoning_effort": persistent},
+        litellm_params={"custom_llm_provider": provider},
+        headers={},
+        litellm_logging_obj=Mock(),
+    )
+    sent_tools: Final = cast(list[Mapping[str, object]], request.get("tools") or [])
+    sent_input: Final = cast(list[Mapping[str, object]], request["input"])
+    timing_items: Final = [
+        item for item in sent_input if item.get("type") in ("reasoning_deadline", "current_time_reminder")
+    ]
+    assert cast(Mapping[str, object], request["reasoning"]).get("experimental") == persistent["experimental"]
+    assert any(tool.get("type") == "clock" for tool in sent_tools) is adds_persistent_requirements
+    assert bool(timing_items) is adds_persistent_requirements

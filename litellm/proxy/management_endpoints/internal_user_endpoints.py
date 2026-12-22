@@ -1141,7 +1141,9 @@ async def user_info(
         from litellm.proxy.admin_mcp import get_admin_mcp_permissions
 
         mcp_permissions: Final = (
-            get_admin_mcp_permissions(user_api_key_dict, request, mcp_tool, mcp_path) if admin_mcp is True else None
+            await get_admin_mcp_permissions(user_api_key_dict, request, mcp_tool, mcp_path)
+            if admin_mcp is True
+            else None
         )
 
         if prisma_client is None:
@@ -2627,8 +2629,6 @@ async def get_user_key_counts(
 def _validate_sort_params(
     sort_by: str | None, sort_order: str
 ) -> Mapping[str, object] | Sequence[Mapping[str, object]] | None:
-    order_by: Final[dict[str, str]] = {}
-
     if sort_by is None:
         return None
     # Validate sort_by is a valid column
@@ -2663,9 +2663,9 @@ def _validate_sort_params(
     if sort_by in {"max_budget", "updated_at", "sso_user_id"}:
         nulls: Final = "first" if sort_by == "max_budget" and sort_order.lower() == "desc" else "last"
         return ({sort_by: {"sort": sort_order.lower(), "nulls": nulls}}, {"user_id": "asc"})
-    order_by[sort_by] = sort_order.lower()
-
-    return order_by
+    if sort_by == "user_id":
+        return {"user_id": sort_order.lower()}
+    return ({sort_by: sort_order.lower()}, {"user_id": "asc"})
 
 
 async def _authorize_user_list_request(
@@ -2911,7 +2911,7 @@ async def get_users(
         where={"AND": (where, {"user_id": {"in": sorted_ids}})} if computed_sort else where,
         skip=0 if computed_sort else skip,
         take=page_size,
-        order=order_by if order_by else {"created_at": "desc"},
+        order=order_by if order_by else ({"created_at": "desc"}, {"user_id": "asc"}),
     )
     positions: Final = {user_id: index for index, user_id in enumerate(sorted_ids)}
     users: Final = sorted(page_users, key=lambda user: positions[user.user_id]) if computed_sort else page_users

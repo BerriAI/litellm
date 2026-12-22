@@ -64,6 +64,8 @@ from litellm.repositories.user_repository import UserRepository
 from litellm.secret_managers.main import get_secret_bool
 from litellm.types.integrations.slack_alerting import *
 from litellm.types.integrations.slack_alerting import (
+    AgentChangeAlertType,
+    AgentChangeEvent,
     AlertType,
     CallInfo,
     InvitationModel,
@@ -84,6 +86,7 @@ from .batching_handler import send_to_webhook, squash_payloads
 from .budget_delivery import BudgetDelivery, DeliveryOutcome, DestinationSender, RateLimited, RedisDeliveryLease
 from .budget_digest import BudgetDigestQueue
 from .budget_email import send_budget_reminder
+from .change_alerts import ChangeAlerts
 from .ms_teams import (
     MS_TEAMS_ALERT_HEADERS,
     MS_TEAMS_ALERTING_DESTINATION,
@@ -244,6 +247,7 @@ class SlackAlerting(CustomBatchLogger):
         super().__init__(**kwargs, flush_lock=self.flush_lock)
         self.log_queue: list[AlertQueueItem]  # mutable-ok: CustomBatchLogger owns and trims this queue
         self._budget_digests: Final = BudgetDigestQueue(self.internal_usage_cache, self._budget_chat_delivery["slack"])
+        self.change_alerts: Final = ChangeAlerts(self)
 
     def _ensure_periodic_flush_task(self) -> None:
         if self.periodic_started and (self._periodic_flush_task is None or not self._periodic_flush_task.done()):
@@ -313,6 +317,14 @@ class SlackAlerting(CustomBatchLogger):
 
     async def deployment_removed_from_cooldown(self):
         pass
+
+    def selected_alert_types(self) -> Sequence[AlertType | AgentChangeAlertType]:
+        """The alerts that are on. An admin who never stored a list gets the agent change alerts with the feature."""
+        from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
+
+        if self.alert_types is DEFAULT_ALERT_TYPES and change_requests_enabled():
+            return (*self.alert_types, *AgentChangeAlertType)
+        return self.alert_types
 
     def _all_possible_alert_types(self):
         # used by the UI to show all supported alert types
@@ -1342,11 +1354,9 @@ Model Info:
         )
         return response.status_code == 200
 
-    async def send_webhook_alert(self, webhook_event: WebhookEvent) -> bool:
+    async def send_webhook_alert(self, webhook_event: WebhookEvent | AgentChangeEvent) -> bool:
         """
         Sends structured alert to webhook, if set.
-
-        Currently only implemented for budget alerts
 
         Returns -> True if sent, False if not.
 
@@ -1695,7 +1705,7 @@ Model Info:
         self,
         message: str,
         level: Literal["Low", "Medium", "High"],
-        alert_type: AlertType,
+        alert_type: AlertType | AgentChangeAlertType,
         alerting_metadata: Mapping[str, object],
         user_info: WebhookEvent | None = None,
         request_model: str | None = None,
@@ -1705,7 +1715,7 @@ Model Info:
     ) -> None:
         if self.alerting is None:
             return
-        if alert_type not in self.alert_types:
+        if alert_type not in self.selected_alert_types():
             return
         if self.alerting:
             self._ensure_periodic_flush_task()
@@ -1735,7 +1745,7 @@ Model Info:
         self,
         message: str,
         level: Literal["Low", "Medium", "High"],
-        alert_type: AlertType,
+        alert_type: AlertType | AgentChangeAlertType,
         alerting_metadata: Mapping[str, object],
         extra: Mapping[str, object],
     ) -> str:
@@ -1767,7 +1777,7 @@ Model Info:
         formatted_message: str,
         message: str,
         level: Literal["Low", "Medium", "High"],
-        alert_type: AlertType,
+        alert_type: AlertType | AgentChangeAlertType,
         request_model: str | None,
         api_base: str | None,
     ) -> None:
@@ -1814,16 +1824,18 @@ Model Info:
                 )
             )
 
-    def has_slack_webhook(self, alert_type: AlertType) -> bool:
+    def has_slack_webhook(self, alert_type: AlertType | AgentChangeAlertType) -> bool:
         return self._slack_webhook_url(alert_type) is not None
 
-    def _slack_webhook_url(self, alert_type: AlertType) -> str | list[str] | None:
-        urls: Final = _usable_webhooks((self.alert_to_webhook_url or {}).get(alert_type))
+    def _slack_webhook_url(self, alert_type: AlertType | AgentChangeAlertType) -> str | list[str] | None:
+        webhooks_by_type: Final = self.alert_to_webhook_url or {}
+        stored: Final = webhooks_by_type.get(alert_type)  # pyright: ignore[reportArgumentType]  # str keys
+        urls: Final = _usable_webhooks(stored)
         if urls:
             return urls[0] if len(urls) == 1 else list(urls)
         return self.default_webhook_url or os.getenv("SLACK_WEBHOOK_URL") or os.getenv("ALERTING_WEBHOOK_URL") or None
 
-    def _enqueue_ms_teams_alert(self, formatted_message: str, alert_type: AlertType) -> None:
+    def _enqueue_ms_teams_alert(self, formatted_message: str, alert_type: AlertType | AgentChangeAlertType) -> None:
         ms_teams_webhook_url: Final = get_ms_teams_webhook_url()
         if ms_teams_webhook_url is None:
             verbose_proxy_logger.error(

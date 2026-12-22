@@ -50,7 +50,7 @@ import type {
 } from "./Settings/LoggingAndAlerts/LoggingCallbacks/schema";
 import { saveSlackAlerting } from "./Settings/LoggingAndAlerts/LoggingCallbacks/slackAlerting";
 import type { AlertingDestinationRow, AlertingObject } from "./Settings/LoggingAndAlerts/LoggingCallbacks/types";
-import { alerts_to_UI_NAME } from "./Settings/LoggingAndAlerts/slackAlertLabels";
+import { alerts_to_UI_NAME, slackAlertKeys } from "./Settings/LoggingAndAlerts/slackAlertLabels";
 import { parseErrorMessage } from "./shared/errorUtils";
 
 const DEFAULT_DYNAMIC_PARAM_TYPE = "text";
@@ -336,13 +336,15 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
   const [callbacks, setCallbacks] = useState<AlertingObject[]>([]);
   const [isLoadingCallbacks, setIsLoadingCallbacks] = useState(true);
   const [alerts, setAlerts] = useState<any[]>([]);
+  const [agentChangeAlerts, setAgentChangeAlerts] = useState(false);
   const [selectedCallback, setSelectedCallback] = useState<string | null>(null);
   const [catchAllWebhookURL, setCatchAllWebhookURL] = useState<string>("");
   const [alertToWebhooks, setAlertToWebhooks] = useState<NonNullable<AlertingDestinationRow["alerts_to_webhook"]>>({});
   const slackForm = useZodForm(slackSchema, { defaultValues: { activeAlerts: [] } });
-  const [savedAlerts, setSavedAlerts] = useState<AlertType[]>([]);
   const { setValue: setSlackValue } = slackForm;
   const activeAlerts = slackForm.watch("activeAlerts");
+  const [savedAlerts, setSavedAlerts] = useState<readonly AlertType[] | null>(null);
+  const { isSubmitting: isSavingAlerts } = slackForm.formState;
 
   const [showAddCallbacksModal, setShowAddCallbacksModal] = useState(false);
   const [callbackConfigs, setCallbackConfigs] = useState<any[]>([]);
@@ -422,7 +424,7 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
         : [...activeAlerts, alertName],
     );
   };
-  const slackAlertTypes = Object.keys(alerts_to_UI_NAME) as (keyof typeof alerts_to_UI_NAME)[];
+  const slackAlertTypes = slackAlertKeys(agentChangeAlerts);
 
   useEffect(() => {
     const fetchCallbacks = async () => {
@@ -444,6 +446,7 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
         setAlertToWebhooks(slackRow?.alerts_to_webhook ?? {});
 
         setAlerts(alertsData);
+        setAgentChangeAlerts(data.agent_change_alerts === true);
       } finally {
         setIsLoadingCallbacks(false);
       }
@@ -559,17 +562,19 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
     if (!accessToken || !userRole || !userID) {
       return;
     }
+    if (savedAlerts === null) {
+      return;
+    }
 
     const saved = { alertTypes: savedAlerts, webhooks: alertToWebhooks, catchAllWebhook: catchAllWebhookURL };
     try {
       const payload = await saveSlackAlerting({ accessToken, userID, userRole }, values, slackAlertTypes, saved);
       setSavedAlerts(values.activeAlerts);
       setAlertToWebhooks(payload.general_settings.alert_to_webhook_url ?? alertToWebhooks);
+      toast.success(t("loggingAndAlerts.alertTypes.toasts.saved"));
     } catch (error) {
       toast.fromError(error);
-      return;
     }
-    toast.success(t("loggingAndAlerts.alertTypes.toasts.saved"));
   };
 
   const handleDeleteCallback = (callback: any) => {
@@ -709,8 +714,8 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
               <Button
                 size="xs"
                 className="mt-2"
+                disabled={savedAlerts === null || isSavingAlerts}
                 onClick={slackForm.handleSubmit(handleSaveAlerts)}
-                disabled={slackForm.formState.isSubmitting}
               >
                 {t("loggingAndAlerts.alertTypes.saveChanges")}
               </Button>

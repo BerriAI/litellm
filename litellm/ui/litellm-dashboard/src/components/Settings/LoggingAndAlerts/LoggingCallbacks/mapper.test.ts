@@ -44,3 +44,52 @@ describe("webhookText", () => {
     expect(webhookText(saved)).toBe(shown);
   });
 });
+
+describe("slackToPayload with agent change alerts", () => {
+  const agentChangeRows = ["agent_change_proposed", "agent_change_decided"] as const;
+  const savedWith = (webhooks: SavedSlackAlerting["webhooks"], catchAllWebhook: string): SavedSlackAlerting => ({
+    alertTypes: [],
+    webhooks,
+    catchAllWebhook,
+    destinations: ["slack"],
+    destinationsSetInConfig: false,
+  });
+
+  it("leaves an untouched agent change webhook as stored or unset", () => {
+    const stored = ["https://example.invalid/one", "https://example.invalid/two"];
+    expect(
+      slackToPayload(
+        { activeAlerts: [], agent_change_proposed: stored.join(","), agent_change_decided: "inherited" },
+        agentChangeRows,
+        savedWith({ agent_change_proposed: stored }, "inherited"),
+      ),
+    ).toEqual({ general_settings: {} });
+  });
+
+  it("sends an edited agent change webhook, including a cleared one", () => {
+    const { general_settings } = slackToPayload(
+      { activeAlerts: [], agent_change_proposed: "", agent_change_decided: "https://example.invalid/new" },
+      agentChangeRows,
+      savedWith({ agent_change_proposed: "https://example.invalid/old" }, ""),
+    );
+    expect(general_settings.alert_to_webhook_url).toEqual({
+      agent_change_proposed: "",
+      agent_change_decided: "https://example.invalid/new",
+    });
+  });
+
+  it("sends back what is stored for an agent change alert whose row is hidden", () => {
+    const { general_settings } = slackToPayload(
+      { activeAlerts: [] },
+      ["llm_exceptions"],
+      savedWith(
+        { agent_change_proposed: "https://example.invalid/kept", llm_exceptions: "https://example.invalid/old" },
+        "",
+      ),
+    );
+    expect(general_settings.alert_to_webhook_url).toEqual({
+      agent_change_proposed: "https://example.invalid/kept",
+      llm_exceptions: "",
+    });
+  });
+});

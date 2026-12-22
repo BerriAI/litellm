@@ -861,14 +861,16 @@ def test_transform_request_sends_png_and_jpeg_images_without_pillow(
     assert data["images"] == [image_base64]
 
 
-def test_transform_request_without_pillow_says_how_to_convert_other_image_formats(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("image_format", ["GIF", "WEBP", "BMP"])
+def test_transform_request_sends_other_image_formats_as_received_without_pillow(
+    image_format: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    gif_base64 = _image_base64("GIF")
+    image_base64: Final = _image_base64(image_format)
     monkeypatch.setitem(sys.modules, "PIL", None)
 
-    with pytest.raises(Exception, match="pip install Pillow"):
-        _transform_image_request(gif_base64, "gif")
+    data: Final = _transform_image_request(image_base64, image_format.lower())
+
+    assert data["images"] == [image_base64]
 
 
 def test_transform_request_reencodes_other_image_formats_as_jpeg() -> None:
