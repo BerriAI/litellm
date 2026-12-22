@@ -30,7 +30,7 @@ Write every test in English, in any language or framework. That covers `describe
 
 `tests/unit/` mirrors `litellm/` in a parallel path (see `tests/unit/AGENTS.md`). Name tests `test_<filename>.py`, but always match the existing test file in the directory you touch — many provider dirs use longer descriptive names (e.g. `test_anthropic_chat_transformation.py`) to avoid ambiguity across sibling folders. For bug fixes, extend the existing mapped test file rather than creating a new one. Only create a new test file for a new feature (provider, endpoint, or transformation module) that has no mapped test yet, following that directory's naming convention (or `test_<filename>.py` if you're the first test there). One focused regression test beats many shallow ones
 
-Use integration tests to prove your change, but don't commit them. Run them before and after the change and put the test source and both results in Screenshots / Proof of Fix. Commit unit tests. The few integration tests worth keeping must meet the bar in `tests/integration/AGENTS.md`
+Use integration tests to prove your change, but don't commit one unless the user explicitly asks for it. Run them before and after the change and put the test source and both results in Screenshots / Proof of Fix. Commit unit tests
 
 End-to-end tests belong in `tests/e2e/`. A rule about one directory's files, like its harness or which CI runs it, goes in that directory's `AGENTS.md`, never only in a README or here. Read a directory's `AGENTS.md` before editing files in it
 

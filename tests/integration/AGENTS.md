@@ -5,8 +5,9 @@ Real proxy, Postgres, Redis, scripted upstream. `README.md` has shards and CI wi
 ## Prove with it, don't commit it
 
 Write and run integration tests freely to prove a change, then leave them out of the PR. The whole team triages
-a committed one every time it breaks. Commit one only when it guards against an auth hole, wrong billing, data
-loss, or an outage, and no unit test or existing test can catch that failure
+a committed one every time it breaks. Commit one only when the user explicitly asks for an integration test. A
+request to fix a bug, add tests, or run a skill is not that. If you think one is worth keeping, say why and let
+the user decide
 
 ## What good looks like
 
@@ -42,7 +43,7 @@ the files in `GITHUB_FILES` in `run.py`. `test-integration.yml` runs the same gr
 and on a pull request when someone adds the `run-ci` label. These jobs do not run every pull request, so a new file here
 first runs on main after its PR merges, or earlier if the PR gets `run-ci`. Wanting a file to run before merge
 is no reason to change CI, and a new
-dedicated workflow for it is the same mistake as a shared shard. When a file meets the bar above, leave `GITHUB_FILES` and
+dedicated workflow for it is the same mistake as a shared shard. When the user asked for the file, leave `GITHUB_FILES` and
 every workflow alone, and tell the user it first runs on main. `GITHUB_FILES` is only for a file that
 needs what GitHub Actions groups cannot give it, like the images `image-scan.yml` builds. `test_roi_observed.py` previously needed a dedicated plain pytest
 job and now has no CI owner. It is listed explicitly in the coverage allowlist. Add a file to `GITHUB_FILES` only when needed,
