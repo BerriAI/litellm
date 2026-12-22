@@ -1,7 +1,7 @@
 import json
 import reprlib
 import time
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Collection, Iterator, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final
 
@@ -189,7 +189,11 @@ class CohereChatConfig(BaseConfig):
         optional_params: dict[str, object],
         model: str,
         drop_params: bool,
+        allowed_openai_params: Collection[str] = (),
     ) -> dict[str, object]:
+        tool_choice_is_dropped_or_forwarded: Final = (
+            drop_params or litellm.drop_params is True or "tool_choice" in allowed_openai_params
+        )
         for param, value in non_default_params.items():
             if param == "stream":
                 optional_params["stream"] = value
@@ -213,13 +217,13 @@ class CohereChatConfig(BaseConfig):
                 optional_params["tools"] = value
             if param == "seed":
                 optional_params["seed"] = value
-            if param == "tool_choice" and value != "auto" and not (drop_params or litellm.drop_params is True):
+            if param == "tool_choice" and value != "auto" and not tool_choice_is_dropped_or_forwarded:
                 raise litellm.utils.UnsupportedParamsError(
                     status_code=400,
                     message=(
                         f"Cohere's v1 chat API has no tool_choice, so {model} cannot take "
                         f"tool_choice={reprlib.repr(value)}. Set `litellm.drop_params=True` or pass "
-                        "`drop_params=True` to drop it."
+                        '`drop_params=True` to drop it, or pass `allowed_openai_params=["tool_choice"]` to send it as is.'
                     ),
                 )
         return optional_params

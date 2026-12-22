@@ -483,7 +483,10 @@ def test_no_replicate_chat_model_advertises_tool_calling_the_route_cannot_send()
         for name, info in litellm.model_cost.items()
         if info.get("litellm_provider") == "replicate"
         and info.get("mode") == "chat"
-        and (info.get("supports_function_calling") or info.get("supports_tool_choice"))
+        and any(
+            info.get(capability)
+            for capability in ("supports_function_calling", "supports_tool_choice", "supports_parallel_function_calling")
+        )
     )
 
     assert advertised == []

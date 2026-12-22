@@ -2282,3 +2282,16 @@ def test_cohere_v1_tool_choice_auto_keeps_the_tools_and_sends_no_tool_choice(mod
 
     assert mapped.get("tools") == _WEATHER_TOOLS
     assert "tool_choice" not in mapped
+
+
+@pytest.mark.parametrize(("model", "provider"), _COHERE_V1_ROUTES)
+def test_cohere_v1_tool_choice_named_in_allowed_openai_params_is_sent_as_is(model: str, provider: str) -> None:
+    mapped: Final = litellm.utils.get_optional_params(
+        model=model,
+        custom_llm_provider=provider,
+        tools=_WEATHER_TOOLS,
+        tool_choice="required",
+        allowed_openai_params=["tool_choice"],
+    )
+
+    assert mapped.get("tool_choice") == "required"
