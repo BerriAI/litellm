@@ -1481,9 +1481,10 @@ class ResetBudgetJob:
     async def _commit_enduser_page(self, tiers: Mapping[str, str], cascade: _BudgetCascade) -> None:
         async with (
             db_span("reset_budget_endusers", "LiteLLM_EndUserTable"),
-            enduser_spend_reset_unit_of_work(self._new_batch) as writes,
+            enduser_spend_reset_unit_of_work(self._new_batch) as uow,
         ):
-            _queue_enduser_page_resets(writes, tiers, cascade)
+            uow.lifetime.queue_end_user_repair(tuple(tiers))
+            _queue_enduser_page_resets(uow.resets, tiers, cascade)
 
     async def _commit_budget_cascade(self, cascade: _BudgetCascade) -> None:
         """Zero the gated spend and advance ``budget_reset_at`` in one transaction.
@@ -1507,6 +1508,7 @@ class ResetBudgetJob:
             budget_cascade_unit_of_work(self._new_batch) as uow,
         ):
             uow.row_locks.queue_row_locks(cascade.budget_ids)
+            uow.lifetime.queue_linked_repair(cascade.budget_ids)
             _queue_budget_linked_resets(uow.organizations, cascade, extra=_SPENT_ROWS_WHERE)
             uow.team_memberships.queue_total_spend_repair(cascade.budget_ids)
             _queue_budget_linked_resets(

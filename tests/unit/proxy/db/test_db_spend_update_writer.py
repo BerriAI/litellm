@@ -1677,11 +1677,11 @@ async def test_org_spend_increments_organization_membership_row_for_the_calling_
 
     mock_batcher.litellm_organizationtable.update_many.assert_called_once_with(
         where={"organization_id": "org-abc"},
-        data={"spend": {"increment": 0.75}},
+        data={"spend": {"increment": 0.75}, "total_spend": {"increment": 0.75}},
     )
     mock_batcher.litellm_organizationmembership.update_many.assert_called_once_with(
         where={"organization_id": "org-abc", "user_id": "user-xyz"},
-        data={"spend": {"increment": 0.75}},
+        data={"spend": {"increment": 0.75}, "total_spend": {"increment": 0.75}},
     )
 
 
@@ -1783,7 +1783,7 @@ async def test_org_spend_keeps_member_attribution_when_ids_contain_the_key_delim
 
     mock_batcher.litellm_organizationmembership.update_many.assert_called_once_with(
         where={"organization_id": "division::west", "user_id": "user::42"},
-        data={"spend": {"increment": 0.75}},
+        data={"spend": {"increment": 0.75}, "total_spend": {"increment": 0.75}},
     )
 
 
@@ -1855,7 +1855,7 @@ async def test_project_spend_is_persisted_to_project_table_and_project_cache_is_
 
     mock_batcher.litellm_projecttable.update_many.assert_called_once_with(
         where={"project_id": "proj-1"},
-        data={"spend": {"increment": 0.75}},
+        data={"spend": {"increment": 0.75}, "total_spend": {"increment": 0.75}},
     )
     user_api_key_cache.async_delete_cache.assert_any_await(key="project_id:proj-1")
 
@@ -6735,6 +6735,8 @@ def test_unless_the_ledger_is_on_only_a_request_charged_to_a_customer_organizati
     capture_spend_logs_ledger_setting({"use_spend_logs_ledger": False})()
 
     assert request_uses_spend_logs_ledger(settings, charged) is ledger
+
+
 NOT_A_STRING_AGENT_IDS: Final = (
     pytest.param({"a": 1}, id="dict"),
     pytest.param([{"a": 1}], id="list_of_dicts"),

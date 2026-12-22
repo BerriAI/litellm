@@ -372,6 +372,10 @@ async def _org_admin_organization_ids(
 _LOCK_ALL_TEAMS_SQL: Final = (
     'SELECT 1 AS locked FROM "LiteLLM_TeamTable" WHERE TRUE ORDER BY team_id COLLATE "C" FOR UPDATE'
 )
+_RESET_ALL_TEAM_SPEND_SQL: Final = (
+    'UPDATE "LiteLLM_TeamTable" SET total_spend = GREATEST(total_spend, spend), spend = 0, '
+    "updated_at = (NOW() AT TIME ZONE 'UTC')"
+)
 _LOCK_ALL_KEYS_SQL: Final = (
     'SELECT 1 AS locked FROM "LiteLLM_VerificationToken" WHERE TRUE ORDER BY token COLLATE "C" FOR UPDATE'
 )
@@ -3837,7 +3841,7 @@ async def global_spend_reset():
 
     async with prisma_client.tx() as transaction:
         _ = await transaction.query_raw(_LOCK_ALL_TEAMS_SQL)
-        _ = await transaction.litellm_teamtable.update_many(data={"spend": 0.0}, where={})
+        _ = await transaction.execute_raw(_RESET_ALL_TEAM_SPEND_SQL)
         _ = await transaction.query_raw(_LOCK_ALL_KEYS_SQL)
         _ = await transaction.litellm_verificationtoken.update_many(data={"spend": 0.0}, where={})
     await _reset_all_key_and_team_spend_counters(prisma_client)

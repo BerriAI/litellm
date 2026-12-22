@@ -169,11 +169,11 @@ async def test_enduser_page_commits_on_its_own_batch():
     window = "tier-1:4"
     not_reset_in_window = {"OR": [{"spend_reset_window": None}, {"spend_reset_window": {"not": window}}]}
 
-    async with enduser_spend_reset_unit_of_work(lambda: batch) as writes:
-        writes.queue_spend_zero(
+    async with enduser_spend_reset_unit_of_work(lambda: batch) as uow:
+        uow.resets.queue_spend_zero(
             where={"user_id": {"in": ["enduser-1", "enduser-2"]}, "spend": {"gt": 0}}, window=window
         )
-        writes.queue_spend_decrement(
+        uow.resets.queue_spend_decrement(
             where={"user_id": {"in": ["enduser-3"]}, "spend": {"gt": 5.0}}, amount=5.0, window=window
         )
         assert batch.commit_count == 0
@@ -191,6 +191,23 @@ async def test_enduser_page_commits_on_its_own_batch():
             {"spend": {"decrement": 5.0}, "spend_reset_window": window},
         ),
     ]
+
+
+async def test_linked_and_end_user_lifetime_repairs_are_queued_ahead_of_their_resets():
+    cascade_batch = FakeBatch()
+    async with budget_cascade_unit_of_work(lambda: cascade_batch) as cascade:
+        cascade.lifetime.queue_linked_repair(["budget-1"])
+        cascade.organizations.queue_spend_zero(where={"budget_id": "budget-1"})
+    assert cascade_batch.calls[-1][0] == "litellm_organizationtable.update_many"
+    repairs = cascade_batch.calls[:-1]
+    assert repairs and all(call[0] == "execute_raw" and call[2] == {"args": (["budget-1"],)} for call in repairs)
+
+    page_batch = FakeBatch()
+    async with enduser_spend_reset_unit_of_work(lambda: page_batch) as page:
+        page.lifetime.queue_end_user_repair(["enduser-1"])
+        page.resets.queue_spend_zero(where={"user_id": {"in": ["enduser-1"]}}, window=None)
+    assert [call[0] for call in page_batch.calls] == ["execute_raw", "litellm_endusertable.update_many"]
+    assert page_batch.calls[0][2] == {"args": (["enduser-1"],)}
 
 
 async def test_budget_window_advance_tolerates_a_tier_deleted_mid_chunk():
@@ -225,7 +242,7 @@ async def test_every_cascade_dependent_writes_to_its_own_table_on_the_one_batch(
 
     async with budget_cascade_unit_of_work(_new_batch) as uow:
         uow.row_locks.queue_row_locks(["budget-1"])
-        writes = [getattr(uow, field.name) for field in fields(uow) if field.name != "row_locks"]
+        writes = [getattr(uow, field.name) for field in fields(uow) if field.name not in ("row_locks", "lifetime")]
         for write in writes:
             if isinstance(write, SpendResetWrites):
                 write.queue_spend_zero(where={"budget_id": "budget-1"})

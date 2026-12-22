@@ -35,6 +35,8 @@ _SPEND_RESET_SET: Final = (
     " THEN 0 ELSE GREATEST(spend - $3::text::double precision, 0) END, budget_reset_at = $2::timestamp,"
     " updated_at = (NOW() AT TIME ZONE 'UTC')"
 )
+# A row written before total_spend existed holds its history only in spend, so a reset raises total_spend first.
+_LIFETIME_SPEND_RESET_SET: Final = _SPEND_RESET_SET + ", total_spend = GREATEST(total_spend, spend)"
 _SPEND_RESET_WHERE: Final = (
     " AND budget_reset_at IS NOT DISTINCT FROM $4::timestamp"
     # IS NOT DISTINCT FROM matches a row with no max_budget, which the tolerance compare cannot (NULL <= x is NULL)
@@ -46,11 +48,11 @@ _KEY_SPEND_RESET_SQL: Final = (
     'UPDATE "LiteLLM_VerificationToken"' + _SPEND_RESET_SET + " WHERE token = $1" + _SPEND_RESET_WHERE
 )
 _USER_SPEND_RESET_SQL: Final = (
-    'UPDATE "LiteLLM_UserTable"' + _SPEND_RESET_SET + " WHERE user_id = $1" + _SPEND_RESET_WHERE
+    'UPDATE "LiteLLM_UserTable"' + _LIFETIME_SPEND_RESET_SET + " WHERE user_id = $1" + _SPEND_RESET_WHERE
 )
 _USER_CREDIT_RESET_SQL: Final = (
     'UPDATE "LiteLLM_UserTable"'
-    + _SPEND_RESET_SET
+    + _LIFETIME_SPEND_RESET_SET
     + ", rollover_credit = CASE WHEN budget_duration IS NOT NULL AND max_budget > 0"
     " AND rollover_max_budget > max_budget AND rollover_max_budget < 'Infinity'::double precision THEN"
     " LEAST(rollover_max_budget - max_budget, GREATEST(0, max_budget"
@@ -80,7 +82,7 @@ FROM budget
 WHERE member.budget_id = budget.budget_id
 """
 _TEAM_SPEND_RESET_SQL: Final = (
-    'UPDATE "LiteLLM_TeamTable"' + _SPEND_RESET_SET + " WHERE team_id = $1" + _SPEND_RESET_WHERE
+    'UPDATE "LiteLLM_TeamTable"' + _LIFETIME_SPEND_RESET_SET + " WHERE team_id = $1" + _SPEND_RESET_WHERE
 )
 
 
@@ -325,6 +327,47 @@ WHERE budget_id = ANY($1::text[]) AND spend > total_spend
 """
 
 
+_ORG_TOTAL_SPEND_REPAIR_SQL: Final = (
+    'UPDATE "LiteLLM_OrganizationTable" SET total_spend = spend '
+    "WHERE budget_id = ANY($1::text[]) AND spend > total_spend"
+)
+_PROJECT_TOTAL_SPEND_REPAIR_SQL: Final = (
+    'UPDATE "LiteLLM_ProjectTable" SET total_spend = spend WHERE budget_id = ANY($1::text[]) AND spend > total_spend'
+)
+_TAG_TOTAL_SPEND_REPAIR_SQL: Final = (
+    'UPDATE "LiteLLM_TagTable" SET total_spend = spend WHERE budget_id = ANY($1::text[]) AND spend > total_spend'
+)
+_ACCESS_GROUP_TOTAL_SPEND_REPAIR_SQL: Final = (
+    'UPDATE "LiteLLM_ModelAccessGroupBudgetTable" SET total_spend = spend '
+    "WHERE budget_id = ANY($1::text[]) AND spend > total_spend"
+)
+_END_USER_TOTAL_SPEND_REPAIR_SQL: Final = (
+    'UPDATE "LiteLLM_EndUserTable" SET total_spend = spend WHERE user_id = ANY($1::text[]) AND spend > total_spend'
+)
+
+
+@dataclass(frozen=True, slots=True)
+class LifetimeSpendWrites:
+    """Raises total_spend to spend for rows about to be reset, on the reset's own batch."""
+
+    batch: PrismaBatch
+
+    def queue_linked_repair(self, budget_ids: Sequence[str]) -> None:
+        self.batch.execute_raw(_ORG_TOTAL_SPEND_REPAIR_SQL, list(budget_ids))
+        self.batch.execute_raw(_PROJECT_TOTAL_SPEND_REPAIR_SQL, list(budget_ids))
+        self.batch.execute_raw(_TAG_TOTAL_SPEND_REPAIR_SQL, list(budget_ids))
+        self.batch.execute_raw(_ACCESS_GROUP_TOTAL_SPEND_REPAIR_SQL, list(budget_ids))
+
+    def queue_end_user_repair(self, user_ids: Sequence[str]) -> None:
+        self.batch.execute_raw(_END_USER_TOTAL_SPEND_REPAIR_SQL, list(user_ids))
+
+
+@dataclass(frozen=True, slots=True)
+class EndUserSpendResetUnitOfWork:
+    resets: WindowedSpendResetWrites
+    lifetime: LifetimeSpendWrites
+
+
 @dataclass(frozen=True, slots=True)
 class TeamMembershipSpendResetWrites:
     resets: LinkedSpendResetWrites
@@ -437,6 +480,7 @@ class BudgetCascadeUnitOfWork:
     """
 
     row_locks: BudgetLinkedRowLocks
+    lifetime: LifetimeSpendWrites
     team_memberships: TeamMembershipSpendResetWrites
     keys: LinkedSpendResetWrites
     organizations: LinkedSpendResetWrites
@@ -465,6 +509,7 @@ async def budget_cascade_unit_of_work(
     batch = new_batch()
     yield BudgetCascadeUnitOfWork(
         row_locks=BudgetLinkedRowLocks(batch=batch),
+        lifetime=LifetimeSpendWrites(batch=batch),
         team_memberships=TeamMembershipSpendResetWrites(
             resets=LinkedSpendResetWrites(table=batch.litellm_teammembership), batch=batch
         ),
@@ -500,9 +545,11 @@ async def customer_spend_reset_unit_of_work(
 @asynccontextmanager
 async def enduser_spend_reset_unit_of_work(
     new_batch: Callable[[], PrismaBatch],
-) -> AsyncGenerator[WindowedSpendResetWrites, None]:
+) -> AsyncGenerator[EndUserSpendResetUnitOfWork, None]:
     """One page of end-user spend resets, committed on its own so a statement
     never grows with the end-user population."""
     batch: Final = new_batch()
-    yield WindowedSpendResetWrites(table=batch.litellm_endusertable)
+    yield EndUserSpendResetUnitOfWork(
+        resets=WindowedSpendResetWrites(table=batch.litellm_endusertable), lifetime=LifetimeSpendWrites(batch=batch)
+    )
     await batch.commit()

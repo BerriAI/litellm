@@ -289,6 +289,10 @@ class _SpendIncrement(TypedDict):
     increment: ReadOnly[float]
 
 
+def _spend_and_total_increment(cost: float) -> Mapping[str, _SpendIncrement]:
+    return {"spend": {"increment": cost}, "total_spend": {"increment": cost}}
+
+
 class _MemberSpendRow(TypedDict):
     user_id: ReadOnly[str]
     team_id: ReadOnly[str]
@@ -377,6 +381,11 @@ _ENTITY_SPEND_TABLES: Final[Mapping[_EntitySpendTable, Callable[[_SpendBatch], B
         "litellm_modelaccessgroupbudgettable": lambda batcher: batcher.litellm_modelaccessgroupbudgettable,
         "litellm_projecttable": lambda batcher: batcher.litellm_projecttable,
     }
+)
+
+
+_TOTAL_SPEND_TABLES: Final[frozenset[_EntitySpendTable]] = frozenset(
+    ("litellm_tagtable", "litellm_modelaccessgroupbudgettable", "litellm_projecttable")
 )
 
 
@@ -2747,7 +2756,7 @@ class DBSpendUpdateWriter:
                             for org_id, response_cost in sorted(org_list_transactions.items()):
                                 batcher.litellm_organizationtable.update_many(  # 'update_many' prevents error from being raised if no row exists
                                     where={"organization_id": org_id},
-                                    data={"spend": {"increment": response_cost}},
+                                    data=_spend_and_total_increment(response_cost),
                                 )
                         await record_organization_budget_alerts(transaction, org_list_transactions, proxy_logging_obj)
                     break
@@ -2781,7 +2790,7 @@ class DBSpendUpdateWriter:
                         ):
                             batcher.litellm_organizationmembership.update_many(
                                 where={"organization_id": org_id, "user_id": member_id},
-                                data={"spend": {"increment": response_cost}},
+                                data=_spend_and_total_increment(response_cost),
                             )
                     break
                 except Exception as e:
@@ -2815,7 +2824,7 @@ class DBSpendUpdateWriter:
                                 )
                                 batcher.litellm_teamtable.update_many(  # 'update_many' prevents error from being raised if no row exists
                                     where={"team_id": team_id},
-                                    data={"spend": {"increment": response_cost}},
+                                    data=_spend_and_total_increment(response_cost),
                                 )
                     break
                 except Exception as e:
@@ -2848,7 +2857,7 @@ class DBSpendUpdateWriter:
                             for user_id, response_cost in sorted(user_list_transactions.items()):
                                 batcher.litellm_usertable.update_many(
                                     where={"user_id": user_id},
-                                    data={"spend": {"increment": response_cost}},
+                                    data=_spend_and_total_increment(response_cost),
                                 )
                     break
                 except Exception as e:
@@ -3187,7 +3196,11 @@ class DBSpendUpdateWriter:
                                 )
                                 _entity_spend_table(batcher, table_accessor).update_many(
                                     where={where_field: entity_id},
-                                    data={"spend": {"increment": response_cost}},
+                                    data=(
+                                        _spend_and_total_increment(response_cost)
+                                        if table_accessor in _TOTAL_SPEND_TABLES
+                                        else {"spend": {"increment": response_cost}}
+                                    ),
                                 )
                     break
                 except Exception as e:
