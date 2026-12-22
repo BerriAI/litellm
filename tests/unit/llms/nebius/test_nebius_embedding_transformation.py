@@ -11,7 +11,7 @@ import litellm
 @respx.mock
 def test_nebius_embedding_request_and_response(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    route: Final = respx.post("https://api.studio.nebius.ai/v1/embeddings").mock(
+    route: Final = respx.post("https://api.tokenfactory.nebius.com/v1/embeddings").mock(
         return_value=httpx.Response(
             200,
             json={
