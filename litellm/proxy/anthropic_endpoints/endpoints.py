@@ -30,6 +30,7 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import (
     ProxyBaseLLMRequestProcessing,
     create_response,
+    llm_failure_response_headers,
     log_llm_api_exception,
     proxy_exception_from_http_exception,
     proxy_exception_from_route_error,
@@ -292,7 +293,7 @@ async def anthropic_response(
                 type=openai_error_type(answered, error_status_code(answered, 500)),
                 param=openai_error_param(answered),
                 code=error_status_code(answered, 500),
-                headers=headers,
+                headers=llm_failure_response_headers(answered, headers),
                 provider_specific_fields=relayed_provider_specific_fields(answered),
             ),
             request,

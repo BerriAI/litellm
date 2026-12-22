@@ -2094,6 +2094,15 @@ def _relayed_failure_headers(failure: Exception) -> dict[str, str]:  # mutable-o
     return relayable_headers(carried)
 
 
+def llm_failure_response_headers(
+    failure: Exception, proxy_headers: Mapping[str, object]
+) -> dict[str, str]:  # mutable-ok: ProxyException.headers
+    headers: Final = under_caller_headers(_relayed_failure_headers(failure), _safe_proxy_set_headers(proxy_headers))
+    if isinstance(failure, RouterRateLimitError) and failure.cooldown_time > 0:
+        return {**headers, "retry-after": str(math.ceil(failure.cooldown_time))}
+    return headers
+
+
 def _safe_proxy_set_headers(headers: Mapping[str, object]) -> dict[str, str]:  # mutable-ok: ProxyException.headers
     return {name: str(value) for name, value in headers.items() if name.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS}
 
@@ -6104,10 +6113,6 @@ class ProxyBaseLLMRequestProcessing:
         except Exception:
             return {}
 
-    def _apply_router_cooldown_retry_after(self, headers: dict[str, str], e: Exception) -> None:
-        if isinstance(e, RouterRateLimitError) and e.cooldown_time > 0:
-            headers["retry-after"] = str(math.ceil(e.cooldown_time))
-
     async def handle_llm_api_exception(
         self,
         e: Exception,
@@ -6165,15 +6170,12 @@ class ProxyBaseLLMRequestProcessing:
             read_timing_from_logging_obj=False,
         )
         callback_headers: Final = await self._failure_response_headers_from_hook(user_api_key_dict, proxy_logging_obj)
-        relayed_headers: Final = _relayed_failure_headers(failure)
-        proxy_set_headers: Final = _safe_proxy_set_headers({**custom_headers, **callback_headers})
+        proxy_headers: Final = {**custom_headers, **callback_headers}
         safe_headers: Final = (
-            {**relayed_headers, **proxy_set_headers}
+            {**_relayed_failure_headers(failure), **_safe_proxy_set_headers(proxy_headers)}
             if isinstance(failure, ProxyException)
-            else under_caller_headers(relayed_headers, proxy_set_headers)
+            else llm_failure_response_headers(failure, proxy_headers)
         )
-
-        self._apply_router_cooldown_retry_after(safe_headers, failure)
         created: Final = _create_that_may_already_exist(e, self.route_type_sent_to_provider)
         response_headers: Final = safe_headers if created is None else {**safe_headers, SHOULD_RETRY_HEADER: "false"}
 

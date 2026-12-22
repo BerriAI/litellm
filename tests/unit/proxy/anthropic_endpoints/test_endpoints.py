@@ -8,7 +8,9 @@ import datetime
 import json
 import logging
 import unittest
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1960,3 +1962,55 @@ def test_a_request_rejected_before_setup_logs_the_messages_call_type(
 
     assert response.status_code == 400, response.text
     assert failed_spend_row() == ("failure", "anthropic_messages")
+
+
+class _RateLimitingProvider(BaseHTTPRequestHandler):
+    def do_POST(self) -> None:
+        self.rfile.read(int(self.headers["content-length"]))
+        answer: Final = b'{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}'
+        self.send_response(429)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(answer)))
+        self.send_header("retry-after", "7")
+        self.end_headers()
+        self.wfile.write(answer)
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+@pytest.fixture
+def rate_limiting_provider() -> Iterator[str]:
+    server: Final = ThreadingHTTPServer(("127.0.0.1", 0), _RateLimitingProvider)
+    Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+    server.server_close()
+
+
+def test_a_rate_limited_messages_answer_says_when_to_retry(
+    monkeypatch: pytest.MonkeyPatch, admin_proxy_client: TestClient, rate_limiting_provider: str
+) -> None:
+    deployment: Final = {
+        "model_name": "claude-pool",
+        "litellm_params": {
+            "model": "anthropic/claude-sonnet-5",
+            "api_base": rate_limiting_provider,
+            "api_key": "<API_KEY>",
+        },
+    }
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(model_list=[deployment, deployment], num_retries=0, allowed_fails=0, cooldown_time=30),
+    )
+    body: Final = {"model": "claude-pool", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]}
+
+    from_provider: Final = admin_proxy_client.post("/v1/messages", json=body)
+    admin_proxy_client.post("/v1/messages", json=body)
+    from_cooldown: Final = admin_proxy_client.post("/v1/messages", json=body)
+
+    assert (from_provider.status_code, from_cooldown.status_code) == (429, 429)
+    assert "No deployments available" in from_cooldown.text
+    assert from_provider.headers.get("llm_provider-retry-after") == "7"
+    assert 0 < int(from_cooldown.headers.get("retry-after", "0")) <= 30
