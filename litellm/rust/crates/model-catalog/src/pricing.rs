@@ -353,6 +353,7 @@ mod tests {
                     ..AdjustFacts::default()
                 }),
                 channel: Default::default(),
+                reported: None,
             },
             None::<fn(&str) -> LoweredRow>,
         )
@@ -405,6 +406,7 @@ mod tests {
                     ..AdjustFacts::default()
                 }),
                 channel: self.channel,
+                reported: None,
             }
         }
     }
@@ -413,20 +415,19 @@ mod tests {
 
     /// A Decisions call prices by `generic_cost_per_token` as Python's `cost_per_token` does: over the row's
     /// `_decisions` rates whatever the provider and before its per-second price (`decisions_cost` runs first), and
-    /// over its plain rates only for a provider with no branch of its own once the per-second price did not apply,
-    /// and then only for openai or a row with token pricing. Fireworks AI and Perplexity's own branches, rows Python
-    /// prices at zero, and any call off the Decisions routes stay with Python
+    /// over its plain rates only once the per-second price did not apply, and then only for openai or a row with token
+    /// pricing, any other row costing nothing. Any call off the Decisions routes stays with Python
     #[rstest]
     #[case::openai_plain_rates(decision("openai", "judge"), Some(PLAIN))]
     #[case::hosted_vllm_decisions_rates(decision("hosted_vllm", "tuned"), Some(1000.0 * 5e-7 + 100.0 * 4e-6))]
     #[case::perplexity_decisions_rates(decision("perplexity", "sonar-judge"), Some(1000.0 * 3e-6 + 100.0 * 3e-6))]
-    #[case::perplexity_plain_rates_are_its_own_branch(decision("perplexity", "sonar"), None)]
-    #[case::fireworks_plain_rates_are_its_own_branch(decision("fireworks_ai", "judge"), None)]
+    #[case::perplexity_plain_rates(decision("perplexity", "sonar"), Some(1000.0 * 1e-6 + 100.0 * 1e-6))]
+    #[case::fireworks_plain_rates(decision("fireworks_ai", "judge"), Some(PLAIN))]
     #[case::per_second_row_with_decisions_rates(decision("hosted_vllm", "timed-judge"), Some(1000.0 * 5e-7 + 100.0 * 4e-6))]
     #[case::openai_per_second_row(decision("openai", "timed"), None)]
     #[case::hosted_vllm_per_second_row(decision("hosted_vllm", "timed"), None)]
-    #[case::row_without_a_token_price(decision("hosted_vllm", "unpriced"), None)]
-    #[case::row_with_only_cache_prices(decision("hosted_vllm", "cache-only"), None)]
+    #[case::row_without_a_token_price(decision("hosted_vllm", "unpriced"), Some(0.0))]
+    #[case::row_with_only_cache_prices(decision("hosted_vllm", "cache-only"), Some(0.0))]
     #[case::openai_off_the_decisions_routes(Decision { channel: Channel::Online, ..decision("openai", "judge") }, None)]
     #[case::eu_residency(Decision { residency: Some("eu"), ..decision("openai", "judge") }, Some(1.5 * PLAIN))]
     #[case::fedramp(Decision { residency: Some("fedramp"), ..decision("openai", "judge") }, Some(2.0 * PLAIN))]

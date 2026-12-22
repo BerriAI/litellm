@@ -29,6 +29,7 @@ use serde_json::{Map, Value};
 use crate::{
     CallType, Checked, Error, Gateway,
     error::ErrorFormat,
+    headers,
     messages::ANTHROPIC_API_HEADERS,
     model_restamp::{NamesModel, ReportedModel},
     pricing,
@@ -468,6 +469,12 @@ impl<H: Host, F: Format> Endpoint for DecisionsAttempt<'_, H, F> {
 
     fn api_base(output: &DecisionsReply) -> Option<String> {
         reported_api_base(output.custom_llm_provider, &output.api_base, &output.model)
+    }
+
+    fn keep_output(output: &DecisionsReply) {
+        if let Some(cost) = output.provider_cost {
+            headers::tell_stated_cost(cost);
+        }
     }
 
     /// Neither Decisions format answers with an id

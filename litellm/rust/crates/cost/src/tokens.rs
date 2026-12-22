@@ -76,7 +76,7 @@ fn attempt<S: RowSource>(
     };
     let basis = &query.header.basis;
     let call = rule.call(basis, &query.usage, &row.facts().provider_entry)?;
-    let usage = query.usage.to_billed_usage();
+    let usage = rule.billed(&query.usage).to_billed_usage();
     let prices = row.prices().for_prompt(usage.prompt_tokens);
     let quote = prices.quote(&call, usage.prompt_tokens);
     let (lines, defaulted_to_zero, prompt, completion) =
@@ -133,6 +133,8 @@ fn attempt<S: RowSource>(
         additional: Usd::ZERO,
         discount: Discount::default(),
         margin: Margin::default(),
+        adjusted: true,
+        reported: None,
         cache_savings: Some(breakdown::cache_savings(
             &quote,
             &query.usage,

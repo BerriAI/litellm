@@ -3,6 +3,7 @@
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use serde_with::{DisplayFromStr, PickFirst, serde_as};
 
 use litellm_env::Lookup;
 use litellm_llms_types::formats::decisions::{
@@ -112,9 +113,12 @@ struct GatewayRouting {
     routing: Routing,
 }
 
+#[serde_as]
 #[derive(Deserialize)]
 struct GatewayCharge {
+    #[serde_as(as = "PickFirst<(_, DisplayFromStr)>")]
     cost: f64,
+    #[serde_as(as = "Option<PickFirst<(_, DisplayFromStr)>>")]
     #[serde(default, rename = "marketCost")]
     market_cost: Option<f64>,
 }
@@ -212,11 +216,18 @@ mod tests {
     }
 
     #[rstest]
-    #[case::system_credentials("system", 0.5)]
-    #[case::own_key("byok", 2.5)]
-    fn the_gateway_charge_is_the_reported_cost(#[case] credential_type: &str, #[case] cost: f64) {
+    #[case::system_credentials("system", json!(0.5), json!(2.0), 0.5)]
+    #[case::own_key("byok", json!(0.5), json!(2.0), 2.5)]
+    #[case::amounts_as_text("byok", json!("0.000021"), json!("0.5"), 0.500021)]
+    #[case::no_market_cost("byok", json!("0.5"), json!(null), 0.5)]
+    fn the_gateway_charge_is_the_reported_cost(
+        #[case] credential_type: &str,
+        #[case] charge: Value,
+        #[case] market_cost: Value,
+        #[case] cost: f64,
+    ) {
         let usage = usage_after(json!({
-            "gateway": {"cost": 0.5, "marketCost": 2.0, "routing": routing(credential_type)},
+            "gateway": {"cost": charge, "marketCost": market_cost, "routing": routing(credential_type)},
         }));
 
         assert_eq!(usage.extra.get("cost"), Some(&json!(cost)));

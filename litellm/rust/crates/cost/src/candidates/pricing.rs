@@ -9,13 +9,16 @@ use super::{
     CallIdentity, CandidateTable, RowProvenance, RowRef, Tried, candidates,
     decisions_pricing_model, priced_row,
 };
-use crate::adjust::{CostConfig, Discounts, Margins};
+use crate::adjust::{
+    Adjusted, AdjustmentKey, CostConfig, Discount, Discounts, Margin, Margins, adjust,
+};
+use crate::money::Usd;
 use crate::price::{Channel, ServiceTier};
 use crate::query::{
     AdjustmentPolicy, Basis, Candidate, DataResidency, Header, PriceQuery, PriceSource, Provider,
     TokenUsage, TokensQuery,
 };
-use crate::receipt::{PriceOutcome, Receipt};
+use crate::receipt::{Breakdown, PriceOutcome, Receipt};
 use crate::row::{LoweredRow, Provenance, RowRef as PricedRef, RowSource};
 
 /// The key a row the caller passed for one call is priced under
@@ -155,6 +158,9 @@ pub struct TokenCall {
     /// The discount and margin key, absent where Python applies neither (`cost_per_token`)
     #[cfg_attr(feature = "serde", serde(default))]
     pub adjust: Option<AdjustFacts>,
+    /// What the provider says the call cost, billed in place of the rows' prices
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub reported: Option<Usd>,
     #[cfg_attr(feature = "serde", serde(skip))]
     pub channel: Channel,
 }
@@ -183,6 +189,9 @@ pub fn price_token_call<T: PricingTable + ?Sized>(
     call: TokenCall,
     per_call: Option<impl FnOnce(&str) -> T::Row>,
 ) -> Option<Receipt> {
+    if let Some(reported) = call.reported {
+        return Some(reported_receipt(table, call, reported));
+    }
     let (candidates, named) =
         named_candidates(table, &call.named, call.channel, per_call.is_some())?;
     let rows = pricing_rows(table, named, []);
@@ -204,13 +213,7 @@ pub fn price_token_call<T: PricingTable + ?Sized>(
         header: Header {
             candidates,
             source,
-            basis: Basis {
-                service_tier: service_tier_named(call.service_tier.as_deref()),
-                data_residency: data_residency(call.data_residency.as_deref()),
-                vertex_location: call.vertex_location,
-                at: call.at,
-                channel: call.channel,
-            },
+            basis: basis(&call),
             adjustments: call.adjust.map_or(AdjustmentPolicy::None, |key| {
                 AdjustmentPolicy::Apply {
                     provider: key.provider,
@@ -226,6 +229,98 @@ pub fn price_token_call<T: PricingTable + ?Sized>(
     match crate::price(&rows, &query) {
         PriceOutcome::Priced(receipt) => Some(*receipt),
         PriceOutcome::Unpriced(_) => None,
+    }
+}
+
+fn basis(call: &TokenCall) -> Basis {
+    Basis {
+        service_tier: service_tier_named(call.service_tier.as_deref()),
+        data_residency: data_residency(call.data_residency.as_deref()),
+        vertex_location: call.vertex_location.clone(),
+        at: call.at,
+        channel: call.channel,
+    }
+}
+
+/// The first model `completion_cost` tries, which a reported cost is billed under whether or not a row prices it
+fn billed_model<T: PricingTable + ?Sized>(table: &T, call: &TokenCall) -> Option<String> {
+    match &call.named {
+        Named::Call(identity) => identity
+            .base_model
+            .clone()
+            .or_else(|| decisions_pricing_model(table, identity)),
+        Named::Model { model, .. } => Some(model.clone()),
+    }
+}
+
+/// `adjusted_provider_billed_cost`: the provider's own figure, split between input and output as the rows would price
+/// the same usage, and all output when no row does
+fn reported_receipt<T: PricingTable + ?Sized>(
+    table: &T,
+    call: TokenCall,
+    reported: Usd,
+) -> Receipt {
+    let basis = basis(&call);
+    let billed = billed_model(table, &call);
+    let is_adjusted = call.adjust.is_some();
+    let adjusted = match &call.adjust {
+        Some(facts) => adjust(
+            &table.config().discounts,
+            &table.config().margins,
+            reported.get(),
+            &AdjustmentKey {
+                provider: facts.provider.as_deref(),
+                model: facts.model.as_deref().or(billed.as_deref()),
+                region: facts.region.as_deref(),
+            },
+        ),
+        None => Adjusted {
+            cost: reported.get(),
+            discount: Discount::default(),
+            margin: Margin::default(),
+        },
+    };
+    let input_share = price_token_call(
+        table,
+        TokenCall {
+            named: match (call.named, billed) {
+                (Named::Call(identity), Some(model)) => Named::Model {
+                    model,
+                    provider: identity.provider,
+                    region: None,
+                },
+                (named, _) => named,
+            },
+            reported: None,
+            adjust: None,
+            ..call
+        },
+        None::<fn(&str) -> T::Row>,
+    )
+    .filter(|priced| priced.token_subtotal() > Usd::ZERO)
+    .map_or(0.0, |priced| {
+        priced.prompt.get() / priced.token_subtotal().get()
+    });
+    let billed = Usd::new(adjusted.cost).unwrap_or_default();
+    let prompt = Usd::new(billed.get() * input_share).unwrap_or_default();
+    Receipt {
+        candidate: None,
+        row: None,
+        lines: Vec::new(),
+        defaulted_to_zero: Vec::new(),
+        rates: None,
+        prompt,
+        completion: Usd::new(billed.get() - prompt.get()).unwrap_or_default(),
+        tools: Usd::ZERO,
+        additional: Usd::ZERO,
+        discount: adjusted.discount,
+        margin: adjusted.margin,
+        adjusted: is_adjusted,
+        reported: Some(reported),
+        breakdown: Breakdown::default(),
+        cache_savings: None,
+        basis,
+        total: adjusted.cost,
     }
 }
 
@@ -278,7 +373,8 @@ fn named_candidates<T: CandidateTable + ?Sized>(
             provider,
             region,
         } => {
-            let row = match priced_row(table, model, provider, region.as_deref()) {
+            let decisions = channel == Channel::Decisions;
+            let row = match priced_row(table, model, provider, region.as_deref(), decisions) {
                 Ok(row) => row,
                 Err(_) if per_call_row => None,
                 Err(_) => return None,
