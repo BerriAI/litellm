@@ -519,6 +519,12 @@ def route_manages_mcp_servers(route: str | None) -> bool:
 VERTEX_TARGET_PARAMS: Final[frozenset[str]] = frozenset(
     ("vertex_project", "vertex_location", "vertex_ai_project", "vertex_ai_location")
 )
+AWS_CREDENTIAL_AND_REGION_PARAMS: Final[tuple[str, ...]] = (
+    "aws_access_key_id",
+    "aws_secret_access_key",
+    "aws_session_token",
+    "aws_region_name",
+)
 _ROUTES_THAT_NAME_THEIR_VERTEX_TARGET: Final[frozenset[str]] = frozenset(
     ("/vertex_ai/live", "/rag/ingest", "/v1/rag/ingest")
 )
@@ -548,14 +554,18 @@ _TRANSCRIPTION_SESSION_ROUTES: Final[frozenset[str]] = frozenset(
 )
 _TRANSCRIPTION_SESSION_FIELDS: Final[frozenset[str]] = frozenset(("client_secret",))
 _TOKEN_INTROSPECTION_ROUTE: Final = "/introspect"
+_RAG_INGEST_ROUTES: Final[frozenset[str]] = frozenset(("/v1/rag/ingest", "/rag/ingest"))
+_RAG_INGEST_VECTOR_STORE_FIELDS: Final[frozenset[str]] = frozenset(AWS_CREDENTIAL_AND_REGION_PARAMS)
 _BANNED_PARAMS_ALLOWED_IN_METADATA: Final[frozenset[str]] = VERTEX_TARGET_PARAMS | frozenset(
     _AZURE_ENTRA_CREDENTIAL_PARAMS
 )
 
 
-def _entra_params_owned_by_route(route: str | None) -> frozenset[str]:
+def _params_owned_by_route(route: str | None) -> frozenset[str]:
     if route in _TRANSCRIPTION_SESSION_ROUTES:
         return _TRANSCRIPTION_SESSION_FIELDS
+    if route in _RAG_INGEST_ROUTES:
+        return _RAG_INGEST_VECTOR_STORE_FIELDS
     if route_manages_mcp_servers(route) or route == _TOKEN_INTROSPECTION_ROUTE:
         return _MCP_OAUTH_CLIENT_FORM_FIELDS
     return frozenset()
@@ -652,6 +662,7 @@ _BANNED_REQUEST_BODY_PARAMS: Final[tuple[str, ...]] = (
     "aws_session_name",
     "aws_external_id",
     "aws_session_tags",
+    *AWS_CREDENTIAL_AND_REGION_PARAMS,
     "vertex_credentials",
     "vertex_location",
     "vertex_project",
@@ -1207,7 +1218,7 @@ def is_request_body_safe(
         llm_router,
         manages_deployments=manages_deployments,
         mcp_server_fields_allowed=route_manages_mcp_servers(route),
-        route_owned_params=_entra_params_owned_by_route(route),
+        route_owned_params=_params_owned_by_route(route),
         opt_in_groups=opt_in_groups,
         defer_model_checks=defer_model_checks,
         defer_s3_buckets=defer_s3_buckets,

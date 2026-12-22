@@ -5818,6 +5818,115 @@ class TestIsRequestBodySafeBlocksAwsIdentitySelectors:
         )
 
 
+_AWS_CREDENTIAL_AND_REGION_PARAMS: Final = (
+    "aws_access_key_id",
+    "aws_secret_access_key",
+    "aws_session_token",
+    "aws_region_name",
+)
+
+
+def _pinned_bedrock_router(configurable_clientside_auth_params: tuple[str, ...]) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "pinned-bedrock",
+                "litellm_params": {
+                    "model": "bedrock/us.anthropic.claude-haiku-5-5",
+                    "aws_access_key_id": "AKIA-config",
+                    "aws_secret_access_key": "config-secret",
+                    "aws_session_token": "config-session-token",
+                    "aws_region_name": "us-east-1",
+                    "configurable_clientside_auth_params": list(configurable_clientside_auth_params),
+                },
+            }
+        ]
+    )
+
+
+@pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
+@pytest.mark.parametrize("value", [None, "caller-chosen"])
+@pytest.mark.parametrize("nested_under", [None, "extra_body"])
+def test_body_cannot_override_or_null_pinned_aws_credentials_or_region(
+    param: str, value: str | None, nested_under: str | None
+) -> None:
+    override: Final = {param: value}
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        is_request_body_safe(
+            request_body={
+                "model": "pinned-bedrock",
+                **(override if nested_under is None else {nested_under: override}),
+            },
+            general_settings={},
+            llm_router=_pinned_bedrock_router(()),
+            model="pinned-bedrock",
+        )
+
+
+@pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
+def test_body_aws_credentials_and_region_pass_when_every_deployment_opts_in(param: str) -> None:
+    assert (
+        is_request_body_safe(
+            request_body={"model": "pinned-bedrock", param: "caller-chosen"},
+            general_settings={},
+            llm_router=_pinned_bedrock_router((param,)),
+            model="pinned-bedrock",
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
+@pytest.mark.parametrize("route", [None, "/v1/rag/ingest"])
+def test_opted_in_aws_credentials_and_region_cannot_reference_the_proxys_secrets(param: str, route: str | None) -> None:
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} holds a secret reference"):
+        is_request_body_safe(
+            request_body={"model": "pinned-bedrock", param: "os.environ/AWS_SECRET_ACCESS_KEY"},
+            general_settings={},
+            llm_router=_pinned_bedrock_router((param,)),
+            model="pinned-bedrock",
+            route=route,
+        )
+
+
+def test_body_aws_credentials_and_region_pass_under_proxy_wide_opt_in() -> None:
+    assert (
+        is_request_body_safe(
+            request_body={"model": "pinned-bedrock", **dict.fromkeys(_AWS_CREDENTIAL_AND_REGION_PARAMS, "caller-chosen")},
+            general_settings={"allow_client_side_credentials": True},
+            llm_router=_pinned_bedrock_router(()),
+            model="pinned-bedrock",
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize("route", ["/v1/rag/ingest", "/rag/ingest"])
+def test_rag_ingest_vector_store_keeps_accepting_the_callers_aws_credentials_and_region(route: str) -> None:
+    assert (
+        is_request_body_safe(
+            request_body={"custom_llm_provider": "bedrock", **dict.fromkeys(_AWS_CREDENTIAL_AND_REGION_PARAMS, "mine")},
+            general_settings={},
+            llm_router=None,
+            model="",
+            route=route,
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize("route", ["/v1/rag/ingest", "/rag/ingest"])
+def test_rag_ingest_vector_store_still_rejects_other_banned_params(route: str) -> None:
+    with pytest.raises(ValueError, match="Rejected Request: aws_role_name is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"custom_llm_provider": "bedrock", "aws_region_name": "mine", "aws_role_name": "theirs"},
+            general_settings={},
+            llm_router=None,
+            model="",
+            route=route,
+        )
+
+
 _VERTEX_TARGET_PARAMS: Final = ("vertex_location", "vertex_project", "vertex_ai_location", "vertex_ai_project")
 
 
