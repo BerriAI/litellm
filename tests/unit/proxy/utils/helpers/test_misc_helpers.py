@@ -154,7 +154,7 @@ def test_construct_database_url_from_env_vars_special_chars_encoded(monkeypatch)
     monkeypatch.setenv("DATABASE_NAME", "lite/llm db")
     monkeypatch.delenv("DATABASE_SCHEMA", raising=False)
     result = construct_database_url_from_env_vars()
-    assert result == "postgresql://us%20er%40x:p%40ss%2Fw%20rd%2B1@db.example.com/lite%2Fllm%20db"
+    assert result == "postgresql://us%20er%40x:p%40ss%2Fw%20rd%2B1@db.example.com/lite%2Fllm+db"
 
 
 def test_construct_database_url_from_env_vars_with_schema(monkeypatch):

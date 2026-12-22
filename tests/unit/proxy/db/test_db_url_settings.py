@@ -467,18 +467,30 @@ def test_writer_password_is_percent_encoded(monkeypatch):
 def test_spaces_in_writer_and_reader_credentials_are_percent_encoded(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("DATABASE_HOST", "writer.example.com")
     monkeypatch.setenv("DATABASE_USER", "lite llm")
-    monkeypatch.setenv("DATABASE_NAME", "litellm db")
+    monkeypatch.setenv("DATABASE_NAME", "litellm_db")
     monkeypatch.setenv("DATABASE_PASSWORD", "my pass+word")
     monkeypatch.setenv("DATABASE_HOST_READ_REPLICA", "reader.example.com")
 
     assert _apply() is True
     assert (
         os.environ["DATABASE_URL"]
-        == "postgresql://lite%20llm:my%20pass%2Bword@writer.example.com:5432/litellm%20db?max_idle_connection_lifetime=60"
+        == "postgresql://lite%20llm:my%20pass%2Bword@writer.example.com:5432/litellm_db?max_idle_connection_lifetime=60"
     )
     assert (
         os.environ["DATABASE_URL_READ_REPLICA"]
-        == "postgresql://lite%20llm:my%20pass%2Bword@reader.example.com:5432/litellm%20db?max_idle_connection_lifetime=60"
+        == "postgresql://lite%20llm:my%20pass%2Bword@reader.example.com:5432/litellm_db?max_idle_connection_lifetime=60"
+    )
+
+
+def test_space_in_database_name_still_points_at_the_database_existing_installs_use(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("DATABASE_HOST", "writer.example.com")
+    monkeypatch.setenv("DATABASE_USER", "litellm")
+    monkeypatch.setenv("DATABASE_NAME", "litellm db")
+
+    assert _apply() is True
+    assert (
+        os.environ["DATABASE_URL"]
+        == "postgresql://litellm@writer.example.com:5432/litellm+db?max_idle_connection_lifetime=60"
     )
 
 

@@ -599,7 +599,7 @@ class DatabaseURLSettings(BaseSettings):
         """
         quote: Final = partial(urllib.parse.quote, safe="")
         user_p: Final = quote(user)
-        name_p: Final = quote(name)
+        name_p: Final = urllib.parse.quote_plus(name)
         if password:
             url = f"postgresql://{user_p}:{quote(password)}@{host}:{port}/{name_p}"
         else:

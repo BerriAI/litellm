@@ -11812,7 +11812,7 @@ def construct_database_url_from_env_vars() -> str | None:
         # Handle the problem of special character escaping in the database URL
         database_username_enc: Final = urllib.parse.quote(database_username, safe="")
         database_password_enc: Final = urllib.parse.quote(database_password, safe="") if database_password else ""
-        database_name_enc: Final = urllib.parse.quote(database_name, safe="")
+        database_name_enc: Final = urllib.parse.quote_plus(database_name)
 
         # Construct DATABASE_URL from the provided variables
         if database_password:
