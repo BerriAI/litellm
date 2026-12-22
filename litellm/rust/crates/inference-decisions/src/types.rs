@@ -54,6 +54,7 @@ pub struct DecisionsRequest {
     pub drop_params: bool,
     pub deployment: DeploymentCapabilities,
     pub catalog: CatalogFacts,
+    pub pricing: Option<litellm_inference::pricing::PricingIdentity>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -100,6 +101,7 @@ mod tests {
             drop_params: false,
             deployment: DeploymentCapabilities::default(),
             catalog: CatalogFacts::default(),
+            pricing: None,
         };
 
         let debug = format!("{request:?}");

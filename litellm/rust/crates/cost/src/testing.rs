@@ -106,6 +106,7 @@ pub(crate) fn basis() -> Basis {
         data_residency: None,
         vertex_location: None,
         at: call().at,
+        channel: Default::default(),
     }
 }
 

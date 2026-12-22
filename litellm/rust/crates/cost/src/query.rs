@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use crate::call::{InferenceGeo, Speed};
 use crate::money::UnitPrice;
-use crate::price::{CacheReadMode, CacheTtl, Residency, SearchContextSize, ServiceTier, TokenKind};
+use crate::price::{
+    CacheReadMode, CacheTtl, Channel, Residency, SearchContextSize, ServiceTier, TokenKind,
+};
 use crate::row::RowRef;
 use crate::usage::{Characters, DurationMeter, Images, Search, Tokens, Usage, WebSearch};
 
@@ -158,6 +160,8 @@ pub struct Basis {
     pub vertex_location: Option<Box<str>>,
     /// When the call was billed, for off-peak windows
     pub at: jiff::Timestamp,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub channel: Channel,
 }
 
 /// `data_residency`, lowercased by the caller
@@ -456,6 +460,7 @@ mod tests {
             data_residency: None,
             vertex_location: location.map(Into::into),
             at: jiff::Timestamp::UNIX_EPOCH,
+            channel: Default::default(),
         };
         assert_eq!(basis.non_global_endpoint(), expected);
     }
