@@ -16,6 +16,8 @@ from litellm.types.decisions import DecisionsResponse
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.utils import GenericGuardrailAPIInputs
 
+pytestmark = pytest.mark.usefixtures("python_decisions")
+
 _THREAT: Final = "a threat the guardrail blocks"
 
 

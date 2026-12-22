@@ -14,6 +14,8 @@ from litellm.llms.azure import common_utils
 from litellm.llms.azure.decisions.transformation import AzureDecisionsConfig
 from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
 
+pytestmark = pytest.mark.usefixtures("python_decisions")
+
 _BASE: Final = "https://resource.openai.azure.com"
 _URL: Final = f"{_BASE}/openai/v1/decisions"
 _RESPONSE: Final = {

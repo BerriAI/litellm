@@ -188,6 +188,7 @@ def _router_httpx_transport(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("python_decisions")
 async def test_decisions_on_a_mixed_group_never_routes_to_a_leg_without_decisions_support(
     respx_mock: respx.MockRouter,
     _router_httpx_transport: None,
@@ -207,6 +208,7 @@ async def test_decisions_on_a_mixed_group_never_routes_to_a_leg_without_decision
     assert route.call_count == 20
 
 
+@pytest.mark.usefixtures("python_decisions")
 def test_decisions_on_a_mixed_group_never_routes_to_a_leg_without_decisions_support_sync(
     respx_mock: respx.MockRouter,
 ) -> None:

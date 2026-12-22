@@ -26,7 +26,8 @@ Python behavior Rust needs but does not own, behind one module per question. Rus
   - `preflight`: the SDK globals the native preflight borrows
   - `secret_manager`: the configured secret manager, its native config and the error text Python's managers produce
   - `http_transport`: which async transport is in use, and whether a call must send through Python's `AsyncHTTPHandler`
-  - `timeouts`: timeout to seconds
+  - `timeouts`: timeout to seconds, and the timeout a call ends up with
+  - `google_login`: the exception a failed native Google login raises
   - `tokenizers`: bundled tiktoken files and Hugging Face tokenizer downloads
   - `randomness`: the process `random` generator the Python router draws from
   - `redis_events`: reporting native Redis calls and breaker transitions to `ServiceLogging`

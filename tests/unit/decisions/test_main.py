@@ -50,6 +50,8 @@ from litellm.types.utils import LlmProviders
 from litellm.utils import ProviderConfigManager
 from tests.unit.conftest import AsyncOnlyImageFetch
 
+pytestmark = pytest.mark.usefixtures("python_decisions")
+
 _QUESTIONS: Final[Mapping[str, object]] = MappingProxyType(
     {
         "is_defect": {"type": "noul", "instructions": "Is this a defect?", "provider_field": "kept"},
