@@ -14,6 +14,7 @@ from typing import Final, TypeAlias
 from typing_extensions import TypeIs  # noqa: TID251  # narrows a walked value to the containers the walk reads
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.routing_metrics import routing_metric_error
 
 # The whole numbers a deployment record holds (serde_json's i64 and u64).
 SMALLEST_NUMBER: Final = -(2**63)
@@ -83,12 +84,18 @@ def refuse_wide_numbers(entry: object) -> None:
             )
 
 
-def refuse_unservable_numbers(entry: object) -> None:
-    """``refuse_wide_numbers``, and a deployment with an infinite or NaN cost."""
+def refuse_unservable_numbers(entry: object, *, routing_metrics: bool = True) -> None:
+    """``refuse_wide_numbers``, and a deployment with an infinite or NaN cost, or, unless
+    ``routing_metrics`` is off, with a negative, infinite or NaN ``weight``, ``rpm`` or ``tpm``."""
     refuse_wide_numbers(entry)
     deployment: Final = as_str_mapping(entry)
     if deployment is None:
         return
+    metric_error: Final = routing_metrics and (
+        routing_metric_error(deployment) or routing_metric_error(as_str_mapping(deployment.get("litellm_params")) or {})
+    )
+    if metric_error:
+        raise _refusal(deployment, metric_error)
     for path, value, cost in _number_leaves(deployment):
         if cost and _reads_as_non_finite(value):
             raise _refusal(

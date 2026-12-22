@@ -9,6 +9,7 @@ depending on the request lifecycle stage.
 import pytest
 from unittest.mock import MagicMock
 
+from litellm.constants import MAX_MODEL_NAME_HEADER_LENGTH
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy._types import UserAPIKeyAuth
 
@@ -252,6 +253,28 @@ def test_get_custom_headers_omits_model_name_when_deployment_missing():
     )
 
     assert "x-litellm-model-name" not in headers
+
+
+def test_get_custom_headers_omits_a_model_name_too_long_for_clients_to_accept_as_a_header():
+    mock_user_api_key_dict = MagicMock()
+    mock_user_api_key_dict.tpm_limit = 1000
+    mock_user_api_key_dict.rpm_limit = 100
+    longest_sent = "databricks/" + "a" * (MAX_MODEL_NAME_HEADER_LENGTH - len("databricks/"))
+
+    sent, omitted = (
+        ProxyBaseLLMRequestProcessing.get_custom_headers(
+            user_api_key_dict=mock_user_api_key_dict,
+            model_id="deployment-uuid",
+            request_data={},
+            hidden_params={},
+            litellm_logging_obj=_FakeLoggingObj(litellm_params={"litellm_metadata": {"deployment": deployment}}),
+        )
+        for deployment in (longest_sent, longest_sent + "a")
+    )
+
+    assert sent["x-litellm-model-name"] == longest_sent
+    assert "x-litellm-model-name" not in omitted
+    assert omitted["x-litellm-model-id"] == "deployment-uuid"
 
 
 def test_get_custom_headers_with_empty_string_model_id():

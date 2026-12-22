@@ -467,7 +467,7 @@ class LangfuseOtelLogger(OpenTelemetry):
         joins_existing_trace: Final = metadata.get("existing_trace_id") is not None or not _starts_its_own_trace(
             span, kwargs
         )
-        input_json: Final = safe_dumps(kwargs.get("messages")) if kwargs.get("messages") else None
+        input_json: Final = safe_dumps(kwargs.get("messages"), ensure_ascii=False) if kwargs.get("messages") else None
         if input_json is not None:
             safe_set_attribute(span, LangfuseSpanAttributes.OBSERVATION_INPUT.value, input_json)
 
@@ -802,7 +802,7 @@ def _extract_choices_output(response_obj: _Gettable) -> str | None:
         transformed_tool_calls: Final = [
             entry for tool_call in tool_calls if (entry := _transformed_tool_call(response_obj, tool_call)) is not None
         ]
-        return safe_dumps(transformed_tool_calls)
+        return safe_dumps(transformed_tool_calls, ensure_ascii=False)
     output_data: Final = {
         key: value
         for key, value in (
@@ -811,7 +811,7 @@ def _extract_choices_output(response_obj: _Gettable) -> str | None:
         )
         if value is not None
     }
-    return safe_dumps(output_data) if output_data else None
+    return safe_dumps(output_data, ensure_ascii=False) if output_data else None
 
 
 def _transformed_tool_call(response_obj: _Gettable, tool_call: object) -> dict[str, object] | None:
@@ -842,7 +842,7 @@ def _tool_call_arguments(arguments: object) -> object:
 def _extract_rerank_results(response_obj: _Gettable) -> str | None:
     if not isinstance(response_obj, RerankResponse) or not response_obj.results:
         return None
-    return safe_dumps(response_obj.results)
+    return safe_dumps(response_obj.results, ensure_ascii=False)
 
 
 def _extract_output_items(response_obj: _Gettable) -> str | None:
@@ -850,7 +850,7 @@ def _extract_output_items(response_obj: _Gettable) -> str | None:
     if not isinstance(output, list) or not output:
         return None
     rendered: Final = tuple(chain.from_iterable(map(_output_items, output)))
-    return safe_dumps(list(rendered)) if rendered else None
+    return safe_dumps(list(rendered), ensure_ascii=False) if rendered else None
 
 
 def _output_items(item: object) -> tuple[dict[str, object], ...]:

@@ -1309,6 +1309,10 @@ class ResponsesAPIBackgroundOptions(TypedDict, total=False):
     continuation_id: ReadOnly[str]
 
 
+class ResponsesAPIStorageRouting(TypedDict, total=False):
+    routing_key: ReadOnly[str | None]
+
+
 class ResponsesAPIOptionalRequestParams(TypedDict, total=False):
     """TypedDict for Optional parameters supported by the responses API."""
 
@@ -1320,6 +1324,7 @@ class ResponsesAPIOptionalRequestParams(TypedDict, total=False):
     previous_response_id: str | None
     reasoning: Reasoning | None
     store: bool | None
+    storage_routing: ReadOnly[ResponsesAPIStorageRouting | None]
     background: bool | None
     background_options: ReadOnly[ResponsesAPIBackgroundOptions | None]
     stream: bool | None
@@ -1515,6 +1520,17 @@ def replayable_responses_input(value: object, *, drops_set_created_by: bool = Fa
     ]
 
 
+class ResponsesAPIAllowedToolsToolChoice(TypedDict):
+    type: Literal["allowed_tools"]  # writable-ok: pydantic warns on ReadOnly in a response model
+    mode: Literal["auto", "required"]  # writable-ok: pydantic warns on ReadOnly in a response model
+    tools: Sequence[Mapping[str, builtins.object]]  # writable-ok: pydantic warns on ReadOnly in a response model
+
+
+ResponsesAPIResponseToolChoice: TypeAlias = Annotated[
+    ResponsesAPIAllowedToolsToolChoice | ToolChoice, Field(union_mode="left_to_right")
+]
+
+
 class ResponsesAPIResponse(BaseLiteLLMOpenAIResponseObject):
     id: str
     created_at: int
@@ -1541,7 +1557,7 @@ class ResponsesAPIResponse(BaseLiteLLMOpenAIResponseObject):
     )
     parallel_tool_calls: bool | None = None
     temperature: float | None = None
-    tool_choice: ToolChoice | None = None
+    tool_choice: ResponsesAPIResponseToolChoice | None = None
     tools: list[Tool] | list[ResponseFunctionToolCall] | list[dict[str, builtins.object]] | None = None
     top_p: float | None = None
     max_output_tokens: int | None = None

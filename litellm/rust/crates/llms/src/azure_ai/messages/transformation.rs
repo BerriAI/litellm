@@ -1027,7 +1027,10 @@ mod tests {
     #[rstest]
     #[case::string(json!("plain string system"), Some(json!([{"type": "text", "text": "plain string system"}])))]
     #[case::empty_string(json!(""), None)]
-    #[case::billing_string(json!("x-anthropic-billing-header: cc_version=1"), None)]
+    #[case::billing_string(
+        json!("x-anthropic-billing-header: cc_version=1"),
+        Some(json!([{"type": "text", "text": "x-anthropic-billing-header: cc_version=1"}]))
+    )]
     fn finalize_request_sends_the_system_as_blocks_like_python(
         #[case] system: serde_json::Value,
         #[case] expected: Option<serde_json::Value>,
@@ -1135,13 +1138,13 @@ mod tests {
         json!([{"type": "text", "text": "sys block"}]),
         json!([{"role": "user", "content": [{"type": "text", "text": "hi"}]}]),
     )]
-    #[case::billing_block_in_a_leading_turn_is_dropped(
+    #[case::billing_block_in_a_leading_turn_is_kept(
         json!({"messages": [
             {"role": "system", "content": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=1"}, {"type": "text", "text": "keep"}]},
             {"role": "user", "content": "hi"}
         ]}),
         false,
-        json!([{"type": "text", "text": "keep"}]),
+        json!([{"type": "text", "text": "x-anthropic-billing-header: cc_version=1"}, {"type": "text", "text": "keep"}]),
         json!([{"role": "user", "content": "hi"}]),
     )]
     #[case::later_turn_is_converted_in_place_for_a_model_without_the_capability(

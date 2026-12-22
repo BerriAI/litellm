@@ -21,7 +21,11 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.model_cost_table import published
 from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts_for_map_key
 from litellm.litellm_core_utils.url_utils import join_api_base
-from litellm.llms.base_llm.realtime.transcription_protocol import new_event_id, speech_event
+from litellm.llms.base_llm.realtime.transcription_protocol import (
+    RealtimeClientEventRefusedError,
+    new_event_id,
+    speech_event,
+)
 from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig, RealtimeSessionUpdateRejection
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
     OPENAI_TO_GEMINI_TTS_VOICES,
@@ -66,6 +70,7 @@ from litellm.types.llms.vertex_ai import (
     HttpxBlobType,
     HttpxContentType,
     HttpxPartType,
+    TranslationConfig,
 )
 from litellm.types.realtime import (
     ALL_DELTA_TYPES,
@@ -195,6 +200,56 @@ def _gemini_live_speech_config(
     if not audio_params:
         return None
     return VertexGeminiConfig().map_audio_params({**audio_params})
+
+
+class _TranslationGenerationConfig(TypedDict, total=False):
+    translationConfig: ReadOnly[TranslationConfig]
+
+
+_TRANSLATION_CONFIG_KEYS: Final = frozenset(
+    ("target_language_code", "targetLanguageCode", "echo_target_language", "echoTargetLanguage")
+)
+
+
+def _translation_target(settings: Mapping[str, object]) -> object:
+    return settings.get("target_language_code", settings.get("targetLanguageCode"))
+
+
+def _translation_echo(settings: Mapping[str, object]) -> object:
+    return settings.get("echo_target_language", settings.get("echoTargetLanguage"))
+
+
+def _translation_config(settings: Mapping[str, object]) -> TranslationConfig:
+    target: Final = _translation_target(settings)
+    echo: Final = _translation_echo(settings)
+    target_part: Final[TranslationConfig] = {"targetLanguageCode": target} if isinstance(target, str) and target else {}
+    echo_part: Final[TranslationConfig] = {"echoTargetLanguage": echo} if isinstance(echo, bool) else {}
+    return {**target_part, **echo_part}
+
+
+def _malformed_translation_param(value: object) -> tuple[str, str] | None:
+    settings: Final = as_str_mapping(value)
+    if settings is None:
+        return "session.translation_config", "an object"
+    unknown_key: Final = next((key for key in settings if key not in _TRANSLATION_CONFIG_KEYS), None)
+    if unknown_key is not None:
+        return "session.translation_config", f"only target_language_code and echo_target_language, not '{unknown_key}'"
+    target: Final = _translation_target(settings)
+    if target is not None and (not isinstance(target, str) or not target):
+        return "session.translation_config.target_language_code", "a non-empty language code"
+    echo: Final = _translation_echo(settings)
+    if echo is not None and not isinstance(echo, bool):
+        return "session.translation_config.echo_target_language", "true or false"
+    return None
+
+
+def _translation_generation_config(value: object) -> _TranslationGenerationConfig:
+    settings: Final = as_str_mapping(value)
+    empty: Final[_TranslationGenerationConfig] = {}
+    if settings is None:
+        return empty
+    translation: Final[_TranslationGenerationConfig] = {"translationConfig": _translation_config(settings)}
+    return translation
 
 
 class _GeminiLiveSetupEnvelope(TypedDict, total=False):
@@ -347,7 +402,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         self._pending_output_items: tuple[OpenAIRealtimeOutputItemDone, ...] = ()
         # Gemini Live sometimes emits usageMetadata in a standalone frame between
         # turns; buffer it here so the next response.done carries the token counts.
-        self._pending_usage_metadata: dict[str, object] | None = None
+        self._pending_usage_metadata: Mapping[str, object] | None = None
         self._carried_usage_metadata: Mapping[str, object] | None = None
         self._in_progress_response_id: str | None = None
         self._held_answer_started: bool = False
@@ -589,6 +644,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             "language",
             "avatar",
             "avatar_video_bitrate_bps",
+            "translation_config",
         ]
 
     def map_openai_params(self, optional_params: dict, non_default_params: dict, *, model: str) -> dict:
@@ -638,6 +694,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         generation_config: Final = {
             **_JSON_OBJECT.validate_python(optional_params["generationConfig"]),
             **({"thinkingConfig": {"thinkingLevel": thinking_level}} if thinking_level else {}),
+            **_translation_generation_config(session_params.get("translation_config")),
         }
         avatar_config: Final = self._avatar_config(session_params)
         return {
@@ -789,6 +846,16 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         return entry.get("mode") == "audio_transcription" or cls._is_realtime_text_output_entry(entry)
 
     @classmethod
+    def _is_translation_live_model(cls, model: str) -> bool:
+        entry: Final = cls._model_cost_entry(model)
+        output_modalities: Final = entry.get("supported_output_modalities")
+        return (
+            entry.get("supported_modalities") == ["audio"]
+            and isinstance(output_modalities, list)
+            and "audio" in output_modalities
+        )
+
+    @classmethod
     def _is_transcription_live_model(cls, model: str) -> bool:
         entry: Final = cls._model_cost_entry(model)
         return entry.get("mode") == "audio_transcription" or (
@@ -840,9 +907,23 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             )
         return (
             self._avatar_rejection(session)
+            or self._translation_rejection(session)
             or self._modality_rejection(model, session)
             or self._voice_rejection(model, session)
             or self._reasoning_rejection(model, session)
+        )
+
+    @staticmethod
+    def _translation_rejection(session: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:
+        value: Final = session.get("translation_config")
+        malformed: Final = None if value is None else _malformed_translation_param(value)
+        if malformed is None:
+            return None
+        param, expected = malformed
+        return RealtimeSessionUpdateRejection(
+            code="invalid_value",
+            message=f"Invalid value for '{param}': expected {expected}. Set drop_params to drop it instead",
+            param=param,
         )
 
     def _avatar_rejection(self, session: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:
@@ -1049,7 +1130,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             verbose_logger.debug("Gemini Realtime: Ignoring session.update (setup already sent)")
         return []
 
-    def _handle_conversation_item(self, json_message: _OpenAIRealtimeClientEvent) -> list[str]:
+    def _handle_conversation_item(self, json_message: _OpenAIRealtimeClientEvent, model: str) -> list[str]:
         """
         Handle conversation.item.create for user text or function call output.
 
@@ -1064,8 +1145,9 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             self._generation_requested = True
             return self._handle_function_call_output(item)
         turn_complete: Final = bool(json_message["turn_complete"]) if "turn_complete" in json_message else True
-        self._generation_requested = turn_complete
-        return self._handle_user_text_content(item, turn_complete=turn_complete)
+        frames: Final = self._handle_user_text_content(item, model, turn_complete=turn_complete)
+        self._generation_requested = turn_complete  # after the handler: a refused item changes nothing
+        return frames
 
     def _handle_function_call_output(self, item: dict) -> list[str]:
         """Transform function_call_output to Gemini toolResponse format."""
@@ -1102,7 +1184,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
         return [json.dumps(tool_response_message)]
 
-    def _handle_user_text_content(self, item: dict, turn_complete: bool = True) -> list[str]:
+    def _handle_user_text_content(self, item: dict, model: str, turn_complete: bool = True) -> list[str]:
         """Transform user text content to Gemini clientContent format.
 
         turn_complete=False appends the turn without asking for a generation; a later
@@ -1113,6 +1195,10 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         text: Final = " ".join(filter(None, text_parts))
         if not text:
             return []
+        if self._is_translation_live_model(model):
+            raise RealtimeClientEventRefusedError(
+                f"{model} translates speech and takes audio input only, so text conversation items are not supported"
+            )
 
         self._awaiting_response = True
         self._note_user_turn()
@@ -1159,7 +1245,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             return [json.dumps({"clientContent": {"turnComplete": True}})]
 
         if msg_type == "conversation.item.create":
-            return self._handle_conversation_item(json_message)
+            return self._handle_conversation_item(json_message, model)
 
         if msg_type == "input_audio_buffer.append":
             audio_b64: Final = json_message["audio"]
@@ -1521,6 +1607,12 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             return latest
         return carried if latest is None else _summed_usage_metadata(carried, latest)
 
+    def _next_pending_usage_metadata(self, model: str, frame_usage: Mapping[str, object]) -> Mapping[str, object]:
+        pending: Final = self._pending_usage_metadata
+        if pending is None or not self._is_translation_live_model(model):
+            return frame_usage
+        return _summed_usage_metadata(pending, frame_usage)
+
     def _bill_grounding(self, usage: Usage, frame_grounding_metadata: Sequence[Mapping[str, object]]) -> None:
         grounding_metadata: Final = (*self._carried_grounding_metadata, *frame_grounding_metadata)
         self._carried_grounding_metadata = ()
@@ -1536,6 +1628,9 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
     def _holds_turn(self, turn_in_progress: bool, turn_cancelled: bool) -> bool:
         return turn_in_progress and not turn_cancelled and not self._hold_suspended_until_idle
+
+    def cancels_responses_locally(self) -> bool:
+        return True
 
     def cancel_response_locally(
         self,
@@ -2033,7 +2128,10 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         unbilled_cancellation: Final = self._pending_usage_metadata is not None and (
             cancelled_response_id is not None or self._discarding_cancelled_turn
         )
-        if not unbilled_cancellation and self._carried_usage_metadata is None:
+        unbilled_translation: Final = self._pending_usage_metadata is not None and self._is_translation_live_model(
+            model
+        )
+        if not unbilled_cancellation and not unbilled_translation and self._carried_usage_metadata is None:
             return None
         response_id: Final = cancelled_response_id or self._in_progress_response_id
         self._cancelled_response_id = None
@@ -2043,8 +2141,18 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             current_response_id=response_id,
             current_conversation_id=None,
             output_items=None,
-            cancel_reason="client_cancelled" if cancelled_response_id is None else "turn_detected",
+            cancel_reason=self._session_close_cancel_reason(
+                cancelled_response_id, finished_translation=unbilled_translation and not unbilled_cancellation
+            ),
         )
+
+    @staticmethod
+    def _session_close_cancel_reason(
+        cancelled_response_id: str | None, *, finished_translation: bool
+    ) -> Literal["turn_detected", "client_cancelled"] | None:
+        if finished_translation:
+            return None
+        return "client_cancelled" if cancelled_response_id is None else "turn_detected"
 
     def transform_realtime_response(
         self,
@@ -2056,6 +2164,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         """
         Keep this state less - leave the state management (e.g. tracking current_output_item_id, current_response_id, current_conversation_id, current_delta_chunks) to the caller.
         """
+        self._discarding_cancelled_turn = self._discarding_cancelled_turn and not self._is_translation_live_model(model)
         try:
             json_message: Final = json.loads(
                 self._without_cancelled_turn_output(message) if self._discarding_cancelled_turn else message
@@ -2511,9 +2620,9 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 and not (key == "serverContent" and server_content_handled)
                 and not (key == "toolCall" and tool_call_handled)
             ]
-            standalone_usage_metadata = json_message.get("usageMetadata")
-            if isinstance(standalone_usage_metadata, dict):
-                self._pending_usage_metadata = standalone_usage_metadata
+            standalone_usage_metadata: Final = as_str_mapping(server_frame.get("usageMetadata"))
+            if standalone_usage_metadata is not None:
+                self._pending_usage_metadata = self._next_pending_usage_metadata(model, standalone_usage_metadata)
             if not unhandled_known_keys:
                 return {
                     "response": returned_message,

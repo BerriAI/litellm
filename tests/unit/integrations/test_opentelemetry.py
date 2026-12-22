@@ -34,7 +34,7 @@ from opentelemetry.sdk._logs.export import (
     SimpleLogRecordProcessor,
 )
 from opentelemetry.sdk.metrics import MeterProvider
-from opentelemetry.sdk.metrics.export import HistogramDataPoint, InMemoryMetricReader, MetricsData
+from opentelemetry.sdk.metrics.export import DataPointT, HistogramDataPoint, InMemoryMetricReader, MetricsData
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan, SpanLimits, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor, SpanExportResult
@@ -6689,7 +6689,14 @@ class TestOpenTelemetryMetricAttributeFiltering(unittest.TestCase):
             response_obj = json.load(f)
         return kwargs, response_obj
 
-    def _record(self, attributes, requester_metadata: dict[str, object] | None = None):
+    def _record(
+        self,
+        attributes,
+        requester_metadata: dict[str, object] | None = None,
+        response_cost: float | None = None,
+        call_type: str | None = None,
+        price_is_known: bool | None = None,
+    ):
         """Run a real success hook with metrics enabled and return the reader."""
         metric_reader = InMemoryMetricReader()
         meter_provider = MeterProvider(metric_readers=[metric_reader])
@@ -6707,10 +6714,44 @@ class TestOpenTelemetryMetricAttributeFiltering(unittest.TestCase):
         kwargs, response_obj = self._load_fixtures()
         if requester_metadata is not None:
             kwargs["standard_logging_object"]["metadata"]["requester_metadata"] = requester_metadata
+        if response_cost is not None:
+            kwargs["response_cost"] = response_cost
+        if call_type is not None:
+            kwargs["call_type"] = call_type
+        if price_is_known is not None:
+            kwargs["response_price_is_known"] = price_is_known
         start = datetime.utcnow()
         end = start + timedelta(seconds=1)
         otel._handle_success(kwargs, response_obj, start, end)
         return metric_reader
+
+    @staticmethod
+    def _cost_points(reader: InMemoryMetricReader) -> list[DataPointT]:
+        return [
+            dp
+            for rm in reader.get_metrics_data().resource_metrics
+            for sm in rm.scope_metrics
+            for m in sm.metrics
+            if m.name == "gen_ai.usage.cost"
+            for dp in m.data.data_points
+        ]
+
+    def test_zero_cost_is_recorded_on_the_cost_histogram(self):
+        cost_points = self._cost_points(self._record(None, response_cost=0.0))
+
+        self.assertEqual(len(cost_points), 1)
+        self.assertEqual(cost_points[0].count, 1)
+        self.assertEqual(cost_points[0].sum, 0)
+
+    def test_zero_cost_of_a_read_charged_elsewhere_is_not_recorded(self):
+        reader = self._record(None, response_cost=0.0, call_type="aget_responses")
+
+        self.assertEqual(self._cost_points(reader), [])
+
+    def test_zero_cost_of_a_call_whose_price_is_unknown_is_not_recorded(self):
+        reader = self._record(None, response_cost=0.0, price_is_known=False)
+
+        self.assertEqual(self._cost_points(reader), [])
 
     def _attributes(self, reader, metric_name):
         """Attribute dicts, one per recorded data point of `metric_name`."""
