@@ -17,6 +17,7 @@ pytestmark: Final = pytest.mark.shares_worker_state
 
 MODES: Final = ("oauth_delegate", "true_passthrough")
 ACCEPT: Final = "application/json, text/event-stream"
+RENEWED: Final = "renewed-" + uuid.uuid4().hex
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,7 +44,7 @@ def _upstream() -> Iterator[Upstream]:
         if request.method != "POST":
             return Reply(status=405)
         body: Final = json.loads(request.body)
-        if revoked.is_set() and request.headers.get("authorization") != "Bearer fresh":
+        if revoked.is_set() and request.headers.get("authorization") != f"Bearer {RENEWED}":
             return Reply(
                 status=refusal[0],
                 headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},
@@ -134,7 +135,7 @@ def test_a_token_revoked_after_listing_challenges_the_tool_call(gateway: Gateway
         upstream.revoked.set()
         _assert_challenge(_call(gateway, path, headers, f"{alias}-whoami"), alias)
 
-        renewed: Final = _headers(key, "fresh", _session(gateway, path, key, "fresh") if stateful else None)
+        renewed: Final = _headers(key, RENEWED, _session(gateway, path, key, RENEWED) if stateful else None)
         recovered: Final = _call(gateway, path, renewed, f"{alias}-whoami")
         assert recovered.status_code == 200 and '"isError":false' in recovered.text, recovered.text
 
