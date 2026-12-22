@@ -5,7 +5,7 @@ from typing import Final
 
 import pytest
 from ldap3.core.exceptions import LDAPInsufficientAccessRightsResult, LDAPNoSuchObjectResult, LDAPSocketReceiveError
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from litellm.proxy.common_utils.ldap_directory import (
     DirectoryError,
@@ -13,6 +13,7 @@ from litellm.proxy.common_utils.ldap_directory import (
     open_ldap_connection,
     read_directory,
     read_disabled_identities,
+    read_shared_identities,
 )
 from litellm.types.proxy.ldap_sync import LDAPSyncSettings
 
@@ -28,6 +29,7 @@ ALICE: Final = "uid=alice,ou=people,dc=example,dc=org"
 BOB: Final = "uid=bob,ou=people,dc=example,dc=org"
 DISABLED_FILTER: Final = "(userAccountControl:1.2.840.113556.1.4.803:=2)"
 DEPROVISIONING: Final = SETTINGS.model_copy(update={"disabled_user_filter": DISABLED_FILTER})
+_ATTRIBUTES: Final = TypeAdapter(Mapping[str, Sequence[str]])
 
 
 def entry(dn: str, **attributes: object) -> Mapping[str, object]:
@@ -42,6 +44,11 @@ def user(mail: str, **attributes: object) -> Mapping[str, object]:
     return entry(ALICE, mail=[mail], objectClass=["person"], **attributes)
 
 
+def _attribute(found: Mapping[str, object], attribute: str) -> Sequence[str]:
+    """The values the directory fake holds for one attribute of an entry, as a real server matches them."""
+    return _ATTRIBUTES.validate_python(found["attributes"]).get(attribute, ())
+
+
 class Connection:
     def __init__(
         self,
@@ -54,11 +61,11 @@ class Connection:
         disabled: Iterable[Mapping[str, object]] = (),
         disabled_result_code: int = 0,
         enabled: Iterable[Mapping[str, object]] = (),
-        enabled_result_code: int = 0,
+        shared_result_code: int = 0,
     ) -> None:
         self.groups = groups
         self.enabled = enabled
-        self.enabled_result_code = enabled_result_code
+        self.shared_result_code = shared_result_code
         self.disabled = disabled
         self.disabled_result_code = disabled_result_code
         self.paged_searches: list[tuple[str, str]] = []  # mutable-ok: records each paged search base and filter
@@ -104,9 +111,16 @@ class Connection:
         if search_filter == DISABLED_FILTER:
             self.result = {"result": self.disabled_result_code}
             return self.disabled
-        if search_filter.endswith(f"(!{DISABLED_FILTER}))"):
-            self.result = {"result": self.enabled_result_code}
-            return self.enabled
+        if search_base == SETTINGS.user_search_base:
+            self.result = {"result": self.shared_result_code}
+            both: Final = search_filter.startswith("(&(")
+            carried: Final = search_filter[2 : -len(DISABLED_FILTER) - 1] if both else search_filter
+            attribute, _, value = carried[1:-1].partition("=")
+            return [
+                found
+                for found in (self.disabled if both else (*self.disabled, *self.enabled))
+                if value.lower() in (held.lower() for held in _attribute(found, attribute))
+            ]
         return self.groups
 
     def search(
@@ -471,13 +485,7 @@ def test_disabled_filter_selects_user_identities_under_the_user_search_base():
         ],
     )
     assert read_disabled_identities(DEPROVISIONING, connection) == frozenset({"alice@example.org", "bob@example.org"})
-    assert connection.paged_searches == [
-        (SETTINGS.user_search_base, DISABLED_FILTER),
-        (
-            SETTINGS.user_search_base,
-            f"(&(|(mail=alice@example.org)(mail=bob@example.org))(!{DISABLED_FILTER}))",
-        ),
-    ]
+    assert connection.paged_searches == [(SETTINGS.user_search_base, DISABLED_FILTER)]
     assert connection.closed
 
 
@@ -498,29 +506,48 @@ def test_disabled_entries_without_one_user_identity_are_not_reported(caplog: pyt
     ]
 
 
-def test_disabled_entry_sharing_its_identity_with_an_enabled_account_is_not_reported(
-    caplog: pytest.LogCaptureFixture,
-):
+def test_identity_also_carried_by_an_enabled_account_is_shared():
     rehired: Final = entry("uid=alice2,ou=people,dc=example,dc=org", mail=["Alice@Example.org"], objectClass=["person"])
     connection: Final = Connection(
-        [], disabled=[user("alice@example.org"), user("bob@example.org")], enabled=[rehired]
+        [],
+        disabled=[user("alice@example.org"), entry(BOB, mail=["bob@example.org"], objectClass=["person"])],
+        enabled=[rehired],
     )
-    assert read_disabled_identities(DEPROVISIONING, connection) == frozenset({"bob@example.org"})
-    assert connection.paged_searches[1] == (
-        SETTINGS.user_search_base,
-        f"(&(|(mail=alice@example.org)(mail=bob@example.org))(!{DISABLED_FILTER}))",
+    shared: Final = read_shared_identities(
+        DEPROVISIONING, connection, identities=("alice@example.org", "bob@example.org")
     )
-    assert [record.getMessage() for record in caplog.records if "left mail=" in record.message] == [
-        "LDAP sync left mail=alice@example.org active: "
-        "an account the disabled_user_filter does not select has the same value"
+    assert shared == frozenset({"alice@example.org"})
+    assert connection.paged_searches == [
+        (SETTINGS.user_search_base, "(mail=alice@example.org)"),
+        (SETTINGS.user_search_base, f"(&(mail=alice@example.org){DISABLED_FILTER})"),
+        (SETTINGS.user_search_base, "(mail=bob@example.org)"),
+        (SETTINGS.user_search_base, f"(&(mail=bob@example.org){DISABLED_FILTER})"),
     ]
 
 
+def test_user_id_differing_only_in_case_from_an_enabled_account_is_not_shared():
+    by_user_id: Final = DEPROVISIONING.model_copy(
+        update={"user_match_attribute": "uid", "litellm_match_field": "user_id"}
+    )
+    connection: Final = Connection(
+        [],
+        disabled=[entry(ALICE, uid=["Alice"], objectClass=["person"])],
+        enabled=[entry("uid=alice2,ou=people,dc=example,dc=org", uid=["alice"], objectClass=["person"])],
+    )
+    assert read_shared_identities(by_user_id, connection, identities=("Alice",)) == frozenset()
+
+
+def test_identity_carried_only_by_a_non_user_entry_is_not_shared():
+    device: Final = entry("cn=printer,ou=people,dc=example,dc=org", mail=["alice@example.org"], objectClass=["device"])
+    connection: Final = Connection([], disabled=[user("alice@example.org")], enabled=[device])
+    assert read_shared_identities(DEPROVISIONING, connection, identities=("alice@example.org",)) == frozenset()
+
+
 @pytest.mark.parametrize("code", [4, 10, 50])
-def test_partial_enabled_user_results_deactivate_nobody(code: int):
-    connection: Final = Connection([], disabled=[user("alice@example.org")], enabled_result_code=code)
-    assert read_disabled_identities(DEPROVISIONING, connection) == DirectoryError(
-        "LDAP enabled user search did not complete successfully"
+def test_partial_shared_identity_results_are_rejected(code: int):
+    connection: Final = Connection([], disabled=[user("alice@example.org")], shared_result_code=code)
+    assert read_shared_identities(DEPROVISIONING, connection, identities=("alice@example.org",)) == DirectoryError(
+        "LDAP shared identity search did not complete successfully"
     )
 
 

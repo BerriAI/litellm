@@ -3,6 +3,7 @@ import math
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from threading import Event
 from typing import Final, Protocol, TypeVar
 
@@ -20,8 +21,10 @@ from litellm.proxy.common_utils.ldap_directory import (
     DirectoryError,
     DirectoryGroup,
     LDAPConnection,
+    normalized_identity,
     read_directory,
     read_disabled_identities,
+    read_shared_identities,
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
@@ -46,6 +49,8 @@ LDAP_SYNC_JOB_ID: Final = "ldap_team_sync"
 LOCK_EXTEND_TTL_SECONDS: Final = 60
 LOCK_EXTEND_INTERVAL_SECONDS: Final = 30.0
 LDAP_SYNC_ACTOR_NAME: Final = "ldap_sync"
+# Bounds the directory lookups one run spends on disabled users, so team rosters still sync within the time budget.
+DEACTIVATIONS_PER_RUN: Final = 200
 
 
 class _UserMetadata(BaseModel):
@@ -86,10 +91,6 @@ async def _wait_for_stop(stop: asyncio.Event, timeout: float) -> bool:
     return True
 
 
-def _normalized(identity: str, settings: LDAPSyncSettings) -> str:
-    return identity.casefold() if settings.litellm_match_field == "user_email" else identity
-
-
 async def _matched_users(
     users: UserRepository, identities: Sequence[str], settings: LDAPSyncSettings
 ) -> tuple[tuple[str, LiteLLM_UserTable], ...]:
@@ -110,7 +111,7 @@ async def _matched_users(
         )
         for row in rows
     )
-    return tuple((_normalized(identity, settings), row) for identity, row in identified if identity is not None)
+    return tuple((normalized_identity(identity, settings), row) for identity, row in identified if identity is not None)
 
 
 async def resolve_user_ids(
@@ -120,7 +121,7 @@ async def resolve_user_ids(
     normalized: Final = tuple(identity for identity, _ in matched)
     if len(normalized) != len(frozenset(normalized)):
         return DirectoryError("Multiple LiteLLM users match one LDAP identity")
-    expected: Final = frozenset(_normalized(identity, settings) for identity in group.identities)
+    expected: Final = frozenset(normalized_identity(identity, settings) for identity in group.identities)
     verbose_proxy_logger.info(
         "LDAP sync team_id=%s matched_users=%d unmatched_users=%d",
         group.team_id,
@@ -245,16 +246,44 @@ class LDAPSync:
             blocked_keys,
         )
 
-    async def deprovision_disabled(self, identities: frozenset[str], deadline: float) -> None:
+    async def deprovision_disabled(
+        self, identities: frozenset[str], settings: LDAPSyncSettings, deadline: float
+    ) -> None:
         matched: Final = await _matched_users(self.users, sorted(identities), self.settings)
         matches_per_identity: Final = Counter(identity for identity, _ in matched)
-        for identity, user in matched:
-            if deactivated(user):
-                continue
+        pending: Final = tuple((identity, user) for identity, user in matched if not deactivated(user))
+        for identity, user in pending:
             if matches_per_identity[identity] > 1:
                 verbose_proxy_logger.warning(
                     "LDAP sync left user_id=%s active: multiple LiteLLM users match one disabled LDAP identity",
                     user.user_id,
+                )
+        unambiguous: Final = tuple(
+            (identity, user) for identity, user in pending if matches_per_identity[identity] == 1
+        )
+        if len(unambiguous) > DEACTIVATIONS_PER_RUN:
+            verbose_proxy_logger.warning(
+                "LDAP sync found %d disabled users and deactivates %d per run; the rest follow on later runs",
+                len(unambiguous),
+                DEACTIVATIONS_PER_RUN,
+            )
+        candidates: Final = unambiguous[:DEACTIVATIONS_PER_RUN]
+        if not candidates:
+            return
+        shared: Final = await self._read(
+            partial(read_shared_identities, identities=tuple(identity for identity, _ in candidates)),
+            settings,
+            deadline,
+        )
+        if shared is None:
+            return
+        for identity, user in candidates:
+            if identity in shared:
+                verbose_proxy_logger.warning(
+                    "LDAP sync left user_id=%s active: "
+                    "an account the disabled_user_filter does not select has the same %s",
+                    user.user_id,
+                    self.settings.user_match_attribute,
                 )
                 continue
             if self.settings.dry_run:
@@ -311,7 +340,7 @@ class LDAPSync:
             disabled: Final = await self._read(read_disabled_identities, directory_settings, deadline)
             if disabled:
                 try:
-                    await self.deprovision_disabled(disabled, deadline)
+                    await self.deprovision_disabled(disabled, directory_settings, deadline)
                 except Exception as exc:  # noqa: BLE001  # a failed user lookup must not stop the roster sync
                     verbose_proxy_logger.warning(
                         "LDAP sync failed to deactivate disabled users (%s); retrying next scheduled run",

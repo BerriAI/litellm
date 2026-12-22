@@ -2,6 +2,7 @@ import importlib
 import ssl
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from threading import Event
 from types import MappingProxyType
 from typing import Final, Protocol, TypeAlias, TypeVar, runtime_checkable
@@ -18,7 +19,6 @@ _STRINGS: Final = TypeAdapter(tuple[StrictStr, ...])
 _ReadT = TypeVar("_ReadT")
 _GROUP_CLASSES: Final = frozenset({"group", "groupofnames", "groupofuniquenames", "posixgroup"})
 _PERSON_CLASSES: Final = frozenset({"person", "organizationalperson", "inetorgperson", "user", "posixaccount"})
-_IDENTITY_CHUNK: Final = 50
 
 
 @dataclass(frozen=True, slots=True)
@@ -319,50 +319,71 @@ def _read_disabled_identities(
                 entry.dn,
                 settings.user_match_attribute,
             )
-    disabled: Final = frozenset(identity for _, identity in identities if identity is not None)
-    shared: Final = _identities_of_enabled_users(client, settings, cancellation, tuple(sorted(disabled)))
-    if isinstance(shared, DirectoryError):
-        return shared
-    for identity in sorted(disabled):
-        if identity.lower() in shared:
-            verbose_proxy_logger.warning(
-                "LDAP sync left %s=%s active: an account the disabled_user_filter does not select has the same value",
-                settings.user_match_attribute,
-                identity,
-            )
-    return frozenset(identity for identity in disabled if identity.lower() not in shared)
+    return frozenset(identity for _, identity in identities if identity is not None)
 
 
-def _identities_of_enabled_users(
-    client: LDAPConnection, settings: LDAPSyncSettings, cancellation: Event, identities: Sequence[str]
+def normalized_identity(identity: str, settings: LDAPSyncSettings) -> str:
+    """Emails match LiteLLM users without regard to case. ``user_id`` and ``sso_user_id`` match exactly."""
+    return identity.casefold() if settings.litellm_match_field == "user_email" else identity
+
+
+def _is_user_carrying(entry: _Entry, identity: str, settings: LDAPSyncSettings) -> bool:
+    """The directory already matched ``identity`` its own way, which is how emails match. Other fields match exactly."""
+    if not frozenset(value.lower() for value in _values(entry, "objectClass")) & _PERSON_CLASSES:
+        return False
+    return settings.litellm_match_field == "user_email" or identity in _values(entry, settings.user_match_attribute)
+
+
+def _user_dns(
+    client: LDAPConnection, settings: LDAPSyncSettings, cancellation: Event, search_filter: str, identity: str
 ) -> frozenset[str] | DirectoryError:
-    """Lowercased identities that a user entry outside ``disabled_user_filter`` also carries.
+    raw: Final = client.extend.standard.paged_search(
+        search_base=settings.user_search_base,
+        search_filter=search_filter,
+        search_scope="SUBTREE",
+        attributes=(settings.user_match_attribute, "objectClass"),
+        paged_size=500,
+        time_limit=settings.timeout_seconds,
+        generator=True,
+    )
+    items: Final = tuple(_checked_items(raw, cancellation))
+    _check_cancelled(cancellation)
+    if client.result.get("result") != 0:
+        return DirectoryError("LDAP shared identity search did not complete successfully")
+    entries: Final = _entries(items)
+    if isinstance(entries, DirectoryError):
+        return entries
+    return frozenset(entry.dn for entry in entries if _is_user_carrying(entry, identity, settings))
 
-    A rehired person's old disabled entry can keep the email of their new account, which must stay active."""
-    found: Final[set[str]] = set()  # mutable-ok: accumulates across the chunked searches
-    for start in range(0, len(identities), _IDENTITY_CHUNK):
-        chunk = identities[start : start + _IDENTITY_CHUNK]
-        any_identity = "".join(f"({settings.user_match_attribute}={_escape_filter(value)})" for value in chunk)
-        raw = client.extend.standard.paged_search(
-            search_base=settings.user_search_base,
-            search_filter=f"(&(|{any_identity})(!{settings.disabled_user_filter}))",
-            search_scope="SUBTREE",
-            attributes=(settings.user_match_attribute, "objectClass"),
-            paged_size=500,
-            time_limit=settings.timeout_seconds,
-            generator=True,
-        )
-        items = tuple(_checked_items(raw, cancellation))
-        _check_cancelled(cancellation)
-        if client.result.get("result") != 0:
-            return DirectoryError("LDAP enabled user search did not complete successfully")
-        entries = _entries(items)
-        if isinstance(entries, DirectoryError):
-            return entries
-        for entry in entries:
-            if frozenset(name.lower() for name in _values(entry, "objectClass")) & _PERSON_CLASSES:
-                found.update(value.lower() for value in _values(entry, settings.user_match_attribute))
-    return frozenset(found)
+
+def _is_shared(
+    client: LDAPConnection, settings: LDAPSyncSettings, cancellation: Event, identity: str
+) -> bool | DirectoryError:
+    """Whether a user entry ``disabled_user_filter`` does not select carries ``identity``.
+
+    Both searches select entries, so an account the filter cannot be evaluated on still counts as not disabled."""
+    carried: Final = f"({settings.user_match_attribute}={_escape_filter(identity)})"
+    everyone: Final = _user_dns(client, settings, cancellation, carried, identity)
+    if isinstance(everyone, DirectoryError):
+        return everyone
+    disabled: Final = _user_dns(
+        client, settings, cancellation, f"(&{carried}{settings.disabled_user_filter})", identity
+    )
+    if isinstance(disabled, DirectoryError):
+        return disabled
+    return bool(everyone - disabled)
+
+
+def _read_shared_identities(
+    identities: Sequence[str], client: LDAPConnection, settings: LDAPSyncSettings, cancellation: Event
+) -> frozenset[str] | DirectoryError:
+    if settings.disabled_user_filter is None:
+        return frozenset()
+    outcomes: Final = tuple((identity, _is_shared(client, settings, cancellation, identity)) for identity in identities)
+    error: Final = next((outcome for _, outcome in outcomes if isinstance(outcome, DirectoryError)), None)
+    if error is not None:
+        return error
+    return frozenset(identity for identity, outcome in outcomes if outcome is True)
 
 
 def _read(
@@ -402,3 +423,16 @@ def read_disabled_identities(
 ) -> frozenset[str] | DirectoryError:
     """The ``user_match_attribute`` of every user entry ``disabled_user_filter`` selects under ``user_search_base``."""
     return _read(_read_disabled_identities, settings, connection, stop)
+
+
+def read_shared_identities(
+    settings: LDAPSyncSettings,
+    connection: LDAPConnection | None = None,
+    stop: Event | None = None,
+    *,
+    identities: Sequence[str],
+) -> frozenset[str] | DirectoryError:
+    """Which of ``identities`` a user entry ``disabled_user_filter`` does not select also carries.
+
+    A rehired person's old disabled entry can keep the email of their new account, which must stay active."""
+    return _read(partial(_read_shared_identities, identities), settings, connection, stop)

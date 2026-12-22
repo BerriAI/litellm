@@ -744,7 +744,10 @@ def _disabled_alice_connection(**options: int) -> Connection:
     return Connection(
         [group(TEAM, member=[ALICE, "uid=bob,ou=people,dc=example,dc=org"])],
         {ALICE: [alice], "uid=bob,ou=people,dc=example,dc=org": [bob]},
-        disabled=[alice, entry("uid=gone,ou=people,dc=example,dc=org", mail=["gone@example.com"], objectClass=["person"])],
+        disabled=[
+            alice,
+            entry("uid=gone,ou=people,dc=example,dc=org", mail=["gone@example.com"], objectClass=["person"]),
+        ],
         **options,
     )
 
@@ -807,12 +810,66 @@ async def test_dry_run_logs_the_disabled_user_without_deactivating_or_blocking_k
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("rust_auth_stores")
-@pytest.mark.parametrize("failure", [{"disabled_result_code": 4}, {"result_code": 50}])
-async def test_incomplete_directory_read_deactivates_nobody(monkeypatch: pytest.MonkeyPatch, failure: Mapping[str, int]):
+@pytest.mark.parametrize("failure", [{"disabled_result_code": 4}, {"result_code": 50}, {"shared_result_code": 4}])
+async def test_incomplete_directory_read_deactivates_nobody(
+    monkeypatch: pytest.MonkeyPatch, failure: Mapping[str, int]
+):
     prisma: Final = _disabled_alice_prisma(monkeypatch)
     await job_for(prisma, _disabled_alice_connection(**failure), DEPROVISIONING).run()
     assert prisma.writer_db.litellm_usertable.rows["alice"].model_dump().get("metadata") is None
     assert _key_blocks(prisma) == {"alice-personal-key": None, "alice-team-key": False, "bob-key": None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("rust_auth_stores")
+async def test_user_whose_email_an_enabled_account_also_carries_stays_active(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    prisma: Final = _disabled_alice_prisma(monkeypatch)
+    bob_dn: Final = "uid=bob,ou=people,dc=example,dc=org"
+    rehired: Final = entry("uid=alice2,ou=people,dc=example,dc=org", mail=["alice@example.com"], objectClass=["person"])
+    bob: Final = entry(bob_dn, mail=["bob@example.com"], objectClass=["person"])
+    alice: Final = entry(ALICE, mail=["Alice@Example.com"], objectClass=["person"])
+    connection: Final = Connection(
+        [group(TEAM, member=[ALICE, bob_dn])],
+        {ALICE: [alice], bob_dn: [bob]},
+        disabled=[alice, bob],
+        enabled=[rehired],
+    )
+    await job_for(prisma, connection, DEPROVISIONING).run()
+    users: Final = prisma.writer_db.litellm_usertable.rows
+    assert users["alice"].model_dump().get("metadata") is None
+    assert users["bob"].model_dump().get("metadata") == {"scim_active": False}
+    assert _key_blocks(prisma) == {"alice-personal-key": None, "alice-team-key": False, "bob-key": True}
+    assert [record.getMessage() for record in caplog.records if "left user_id=" in record.message] == [
+        "LDAP sync left user_id=alice active: an account the disabled_user_filter does not select has the same mail"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("rust_auth_stores")
+async def test_disabled_users_past_the_per_run_limit_are_deactivated_on_the_next_run(monkeypatch: pytest.MonkeyPatch):
+    from litellm.proxy.common_utils import ldap_sync
+
+    monkeypatch.setattr(ldap_sync, "DEACTIVATIONS_PER_RUN", 1)
+    prisma: Final = _disabled_alice_prisma(monkeypatch)
+    bob_dn: Final = "uid=bob,ou=people,dc=example,dc=org"
+    alice: Final = entry(ALICE, mail=["alice@example.com"], objectClass=["person"])
+    bob: Final = entry(bob_dn, mail=["bob@example.com"], objectClass=["person"])
+    connection: Final = Connection(
+        [group(TEAM, member=[ALICE, bob_dn])], {ALICE: [alice], bob_dn: [bob]}, disabled=[alice, bob]
+    )
+    users: Final = prisma.writer_db.litellm_usertable.rows
+    await job_for(prisma, connection, DEPROVISIONING).run()
+    assert [users[user_id].model_dump().get("metadata") for user_id in ("alice", "bob")] == [
+        {"scim_active": False},
+        None,
+    ]
+    await job_for(prisma, connection, DEPROVISIONING).run()
+    assert [users[user_id].model_dump().get("metadata") for user_id in ("alice", "bob")] == [
+        {"scim_active": False},
+        {"scim_active": False},
+    ]
 
 
 @pytest.mark.asyncio
