@@ -728,7 +728,10 @@ describe("UserInfoView savings", () => {
 
     await user.click(savingsTab);
 
-    expect(await screen.findByTestId("summary-card-total-recorded-savings")).toHaveTextContent("-$0.6000");
+    expect(await screen.findByTestId("summary-card-total-recorded-savings")).toHaveTextContent("—");
+    expect(screen.getByTestId("summary-card-total-recorded-savings")).toHaveTextContent(
+      "Auto-router and caching overlap",
+    );
     expect(screen.getByTestId("summary-card-compression-savings")).toHaveTextContent("$2.00");
     expect(screen.getByTestId("summary-card-prompt-caching-savings")).toHaveTextContent("$0.4000");
     expect(screen.getByTestId("summary-card-prompt-caching-savings")).toHaveTextContent("$1.00Total");
@@ -744,7 +747,7 @@ describe("UserInfoView savings", () => {
     expect(screen.getByTestId("user-savings-scope-note")).toHaveTextContent("JWT-authenticated requests");
     await user.click(screen.getByRole("tab", { name: "Per day" }));
     expect(screen.getByRole("tab", { name: "Per day" })).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByTestId("summary-card-total-recorded-savings")).toHaveTextContent("-$0.6000");
+    expect(screen.getByTestId("summary-card-total-recorded-savings")).toHaveTextContent("—");
   });
 
   it("removes the prior user's savings while the newly selected user's results are loading", async () => {

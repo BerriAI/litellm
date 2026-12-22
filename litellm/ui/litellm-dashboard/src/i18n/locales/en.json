@@ -10570,7 +10570,9 @@
         "label": "Total recorded savings",
         "loading": "Loading...",
         "hint": "Compression + prompt caching + auto-router",
-        "info": "The sum of recorded savings in the three tiles beside it. Auto-router requests without an estimate are excluded. Its caching term is the LiteLLM-injected share; caching supplied by clients or providers appears only in the caching tile's Total figure."
+        "info": "The sum of recorded savings in the three tiles beside it. Auto-router requests without an estimate are excluded. Its caching term is the LiteLLM-injected share; caching supplied by clients or providers appears only in the caching tile's Total figure.",
+        "nonAdditiveHint": "Auto-router and caching overlap",
+        "nonAdditiveInfo": "Shown as — because LiteLLM-injected prompt caching savings and auto-router savings use different counterfactuals (disabling caching on the selected model vs. a cache-aware baseline route) and cannot be added without double-counting caching effects."
       },
       "compression": {
         "label": "Compression savings",
