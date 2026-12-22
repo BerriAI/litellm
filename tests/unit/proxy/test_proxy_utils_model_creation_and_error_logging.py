@@ -6424,3 +6424,29 @@ def test_create_model_info_response_resolves_each_deployment_once_across_listing
     assert resolved_by_first_listing == len(names)
     assert list_models() == first_listing
     assert router.registry().deployment_model_info_cache().cache_info().misses == resolved_by_first_listing
+
+
+def test_create_model_info_response_reads_supported_endpoints_per_model_when_deployments_share_an_id():
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": "shared-id-image",
+                "litellm_params": {"model": "openai/gpt-image-1", "api_key": "test-key"},
+                "model_info": {"id": "shared-id"},
+            },
+            {
+                "model_name": "shared-id-embed",
+                "litellm_params": {"model": "openai/text-embedding-3-small", "api_key": "test-key"},
+                "model_info": {"id": "shared-id"},
+            },
+        ]
+    )
+
+    listed = {
+        name: create_model_info_response(model_id=name, provider="openai", llm_router=router).get(
+            "supported_endpoints"
+        )
+        for name in ("shared-id-image", "shared-id-embed")
+    }
+
+    assert listed == {"shared-id-image": ("/v1/images/generations", "/v1/images/edits"), "shared-id-embed": None}
