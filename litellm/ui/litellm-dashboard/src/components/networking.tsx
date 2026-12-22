@@ -4560,12 +4560,16 @@ export const fetchConnectFlow = async (flowHandle: string): Promise<ConnectFlowS
 
 export type MCPServerListScope = "expand";
 
+export interface FetchMCPServersOptions {
+  teamId?: string | null;
+  connectedAppView?: boolean;
+  userId?: string | null;
+  scope?: MCPServerListScope;
+}
+
 export const fetchMCPServers = async (
   accessToken: string,
-  teamId?: string | null,
-  connectedAppView?: boolean,
-  userId?: string | null,
-  scope?: MCPServerListScope,
+  { teamId, connectedAppView, userId, scope }: FetchMCPServersOptions = {},
 ) => {
   try {
     return await apiClient.get(`/v1/mcp/server`, {

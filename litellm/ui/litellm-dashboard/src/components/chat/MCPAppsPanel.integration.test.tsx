@@ -450,7 +450,7 @@ describe("MCPAppsPanel connected-app reachability (LIT-4861)", () => {
     renderConnectPanel(true, ["reachable_srv", "unreachable_srv"]);
 
     expect(await screen.findByText("reachable_srv")).toBeInTheDocument();
-    expect(vi.mocked(fetchMCPServers)).toHaveBeenCalledWith("tok", undefined, true);
+    expect(vi.mocked(fetchMCPServers)).toHaveBeenCalledWith("tok", { connectedAppView: true });
     expect(screen.queryByText("unreachable_srv")).not.toBeInTheDocument();
     expect(screen.getByText("On (2)")).toBeInTheDocument();
     expect(screen.getByText("service_tool")).toBeInTheDocument();
@@ -500,7 +500,7 @@ describe("MCPAppsPanel connected-app reachability (LIT-4861)", () => {
     renderConnectPanel(false, ["reachable_srv", "unreachable_srv"]);
 
     expect(await screen.findByText("unreachable_srv")).toBeInTheDocument();
-    expect(vi.mocked(fetchMCPServers)).toHaveBeenCalledWith("tok", undefined, false);
+    expect(vi.mocked(fetchMCPServers)).toHaveBeenCalledWith("tok", { connectedAppView: false });
     expect(screen.queryByText("Not available to connected apps")).not.toBeInTheDocument();
     expect(screen.getByText("Connected (2)")).toBeInTheDocument();
     const toolCountFetchedIds = vi.mocked(listMCPTools).mock.calls.map((call) => call[1]);

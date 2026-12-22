@@ -887,7 +887,7 @@ describe("UserEditView", () => {
     it("asks for the MCP servers scoped to the edited user", async () => {
       renderWithProviders(<UserEditView {...defaultProps} />);
       await waitFor(() => {
-        expect(networking.fetchMCPServers).toHaveBeenCalledWith(expect.anything(), undefined, undefined, "user-123", "expand");
+        expect(networking.fetchMCPServers).toHaveBeenCalledWith(expect.anything(), { teamId: undefined, userId: "user-123", scope: "expand" });
       });
     });
 
