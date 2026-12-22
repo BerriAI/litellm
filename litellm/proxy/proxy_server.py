@@ -11409,7 +11409,7 @@ class ProxyConfig:
 
     async def get_credentials(self, prisma_client: PrismaClient):
         try:
-            stored: Final = await CredentialsRepository(WriterPinnedClient(prisma_client.db)).find_all()
+            stored: Final = await CredentialsRepository(prisma_client).find_all()
             decrypted: Final = [self.decrypt_credentials(cred) for cred in stored]
             await self.delete_credentials(decrypted)  # delete credentials that are not in the all-up list
             credentials: Final = list(await asyncio.to_thread(resolved_credentials, decrypted))
