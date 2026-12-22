@@ -55,6 +55,7 @@ from litellm.responses.litellm_completion_transformation.tool_search_results imp
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
     echoed_reasoning,
+    finished_tool_call_status,
     hosted_tool_results_of,
 )
 from litellm.responses.streaming_iterator import (
@@ -650,6 +651,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
 
         try:
             message: Final = litellm_complete_object.choices[0].message
+            finish_reason: Final = litellm_complete_object.choices[0].finish_reason
             server_tool_calls: Final = anthropic_server_tool_calls(message)
             tool_calls: Final = (*server_tool_calls, *_tool_call_objects(getattr(message, "tool_calls", None)))
         except Exception:
@@ -730,7 +732,9 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             )
             self._pending_tool_events.append(done_event)
 
-            item_kwargs = self._tool_call_item_kwargs(call_id, fn_name, final_args, "completed")
+            item_kwargs = self._tool_call_item_kwargs(
+                call_id, fn_name, final_args, finished_tool_call_status(final_args, finish_reason)
+            )
             item_kwargs["id"] = self._tool_item_id_by_call_id.setdefault(call_id, item_kwargs["id"])
             item_done_event = OutputItemDoneEvent(
                 type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE,

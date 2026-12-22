@@ -308,8 +308,20 @@ class _ToolCallStatusField(Protocol):
     def get(self, key: Literal["status"], /) -> Literal["in_progress", "completed", "incomplete"] | None: ...
 
 
-def _tool_call_status(function_definition: object) -> Literal["in_progress", "completed", "incomplete"]:
-    return require_attributes(function_definition, _ToolCallStatusField, "get").get("status") or "completed"
+def finished_tool_call_status(arguments: str, finish_reason: str | None) -> Literal["completed", "incomplete"]:
+    if finish_reason != "length" or not arguments:
+        return "completed"
+    try:
+        json.loads(arguments)
+    except ValueError:
+        return "incomplete"
+    return "completed"
+
+
+def _tool_call_status(
+    function_definition: object, unreported: Literal["completed", "incomplete"] = "completed"
+) -> Literal["in_progress", "completed", "incomplete"]:
+    return require_attributes(function_definition, _ToolCallStatusField, "get").get("status") or unreported
 
 
 @dataclass(frozen=True, slots=True)
@@ -3900,6 +3912,7 @@ class LiteLLMCompletionResponsesConfig:
         an ``OutputToolSearchOutput`` listing the tools it loaded.
         """
         all_chat_completion_tools: Final[list[ChatCompletionMessageToolCall]] = []
+        finish_reason: Final = next((choice.finish_reason for choice in chat_completion_response.choices), None)
         for choice in chat_completion_response.choices:
             if isinstance(choice, Choices):
                 for tool_call in (*anthropic_server_tool_calls(choice.message), *(choice.message.tool_calls or ())):
@@ -3944,7 +3957,9 @@ class LiteLLMCompletionResponsesConfig:
                         id=openai_shaped_tool_call_item_id("custom_tool_call", tool_id),
                         name=tool_name,
                         input=input_str,
-                        status=_tool_call_status(function_definition),
+                        status=_tool_call_status(
+                            function_definition, finished_tool_call_status(tool_arguments, finish_reason)
+                        ),
                     )
                     responses_tools.append(custom_item)
                 else:
@@ -3960,7 +3975,9 @@ class LiteLLMCompletionResponsesConfig:
                         call_id=tool_id,
                         id=openai_shaped_tool_call_item_id("function_call", tool_id),
                         type="function_call",
-                        status=_tool_call_status(function_definition),
+                        status=_tool_call_status(
+                            function_definition, finished_tool_call_status(tool_arguments, finish_reason)
+                        ),
                     )
                     if namespace:
                         output_tool_call.namespace = namespace

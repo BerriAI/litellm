@@ -7,6 +7,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Final, Literal, cast
 
+import httpx
 import pytest
 import respx
 from openai.types.responses import ResponseFunctionToolCall
@@ -10007,3 +10008,62 @@ def test_a_tool_output_keeps_its_call_when_reasoning_sits_between_them(
         if message_field(message, "role") in ("tool", "user") and message_field(message, "content") != "list the files"
     ]
     assert outputs == expected
+
+
+_CUT_CALL_API_BASE: Final = "https://cut-call.example"
+_CUT_CALL_FUNCTION: Final = MappingProxyType({"name": "write_file", "arguments": '{"path": "a.txt", "text": "hel'})
+_WHOLE_CALL_FUNCTION: Final = MappingProxyType({"name": "write_file", "arguments": '{"path": "b.txt", "text": ""}'})
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize(
+    ("finish_reason", "expected"),
+    [("length", ("completed", "incomplete")), ("tool_calls", ("completed", "completed"))],
+)
+def test_a_tool_call_cut_by_the_token_limit_is_an_incomplete_item(
+    stream: bool,
+    finish_reason: str,
+    expected: tuple[str, str],
+    respx_mock: respx.MockRouter,
+) -> None:
+    calls: Final = [
+        {"index": index, "id": f"call_cut_{index}", "type": "function", "function": dict(function)}
+        for index, function in enumerate((_WHOLE_CALL_FUNCTION, _CUT_CALL_FUNCTION))
+    ]
+    shared: Final = {"id": "chatcmpl-cut", "created": 1, "model": "served-model"}
+    message: Final = {"role": "assistant", "content": None, "tool_calls": calls}
+    chunk: Final = {
+        **shared,
+        "object": "chat.completion.chunk",
+        "choices": [{"index": 0, "delta": message, "finish_reason": finish_reason}],
+    }
+    unary: Final = {
+        **shared,
+        "object": "chat.completion",
+        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+    }
+    respx_mock.post(f"{_CUT_CALL_API_BASE}/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n",
+        )
+        if stream
+        else httpx.Response(200, json=unary)
+    )
+
+    reply: Final = litellm.responses(
+        model="hosted_vllm/served-model",
+        input="write both files",
+        api_base=_CUT_CALL_API_BASE,
+        api_key="unused",
+        use_chat_completions_api=True,
+        tools=[{"type": "function", "name": "write_file", "parameters": {"type": "object"}}],
+        stream=stream,
+    )
+
+    events: Final = list(reply) if stream else []
+    done_items: Final = [event.item for event in events if event.type == "response.output_item.done"]
+    final: Final = events[-1].response if stream else reply
+    assert tuple(item.status for item in final.output if item.type == "function_call") == expected
+    assert tuple(item.status for item in done_items) == (expected if stream else ())
