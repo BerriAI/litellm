@@ -2,13 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import datetime
-import errno
 import functools
 import inspect
-import ipaddress
 import json
 import os
-import socket
 import typing
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
@@ -23,8 +20,6 @@ from typing import (
 from urllib.parse import SplitResult, urlsplit
 
 import httpx
-from aiohttp import ClientPayloadError
-from aiohttp.http_exceptions import ContentLengthError, TransferEncodingError
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
@@ -69,7 +64,6 @@ from litellm.litellm_core_utils.url_utils import ensure_api_route, join_api_base
 from litellm.llms.anthropic.common_utils import (
     AnthropicError,
     AnthropicModelInfo,
-    anthropic_pass_through_api_base,
     drop_clear_thinking_edits_for_dropped_thinking,
     strip_provider_specific_fields_from_anthropic_messages,
     with_resolved_native_advisor_models,
@@ -127,7 +121,6 @@ from litellm.llms.bedrock.common_utils import (
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # its params dict is untyped
-    get_ssl_configuration,
 )
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import (
@@ -713,22 +706,12 @@ _mock_response: Final = cast(  # cast-ok: the handler's mock builder takes untyp
 _exception_type: Final = cast(  # cast-ok: the legacy public exception mapper is untyped
     Callable[..., Exception], exception_mapping_utils.exception_type
 )
-_BODY_READ_TIMEOUT: Final = "Timeout on reading data from socket"  # aiohttp's SocketTimeoutError text
-_UNREACHABLE: Final = "could not reach the provider: "
 _UNSENDABLE_HEADER: Final = "invalid request: failed to parse header value"
-_AIOHTTP_UNSENDABLE_HEADER: Final = "Forbidden control character detected in headers. Potential header injection attack."  # aiohttp's `_safe_header` text
-_TOO_MANY_REDIRECTS: Final = "upstream network error: error following redirect: too many redirects"
-_SEND_FAILED: Final = "upstream network error: error sending request: client error (SendRequest): "
-_DNS_FAILURE: Final = "failed to lookup address information: "
-_HTTPX_DNS_ERRNO: Final = {
-    "Name or service not known": socket.EAI_NONAME,
-    "Temporary failure in name resolution": socket.EAI_AGAIN,
-}
-# rustls' text for a TLS peer that closed without `close_notify`, which is how a provider reached
-# through a CONNECT tunnel closes before sending headers.
-_TLS_CLOSED_WITHOUT_NOTIFY: Final = (
-    "peer closed connection without sending TLS close_notify: "
-    "https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof"
+_UNREACHABLE: Final = "could not reach the provider"
+_TRANSPORT_FAILURES: Final = (
+    f"{_UNREACHABLE}: ",
+    "upstream network error: error following redirect: too many redirects",
+    "upstream network error: error sending request: client error (SendRequest): ",
 )
 _TRANSPORT_TIMEOUTS: Final[Mapping[object, type[httpx.TimeoutException]]] = {
     "Connection": httpx.ConnectTimeout,
@@ -805,55 +788,13 @@ def _provider_rejection(
     return _config_error(400, str(raised), (), request, request_provider)
 
 
-def _timeout_text(phase: str, request: Mapping[str, object]) -> str:
-    """`litellm.Timeout`'s text as Python's HTTP client raises it for the same timeout."""
-    seconds: Final = request.get("timeout")
-    logging_obj: Final = request.get("litellm_logging_obj")
-    start_time: Final = getattr(logging_obj, "start_time", None)
-    time_taken: Final = (
-        round(
-            (datetime.datetime.now() - start_time).total_seconds(),  # noqa: DTZ005  # the logger's start_time is naive local time
-            3,
-        )
-        if isinstance(start_time, datetime.datetime)
-        else None
-    )
-    return str(
-        litellm.Timeout(
-            message=f"{phase} timed out. Timeout passed={seconds}, time taken={time_taken} seconds",
-            model="default-model-name",
-            llm_provider="litellm-httpx-handler",
-        )
-    )
-
-
 def _body_cut(received: int, expected: int | None, reset: bool) -> httpx.TransportError:
-    if not http_transport.uses_aiohttp_transport():
-        if reset:
-            return httpx.ReadError("")
-        detail: Final = (
-            "incomplete chunked read" if expected is None else f"received {received} bytes, expected {expected}"
-        )
-        return httpx.RemoteProtocolError(f"peer closed connection without sending complete message body ({detail})")
-    payload: Final = (
-        TransferEncodingError("Not enough data to satisfy transfer length header.")
-        if expected is None
-        else ContentLengthError(
-            f"Not enough data to satisfy content length header (received {received} of {expected} bytes)."
-        )
-    )
-    completed: Final = f"Response payload is not completed: {payload!r}"
-    text: Final = (
-        f"{completed}. {ConnectionResetError(errno.ECONNRESET, os.strerror(errno.ECONNRESET))!r}"
-        if reset
-        else completed
-    )
-    payload_error: Final = ClientPayloadError(text)
-    payload_error.__cause__ = payload
-    read_error: Final = httpx.ReadError(text)
-    read_error.__cause__ = payload_error
-    read_error.__context__ = payload_error
-    return read_error
+    """The error the HTTP client Python would have used raises for a body the connection ended early."""
+    length: Final = "" if expected is None else f" (received {received} bytes, expected {expected})"
+    text: Final = f"peer closed connection without sending complete message body{length}"
+    if reset or http_transport.uses_aiohttp_transport():
+        return httpx.ReadError(text)
+    return httpx.RemoteProtocolError(text)
 
 
 def _credential_failure(error: Exception, kind: str) -> Exception | None:
@@ -944,64 +885,6 @@ def _bedrock_credential_failure(error: Exception, request_provider: str) -> Exce
     return _raised(ValueError(MANTLE_AUTH_FAILED) if isinstance(failure, CredentialRetrievalError) else failure)
 
 
-def _sent_base(
-    error: Exception, request: Mapping[str, object], request_provider: str, secrets_read: _SecretsRead
-) -> str | None:
-    """The base the call was sent to: azure_ai's falls back to the `AZURE_API_BASE` the host read
-    to send it and anthropic's to its default. Bedrock's is the origin Rust could not connect to,
-    which can differ from the caller's `api_base` (Mantle rebuilds a public host in its region)."""
-    origin: Final = optional_str(getattr(error, "messages_connect_origin", None))
-    if origin is not None and request_provider in ("bedrock", "bedrock_mantle"):
-        return origin
-    api_base: Final = request.get("api_base")
-    if isinstance(api_base, str) and (api_base or request_provider != "azure_ai"):
-        return api_base
-    if request_provider == "anthropic":
-        return anthropic_pass_through_api_base()
-    if request_provider == "azure_ai":
-        return dict(secrets_read).get("AZURE_API_BASE")
-    return None
-
-
-def _connect_failure(
-    error: Exception, request: Mapping[str, object], request_provider: str, secrets_read: _SecretsRead
-) -> str | None:
-    rust_error_text: Final = str(error)
-    base: Final = _sent_base(error, request, request_provider, secrets_read)
-    if base is None:
-        return None
-    refused: Final = "tcp connect error: Connection refused" in rust_error_text
-    dns_reason: Final = rust_error_text.rsplit(_DNS_FAILURE, 1)[1] if _DNS_FAILURE in rust_error_text else None
-    tls_eof: Final = rust_error_text.endswith("tls handshake eof")
-    if not http_transport.uses_aiohttp_transport():
-        if refused:
-            return "All connection attempts failed"
-        dns_errno: Final = None if dns_reason is None else _HTTPX_DNS_ERRNO.get(dns_reason)
-        if dns_errno is not None:
-            return f"[Errno {dns_errno}] {dns_reason}"
-        return "" if tls_eof else None
-    url: Final = httpx.URL(base)
-    port: Final = url.port or (443 if url.scheme == "https" else 80)
-    if refused:
-        try:
-            address: Final = ipaddress.ip_address(url.host)
-        except ValueError:
-            return None
-        peer: Final = (str(address), port) if address.version == 4 else (str(address), port, 0, 0)
-        return _aiohttp_connect_failure(url, port, request, f"Connect call failed {peer}")
-    if dns_reason is not None:
-        return _aiohttp_connect_failure(url, port, request, dns_reason)
-    if tls_eof:
-        return _aiohttp_connect_failure(url, port, request, None)
-    return None
-
-
-def _aiohttp_connect_failure(url: httpx.URL, port: int, request: Mapping[str, object], reason: str | None) -> str:
-    ssl_verify: Final = request.get("ssl_verify")
-    ssl_config: Final = get_ssl_configuration(ssl_verify if isinstance(ssl_verify, bool | str) else None)
-    return f"Cannot connect to host {url.host}:{port} ssl:{'default' if ssl_config is True else ssl_config} [{reason}]"
-
-
 @functools.cache
 def _google_login_failure_classes() -> Mapping[str, _ERROR_CLASS]:
     """The classes a Vertex AI login Rust could not complete may raise, by the name Rust gives."""
@@ -1033,44 +916,24 @@ def _google_login_failure(error: Exception) -> Exception | None:
     return None if login_failure is None else login_failure(message)
 
 
-def _transport_failure(
-    error: Exception, request: Mapping[str, object], request_provider: str, secrets_read: _SecretsRead
-) -> str | None:
-    """The text Python's HTTP client raises for a call that failed before any response arrived."""
+def _transport_failure(error: Exception, request_provider: str) -> str | None:
+    """The text of a call that failed before any response arrived, naming the host it could not reach."""
     body_cut: Final = getattr(error, "messages_body_cut", None)
     if body_cut is not None:
         return str(_body_cut(*_BODY_CUT.validate_python(body_cut)))
-    rust_error: Final = str(error)
-    if rust_error == _UNSENDABLE_HEADER and request_provider not in _MAIN_NATIVE_ERROR_PROVIDERS:
-        # httpx names the header value in its text, which may be a credential.
-        return _AIOHTTP_UNSENDABLE_HEADER if http_transport.uses_aiohttp_transport() else rust_error
-    if rust_error == _TOO_MANY_REDIRECTS:
-        return "Exceeded maximum allowed redirects."
-    if rust_error.startswith(_SEND_FAILED):
-        reset: Final = rust_error.endswith(f"Connection reset by peer (os error {errno.ECONNRESET})")
-        closed: Final = rust_error.endswith("connection closed before message completed") or (
-            request_provider == "vertex_ai" and rust_error.endswith(_TLS_CLOSED_WITHOUT_NOTIFY)
-        )
-        if http_transport.uses_aiohttp_transport():
-            if reset:
-                return str(ConnectionResetError(errno.ECONNRESET, os.strerror(errno.ECONNRESET)))
-            return "Server disconnected" if closed else rust_error
-        if reset:
-            return ""
-        return "Server disconnected without sending a response." if closed else rust_error
-    if not rust_error.startswith(_UNREACHABLE):
+    text: Final = str(error)
+    if text == _UNSENDABLE_HEADER and request_provider not in _MAIN_NATIVE_ERROR_PROVIDERS:
+        return text
+    if not text.startswith(_TRANSPORT_FAILURES):
         return None
-    connect: Final = _connect_failure(error, request, request_provider, secrets_read)
-    return rust_error if connect is None else connect
+    origin: Final = optional_str(getattr(error, "messages_connect_origin", None))
+    return text if origin is None else text.replace(_UNREACHABLE, f"{_UNREACHABLE} at {origin}", 1)
 
 
-def _upstream_failure(
-    error: Exception, request: Mapping[str, object]
-) -> tuple[int, str, Sequence[tuple[str, str]]] | None:
+def _upstream_failure(error: Exception) -> tuple[int, str, Sequence[tuple[str, str]]] | None:
     """The status, text and headers Python's HTTP client reports for the same failure."""
-    timeout_phase: Final = getattr(error, "messages_timeout", None)
-    if isinstance(timeout_phase, str):
-        return 408, _timeout_text(timeout_phase, request), ()
+    if getattr(error, "messages_timeout", None) is not None:
+        return 408, str(error), ()
     try:
         status, text = _UPSTREAM_ARGS.validate_python(error.args)
         headers: Final = _UPSTREAM_HEADERS.validate_python(getattr(error, "headers", None))
@@ -1090,12 +953,10 @@ def _upstream_failure(
     return status, text, tuple(rebuilt.headers.items())
 
 
-def _provider_error(
-    error: Exception, request: Mapping[str, object], request_provider: str, secrets_read: _SecretsRead
-) -> Exception | None:
+def _provider_error(error: Exception, request: Mapping[str, object], request_provider: str) -> Exception | None:
     """The provider exception Python's `_handle_error` builds for the same failure."""
-    transport: Final = _transport_failure(error, request, request_provider, secrets_read)
-    failure: Final = _upstream_failure(error, request) if transport is None else (500, transport, ())
+    transport: Final = _transport_failure(error, request_provider)
+    failure: Final = _upstream_failure(error) if transport is None else (500, transport, ())
     if failure is None:
         return None
     status, text, headers = failure
@@ -1266,10 +1127,8 @@ def map_failure(
     request: Mapping[str, object],
     request_provider: str,
     asynchronous: bool = False,
-    secrets_read: _SecretsRead | None = None,
 ) -> Exception:
-    """Raises what Python's Messages handler raises for the same failure. `secrets_read` are the
-    secrets the host read to send the call, such as azure_ai's `AZURE_API_BASE`."""
+    """Raises what Python's Messages handler raises for the same failure."""
     if request_provider == "bedrock" and getattr(error, "messages_stream_failure", False):
         stream_error: Final = _bedrock_stream_error(error, request)
         if stream_error is not None:
@@ -1277,11 +1136,7 @@ def map_failure(
     if getattr(error, "messages_timeout", None) == "Body":
         # Python reads a stream's body outside its HTTP client's error mapping, so the transport's
         # own timeout reaches the caller unmapped.
-        return _with_deployment_debug_info(
-            httpx.ReadTimeout(_BODY_READ_TIMEOUT if http_transport.uses_aiohttp_transport() else ""),
-            request,
-            request_provider,
-        )
+        return _with_deployment_debug_info(httpx.ReadTimeout(str(error)), request, request_provider)
     body_cut: Final = getattr(error, "messages_body_cut", None)
     if body_cut is not None and request.get("stream") is True:
         # Python reads a stream's body outside its HTTP client's error mapping, so a body the
@@ -1331,7 +1186,7 @@ def map_failure(
     if credential_failure is not None:
         log_resolved_call(request, request_provider, _provider_model(error, request, request_provider))
         return map_token_failure(credential_failure, request, request_provider, asynchronous)
-    provider_error: Final = _provider_error(error, request, request_provider, secrets_read or [])
+    provider_error: Final = _provider_error(error, request, request_provider)
     if provider_error is None:
         return failures.map_native_failure(
             error,

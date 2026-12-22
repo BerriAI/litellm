@@ -605,24 +605,11 @@ def _marked(phase: str | None = None, *args: object) -> ValueError:
     return error
 
 
-@pytest.mark.parametrize(
-    ("disabled", "text"), ((None, "Timeout on reading data from socket"), ("true", "")), ids=("aiohttp", "httpx")
-)
-def test_a_stalled_stream_body_reaches_the_caller_as_the_transport_timeout(
-    monkeypatch: pytest.MonkeyPatch, disabled: str | None, text: str
-) -> None:
-    import httpx
+def test_a_stalled_stream_body_reaches_the_caller_as_the_transport_timeout() -> None:
+    mapped: Final = messages_host.map_failure(_marked("Body", "timed out"), {"model": _ADAPTIVE_OPUS}, "anthropic")
 
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", False)
-    if disabled is None:
-        monkeypatch.delenv("DISABLE_AIOHTTP_TRANSPORT", raising=False)
-    else:
-        monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", disabled)
-
-    mapped: Final = messages_host.map_failure(_marked("Body"), {"model": _ADAPTIVE_OPUS}, "anthropic")
-
-    assert isinstance(mapped, httpx.ReadTimeout)
-    assert str(mapped) == text
+    assert type(mapped) is httpx.ReadTimeout
+    assert str(mapped) == "timed out"
 
 
 @pytest.mark.parametrize(
@@ -682,11 +669,14 @@ def test_an_anthropic_failure_before_the_send_stays_unraised_as_on_main(marker: 
     assert not StandardLoggingPayloadSetup.get_error_information(mapped).get("traceback")
 
 
-def test_a_native_read_timeout_maps_to_the_public_timeout_with_python_text() -> None:
-    mapped: Final = messages_host.map_failure(_marked("Read"), {"model": _ADAPTIVE_OPUS, "timeout": 1.0}, "anthropic")
+def test_a_native_read_timeout_maps_to_the_public_timeout() -> None:
+    mapped: Final = messages_host.map_failure(
+        _marked("Read", "upstream request timed out"), {"model": _ADAPTIVE_OPUS, "timeout": 1.0}, "anthropic"
+    )
 
     assert isinstance(mapped, litellm.Timeout)
-    assert "Read timed out. Timeout passed=1.0" in str(mapped)
+    assert mapped.status_code == 408
+    assert "upstream request timed out" in str(mapped)
 
 
 @pytest.mark.parametrize(("phase", "billed"), (("Read", True), ("Connection", False)))
@@ -778,47 +768,19 @@ def test_a_late_rejection_tells_the_logger_the_resolved_call_first() -> None:
 
 
 @pytest.mark.parametrize(
-    ("aiohttp", "cut", "error_class", "text"),
+    ("aiohttp", "cut", "error_class"),
     (
-        (
-            True,
-            (60, None, False),
-            "ReadError",
-            "Response payload is not completed: <TransferEncodingError: 400, "
-            "message='Not enough data to satisfy transfer length header.'>",
-        ),
-        (
-            True,
-            (19, 100, True),
-            "ReadError",
-            "Response payload is not completed: <ContentLengthError: 400, "
-            "message='Not enough data to satisfy content length header (received 19 of 100 bytes).'>. "
-            "ConnectionResetError(104, 'Connection reset by peer')",
-        ),
-        (
-            False,
-            (60, None, False),
-            "RemoteProtocolError",
-            "peer closed connection without sending complete message body (incomplete chunked read)",
-        ),
-        (
-            False,
-            (19, 100, False),
-            "RemoteProtocolError",
-            "peer closed connection without sending complete message body (received 19 bytes, expected 100)",
-        ),
-        (False, (19, 100, True), "ReadError", ""),
+        (True, (60, None, False), httpx.ReadError),
+        (True, (19, 100, True), httpx.ReadError),
+        (False, (60, None, False), httpx.RemoteProtocolError),
+        (False, (19, 100, False), httpx.RemoteProtocolError),
+        (False, (19, 100, True), httpx.ReadError),
     ),
 )
-def test_a_stream_body_cut_reaches_the_caller_as_the_transport_raised_it(
-    monkeypatch: pytest.MonkeyPatch,
-    aiohttp: bool,
-    cut: tuple[int, int | None, bool],
-    error_class: str,
-    text: str,
+def test_a_stream_body_cut_reaches_the_caller_as_the_class_the_transport_raises(
+    monkeypatch: pytest.MonkeyPatch, aiohttp: bool, cut: tuple[int, int | None, bool], error_class: type[Exception]
 ) -> None:
-    import httpx
-
+    from litellm.litellm_core_utils.error_normalization import PROVIDER_CONNECTION_ERROR, normalize_error
     from litellm.rust_bridge.host import http_transport
 
     monkeypatch.setattr(http_transport, "uses_aiohttp_transport", lambda: aiohttp)
@@ -827,43 +789,19 @@ def test_a_stream_body_cut_reaches_the_caller_as_the_transport_raised_it(
 
     mapped: Final = messages_host.map_failure(native, {"model": _ADAPTIVE_OPUS, "stream": True}, "anthropic")
 
-    assert type(mapped) is getattr(httpx, error_class)
-    assert str(mapped) == text
+    assert type(mapped) is error_class
+    assert normalize_error(mapped, "500", str(mapped)) == PROVIDER_CONNECTION_ERROR
 
 
-@pytest.mark.parametrize(
-    ("aiohttp", "cut", "text"),
-    (
-        (
-            True,
-            (19, 100, False),
-            "Response payload is not completed: <ContentLengthError: 400, "
-            "message='Not enough data to satisfy content length header (received 19 of 100 bytes).'>",
-        ),
-        (
-            False,
-            (19, 100, False),
-            "peer closed connection without sending complete message body (received 19 bytes, expected 100)",
-        ),
-    ),
-)
-def test_a_complete_body_cut_is_a_synthesized_server_error(
-    monkeypatch: pytest.MonkeyPatch,
-    aiohttp: bool,
-    cut: tuple[int, int | None, bool],
-    text: str,
-) -> None:
-    from litellm.rust_bridge.host import http_transport
-
-    monkeypatch.setattr(http_transport, "uses_aiohttp_transport", lambda: aiohttp)
+def test_a_complete_body_cut_is_a_synthesized_server_error() -> None:
     native: Final = RuntimeError("upstream network error")
-    native.messages_body_cut = cut  # pyright: ignore[reportAttributeAccessIssue]  # marker the native host sets
+    native.messages_body_cut = (19, 100, False)  # pyright: ignore[reportAttributeAccessIssue]  # marker the native host sets
 
     mapped: Final = messages_host.map_failure(native, {"model": _ADAPTIVE_OPUS}, "anthropic")
 
     assert type(mapped) is litellm.InternalServerError
     assert mapped.status_code == 500
-    assert text in str(mapped)
+    assert "received 19 bytes, expected 100" in str(mapped)
 
 
 def _deployment_logger() -> Logging:
@@ -923,75 +861,24 @@ _TRANSPORT: Final = "error sending request: client error"
 
 
 @pytest.mark.parametrize(
-    ("aiohttp", "native", "text"),
+    "native",
     (
-        (
-            True,
-            f"could not reach the provider: {_TRANSPORT} (Connect): tcp connect error: Connection refused (os error 111)",
-            "Cannot connect to host 127.0.0.1:9 ssl:<ssl> [Connect call failed ('127.0.0.1', 9)]",
-        ),
-        (
-            True,
-            f"could not reach the provider: {_TRANSPORT} (Connect): dns error: error resolving DNS: "
-            "failed to lookup address information: Name or service not known",
-            "Cannot connect to host 127.0.0.1:9 ssl:<ssl> [Name or service not known]",
-        ),
-        (
-            True,
-            f"could not reach the provider: {_TRANSPORT} (Connect): tls handshake eof",
-            "Cannot connect to host 127.0.0.1:9 ssl:<ssl> [None]",
-        ),
-        (
-            True,
-            f"upstream network error: {_TRANSPORT} (SendRequest): connection error: Connection reset by peer (os error 104)",
-            "[Errno 104] Connection reset by peer",
-        ),
-        (
-            True,
-            f"upstream network error: {_TRANSPORT} (SendRequest): connection closed before message completed",
-            "Server disconnected",
-        ),
-        (
-            False,
-            f"could not reach the provider: {_TRANSPORT} (Connect): tcp connect error: Connection refused (os error 111)",
-            "All connection attempts failed",
-        ),
-        (
-            False,
-            f"could not reach the provider: {_TRANSPORT} (Connect): dns error: error resolving DNS: "
-            "failed to lookup address information: Name or service not known",
-            "[Errno -2] Name or service not known",
-        ),
-        (False, f"could not reach the provider: {_TRANSPORT} (Connect): tls handshake eof", ""),
-        (
-            False,
-            f"upstream network error: {_TRANSPORT} (SendRequest): connection error: Connection reset by peer (os error 104)",
-            "",
-        ),
-        (
-            False,
-            f"upstream network error: {_TRANSPORT} (SendRequest): connection closed before message completed",
-            "Server disconnected without sending a response.",
-        ),
+        f"could not reach the provider: {_TRANSPORT} (Connect): tcp connect error: Connection refused (os error 111)",
+        f"could not reach the provider: {_TRANSPORT} (Connect): tls handshake eof",
+        f"upstream network error: {_TRANSPORT} (SendRequest): connection error: Connection reset by peer (os error 104)",
+        f"upstream network error: {_TRANSPORT} (SendRequest): connection closed before message completed",
+        "upstream network error: error following redirect: too many redirects",
     ),
+    ids=("refused", "tls-eof", "reset", "closed", "redirects"),
 )
-def test_a_failure_before_any_response_maps_like_the_python_transport_error(
-    monkeypatch: pytest.MonkeyPatch, aiohttp: bool, native: str, text: str
-) -> None:
-    from litellm.rust_bridge.host import http_transport
-
-    monkeypatch.setattr(http_transport, "uses_aiohttp_transport", lambda: aiohttp)
-    monkeypatch.setattr(messages_host, "get_ssl_configuration", lambda _ssl_verify: "<ssl>")
-
+def test_a_failure_before_any_response_is_a_server_error_with_rust_s_text(native: str) -> None:
     mapped: Final = messages_host.map_failure(
         RuntimeError(native), {"model": _ADAPTIVE_OPUS, "api_base": "http://127.0.0.1:9"}, "anthropic"
     )
 
     assert type(mapped) is litellm.InternalServerError
     assert mapped.status_code == 500
-    assert mapped.message == (
-        f"litellm.InternalServerError: AnthropicException - {text}. Handle with `litellm.InternalServerError`."
-    )
+    assert native in str(mapped)
     assert "This looks like a bug in LiteLLM" not in str(mapped)
 
 
@@ -1002,70 +889,22 @@ def _provider_and_model(error: Exception) -> tuple[object, object]:
     return getattr(error, "llm_provider", None), getattr(error, "model", None)
 
 
-def _ssl_configuration(_ssl_verify: object) -> str:
-    return "<ssl>"
-
-
 _REFUSED: Final = (
     f"could not reach the provider: {_TRANSPORT} (Connect): tcp connect error: Connection refused (os error 111)"
 )
 
 
-@pytest.mark.parametrize(
-    ("aiohttp", "text"),
-    (
-        pytest.param(
-            True, "Cannot connect to host 127.0.0.1:47 ssl:<ssl> [Connect call failed ('127.0.0.1', 47)]", id="aiohttp"
-        ),
-        pytest.param(False, "All connection attempts failed", id="httpx"),
-    ),
-)
-def test_an_azure_ai_connect_failure_names_the_environment_base_the_host_sent_to(
-    monkeypatch: pytest.MonkeyPatch, aiohttp: bool, text: str
-) -> None:
-    from litellm.rust_bridge.host import http_transport
-
-    monkeypatch.setattr(http_transport, "uses_aiohttp_transport", lambda: aiohttp)
-    monkeypatch.setattr(messages_host, "get_ssl_configuration", _ssl_configuration)
-
-    mapped: Final = messages_host.map_failure(
-        RuntimeError(_REFUSED),
-        {"model": _AZURE_CLAUDE},
-        "azure_ai",
-        secrets_read=[("AZURE_API_BASE", "http://127.0.0.1:47/anthropic")],
-    )
-
-    assert type(mapped) is litellm.InternalServerError
-    assert (mapped.status_code, *_provider_and_model(mapped)) == (500, "azure_ai", _AZURE_CLAUDE)
-    assert mapped.message.endswith(f"Azure_aiException - {text}")
-
-
 _UNSENDABLE_HEADER: Final = "invalid request: failed to parse header value"
 
 
-@pytest.mark.parametrize(
-    ("aiohttp", "text"),
-    (
-        pytest.param(
-            True, "Forbidden control character detected in headers. Potential header injection attack.", id="aiohttp"
-        ),
-        pytest.param(False, _UNSENDABLE_HEADER, id="httpx"),
-    ),
-)
-def test_an_unsendable_azure_ai_header_value_fails_as_the_python_transport_refuses_it(
-    monkeypatch: pytest.MonkeyPatch, aiohttp: bool, text: str
-) -> None:
-    from litellm.rust_bridge.host import http_transport
-
-    monkeypatch.setattr(http_transport, "uses_aiohttp_transport", lambda: aiohttp)
-
+def test_an_unsendable_azure_ai_header_value_is_a_server_error_that_does_not_quote_it() -> None:
     mapped: Final = messages_host.map_failure(
         ValueError(_UNSENDABLE_HEADER), {"model": _AZURE_CLAUDE, "api_base": "http://127.0.0.1:9/anthropic"}, "azure_ai"
     )
 
     assert type(mapped) is litellm.InternalServerError
     assert (mapped.status_code, *_provider_and_model(mapped)) == (500, "azure_ai", _AZURE_CLAUDE)
-    assert mapped.message.endswith(f"Azure_aiException - {text}")
+    assert mapped.message.endswith(f"Azure_aiException - {_UNSENDABLE_HEADER}")
 
 
 @pytest.mark.parametrize("aiohttp", (True, False), ids=("aiohttp", "httpx"))
@@ -2840,108 +2679,40 @@ def test_a_bedrock_upstream_status_maps_to_the_bedrock_exception_python_raises(
     assert mapped.model == _BEDROCK_INVOKE  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # the public error's model
 
 
-def _ssl_configuration(_ssl_verify: object) -> str:
-    return "<ssl>"
-
-
 @pytest.mark.parametrize(
-    ("aiohttp", "provider", "origin", "rust_error", "text"),
+    ("provider", "model", "origin", "raised", "status"),
     [
+        ("bedrock", _BEDROCK_INVOKE, "http://127.0.0.1:9", litellm.ServiceUnavailableError, 503),
         (
-            True,
-            "bedrock",
-            "http://127.0.0.1:9",
-            f"could not reach the provider: {_TRANSPORT} (Connect): tcp connect error: Connection refused (os error 111)",
-            "Cannot connect to host 127.0.0.1:9 ssl:<ssl> [Connect call failed ('127.0.0.1', 9)]",
-        ),
-        (
-            True,
             "bedrock_mantle",
+            _BEDROCK_MANTLE,
             "https://bedrock-mantle.us-east-1.api.aws:443",
-            f"could not reach the provider: {_TRANSPORT} (Connect): dns error: error resolving DNS: "
-            "failed to lookup address information: Name or service not known",
-            "Cannot connect to host bedrock-mantle.us-east-1.api.aws:443 ssl:<ssl> [Name or service not known]",
+            litellm.ServiceUnavailableError,
+            503,
         ),
-        (
-            False,
-            "bedrock",
-            "http://127.0.0.1:9",
-            f"could not reach the provider: {_TRANSPORT} (Connect): tcp connect error: Connection refused (os error 111)",
-            "All connection attempts failed",
-        ),
+        ("azure_ai", _AZURE_CLAUDE, "http://127.0.0.1:47", litellm.InternalServerError, 500),
+        ("vertex_ai", "vertex_ai/claude-sonnet-4-5", "http://127.0.0.1:9", litellm.InternalServerError, 500),
     ],
-    ids=("aiohttp-refused", "aiohttp-mantle-dns", "httpx"),
+    ids=("bedrock", "bedrock_mantle", "azure_ai", "vertex_ai"),
 )
-def test_a_bedrock_connect_failure_names_the_origin_rust_could_not_reach(
-    monkeypatch: pytest.MonkeyPatch, aiohttp: bool, provider: str, origin: str, rust_error: str, text: str
+def test_a_connect_failure_names_the_origin_rust_could_not_reach(
+    provider: str, model: str, origin: str, raised: type[Exception], status: int
 ) -> None:
-    from litellm.rust_bridge.host import http_transport
-
-    monkeypatch.setattr(http_transport, "uses_aiohttp_transport", lambda: aiohttp)
-    monkeypatch.setattr(messages_host, "get_ssl_configuration", _ssl_configuration)
-    unreachable: Final = RuntimeError(rust_error)
+    unreachable: Final = RuntimeError(_REFUSED)
     unreachable.messages_connect_origin = origin  # pyright: ignore[reportAttributeAccessIssue]  # set by the Rust host
-    model: Final = _BEDROCK_INVOKE if provider == "bedrock" else _BEDROCK_MANTLE
 
     mapped: Final = messages_host.map_failure(unreachable, {"model": model, "messages": [], **_AWS}, provider)
 
-    assert type(mapped) is litellm.ServiceUnavailableError
-    assert mapped.status_code == 503
-    assert mapped.llm_provider == "bedrock"  # pyright: ignore[reportUnknownMemberType]  # the public error leaves llm_provider untyped
-    assert text in str(mapped)
+    assert type(mapped) is raised
+    assert getattr(mapped, "status_code", None) == status
+    assert f"could not reach the provider at {origin}: " in str(mapped)
 
 
-@pytest.mark.parametrize("aiohttp", (True, False), ids=("aiohttp", "httpx"))
-def test_a_connect_failure_with_no_known_base_keeps_rust_s_text(monkeypatch: pytest.MonkeyPatch, aiohttp: bool) -> None:
-    from litellm.rust_bridge.host import http_transport
-
-    monkeypatch.setattr(http_transport, "uses_aiohttp_transport", lambda: aiohttp)
-    rust_error: Final = (
-        f"could not reach the provider: {_TRANSPORT} (Connect): tcp connect error: Connection refused (os error 111)"
-    )
-
-    mapped: Final = messages_host.map_failure(RuntimeError(rust_error), {"model": "claude-sonnet-4-5"}, "vertex_ai")
+def test_a_connect_failure_with_no_known_origin_keeps_rust_s_text() -> None:
+    mapped: Final = messages_host.map_failure(RuntimeError(_REFUSED), {"model": "claude-sonnet-4-5"}, "vertex_ai")
 
     assert type(mapped) is litellm.InternalServerError
-    assert mapped.status_code == 500
-    assert mapped.llm_provider == "vertex_ai"  # pyright: ignore[reportUnknownMemberType]  # the public error leaves llm_provider untyped
-    assert mapped.message.endswith(f"Vertex_aiException InternalServerError - {rust_error}")
-
-
-@pytest.mark.parametrize(
-    ("provider", "api_base", "origin"),
-    [
-        (
-            "bedrock_mantle",
-            "http://bedrock-mantle.us-west-2.api.aws/v1",
-            "https://bedrock-mantle.us-east-1.api.aws:443",
-        ),
-        ("bedrock_mantle", "", "https://bedrock-mantle.us-east-1.api.aws:443"),
-        ("bedrock", "", "https://bedrock-runtime.us-east-1.amazonaws.com:443"),
-    ],
-    ids=("mantle-host-rebuilt-in-region", "mantle-blank-base", "invoke-blank-base"),
-)
-def test_a_bedrock_connect_failure_names_rusts_origin_over_the_callers_base(
-    monkeypatch: pytest.MonkeyPatch, provider: str, api_base: str, origin: str
-) -> None:
-    from litellm.rust_bridge.host import http_transport
-
-    monkeypatch.setattr(http_transport, "uses_aiohttp_transport", lambda: True)
-    monkeypatch.setattr(messages_host, "get_ssl_configuration", _ssl_configuration)
-    unreachable: Final = RuntimeError(
-        f"could not reach the provider: {_TRANSPORT} (Connect): dns error: error resolving DNS: "
-        "failed to lookup address information: Name or service not known"
-    )
-    unreachable.messages_connect_origin = origin  # pyright: ignore[reportAttributeAccessIssue]  # set by the Rust host
-    model: Final = _BEDROCK_INVOKE if provider == "bedrock" else _BEDROCK_MANTLE
-
-    mapped: Final = messages_host.map_failure(
-        unreachable, {"model": model, "messages": [], "api_base": api_base, **_AWS}, provider
-    )
-
-    host: Final = origin.removeprefix("https://")
-    assert type(mapped) is litellm.ServiceUnavailableError
-    assert f"Cannot connect to host {host} ssl:<ssl> [Name or service not known]" in str(mapped)
+    assert mapped.message.endswith(f"Vertex_aiException InternalServerError - {_REFUSED}")
 
 
 @pytest.fixture
@@ -3089,61 +2860,6 @@ def test_a_credential_failure_text_without_the_marker_keeps_the_native_mapping()
 
 
 _VERTEX_CLAUDE: Final = "vertex_ai/claude-sonnet-4-5"
-
-
-def test_a_vertex_connect_failure_without_an_api_base_keeps_rust_s_text(monkeypatch: pytest.MonkeyPatch) -> None:
-    from litellm.rust_bridge.host import http_transport
-
-    monkeypatch.setattr(http_transport, "uses_aiohttp_transport", lambda: True)
-    native: Final = (
-        f"could not reach the provider: {_TRANSPORT} (Connect): dns error: "
-        "error resolving DNS: failed to lookup address information: Name or service not known"
-    )
-
-    mapped: Final = messages_host.map_failure(
-        RuntimeError(native),
-        {"model": _VERTEX_CLAUDE, "messages": [], "custom_llm_provider": "vertex_ai", "vertex_location": "elsewhere"},
-        "vertex_ai",
-    )
-
-    assert type(mapped) is litellm.InternalServerError
-    assert mapped.llm_provider == "vertex_ai"  # pyright: ignore[reportUnknownMemberType]  # the public error leaves llm_provider untyped
-    assert str(mapped).endswith(native)
-
-
-_TLS_CLOSED: Final = (
-    f"upstream network error: {_TRANSPORT} (SendRequest): connection error: peer closed connection without "
-    "sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof"
-)
-
-
-@pytest.mark.parametrize(
-    ("aiohttp", "provider", "model", "text"),
-    [
-        (True, "vertex_ai", _VERTEX_CLAUDE, "Server disconnected"),
-        (False, "vertex_ai", _VERTEX_CLAUDE, "Server disconnected without sending a response."),
-        (True, "anthropic", _ADAPTIVE_OPUS, "peer closed connection without sending TLS close_notify"),
-    ],
-    ids=("vertex_aiohttp", "vertex_httpx", "anthropic_keeps_main_s_text"),
-)
-def test_a_tls_close_before_headers_reads_as_a_disconnect_on_vertex_ai_only(
-    monkeypatch: pytest.MonkeyPatch, aiohttp: bool, provider: str, model: str, text: str
-) -> None:
-    from litellm.litellm_core_utils.error_normalization import normalize_error
-    from litellm.rust_bridge.host import http_transport
-
-    monkeypatch.setattr(http_transport, "uses_aiohttp_transport", lambda: aiohttp)
-
-    mapped: Final = messages_host.map_failure(
-        RuntimeError(_TLS_CLOSED),
-        {"model": model, "messages": [], "custom_llm_provider": provider, "vertex_project": "p"},
-        provider,
-    )
-
-    assert type(mapped) is litellm.InternalServerError
-    assert text in str(mapped)
-    expected: Final = "500_PROVIDER_CONNECTION_ERROR" if provider == "anthropic" else "500_PROVIDER_INTERNAL_ERROR"
-    assert normalize_error(mapped, "500", str(mapped)) == expected
 
 
 def _google_login_failure(name: str, message: str) -> RuntimeError:
