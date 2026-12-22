@@ -30,6 +30,15 @@ DEFAULT_MAX_SIZE_IN_MEMORY: Final = 200
 _UNTYPED_VALUE: Final = TypeAdapter(object)
 
 
+def _serialize(value: object) -> str:
+    try:
+        if isinstance(value, BaseModel):
+            return value.model_dump_json(warnings=False)
+        return json.dumps(value, default=str)
+    except (TypeError, ValueError):
+        return repr(value)
+
+
 class InMemoryCache(BaseCache):
     def __init__(
         self,
@@ -73,22 +82,13 @@ class InMemoryCache(BaseCache):
             if isinstance(value, bytes):
                 return sys.getsizeof(value) / 1024 <= self.max_size_per_item
 
-            # Handle special types without full conversion when possible
-            if hasattr(value, "__sizeof__"):  # Use __sizeof__ if available
-                size: Final = value.__sizeof__() / 1024
-                return size <= self.max_size_per_item
+            if isinstance(value, str):
+                return sys.getsizeof(value) / 1024 <= self.max_size_per_item
 
-            # Fallback for complex types
-            if isinstance(value, BaseModel) and hasattr(value, "model_dump"):  # Pydantic v2
-                value = value.model_dump()
-            elif hasattr(value, "isoformat"):  # datetime objects
+            if hasattr(value, "isoformat"):  # datetime objects
                 return True  # datetime strings are always small
 
-            # Only convert to JSON if absolutely necessary
-            if not isinstance(value, (str, bytes)):
-                value = json.dumps(value, default=str)
-
-            return sys.getsizeof(value) / 1024 <= self.max_size_per_item
+            return sys.getsizeof(_serialize(value)) / 1024 <= self.max_size_per_item
 
         except Exception:
             return False

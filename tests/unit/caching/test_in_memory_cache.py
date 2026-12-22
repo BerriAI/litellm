@@ -117,6 +117,26 @@ def test_in_memory_cache_max_size_per_item():
     assert result is False
 
 
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        lambda payload: {"timestamp": 0.0, "response": payload},
+        lambda payload: [payload],
+        lambda payload: {("key", "key-hash"): (payload,)},
+    ],
+    ids=["dict", "list", "non_json_keys"],
+)
+def test_in_memory_cache_max_size_per_item_counts_container_contents(wrap):
+    in_memory_cache = InMemoryCache(max_size_per_item=1)
+    oversized, small = wrap("a" * 5000), wrap("ok")
+
+    in_memory_cache.set_cache(key="oversized", value=oversized)
+    in_memory_cache.set_cache(key="small", value=small)
+
+    assert in_memory_cache.get_cache(key="oversized") is None
+    assert in_memory_cache.get_cache(key="small") == small
+
+
 def test_in_memory_cache_ttl():
     """
     Check that
