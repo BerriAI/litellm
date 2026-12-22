@@ -264,13 +264,31 @@ def test_deepinfra_reasoning_models_support_and_forward_reasoning_effort(
     assert mapped == {"reasoning_effort": "low"}
 
 
-def test_deepinfra_forwards_seed_logprobs_and_user_instead_of_rejecting_or_dropping_them() -> None:
+def test_deepinfra_forwards_seed_and_logprobs_instead_of_rejecting_them() -> None:
     optional_params: Final = litellm.get_optional_params(
         model="meta-llama/Llama-3.3-70B-Instruct",
         custom_llm_provider="deepinfra",
         seed=7,
         logprobs=True,
-        user="user-1",
     )
 
-    assert optional_params == {"seed": 7, "logprobs": True, "user": "user-1", "stream": False, "extra_body": {}}
+    assert optional_params == {"seed": 7, "logprobs": True, "stream": False, "extra_body": {}}
+
+
+def test_deepinfra_keeps_dropping_logprobs_for_a_model_the_cost_map_marks_as_not_serving_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model: Final = "example-org/model-without-logprobs"
+    monkeypatch.setitem(litellm.model_cost, f"deepinfra/{model}", {"supports_logprobs": False})
+
+    dropped: Final = litellm.get_optional_params(
+        model=model,
+        custom_llm_provider="deepinfra",
+        seed=7,
+        logprobs=True,
+        drop_params=True,
+    )
+
+    assert dropped == {"seed": 7, "stream": False, "extra_body": {}}
+    with pytest.raises(litellm.UnsupportedParamsError, match="logprobs"):
+        litellm.get_optional_params(model=model, custom_llm_provider="deepinfra", seed=7, logprobs=True)

@@ -4,9 +4,16 @@ from typing import Final, Literal, cast, overload
 
 import litellm
 from litellm.constants import MIN_NON_ZERO_TEMPERATURE
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
+
+
+def _serves_logprobs(model: str) -> bool:
+    catalog: Final = cast(Mapping[str, object], litellm.model_cost)  # cast-ok: validating the map per call is slow
+    row: Final = as_str_mapping(catalog.get(f"deepinfra/{model.removeprefix('deepinfra/')}"))
+    return row is None or row.get("supports_logprobs") is not False
 
 
 class DeepInfraConfig(OpenAIGPTConfig):
@@ -66,7 +73,6 @@ class DeepInfraConfig(OpenAIGPTConfig):
             "function_call",
             "functions",
             "logit_bias",
-            "logprobs",
             "max_tokens",
             "max_completion_tokens",
             "n",
@@ -78,7 +84,7 @@ class DeepInfraConfig(OpenAIGPTConfig):
             "response_format",
             "tools",
             "tool_choice",
-            "user",
+            *(("logprobs",) if _serves_logprobs(model) else ()),
         ]
 
         if litellm.supports_reasoning(
