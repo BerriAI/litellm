@@ -602,6 +602,36 @@ def test_a_key_whose_only_toolset_is_dead_reaches_no_team_server_on_any_entry_po
         assert not any(name.startswith(alias) for name in listed.tools), listed.raw
 
 
+def _empty_toolset(gateway: Gateway, toolset_id: str) -> None:
+    response: Final = gateway.request("PUT", "/v1/mcp/toolset", {"toolset_id": toolset_id, "tools": []})
+    assert response.status_code == 200, response.text
+
+
+def test_a_key_whose_toolset_is_emptied_gets_nothing_on_the_toolset_route(gateway: Gateway) -> None:
+    with mcp_peer() as peer, gateway.scenario() as scenario:
+        aliases: Final = tuple("lit12218r" + uuid.uuid4().hex[:6] for _ in range(2))
+        server_ids: Final = tuple(register_mcp(scenario, peer, alias) for alias in aliases)
+        team_id: Final = scenario.team(object_permission={"mcp_servers": list(server_ids)})
+        toolset_id, name = _toolset(scenario, server_ids[0], "add")
+        key: Final = _bearer(scenario.key(team_id=team_id, object_permission={"mcp_toolsets": [toolset_id]}))
+        narrowed: Final = _route_tools(gateway, key, name)
+        assert narrowed.ok and narrowed.tools == (f"{aliases[0]}-add",), narrowed.raw
+
+        _empty_toolset(gateway, toolset_id)
+
+        refused: Final = eventually(
+            lambda: _route_tools(gateway, key, name), lambda listed: listed.status == 403, seconds=70
+        )
+        assert refused.tools == (), refused.raw
+        rest: Final = _rest_list(gateway, key, {"toolset_name": name})
+        assert rest.status_code == 200 and rest.json()["tools"] == [], rest.text
+        peer.drain()
+        for alias in aliases:
+            called: Final = _route_call(gateway, key, name, f"{alias}-multiply")
+            assert not called.ok and called.text != "20", (alias, called.raw)
+        assert tool_calls(peer.drain()) == ()
+
+
 def test_a_personal_key_whose_only_toolset_is_dead_inherits_no_team_server(gateway: Gateway, tmp_path: Path) -> None:
     config: Final = _config_with(tmp_path, "litellm_settings", {"personal_key_model_access_from_teams": True})
     with (
