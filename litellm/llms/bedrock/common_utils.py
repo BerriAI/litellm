@@ -2729,6 +2729,17 @@ def _bedrock_cost_map_flag(
     return next((value for value in values if isinstance(value, bool)), None)
 
 
+def bedrock_converse_rejects_streamed_tools(
+    model: str, model_cost_entry: Callable[[str], Mapping[str, object] | None] = _model_cost_entry
+) -> bool:
+    """Whether the model's cost map row sets ``bedrock_supports_tool_call_streaming: false``.
+
+    ConverseStream answers these models with ``This model doesn't support tool use in streaming mode`` when the
+    request carries ``toolConfig``, while Converse accepts the same request.
+    """
+    return _bedrock_cost_map_flag(model, "bedrock_supports_tool_call_streaming", model_cost_entry) is False
+
+
 def bedrock_refuses_logit_bias(
     model: str, model_cost_entry: Callable[[str], Mapping[str, object] | None] = _model_cost_entry
 ) -> bool:

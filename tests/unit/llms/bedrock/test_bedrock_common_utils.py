@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue
 
 
 from litellm.llms.bedrock.common_utils import (
+    bedrock_converse_rejects_streamed_tools,
     bedrock_converse_resolves_tool_schema_defs,
     AmazonBedrockGlobalConfig,
     BedrockModelInfo,
@@ -2882,3 +2883,23 @@ def test_logit_bias_refusal_follows_the_cost_map_flag_not_the_model_name(
     model: str, model_cost: dict[str, dict[str, object]], expected: bool
 ) -> None:
     assert bedrock_refuses_logit_bias(model, model_cost.get) is expected
+
+
+_NO_TOOL_STREAMING: Final = {"bedrock_supports_tool_call_streaming": False}
+
+
+@pytest.mark.parametrize(
+    ("model", "model_cost", "expected"),
+    [
+        ("acme.unlisted-v1:0", {"acme.unlisted-v1:0": _NO_TOOL_STREAMING}, True),
+        ("us.acme.unlisted-v1:0", {"acme.unlisted-v1:0": _NO_TOOL_STREAMING}, True),
+        ("acme.unlisted-v1:0", {"bedrock/acme.unlisted-v1:0": _NO_TOOL_STREAMING}, True),
+        ("acme.unlisted-v1:0", {"acme.unlisted-v1:0": {"bedrock_supports_tool_call_streaming": True}}, False),
+        ("acme.unlisted-v1:0", {"acme.unlisted-v1:0": {"supports_function_calling": True}}, False),
+        ("acme.unlisted-v1:0", {}, False),
+    ],
+)
+def test_streamed_tool_rejection_follows_the_cost_map_flag_not_the_model_name(
+    model: str, model_cost: dict[str, dict[str, object]], expected: bool
+) -> None:
+    assert bedrock_converse_rejects_streamed_tools(model, model_cost.get) is expected

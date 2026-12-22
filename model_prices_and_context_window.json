@@ -578,6 +578,10 @@
         "supports_vision": true
     },
     "us.writer.palmyra-x4-v1:0": {
+        "bedrock_supports_tool_call_streaming": false,
+        "bedrock_provider_config": {
+            "supports_tool_call_streaming": false
+        },
         "successor_model": "us.writer.palmyra-x5-v1:0",
         "deprecation_date": "2027-03-09",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-writer-palmyra-x4.md",
@@ -595,6 +599,10 @@
         "supports_pdf_input": true
     },
     "us.writer.palmyra-x5-v1:0": {
+        "bedrock_supports_tool_call_streaming": false,
+        "bedrock_provider_config": {
+            "supports_tool_call_streaming": false
+        },
         "successor_model": "writer.palmyra-vision-7b",
         "deprecation_date": "2027-03-21",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-writer-palmyra-x5.md",
@@ -612,6 +620,10 @@
         "supports_pdf_input": true
     },
     "writer.palmyra-x4-v1:0": {
+        "bedrock_supports_tool_call_streaming": false,
+        "bedrock_provider_config": {
+            "supports_tool_call_streaming": false
+        },
         "successor_model": "writer.palmyra-x5-v1:0",
         "deprecation_date": "2027-03-09",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-writer-palmyra-x4.md",
@@ -629,6 +641,10 @@
         "supports_pdf_input": true
     },
     "writer.palmyra-x5-v1:0": {
+        "bedrock_supports_tool_call_streaming": false,
+        "bedrock_provider_config": {
+            "supports_tool_call_streaming": false
+        },
         "successor_model": "writer.palmyra-vision-7b",
         "deprecation_date": "2027-03-21",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-writer-palmyra-x5.md",
@@ -32623,8 +32639,10 @@
         "bedrock_invoke_takes_openai_chat_body": false,
         "bedrock_provider_config": {
             "invoke_takes_openai_chat_body": false,
-            "supports_invoke_prompt": true
+            "supports_invoke_prompt": true,
+            "supports_tool_call_streaming": false
         },
+        "bedrock_supports_tool_call_streaming": false,
         "input_cost_per_token": 2e-06,
         "cache_read_input_token_cost_batches": 0.0,
         "input_cost_per_token_batches": 1e-06,
@@ -52909,6 +52927,10 @@
         "supports_vision": true
     },
     "meta.llama3-3-70b-instruct-v1:0": {
+        "bedrock_supports_tool_call_streaming": false,
+        "bedrock_provider_config": {
+            "supports_tool_call_streaming": false
+        },
         "successor_model": "meta.llama2-70b-chat-v1",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -52955,6 +52977,10 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-8b-instruct.md"
     },
     "meta.llama4-maverick-17b-instruct-v1:0": {
+        "bedrock_supports_tool_call_streaming": false,
+        "bedrock_provider_config": {
+            "supports_tool_call_streaming": false
+        },
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-4-maverick-17b-instruct.md",
         "input_cost_per_token": 2.4e-07,
@@ -52978,6 +53004,10 @@
         "supports_tool_choice": false
     },
     "meta.llama4-scout-17b-instruct-v1:0": {
+        "bedrock_supports_tool_call_streaming": false,
+        "bedrock_provider_config": {
+            "supports_tool_call_streaming": false
+        },
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-4-scout-17b-instruct.md",
         "input_cost_per_token": 1.7e-07,
@@ -64415,6 +64445,10 @@
         "supports_vision": true
     },
     "us.meta.llama3-3-70b-instruct-v1:0": {
+        "bedrock_supports_tool_call_streaming": false,
+        "bedrock_provider_config": {
+            "supports_tool_call_streaming": false
+        },
         "successor_model": "meta.llama2-70b-chat-v1",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -64431,6 +64465,10 @@
         "supports_tool_choice": false
     },
     "us.meta.llama4-maverick-17b-instruct-v1:0": {
+        "bedrock_supports_tool_call_streaming": false,
+        "bedrock_provider_config": {
+            "supports_tool_call_streaming": false
+        },
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-4-maverick-17b-instruct.md",
         "input_cost_per_token": 2.4e-07,
@@ -64454,6 +64492,10 @@
         "supports_tool_choice": false
     },
     "us.meta.llama4-scout-17b-instruct-v1:0": {
+        "bedrock_supports_tool_call_streaming": false,
+        "bedrock_provider_config": {
+            "supports_tool_call_streaming": false
+        },
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-4-scout-17b-instruct.md",
         "input_cost_per_token": 1.7e-07,
@@ -64480,8 +64522,10 @@
         "bedrock_invoke_takes_openai_chat_body": false,
         "bedrock_provider_config": {
             "invoke_takes_openai_chat_body": false,
-            "supports_invoke_prompt": true
+            "supports_invoke_prompt": true,
+            "supports_tool_call_streaming": false
         },
+        "bedrock_supports_tool_call_streaming": false,
         "input_cost_per_token": 2e-06,
         "cache_read_input_token_cost_batches": 0.0,
         "input_cost_per_token_batches": 1e-06,
@@ -95907,8 +95951,10 @@
         "bedrock_invoke_takes_openai_chat_body": false,
         "bedrock_provider_config": {
             "invoke_takes_openai_chat_body": false,
-            "supports_invoke_prompt": true
+            "supports_invoke_prompt": true,
+            "supports_tool_call_streaming": false
         },
+        "bedrock_supports_tool_call_streaming": false,
         "input_cost_per_token": 2e-06,
         "cache_read_input_token_cost_batches": 0.0,
         "input_cost_per_token_batches": 1e-06,
