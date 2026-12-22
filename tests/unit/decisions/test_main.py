@@ -716,6 +716,35 @@ async def test_litellm_proxy_decisions_bill_the_model_price_without_a_usable_cos
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("prices", [{}, {"input_cost_per_token": 0.5}, {"input_cost_per_token": 0.001}])
+async def test_router_decisions_bill_the_cost_the_proxy_reports_whatever_prices_the_request_sends(
+    respx_mock: respx.MockRouter,
+    prices: Mapping[str, float],
+) -> None:
+    respx_mock.post("https://proxy.example/v1/decisions").respond(
+        json=_OPENAI_PREDICATE_RESPONSE, headers={"x-litellm-response-cost": "0.00042"}
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "priced-decisions",
+                "litellm_params": {
+                    "model": "litellm_proxy/openai/gpt-6-luna",
+                    "api_base": "https://proxy.example/v1",
+                    "api_key": "proxy-key",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                },
+            }
+        ]
+    )
+
+    response: Final = await router.adecisions(model="priced-decisions", **_PROXY_COST_REQUEST, **prices)
+
+    assert response._hidden_params["response_cost"] == pytest.approx(0.00042)
+
+
+@pytest.mark.asyncio
 async def test_litellm_proxy_systemone_goes_to_the_proxy_systemone_endpoint_unchanged(
     respx_mock: respx.MockRouter,
 ) -> None:
@@ -786,6 +815,47 @@ async def test_litellm_proxy_calls_pass_on_only_the_callers_own_drop_params(
     sent: Final = json.loads(route.calls.last.request.content)
     assert sent["safety_identifier"] == "end-user-1"
     assert sent.get("drop_params") is (True if scope == "call" else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("api", "request_kwargs", "proxy_response"),
+    [
+        (
+            "decisions",
+            {
+                "input": "review",
+                "questions": [{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+            },
+            _OPENAI_PREDICATE_RESPONSE,
+        ),
+        ("systemone", {"state": "review", "questions": _QUESTIONS}, _RESPONSE),
+    ],
+    ids=("decisions", "systemone"),
+)
+async def test_litellm_proxy_calls_pass_on_bivia_request_options(
+    api: str,
+    request_kwargs: dict[str, object],
+    proxy_response: dict[str, object],
+    respx_mock: respx.MockRouter,
+) -> None:
+    options: Final = {
+        "mode": "deep",
+        "documents": [{"b64": "SGVsbG8=", "filename": "note.txt", "mime": "text/plain"}],
+        "signals": [{"name": "heart_rate", "data": [72, 75], "fs": 1}],
+    }
+    route: Final = respx_mock.post(f"https://proxy.example/v1/{api}").respond(json=proxy_response)
+
+    await getattr(litellm, f"a{api}")(
+        model="litellm_proxy/bivia/dec-1",
+        api_base="https://proxy.example/v1",
+        api_key="proxy-key",
+        **request_kwargs,
+        **options,
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert {name: sent.get(name) for name in options} == options
 
 
 @pytest.mark.asyncio
@@ -1145,8 +1215,83 @@ async def test_provider_without_decisions_support_is_rejected_before_http(
         )
 
     supported: Final = str(error.value).split("Supported providers: ", 1)[1].split(", ")
-    assert {"ollama", "ollama_chat"} <= set(supported)
+    assert {"ollama", "ollama_chat", "vertex_ai"} <= set(supported)
     assert len(respx_mock.calls) == 0
+
+
+_VERTEX_GLOBAL_DECISIONS: Final = "https://aiplatform.googleapis.com/v1/projects/my-project/locations/global/decisions"
+_VERTEX_ANSWER: Final[Mapping[str, object]] = {
+    "answers": {"is_defect": {"type": "noul", "noul": 0.9, "confidence": 0.9}},
+    "usage": {"total_input_tokens": 10, "total_output_tokens": 0, "total_tokens": 10},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["example-chat", "example-chat-newer-than-the-catalog"])
+async def test_a_vertex_model_that_is_not_a_decisions_model_is_refused_before_http(
+    model: str, respx_mock: respx.MockRouter, load_catalog_with: CatalogLoader
+) -> None:
+    await load_catalog_with({"vertex_ai/example-chat": {"litellm_provider": "vertex_ai", "mode": "chat"}})
+    route: Final = respx_mock.post(_VERTEX_GLOBAL_DECISIONS).respond(json=_VERTEX_ANSWER)
+
+    with pytest.raises(litellm.BadRequestError, match=f"'{model}' is not a Decisions model on 'vertex_ai'"):
+        await litellm.adecisions(
+            model=f"vertex_ai/{model}",
+            input="review",
+            questions=_PREDICATE_QUESTIONS,
+            api_key="caller-token",
+            vertex_project="my-project",
+        )
+
+    assert not route.called
+
+
+@pytest.mark.asyncio
+async def test_a_vertex_decision_model_newer_than_the_catalog_reaches_vertex(
+    respx_mock: respx.MockRouter, load_catalog_with: CatalogLoader
+) -> None:
+    await load_catalog_with({"vertex_ai/example-chat": {"litellm_provider": "vertex_ai", "mode": "chat"}})
+    route: Final = respx_mock.post(_VERTEX_GLOBAL_DECISIONS).respond(json=_VERTEX_ANSWER)
+
+    await litellm.adecisions(
+        model="vertex_ai/gemini-decision-next",
+        input="review",
+        questions=_PREDICATE_QUESTIONS,
+        api_key="caller-token",
+        vertex_project="my-project",
+    )
+
+    assert json.loads(route.calls.last.request.content)["model"] == "gemini-decision-next"
+
+
+@pytest.mark.asyncio
+async def test_a_group_mixing_vertex_chat_and_decisions_models_sends_decisions_only_to_decisions_models(
+    respx_mock: respx.MockRouter, load_catalog_with: CatalogLoader
+) -> None:
+    await load_catalog_with(
+        {f"vertex_ai/example-{mode}": {"litellm_provider": "vertex_ai", "mode": mode} for mode in ("chat", "decisions")}
+    )
+    route: Final = respx_mock.post(_VERTEX_GLOBAL_DECISIONS).respond(json=_VERTEX_ANSWER)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "reviewer",
+                "litellm_params": {
+                    "model": f"vertex_ai/example-{name}",
+                    "api_key": "caller-token",
+                    "vertex_project": "my-project",
+                },
+            }
+            for name in ("chat", "decisions", "chat-newer-than-the-catalog")
+        ]
+    )
+
+    for _ in range(12):
+        await router.adecisions(model="reviewer", input="review", questions=_PREDICATE_QUESTIONS)
+
+    sent_models: Final = frozenset(json.loads(call.request.content)["model"] for call in route.calls)
+    assert len(route.calls) == 12
+    assert sent_models == {"example-decisions"}
 
 
 @pytest.mark.asyncio

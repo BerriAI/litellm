@@ -20455,3 +20455,41 @@ async def test_an_alias_to_a_latest_name_a_team_model_is_named_after_is_served_b
     assert await _authorized_then_served(
         monkeypatch, key, "my-chain", _VERSIONED_CONFIG_MODELS, team_models=(team_model,)
     ) == ("my-chain", served, [served])
+
+
+async def _block_before_any_frame() -> AsyncGenerator[object, None]:
+    raise ModifyResponseException(
+        message="blocked by policy", model="test-model", request_data={"stream": True}, guardrail_name="g"
+    )
+    yield
+
+
+@pytest.mark.asyncio
+async def test_a_passthrough_block_raised_before_a_messages_stream_sends_a_frame_streams_the_replacement_text():
+    ProxyLogging._callback_capabilities_cache.clear()
+
+    frames: Final = [
+        frame
+        async for frame in ProxyBaseLLMRequestProcessing.async_sse_data_generator(
+            _block_before_any_frame(),
+            ProxyUserAPIKeyAuth(),
+            {"model": "test-model"},
+            ProxyLogging(user_api_key_cache=MagicMock()),
+        )
+    ]
+
+    events: Final = [
+        json.loads(line.removeprefix("data: ")) for line in "".join(frames).splitlines() if line.startswith("data: {")
+    ]
+
+    assert [event["type"] for event in events] == [
+        "message_start",
+        "content_block_start",
+        "content_block_delta",
+        "content_block_stop",
+        "message_delta",
+        "message_stop",
+    ]
+    assert [event["delta"]["text"] for event in events if event["type"] == "content_block_delta"] == [
+        "blocked by policy"
+    ]

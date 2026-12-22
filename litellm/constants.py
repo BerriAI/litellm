@@ -2623,7 +2623,8 @@ GCP_BILLING_DEFAULT_SERVICES: Final[tuple[str, ...]] = ("Vertex AI",)
 GCP_BILLING_QUERY_TIMEOUT_MS: Final[int] = 25_000
 AWS_COST_EXPLORER_DEFAULT_ENDPOINT: Final[str] = "https://ce.us-east-1.amazonaws.com"
 AWS_COST_EXPLORER_SIGNING_REGION: Final[str] = "us-east-1"
-BEDROCK_COST_EXPLORER_DEFAULT_SERVICES: Final[tuple[str, ...]] = ("Amazon Bedrock",)
+BEDROCK_COST_EXPLORER_SERVICE_NAMES: Final[frozenset[str]] = frozenset({"Amazon Bedrock", "Amazon Bedrock Service"})
+BEDROCK_COST_EXPLORER_SERVICE_SUFFIX: Final[str] = "(Amazon Bedrock Edition)"
 # Buckets per page the OpenAI costs endpoint allows (1 to 180, default 7), 2026-09-24
 OPENAI_ORGANIZATION_COSTS_PAGE_LIMIT: Final[int] = 180
 ANTHROPIC_ADMIN_API_DEFAULT_BASE: Final[str] = "https://api.anthropic.com/v1"

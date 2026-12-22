@@ -1141,7 +1141,9 @@ async def user_info(
         from litellm.proxy.admin_mcp import get_admin_mcp_permissions
 
         mcp_permissions: Final = (
-            get_admin_mcp_permissions(user_api_key_dict, request, mcp_tool, mcp_path) if admin_mcp is True else None
+            await get_admin_mcp_permissions(user_api_key_dict, request, mcp_tool, mcp_path)
+            if admin_mcp is True
+            else None
         )
 
         if prisma_client is None:

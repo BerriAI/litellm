@@ -215,15 +215,20 @@ class TestNoneLevelPolarity:
     def test_claude_on_google_cloud_advertises_the_reasoning_efforts_first_party_claude_does(
         self, local_model_cost_map: None
     ):
+        from litellm.litellm_core_utils.model_latest_aliases import get_model_latest_aliases
         from litellm.utils import get_model_info_helper
 
+        first_party_aliases: Final = get_model_latest_aliases()["anthropic"]
         route_models: Final = tuple(
             key.split("/", 1)[1]
             for key, row in litellm.model_cost.items()
             if row.get("litellm_provider") == "anthropic_google_cloud"
         )
         shared_models: Final = tuple(
-            model for model in route_models if litellm.model_cost.get(model, {}).get("litellm_provider") == "anthropic"
+            model
+            for model in route_models
+            if litellm.model_cost.get(model, {}).get("litellm_provider") == "anthropic"
+            and model not in first_party_aliases
         )
 
         def efforts(model: str, provider: str) -> list[str] | None:
