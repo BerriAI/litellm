@@ -388,6 +388,76 @@
         "modified": "已更改"
       }
     },
+    "discovery": {
+      "title": "已发现",
+      "registered": "已注册",
+      "source": "来源",
+      "all": "所有来源",
+      "status": "状态",
+      "listed": "已列出",
+      "missing": "不再列出",
+      "refresh": "刷新",
+      "sync": "同步",
+      "next": "下一页",
+      "agent": "智能体",
+      "registration": "LiteLLM 注册",
+      "revoked": "无法访问",
+      "loading": "正在加载清单",
+      "empty": "此视图中没有智能体",
+      "scanning": "正在扫描",
+      "queued": "可用时间 {{time}}",
+      "lastSuccess": "上次成功时间 {{time}}",
+      "retry": "提供商允许重试的时间为 {{time}}",
+      "noFreshResults": "暂无最新扫描结果。",
+      "unknown": "未知。请刷新清单以查看注册状态。",
+      "staleInventory": "所有来源的数据均已过期。正在显示上次获取的清单。",
+      "previous": "正在显示{{source}}（{{state}}）的上次查询结果。",
+      "missingCoverage_one": "最新结果中有 {{count}} 个智能体不再列出（{{total}} 个来源中的 {{covered}} 个）",
+      "missingCoverage_other": "最新结果中有 {{count}} 个智能体不再列出（{{total}} 个来源中的 {{covered}} 个）",
+      "coverage_one": "最新结果中有 {{count}} 个智能体（{{total}} 个来源中的 {{covered}} 个）",
+      "coverage_other": "最新结果中有 {{count}} 个智能体（{{total}} 个来源中的 {{covered}} 个）",
+      "seen": "观察时间 {{start}} 至 {{end}}",
+      "since": "自 {{time}} 起缺失",
+      "retiredSource": "{{name}}（已停用）",
+      "registeredAs": "已注册为 {{names}}",
+      "versioned": "{{name}}（版本 {{version}}）",
+      "listSeparator": "、",
+      "notRegistered": "没有匹配的注册",
+      "reason": {
+        "lookup_unavailable": "未知。无法查询注册信息",
+        "unresolved_registration": "未知。无法排除以下注册：{{names}}",
+        "stale_source": "未知。来源数据已过期"
+      },
+      "stale": {
+        "stopped": "已停止",
+        "paused": "已暂停",
+        "retired": "已停用",
+        "never_scanned": "等待首次扫描",
+        "failed": "上次扫描失败",
+        "cancelled": "上次扫描已取消",
+        "overdue": "扫描已逾期",
+        "awaiting_resume": "等待恢复后的扫描"
+      },
+      "failure": {
+        "denied": "云提供商拒绝访问",
+        "throttled": "云提供商限制了请求频率",
+        "timeout": "扫描超时",
+        "invalid": "云提供商返回了无效响应",
+        "scope": "响应与配置的账号或项目不匹配",
+        "limit": "扫描超出大小限制",
+        "crash": "扫描意外中止",
+        "internal": "代理无法完成扫描",
+        "transient": "云服务暂时不可用"
+      },
+      "errors": {
+        "invalid_input": "请求无效。请刷新后重新开始。",
+        "scanning_stopped": "扫描已停止。",
+        "source_inactive": "此来源未启用。",
+        "unknown_source": "未知来源。请刷新以查看所有来源。",
+        "inventory_changed": "清单已更改，请刷新。",
+        "unavailable": "发现服务不可用，请刷新重试。"
+      }
+    },
     "killSwitchConfig": {
       "authTypes": {
         "none": "无",
