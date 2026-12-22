@@ -1048,7 +1048,7 @@ impl RouterHost for PythonRouterHost {
         &self,
         ctx: &RoutingContext<'_>,
         candidates: Vec<Arc<Deployment>>,
-    ) -> Result<CallbackFiltered, Error> {
+    ) -> Result<CallbackFiltered, AttemptError> {
         let (scope, group) = ctx.scope.wire();
         let joined = |own: &[String], walked: &[String]| [own, walked].concat();
         let call = HostCall::Select {
@@ -1067,7 +1067,7 @@ impl RouterHost for PythonRouterHost {
         let HostCallResponse::Filtered(result) = call_host(call).await else {
             unreachable!("{CHECKED}");
         };
-        let (ids, preferred) = result.map_err(Error::from)?;
+        let (ids, preferred) = result?;
         Ok(CallbackFiltered {
             kept: candidates_in_id_order(&candidates, &ids),
             preferred,

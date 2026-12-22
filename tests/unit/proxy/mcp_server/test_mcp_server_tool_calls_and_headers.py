@@ -5706,7 +5706,9 @@ class TestMCPServerManagerReload:
         ):
             await manager.reload_servers_from_database()
 
-        mock_build.assert_awaited_once_with(db_row, env_vars_are_encrypted=True, register_oauth_discovery=False)
+        mock_build.assert_awaited_once_with(
+            db_row, env_vars_are_encrypted=True, register_oauth_discovery=False, for_registry=True
+        )
         assert manager.registry["server-1"] is rebuilt_server
 
     @pytest.mark.asyncio
@@ -6013,7 +6015,7 @@ async def test_get_tools_from_mcp_servers_logs_list_tools_to_spendlogs_when_enab
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("selection", ["unguarded", "not-selected", "team", "server"])
+@pytest.mark.parametrize("selection", ["unguarded", "not-selected", "team", "server", "team-policy", "key-policy"])
 async def test_catalog_scans_tools_only_when_a_guardrail_applies(
     monkeypatch: pytest.MonkeyPatch, selection: str
 ) -> None:
@@ -6022,6 +6024,7 @@ async def test_catalog_scans_tools_only_when_a_guardrail_applies(
     from litellm.proxy import proxy_server
     from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
     from litellm.proxy.mcp_server.tool_catalog_guard import scan_tool_descriptions
+    from litellm.proxy.policy_engine import policy_registry
     from litellm.proxy.utils import ProxyLogging
     from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
 
@@ -6033,9 +6036,15 @@ async def test_catalog_scans_tools_only_when_a_guardrail_applies(
     )
     monkeypatch.setattr(litellm, "callbacks", [] if selection == "unguarded" else [guardrail])
     monkeypatch.setattr(proxy_server, "premium_user", True)
-    caller: Final = UserAPIKeyAuth(
-        team_id="team", team_metadata={"guardrails": ["team-catalog"]} if selection == "team" else {}
-    )
+    registry: Final = policy_registry.PolicyRegistry()
+    registry.load_policies({"catalog-policy": {"guardrails": {"add": ["team-catalog"]}}})
+    monkeypatch.setattr(policy_registry, "_policy_registry", registry)
+    team_metadata: Final = {
+        "team": {"guardrails": ["team-catalog"]},
+        "team-policy": {"policies": ["catalog-policy"]},
+    }.get(selection, {})
+    key_metadata: Final = {"key-policy": {"policies": ["catalog-policy"]}}.get(selection, {})
+    caller: Final = UserAPIKeyAuth(team_id="team", team_metadata=team_metadata, metadata=key_metadata)
     logging: Final = ProxyLogging(user_api_key_cache=DualCache())
     hook: Final = AsyncMock(wraps=logging.pre_call_hook)
     monkeypatch.setattr(logging, "pre_call_hook", hook)
@@ -6049,7 +6058,7 @@ async def test_catalog_scans_tools_only_when_a_guardrail_applies(
 
     result: Final = await scan_tool_descriptions(tools, server, logging, caller, None)
 
-    selected: Final = selection in ("team", "server")
+    selected: Final = selection in ("team", "server", "team-policy", "key-policy")
     assert result.served == (() if selected else tuple(tools))
     assert tuple(tool.name for tool in result.blocked) == (("add",) if selected else ())
     assert hook.await_count == int(selected)
@@ -7238,7 +7247,7 @@ async def test_probe_upstream_auth_returns_upstream_status():
     """_probe_upstream_auth forwards the status code from the upstream server."""
     from litellm.proxy.mcp_server.server import _probe_upstream_auth
 
-    mock_response = MagicMock()
+    mock_response = MagicMock(is_redirect=False)
     mock_response.status_code = 401
     mock_response.headers = {"www-authenticate": 'Bearer realm="test"'}
 
@@ -7259,6 +7268,35 @@ async def test_probe_upstream_auth_returns_upstream_status():
     assert kwargs["json"]["method"] == "initialize"
 
 
+@pytest.mark.parametrize(
+    "location,validation,expected",
+    [
+        ("/mcp/", True, (401, 'Bearer realm="mcp"')),
+        ("https://sign-in.example.com/login", True, (200, None)),
+        ("https://sign-in.example.com/login", False, (401, 'Bearer realm="mcp"')),
+    ],
+    ids=["same-origin-redirect", "other-origin-refused-fails-open", "other-origin-url-checks-off"],
+)
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_probe_upstream_auth_follows_redirects_on_the_server_origin(
+    location: str,
+    validation: bool,
+    expected: tuple[int, str | None],
+    respx_mock,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from litellm.proxy.mcp_server.server import _probe_upstream_auth
+
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setattr("litellm.user_url_validation", validation)
+    respx_mock.post("http://upstream.example/mcp").respond(307, headers={"location": location})
+    challenge = {"www-authenticate": 'Bearer realm="mcp"'}
+    respx_mock.post(httpx.URL("http://upstream.example/mcp").join(location)).respond(401, headers=challenge)
+
+    assert await _probe_upstream_auth("http://upstream.example/mcp", "Bearer expired") == expected
+
+
 @pytest.mark.asyncio
 async def test_probe_upstream_auth_surfaces_httpx_status_error():
     """Probe extracts status + WWW-Authenticate from httpx.HTTPStatusError.
@@ -7271,7 +7309,7 @@ async def test_probe_upstream_auth_surfaces_httpx_status_error():
 
     from litellm.proxy.mcp_server.server import _probe_upstream_auth
 
-    mock_response = MagicMock()
+    mock_response = MagicMock(is_redirect=False)
     mock_response.status_code = 401
     mock_response.headers = {"www-authenticate": 'Bearer realm="test"'}
     request = httpx.Request("POST", "http://upstream/mcp")
@@ -8271,7 +8309,9 @@ async def test_execute_mcp_tool_rest_server_id_injects_requested_server_credenti
     """REST server_id must inject the requested server's auth, not a URL-collision peer's."""
     from mcp.types import TextContent
 
+    from litellm.caching.caching import DualCache
     from litellm.proxy.mcp_server import server as mcp_module
+    from litellm.proxy.utils import ProxyLogging
 
     requested_server = MCPServer(
         server_id="requested-server-id",
@@ -8335,7 +8375,7 @@ async def test_execute_mcp_tool_rest_server_id_injects_requested_server_credenti
             "get_tool",
             return_value=None,
         ),
-        patch("litellm.proxy.proxy_server.proxy_logging_obj", None),
+        patch("litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache())),
     ):
         await mcp_operations.execute_mcp_tool(
             name="echo",
@@ -12859,3 +12899,20 @@ def test_legacy_sse_message_billing_auth_inherits_and_overrides_team_id() -> Non
         connection,
     )
     assert cleared is not None and cleared.mcp_passthrough_team_id is None
+
+
+def test_a_tool_call_record_carries_the_id_of_the_server_that_owns_the_tool() -> None:
+    from litellm.proxy.mcp_server import operations
+    from litellm.types.mcp import MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    manager: Final = operations.global_mcp_server_manager
+    for server_id, name in (("id-1", "local"), ("id-2", "other")):
+        manager.registry[server_id] = MCPServer(
+            server_id=server_id, name=name, transport=MCPTransport.http, url="http://upstream"
+        )
+        manager.tool_name_to_mcp_server_name_mapping[f"{name}-echo"] = name
+
+    record: Final = operations._get_standard_logging_mcp_tool_call(name="echo", arguments={}, server_name="other")
+
+    assert record["mcp_server_id"] == "id-2"

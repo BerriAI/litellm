@@ -2,7 +2,7 @@
 //! operator points at that pooler. A pooler refuses a connection over rules a direct Postgres does not have,
 //! so only the pooler itself shows whether the pool's startup packet gets through.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use litellm_core_utils::billable_route::Category;
 use litellm_db::{Observer, Pools, QueryEvent};
@@ -15,6 +15,7 @@ use litellm_repositories::{
     ConfigRepository, Database, GatewayRequestCount, GatewayRequestRepository, KeyRepository, Side,
 };
 use rstest::rstest;
+use sqlx::PgConnection;
 use tokio::task::JoinSet;
 
 struct NoEvents;
@@ -59,13 +60,21 @@ async fn repositories(url: &str) -> Database {
 }
 
 async fn repositories_with_max_connections(url: &str, max_connections: u32) -> Database {
+    repositories_with_deadline(url, max_connections, None).await
+}
+
+async fn repositories_with_deadline(
+    url: &str,
+    max_connections: u32,
+    socket_timeout: Option<Duration>,
+) -> Database {
     let (endpoint, _) = interpret(WRITER_URL, url, &host_overlay(max_connections))
         .await
         .unwrap();
     Database::new(
         Pools::new(&endpoint, None).unwrap(),
         Arc::new(NoEvents),
-        None,
+        socket_timeout,
         endpoint.names_statements(),
     )
 }
@@ -146,6 +155,61 @@ async fn concurrent_auth_reads_return_the_requested_keys_and_teams_through_pgbou
         })
         .collect();
     reads.join_all().await;
+}
+
+async fn simple_query(connection: &mut PgConnection, sql: &'static str) -> Result<(), sqlx::Error> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the statement drives the pooler outside the repositories"
+    )]
+    sqlx::raw_sql(sql).execute(connection).await.map(drop)
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn operations_cut_off_while_pgbouncer_is_saturated_leave_its_server_connection_free() {
+    let (postgres, token) = postgres_with_key().await;
+    let pooler = Pooler::pgbouncer(PoolMode::Transaction, &postgres, 1)
+        .await
+        .unwrap();
+    let keys = Arc::new(KeyRepository::new(
+        repositories_with_deadline(
+            &format!("{}?pgbouncer=true", pooler.url()),
+            2,
+            Some(Duration::from_millis(300)),
+        )
+        .await,
+    ));
+    assert!(keys.find(&token, Side::Writer).await.unwrap().is_some());
+
+    let (endpoint, _) = interpret(WRITER_URL, pooler.url(), &host_overlay(1))
+        .await
+        .unwrap();
+    let holder_pool = endpoint.pool().unwrap();
+    let mut holder = holder_pool.acquire().await.unwrap();
+    simple_query(&mut holder, "BEGIN; SELECT 1").await.unwrap();
+    let cut_off: JoinSet<_> = (0..16)
+        .map(|attempt| {
+            let keys = Arc::clone(&keys);
+            let token = token.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(100 * attempt)).await;
+                keys.find(&token, Side::Writer).await.is_err()
+            }
+        })
+        .collect();
+    assert!(cut_off.join_all().await.into_iter().all(|failed| failed));
+    simple_query(&mut holder, "COMMIT").await.unwrap();
+
+    let next = tokio::time::timeout(
+        Duration::from_secs(5),
+        simple_query(&mut holder, "SELECT 1"),
+    )
+    .await;
+    assert!(
+        matches!(next, Ok(Ok(()))),
+        "the pooler's only server connection should be free once the cut-off operations are gone"
+    );
 }
 
 async fn configure_schema(postgres: &MigratedPostgres, ddl: &'static str) {

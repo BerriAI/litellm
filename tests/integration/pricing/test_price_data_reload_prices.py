@@ -461,7 +461,6 @@ def test_every_deployment_bills_the_catalog_row_its_registration_resolves_to_acr
                 {},
                 _Usage(2000, 1000, 1000),
                 _catalog_rates(_FREE),
-                listed_rates=_unpriced,
             ),
             _Deployment("rule-unpriced", f"openai/{_RULE_UNPRICED}", {}, _Usage(2000, 1000, 1000), _unpriced),
             _Deployment(

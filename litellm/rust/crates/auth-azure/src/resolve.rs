@@ -246,13 +246,35 @@ fn identity_plan(
                 authority,
             },
         )?)),
-        AzureIdentity::ManagedIdentity { client_id } => Ok(AzureCredentialPlan::Native(
-            ValidatedAzureRequest::new(NativeAzureRequest::ManagedIdentity {
-                client_id: Some(deployment(client_id)),
-                scope,
-                selection_source: InputSource::Deployment,
-            })?,
-        )),
+        AzureIdentity::ManagedIdentity { client_id } => {
+            let client_id = deployment(client_id);
+            let request = match (
+                authority,
+                environment(AzureSecretName::TenantId.into()),
+                environment(AzureSecretName::FederatedTokenFile.into()),
+            ) {
+                (Some(authority), Some(tenant_id), Some(token_file_path))
+                    if environment(AzureSecretName::IdentityEndpoint.into()).is_none()
+                        && environment(AzureSecretName::MsiEndpoint.into()).is_none() =>
+                {
+                    NativeAzureRequest::WorkloadIdentity {
+                        tenant_id,
+                        client_id,
+                        token_file_path,
+                        scope,
+                        authority: Some(authority),
+                    }
+                }
+                _ => NativeAzureRequest::ManagedIdentity {
+                    client_id: Some(client_id),
+                    scope,
+                    selection_source: InputSource::Deployment,
+                },
+            };
+            Ok(AzureCredentialPlan::Native(ValidatedAzureRequest::new(
+                request,
+            )?))
+        }
         AzureIdentity::Default => {
             let tenant_id = environment(AzureSecretName::TenantId.into());
             let client_id = environment(AzureSecretName::ClientId.into());
@@ -1034,6 +1056,45 @@ mod tests {
                 "cli-token"
             );
         }
+    }
+
+    #[rstest::rstest]
+    #[case::missing_authority("AZURE_AUTHORITY_HOST", None)]
+    #[case::missing_tenant("AZURE_TENANT_ID", None)]
+    #[case::missing_token_file("AZURE_FEDERATED_TOKEN_FILE", None)]
+    #[case::blank_token_file("AZURE_FEDERATED_TOKEN_FILE", Some(" "))]
+    #[case::app_service("IDENTITY_ENDPOINT", Some("http://app-service.test"))]
+    #[case::legacy_msi("MSI_ENDPOINT", Some("http://msi.test"))]
+    #[tokio::test]
+    async fn a_hosted_endpoint_or_incomplete_projection_keeps_managed_identity(
+        #[case] setting: &str,
+        #[case] value: Option<&str>,
+    ) {
+        let environment = |name: &str| match name {
+            _ if name == setting => value.map(str::to_owned),
+            "AZURE_AUTHORITY_HOST" => Some("https://login.test".to_owned()),
+            "AZURE_TENANT_ID" => Some("tenant".to_owned()),
+            "AZURE_FEDERATED_TOKEN_FILE" => Some("/var/run/token".to_owned()),
+            _ => None,
+        };
+        let acquirer = Arc::new(ChainAcquirer {
+            terminal_on: None,
+            requests: Mutex::default(),
+            succeed_on: Some("managed-identity"),
+        });
+        let service = AzureAuthService::with_acquirer(acquirer.clone());
+        let identity = super::AzureIdentity::ManagedIdentity {
+            client_id: "redis-client".to_owned(),
+        };
+
+        let token = service
+            .identity_token(&identity, "https://redis.azure.com/.default", &environment)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(token.secret().expose(), "chain-token");
+        assert_eq!(*acquirer.requests.lock().unwrap(), ["managed-identity"]);
     }
 
     #[rstest::rstest]
