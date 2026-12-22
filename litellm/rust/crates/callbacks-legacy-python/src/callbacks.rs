@@ -14,6 +14,15 @@ use serde_json::Value;
 use crate::logger::PythonLogger;
 use crate::python::{Logging, Wrapper};
 
+/// The provider whose Decisions calls a deployment prices per query, Python's
+/// `QUERY_PRICED_DECISIONS_PROVIDERS`.
+const QUERY_PRICED_DECISIONS_PROVIDER: &str = "parallel_ai";
+
+/// The Vertex AI location a Decisions URL is served from.
+fn url_location(url: &str) -> Option<&str> {
+    url.rsplit_once("/locations/")?.1.split('/').next()
+}
+
 pub struct SentRequest<'a> {
     pub url: &'a str,
     pub headers: &'a Py<PyDict>,
@@ -30,6 +39,16 @@ pub trait LegacyCallbacks {
         wire: &WireRequest,
         context: &RequestContext,
         request_params: Option<&serde_json::Map<String, Value>>,
+    ) -> PyResult<()>;
+
+    /// `Logging.update_from_kwargs` as a Decisions call makes it: no optional params, and beside
+    /// the URL only what the call is priced by.
+    fn update_for_decision(
+        &self,
+        py: Python<'_>,
+        kwargs: &Bound<'_, PyDict>,
+        wire: &WireRequest,
+        context: &RequestContext,
     ) -> PyResult<()>;
 
     /// `Logging.pre_call`.
@@ -157,6 +176,40 @@ impl LegacyCallbacks for PythonLogger {
                 redacted_kwargs,
                 &context.model,
                 optional_params,
+                params,
+                &context.custom_llm_provider,
+            ),
+        )?;
+        Ok(())
+    }
+
+    fn update_for_decision(
+        &self,
+        py: Python<'_>,
+        kwargs: &Bound<'_, PyDict>,
+        wire: &WireRequest,
+        context: &RequestContext,
+    ) -> PyResult<()> {
+        let params = PyDict::new(py);
+        params.set_item("litellm_call_id", kwargs.get_item("litellm_call_id")?)?;
+        params.set_item("api_base", &wire.url)?;
+        let per_query = match context.custom_llm_provider.as_str() {
+            QUERY_PRICED_DECISIONS_PROVIDER => kwargs.get_item("input_cost_per_query")?,
+            _ => None,
+        };
+        params.set_item("input_cost_per_query", per_query)?;
+        if context.custom_llm_provider == "vertex_ai"
+            && let Some(location) = url_location(&wire.url)
+        {
+            params.set_item("vertex_location", location)?;
+        }
+        Logging::Update.call(
+            py,
+            (
+                self.object(py),
+                kwargs,
+                &context.model,
+                PyDict::new(py),
                 params,
                 &context.custom_llm_provider,
             ),

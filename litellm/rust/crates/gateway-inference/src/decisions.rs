@@ -10,8 +10,8 @@ use axum::{
 };
 use litellm_inference::Error as InferenceError;
 use litellm_inference_decisions::types::{
-    CatalogFacts, DecisionsBody, DecisionsReply, DecisionsRequest, DecisionsResponseBody,
-    DeploymentCapabilities,
+    CallerFormat, CatalogFacts, DecisionsBody, DecisionsReply, DecisionsRequest,
+    DecisionsResponseBody, DeploymentCapabilities,
 };
 use litellm_llms::{
     ErrorDetail,
@@ -84,8 +84,7 @@ pub(crate) trait Format: Send + Sync + 'static {
     const CALL_TYPE: CallType;
     const OP: Op;
     const PATH: &'static str;
-
-    fn body(body: Value) -> Result<DecisionsBody, serde_json::Error>;
+    const CALLER: CallerFormat;
 }
 
 pub(crate) struct OpenAi;
@@ -94,10 +93,7 @@ impl Format for OpenAi {
     const CALL_TYPE: CallType = CallType::Adecisions;
     const OP: Op = Op::DECISIONS;
     const PATH: &'static str = "/v1/decisions";
-
-    fn body(body: Value) -> Result<DecisionsBody, serde_json::Error> {
-        serde_json::from_value(body).map(DecisionsBody::OpenAi)
-    }
+    const CALLER: CallerFormat = CallerFormat::OpenAi;
 }
 
 pub(crate) struct SystemOne;
@@ -106,10 +102,7 @@ impl Format for SystemOne {
     const CALL_TYPE: CallType = CallType::Asystemone;
     const OP: Op = Op::SYSTEMONE;
     const PATH: &'static str = "/v1/systemone";
-
-    fn body(body: Value) -> Result<DecisionsBody, serde_json::Error> {
-        serde_json::from_value(body).map(DecisionsBody::SystemOne)
-    }
+    const CALLER: CallerFormat = CallerFormat::SystemOne;
 }
 
 pub(crate) async fn create<H: Host, F: Format>(
@@ -149,7 +142,7 @@ struct DecisionsCall {
 impl DecisionsCall {
     fn read<F: Format>(mut body: Map<String, Value>) -> Result<Self, Error> {
         let [drop_params, extra_headers, _] = REQUEST_SETTINGS.map(|key| body.remove(key));
-        let decisions = F::body(Value::Object(body)).map_err(|error| {
+        let decisions = DecisionsBody::read(F::CALLER, Value::Object(body)).map_err(|error| {
             invalid(ErrorDetail::Decisions(DecisionsRefusal::Invalid(
                 RequestFault::Unreadable(litellm_error::Source::new(error)),
             )))
@@ -225,8 +218,8 @@ impl<'a, H: Host, F: Format> DecisionsAttempt<'a, H, F> {
                 drop_params,
                 deployment,
             ),
-            deployment: deployment_capabilities(deployment),
-            catalog: catalog_facts(
+            deployment: DeploymentCapabilities::read(&deployment.model_info.raw),
+            catalog: CatalogFacts::read(
                 cost_map.catalog(),
                 &params.model,
                 params.custom_llm_provider.as_deref(),
@@ -282,12 +275,13 @@ pub fn reads_body(systemone: bool, body: &Map<String, Value>) -> bool {
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect(),
     );
-    let read = if systemone {
-        SystemOne::body(body)
+    let format = if systemone {
+        CallerFormat::SystemOne
     } else {
-        OpenAi::body(body)
+        CallerFormat::OpenAi
     };
-    read.is_ok_and(|body| litellm_inference_decisions::keeps_its_formats_rules(&body))
+    DecisionsBody::read(format, body)
+        .is_ok_and(|body| litellm_inference_decisions::keeps_its_formats_rules(&body))
 }
 
 /// Whether the route serves a call to `deployment` itself, which on Vertex AI depends on the mode
@@ -298,7 +292,9 @@ pub fn serves(catalog: Option<&Catalog>, deployment: &Deployment) -> bool {
     litellm_inference_decisions::serves(
         &params.model,
         provider,
-        catalog.and_then(|catalog| catalog_facts(catalog, &params.model, provider).decisions_mode),
+        catalog.and_then(|catalog| {
+            CatalogFacts::read(catalog, &params.model, provider).decisions_mode
+        }),
     )
 }
 
@@ -392,62 +388,6 @@ fn logged_usage(usage: &DecisionsIRUsage) -> ChatCompletionsUsage {
             ..PromptTokensDetails::default()
         }),
         ..ChatCompletionsUsage::default()
-    }
-}
-
-fn deployment_capabilities(deployment: &Deployment) -> DeploymentCapabilities {
-    let raw = &deployment.model_info.raw;
-    let flag = |name: &str| raw.get(name).and_then(Value::as_bool);
-    DeploymentCapabilities {
-        mode: raw.get("mode").and_then(Value::as_str).map(str::to_owned),
-        supports_box_questions: flag("supports_box_questions"),
-        supports_audio_input: flag("supports_audio_input"),
-        supports_video_input: flag("supports_video_input"),
-        supports_pdf_input: flag("supports_pdf_input"),
-    }
-}
-
-/// The catalog's row of a deployment's model, read under `provider/model` first and the bare model
-/// second, as Python's model info lookup reads it
-pub(crate) fn catalog_row<'a>(
-    catalog: &'a Catalog,
-    model: &str,
-    provider: Option<&str>,
-) -> Option<&'a Map<String, Value>> {
-    let bare = model
-        .split_once('/')
-        .filter(|(prefix, _)| Some(*prefix) == provider)
-        .map_or(model, |(_, rest)| rest);
-    provider
-        .and_then(|provider| catalog.get(&format!("{provider}/{bare}")))
-        .or_else(|| catalog.get(bare))
-}
-
-/// What the model catalog says about the deployment's model
-fn catalog_facts(catalog: &Catalog, model: &str, provider: Option<&str>) -> CatalogFacts {
-    let Some(fields) = catalog_row(catalog, model, provider) else {
-        return CatalogFacts::default();
-    };
-    let decisions_mode = fields
-        .get("mode")
-        .and_then(Value::as_str)
-        .map(|mode| matches!(mode, "decisions" | "evaluation"));
-    let flag = |name: &str| {
-        decisions_mode == Some(true) && fields.get(name).and_then(Value::as_bool).unwrap_or(false)
-    };
-    CatalogFacts {
-        decisions_mode,
-        supports_box_questions: flag("supports_box_questions"),
-        supports_audio_input: flag("supports_audio_input"),
-        supports_video_input: flag("supports_video_input"),
-        supports_pdf_input: flag("supports_pdf_input"),
-        supported_regions: fields
-            .get("supported_regions")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|region| region.as_str().map(str::to_owned))
-            .collect(),
     }
 }
 
@@ -575,8 +515,6 @@ mod tests {
 
     use super::*;
 
-    type Parse = fn(Value) -> Result<DecisionsBody, serde_json::Error>;
-
     #[rstest]
     #[case::vertex_names_the_origin(
         "vertex_ai",
@@ -606,25 +544,25 @@ mod tests {
 
     #[rstest]
     #[case::openai(
-        OpenAi::body as Parse,
+        CallerFormat::OpenAi,
         &OPENAI_FIELDS,
         json!({"model": "m", "input": "s", "questions": [{"type": "predicate", "instructions": "?"}],
             "safety_identifier": "u", "prompt_cache_key": "k", "prompt_cache_options": {"ttl": "30m"},
             "audio": [], "videos": [], "documents": []})
     )]
     #[case::systemone(
-        SystemOne::body as Parse,
+        CallerFormat::SystemOne,
         &SYSTEMONE_FIELDS,
         json!({"model": "m", "state": "s", "questions": {"q": {"type": "noul", "instructions": "?"}},
             "images": [], "assets": {}, "audio": [], "videos": [], "documents": []})
     )]
     fn the_fields_the_route_reads_are_the_ones_its_types_name(
-        #[case] parse: Parse,
+        #[case] format: CallerFormat,
         #[case] fields: &[&str],
         #[case] sent: Value,
     ) {
         let keys: BTreeSet<String> = sent.as_object().unwrap().keys().cloned().collect();
-        let unnamed = match parse(sent).unwrap() {
+        let unnamed = match DecisionsBody::read(format, sent).unwrap() {
             DecisionsBody::OpenAi(body) => body.extra,
             DecisionsBody::SystemOne(body) => body.extra,
         };
@@ -704,7 +642,7 @@ mod tests {
             "bare-judge": {"litellm_provider": "openai", "mode": "chat", "supports_pdf_input": true},
         }));
 
-        let facts = catalog_facts(&catalog, model, provider);
+        let facts = CatalogFacts::read(&catalog, model, provider);
 
         assert_eq!(facts.decisions_mode, decisions_mode);
         assert_eq!(

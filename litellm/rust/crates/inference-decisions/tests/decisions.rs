@@ -1,7 +1,9 @@
 //! Decisions calls through the route, against a scripted upstream
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use futures_util::{FutureExt, future::BoxFuture};
 use litellm_auth::{AuthServices, VertexParams};
 use litellm_auth_gcp::{google::OnGce, vertex::VertexLoginService};
 use litellm_cost::candidates::{TokenCall, TokenPricing, price_token_call};
@@ -12,7 +14,8 @@ use litellm_host::interceptors::{
 use litellm_http::media::MediaFetcher;
 use litellm_inference::pricing::PricingIdentity;
 use litellm_inference_decisions::{
-    DecisionsRoute, Error,
+    DecisionsProvider, DecisionsRoute, Error,
+    credentials::{Headers, HostCredentials, UnsignedRequest},
     types::{
         CatalogFacts, DecisionsBody, DecisionsReply, DecisionsRequest, DecisionsResponseBody,
         DeploymentCapabilities,
@@ -26,6 +29,7 @@ use litellm_llms::{
 use litellm_secret_value::SecretValue;
 use rstest::{fixture, rstest};
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
 
 const UNREACHABLE_BASE: &str = "http://127.0.0.1:1";
@@ -507,6 +511,91 @@ async fn an_image_that_cannot_be_fetched_is_refused_without_its_query(
     );
 }
 
+fn call_with_image(mut call: DecisionsRequest, url: String) -> DecisionsRequest {
+    call.body = systemone(json!({
+        "model": "judge",
+        "state": "s",
+        "images": [url],
+        "questions": {"urgent": {"type": "noul", "instructions": "Is it urgent?"}},
+    }));
+    call
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_image_download_ends_at_the_calls_timeout(mut call: DecisionsRequest) {
+    let server = upstream(ResponseTemplate::new(200).set_delay(Duration::from_secs(60))).await;
+    call.timeout = Some(Duration::from_millis(50));
+    let call = call_with_image(call, format!("{}/cat.png", server.uri()));
+
+    let error = decide(call).await.unwrap_err();
+
+    assert!(matches!(
+        refusal(error),
+        DecisionsRefusal::ImageFetch { .. }
+    ));
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_operator_who_turned_downloads_off_gets_none(call: DecisionsRequest) {
+    let server = upstream(ResponseTemplate::new(200)).await;
+    let call = call_with_image(call, format!("{}/cat.png", server.uri()));
+
+    let error = route(RecordingSecrets::empty())
+        .with_max_download_bytes(0)
+        .execute(call, &(), None)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(
+        refusal(error),
+        DecisionsRefusal::ImageFetch { .. }
+    ));
+    assert!(sent(&server).await.is_empty());
+}
+
+/// Hangs up on the first `failures` connections and serves a PNG to the ones after
+async fn flaky_image_server(failures: usize) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        for _ in 0..failures {
+            drop(listener.accept().await.unwrap());
+        }
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut [0; 4096]).await;
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: image/png\r\ncontent-length: 4\r\nconnection: close\r\n\r\n\x89PNG",
+                )
+                .await
+                .unwrap();
+        }
+    });
+    format!("http://{address}/cat.png")
+}
+
+#[rstest]
+#[case::recovers(2, true)]
+#[case::gives_up(3, false)]
+#[tokio::test]
+async fn a_dropped_image_download_is_tried_three_times(
+    mut call: DecisionsRequest,
+    #[case] failures: usize,
+    #[case] fetched: bool,
+) {
+    let server = upstream(systemone_answers(
+        json!({"urgent": {"type": "noul", "noul": 0.1}}),
+    ))
+    .await;
+    call.api_base = Some(server.uri());
+    let call = call_with_image(call, flaky_image_server(failures).await);
+
+    assert_eq!(decide(call).await.is_ok(), fetched);
+}
+
 #[rstest]
 #[tokio::test]
 async fn observers_hear_the_provider_response_as_well_as_the_call_start_and_end(
@@ -820,6 +909,127 @@ async fn a_call_only_python_can_sign_is_declined(
     assert!(error.as_declined().is_some(), "got {error:?}");
 }
 
+/// A host that can mint for any provider, and keeps what it was asked for
+#[derive(Default)]
+struct RecordingHost {
+    asked: Mutex<Vec<String>>,
+    signed_body: Mutex<Vec<u8>>,
+}
+
+impl RecordingHost {
+    fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+impl HostCredentials for RecordingHost {
+    fn api_key<'a>(
+        &'a self,
+        _provider: DecisionsProvider,
+        api_base: &'a str,
+    ) -> BoxFuture<'a, Result<Option<SecretValue>, Error>> {
+        self.asked.lock().unwrap().push(format!("key {api_base}"));
+        async { Ok(None) }.boxed()
+    }
+
+    fn auth_headers(
+        &self,
+        _provider: DecisionsProvider,
+    ) -> BoxFuture<'_, Result<Option<Headers>, Error>> {
+        self.asked.lock().unwrap().push("headers".to_owned());
+        async {
+            Ok(Some(vec![(
+                "Authorization".to_owned(),
+                "Bearer minted".to_owned(),
+            )]))
+        }
+        .boxed()
+    }
+
+    fn sign<'a>(
+        &'a self,
+        _provider: DecisionsProvider,
+        request: UnsignedRequest<'a>,
+    ) -> BoxFuture<'a, Result<Option<Headers>, Error>> {
+        *self.signed_body.lock().unwrap() = request.body.to_vec();
+        let headers = request
+            .headers
+            .iter()
+            .cloned()
+            .chain([("x-signed".to_owned(), request.has_api_key.to_string())])
+            .collect();
+        async { Ok(Some(headers)) }.boxed()
+    }
+}
+
+#[rstest]
+#[case::with_a_key(Some("test-key"), "Bearer test-key", &[])]
+#[case::without_a_key(None, "Bearer minted", &["key", "headers"])]
+#[tokio::test]
+async fn the_host_mints_only_for_a_call_without_a_key_and_signs_the_bytes_that_are_sent(
+    mut call: DecisionsRequest,
+    #[case] api_key: Option<&str>,
+    #[case] authorization: &str,
+    #[case] asked: &[&str],
+) {
+    let server = upstream(systemone_answers(
+        json!({"urgent": {"type": "noul", "noul": 0.9}}),
+    ))
+    .await;
+    call.api_base = Some(server.uri());
+    call.api_key = api_key.map(SecretValue::new);
+    let host = Arc::new(RecordingHost::default());
+
+    route(RecordingSecrets::empty())
+        .with_host_credentials(host.clone())
+        .execute(call, &(), None)
+        .await
+        .unwrap();
+
+    let [request] = <[Request; 1]>::try_from(sent(&server).await).unwrap();
+    assert_eq!(request.headers["authorization"], authorization);
+    assert_eq!(request.headers["x-signed"], api_key.is_some().to_string());
+    assert_eq!(request.body, *host.signed_body.lock().unwrap());
+    let kinds: Vec<String> = host
+        .asked()
+        .iter()
+        .filter_map(|asked| asked.split(' ').next().map(str::to_owned))
+        .collect();
+    assert_eq!(kinds, asked);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_base_python_reads_another_way_is_refused_before_the_host_mints(
+    mut call: DecisionsRequest,
+) {
+    call.api_base = Some(r"http://127.0.0.1\.example.com/x".to_owned());
+    call.api_key = None;
+    let host = Arc::new(RecordingHost::default());
+
+    let error = route(RecordingSecrets::empty())
+        .with_host_credentials(host.clone())
+        .execute(call, &(), None)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(
+        refusal(error),
+        DecisionsRefusal::Connection { .. }
+    ));
+    assert!(host.asked().is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn without_a_host_a_base_python_reads_another_way_is_declined(mut call: DecisionsRequest) {
+    call.api_base = Some(r"http://127.0.0.1\.example.com/x".to_owned());
+
+    let error = decide(call).await.unwrap_err();
+
+    assert!(error.as_declined().is_some(), "got {error:?}");
+}
+
 #[rstest]
 #[case::most_of_the_budget_left(3, true)]
 #[case::less_than_the_image_left(20 * 1024 * 1024 - 2, false)]
@@ -943,6 +1153,7 @@ async fn a_keyless_vertex_call_signs_in_to_google_and_is_priced_where_it_is_serv
 
     route_with_auth(RecordingSecrets::empty(), on_gce())
         .with_pricing(Arc::new(pricing))
+        .with_host_credentials(Arc::new(RecordingHost::default()))
         .execute(call, &settled, None)
         .await
         .unwrap();

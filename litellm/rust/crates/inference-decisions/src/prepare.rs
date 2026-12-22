@@ -28,20 +28,15 @@ use serde_json::Value;
 
 use crate::{
     Error,
+    credentials::HostCredentials,
     provider::DecisionsProvider,
     refuse,
-    types::{CatalogFacts, DecisionsBody, DecisionsRequest, DeploymentCapabilities},
+    types::{CallerFormat, CatalogFacts, DecisionsBody, DecisionsRequest, DeploymentCapabilities},
     validate::{self, unless_dropped},
     vertex::VertexTarget,
 };
 
 const DOCUMENTS: &str = "documents";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CallerFormat {
-    SystemOne,
-    OpenAi,
-}
 
 /// A call that passed every check and knows where it goes
 pub(crate) struct PreparedCall {
@@ -51,9 +46,14 @@ pub(crate) struct PreparedCall {
     pub model: String,
     pub requested_model: String,
     pub request: DecisionsIRRequest,
+    /// The body before remote images were inlined, when any were
+    pub logged_body: Option<Value>,
     pub caller_questions: Vec<DecisionsIRQuestion>,
     pub api_base: String,
+    /// The deployment's key, which the host logs
     pub api_key: Option<SecretValue>,
+    /// What a credential minted for the call adds to its headers, never logged as the key
+    pub auth_headers: Vec<(String, String)>,
     pub vertex: Option<VertexTarget>,
     pub headers: Vec<(String, String)>,
     pub timeout: Option<Duration>,
@@ -64,6 +64,18 @@ pub(crate) struct PreparedCall {
 impl PreparedCall {
     pub fn provider_name(&self) -> &'static str {
         self.provider.into()
+    }
+
+    /// The body the provider is sent
+    pub fn provider_body(&self) -> Result<Value, Error> {
+        self.config
+            .transform_decisions_request(&self.model, &self.request)
+            .map_err(|error| {
+                refuse(DecisionsRefusal::CannotServe {
+                    provider: self.provider_name().to_owned(),
+                    reason: error.reason,
+                })
+            })
     }
 }
 
@@ -91,11 +103,12 @@ pub(crate) fn ported<'a>(
     Ok((provider, named.model))
 }
 
-pub(crate) fn prepare(
+pub(crate) async fn prepare(
     request: DecisionsRequest,
     provider: DecisionsProvider,
     upstream_model: String,
-    secrets: &dyn Lookup,
+    secrets: &(dyn Lookup + Sync),
+    host: Option<&dyn HostCredentials>,
 ) -> Result<PreparedCall, Error> {
     let DecisionsRequest {
         body,
@@ -177,11 +190,26 @@ pub(crate) fn prepare(
             message: config.missing_api_base_message(provider_name),
         })
     })?;
-    if api_key.is_none() && config.mints_credential(&api_base, secrets) {
-        return Err(Error::Declined(Decline::new(
-            "decisions credential minted by python",
-        )));
+    let is_runtime_arn =
+        provider == DecisionsProvider::StrandsDecider && api_base.starts_with("arn:");
+    if !is_runtime_arn && !is_plain_http_base(&api_base) {
+        return Err(match host {
+            Some(_) => refuse(DecisionsRefusal::Connection {
+                reason: format!("api_base for '{provider_name}' is not a plain http(s) URL"),
+            }),
+            None => Error::Declined(Decline::new("decisions api_base python reads")),
+        });
     }
+    let api_key = api_key.map(SecretValue::new);
+    let api_key = match (api_key, host) {
+        (None, Some(host)) => host.api_key(provider, &api_base).await?,
+        (None, None) if config.mints_credential(&api_base, secrets) => {
+            return Err(Error::Declined(Decline::new(
+                "decisions credential minted by python",
+            )));
+        }
+        (api_key, _) => api_key,
+    };
     if api_key.is_none() && config.api_key_required() {
         return Err(missing_api_key(config, provider_name));
     }
@@ -205,13 +233,31 @@ pub(crate) fn prepare(
         request: provider_request,
         caller_questions,
         api_base,
-        api_key: api_key.map(SecretValue::new),
+        api_key,
+        auth_headers: Vec::new(),
+        logged_body: None,
         vertex,
         headers,
         timeout,
         drop_params,
         pricing,
     })
+}
+
+/// Whether every URL parser reads the same host out of `api_base`. `url` finds one where Python
+/// refuses the base, which would send the key to a host the configuration did not name
+fn is_plain_http_base(api_base: &str) -> bool {
+    let Some((scheme, rest)) = api_base.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    ["http", "https"]
+        .iter()
+        .any(|known| scheme.eq_ignore_ascii_case(known))
+        && api_base.bytes().all(|byte| byte.is_ascii_graphic())
+        && !authority.is_empty()
+        && !authority.contains(['@', '\\'])
+        && url::Url::parse(api_base).is_ok()
 }
 
 fn missing_api_key(config: &dyn BaseDecisionsConfig, provider: &'static str) -> Error {
@@ -732,6 +778,29 @@ mod tests {
         .unwrap();
 
         assert_eq!(call.headers, vec![("x-trace".to_owned(), "7".to_owned())]);
+    }
+
+    #[rstest]
+    #[case::https("https://api.example.com/v1", true)]
+    #[case::upper_case_scheme("HTTPS://api.example.com", true)]
+    #[case::port_and_query("http://127.0.0.1:8000/v1?x=1", true)]
+    #[case::ipv6("http://[::1]:8000", true)]
+    #[case::at_sign_in_the_path("https://api.example.com/@cf/run", true)]
+    #[case::no_scheme("api.example.com/v1", false)]
+    #[case::other_scheme("ftp://api.example.com", false)]
+    #[case::credentials("https://user:pw@api.example.com", false)]
+    #[case::backslash_in_the_host(r"http://127.0.0.1\.example.com/x", false)]
+    #[case::backslash_before_at(r"https://api.example.com\@127.0.0.1", false)]
+    #[case::no_host("https:///v1", false)]
+    #[case::whitespace("https://api.example.com /v1", false)]
+    #[case::control_character("https://api.exa\tmple.com", false)]
+    #[case::non_ascii("https://api.ex\u{e4}mple.com", false)]
+    #[case::unreadable_port("https://api.example.com:x", false)]
+    fn a_base_two_parsers_could_read_apart_is_not_plain(
+        #[case] api_base: &str,
+        #[case] plain: bool,
+    ) {
+        assert_eq!(is_plain_http_base(api_base), plain);
     }
 
     #[rstest]

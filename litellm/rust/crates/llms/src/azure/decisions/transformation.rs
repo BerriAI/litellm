@@ -6,9 +6,7 @@ use serde_json::Value;
 use litellm_env::Lookup;
 use litellm_llms_types::formats::decisions::{DecisionsIRRequest, DecisionsIRResponse};
 
-use crate::azure_ai::common_utils::{
-    AZURE_API_BASE_ENV, AZURE_API_KEY_ENV, AZURE_OPENAI_API_KEY_ENV,
-};
+use crate::azure_ai::common_utils::AZURE_API_BASE_ENV;
 use crate::base_llm::decisions::transformation::{
     BaseDecisionsConfig, DecisionsResponseError, UnsupportedDecisionsRequest,
     api_key_header_environment,
@@ -24,8 +22,10 @@ pub struct AzureDecisionsConfig;
 pub const AZURE_DECISIONS_CONFIG: AzureDecisionsConfig = AzureDecisionsConfig;
 
 impl BaseDecisionsConfig for AzureDecisionsConfig {
+    /// None, since Python prefers a deployment's own Entra credentials to an environment key, so it
+    /// picks between them when it authenticates the call
     fn api_key_env(&self) -> &'static [&'static str] {
-        &[AZURE_OPENAI_API_KEY_ENV, AZURE_API_KEY_ENV]
+        &[]
     }
 
     fn api_base_env(&self) -> &'static [&'static str] {

@@ -17,7 +17,7 @@ use pyo3::{
     exceptions::{PyBaseException, PyException},
     gc::{PyTraverseError, PyVisit},
     prelude::*,
-    types::{PyDateTime, PyDict, PyList, PyString},
+    types::{PyDateTime, PyDict, PyList, PyString, PyType},
 };
 use serde_json::Value;
 
@@ -72,6 +72,7 @@ pub struct LegacyLogging {
     logged_call_params: Vec<LoggedCallParam>,
     /// Where the route leaves a stream's price, read once the stream is delivered.
     stream_meter: Option<StreamMeter>,
+    decline: Option<Py<PyType>>,
 }
 
 fn retry_reason(reason: &RetryReason) -> Value {
@@ -155,7 +156,16 @@ impl LegacyLogging {
             stream_starts_on_first_read: false,
             logged_call_params: Vec::new(),
             stream_meter: None,
+            decline: None,
         }
+    }
+
+    /// Leaves a call unlogged that fails with `decline` before its request was sent, since Python
+    /// then serves and logs it.
+    #[must_use]
+    pub fn with_decline_type(mut self, decline: Py<PyType>) -> Self {
+        self.decline = Some(decline);
+        self
     }
 
     /// Logs `param` in the Messages `litellm_params` for calls to its provider.
@@ -299,6 +309,10 @@ impl LegacyLogging {
             (LoggingOperation::Messages, _) => "anthropic_messages",
             (LoggingOperation::Ocr, false) => "ocr",
             (LoggingOperation::Ocr, true) => "aocr",
+            (LoggingOperation::Decisions, false) => "decisions",
+            (LoggingOperation::Decisions, true) => "adecisions",
+            (LoggingOperation::SystemOne, false) => "systemone",
+            (LoggingOperation::SystemOne, true) => "asystemone",
         }
     }
 
@@ -307,6 +321,7 @@ impl LegacyLogging {
         py: Python<'py>,
         body: &Bound<'py, PyDict>,
         sent: &Value,
+        context: &RequestContext,
         as_called: &serde_json::Map<String, Value>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let description = match self.operation {
@@ -320,6 +335,9 @@ impl LegacyLogging {
                 return messages_input::to_logged_messages(py, &content);
             }
             LoggingOperation::Ocr => "OCR document processing",
+            LoggingOperation::Decisions | LoggingOperation::SystemOne => {
+                return json_to_py(py, &context.optional_params);
+            }
         };
         Ok(PyString::new(py, description).into_any())
     }
@@ -328,7 +346,11 @@ impl LegacyLogging {
     fn logged_api_key<'a>(&self, context: &'a RequestContext) -> Option<&'a str> {
         match self.operation {
             LoggingOperation::Messages => Some(""),
-            LoggingOperation::Completion | LoggingOperation::Responses | LoggingOperation::Ocr => {
+            LoggingOperation::Completion
+            | LoggingOperation::Responses
+            | LoggingOperation::Ocr
+            | LoggingOperation::Decisions
+            | LoggingOperation::SystemOne => {
                 context.api_key.as_ref().map(|api_key| api_key.expose())
             }
         }
@@ -340,9 +362,11 @@ impl LegacyLogging {
                 url_route: "/v1/messages",
                 endpoint_type: "anthropic",
             }),
-            LoggingOperation::Completion | LoggingOperation::Responses | LoggingOperation::Ocr => {
-                None
-            }
+            LoggingOperation::Completion
+            | LoggingOperation::Responses
+            | LoggingOperation::Ocr
+            | LoggingOperation::Decisions
+            | LoggingOperation::SystemOne => None,
         }
     }
 
@@ -694,14 +718,18 @@ impl LegacyLogging {
     ) -> PyResult<HookStep<Self, Box<WireRequest>>> {
         let context = &self.as_called(py, context)?;
         let logger = self.logger()?;
-        logger.update_from_kwargs(
-            py,
-            &self.logging_kwargs(py, false)?,
-            &wire,
-            context,
-            self.logged_request_params(py, context)?.as_ref(),
-        )?;
-        let lossless = self.operation == LoggingOperation::Messages;
+        if self.operation.is_decision() {
+            logger.update_for_decision(py, &self.logging_kwargs(py, false)?, &wire, context)?;
+        } else {
+            logger.update_from_kwargs(
+                py,
+                &self.logging_kwargs(py, false)?,
+                &wire,
+                context,
+                self.logged_request_params(py, context)?.as_ref(),
+            )?;
+        }
+        let lossless = self.operation == LoggingOperation::Messages || self.operation.is_decision();
         let body = if lossless {
             json_to_py(py, &wire.body)?
         } else {
@@ -709,7 +737,11 @@ impl LegacyLogging {
         }
         .cast_into::<PyDict>()?;
         let mut as_called = serde_json::Map::new();
-        for (name, sent) in wire.body.as_object().into_iter().flatten() {
+        let caller_params = wire
+            .body
+            .as_object()
+            .filter(|_| !self.operation.is_decision());
+        for (name, sent) in caller_params.into_iter().flatten() {
             if let Some(value) = self.caller_value(py, name, sent)? {
                 if lossless && messages_input::is_caller_scalar(&value) {
                     as_called.insert(name.clone(), json_from_py(&value)?);
@@ -734,7 +766,7 @@ impl LegacyLogging {
             url: wire.url.clone(),
             context: context.clone(),
         });
-        let input = self.logged_input(py, &body, &wire.body, &as_called)?;
+        let input = self.logged_input(py, &body, &wire.body, context, &as_called)?;
         self.logger()?.pre_call(
             py,
             &input,
@@ -743,10 +775,11 @@ impl LegacyLogging {
             &headers,
             &wire.url,
         )?;
-        if self.operation == LoggingOperation::Messages
-            && self.asynchronous
-            && !context.host_transport
-            && self.times_provider_exchange(py)?
+        if self.asynchronous
+            && (self.operation.is_decision()
+                || self.operation == LoggingOperation::Messages
+                    && !context.host_transport
+                    && self.times_provider_exchange(py)?)
         {
             self.api_started = Some(epoch_seconds());
         }
@@ -812,6 +845,9 @@ impl LegacyLogging {
                 return Ok(HookStep::Ready(()));
             }
         };
+        if self.operation.is_decision() {
+            return Ok(HookStep::Ready(()));
+        }
         let logger = self.logger()?.object(py);
         if self.messages_cache_hit() {
             logger
@@ -873,6 +909,10 @@ impl LegacyLogging {
         py: Python<'_>,
         raw: &RawResponse,
     ) -> PyResult<HookStep<Self, ()>> {
+        if self.operation.is_decision() {
+            self.close_api_window(py, epoch_seconds())?;
+            return Ok(HookStep::Ready(()));
+        }
         if self.operation == LoggingOperation::Messages {
             // Python's Messages handler never calls `post_call` at receipt: it stores the raw
             // response, and logging replays it through `AnthropicConfig.transform_response`.
@@ -973,6 +1013,12 @@ impl LegacyLogging {
         self.error = Some(error.clone_ref(py).into_value(py));
         if self.logger.is_some() {
             self.close_api_window(py, timing.end_time)?;
+        }
+        if let Some(decline) = &self.decline
+            && self.request.is_none()
+            && error.matches(py, decline.bind(py))?
+        {
+            return Ok(HookStep::Ready(()));
         }
         if self.stream.is_some() {
             return self.stream_failure(py, origin == FailureOrigin::DetachedStream);
@@ -1078,6 +1124,7 @@ impl PythonOwned for LegacyLogging {
         visit.call(&self.end)?;
         visit.call(&self.response)?;
         visit.call(&self.error)?;
+        visit.call(&self.decline)?;
         if let Some(stream) = &self.stream {
             visit.call(&stream.head)?;
             visit.call(&stream.chunks)?;
@@ -1165,6 +1212,10 @@ kwargs = {'logger': logger, 'document': document}
     #[case::async_messages(crate::LoggingOperation::Messages, true, "anthropic_messages")]
     #[case::sync_ocr(crate::LoggingOperation::Ocr, false, "ocr")]
     #[case::async_ocr(crate::LoggingOperation::Ocr, true, "aocr")]
+    #[case::sync_decisions(crate::LoggingOperation::Decisions, false, "decisions")]
+    #[case::async_decisions(crate::LoggingOperation::Decisions, true, "adecisions")]
+    #[case::sync_systemone(crate::LoggingOperation::SystemOne, false, "systemone")]
+    #[case::async_systemone(crate::LoggingOperation::SystemOne, true, "asystemone")]
     fn operation_selects_the_legacy_setup_and_deployment_hook_contract(
         #[case] operation: crate::LoggingOperation,
         #[case] asynchronous: bool,
@@ -2019,6 +2070,116 @@ assert recovered_error == {'attempt': 1, 'status_code': 400, 'trigger': 'thinkin
         }
     }
 
+    #[rstest]
+    #[case::per_query("parallel_ai", "https://provider.invalid/v1", Some(0.5), None)]
+    #[case::other_provider("typesafe", "https://provider.invalid/v1", None, None)]
+    #[case::vertex_location(
+        "vertex_ai",
+        "https://provider.invalid/v1/projects/p/locations/eu/decisions",
+        None,
+        Some("eu")
+    )]
+    fn a_decision_logs_its_own_body_and_only_the_params_it_is_priced_by(
+        #[case] provider: &str,
+        #[case] url: &str,
+        #[case] per_query: Option<f64>,
+        #[case] location: Option<&str>,
+        #[values(false, true)] asynchronous: bool,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let locals = namespace(py, PAYLOAD_LOGGER);
+            run(
+                py,
+                &locals,
+                c"
+kwargs['input_cost_per_query'] = 0.5
+kwargs['ocr_cost_per_page'] = 9
+kwargs['questions'] = ['the caller asked']
+",
+            );
+            let mut logging = LegacyLogging {
+                operation: crate::LoggingOperation::Decisions,
+                logger: Some(PythonLogger::new(local(&locals, "logger").unbind())),
+                ..legacy_call(py, &locals, asynchronous)
+            };
+            let wire = WireRequest {
+                url: url.into(),
+                body: json!({"questions": ["the caller asked"], "image": "inlined"}),
+                ..route_wire()
+            };
+            let context = RequestContext {
+                custom_llm_provider: provider.into(),
+                optional_params: json!({"image": "remote"}),
+                ..route_context()
+            };
+            let (_, step) = send_and_receive(py, &mut logging, wire, &context);
+            assert!(matches!(step, HookStep::Ready(_)));
+            locals.set_item("url", url).unwrap();
+            locals.set_item("per_query", per_query).unwrap();
+            locals.set_item("location", location).unwrap();
+            locals.set_item("asynchronous", asynchronous).unwrap();
+            run(
+                py,
+                &locals,
+                c"
+params = {'litellm_call_id': None, 'api_base': url, 'input_cost_per_query': per_query}
+if location is not None:
+    params['vertex_location'] = location
+assert logger.update['litellm_params'] == params, logger.update
+assert logger.update['optional_params'] == {}
+assert logger.pre_input == {'image': 'remote'}
+assert logger.pre['complete_input_dict'] == {'questions': ['the caller asked'], 'image': 'inlined'}
+assert logger.pre['complete_input_dict']['questions'] is not kwargs['questions']
+assert logger.names() == ['pre_call']
+assert ('llm_api_duration_ms' in logger.model_call_details) is asynchronous
+",
+            );
+        });
+    }
+
+    #[rstest]
+    #[case::declined(true, c"assert logger.names() == []")]
+    #[case::failed(false, c"assert logger.names() == ['failure_handler']")]
+    fn a_call_python_will_serve_instead_logs_nothing(
+        #[case] declined: bool,
+        #[case] expected: &CStr,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let locals = namespace(py, PAYLOAD_LOGGER);
+            let mut logging = LegacyLogging {
+                operation: crate::LoggingOperation::Decisions,
+                logger: Some(PythonLogger::new(local(&locals, "logger").unbind())),
+                ..legacy_call(py, &locals, false)
+            }
+            .with_decline_type(
+                py.get_type::<pyo3::exceptions::PyNotImplementedError>()
+                    .unbind(),
+            );
+            let error = if declined {
+                pyo3::exceptions::PyNotImplementedError::new_err("python serves it")
+            } else {
+                pyo3::exceptions::PyValueError::new_err("refused")
+            };
+
+            let step = logging
+                .failure_handler(
+                    py,
+                    litellm_host::lifecycle::Timing {
+                        start_time: 0.0,
+                        end_time: 1.0,
+                    },
+                    litellm_host::lifecycle::FailureOrigin::Call,
+                    &error,
+                )
+                .unwrap();
+
+            assert!(matches!(step, HookStep::Ready(())));
+            run(py, &locals, expected);
+        });
+    }
+
     /// A Python object owning one `LegacyLogging`, so the interpreter's collector sees the
     /// edges the adapter reports and clears them the way the driver's `Execution` does.
     #[pyclass(weakref)]
@@ -2165,6 +2326,39 @@ logger.post[2]['headers']['owner'] = retained
 logger.pre = logger.post = None
 reference = weakref.ref(retained)
 del retained
+gc.collect()
+assert reference() is None
+",
+            );
+        });
+    }
+
+    #[rstest::rstest]
+    fn a_cycle_through_the_decline_class_is_collected() {
+        Python::initialize();
+        Python::attach(|py| {
+            let locals = namespace(py, PAYLOAD_LOGGER);
+            run(py, &locals, c"class Declined(Exception): pass");
+            let logging = legacy_call(py, &locals, false)
+                .with_decline_type(local(&locals, "Declined").cast_into().unwrap().unbind());
+            let retained = Py::new(
+                py,
+                Retained {
+                    logging: Some(logging),
+                },
+            )
+            .unwrap();
+            locals.set_item("retained", retained).unwrap();
+            run(
+                py,
+                &locals,
+                c"
+import gc
+import weakref
+
+Declined.owner = retained
+reference = weakref.ref(retained)
+del retained, Declined
 gc.collect()
 assert reference() is None
 ",
