@@ -1707,6 +1707,10 @@ class ModelResponseIterator:
             self.chunk_type = "accumulated_json"
             return self._handle_accumulated_json_chunk(data_str)
 
+    @property
+    def response(self) -> httpx.Response | None:
+        return self._response
+
     # Sync iterator
     def close(self) -> None:
         response: Final = self._response

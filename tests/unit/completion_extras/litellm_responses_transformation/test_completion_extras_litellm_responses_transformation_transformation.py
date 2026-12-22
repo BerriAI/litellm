@@ -9378,3 +9378,33 @@ def test_bounded_call_id_fields_gives_a_long_id_repeated_across_items_one_replac
 
     assert len(set(sent_ids)) == 1 and sent_ids[0] != long_id, sent_ids
     assert isinstance(sent_ids[0], str) and len(sent_ids[0]) <= 64, sent_ids
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "adds_persistent_requirements"),
+    [("xai", "grok-4.20-multi-agent-latest", False), ("openai", "gpt-6.3-astra", True)],
+)
+def test_bridge_adds_the_clock_and_deadline_only_for_a_backend_that_takes_persistent_reasoning(
+    provider: str, model: str, adds_persistent_requirements: bool
+) -> None:
+    persistent: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
+    request: Final = LiteLLMResponsesTransformationHandler().transform_request(
+        model=model,
+        messages=[
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "hi"},
+            {"role": "user", "content": "and again"},
+        ],
+        optional_params={"reasoning_effort": persistent},
+        litellm_params={"custom_llm_provider": provider},
+        headers={},
+        litellm_logging_obj=Mock(),
+    )
+    sent_tools: Final = cast(list[Mapping[str, object]], request.get("tools") or [])
+    sent_input: Final = cast(list[Mapping[str, object]], request["input"])
+    timing_items: Final = [
+        item for item in sent_input if item.get("type") in ("reasoning_deadline", "current_time_reminder")
+    ]
+    assert cast(Mapping[str, object], request["reasoning"]).get("experimental") == persistent["experimental"]
+    assert any(tool.get("type") == "clock" for tool in sent_tools) is adds_persistent_requirements
+    assert bool(timing_items) is adds_persistent_requirements
