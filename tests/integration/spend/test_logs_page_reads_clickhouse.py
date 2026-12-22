@@ -45,7 +45,6 @@ _URL: Final = "/spend/logs/ui"
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 _JSON: Final = TypeAdapter(list[JsonValue])
 _TIME_COLUMNS: Final = frozenset({"start_time", "end_time", "completion_start_time"})
-_SESSION_COLUMNS: Final = re.compile(r"FROM \(SELECT (.*?), start_time FROM spend_logs", re.DOTALL)
 _ARRAY_ITEM: Final = re.compile(r"'((?:[^'\\]|\\.)*)'")
 _SELECT_LIST: Final = re.compile(r"^\s*SELECT\s+(.*?)\s+FROM\s", re.IGNORECASE | re.DOTALL)
 _ALIASED: Final = re.compile(r"^(.*)\s+AS\s+`?(\w+)`?$", re.IGNORECASE | re.DOTALL)
@@ -292,6 +291,47 @@ def _form(request: Request) -> dict[str, str]:
     }
 
 
+_PICKED_TIMES: Final = MappingProxyType(
+    {"start_ms": "start_time", "end_ms": "end_time", "completion_start_ms": "completion_start_time"}
+)
+_PICKED_COLUMNS: Final = frozenset(
+    {
+        *_PICKED_TIMES,
+        "request_id",
+        "litellm_call_id",
+        "call_type",
+        "api_key",
+        "spend",
+        "total_tokens",
+        "prompt_tokens",
+        "completion_tokens",
+        "model",
+        "model_id",
+        "model_group",
+        "custom_llm_provider",
+        "api_base",
+        "user",
+        "metadata",
+        "cache_hit",
+        "request_tags",
+        "team_id",
+        "organization_id",
+        "end_user",
+        "session_id",
+        "status",
+        "error_str",
+    }
+)
+
+
+def _picked_column(name: str, row: Mapping[str, JsonValue]) -> JsonValue:
+    """A column of the request that represents a session read by name, under the name the read gives it."""
+    if name not in _PICKED_TIMES:
+        return row[name]
+    value: Final = row[_PICKED_TIMES[name]]
+    return None if value is None else str(value)
+
+
 @dataclass(frozen=True, slots=True)
 class _Query:
     sql: str
@@ -346,7 +386,7 @@ class _FakeClickHouse:
             reverse=" DESC" in sql.upper() or "picked_sessions" in parameters,
         )
         if "GROUP BY" in sql:
-            return self._sessions(sql, matching, parameters)
+            return self._sessions(sql, matching, parameters, stored)
         items: Final = _select_items(sql)
         if "count()" in sql:
             return [{_name_and_expression(items[0])[0]: str(len(matching))}]
@@ -355,28 +395,42 @@ class _FakeClickHouse:
         return [dict(_cell(item, row) for item in items) for row in matching[offset : offset + limit]]
 
     def _sessions(
-        self, sql: str, matching: Sequence[Mapping[str, JsonValue]], parameters: Mapping[str, str]
+        self,
+        sql: str,
+        matching: Sequence[Mapping[str, JsonValue]],
+        parameters: Mapping[str, str],
+        stored: Sequence[Mapping[str, JsonValue]],
     ) -> list[dict[str, JsonValue]]:
-        """``matching`` is in page order, so a session's place is that of its first request, which represents it."""
+        """``matching`` is in page order, so a session's place is that of its first request, which represents it.
+        A pick names each session of the page, and a read by name returns each named session whole, counting every
+        request of it inside the window whatever the filter keeps."""
         representatives: Final = {_session(row): row for row in reversed(matching)}
         ordered: Final = tuple(row for row in matching if representatives[_session(row)] is row)
         if sql.startswith("SELECT count()"):
             return [{"total": str(len(ordered))}]
-        shown: Final = (
-            tuple(row for row in ordered if _session(row) in _picked(parameters))
-            if "picked_sessions" in parameters
-            else _session_page(ordered, parameters, newest_first=" DESC" in sql.upper())
+        if "picked_sessions" not in parameters:
+            return [
+                {
+                    "session_key": _session(row)[0],
+                    "session_api_key": _session(row)[1],
+                    "last_activity_ms": str(_started(row)),
+                }
+                for row in _session_page(ordered, parameters, newest_first=" DESC" in sql.upper())
+            ]
+        window: Final = {name: parameters[_PARAM[name]] for name in ("start", "end") if _PARAM[name] in parameters}
+        in_window: Final = tuple(
+            row for row in stored if _matches(row, {_PARAM[name]: at for name, at in window.items()})
         )
-        columns: Final = _SESSION_COLUMNS.search(sql)
-        assert columns is not None, f"The fake ClickHouse cannot read the columns of {sql!r}"
-        items: Final = _select_items(f"SELECT {columns.group(1)} FROM spend_logs")
+        names: Final = tuple(_name_and_expression(item)[0] for item in _select_items(sql))
         return [
             {
-                **dict(_cell(item, row) for item in items),
+                **{name: _picked_column(name, row) for name in names if name in _PICKED_COLUMNS},
                 "last_activity_ms": str(_started(row)),
                 **_session_totals(tuple(member for member in matching if _session(member) == _session(row))),
+                "session_total_count": str(sum(_session(member) == _session(row) for member in in_window)),
             }
-            for row in shown
+            for row in ordered
+            if _session(row) in _picked(parameters)
         ]
 
     def mark(self) -> int:

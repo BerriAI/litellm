@@ -139,10 +139,18 @@ class FakeClickHouse:
     async def list_spend_log_sessions(
         self, params: Mapping[str, object], *, descending: bool
     ) -> Sequence[Mapping[str, object]]:
+        """The sessions ``session_rows`` hold, as the statement that picks a page of sessions names them."""
         self.session_pages.append((params, descending))
         if self.error is not None:
             raise self.error
-        return self.session_rows
+        return [
+            {
+                "session_key": row["session_id"] or row["request_id"],
+                "session_api_key": row["api_key"],
+                "last_activity_ms": row["last_activity_ms"],
+            }
+            for row in self.session_rows
+        ]
 
     async def list_picked_spend_log_sessions(self, params: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
         self.picked.append(params)
@@ -906,7 +914,7 @@ def test_session_models_stop_at_ten_and_say_so(stored: int, truncated: bool) -> 
 
 
 @pytest.mark.usefixtures("reads_from_clickhouse", "postgres")
-def test_grouped_logs_page_reads_sessions_one_past_the_page_in_two_statements(
+def test_grouped_logs_page_picks_sessions_one_past_the_page_and_reads_the_shown_ones_by_name(
     client: TestClient, clickhouse: FakeClickHouse
 ) -> None:
     clickhouse.session_rows = [
@@ -927,6 +935,9 @@ def test_grouped_logs_page_reads_sessions_one_past_the_page_in_two_statements(
         {**_WINDOW_MS, **_SESSION_FILTER, "limit": SPEND_LOGS_PAGINATION_COUNT_CAP + 1}
     ]
     assert clickhouse.calls == 2
+    assert [
+        (picked["picked_sessions"], picked["picked_api_keys"], picked["start_ms"]) for picked in clickhouse.picked
+    ] == [(("chat", "req-lone", "other"), ("key-hash", "key-hash", "key-2"), _WINDOW_MS["start_ms"])]
     body: Final = response.json()
     assert [row["request_id"] for row in body["data"]] == ["req-chat", "req-lone", "req-other"]
     assert [row["session_total_count"] for row in body["data"]] == [4, 1, 2]
@@ -1361,6 +1372,17 @@ def _position(session: Mapping[str, object]) -> tuple[int, str, str]:
     return (_ms(session["last_activity_ms"]), *_pair(session))
 
 
+def _pick(session: Mapping[str, object]) -> Mapping[str, object]:
+    """What the statement that picks a page of sessions returns of one."""
+    session_key, api_key = _pair(session)
+    return {
+        "session_key": session_key,
+        "session_api_key": api_key,
+        "last_activity_ms": session["last_activity_ms"],
+        "session_total_spend": session["session_total_spend"],
+    }
+
+
 @dataclass
 class StoredLogs:
     """Answers each read from the logs it holds as the ClickHouse statements do, and records every read's window."""
@@ -1374,14 +1396,13 @@ class StoredLogs:
     vanished: Sequence[tuple[str, str]] = ()
     picked_models: list[str] = field(default_factory=list)
 
+    def _in_window(self, params: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
+        start_ms, end_ms = _window(params)
+        return [log for log in self.logs if start_ms <= _ms(log["start_ms"]) <= end_ms]
+
     def _within(self, params: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
         """The logs inside the window that the ``model`` filter, the one filter this storage honors, keeps."""
-        start_ms, end_ms = _window(params)
-        return [
-            log
-            for log in self.logs
-            if start_ms <= _ms(log["start_ms"]) <= end_ms and params["model"] in ("", log.get("model"))
-        ]
+        return [log for log in self._in_window(params) if params["model"] in ("", log.get("model"))]
 
     def _sessions(self, params: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
         within: Final = self._within(params)
@@ -1412,7 +1433,7 @@ class StoredLogs:
             for session in ordered
             if not params["has_cursor"] or (_position(session) < cursor if descending else _position(session) > cursor)
         ]
-        return after[_ms(params["offset"]) :][: _ms(params["limit"])]
+        return [_pick(session) for session in after[_ms(params["offset"]) :][: _ms(params["limit"])]]
 
     async def list_picked_spend_log_sessions(self, params: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
         sessions, api_keys = params["picked_sessions"], params["picked_api_keys"]
@@ -1421,8 +1442,9 @@ class StoredLogs:
         picked: Final = tuple(zip(sessions, api_keys, strict=True))
         self.picked_reads.append((_window(params), picked))
         self.picked_models.append(str(params["model"]))
+        in_window: Final = self._in_window(params)
         return [
-            session
+            {**session, "session_total_count": sum(_pair(log) == _pair(session) for log in in_window)}
             for session in reversed(self._sessions(params))
             if _pair(session) in picked and _pair(session) not in self.vanished
         ]
@@ -1594,7 +1616,7 @@ def test_page_out_of_newest_first_order_reads_the_whole_window_and_its_count_is_
     assert body["total_is_capped"] is True
     assert stored.page_reads + stored.session_reads == [_WHOLE]
     assert stored.count_reads + stored.session_count_reads == [_NEWEST[0]]
-    assert stored.picked_reads == []
+    assert [window for window, _ in stored.picked_reads] == [_WHOLE] * bool(overrides.get("group_by_session"))
 
 
 @pytest.mark.parametrize(
@@ -1602,7 +1624,6 @@ def test_page_out_of_newest_first_order_reads_the_whole_window_and_its_count_is_
     [
         pytest.param({"request_id": "new-1"}, id="one-request"),
         pytest.param({"search": "new-1", "search_all_time": True}, id="search-at-any-time"),
-        pytest.param({"session_id": "chat", "session_exact": True}, id="one-session"),
         pytest.param({"status_filter": "success", "group_by_session": True}, id="sessions-by-outcome"),
         pytest.param(_SESSIONS_OF_ONE_REQUEST, id="sessions-of-one-request"),
     ],
@@ -1612,7 +1633,7 @@ def test_read_no_slice_can_settle_is_one_statement_each_for_page_and_count(overr
     _read(stored, _request(**overrides))
     assert stored.page_reads + stored.session_reads == [_WHOLE]
     assert stored.count_reads + stored.session_count_reads == [_WHOLE]
-    assert [window for window, _ in stored.picked_reads] == [_WHOLE] * (overrides == _SESSIONS_OF_ONE_REQUEST)
+    assert [window for window, _ in stored.picked_reads] == [_WHOLE] * bool(overrides.get("group_by_session"))
 
 
 def test_read_without_a_window_is_not_sliced() -> None:
@@ -1640,9 +1661,7 @@ def test_sessions_picked_from_a_slice_are_totalled_over_the_whole_window() -> No
     assert (data[0]["session_total_count"], data[0]["session_total_spend"]) == (2, 2.5)
     assert (body["has_more"], body["next_session_cursor"]) == (True, f"{_END_MS - 3}|key-2|chat")
     assert stored.session_reads == [_NEWEST[0]]
-    assert stored.picked_reads == [
-        (_WHOLE, (("chat", "key-1"), ("lone", "key-1"), ("chat", "key-2"), ("agent", "key-1")))
-    ]
+    assert stored.picked_reads == [(_WHOLE, (("chat", "key-1"), ("lone", "key-1"), ("chat", "key-2")))]
 
 
 def test_slice_holding_exactly_a_page_of_sessions_does_not_settle_the_page() -> None:
@@ -1652,17 +1671,17 @@ def test_slice_holding_exactly_a_page_of_sessions_does_not_settle_the_page() -> 
     body: Final = _read(stored, _request(group_by_session=True))
     assert (_ids(body), body["has_more"]) == (["new-0", "new-1", "new-2"], True)
     assert stored.session_reads == [_NEWEST[0], _NEWEST[1], _WHOLE]
-    assert stored.picked_reads == []
+    assert [window for window, _ in stored.picked_reads] == [_WHOLE]
 
 
-def test_sessions_the_whole_window_was_read_for_are_not_read_again() -> None:
+def test_sessions_picked_from_the_whole_window_are_read_whole_by_name_once() -> None:
     stored: Final = StoredLogs([_log("a", _END_MS, "chat"), _log("b", _SLICED_START_MS, "chat")])
     body: Final = _read(stored, _request(group_by_session=True))
     data: Final = body["data"]
     assert isinstance(data, list)
     assert (_ids(body), data[0]["session_total_count"], body["has_more"]) == (["a"], 2, False)
     assert stored.session_reads == stored.session_count_reads == [_NEWEST[0], _NEWEST[2], _WHOLE]
-    assert stored.picked_reads == []
+    assert stored.picked_reads == [(_WHOLE, (("chat", "key-1"),))]
 
 
 def test_session_count_settles_on_the_slice_sized_from_what_the_newest_slice_held() -> None:
@@ -1724,18 +1743,22 @@ def test_cursor_past_the_window_end_is_sliced_back_from_the_window_end() -> None
     assert stored.session_reads == [_NEWEST[0]]
 
 
-@pytest.mark.parametrize("gone", ["new-1", "new-3"], ids=["on-the-page", "one-past-the-page"])
-def test_picked_session_that_is_gone_when_read_whole_does_not_end_the_paging(gone: str) -> None:
+@pytest.mark.parametrize(
+    ("gone", "shown"),
+    [
+        pytest.param("new-1", ["new-0", "new-2"], id="on-the-page"),
+        pytest.param("new-3", ["new-0", "new-1", "new-2"], id="one-past-the-page"),
+    ],
+)
+def test_picked_session_that_is_gone_when_read_whole_leaves_the_page_but_not_the_paging(
+    gone: str, shown: Sequence[str]
+) -> None:
     stored: Final = StoredLogs(
         [_log(f"new-{index}", _END_MS - index) for index in range(5)], vanished=[(gone, "key-1")]
     )
     body: Final = _read(stored, _request(group_by_session=True))
-    assert (_ids(body), body["has_more"], body["next_session_cursor"]) == (
-        ["new-0", "new-1", "new-2"],
-        True,
-        f"{_END_MS - 2}|key-1|new-2",
-    )
-    assert stored.picked_reads != []
+    assert (_ids(body), body["has_more"], body["next_session_cursor"]) == (shown, True, f"{_END_MS - 2}|key-1|new-2")
+    assert [pairs for _, pairs in stored.picked_reads] == [(("new-0", "key-1"), ("new-1", "key-1"), ("new-2", "key-1"))]
 
 
 def _chat() -> StoredLogs:
@@ -1760,35 +1783,32 @@ def test_filter_that_keeps_one_request_of_a_session_still_counts_the_session_ins
         ("chat-1", 3, 0.5),
         ("lone", 1, None),
     ]
-    assert stored.picked_reads == [(_WHOLE, (("chat", "key-1"),))]
-    assert stored.picked_models == [""]
+    assert stored.picked_reads == [(_WHOLE, (("chat", "key-1"), ("lone", "key-1")))]
+    assert stored.picked_models == ["gpt"]
 
 
 @pytest.mark.parametrize(
     "overrides",
     [{}, {"status_filter": "success"}, {"sort_by": "spend"}, {"span_call_types": {"agent": ("asend_message",)}}],
 )
-def test_sessions_no_request_filter_narrows_are_not_counted_again(overrides: Mapping[str, object]) -> None:
+def test_sessions_are_counted_by_the_one_read_by_name(overrides: Mapping[str, object]) -> None:
     stored: Final = _chat()
     body: Final = _read(stored, _request(group_by_session=True, page_size=10, **overrides))
     data: Final = body["data"]
     assert isinstance(data, list)
     assert [row["session_total_count"] for row in data] == [3, 1]
-    assert stored.picked_reads == []
+    assert len(stored.picked_reads) == 1
 
 
-def test_filtered_page_of_requests_without_sessions_is_not_counted_again() -> None:
+def test_filtered_page_of_requests_without_sessions_reads_them_by_request_id() -> None:
     stored: Final = StoredLogs([{**_log("lone", _END_MS - 4), "model": "gpt"}])
     assert _ids(_read(stored, _request(group_by_session=True, model="gpt"))) == ["lone"]
-    assert stored.picked_reads == []
+    assert [pairs for _, pairs in stored.picked_reads] == [(("lone", "key-1"),)]
 
 
-def test_filtered_session_gone_when_counted_keeps_the_count_of_its_filtered_requests() -> None:
+def test_filtered_session_gone_when_read_whole_leaves_the_page() -> None:
     stored: Final = StoredLogs(_chat().logs, vanished=[("chat", "key-1")])
-    body: Final = _read(stored, _request(group_by_session=True, model="gpt"))
-    data: Final = body["data"]
-    assert isinstance(data, list)
-    assert [row["session_total_count"] for row in data] == [1, 1]
+    assert _ids(_read(stored, _request(group_by_session=True, model="gpt"))) == ["lone"]
 
 
 def _counts_and_spend(body: Mapping[str, object]) -> Sequence[tuple[object, object, object]]:
@@ -1899,7 +1919,7 @@ class SlicesNeverAnswer(StoredLogs):
 
 
 @pytest.mark.parametrize("grouped", [False, True], ids=["requests", "sessions"])
-def test_slices_that_do_not_answer_within_their_allowance_are_given_up_for_the_whole_window(
+def test_slices_that_do_not_answer_within_their_allowance_are_raced_by_the_whole_window(
     monkeypatch: pytest.MonkeyPatch, grouped: bool
 ) -> None:
     monkeypatch.setattr(clickhouse_spend_logs, "_SLICING_SECONDS", 0.01)
@@ -1912,6 +1932,109 @@ def test_slices_that_do_not_answer_within_their_allowance_are_given_up_for_the_w
     assert (_ids(body), body["total"], body["total_is_capped"]) == (["new-0", "new-1", "older-3"], 5, True)
     assert stored.page_reads + stored.session_reads == [_WHOLE]
     assert stored.count_reads + stored.session_count_reads == [_WHOLE]
+
+
+@dataclass
+class WholeWindowNeverAnswers(StoredLogs):
+    """Answers a statement over part of the window after ``slice_seconds``, and never answers one over the whole
+    window, recording every read that was cancelled while it waited."""
+
+    slice_seconds: float = 0.0
+    cancelled: list[_Window] = field(default_factory=list)
+
+    async def _part_late_or_never(self, params: Mapping[str, object]) -> None:
+        try:
+            await asyncio.sleep(self.slice_seconds) if _window(params) != _WHOLE else await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled.append(_window(params))
+            raise
+
+    async def list_spend_logs(
+        self, params: Mapping[str, object], *, descending: bool
+    ) -> Sequence[Mapping[str, object]]:
+        await self._part_late_or_never(params)
+        return await super().list_spend_logs(params, descending=descending)
+
+    async def count_spend_logs(self, params: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
+        await self._part_late_or_never(params)
+        return await super().count_spend_logs(params)
+
+    async def list_spend_log_sessions(
+        self, params: Mapping[str, object], *, descending: bool
+    ) -> Sequence[Mapping[str, object]]:
+        await self._part_late_or_never(params)
+        return await super().list_spend_log_sessions(params, descending=descending)
+
+    async def count_spend_log_sessions(self, params: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
+        await self._part_late_or_never(params)
+        return await super().count_spend_log_sessions(params)
+
+
+@pytest.mark.parametrize("grouped", [False, True], ids=["requests", "sessions"])
+def test_slices_that_answer_after_their_allowance_still_answer_and_stop_the_whole_window_read(
+    monkeypatch: pytest.MonkeyPatch, grouped: bool
+) -> None:
+    monkeypatch.setattr(clickhouse_spend_logs, "_SLICING_SECONDS", 0.01)
+    stored: Final = WholeWindowNeverAnswers(
+        [*(_log(f"new-{index}", _END_MS - index) for index in range(6)), _log("old", _SLICED_START_MS)],
+        slice_seconds=0.05,
+    )
+    body: Final = _read(stored, _request(group_by_session=grouped))
+    assert (_ids(body), body["total"], body["total_is_capped"]) == (["new-0", "new-1", "new-2"], 5, True)
+    assert stored.page_reads + stored.session_reads == [_NEWEST[0]]
+    assert stored.count_reads + stored.session_count_reads == [_NEWEST[0]]
+    assert stored.cancelled == [_WHOLE, _WHOLE]
+
+
+@dataclass
+class SlicesAnswerLast(StoredLogs):
+    """Answers a statement over the whole window at once and one over part of it after ``slice_seconds``, recording
+    every read that was cancelled while it waited."""
+
+    slice_seconds: float = 1.0
+    cancelled: list[_Window] = field(default_factory=list)
+
+    async def _part_late(self, params: Mapping[str, object]) -> None:
+        try:
+            await asyncio.sleep(self.slice_seconds if _window(params) != _WHOLE else 0.05)
+        except asyncio.CancelledError:
+            self.cancelled.append(_window(params))
+            raise
+
+    async def list_spend_logs(
+        self, params: Mapping[str, object], *, descending: bool
+    ) -> Sequence[Mapping[str, object]]:
+        await self._part_late(params)
+        return await super().list_spend_logs(params, descending=descending)
+
+    async def count_spend_logs(self, params: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
+        await self._part_late(params)
+        return await super().count_spend_logs(params)
+
+
+def test_whole_window_that_answers_first_is_the_answer_and_stops_the_slices(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(clickhouse_spend_logs, "_SLICING_SECONDS", 0.01)
+    stored: Final = SlicesAnswerLast(
+        [*(_log(f"new-{index}", _END_MS - index) for index in range(6)), _log("old", _SLICED_START_MS)]
+    )
+    body: Final = _read(stored, _request())
+    assert (_ids(body), body["total"], body["total_is_capped"]) == (["new-0", "new-1", "new-2"], 5, True)
+    assert (stored.page_reads, stored.count_reads) == ([_WHOLE], [_WHOLE])
+    assert stored.cancelled == [_NEWEST[0], _NEWEST[0]]
+
+
+@pytest.mark.parametrize("grouped", [False, True], ids=["requests", "sessions"])
+def test_sessions_named_past_what_one_statement_takes_are_read_in_batches(
+    monkeypatch: pytest.MonkeyPatch, grouped: bool
+) -> None:
+    monkeypatch.setattr(clickhouse_spend_logs, "_PICKED_BYTES", 44)
+    stored: Final = StoredLogs([_log(f"new-{index}", _END_MS - index, f"session-{index}") for index in range(6)])
+    body: Final = _read(stored, _request(group_by_session=grouped, session_totals=not grouped, page_size=5))
+    assert _ids(body) == [f"new-{index}" for index in range(5)]
+    assert [len(pairs) for _, pairs in stored.picked_reads] == [2, 2, 1]
+    assert [pair for _, pairs in stored.picked_reads for pair in pairs] == [
+        (f"session-{index}", "key-1") for index in range(5)
+    ]
 
 
 def _moment(rng: random.Random) -> int:
@@ -1978,4 +2101,4 @@ def test_sliced_read_is_the_whole_window_read(
     at_once: Final = StoredLogs(logs)
     assert in_slices == _pages(at_once, request)
     assert set(at_once.page_reads + at_once.count_reads + at_once.session_reads) == {_WHOLE}
-    assert at_once.picked_reads == []
+    assert {window for window, _ in at_once.picked_reads} <= {_WHOLE}

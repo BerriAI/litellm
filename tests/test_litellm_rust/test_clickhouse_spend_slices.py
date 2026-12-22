@@ -172,7 +172,7 @@ async def test_sliced_read_of_a_real_table_is_the_whole_window_read(
     assert in_slices == await _pages(seeded, at_once, request)
     assert in_slices[0]["data"] or page == 3
     assert set(at_once.page_reads) == {whole}
-    assert at_once.picked_reads == []
+    assert set(at_once.picked_reads) <= {whole}
     assert (sliced.page_reads[0] == whole) == (grouped and sort_order == "asc")
     assert set(sliced.picked_reads) <= {whole}
-    assert bool(sliced.picked_reads) == (grouped and sort_order == "desc") or page == 3
+    assert bool(sliced.picked_reads) == (grouped and bool(in_slices[0]["data"]))
