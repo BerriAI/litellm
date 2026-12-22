@@ -137,6 +137,7 @@ from litellm.litellm_core_utils.model_cost_table import (
     VersionCached,
     changed_in_place,
     model_cost_version,
+    published,
 )
 from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
 from litellm.litellm_core_utils.model_retirement import is_hidden_as_retired
@@ -3488,12 +3489,26 @@ def uses_anthropic_tokenizer(model: str) -> bool:
 HuggingFaceTokenizerKind = Literal["cohere", "anthropic", "deepseek", "llama2", "llama3"]
 
 _DEEPSEEK_TOKENIZER_MODEL: Final = re.compile(
-    r"deepseek[-_.](?:(?:chat[-_.])?v[34]|r1(?:-0528)?(?:-(?:turbo|tput|basic|maas|671b|v1:0)|:(?:671b|free)"
+    r"deepseek[-_.](?:(?:chat[-_.])?v[34]|r1(?:-0528)?(?:-(?:turbo|tput|basic|maas|671b|v1:0|fast)|:(?:671b(?:-[\w.]+)*|free)"
     r"|/community)$|r1-0528$)"
-    r"|(?:^|/)(?:azure_ai|deepseek(?:-ai)?|fireworks/models|kyma|sambanova|snowflake|streamlake)/deepseek[-_.]r1$"
+    r"|(?:^|/)(?:azure|azure_ai|deepseek(?:-ai)?|fireworks/models|github|kyma|sambanova|snowflake|streamlake)/deepseek[-_.]r1$"
     r"|(?:^|/)deepseek-(?:chat|reasoner|flash)(?::free)?$",
     re.IGNORECASE,
 )
+
+
+def _cost_map_tokenizer(model: str) -> object:
+    rows: Final = (as_str_mapping(published().get(name)) for name in (model, model.split("/", 1)[-1]))
+    return next(
+        (row["token_count_tokenizer"] for row in rows if row is not None and "token_count_tokenizer" in row),
+        None,
+    )
+
+
+def _uses_deepseek_tokenizer(model: str) -> bool:
+    tokenizer: Final = _cost_map_tokenizer(model)
+    return _DEEPSEEK_TOKENIZER_MODEL.search(model) is not None if tokenizer is None else tokenizer == "deepseek"
+
 
 _BUNDLED_TOKENIZER_LOAD_LOCKS: Final[Mapping[HuggingFaceTokenizerKind, threading.Lock]] = MappingProxyType(
     {"anthropic": threading.Lock(), "deepseek": threading.Lock()}
@@ -3521,7 +3536,7 @@ def huggingface_tokenizer_kind(model: str) -> HuggingFaceTokenizerKind | None:
         return "cohere"
     if uses_anthropic_tokenizer(model):
         return "anthropic"
-    if _DEEPSEEK_TOKENIZER_MODEL.search(model):
+    if _uses_deepseek_tokenizer(model):
         return "deepseek"
     if "llama-2" in model.lower() or "replicate" in model.lower():
         return "llama2"

@@ -3386,6 +3386,27 @@ def test_a_failed_dispatch_to_a_custom_named_deployment_is_counted_with_its_base
     assert usage.prompt_tokens == count_request_input_tokens(counted_as, messages, None)
 
 
+@pytest.mark.parametrize(("provider", "counted_as"), [("azure_ai", "azure_ai/deepseek-r1"), ("ollama", "deepseek-r1")])
+def test_a_failed_dispatch_counts_a_bare_deepseek_r1_with_the_tokenizer_its_provider_serves(
+    provider: str, counted_as: str
+):
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+    from litellm.proxy.utils import _estimated_prompt_usage, count_request_input_tokens
+
+    messages: Final = [{"role": "user", "content": "深度求索的模型使用自己的分词器来计算提示词。" * 20}]
+    logging_obj = _dispatched_failure_logging_obj("deepseek-r1", get_litellm_params())
+    logging_obj.model_call_details["messages"] = messages
+    logging_obj.model_call_details["custom_llm_provider"] = provider
+
+    usage: Final = _estimated_prompt_usage(logging_obj.model_call_details, {}, "acompletion")
+
+    assert usage is not None
+    assert count_request_input_tokens("azure_ai/deepseek-r1", messages, None) != count_request_input_tokens(
+        "deepseek-r1", messages, None
+    )
+    assert usage.prompt_tokens == count_request_input_tokens(counted_as, messages, None)
+
+
 @pytest.mark.parametrize("request_input", [[], object()])
 def test_nothing_is_estimated_when_there_is_nothing_to_count(request_input):
     from litellm.proxy.utils import _estimate_dispatched_failure_usage

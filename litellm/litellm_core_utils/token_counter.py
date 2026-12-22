@@ -1746,6 +1746,12 @@ def usage_tokenizer_model(model: str, base_model: str | None) -> str:
     return base_model if base_model is not None and is_openai_model(base_model) else model
 
 
+def tokenizer_choice_model(qualified: str | None, stripped: str) -> str:
+    if qualified is None or litellm.utils.huggingface_tokenizer_kind(qualified) != "deepseek":
+        return stripped
+    return qualified
+
+
 def is_openai_model(model: str) -> bool:
     """Whether `model` names an OpenAI or Azure OpenAI model, listed in the cost map or counted with o200k_base by
     tiktoken, with or without its prefixes."""

@@ -1649,6 +1649,10 @@ def _deepseek_token_count(text: str) -> int:
         "novita/deepseek/deepseek-r1/community",
         "lambda_ai/deepseek-r1-671b",
         "ollama/deepseek-r1:671b",
+        "ollama/deepseek-r1:671b-0528-q4_K_M",
+        "azure/DeepSeek-R1",
+        "github/DeepSeek-R1",
+        "nebius/deepseek-ai/DeepSeek-R1-0528-fast",
     ],
 )
 def test_token_counter_counts_deepseek_v3_v4_and_r1_with_the_packaged_deepseek_tokenizer(model: str):
@@ -1669,6 +1673,7 @@ def test_token_counter_counts_deepseek_v3_v4_and_r1_with_the_packaged_deepseek_t
         "llamagate/deepseek-r1-8b",
         "llamagate/deepseek-r1-7b-qwen",
         "ollama/deepseek-r1:8b",
+        "ollama/deepseek-r1:8b-0528-qwen3-q4_K_M",
         "ollama/deepseek-r1",
         "ollama_chat/deepseek-r1",
         "ollama/deepseek-r1:latest",
@@ -1681,6 +1686,31 @@ def test_token_counter_counts_deepseek_v3_v4_and_r1_with_the_packaged_deepseek_t
 )
 def test_token_counter_skips_the_deepseek_tokenizer_for_deepseek_models_built_on_other_vocabularies(model: str):
     assert litellm.token_counter(model=model, text=_CODE_SAMPLE) != _deepseek_token_count(_CODE_SAMPLE)
+
+
+@pytest.mark.parametrize("model", ["newhost/deepseek-r2-preview", "openrouter/newhost/deepseek-r2-preview"])
+def test_token_counter_counts_a_model_the_cost_map_gives_the_deepseek_tokenizer_with_it(
+    monkeypatch: pytest.MonkeyPatch, model: str
+):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "newhost/deepseek-r2-preview",
+        {"litellm_provider": "openai", "mode": "chat", "token_count_tokenizer": "deepseek"},
+    )
+
+    assert litellm.token_counter(model=model, text=_CODE_SAMPLE) == _deepseek_token_count(_CODE_SAMPLE)
+
+
+def test_token_counter_follows_the_cost_map_tokenizer_over_a_name_that_looks_like_deepseek_r1(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "kyma/deepseek-r1",
+        {**litellm.model_cost["kyma/deepseek-r1"], "token_count_tokenizer": "kimi_k3"},
+    )
+
+    assert litellm.token_counter(model="kyma/deepseek-r1", text=_CODE_SAMPLE) != _deepseek_token_count(_CODE_SAMPLE)
 
 
 def test_encode_and_decode_use_deepseeks_token_ids_for_deepseek_v4():
