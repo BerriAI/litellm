@@ -359,6 +359,30 @@ impl LoggedObject {
         }
     }
 
+    /// A rerank's billed tokens in the shape every other success settles from.
+    fn rerank_usage_object(&self) -> Option<UsageObject> {
+        let Self::Rerank { meta: Some(meta) } = self else {
+            return None;
+        };
+        let usage = rerank_usage(meta)?;
+        Some(UsageObject::Chat {
+            members: Map::from_iter([
+                ("prompt_tokens".to_owned(), usage.prompt_tokens.into()),
+                (
+                    "completion_tokens".to_owned(),
+                    usage.completion_tokens.into(),
+                ),
+                (
+                    "total_tokens".to_owned(),
+                    usage
+                        .prompt_tokens
+                        .saturating_add(usage.completion_tokens)
+                        .into(),
+                ),
+            ]),
+        })
+    }
+
     /// `resolve_reconciled_usage` of the response.
     fn resolve_reconciled_usage(&self) -> Option<Usage> {
         if let Self::Rerank { meta: Some(meta) } = self
@@ -483,7 +507,8 @@ impl LoggedCall {
         kind: TokenRateLimitType,
         keep_slot: bool,
     ) -> SuccessFacts {
-        let usage = self.success_usage();
+        let rerank = self.response.rerank_usage_object();
+        let usage = rerank.as_ref().or(self.success_usage());
         let total_tokens = match reported_tokens(usage, kind) {
             0 if self.embedding() && kind == TokenRateLimitType::Total => {
                 reported_tokens(usage, TokenRateLimitType::Input)
@@ -699,6 +724,27 @@ mod tests {
                 cached_tokens: 0,
             })
         );
+    }
+
+    #[rstest]
+    #[case::billed_total(json!({"billed_units": {"total_tokens": 11}}), TokenRateLimitType::Total, 11)]
+    #[case::token_split(json!({"tokens": {"input_tokens": 9, "output_tokens": 2}}), TokenRateLimitType::Total, 11)]
+    #[case::input_only(json!({"tokens": {"input_tokens": 9, "output_tokens": 2}}), TokenRateLimitType::Input, 9)]
+    #[case::output_only(json!({"tokens": {"input_tokens": 9, "output_tokens": 2}}), TokenRateLimitType::Output, 2)]
+    #[case::billed_by_search(json!({"billed_units": {"search_units": 1}}), TokenRateLimitType::Total, 0)]
+    fn a_rerank_charges_its_billed_tokens_by_the_rate_limit_type(
+        #[case] meta: Value,
+        #[case] kind: TokenRateLimitType,
+        #[case] expected: i64,
+    ) {
+        let call = LoggedCall {
+            response: LoggedObject::Rerank {
+                meta: Some(members(meta)),
+            },
+            ..LoggedCall::default()
+        };
+        let facts = call.success_facts(&Resolved::default(), kind, true);
+        assert_eq!(facts.total_tokens, expected);
     }
 
     #[test]
