@@ -33,7 +33,7 @@ from litellm.llms.anthropic.messages.native.streaming_iterator import (
     sse_frames,
 )
 from litellm.llms.anthropic.messages.utils import anthropic_sse_frame, object_mapping
-from litellm.llms.custom_httpx.stream_close import aclose_if_supported
+from litellm.llms.custom_httpx.stream_close import aclose_if_supported, first_output_arrived
 from litellm.types.integrations.custom_logger import AgenticLoopLimitError, AgenticLoopSafetyError
 
 if TYPE_CHECKING:
@@ -128,7 +128,8 @@ async def _continuing_message(
 
     With drop_thinking, the follow-up's own thinking blocks are dropped. Their signatures cover the follow-up's
     conversation, which the client never holds, so Claude rejects them in the client's next request ("cannot be
-    modified" beside live thinking, "bound to a different conversation" on newer models).
+    modified" beside live thinking, "bound to a different conversation" on newer models). A dropped thinking block
+    still counts as the model's first output, so the router's first-output deadline sees the model answer in time.
     """
     dropped_indices: Final[list[int]] = []  # mutable-ok: grows as the follow-up streams its thinking blocks
     async with contextlib.aclosing(sse_frames(follow_up)) as frames:
@@ -146,6 +147,7 @@ async def _continuing_message(
             if drop_thinking and _starts_thinking_block(event):
                 dropped_indices.append(index)
             if index in dropped_indices:
+                first_output_arrived()
                 continue
             yield _block_shifted(frame, event, block_offset - sum(1 for dropped in dropped_indices if dropped < index))
 
