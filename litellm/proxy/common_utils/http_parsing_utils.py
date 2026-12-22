@@ -846,18 +846,15 @@ _read_request_body: Final = read_request_body
 _ASSEMBLYAI_UPLOAD_ROUTES: Final[frozenset[str]] = frozenset({"/assemblyai/v2/upload", "/eu.assemblyai/v2/upload"})
 
 
-def is_assemblyai_media_upload(route: str, content_type: str) -> bool:
-    media_type: Final = _normalize_media_type(content_type)
-    return route.rstrip("/") in _ASSEMBLYAI_UPLOAD_ROUTES and (
-        media_type == "application/octet-stream" or media_type.startswith(("audio/", "video/"))
-    )
+def is_assemblyai_upload(route: str) -> bool:
+    return route in _ASSEMBLYAI_UPLOAD_ROUTES
 
 
 def is_opaque_pass_through_request(route: str, content_type: str) -> bool:
     """Identify bodies auth must preserve byte for byte for the upstream service."""
     if route.startswith((f"{OPENSEARCH_PASS_THROUGH_ROUTE_PREFIX}/", f"{CURSOR_CLI_PASS_THROUGH_ROUTE_PREFIX}/")):
         return True
-    if is_assemblyai_media_upload(route, content_type):
+    if is_assemblyai_upload(route):
         return True
     media_type: Final = _normalize_media_type(content_type)
     return route.startswith(f"{AZURE_SPEECH_PASS_THROUGH_ROUTE_PREFIX}/") and (

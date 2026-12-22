@@ -153,7 +153,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     _safe_set_request_parsed_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     get_form_data,
     get_request_body,
-    is_assemblyai_media_upload,
+    is_assemblyai_upload,
     is_json_content_type,
     parse_json_route_body,
     read_request_body,
@@ -2828,11 +2828,6 @@ def _is_bedrock_agent_runtime_passthrough_disabled() -> bool:
     return setting is True
 
 
-def _assemblyai_media_upload_content_type(request: Request) -> str | None:
-    content_type: Final = request.headers.get("content-type", "")
-    return content_type if is_assemblyai_media_upload(get_request_route(request), content_type) else None
-
-
 @router.api_route(
     "/assemblyai/{endpoint:path}",
     methods=["GET", "POST", "PUT", "DELETE", "PATCH"],
@@ -2879,13 +2874,14 @@ async def assemblyai_proxy_route(
         region_name=assembly_region,
     )
 
-    media_upload_content_type: Final = _assemblyai_media_upload_content_type(request)
+    is_upload: Final = is_assemblyai_upload(get_request_route(request))
+    upload_content_type: Final = request.headers.get("content-type") if is_upload else None
 
     ## check for streaming
     is_streaming_request = False
     # assemblyai is streaming when 'stream' = True is in the body
     if request.method == "POST":
-        if media_upload_content_type is not None:
+        if is_upload:
             setattr(request.state, LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY, await request.body())
         else:
             _request_body: Final = require_get(_DECODED_JSON.validate_python(await parse_json_route_body(request)))
@@ -2898,7 +2894,7 @@ async def assemblyai_proxy_route(
         target=str(updated_url),
         custom_headers={
             "Authorization": f"{assemblyai_api_key}",
-            **({"Content-Type": media_upload_content_type} if media_upload_content_type is not None else {}),
+            **({"Content-Type": upload_content_type} if upload_content_type is not None else {}),
         },
         is_streaming_request=is_streaming_request,
     )  # dynamically construct pass-through endpoint based on incoming path

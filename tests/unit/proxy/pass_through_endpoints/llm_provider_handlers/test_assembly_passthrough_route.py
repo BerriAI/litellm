@@ -46,7 +46,7 @@ class _SuccessRecorder(CustomLogger):
             self.loop.call_soon_threadsafe(self.logged.set)
 
 
-def _request(method: str, path: str, body: bytes = b"", content_type: str = "application/json") -> Request:
+def _request(method: str, path: str, body: bytes = b"", content_type: str | None = "application/json") -> Request:
     scope: Final = {
         "type": "http",
         "http_version": "1.1",
@@ -56,7 +56,7 @@ def _request(method: str, path: str, body: bytes = b"", content_type: str = "app
         "raw_path": path.encode(),
         "root_path": "",
         "query_string": b"",
-        "headers": [(b"content-type", content_type.encode())],
+        "headers": [] if content_type is None else [(b"content-type", content_type.encode())],
         "client": ("127.0.0.1", 51234),
         "server": ("proxy.local", 4000),
         "state": {},
@@ -190,14 +190,14 @@ async def _authenticated(request: Request, monkeypatch: pytest.MonkeyPatch) -> U
     )
 
 
-@pytest.mark.parametrize("content_type", ["application/octet-stream", "audio/wav", "video/mp4"])
+@pytest.mark.parametrize("content_type", ["application/octet-stream", "audio/wav", "application/ogg", None])
 @pytest.mark.parametrize("size_bytes", [256, 2 * 1024 * 1024], ids=["small", "over_1_mib"])
 @pytest.mark.asyncio
 async def test_assemblyai_upload_forwards_binary_body_unchanged(
     respx_mock: respx.MockRouter,
     httpx_transport: None,
     monkeypatch: pytest.MonkeyPatch,
-    content_type: str,
+    content_type: str | None,
     size_bytes: int,
 ) -> None:
     monkeypatch.setenv("ASSEMBLYAI_API_KEY", _KEY)
@@ -221,7 +221,7 @@ async def test_assemblyai_upload_forwards_binary_body_unchanged(
     assert upload_route.call_count == 1
     upstream: Final = upload_route.calls[0].request
     assert upstream.content == audio
-    assert upstream.headers["content-type"] == content_type
+    assert upstream.headers.get("content-type") == content_type
     assert upstream.headers["authorization"] == _KEY
 
 
