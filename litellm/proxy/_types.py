@@ -5363,8 +5363,27 @@ class JWTIssuerConfig(LiteLLMBaseModel):
         default=None,
         description="The Okta org this issuer belongs to. Required with agent_identity_provider: okta.",
     )
+    spiffe_trust_domain: str | None = Field(
+        default=None,
+        description=(
+            "The SPIFFE trust domain this issuer signs for, such as example.org. When set, every token from the issuer "
+            "must be a JWT-SVID whose sub is a SPIFFE ID in this trust domain."
+        ),
+    )
 
     model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="after")
+    def validate_spiffe_issuer(self) -> "JWTIssuerConfig":
+        if self.spiffe_trust_domain is None:
+            return self
+        if not re.fullmatch(r"[a-z0-9._-]{1,255}", self.spiffe_trust_domain):
+            raise ValueError(
+                f"spiffe_trust_domain must be a lowercase SPIFFE trust domain name, got {self.spiffe_trust_domain!r}"
+            )
+        if self.disable_audience_validation:
+            raise ValueError("spiffe_trust_domain needs audience validation")
+        return self
 
     @model_validator(mode="after")
     def validate_okta_agent_issuer(self) -> "JWTIssuerConfig":
