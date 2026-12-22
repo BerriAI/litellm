@@ -41,6 +41,8 @@ type HookBehavior = fn(Hook) -> HookOutput;
 struct Recording {
     manifest: Manifest,
     seen: Mutex<Vec<(Hook, Value)>>,
+    /// The id each hook found the call logged under.
+    traces: Mutex<Vec<String>>,
     behavior: HookBehavior,
 }
 
@@ -79,6 +81,7 @@ impl Recording {
                 has_request_state: false,
             },
             seen: Mutex::default(),
+            traces: Mutex::default(),
             behavior,
         })
     }
@@ -126,6 +129,11 @@ impl Callback for Recording {
         if let Some(Some(class)) = failed_with {
             read.insert("FailedWith".to_owned(), Value::from(class));
         }
+        self.traces
+            .lock()
+            .extend(litellm_gateway_inference::record::read(|entries| {
+                entries.trace_id.clone()
+            }));
         self.seen.lock().push((input.hook, Value::Object(read)));
         Box::pin(async move { (self.behavior)(input.hook) })
     }
@@ -144,6 +152,10 @@ fn app_of(model: &str, upstream: &MockServer, recording: &Arc<Recording>) -> Rou
 async fn send_message(app: Router, stream: bool) -> Response {
     let body = json!({"model": "public/model", "messages": [{"role": "user", "content": "hi"}],
         "max_tokens": 16, "stream": stream});
+    send_body(app, body).await
+}
+
+async fn send_body(app: Router, body: Value) -> Response {
     app.oneshot(
         Request::post("/v1/messages")
             .header("content-type", "application/json")
@@ -213,6 +225,21 @@ async fn a_complete_answer_runs_the_hooks_in_the_proxys_order_and_logs_what_it_u
             Some(ended("success", 108, 14, 100))
         )
     );
+}
+
+#[rstest]
+#[tokio::test]
+async fn every_hook_finds_the_call_under_the_session_its_user_id_names() {
+    let upstream = upstream_returning(message()).await;
+    let recording = Recording::silent();
+    let body = json!({"model": "public/model", "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 16, "metadata": {"user_id": "user_1_account__session_s-1"}});
+
+    let response = send_body(app(&upstream, &recording), body).await;
+
+    assert_eq!(response.status(), 200);
+    recording.seen(4).await;
+    assert_eq!(*recording.traces.lock(), ["s-1"; 4]);
 }
 
 #[rstest]
