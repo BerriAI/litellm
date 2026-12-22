@@ -238,16 +238,21 @@ def _parse_client_address(client_ip: str | None) -> IPv4Address | IPv6Address:
     return mapped if mapped is not None else address
 
 
-def _is_address_in_entry(client_address: IPv4Address | IPv6Address, entry: object) -> bool:
-    if not isinstance(entry, str) or "%" in entry:
-        return False
+@lru_cache(maxsize=4096)
+def _parse_general_allowed_entry(entry: str) -> IPv4Network | IPv6Network | None:
+    """The range a `general_settings.allowed_ips` entry names; None for a zoned, netmask or malformed entry."""
     _, slash, prefix = entry.partition("/")
-    if slash and not (prefix.isascii() and prefix.isdigit()):
-        return False
+    if "%" in entry or (slash and not (prefix.isascii() and prefix.isdigit())):
+        return None
     try:
-        return client_address in parse_key_ip_network(entry)
+        return parse_key_ip_network(entry)
     except ValueError:
-        return False
+        return None
+
+
+def _is_address_in_entry(client_address: IPv4Address | IPv6Address, entry: object) -> bool:
+    network: Final = _parse_general_allowed_entry(entry) if isinstance(entry, str) else None
+    return network is not None and client_address in network
 
 
 def enforce_key_ip_allowlist(
@@ -294,11 +299,11 @@ def _check_valid_ip(
 
     if client_ip in allowed_ips:
         return True, client_ip
+    if client_ip is None or "%" in client_ip:
+        return False, client_ip
     try:
         client_address: Final = _parse_client_address(client_ip)
     except ValueError:
-        return False, client_ip
-    if isinstance(client_address, IPv6Address) and client_address.scope_id is not None:
         return False, client_ip
     return any(_is_address_in_entry(client_address, entry) for entry in allowed_ips), client_ip
 
