@@ -1167,15 +1167,20 @@ async def test_a_responses_websocket_frame_hold_settles_to_the_usage_its_turn_re
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("used", [5, 80], ids=["under-its-hold", "over-its-hold"])
+@pytest.mark.parametrize(
+    ("held_input", "used"),
+    [(30, 5), (30, 80), (0, 80)],
+    ids=["under-its-hold", "over-its-hold", "no-input-held"],
+)
 async def test_a_responses_websocket_turn_that_outlives_its_minute_leaves_the_next_minute_as_it_found_it(
+    held_input: int,
     used: int,
 ) -> None:
     clock: Final = _clock(None)
     side: Final = _side(clock)
     auth: Final = _auth(metadata={"model_itpm_limit": {"gpt-4o": 400}, "model_otpm_limit": {"gpt-4o": 100}})
 
-    settle: Final = await side.limiter.enforce_project_io_token_quota_for_frame(auth, "gpt-4o", 30, 60)
+    settle: Final = await side.limiter.enforce_project_io_token_quota_for_frame(auth, "gpt-4o", held_input, 60)
     clock.advance(side.limiter.window_size + 1)
     await side.limiter.enforce_project_io_token_quota_for_frame(auth, "gpt-4o", 20, 10)
     next_minute: Final = _io_tokens(side)

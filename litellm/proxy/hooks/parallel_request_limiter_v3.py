@@ -2819,7 +2819,7 @@ def _project_io_settlement_operations(
     return tuple(
         _io_settlement_operation(
             CounterIncrement(counter=counter, amount=tokens_used - tokens_held, ttl=ttl),
-            windows.get(counter) if tokens_held else None,
+            windows.get(counter),
         )
         for counter, (tokens_held, tokens_used) in sorted(held_and_used.items())
         if tokens_used != tokens_held
