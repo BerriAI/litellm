@@ -1,0 +1,88 @@
+model_list:
+- model_name: gpt-real
+  litellm_params:
+    model: openai/gpt-4o-mini
+    api_key: os.environ/OPENAI_API_KEY
+- model_name: claude-real
+  litellm_params:
+    model: anthropic/claude-haiku-4-5
+    api_key: os.environ/ANTHROPIC_API_KEY
+- model_name: emb-real
+  litellm_params:
+    model: openai/text-embedding-3-small
+    api_key: os.environ/OPENAI_API_KEY
+- model_name: mod-real
+  litellm_params:
+    model: openai/omni-moderation-latest
+    api_key: os.environ/OPENAI_API_KEY
+- model_name: rt-real
+  litellm_params:
+    model: openai/gpt-realtime-mini
+    api_key: os.environ/OPENAI_API_KEY
+- model_name: tts-real
+  litellm_params:
+    model: openai/gpt-4o-mini-tts
+    api_key: os.environ/OPENAI_API_KEY
+litellm_settings:
+  callbacks:
+  - otel
+  cache: false
+callback_settings:
+  otel:
+    server_span_metadata_keys:
+    - spend_logs_metadata.caller_tag
+    - spend_logs_metadata.gr_decision
+    - spend_logs_metadata.gr.rule
+    - spend_logs_metadata.post_decision
+    - spend_logs_metadata.final_decision
+    - spend_logs_metadata.stream_decision
+    - spend_logs_metadata.key_tag
+    - spend_logs_metadata.count
+    - spend_logs_metadata.dotted\.key
+router_settings:
+  redis_host: 127.0.0.1
+  redis_port: 24602
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
+  store_model_in_db: true
+  pass_through_endpoints:
+  - path: /qa-pt/chat
+    target: https://api.openai.com/v1/chat/completions
+    headers:
+      Authorization: bearer os.environ/OPENAI_API_KEY
+    auth: true
+    guardrails:
+      decision-gr: null
+files_settings:
+- custom_llm_provider: openai
+  api_key: os.environ/OPENAI_API_KEY
+mcp_servers:
+  qa_echo:
+    url: http://127.0.0.1:24650/mcp
+    transport: http
+guardrails:
+- guardrail_name: decision-gr
+  litellm_params:
+    guardrail: qa_guardrails.DecisionGuardrail
+    mode: pre_call
+    default_on: true
+- guardrail_name: post-gr
+  litellm_params:
+    guardrail: qa_guardrails.PostDecisionGuardrail
+    mode: post_call
+    default_on: true
+- guardrail_name: stream-end-gr
+  litellm_params:
+    guardrail: qa_guardrails.StreamEndGuardrail
+    mode: post_call
+- guardrail_name: mcp-gr
+  litellm_params:
+    guardrail: qa_guardrails.McpDecisionGuardrail
+    mode: pre_mcp_call
+    default_on: true
+- guardrail_name: mcp-result-gr
+  litellm_params:
+    guardrail: qa_guardrails.McpResultGuardrail
+    mode: post_mcp_call
+    default_on: true

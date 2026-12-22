@@ -1,0 +1,72 @@
+stopped base-a-unset (2489976)
+stopped head-a-unset (2489975)
+tree=/home/yucheng_berri_ai/w/st93-base-20c9a0f9
+tree=/home/yucheng_berri_ai/w/st93f
+leg=base mode=env port=24630 pid=2500236 liveliness=200 workers=3
+leg=head mode=env port=24640 pid=2500235 liveliness=200 workers=3
+### env var only: LITELLM_OTEL_SERVER_SPAN_METADATA_KEYS=spend_logs_metadata.caller_tag,spend_logs_metadata.key_tag, no YAML list
+## head env
+== C1 User Flow: chat non-stream, caller_tag in the body plus an unlisted key, a number, an escaped-dot key and a forged literal dotted key [head env] trace=c0e13f96b620544548d4746976ff7271
+{"server":[{"name":"POST /v1/chat/completions","status":200,"values":{"caller_tag":"tag-47a4aa-1","key_tag":"from-key"}}],"guardrail_spans":[{"name":"execute_guardrail decision-gr","ended_before_server_span":true},{"name":"execute_guardrail post-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":11}
+{"server":[{"name":"POST /v1/chat/completions","status":200,"values":{"caller_tag":"tag-47a4aa-1b","key_tag":"from-key"}}],"guardrail_spans":[{"name":"execute_guardrail decision-gr","ended_before_server_span":true},{"name":"execute_guardrail post-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":11}
+== C2 User Flow: chat blocked by the pre-call guardrail, caller forges gr_decision in the body [head env] trace=7d70b280a2caff4fefb17828ae295290
+{"server":[{"name":"POST /v1/chat/completions","status":400,"values":{"caller_tag":"tag-47a4aa-2","key_tag":"from-key"}}],"guardrail_spans":[{"name":"execute_guardrail decision-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":3}
+== C3 invalid key, values in body and header [head env] trace=469f9fc2c6f576bc7cc7420bd8f45f75
+{"server":[{"name":"POST /v1/chat/completions","status":401,"values":null}],"guardrail_spans":[],"other_spans_with_values":0,"span_count":3}
+{"server":[{"name":"POST /v1/chat/completions","status":200,"values":{"caller_tag":"tag-47a4aa-4","key_tag":"from-key"}}],"guardrail_spans":[{"name":"execute_guardrail decision-gr","ended_before_server_span":true},{"name":"execute_guardrail post-gr","ended_before_server_span":false}],"other_spans_with_values":0,"span_count":7}
+## base env
+== C1 User Flow: chat non-stream, caller_tag in the body plus an unlisted key, a number, an escaped-dot key and a forged literal dotted key [base env] trace=74f96cc466476276f75d66b1e8ebcfd0
+{"server":[{"name":"POST /v1/chat/completions","status":200,"values":null}],"guardrail_spans":[{"name":"execute_guardrail decision-gr","ended_before_server_span":true},{"name":"execute_guardrail post-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":11}
+{"server":[{"name":"POST /v1/chat/completions","status":200,"values":null}],"guardrail_spans":[{"name":"execute_guardrail decision-gr","ended_before_server_span":true},{"name":"execute_guardrail post-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":7}
+== C2 User Flow: chat blocked by the pre-call guardrail, caller forges gr_decision in the body [base env] trace=6a0f85bff8ee3b4cfacc68442dce95c7
+{"server":[{"name":"POST /v1/chat/completions","status":400,"values":null}],"guardrail_spans":[{"name":"execute_guardrail decision-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":3}
+== C3 invalid key, values in body and header [base env] trace=f3a8ae79a986d95fb6e5181b003987b4
+{"server":[{"name":"POST /v1/chat/completions","status":401,"values":null}],"guardrail_spans":[],"other_spans_with_values":0,"span_count":3}
+{"server":[{"name":"POST /v1/chat/completions","status":200,"values":null}],"guardrail_spans":[{"name":"execute_guardrail decision-gr","ended_before_server_span":true},{"name":"execute_guardrail post-gr","ended_before_server_span":false}],"other_spans_with_values":0,"span_count":11}
+stopped base-a-env (2500236)
+stopped head-a-env (2500235)
+tree=/home/yucheng_berri_ai/w/st93f
+tree=/home/yucheng_berri_ai/w/st93f
+tree=/home/yucheng_berri_ai/w/st93f
+leg=head mode=yamlenv port=24640 pid=2504336 liveliness=200 workers=3
+leg=head mode=bad5 port=24641 pid=2504335 liveliness=200 workers=3
+leg=head mode=badentry port=24642 pid=2504337 liveliness=200 workers=3
+
+### head yamlenv on :24640
+    server_span_metadata_keys:
+    - spend_logs_metadata.caller_tag
+    - spend_logs_metadata.gr_decision
+    - spend_logs_metadata.gr.rule
+$ curl -sS http://127.0.0.1:24640/v1/chat/completions -H 'Authorization: Bearer $VK' -H 'content-type: application/json' -H 'traceparent: 00-8a826872417e941d0afef38adde328ed-794e961ab101af05-01' -o /dev/null -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "say ok"}], "max_tokens": 3, "metadata": {"spend_logs_metadata": {"caller_tag": "tag-yamlenv"}}}'
+HTTP 200
+$ curl -s http://127.0.0.1:24621/api/traces/8a826872417e941d0afef38adde328ed | jq -c '[.data[0].spans[] | select(any(.tags[]; .key=="span.kind" and .value=="server")) | {name: .operationName, values: ([.tags[] | select(.key|startswith("litellm.metadata.spend_logs_metadata.")) | {(.key|ltrimstr("litellm.metadata.spend_logs_metadata.")): .value}] | add)}]'
+[{"name":"POST /v1/chat/completions","values":{"caller_tag":"tag-yamlenv","final_decision":"post:tag-yamlenv","gr.rule":"pii","gr_decision":"allow:tag-yamlenv","key_tag":"from-key","post_decision":"post:tag-yamlenv"}}]
+proxy log lines naming server_span_metadata_keys: 0
+
+### head bad5 on :24641
+    server_span_metadata_keys: 5
+router_settings:
+  redis_host: 127.0.0.1
+  redis_port: 24602
+$ curl -sS http://127.0.0.1:24641/v1/chat/completions -H 'Authorization: Bearer $VK' -H 'content-type: application/json' -H 'traceparent: 00-eb19b3251c735634e4e51b9649119ff9-dc1c39d2a014fb1e-01' -o /dev/null -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "say ok"}], "max_tokens": 3, "metadata": {"spend_logs_metadata": {"caller_tag": "tag-bad5"}}}'
+HTTP 200
+$ curl -s http://127.0.0.1:24621/api/traces/eb19b3251c735634e4e51b9649119ff9 | jq -c '[.data[0].spans[] | select(any(.tags[]; .key=="span.kind" and .value=="server")) | {name: .operationName, values: ([.tags[] | select(.key|startswith("litellm.metadata.spend_logs_metadata.")) | {(.key|ltrimstr("litellm.metadata.spend_logs_metadata.")): .value}] | add)}]'
+[{"name":"POST /v1/chat/completions","values":null}]
+proxy log lines naming server_span_metadata_keys: 8
+      8 server_span_metadata_keys 5 ignored: use a list of spend_logs_metadata.<key> entries
+
+### head badentry on :24642
+    server_span_metadata_keys:
+    - caller_tag
+    - spend_logs_metadata.gr_decision
+router_settings:
+$ curl -sS http://127.0.0.1:24642/v1/chat/completions -H 'Authorization: Bearer $VK' -H 'content-type: application/json' -H 'traceparent: 00-654f24e38cf29faa8fedaf06239aa080-51c9f3308d2a0160-01' -o /dev/null -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "say ok"}], "max_tokens": 3, "metadata": {"spend_logs_metadata": {"caller_tag": "tag-badentry"}}}'
+HTTP 200
+$ curl -s http://127.0.0.1:24621/api/traces/654f24e38cf29faa8fedaf06239aa080 | jq -c '[.data[0].spans[] | select(any(.tags[]; .key=="span.kind" and .value=="server")) | {name: .operationName, values: ([.tags[] | select(.key|startswith("litellm.metadata.spend_logs_metadata.")) | {(.key|ltrimstr("litellm.metadata.spend_logs_metadata.")): .value}] | add)}]'
+[{"name":"POST /v1/chat/completions","values":{"gr_decision":"allow:tag-badentry"}}]
+proxy log lines naming server_span_metadata_keys: 8
+      8 server_span_metadata_keys entries ('caller_tag',) ignored: use spend_logs_metadata.<key>
+stopped head-a-yamlenv (2504336)
+stopped head-a-bad5 (2504335)
+stopped head-a-badentry (2504337)
+extras-done

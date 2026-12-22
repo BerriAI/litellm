@@ -1,0 +1,83 @@
+== setup: a virtual key whose stored metadata carries spend_logs_metadata.key_tag=from-key
+VK minted: sk-pv_... (len 25)
+
+== C13 /v1/messages to real Claude, values in the header, gr_decision forged [head set] trace=432023d0279f7f65ba6d4c0d9b3cb079
+$ curl -sS http://127.0.0.1:24640/v1/messages -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'anthropic-version: 2023-06-01' -H 'traceparent: 00-432023d0279f7f65ba6d4c0d9b3cb079-745d3ea8707343ae-01' -H 'x-litellm-spend-logs-metadata: {"caller_tag": "tag-675538-13", "gr_decision": "forged-13"}' -o /home/yucheng_berri_ai/rig-qa93c/out-head-set/c13_messages.body -w 'HTTP %{http_code}\n' -d '{"model": "claude-real", "max_tokens": 10, "messages": [{"role": "user", "content": "say ok"}]}'
+HTTP 200
+{"type":"message","model":"claude-real","text":"ok"}
+$ curl -s http://127.0.0.1:24621/api/traces/432023d0279f7f65ba6d4c0d9b3cb079 | jq -c "$F"
+{"server":[{"name":"POST","status":200,"values":{"caller_tag":"tag-675538-13","final_decision":"post:tag-675538-13","gr.rule":"pii","gr_decision":"allow:tag-675538-13","key_tag":"from-key","post_decision":"post:tag-675538-13"}}],"guardrail_spans":[{"name":"execute_guardrail decision-gr","ended_before_server_span":true},{"name":"execute_guardrail post-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":10}
+
+== C14 /v1/responses non-stream, values in the header [head set] trace=c754cce80c75e14d71f9a4c2c6082e08
+$ curl -sS http://127.0.0.1:24640/v1/responses -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-c754cce80c75e14d71f9a4c2c6082e08-448f6e889f30f228-01' -H 'x-litellm-spend-logs-metadata: {"caller_tag": "tag-675538-14"}' -o /home/yucheng_berri_ai/rig-qa93c/out-head-set/c14_responses.body -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "input": "say ok", "max_output_tokens": 16}'
+HTTP 200
+{"object":"response","status":"completed"}
+$ curl -s http://127.0.0.1:24621/api/traces/c754cce80c75e14d71f9a4c2c6082e08 | jq -c "$F"
+{"server":[{"name":"POST /v1/responses","status":200,"values":{"caller_tag":"tag-675538-14","final_decision":"post:tag-675538-14","gr.rule":"pii","gr_decision":"allow:tag-675538-14","key_tag":"from-key","post_decision":"post:tag-675538-14"}}],"guardrail_spans":[{"name":"execute_guardrail post-gr","ended_before_server_span":true},{"name":"execute_guardrail decision-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":8}
+
+== C15 /v1/responses stream with the stream-end guardrail [head set] trace=aed70bd94b96eee7783bdf7fa5c987c7
+$ curl -sS -N http://127.0.0.1:24640/v1/responses -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-aed70bd94b96eee7783bdf7fa5c987c7-524184eb3ee09e30-01' -H 'x-litellm-spend-logs-metadata: {"caller_tag": "tag-675538-15"}' -o /home/yucheng_berri_ai/rig-qa93c/out-head-set/c15_responses_stream.body -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "stream": true, "guardrails": ["stream-end-gr"], "input": "say ok", "max_output_tokens": 16}'
+HTTP 200
+sse events: 10
+$ curl -s http://127.0.0.1:24621/api/traces/aed70bd94b96eee7783bdf7fa5c987c7 | jq -c "$F"
+{"server":[{"name":"POST /v1/responses","status":200,"values":{"caller_tag":"tag-675538-15","final_decision":"pre:allow:tag-675538-15","gr.rule":"pii","gr_decision":"allow:tag-675538-15","key_tag":"from-key","stream_decision":"streamed:tag-675538-15"}}],"guardrail_spans":[{"name":"execute_guardrail decision-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":6}
+
+== C16 /v1/embeddings [head set] trace=c0431c0e2a0e06dc26443936630968e6
+$ curl -sS http://127.0.0.1:24640/v1/embeddings -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-c0431c0e2a0e06dc26443936630968e6-0b09d5cb610f61fb-01' -o /home/yucheng_berri_ai/rig-qa93c/out-head-set/c16_embeddings.body -w 'HTTP %{http_code}\n' -d '{"model": "emb-real", "input": "hello", "metadata": {"spend_logs_metadata": {"caller_tag": "tag-675538-16"}}}'
+HTTP 200
+{"object":"list","n":1,"dims":1536}
+$ curl -s http://127.0.0.1:24621/api/traces/c0431c0e2a0e06dc26443936630968e6 | jq -c "$F"
+{"server":[{"name":"POST /v1/embeddings","status":200,"values":{"caller_tag":"tag-675538-16","final_decision":"post:tag-675538-16","gr.rule":"pii","gr_decision":"allow:tag-675538-16","key_tag":"from-key","post_decision":"post:tag-675538-16"}}],"guardrail_spans":[{"name":"execute_guardrail post-gr","ended_before_server_span":true},{"name":"execute_guardrail decision-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":7}
+
+== C17 /v1/moderations [head set] trace=d3f5a1b0db87ebb8eb21b7b6465d9034
+$ curl -sS http://127.0.0.1:24640/v1/moderations -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-d3f5a1b0db87ebb8eb21b7b6465d9034-bee4b9522fcfc149-01' -H 'x-litellm-spend-logs-metadata: {"caller_tag": "tag-675538-17"}' -o /home/yucheng_berri_ai/rig-qa93c/out-head-set/c17_moderations.body -w 'HTTP %{http_code}\n' -d '{"model": "mod-real", "input": "hello there"}'
+HTTP 200
+{"model":"omni-moderation-latest","flagged":false}
+$ curl -s http://127.0.0.1:24621/api/traces/d3f5a1b0db87ebb8eb21b7b6465d9034 | jq -c "$F"
+{"server":[{"name":"POST /v1/moderations","status":200,"values":{"caller_tag":"tag-675538-17","final_decision":"pre:allow:tag-675538-17","gr.rule":"pii","gr_decision":"allow:tag-675538-17","key_tag":"from-key"}}],"guardrail_spans":[{"name":"execute_guardrail decision-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":6}
+
+== C18 /v1/audio/speech [head set] trace=2fb9ccb4c9e367a5091442750c7cf722
+$ curl -sS http://127.0.0.1:24640/v1/audio/speech -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-2fb9ccb4c9e367a5091442750c7cf722-84d95fe2c87e1450-01' -H 'x-litellm-spend-logs-metadata: {"caller_tag": "tag-675538-18"}' -o /home/yucheng_berri_ai/rig-qa93c/out-head-set/c18_speech.mp3 -w 'HTTP %{http_code} bytes=%{size_download}\n' -d '{"model": "tts-real", "input": "ok", "voice": "alloy"}'
+HTTP 200 bytes=27264
+$ curl -s http://127.0.0.1:24621/api/traces/2fb9ccb4c9e367a5091442750c7cf722 | jq -c "$F"
+{"server":[{"name":"POST /v1/audio/speech","status":200,"values":{"caller_tag":"tag-675538-18","final_decision":"pre:allow:tag-675538-18","gr.rule":"pii","gr_decision":"allow:tag-675538-18","key_tag":"from-key"}}],"guardrail_spans":[{"name":"execute_guardrail decision-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":7}
+
+== C19 generic pass-through route, the header forges gr_decision [head set] trace=772d007ea53dc721bf2ee399b385e3a6
+$ curl -sS http://127.0.0.1:24640/qa-pt/chat -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-772d007ea53dc721bf2ee399b385e3a6-1a186e67a5bd916a-01' -H 'x-litellm-spend-logs-metadata: {"caller_tag": "tag-675538-19", "gr_decision": "forged-19"}' -o /home/yucheng_berri_ai/rig-qa93c/out-head-set/c19_generic_passthrough.body -w 'HTTP %{http_code}\n' -d '{"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "say ok"}], "max_tokens": 5}'
+HTTP 200
+{"object":"chat.completion","content":"Ok! How can I","error":null}
+$ curl -s http://127.0.0.1:24621/api/traces/772d007ea53dc721bf2ee399b385e3a6 | jq -c "$F"
+{"server":[{"name":"POST /qa-pt/chat","status":200,"values":{"caller_tag":"tag-675538-19","final_decision":"post:","gr.rule":"pii","gr_decision":"allow:","key_tag":"from-key","post_decision":"post:"}}],"guardrail_spans":[{"name":"execute_guardrail decision-gr","ended_before_server_span":true},{"name":"execute_guardrail post-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":5}
+
+== C20 /openai provider pass-through, the header forges gr_decision [head set] trace=05a37c31e4107166134ad2333ffd1d80
+$ curl -sS http://127.0.0.1:24640/openai/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-05a37c31e4107166134ad2333ffd1d80-9b7b6792fd5572dc-01' -H 'x-litellm-spend-logs-metadata: {"caller_tag": "tag-675538-20", "gr_decision": "forged-20"}' -o /home/yucheng_berri_ai/rig-qa93c/out-head-set/c20_openai_passthrough.body -w 'HTTP %{http_code}\n' -d '{"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "say ok"}], "max_tokens": 5}'
+HTTP 200
+{"object":"chat.completion","content":"Ok!","error":null}
+$ curl -s http://127.0.0.1:24621/api/traces/05a37c31e4107166134ad2333ffd1d80 | jq -c "$F"
+{"server":[{"name":"POST /openai/v1/chat/completions","status":200,"values":{"caller_tag":"tag-675538-20","final_decision":"pre:allow:","gr.rule":"pii","gr_decision":"allow:","key_tag":"from-key"}}],"guardrail_spans":[{"name":"execute_guardrail decision-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":4}
+
+== C21 OpenAI Python SDK, sync [head set] trace=a941c02d437aa081447ed25f5351041a
+$ /home/yucheng_berri_ai/rig-qa93c/client-venv/bin/python /home/yucheng_berri_ai/rig-qa93c/sdk_call.py sync http://127.0.0.1:24640/v1 "$VK" 00-a941c02d437aa081447ed25f5351041a-4739ea9e701d6803-01 tag-675538-21
+{"id": "chatcmpl-ExppVlh8BD8sN8dNsZDKQmwgrVTfG", "content": "OK!"}
+$ curl -s http://127.0.0.1:24621/api/traces/a941c02d437aa081447ed25f5351041a | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","status":200,"values":{"caller_tag":"tag-675538-21","final_decision":"post:tag-675538-21","gr.rule":"pii","gr_decision":"allow:tag-675538-21","key_tag":"from-key","post_decision":"post:tag-675538-21"}}],"guardrail_spans":[{"name":"execute_guardrail post-gr","ended_before_server_span":true},{"name":"execute_guardrail decision-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":7}
+
+== C22 OpenAI Python SDK, async stream [head set] trace=7556f488e0db336ff1d2bc048e86ac98
+$ /home/yucheng_berri_ai/rig-qa93c/client-venv/bin/python /home/yucheng_berri_ai/rig-qa93c/sdk_call.py async http://127.0.0.1:24640/v1 "$VK" 00-7556f488e0db336ff1d2bc048e86ac98-b13acda7bed6db33-01 tag-675538-22
+{"streamed_text": "Ok!"}
+$ curl -s http://127.0.0.1:24621/api/traces/7556f488e0db336ff1d2bc048e86ac98 | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","status":200,"values":{"caller_tag":"tag-675538-22","final_decision":"pre:allow:tag-675538-22","gr.rule":"pii","gr_decision":"allow:tag-675538-22","key_tag":"from-key"}}],"guardrail_spans":[{"name":"execute_guardrail post-gr","ended_before_server_span":false},{"name":"execute_guardrail decision-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":7}
+
+== C23 /v1/realtime WebSocket to real gpt-realtime-mini [head set] trace=126886f06fa51319e391cba57fd17573
+$ /home/yucheng_berri_ai/rig-qa93c/client-venv/bin/python /home/yucheng_berri_ai/rig-qa93c/ws_call.py realtime 'ws://127.0.0.1:24640/v1/realtime?model=rt-real' "$VK" 00-126886f06fa51319e391cba57fd17573-94768b5dfe77c702-01 '{"caller_tag": "tag-675538-23"}'
+{"events": ["session.created"]}
+$ curl -s http://127.0.0.1:24621/api/traces/126886f06fa51319e391cba57fd17573 | jq -c "$F"
+{"server":[{"name":"HTTP /v1/realtime","status":200,"values":{"caller_tag":"tag-675538-23","final_decision":"pre:allow:tag-675538-23","gr.rule":"pii","gr_decision":"allow:tag-675538-23","key_tag":"from-key"}}],"guardrail_spans":[{"name":"execute_guardrail decision-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":6}
+
+== C24 Responses API WebSocket [head set] trace=6e8de74965929e0e5b3410faa54ff172
+$ /home/yucheng_berri_ai/rig-qa93c/client-venv/bin/python /home/yucheng_berri_ai/rig-qa93c/ws_call.py responses 'ws://127.0.0.1:24640/v1/responses' "$VK" 00-6e8de74965929e0e5b3410faa54ff172-90844fc4a68f7f7f-01 '{"caller_tag": "tag-675538-24"}'
+{"events": ["response.created", "response.in_progress", "response.output_item.added", "response.content_part.added", "response.output_text.delta", "response.output_text.delta", "response.output_text.done", "response.content_part.done", "response.output_item.done", "response.completed"]}
+$ curl -s http://127.0.0.1:24621/api/traces/6e8de74965929e0e5b3410faa54ff172 | jq -c "$F"
+{"server":[{"name":"HTTP /v1/responses","status":200,"values":{"caller_tag":"tag-675538-24","key_tag":"from-key"}}],"guardrail_spans":[{"name":"execute_guardrail decision-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":9}
+
+== done head set

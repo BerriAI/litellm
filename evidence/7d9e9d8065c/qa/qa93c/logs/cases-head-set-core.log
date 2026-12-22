@@ -1,0 +1,56 @@
+== setup: a virtual key whose stored metadata carries spend_logs_metadata.key_tag=from-key
+VK minted: sk-rZZ... (len 25)
+
+== C1 User Flow: chat non-stream, caller_tag in the body plus an unlisted key, a number, an escaped-dot key and a forged literal dotted key [head set] trace=41e2a5ca7603c2cc87b2e06c4afb0e3c
+$ curl -sS http://127.0.0.1:24640/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-41e2a5ca7603c2cc87b2e06c4afb0e3c-62f061914de0feb4-01' -D /home/yucheng_berri_ai/rig-qa93c/out-head-set/c01_chat_user_flow.h -o /home/yucheng_berri_ai/rig-qa93c/out-head-set/c01_chat_user_flow.body -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "hi, reply ok"}], "max_tokens": 5, "metadata": {"spend_logs_metadata": {"caller_tag": "tag-d0de5c-1", "note": "not listed", "count": 3, "dotted.key": "lit", "gr.rule": "forged-literal"}}}'
+HTTP 200
+x-litellm-applied-guardrails: decision-gr
+{"id":"chatcmpl-ExplvGYENDeXp4i9BCUfV4l0UkDmZ","content":"Ok!"}
+$ curl -s http://127.0.0.1:24621/api/traces/41e2a5ca7603c2cc87b2e06c4afb0e3c | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","status":200,"values":{"caller_tag":"tag-d0de5c-1","count":"3","dotted\\.key":"lit","final_decision":"post:tag-d0de5c-1","gr.rule":"pii","gr_decision":"allow:tag-d0de5c-1","key_tag":"from-key","post_decision":"post:tag-d0de5c-1"}}],"guardrail_spans":[{"name":"execute_guardrail post-gr","ended_before_server_span":true},{"name":"execute_guardrail decision-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":11}
+
+== C1b chat non-stream, the header forges gr_decision, post_decision and final_decision (like-for-like with C8) [head set] trace=8cfd9e072e1531e29df2c35d56513810
+$ curl -sS http://127.0.0.1:24640/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-8cfd9e072e1531e29df2c35d56513810-5f525ad43365ba24-01' -H 'x-litellm-spend-logs-metadata: {"caller_tag": "tag-d0de5c-1b", "gr_decision": "forged-gr", "post_decision": "forged-post", "final_decision": "forged-final"}' -o /home/yucheng_berri_ai/rig-qa93c/out-head-set/c01b_chat_forged_header.body -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "say ok"}], "max_tokens": 5}'
+HTTP 200
+{"id":"chatcmpl-Expm2foL45f1ONg1zCLxTiv3hF8Zd","content":"Ok!"}
+$ curl -s http://127.0.0.1:24621/api/traces/8cfd9e072e1531e29df2c35d56513810 | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","status":200,"values":{"caller_tag":"tag-d0de5c-1b","final_decision":"post:tag-d0de5c-1b","gr.rule":"pii","gr_decision":"allow:tag-d0de5c-1b","key_tag":"from-key","post_decision":"post:tag-d0de5c-1b"}}],"guardrail_spans":[{"name":"execute_guardrail decision-gr","ended_before_server_span":true},{"name":"execute_guardrail post-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":7}
+
+== C2 User Flow: chat blocked by the pre-call guardrail, caller forges gr_decision in the body [head set] trace=b839e27b8872008f171c6ee13131dc5d
+$ curl -sS http://127.0.0.1:24640/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-b839e27b8872008f171c6ee13131dc5d-ad7f6db55526df3a-01' -w '\nHTTP %{http_code}\n' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "BLOCKME please"}], "max_tokens": 5, "metadata": {"spend_logs_metadata": {"caller_tag": "tag-d0de5c-2", "gr_decision": "forged-allow"}}}'
+{"error":{"message":"blocked by decision-gr","type":"invalid_request_error","param":null,"code":"400","provider_specific_fields":{"error":"blocked by decision-gr","guardrail_name":"decision-gr","guardrail_mode":"pre_call"}}}
+HTTP 400
+$ curl -s http://127.0.0.1:24621/api/traces/b839e27b8872008f171c6ee13131dc5d | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","status":400,"values":{"caller_tag":"tag-d0de5c-2","final_decision":"pre:block:tag-d0de5c-2","gr.rule":"pii","gr_decision":"block:tag-d0de5c-2","key_tag":"from-key"}}],"guardrail_spans":[{"name":"execute_guardrail decision-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":3}
+
+== C3 invalid key, values in body and header [head set] trace=c85f3128299e4acca7dc99e28f515b77
+$ curl -sS http://127.0.0.1:24640/v1/chat/completions -H 'Authorization: Bearer sk-not-a-real-key' -H 'content-type: application/json' -H 'traceparent: 00-c85f3128299e4acca7dc99e28f515b77-89345f90a8ec9524-01' -H 'x-litellm-spend-logs-metadata: {"caller_tag": "tag-d0de5c-3h"}' -w '\nHTTP %{http_code}\n' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "hi"}], "metadata": {"spend_logs_metadata": {"caller_tag": "tag-d0de5c-3"}}}'
+{"error":{"message":"Authentication Error, Invalid API key provided.","type":"token_not_found_in_db","param":"key","code":"401"}}
+HTTP 401
+$ curl -s http://127.0.0.1:24621/api/traces/c85f3128299e4acca7dc99e28f515b77 | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","status":401,"values":null}],"guardrail_spans":[],"other_spans_with_values":0,"span_count":3}
+
+== C4 chat stream, default guardrails [head set] trace=3809b71e86223e729c5f02af5f2aba75
+$ curl -sS -N http://127.0.0.1:24640/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-3809b71e86223e729c5f02af5f2aba75-6154b40e58fbfb32-01' -o /home/yucheng_berri_ai/rig-qa93c/out-head-set/c04_stream.body -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "stream": true, "messages": [{"role": "user", "content": "say ok"}], "max_tokens": 5, "metadata": {"spend_logs_metadata": {"caller_tag": "tag-d0de5c-4"}}}'
+HTTP 200
+sse data lines: 5
+","obfuscation":"opkUS"}
+
+data: [DONE]
+
+
+$ curl -s http://127.0.0.1:24621/api/traces/3809b71e86223e729c5f02af5f2aba75 | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","status":200,"values":{"caller_tag":"tag-d0de5c-4","final_decision":"pre:allow:tag-d0de5c-4","gr.rule":"pii","gr_decision":"allow:tag-d0de5c-4","key_tag":"from-key"}}],"guardrail_spans":[{"name":"execute_guardrail decision-gr","ended_before_server_span":true},{"name":"execute_guardrail post-gr","ended_before_server_span":false}],"other_spans_with_values":0,"span_count":11}
+
+== C5 chat stream with the stream-end guardrail requested [head set] trace=fb8b27f44d4b808b8f111cdcb6b72ff0
+$ curl -sS -N http://127.0.0.1:24640/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-fb8b27f44d4b808b8f111cdcb6b72ff0-4eb0b785fb4c8927-01' -o /home/yucheng_berri_ai/rig-qa93c/out-head-set/c05_stream_end_gr.body -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "stream": true, "guardrails": ["stream-end-gr"], "messages": [{"role": "user", "content": "say ok"}], "max_tokens": 5, "metadata": {"spend_logs_metadata": {"caller_tag": "tag-d0de5c-5"}}}'
+HTTP 200
+sse data lines: 5
+$ curl -s http://127.0.0.1:24621/api/traces/fb8b27f44d4b808b8f111cdcb6b72ff0 | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","status":200,"values":{"caller_tag":"tag-d0de5c-5","final_decision":"pre:allow:tag-d0de5c-5","gr.rule":"pii","gr_decision":"allow:tag-d0de5c-5","key_tag":"from-key","stream_decision":"streamed:tag-d0de5c-5"}}],"guardrail_spans":[{"name":"execute_guardrail decision-gr","ended_before_server_span":true},{"name":"execute_guardrail post-gr","ended_before_server_span":false}],"other_spans_with_values":0,"span_count":7}
+
+== spend log of C1, as the operator reads it through /spend/logs
+$ curl -s 'http://127.0.0.1:24640/spend/logs?request_id=chatcmpl-ExplvGYENDeXp4i9BCUfV4l0UkDmZ' -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c '.[] | {request_id, status, spend_logs_metadata: .metadata.spend_logs_metadata}'
+{"request_id":"chatcmpl-ExplvGYENDeXp4i9BCUfV4l0UkDmZ","status":"success","spend_logs_metadata":{"gr":{"rule":"pii"},"note":"not listed","count":3,"gr.rule":"forged-literal","key_tag":"from-key","caller_tag":"tag-d0de5c-1","dotted.key":"lit","gr_decision":"allow:tag-d0de5c-1","post_decision":"post:tag-d0de5c-1","final_decision":"post:tag-d0de5c-1"}}
+
+== done head set

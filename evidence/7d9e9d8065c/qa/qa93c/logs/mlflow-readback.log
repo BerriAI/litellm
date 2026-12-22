@@ -1,0 +1,40 @@
+
+== base c01_chat_user_flow (MLflow :24660)
+$ curl -s 'http://127.0.0.1:24660/ajax-api/3.0/mlflow/get-trace-artifact?request_id=tr-82d0cc29b8771ae99c7decd468fab875' | jq -c '.spans[] | select(.kind=="SPAN_KIND_SERVER") | {name, status: .status.code, attributes: (.attributes | with_entries(select(.key|startswith("litellm.metadata.spend_logs_metadata."))))}'
+{"name":"POST /v1/chat/completions","status":"STATUS_CODE_UNSET","attributes":{}}
+
+== base c02_chat_blocked (MLflow :24660)
+$ curl -s 'http://127.0.0.1:24660/ajax-api/3.0/mlflow/get-trace-artifact?request_id=tr-0ff9dc6a65ffb126b4740baa910bb079' | jq -c '.spans[] | select(.kind=="SPAN_KIND_SERVER") | {name, status: .status.code, attributes: (.attributes | with_entries(select(.key|startswith("litellm.metadata.spend_logs_metadata."))))}'
+{"name":"POST /v1/chat/completions","status":"STATUS_CODE_ERROR","attributes":{}}
+
+== base c03_bad_key (MLflow :24660)
+$ curl -s 'http://127.0.0.1:24660/ajax-api/3.0/mlflow/get-trace-artifact?request_id=tr-24ff1d5d8b81ef77436ebcfa6e0bf309' | jq -c '.spans[] | select(.kind=="SPAN_KIND_SERVER") | {name, status: .status.code, attributes: (.attributes | with_entries(select(.key|startswith("litellm.metadata.spend_logs_metadata."))))}'
+{"name":"POST /v1/chat/completions","status":"STATUS_CODE_ERROR","attributes":{}}
+
+== base c08_batch_cancel_forged (MLflow :24660)
+$ curl -s 'http://127.0.0.1:24660/ajax-api/3.0/mlflow/get-trace-artifact?request_id=tr-275c50d186cf1b5ce1a78751fc0f7bda' | jq -c '.spans[] | select(.kind=="SPAN_KIND_SERVER") | {name, status: .status.code, attributes: (.attributes | with_entries(select(.key|startswith("litellm.metadata.spend_logs_metadata."))))}'
+{"name":"POST /v1/batches/{batch_id:path}/cancel","status":"STATUS_CODE_UNSET","attributes":{}}
+
+== base c08b_batch_cancel_plain (MLflow :24660)
+$ curl -s 'http://127.0.0.1:24660/ajax-api/3.0/mlflow/get-trace-artifact?request_id=tr-4b5d28e7778c6d89f7fb533d4295cbda' | jq -c '.spans[] | select(.kind=="SPAN_KIND_SERVER") | {name, status: .status.code, attributes: (.attributes | with_entries(select(.key|startswith("litellm.metadata.spend_logs_metadata."))))}'
+{"name":"POST /v1/batches/{batch_id:path}/cancel","status":"STATUS_CODE_UNSET","attributes":{}}
+
+== head c01_chat_user_flow (MLflow :24670)
+$ curl -s 'http://127.0.0.1:24670/ajax-api/3.0/mlflow/get-trace-artifact?request_id=tr-41e2a5ca7603c2cc87b2e06c4afb0e3c' | jq -c '.spans[] | select(.kind=="SPAN_KIND_SERVER") | {name, status: .status.code, attributes: (.attributes | with_entries(select(.key|startswith("litellm.metadata.spend_logs_metadata."))))}'
+{"name":"POST /v1/chat/completions","status":"STATUS_CODE_UNSET","attributes":{"litellm.metadata.spend_logs_metadata.caller_tag":"\"tag-d0de5c-1\"","litellm.metadata.spend_logs_metadata.gr_decision":"\"allow:tag-d0de5c-1\"","litellm.metadata.spend_logs_metadata.gr.rule":"\"pii\"","litellm.metadata.spend_logs_metadata.post_decision":"\"post:tag-d0de5c-1\"","litellm.metadata.spend_logs_metadata.final_decision":"\"post:tag-d0de5c-1\"","litellm.metadata.spend_logs_metadata.key_tag":"\"from-key\"","litellm.metadata.spend_logs_metadata.count":"\"3\"","litellm.metadata.spend_logs_metadata.dotted\\.key":"\"lit\""}}
+
+== head c02_chat_blocked (MLflow :24670)
+$ curl -s 'http://127.0.0.1:24670/ajax-api/3.0/mlflow/get-trace-artifact?request_id=tr-b839e27b8872008f171c6ee13131dc5d' | jq -c '.spans[] | select(.kind=="SPAN_KIND_SERVER") | {name, status: .status.code, attributes: (.attributes | with_entries(select(.key|startswith("litellm.metadata.spend_logs_metadata."))))}'
+{"name":"POST /v1/chat/completions","status":"STATUS_CODE_ERROR","attributes":{"litellm.metadata.spend_logs_metadata.caller_tag":"\"tag-d0de5c-2\"","litellm.metadata.spend_logs_metadata.gr_decision":"\"block:tag-d0de5c-2\"","litellm.metadata.spend_logs_metadata.gr.rule":"\"pii\"","litellm.metadata.spend_logs_metadata.final_decision":"\"pre:block:tag-d0de5c-2\"","litellm.metadata.spend_logs_metadata.key_tag":"\"from-key\""}}
+
+== head c03_bad_key (MLflow :24670)
+$ curl -s 'http://127.0.0.1:24670/ajax-api/3.0/mlflow/get-trace-artifact?request_id=tr-c85f3128299e4acca7dc99e28f515b77' | jq -c '.spans[] | select(.kind=="SPAN_KIND_SERVER") | {name, status: .status.code, attributes: (.attributes | with_entries(select(.key|startswith("litellm.metadata.spend_logs_metadata."))))}'
+{"name":"POST /v1/chat/completions","status":"STATUS_CODE_ERROR","attributes":{}}
+
+== head c08_batch_cancel_forged (MLflow :24670)
+$ curl -s 'http://127.0.0.1:24670/ajax-api/3.0/mlflow/get-trace-artifact?request_id=tr-61f630265bc71dda66a50ed1d718e9e3' | jq -c '.spans[] | select(.kind=="SPAN_KIND_SERVER") | {name, status: .status.code, attributes: (.attributes | with_entries(select(.key|startswith("litellm.metadata.spend_logs_metadata."))))}'
+{"name":"POST /v1/batches/{batch_id:path}/cancel","status":"STATUS_CODE_UNSET","attributes":{"litellm.metadata.spend_logs_metadata.caller_tag":"\"tag-de83ff-8\"","litellm.metadata.spend_logs_metadata.gr_decision":"\"allow:tag-de83ff-8\"","litellm.metadata.spend_logs_metadata.gr.rule":"\"pii\"","litellm.metadata.spend_logs_metadata.post_decision":"\"forged-post\"","litellm.metadata.spend_logs_metadata.final_decision":"\"pre:allow:tag-de83ff-8\"","litellm.metadata.spend_logs_metadata.key_tag":"\"from-key\""}}
+
+== head c08b_batch_cancel_plain (MLflow :24670)
+$ curl -s 'http://127.0.0.1:24670/ajax-api/3.0/mlflow/get-trace-artifact?request_id=tr-b2214e8b4a208a4be38587fc536ce808' | jq -c '.spans[] | select(.kind=="SPAN_KIND_SERVER") | {name, status: .status.code, attributes: (.attributes | with_entries(select(.key|startswith("litellm.metadata.spend_logs_metadata."))))}'
+{"name":"POST /v1/batches/{batch_id:path}/cancel","status":"STATUS_CODE_UNSET","attributes":{"litellm.metadata.spend_logs_metadata.gr_decision":"\"allow:\"","litellm.metadata.spend_logs_metadata.gr.rule":"\"pii\"","litellm.metadata.spend_logs_metadata.post_decision":"\"post:\"","litellm.metadata.spend_logs_metadata.final_decision":"\"pre:allow:\"","litellm.metadata.spend_logs_metadata.key_tag":"\"from-key\""}}

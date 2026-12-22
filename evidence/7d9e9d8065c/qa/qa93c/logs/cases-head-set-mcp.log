@@ -1,0 +1,28 @@
+== setup: a virtual key whose stored metadata carries spend_logs_metadata.key_tag=from-key
+VK minted: sk-UbL... (len 25)
+
+== c25_mcp_allowed MCP tools/call over Streamable HTTP via the MCP SDK client, the header forges gr_decision and post_decision [head set] trace=0a07f3e6d923c86360364ada44b1cdae
+$ /home/yucheng_berri_ai/rig-qa93c/client-venv/bin/python /home/yucheng_berri_ai/rig-qa93c/mcp_call.py http://127.0.0.1:24640/mcp/ "$VK" 00-0a07f3e6d923c86360364ada44b1cdae-0108c78b68c409a8-01 '{"caller_tag": "tag-5c8f73-c25_mcp_allowed", "gr_decision": "forged-mcp", "post_decision": "forged-mcp-post"}' qa_echo-echo 'hello-5c8f73'
+{"isError": false, "content": ["echo: hello-5c8f73"]}
+$ curl -s http://127.0.0.1:24621/api/traces/0a07f3e6d923c86360364ada44b1cdae | jq -c "$F"
+{"server":[{"name":"tools/call qa_echo-echo","status":null,"values":null},{"name":"tools/list","status":null,"values":null},{"name":"GET /mcp","status":200,"values":null},{"name":"POST /mcp","status":200,"values":null},{"name":"POST /mcp","status":202,"values":null},{"name":"POST","status":200,"values":{"caller_tag":"tag-5c8f73-c25_mcp_allowed","gr_decision":"mcp-allow","key_tag":"from-key","post_decision":"mcp-result:ok"}},{"name":"POST","status":200,"values":null},{"name":"initialize","status":null,"values":null},{"name":"DELETE /mcp","status":200,"values":null}],"guardrail_spans":[{"name":"execute_guardrail mcp-result-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":62}
+
+== c26_mcp_blocked MCP tools/call over Streamable HTTP via the MCP SDK client, the header forges gr_decision and post_decision [head set] trace=2a6b6c538a3e2c9ac5c8ac6d38528909
+$ /home/yucheng_berri_ai/rig-qa93c/client-venv/bin/python /home/yucheng_berri_ai/rig-qa93c/mcp_call.py http://127.0.0.1:24640/mcp/ "$VK" 00-2a6b6c538a3e2c9ac5c8ac6d38528909-2a61d24ab2123549-01 '{"caller_tag": "tag-5c8f73-c26_mcp_blocked", "gr_decision": "forged-mcp", "post_decision": "forged-mcp-post"}' qa_echo-echo 'BLOCKME-5c8f73'
+{"isError": true, "content": ["Error: blocked by mcp-gr"]}
+$ curl -s http://127.0.0.1:24621/api/traces/2a6b6c538a3e2c9ac5c8ac6d38528909 | jq -c "$F"
+{"server":[{"name":"POST /mcp","status":200,"values":null},{"name":"POST /mcp","status":202,"values":null},{"name":"GET /mcp","status":200,"values":null},{"name":"initialize","status":null,"values":null},{"name":"DELETE /mcp","status":200,"values":null},{"name":"POST /mcp","status":200,"values":{"caller_tag":"tag-5c8f73-c26_mcp_blocked","gr_decision":"mcp-block","key_tag":"from-key","post_decision":"forged-mcp-post"}},{"name":"tools/call qa_echo-echo","status":null,"values":null}],"guardrail_spans":[],"other_spans_with_values":0,"span_count":36}
+
+== c27_mcp_tool_error MCP tools/call over Streamable HTTP via the MCP SDK client, the header forges gr_decision and post_decision [head set] trace=22859fd3721d6fc36b069976cc7e2310
+$ /home/yucheng_berri_ai/rig-qa93c/client-venv/bin/python /home/yucheng_berri_ai/rig-qa93c/mcp_call.py http://127.0.0.1:24640/mcp/ "$VK" 00-22859fd3721d6fc36b069976cc7e2310-1b900d6c630efebb-01 '{"caller_tag": "tag-5c8f73-c27_mcp_tool_error", "gr_decision": "forged-mcp", "post_decision": "forged-mcp-post"}' qa_echo-explode 'boom-5c8f73'
+{"isError": true, "content": ["Error executing tool explode: tool failed on purpose: boom-5c8f73"]}
+$ curl -s http://127.0.0.1:24621/api/traces/22859fd3721d6fc36b069976cc7e2310 | jq -c "$F"
+{"server":[{"name":"DELETE /mcp","status":200,"values":null},{"name":"POST /mcp","status":200,"values":{"caller_tag":"tag-5c8f73-c27_mcp_tool_error","gr_decision":"mcp-allow","key_tag":"from-key","post_decision":"mcp-result:ok"}},{"name":"POST /mcp","status":200,"values":null},{"name":"initialize","status":null,"values":null},{"name":"GET /mcp","status":200,"values":null},{"name":"POST /mcp","status":202,"values":null},{"name":"tools/call qa_echo-explode","status":null,"values":null},{"name":"notifications/initialized","status":null,"values":null}],"guardrail_spans":[{"name":"execute_guardrail mcp-result-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":42}
+
+== c28_mcp_result_blocked MCP tools/call over Streamable HTTP via the MCP SDK client, the header forges gr_decision and post_decision [head set] trace=d95843a9388f754e85860740ebbc0800
+$ /home/yucheng_berri_ai/rig-qa93c/client-venv/bin/python /home/yucheng_berri_ai/rig-qa93c/mcp_call.py http://127.0.0.1:24640/mcp/ "$VK" 00-d95843a9388f754e85860740ebbc0800-c31f92326ba4a8ee-01 '{"caller_tag": "tag-5c8f73-c28_mcp_result_blocked", "gr_decision": "forged-mcp", "post_decision": "forged-mcp-post"}' qa_echo-echo 'BLOCKRESULT-5c8f73'
+{"isError": true, "content": ["Error: blocked by mcp-result-gr"]}
+$ curl -s http://127.0.0.1:24621/api/traces/d95843a9388f754e85860740ebbc0800 | jq -c "$F"
+{"server":[{"name":"initialize","status":null,"values":null},{"name":"notifications/initialized","status":null,"values":null},{"name":"POST /mcp","status":200,"values":{"caller_tag":"tag-5c8f73-c28_mcp_result_blocked","gr_decision":"mcp-allow","key_tag":"from-key","post_decision":"mcp-result:blocked"}},{"name":"GET /mcp","status":200,"values":null},{"name":"DELETE /mcp","status":200,"values":null},{"name":"tools/call qa_echo-echo","status":null,"values":null},{"name":"POST /mcp","status":200,"values":null},{"name":"POST /mcp","status":202,"values":null}],"guardrail_spans":[{"name":"execute_guardrail mcp-result-gr","ended_before_server_span":false}],"other_spans_with_values":0,"span_count":41}
+
+== done head set

@@ -1,0 +1,56 @@
+== setup: a virtual key whose stored metadata carries spend_logs_metadata.key_tag=from-key
+VK minted: sk-cWo... (len 25)
+
+== C1 User Flow: chat non-stream, caller_tag in the body plus an unlisted key, a number, an escaped-dot key and a forged literal dotted key [head unset] trace=3984e62399affd9909d27837e21ae8f7
+$ curl -sS http://127.0.0.1:24640/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-3984e62399affd9909d27837e21ae8f7-c88dd8a2bc1ea46b-01' -D /home/yucheng_berri_ai/rig-qa93c/out-head-unset/c01_chat_user_flow.h -o /home/yucheng_berri_ai/rig-qa93c/out-head-unset/c01_chat_user_flow.body -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "hi, reply ok"}], "max_tokens": 5, "metadata": {"spend_logs_metadata": {"caller_tag": "tag-78c3af-1", "note": "not listed", "count": 3, "dotted.key": "lit", "gr.rule": "forged-literal"}}}'
+HTTP 200
+x-litellm-applied-guardrails: decision-gr
+{"id":"chatcmpl-ExprXwiPSBH2jm5mSGD3e5Z48SkIC","content":"Ok!"}
+$ curl -s http://127.0.0.1:24621/api/traces/3984e62399affd9909d27837e21ae8f7 | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","status":200,"values":null}],"guardrail_spans":[{"name":"execute_guardrail decision-gr","ended_before_server_span":true},{"name":"execute_guardrail post-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":11}
+
+== C1b chat non-stream, the header forges gr_decision, post_decision and final_decision (like-for-like with C8) [head unset] trace=454bed4862da118c0a826a47ea85d3f7
+$ curl -sS http://127.0.0.1:24640/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-454bed4862da118c0a826a47ea85d3f7-6902cc6030533036-01' -H 'x-litellm-spend-logs-metadata: {"caller_tag": "tag-78c3af-1b", "gr_decision": "forged-gr", "post_decision": "forged-post", "final_decision": "forged-final"}' -o /home/yucheng_berri_ai/rig-qa93c/out-head-unset/c01b_chat_forged_header.body -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "say ok"}], "max_tokens": 5}'
+HTTP 200
+{"id":"chatcmpl-ExprcBFZz3qffBPiCXyLAhSWRKbAB","content":"Ok!"}
+$ curl -s http://127.0.0.1:24621/api/traces/454bed4862da118c0a826a47ea85d3f7 | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","status":200,"values":null}],"guardrail_spans":[{"name":"execute_guardrail decision-gr","ended_before_server_span":true},{"name":"execute_guardrail post-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":7}
+
+== C2 User Flow: chat blocked by the pre-call guardrail, caller forges gr_decision in the body [head unset] trace=0baa49ca6dedff460f096b7d23040fcf
+$ curl -sS http://127.0.0.1:24640/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-0baa49ca6dedff460f096b7d23040fcf-f1518d920022f705-01' -w '\nHTTP %{http_code}\n' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "BLOCKME please"}], "max_tokens": 5, "metadata": {"spend_logs_metadata": {"caller_tag": "tag-78c3af-2", "gr_decision": "forged-allow"}}}'
+{"error":{"message":"blocked by decision-gr","type":"invalid_request_error","param":null,"code":"400","provider_specific_fields":{"error":"blocked by decision-gr","guardrail_name":"decision-gr","guardrail_mode":"pre_call"}}}
+HTTP 400
+$ curl -s http://127.0.0.1:24621/api/traces/0baa49ca6dedff460f096b7d23040fcf | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","status":400,"values":null}],"guardrail_spans":[{"name":"execute_guardrail decision-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":3}
+
+== C3 invalid key, values in body and header [head unset] trace=dba93cd66bf4f317272135cd11ab6b4a
+$ curl -sS http://127.0.0.1:24640/v1/chat/completions -H 'Authorization: Bearer sk-not-a-real-key' -H 'content-type: application/json' -H 'traceparent: 00-dba93cd66bf4f317272135cd11ab6b4a-f0c735c836c4deb6-01' -H 'x-litellm-spend-logs-metadata: {"caller_tag": "tag-78c3af-3h"}' -w '\nHTTP %{http_code}\n' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "hi"}], "metadata": {"spend_logs_metadata": {"caller_tag": "tag-78c3af-3"}}}'
+{"error":{"message":"Authentication Error, Invalid API key provided.","type":"token_not_found_in_db","param":"key","code":"401"}}
+HTTP 401
+$ curl -s http://127.0.0.1:24621/api/traces/dba93cd66bf4f317272135cd11ab6b4a | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","status":401,"values":null}],"guardrail_spans":[],"other_spans_with_values":0,"span_count":3}
+
+== C4 chat stream, default guardrails [head unset] trace=7144068b1fc86fcf8b94e6a10daed083
+$ curl -sS -N http://127.0.0.1:24640/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-7144068b1fc86fcf8b94e6a10daed083-18152d84ff8db0b8-01' -o /home/yucheng_berri_ai/rig-qa93c/out-head-unset/c04_stream.body -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "stream": true, "messages": [{"role": "user", "content": "say ok"}], "max_tokens": 5, "metadata": {"spend_logs_metadata": {"caller_tag": "tag-78c3af-4"}}}'
+HTTP 200
+sse data lines: 5
+","obfuscation":"tkiof"}
+
+data: [DONE]
+
+
+$ curl -s http://127.0.0.1:24621/api/traces/7144068b1fc86fcf8b94e6a10daed083 | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","status":200,"values":null}],"guardrail_spans":[{"name":"execute_guardrail decision-gr","ended_before_server_span":true},{"name":"execute_guardrail post-gr","ended_before_server_span":false}],"other_spans_with_values":0,"span_count":7}
+
+== C5 chat stream with the stream-end guardrail requested [head unset] trace=2914c0a27d00f70ab290b0d12c22739e
+$ curl -sS -N http://127.0.0.1:24640/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-2914c0a27d00f70ab290b0d12c22739e-a6e05fae1ee60c3d-01' -o /home/yucheng_berri_ai/rig-qa93c/out-head-unset/c05_stream_end_gr.body -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "stream": true, "guardrails": ["stream-end-gr"], "messages": [{"role": "user", "content": "say ok"}], "max_tokens": 5, "metadata": {"spend_logs_metadata": {"caller_tag": "tag-78c3af-5"}}}'
+HTTP 200
+sse data lines: 5
+$ curl -s http://127.0.0.1:24621/api/traces/2914c0a27d00f70ab290b0d12c22739e | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","status":200,"values":null}],"guardrail_spans":[{"name":"execute_guardrail decision-gr","ended_before_server_span":true},{"name":"execute_guardrail post-gr","ended_before_server_span":false}],"other_spans_with_values":0,"span_count":7}
+
+== spend log of C1, as the operator reads it through /spend/logs
+$ curl -s 'http://127.0.0.1:24640/spend/logs?request_id=chatcmpl-ExprXwiPSBH2jm5mSGD3e5Z48SkIC' -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c '.[] | {request_id, status, spend_logs_metadata: .metadata.spend_logs_metadata}'
+{"request_id":"chatcmpl-ExprXwiPSBH2jm5mSGD3e5Z48SkIC","status":"success","spend_logs_metadata":{"gr":{"rule":"pii"},"note":"not listed","count":3,"gr.rule":"forged-literal","key_tag":"from-key","caller_tag":"tag-78c3af-1","dotted.key":"lit","gr_decision":"allow:tag-78c3af-1","post_decision":"post:tag-78c3af-1","final_decision":"post:tag-78c3af-1"}}
+
+== done head unset

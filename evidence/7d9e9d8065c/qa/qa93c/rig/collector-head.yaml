@@ -1,0 +1,27 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:24620
+processors:
+  batch:
+    timeout: 1s
+exporters:
+  otlp/jaeger:
+    endpoint: 127.0.0.1:24622
+    tls:
+      insecure: true
+  otlphttp/mlflow:
+    traces_endpoint: http://127.0.0.1:24670/v1/traces
+    headers:
+      x-mlflow-experiment-id: "0"
+    compression: none
+service:
+  telemetry:
+    metrics:
+      level: none
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlp/jaeger, otlphttp/mlflow]

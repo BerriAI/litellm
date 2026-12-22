@@ -1,0 +1,53 @@
+== setup: a virtual key whose stored metadata carries spend_logs_metadata.key_tag=from-key
+VK minted: sk-zew... (len 25)
+
+== C6 POST /v1/files (purpose=batch), caller_tag in the header [head set] trace=26eb1f174110f88fa69720f936b1326d
+$ curl -sS http://127.0.0.1:24640/v1/files -H "Authorization: Bearer $VK" -H 'traceparent: 00-26eb1f174110f88fa69720f936b1326d-3d7e4d7131c4998a-01' -H 'x-litellm-spend-logs-metadata: {"caller_tag": "tag-510137-6"}' -F purpose=batch -F file=@/home/yucheng_berri_ai/rig-qa93c/out-head-set/batch.jsonl -o /home/yucheng_berri_ai/rig-qa93c/out-head-set/c06_file_create.body -w 'HTTP %{http_code}\n'
+HTTP 200
+{"id":"file-358bpZaaMHfXjUYjnjhddw","object":"file","purpose":"batch","status":"processed","error":null}
+$ curl -s http://127.0.0.1:24621/api/traces/26eb1f174110f88fa69720f936b1326d | jq -c "$F"
+{"server":[{"name":"POST /v1/files","status":200,"values":{"caller_tag":"tag-510137-6","final_decision":"post:tag-510137-6","gr.rule":"pii","gr_decision":"allow:tag-510137-6","key_tag":"from-key","post_decision":"post:tag-510137-6"}}],"guardrail_spans":[{"name":"execute_guardrail post-gr","ended_before_server_span":true},{"name":"execute_guardrail decision-gr","ended_before_server_span":true},{"name":"execute_guardrail decision-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":8}
+
+== C7 POST /v1/batches, caller_tag in the header [head set] trace=d135c9bcb38a9674c301f263c55e55d3
+$ curl -sS http://127.0.0.1:24640/v1/batches -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-d135c9bcb38a9674c301f263c55e55d3-8051cc2475795dbb-01' -H 'x-litellm-spend-logs-metadata: {"caller_tag": "tag-510137-7"}' -o /home/yucheng_berri_ai/rig-qa93c/out-head-set/c07_batch_create.body -w 'HTTP %{http_code}\n' -d '{"input_file_id": "file-358bpZaaMHfXjUYjnjhddw", "endpoint": "/v1/chat/completions", "completion_window": "24h"}'
+HTTP 200
+{"id":"batch_6b2a38a3a8608190b365a4ce59cffe5a","object":"batch","status":"validating","error":null}
+$ curl -s http://127.0.0.1:24621/api/traces/d135c9bcb38a9674c301f263c55e55d3 | jq -c "$F"
+{"server":[{"name":"POST /v1/batches","status":200,"values":{"caller_tag":"tag-510137-7","final_decision":"post:tag-510137-7","gr.rule":"pii","gr_decision":"allow:tag-510137-7","key_tag":"from-key","post_decision":"post:tag-510137-7"}}],"guardrail_spans":[{"name":"execute_guardrail decision-gr","ended_before_server_span":true},{"name":"execute_guardrail post-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":7}
+
+== C8 POST /v1/batches/{id}/cancel, the header forges gr_decision, post_decision and final_decision [head set] trace=c5520b67e68d3373ad224198b317bd21
+$ curl -sS -X POST http://127.0.0.1:24640/v1/batches/batch_6b2a38a3a8608190b365a4ce59cffe5a/cancel -H "Authorization: Bearer $VK" -H 'traceparent: 00-c5520b67e68d3373ad224198b317bd21-62a94f9af956026d-01' -H 'x-litellm-spend-logs-metadata: {"caller_tag": "tag-510137-8", "gr_decision": "forged-gr", "post_decision": "forged-post", "final_decision": "forged-final"}' -o /home/yucheng_berri_ai/rig-qa93c/out-head-set/c08_batch_cancel_forged.body -w 'HTTP %{http_code}\n'
+HTTP 200
+{"id":"batch_6b2a38a3a8608190b365a4ce59cffe5a","object":"batch","status":"cancelling","error":null}
+$ curl -s http://127.0.0.1:24621/api/traces/c5520b67e68d3373ad224198b317bd21 | jq -c "$F"
+{"server":[{"name":"POST /v1/batches/{batch_id:path}/cancel","status":200,"values":{"caller_tag":"tag-510137-8","final_decision":"pre:allow:tag-510137-8","gr.rule":"pii","gr_decision":"allow:tag-510137-8","key_tag":"from-key","post_decision":"forged-post"}}],"guardrail_spans":[{"name":"execute_guardrail post-gr","ended_before_server_span":true},{"name":"execute_guardrail decision-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":7}
+
+== C9 cancel of a batch id the provider does not have, the header forges gr_decision [head set] trace=dc60889635c91af0c1e800f4c2ca34d6
+$ curl -sS -X POST http://127.0.0.1:24640/v1/batches/batch_qa93c_does_not_exist_510137/cancel -H "Authorization: Bearer $VK" -H 'traceparent: 00-dc60889635c91af0c1e800f4c2ca34d6-fd318b2d49e8e507-01' -H 'x-litellm-spend-logs-metadata: {"caller_tag": "tag-510137-9", "gr_decision": "forged-gr"}' -w '\nHTTP %{http_code}\n'
+{"error":{"message":"Error code: 404 - {'error': {'message': \"No batch found with id 'batch_qa93c_does_not_exist_510137'.\", 'type': 'invalid_request_error', 'param': None, 'code': None}}","type":"invalid_request_error","param":null,"code":"404"}}
+HTTP 404
+$ curl -s http://127.0.0.1:24621/api/traces/dc60889635c91af0c1e800f4c2ca34d6 | jq -c "$F"
+{"server":[{"name":"POST /v1/batches/{batch_id:path}/cancel","status":404,"values":{"caller_tag":"tag-510137-9","final_decision":"pre:allow:tag-510137-9","gr.rule":"pii","gr_decision":"allow:tag-510137-9","key_tag":"from-key"}}],"guardrail_spans":[{"name":"execute_guardrail decision-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":5}
+
+== C10 GET /v1/files/{id} [head set] trace=120028e396f6fa020315714aa86b0928
+$ curl -sS http://127.0.0.1:24640/v1/files/file-358bpZaaMHfXjUYjnjhddw -H "Authorization: Bearer $VK" -H 'traceparent: 00-120028e396f6fa020315714aa86b0928-f864eb2b7fed883b-01' -H 'x-litellm-spend-logs-metadata: {"caller_tag": "tag-510137-10"}' -o /home/yucheng_berri_ai/rig-qa93c/out-head-set/c10_file_retrieve.body -w 'HTTP %{http_code}\n'
+HTTP 200
+{"id":"file-358bpZaaMHfXjUYjnjhddw","object":"file","purpose":"batch","error":null}
+$ curl -s http://127.0.0.1:24621/api/traces/120028e396f6fa020315714aa86b0928 | jq -c "$F"
+{"server":[{"name":"GET /v1/files/{file_id:path}","status":200,"values":{"caller_tag":"tag-510137-10","final_decision":"pre:allow:tag-510137-10","gr.rule":"pii","gr_decision":"allow:tag-510137-10","key_tag":"from-key"}}],"guardrail_spans":[{"name":"execute_guardrail decision-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":7}
+
+== C11 DELETE /v1/files/{id}, the header forges gr_decision [head set] trace=ea4b4756c789293c7611223b04ce4371
+$ curl -sS -X DELETE http://127.0.0.1:24640/v1/files/file-358bpZaaMHfXjUYjnjhddw -H "Authorization: Bearer $VK" -H 'traceparent: 00-ea4b4756c789293c7611223b04ce4371-b34fbeb59a244cde-01' -H 'x-litellm-spend-logs-metadata: {"caller_tag": "tag-510137-11", "gr_decision": "forged-gr"}' -o /home/yucheng_berri_ai/rig-qa93c/out-head-set/c11_file_delete_forged.body -w 'HTTP %{http_code}\n'
+HTTP 200
+{"id":"file-358bpZaaMHfXjUYjnjhddw","object":"file","deleted":true,"error":null}
+$ curl -s http://127.0.0.1:24621/api/traces/ea4b4756c789293c7611223b04ce4371 | jq -c "$F"
+{"server":[{"name":"DELETE /v1/files/{file_id:path}","status":200,"values":{"caller_tag":"tag-510137-11","final_decision":"pre:allow:tag-510137-11","gr.rule":"pii","gr_decision":"allow:tag-510137-11","key_tag":"from-key"}}],"guardrail_spans":[{"name":"execute_guardrail decision-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":7}
+
+== C12 DELETE of a file id the provider does not have, the header forges gr_decision [head set] trace=5e16891511a06fb4a9e2dd7881f6f75c
+$ curl -sS -X DELETE http://127.0.0.1:24640/v1/files/file-qa93cdoesnotexist510137 -H "Authorization: Bearer $VK" -H 'traceparent: 00-5e16891511a06fb4a9e2dd7881f6f75c-2a7b7166e0d30bed-01' -H 'x-litellm-spend-logs-metadata: {"caller_tag": "tag-510137-12", "gr_decision": "forged-gr"}' -w '\nHTTP %{http_code}\n'
+{"error":{"message":"Error code: 404 - {'detail': {'code': None, 'message': 'No such File object: file-qa93cdoesnotexist510137'}, 'error': {'code': None, 'message': 'No such File object: file-qa93cdoesnotexist510137', 'param': 'id', 'type': 'invalid_request_error'}}","type":"invalid_request_error","param":"id","code":"404"}}
+HTTP 404
+$ curl -s http://127.0.0.1:24621/api/traces/5e16891511a06fb4a9e2dd7881f6f75c | jq -c "$F"
+{"server":[{"name":"DELETE /v1/files/{file_id:path}","status":404,"values":{"caller_tag":"tag-510137-12","final_decision":"pre:allow:tag-510137-12","gr.rule":"pii","gr_decision":"allow:tag-510137-12","key_tag":"from-key"}}],"guardrail_spans":[{"name":"execute_guardrail decision-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":5}
+
+== done head set

@@ -1,0 +1,28 @@
+== setup: a virtual key whose stored metadata carries spend_logs_metadata.key_tag=from-key
+VK minted: sk-735... (len 25)
+
+== c25_mcp_allowed MCP tools/call over Streamable HTTP via the MCP SDK client, the header forges gr_decision and post_decision [head unset] trace=c429e4c205c2adfcd0dc918b0330ea62
+$ /home/yucheng_berri_ai/rig-qa93c/client-venv/bin/python /home/yucheng_berri_ai/rig-qa93c/mcp_call.py http://127.0.0.1:24640/mcp/ "$VK" 00-c429e4c205c2adfcd0dc918b0330ea62-4cbd75b100dcf9ec-01 '{"caller_tag": "tag-ab4f92-c25_mcp_allowed", "gr_decision": "forged-mcp", "post_decision": "forged-mcp-post"}' qa_echo-echo 'hello-ab4f92'
+{"isError": false, "content": ["echo: hello-ab4f92"]}
+$ curl -s http://127.0.0.1:24621/api/traces/c429e4c205c2adfcd0dc918b0330ea62 | jq -c "$F"
+{"server":[{"name":"POST","status":200,"values":null},{"name":"POST","status":200,"values":null},{"name":"initialize","status":null,"values":null},{"name":"DELETE /mcp","status":200,"values":null},{"name":"POST /mcp","status":202,"values":null},{"name":"POST /mcp","status":200,"values":null},{"name":"tools/call qa_echo-echo","status":null,"values":null},{"name":"tools/list","status":null,"values":null},{"name":"GET /mcp","status":200,"values":null}],"guardrail_spans":[{"name":"execute_guardrail mcp-result-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":60}
+
+== c26_mcp_blocked MCP tools/call over Streamable HTTP via the MCP SDK client, the header forges gr_decision and post_decision [head unset] trace=b43c638f1cf790cad9cdee66cb0c4640
+$ /home/yucheng_berri_ai/rig-qa93c/client-venv/bin/python /home/yucheng_berri_ai/rig-qa93c/mcp_call.py http://127.0.0.1:24640/mcp/ "$VK" 00-b43c638f1cf790cad9cdee66cb0c4640-c3df88d482cc94d4-01 '{"caller_tag": "tag-ab4f92-c26_mcp_blocked", "gr_decision": "forged-mcp", "post_decision": "forged-mcp-post"}' qa_echo-echo 'BLOCKME-ab4f92'
+{"isError": true, "content": ["Error: blocked by mcp-gr"]}
+$ curl -s http://127.0.0.1:24621/api/traces/b43c638f1cf790cad9cdee66cb0c4640 | jq -c "$F"
+{"server":[{"name":"POST /mcp","status":202,"values":null},{"name":"POST /mcp","status":200,"values":null},{"name":"GET /mcp","status":200,"values":null},{"name":"tools/call qa_echo-echo","status":null,"values":null},{"name":"POST /mcp","status":200,"values":null},{"name":"DELETE /mcp","status":200,"values":null},{"name":"notifications/initialized","status":null,"values":null},{"name":"initialize","status":null,"values":null}],"guardrail_spans":[],"other_spans_with_values":0,"span_count":38}
+
+== c27_mcp_tool_error MCP tools/call over Streamable HTTP via the MCP SDK client, the header forges gr_decision and post_decision [head unset] trace=21891e30c11337b7e0d9fee6b8e79959
+$ /home/yucheng_berri_ai/rig-qa93c/client-venv/bin/python /home/yucheng_berri_ai/rig-qa93c/mcp_call.py http://127.0.0.1:24640/mcp/ "$VK" 00-21891e30c11337b7e0d9fee6b8e79959-b30bc94cc833f4c4-01 '{"caller_tag": "tag-ab4f92-c27_mcp_tool_error", "gr_decision": "forged-mcp", "post_decision": "forged-mcp-post"}' qa_echo-explode 'boom-ab4f92'
+{"isError": true, "content": ["Error executing tool explode: tool failed on purpose: boom-ab4f92"]}
+$ curl -s http://127.0.0.1:24621/api/traces/21891e30c11337b7e0d9fee6b8e79959 | jq -c "$F"
+{"server":[{"name":"tools/call qa_echo-explode","status":null,"values":null},{"name":"initialize","status":null,"values":null},{"name":"GET /mcp","status":200,"values":null},{"name":"POST /mcp","status":200,"values":null},{"name":"POST /mcp","status":202,"values":null},{"name":"DELETE /mcp","status":200,"values":null},{"name":"POST /mcp","status":200,"values":null}],"guardrail_spans":[{"name":"execute_guardrail mcp-result-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":39}
+
+== c28_mcp_result_blocked MCP tools/call over Streamable HTTP via the MCP SDK client, the header forges gr_decision and post_decision [head unset] trace=022b23abf6bd9102e5498c9f2d876764
+$ /home/yucheng_berri_ai/rig-qa93c/client-venv/bin/python /home/yucheng_berri_ai/rig-qa93c/mcp_call.py http://127.0.0.1:24640/mcp/ "$VK" 00-022b23abf6bd9102e5498c9f2d876764-fe56c20691e1bc5d-01 '{"caller_tag": "tag-ab4f92-c28_mcp_result_blocked", "gr_decision": "forged-mcp", "post_decision": "forged-mcp-post"}' qa_echo-echo 'BLOCKRESULT-ab4f92'
+{"isError": true, "content": ["Error: blocked by mcp-result-gr"]}
+$ curl -s http://127.0.0.1:24621/api/traces/022b23abf6bd9102e5498c9f2d876764 | jq -c "$F"
+{"server":[{"name":"tools/call qa_echo-echo","status":null,"values":null},{"name":"initialize","status":null,"values":null},{"name":"POST /mcp","status":200,"values":null},{"name":"notifications/initialized","status":null,"values":null},{"name":"POST /mcp","status":200,"values":null},{"name":"DELETE /mcp","status":200,"values":null},{"name":"GET /mcp","status":200,"values":null},{"name":"POST /mcp","status":202,"values":null}],"guardrail_spans":[{"name":"execute_guardrail mcp-result-gr","ended_before_server_span":true}],"other_spans_with_values":0,"span_count":44}
+
+== done head unset

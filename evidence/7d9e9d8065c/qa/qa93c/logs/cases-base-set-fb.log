@@ -1,0 +1,53 @@
+== setup: a virtual key whose stored metadata carries spend_logs_metadata.key_tag=from-key
+VK minted: sk-T6K... (len 25)
+
+== C6 POST /v1/files (purpose=batch), caller_tag in the header [base set-fb] trace=0de3ba799a2e83c4bb3369e4ace41c57
+$ curl -sS http://127.0.0.1:24630/v1/files -H "Authorization: Bearer $VK" -H 'traceparent: 00-0de3ba799a2e83c4bb3369e4ace41c57-4b8eb57242cf62a1-01' -H 'x-litellm-spend-logs-metadata: {"caller_tag": "tag-4adf7f-6"}' -F purpose=batch -F file=@/home/yucheng_berri_ai/rig-qa93c/out-base-set-fb/batch.jsonl -o /home/yucheng_berri_ai/rig-qa93c/out-base-set-fb/c06_file_create.body -w 'HTTP %{http_code}\n'
+HTTP 200
+{"id":"file-T23q2exFLXjj8MDe3dngRu","object":"file","purpose":"batch","status":"processed","error":null}
+$ curl -s http://127.0.0.1:24611/api/traces/0de3ba799a2e83c4bb3369e4ace41c57 | jq -c "$F"
+{"server":[{"name":"POST /v1/files","status":200,"values":null}],"other_spans_with_values":0,"span_count":6}
+
+== C7 POST /v1/batches, caller_tag in the header [base set-fb] trace=b432e0eff7a24854b4b6724609662563
+$ curl -sS http://127.0.0.1:24630/v1/batches -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-b432e0eff7a24854b4b6724609662563-681eb595cc2ceb05-01' -H 'x-litellm-spend-logs-metadata: {"caller_tag": "tag-4adf7f-7"}' -o /home/yucheng_berri_ai/rig-qa93c/out-base-set-fb/c07_batch_create.body -w 'HTTP %{http_code}\n' -d '{"input_file_id": "file-T23q2exFLXjj8MDe3dngRu", "endpoint": "/v1/chat/completions", "completion_window": "24h"}'
+HTTP 200
+{"id":"batch_6b2a37e161188190ba2dbd1d93c50848","object":"batch","status":"validating","error":null}
+$ curl -s http://127.0.0.1:24611/api/traces/b432e0eff7a24854b4b6724609662563 | jq -c "$F"
+{"server":[{"name":"POST /v1/batches","status":200,"values":null}],"other_spans_with_values":0,"span_count":5}
+
+== C8 POST /v1/batches/{id}/cancel, the header forges gr_decision, post_decision and final_decision [base set-fb] trace=efe81c18c5737efc6da7b2b807286e08
+$ curl -sS -X POST http://127.0.0.1:24630/v1/batches/batch_6b2a37e161188190ba2dbd1d93c50848/cancel -H "Authorization: Bearer $VK" -H 'traceparent: 00-efe81c18c5737efc6da7b2b807286e08-cc648064ddb9f630-01' -H 'x-litellm-spend-logs-metadata: {"caller_tag": "tag-4adf7f-8", "gr_decision": "forged-gr", "post_decision": "forged-post", "final_decision": "forged-final"}' -o /home/yucheng_berri_ai/rig-qa93c/out-base-set-fb/c08_batch_cancel_forged.body -w 'HTTP %{http_code}\n'
+HTTP 200
+{"id":"batch_6b2a37e161188190ba2dbd1d93c50848","object":"batch","status":"cancelling","error":null}
+$ curl -s http://127.0.0.1:24611/api/traces/efe81c18c5737efc6da7b2b807286e08 | jq -c "$F"
+{"server":[{"name":"POST /v1/batches/{batch_id:path}/cancel","status":200,"values":null}],"other_spans_with_values":0,"span_count":5}
+
+== C9 cancel of a batch id the provider does not have, the header forges gr_decision [base set-fb] trace=58d63c47eede10cfbf275a696b184536
+$ curl -sS -X POST http://127.0.0.1:24630/v1/batches/batch_qa93c_does_not_exist_4adf7f/cancel -H "Authorization: Bearer $VK" -H 'traceparent: 00-58d63c47eede10cfbf275a696b184536-5f0fbe7230710f2f-01' -H 'x-litellm-spend-logs-metadata: {"caller_tag": "tag-4adf7f-9", "gr_decision": "forged-gr"}' -w '\nHTTP %{http_code}\n'
+{"error":{"message":"Error code: 404 - {'error': {'message': \"No batch found with id 'batch_qa93c_does_not_exist_4adf7f'.\", 'type': 'invalid_request_error', 'param': None, 'code': None}}","type":"invalid_request_error","param":null,"code":"404"}}
+HTTP 404
+$ curl -s http://127.0.0.1:24611/api/traces/58d63c47eede10cfbf275a696b184536 | jq -c "$F"
+{"server":[{"name":"POST /v1/batches/{batch_id:path}/cancel","status":404,"values":null}],"other_spans_with_values":0,"span_count":3}
+
+== C10 GET /v1/files/{id} [base set-fb] trace=4f0b469d8bca94808a0be7c957dec16b
+$ curl -sS http://127.0.0.1:24630/v1/files/file-T23q2exFLXjj8MDe3dngRu -H "Authorization: Bearer $VK" -H 'traceparent: 00-4f0b469d8bca94808a0be7c957dec16b-ce4189c52fd51e43-01' -H 'x-litellm-spend-logs-metadata: {"caller_tag": "tag-4adf7f-10"}' -o /home/yucheng_berri_ai/rig-qa93c/out-base-set-fb/c10_file_retrieve.body -w 'HTTP %{http_code}\n'
+HTTP 200
+{"id":"file-T23q2exFLXjj8MDe3dngRu","object":"file","purpose":"batch","error":null}
+$ curl -s http://127.0.0.1:24611/api/traces/4f0b469d8bca94808a0be7c957dec16b | jq -c "$F"
+{"server":[{"name":"GET /v1/files/{file_id:path}","status":200,"values":null}],"other_spans_with_values":0,"span_count":4}
+
+== C11 DELETE /v1/files/{id}, the header forges gr_decision [base set-fb] trace=4ac9c5a2af83ae28245134266660c70b
+$ curl -sS -X DELETE http://127.0.0.1:24630/v1/files/file-T23q2exFLXjj8MDe3dngRu -H "Authorization: Bearer $VK" -H 'traceparent: 00-4ac9c5a2af83ae28245134266660c70b-775a39b9a5d58df9-01' -H 'x-litellm-spend-logs-metadata: {"caller_tag": "tag-4adf7f-11", "gr_decision": "forged-gr"}' -o /home/yucheng_berri_ai/rig-qa93c/out-base-set-fb/c11_file_delete_forged.body -w 'HTTP %{http_code}\n'
+HTTP 200
+{"id":"file-T23q2exFLXjj8MDe3dngRu","object":"file","deleted":true,"error":null}
+$ curl -s http://127.0.0.1:24611/api/traces/4ac9c5a2af83ae28245134266660c70b | jq -c "$F"
+{"server":[{"name":"DELETE /v1/files/{file_id:path}","status":200,"values":null}],"other_spans_with_values":0,"span_count":6}
+
+== C12 DELETE of a file id the provider does not have, the header forges gr_decision [base set-fb] trace=d03a66df4ba3087302f667e5e504a610
+$ curl -sS -X DELETE http://127.0.0.1:24630/v1/files/file-qa93cdoesnotexist4adf7f -H "Authorization: Bearer $VK" -H 'traceparent: 00-d03a66df4ba3087302f667e5e504a610-73337ca8a45e14f0-01' -H 'x-litellm-spend-logs-metadata: {"caller_tag": "tag-4adf7f-12", "gr_decision": "forged-gr"}' -w '\nHTTP %{http_code}\n'
+{"error":{"message":"Error code: 404 - {'detail': {'code': None, 'message': 'No such File object: file-qa93cdoesnotexist4adf7f'}, 'error': {'code': None, 'message': 'No such File object: file-qa93cdoesnotexist4adf7f', 'param': 'id', 'type': 'invalid_request_error'}}","type":"invalid_request_error","param":"id","code":"404"}}
+HTTP 404
+$ curl -s http://127.0.0.1:24611/api/traces/d03a66df4ba3087302f667e5e504a610 | jq -c "$F"
+{"server":[{"name":"DELETE /v1/files/{file_id:path}","status":404,"values":null}],"other_spans_with_values":0,"span_count":4}
+
+== done base set-fb
