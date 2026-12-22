@@ -1,0 +1,41 @@
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\"}" | jq -r .key)
+
+$ curl -s -D $HDR localhost:$PORT/v1/responses -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -d "{\"model\": \"resp-primary\", \"instructions\": \"Answer plainly in one sentence. ins $INS\", \"input\": \"Write one short sentence about a lighthouse at night. ref $MARK\", \"tools\": [{\"type\": \"function\", \"name\": \"$TOOL\", \"description\": \"Look up a lighthouse by name.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"name\": {\"type\": \"string\"}}}}], \"no-log\": true}" | jq -c "{model, answer: ([.output[]? | select(.type == \"message\") | .content[]?.text] | join(\"\")), usage: {input_tokens: .usage.input_tokens, output_tokens: .usage.output_tokens}}"
+{"model":"resp-primary","answer":"A lighthouse glows steadily through the night, guiding ships safely along the dark coast.","usage":{"input_tokens":90,"output_tokens":21}}
+
+$ grep -iE "^HTTP|x-litellm-call-id" $HDR
+HTTP/1.1 200 OK
+x-litellm-call-id: 9047b268-710e-4e5d-9a12-3f411f827827
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c ".[] | {model_group, is_silent_experiment: .metadata.is_silent_experiment, status, spend, prompt_tokens, completion_tokens, messages, response, proxy_server_request}"
+{"model_group":"resp-shadow","is_silent_experiment":true,"status":"success","spend":0.000144,"prompt_tokens":90,"completion_tokens":17,"messages":{},"response":{"id":"resp_bGl0ZWxsbTpjdXN0b21fbGxtX3Byb3ZpZGVyOm9wZW5haTttb2RlbF9pZDo1NDQ2MDYxODVkZmJlMDJjNjgxOWVjYWE1Y2UxNjRlMDI3ZmQwNzc5MjNhODQ3Yzc2N2M2NGY4NGM4ZDI5OTRhO3Jlc3BvbnNlX2lkOnJlc3BfMDNiNTIxNjUwMmJmZTI1OTAwNmIyYTU2YjgzZDVjODdkMGFlNzI5YmFhYTY1MTVjODA=","text":{"format":{"type":"text"},"verbosity":"medium"},"user":null,"error":null,"image":{"context_compression":"disabled"},"model":"gpt-5.4-mini-2026-03-17","store":true,"tools":[{"name":"qa_tool_64df7c7c","type":"function","strict":true,"parameters":{"type":"object","required":["name"],"properties":{"name":{"type":"string"}},"additionalProperties":false},"description":"Look up a lighthouse by name.","defer_loading":null,"output_schema":null}],"top_p":0.98,"usage":{"cost":0.000144,"total_tokens":107,"prompt_tokens":90,"completion_tokens":17,"prompt_tokens_details":{"text_tokens":null,"audio_tokens":null,"image_tokens":null,"video_tokens":null,"cached_tokens":0,"cache_write_tokens":0,"cache_creation_tokens":0,"initial_prompt_tokens":null,"cache_creation_token_details":{"ephemeral_1h_input_tokens":null,"ephemeral_5m_input_tokens":null,"ephemeral_12h_input_tokens":0,"ephemeral_30m_input_tokens":0}},"completion_tokens_details":{"text_tokens":null,"audio_tokens":null,"image_tokens":null,"video_tokens":null,"reasoning_tokens":0,"accepted_prediction_tokens":null,"rejected_prediction_tokens":null}},"object":"response","output":[{"id":"msg_03b5216502bfe259006b2a56b8840c87d0969235f90f429c8e","role":"assistant","type":"message","phase":"final_answer","status":"completed","content":[{"text":"redacted-by-litellm","type":"output_text","annotations":[]}]}],"status":"completed","billing":{"payer":"developer"},"metadata":{},"reasoning":{"mode":"standard","effort":"none","context":"current_turn","summary":null},"background":false,"created_at":1797936824,"moderation":null,"tool_usage":{"image_gen":{"input_tokens":0,"total_tokens":0,"output_tokens":0,"input_tokens_details":{"text_tokens":0,"image_tokens":0},"output_tokens_details":{"text_tokens":0,"image_tokens":0}},"web_search":{"num_requests":0}},"truncation":"disabled","temperature":1.0,"tool_choice":"auto","completed_at":1797936824,"instructions":"redacted-by-litellm","service_tier":"default","top_logprobs":0,"max_tool_calls":null,"access_programs":null,"presence_penalty":0.0,"prompt_cache_key":null,"frequency_penalty":0.0,"max_output_tokens":null,"safety_identifier":null,"incomplete_details":null,"parallel_tool_calls":true,"previous_response_id":null,"input_transformations":[],"prompt_cache_retention":"24h"},"proxy_server_request":{}}
+{"model_group":"resp-primary","is_silent_experiment":null,"status":"success","spend":0.000162,"prompt_tokens":90,"completion_tokens":21,"messages":{},"response":{},"proxy_server_request":{}}
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -oE "$MARK|$INS|$TOOL|redacted-by-litellm" | sort | uniq -c
+   1 qa_tool_64df7c7c
+   2 redacted-by-litellm
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"$ALIAS\"" | grep -E "^litellm_(requests|spend)_metric_total" | sed -E "s/^([a-z_]+)\{.*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/"
+litellm_requests_metric_total requested_model=resp-shadow 1.0
+litellm_requests_metric_total requested_model=resp-primary 1.0
+litellm_spend_metric_total requested_model=resp-shadow 0.000144
+litellm_spend_metric_total requested_model=resp-primary 0.000162
+
+$ curl -s "localhost:25204/api/traces?service=qa4-$NAME&lookback=1h&limit=3000" | jq -c --arg a "$ALIAS" "[.data[] | select([.spans[].tags[]? | select(.value == \$a)] | length > 0) | [.spans[] | .operationName + ((([.tags[] | select(.key | test(\"usage.(input|output)_tokens\")) | (.key | sub(\".*usage.\"; \"\")) + \"=\" + (.value | tostring)]) | if length > 0 then \" (\" + join(\" \") + \")\" else \"\" end))] | map(select(test(\"^(postgres|redis)\") | not)) | sort] | map(select(length > 0))"
+[["litellm_request (input_tokens=90 output_tokens=17)","raw_gen_ai_request"],["Received Proxy Server Request","generate_key_fn"],["Received Proxy Server Request","auth","litellm_request (input_tokens=90 output_tokens=21)","proxy_pre_call","self"]]
+
+$ curl -s "localhost:25204/api/traces?service=qa4-$NAME&lookback=1h&limit=3000" | grep -oE "$MARK|$INS|$TOOL" | sort | uniq -c
+   1 pm04350c46dcefdd85
+   1 qa_tool_64df7c7c
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:25205/api/public/observations?limit=100" | jq -c --arg n "litellm:$ALIAS" "[.data[] | select(.name == \$n) | {model, input: (.input | tostring | .[0:90]), output: ([.output | .. | objects | (.text // .content) | strings] | join(\" \") | .[0:60]), usage: .usageDetails.total}]"
+[{"model":"openai/gpt-5.4-mini","input":"{\"messages\":[{\"role\":\"user\",\"content\":\"redacted-by-litellm\"}],\"tools\":[{\"type\":\"function\",","output":"redacted-by-litellm","usage":107},{"model":"openai/gpt-5.4-mini","input":"{\"messages\":[{\"role\":\"user\",\"content\":\"redacted-by-litellm\"}],\"tools\":[{\"type\":\"function\",","output":"redacted-by-litellm","usage":111}]
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:25205/api/public/observations?limit=100" | grep -oE "$MARK|$INS|$TOOL" | sort | uniq -c
+   2 qa_tool_64df7c7c
+
+$ grep -h "\"$ALIAS\"" $CB_EVENTS | jq -c "{event, model_group, is_silent_experiment, prompt_tokens, response_cost, slo_messages: .slo_messages[0:60], prompt_marks}"
+{"event":"success","model_group":"resp-shadow","is_silent_experiment":true,"prompt_tokens":90,"response_cost":0.000144,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]","prompt_marks":["pm04350c46dcefdd85"]}
+{"event":"success","model_group":"resp-primary","is_silent_experiment":null,"prompt_tokens":90,"response_cost":0.000162,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]","prompt_marks":[]}
+
+CALL_ID=9047b268-710e-4e5d-9a12-3f411f827827 MARK=pm46d035cf6f721180 INS=pm04350c46dcefdd85 TOOL=qa_tool_64df7c7c
