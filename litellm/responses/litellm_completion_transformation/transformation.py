@@ -3044,20 +3044,14 @@ class LiteLLMCompletionResponsesConfig:
             # message `content`, summary-only items included: whatever the
             # provider-bound branch below replays must stay scannable.
             if not replay_reasoning:
-                # `content` wins only when it is what the provider-bound branch
-                # would replay; an empty or block-only `content` falls back to
-                # the summary text, which is what that branch replays instead.
-                inspectable: Final[object] = (
-                    input_item.get("content")
-                    if LiteLLMCompletionResponsesConfig._reasoning_text_from_content(input_item) is not None
-                    else LiteLLMCompletionResponsesConfig._reasoning_text_from_summary(input_item)
-                    or input_item.get("content")
+                inspectable: Final[object] = input_item.get(
+                    LiteLLMCompletionResponsesConfig.inspected_reasoning_field(input_item)
                 )
                 if inspectable is None:
                     return []
                 return [
                     GenericChatCompletionMessage(
-                        role=_input_item_role(input_item),
+                        role="assistant",
                         content=LiteLLMCompletionResponsesConfig._transform_responses_api_content_to_chat_completion_content(
                             inspectable
                         ),
@@ -3161,6 +3155,19 @@ class LiteLLMCompletionResponsesConfig:
             if isinstance(block, Mapping) and isinstance(text := block.get("text"), str) and text.strip()
         )
         return "\n".join(text_parts) if text_parts else None
+
+    @staticmethod
+    def inspected_reasoning_field(input_item: Mapping[str, object]) -> Literal["content", "summary"]:
+        """
+        The field of a reasoning item that inspect-only callers read: the one the
+        provider-bound branch replays, so ``summary`` only when ``content`` has no text.
+        """
+        if (
+            LiteLLMCompletionResponsesConfig._reasoning_text_from_content(input_item) is None
+            and LiteLLMCompletionResponsesConfig._reasoning_text_from_summary(input_item) is not None
+        ):
+            return "summary"
+        return "content"
 
     @staticmethod
     def _extract_reasoning_text_from_input_item(input_item: Mapping[str, object]) -> str | None:

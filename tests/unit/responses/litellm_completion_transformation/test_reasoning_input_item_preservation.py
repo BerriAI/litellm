@@ -489,7 +489,7 @@ class TestInspectionCallersStillSeeReasoningText:
         assert provider_bound[0]["reasoning_content"] == "hidden plan"
 
         inspected = _inspect_input(input_items)
-        assert inspected[0]["role"] == "user"
+        assert inspected[0]["role"] == "assistant"
         assert "hidden plan" in json.dumps(inspected[0]["content"])
 
     def test_summary_only_reasoning_text_is_visible_to_inspection_callers(self):

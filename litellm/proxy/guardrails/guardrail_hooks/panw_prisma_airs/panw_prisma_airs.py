@@ -6,7 +6,6 @@ Provides real-time threat detection, DLP, URL filtering, content masking, and po
 """
 
 import functools
-import itertools
 import json
 import os
 import re
@@ -45,26 +44,18 @@ from litellm.llms.anthropic.common_utils import (
 from litellm.llms.base_llm.guardrail_translation.utils import (
     choice_refusal,
     effective_scan_only_tool_results_for_guardrail,
-    effective_skip_system_message_for_guardrail,
-    effective_skip_tool_message_for_guardrail,
     message_slot_texts,
-    role_out_of_guardrail_scope,
 )
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     get_async_httpx_client,
     httpxSpecialProvider,
 )
-from litellm.llms.openai.responses.guardrail_translation.handler import (
-    scannable_instructions,
-    tool_output_texts,
-)
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.callback_utils import (
     add_guardrail_scan_id,
     add_guardrail_to_applied_guardrails_header,
 )
-from litellm.responses.litellm_completion_transformation.transformation import TOOL_CALL_OUTPUT_ITEM_TYPES
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import AllMessageValues
@@ -120,39 +111,6 @@ class _ToolCallSlice(LiteLLMBaseModel):
     function: _ToolCallFunctionSlice | None = None
 
 
-class _ResponsesContentPart(LiteLLMBaseModel):
-    model_config = ConfigDict(extra="ignore")
-
-    text: str | None = None
-
-
-class _ResponsesInputItem(LiteLLMBaseModel):
-    """The slice of a raw Responses ``input`` item that decides which ``texts`` it flattens to."""
-
-    model_config = ConfigDict(extra="ignore")
-
-    type: str | None = None
-    role: str | None = None
-    content: str | tuple[_ResponsesContentPart, ...] | None = None
-    output: object = None
-    call_id: object = None
-
-    def text_count(self, *, skip_system: bool, skip_tool: bool) -> int:
-        is_tool_output: Final = self.type in TOOL_CALL_OUTPUT_ITEM_TYPES
-        role: Final = "tool" if is_tool_output else (self.role or "").lower()
-        if role_out_of_guardrail_scope(role, skip_system_message=skip_system, skip_tool_message=skip_tool):
-            return 0
-        if is_tool_output:
-            return len(tool_output_texts(self))
-        if isinstance(self.content, str):
-            return 1
-        if self.content is None:
-            return 0
-        return sum(part.text is not None for part in self.content)
-
-
-_ResponsesInput: TypeAlias = str | tuple[_ResponsesInputItem, ...] | None
-_RESPONSES_INPUT: Final[TypeAdapter[_ResponsesInput]] = TypeAdapter(_ResponsesInput)
 _DECODED_ARGUMENTS: Final = TypeAdapter(object)
 _DECODED_JSON: Final = TypeAdapter(object)
 _NO_METADATA: Final[Mapping[str, object]] = MappingProxyType({})
@@ -1738,7 +1696,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
 
         A message's texts are consumed only when they sit at the running position of
         ``texts``; messages the translation handler added without a counterpart in
-        ``texts`` (Responses ``function_call_output``, ``reasoning``) are skipped. The walk
+        ``texts`` (a Responses ``function_call_output`` with no text) are skipped. The walk
         runs front-to-back and back-to-front and both must agree, so an added message whose
         text happens to equal a neighbouring real message's text cannot steal that text's
         attribution. Returns None otherwise.
@@ -1762,73 +1720,24 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         )
         return forward if len(forward) == len(texts) and forward == backward else None
 
-    @staticmethod
-    def _reasoning_item_text_indices(
-        texts: Sequence[str],
-        request_data: Mapping[str, object],
-        *,
-        skip_system: bool,
-        skip_tool: bool,
-    ) -> frozenset[int] | None:
-        """Return the ``texts`` indices flattened from Responses ``reasoning`` input items.
-
-        The Responses translation handler gives those model-authored items the default
-        ``user`` role, so the latest-turn selection must not mistake one for a human turn.
-        Empty for requests without a Responses ``input`` item list; None when the raw items
-        (after the leading ``instructions`` text, both minus whatever ``skip_system`` and ``skip_tool`` drop)
-        do not account for every entry of ``texts``.
-        """
-        try:
-            raw_input: Final = _RESPONSES_INPUT.validate_python(request_data.get("input"))
-        except ValidationError:
-            return None
-        if not isinstance(raw_input, tuple):
-            return frozenset()
-        offset: Final = 0 if scannable_instructions(request_data, skip_system=skip_system) is None else 1
-        counts: Final = tuple(item.text_count(skip_system=skip_system, skip_tool=skip_tool) for item in raw_input)
-        if offset + sum(counts) != len(texts):
-            return None
-        starts: Final = itertools.accumulate(counts, initial=offset)
-        return frozenset(
-            text_idx
-            for item, count, start in zip(raw_input, counts, starts)
-            if item.type == "reasoning"
-            for text_idx in range(start, start + count)
-        )
-
     def _get_latest_user_text_indices(
         self,
         texts: Sequence[str],
         messages: Sequence[AllMessageValues],
-        request_data: Mapping[str, object],
     ) -> frozenset[int] | None:
         """Return text indices belonging to only the latest scannable human-authored (user or developer) message.
 
         The latest user/developer message is chosen from ``messages`` itself, so a latest turn
         without text (image only) yields an empty set rather than promoting an earlier turn.
-        Messages flattened from Responses ``reasoning`` items are never that turn.
-        Returns None when ``texts`` cannot be aligned with ``messages`` or ``request_data``, no
-        user/developer message exists, or the latest one carries text that never reached
-        ``texts`` (safety fallback to the role-filter scan).
+        Returns None when ``texts`` cannot be aligned with ``messages``, no user/developer
+        message exists, or the latest one carries text that never reached ``texts`` (safety
+        fallback to the role-filter scan).
         """
         sources: Final = self._text_source_message_indices(texts, messages)
         if sources is None:
             return None
-        reasoning: Final = self._reasoning_item_text_indices(
-            texts,
-            request_data,
-            skip_system=effective_skip_system_message_for_guardrail(self),
-            skip_tool=effective_skip_tool_message_for_guardrail(self),
-        )
-        if reasoning is None:
-            return None
-        reasoning_messages: Final = frozenset(sources[text_idx] for text_idx in reasoning)
         latest_human: Final = max(
-            (
-                idx
-                for idx, message in enumerate(messages)
-                if idx not in reasoning_messages and message.get("role") in ("user", "developer")
-            ),
+            (idx for idx, message in enumerate(messages) if message.get("role") in ("user", "developer")),
             default=None,
         )
         if latest_human is None:
@@ -1962,7 +1871,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
             structured_messages: Final = inputs.get("structured_messages")
             if structured_messages:
                 if self._use_latest_user_only(request_data, logging_obj):
-                    scannable_indices = self._get_latest_user_text_indices(texts, structured_messages, request_data)
+                    scannable_indices = self._get_latest_user_text_indices(texts, structured_messages)
                     if scannable_indices is not None and not scannable_indices:
                         verbose_proxy_logger.debug(
                             "PANW Prisma AIRS: latest user message has no text, so "

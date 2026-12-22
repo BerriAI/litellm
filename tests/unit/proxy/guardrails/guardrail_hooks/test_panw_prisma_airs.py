@@ -5229,7 +5229,7 @@ class TestPanwAirsLatestRoleMessageOnlyEveryRequestShape:
         ], caplog.text
 
     @pytest.mark.asyncio
-    async def test_flag_true_trailing_reasoning_item_falls_back_to_scanning_history(self):
+    async def test_flag_true_trailing_reasoning_item_is_not_the_latest_user_turn(self):
         from litellm.llms.openai.responses.guardrail_translation.handler import (
             OpenAIResponsesHandler,
         )
@@ -5243,7 +5243,7 @@ class TestPanwAirsLatestRoleMessageOnlyEveryRequestShape:
         with patcher:
             await OpenAIResponsesHandler().process_input_messages(data=request_data, guardrail_to_apply=handler)
 
-        assert [call.kwargs["content"] for call in mock_api.call_args_list] == ["First user turn", self.LATEST]
+        assert [call.kwargs["content"] for call in mock_api.call_args_list] == [self.LATEST]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -5287,54 +5287,6 @@ class TestPanwAirsLatestRoleMessageOnlyEveryRequestShape:
             await OpenAIResponsesHandler().process_input_messages(data=request_data, guardrail_to_apply=handler)
 
         assert [call.kwargs["content"] for call in mock_api.call_args_list] == [self.LATEST]
-
-    @pytest.mark.asyncio
-    async def test_flag_true_reasoning_content_not_accounted_for_in_texts_falls_back_to_scanning_history(self):
-        handler = make_handler(experimental_use_latest_role_message_only=True)
-        reasoning = {"type": "reasoning", "id": "rs_1", "content": [{"type": "reasoning_text", "text": "thinking"}]}
-        inputs: GenericGuardrailAPIInputs = {
-            "texts": ["First user turn", self.LATEST, "thinking"],
-            "structured_messages": [
-                *self.HISTORY,
-                {"role": "user", "content": self.LATEST},
-                {"role": "user", "content": [{"type": "text", "text": "thinking"}]},
-            ],
-        }
-        request_data: dict[str, object] = {
-            "litellm_call_id": "test-call-id",
-            "input": [*self.HISTORY, {"role": "user", "content": self.LATEST}, reasoning, "not an input item"],
-        }
-        patcher, mock_api = self._scan(handler)
-        with patcher:
-            await handler.apply_guardrail(inputs=inputs, request_data=request_data, input_type="request")
-
-        assert [call.kwargs["content"] for call in mock_api.call_args_list] == [
-            "First user turn",
-            self.LATEST,
-            "thinking",
-        ]
-
-    @pytest.mark.asyncio
-    async def test_flag_true_texts_short_of_the_input_items_fall_back_to_scanning_everything(self) -> None:
-        handler = make_handler(experimental_use_latest_role_message_only=True)
-        reasoning = {"type": "reasoning", "id": "rs_1", "content": [{"type": "reasoning_text", "text": "thinking"}]}
-        inputs: GenericGuardrailAPIInputs = {
-            "texts": ["thinking", self.LATEST],
-            "structured_messages": [{"role": "user", "content": "thinking"}, {"role": "user", "content": self.LATEST}],
-        }
-        request_data: dict[str, object] = {
-            "litellm_call_id": "test-call-id",
-            "input": [
-                {"role": "user", "content": "First user turn"},
-                reasoning,
-                {"role": "user", "content": self.LATEST},
-            ],
-        }
-        patcher, mock_api = self._scan(handler)
-        with patcher:
-            await handler.apply_guardrail(inputs=inputs, request_data=request_data, input_type="request")
-
-        assert [call.kwargs["content"] for call in mock_api.call_args_list] == ["thinking", self.LATEST]
 
 
 class TestPanwAirsMcpToolCallWithoutCallId:

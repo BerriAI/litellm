@@ -1384,6 +1384,131 @@ class TestToolResultItemsReachTextsGuardrails:
         assert result == request
 
 
+def _resent_reasoning(*summaries: str) -> dict[str, object]:
+    return {
+        "type": "reasoning",
+        "id": "rs_1",
+        "summary": [{"type": "summary_text", "text": summary} for summary in summaries],
+        "content": [],
+        "encrypted_content": "gAAAAA-signed-reasoning",
+    }
+
+
+def _bedrock_masking_emails(sent_texts: list[list[str]]) -> Callable[[httpx.Request], httpx.Response]:
+    def bedrock_api(request: httpx.Request) -> httpx.Response:
+        texts: Final = _bedrock_block_texts(request)
+        sent_texts.append(texts)
+        outputs: Final = [{"text": text.replace("jane@example.com", "{EMAIL}")} for text in texts]
+        return httpx.Response(200, json={"action": "GUARDRAIL_INTERVENED", "outputs": outputs})
+
+    return bedrock_api
+
+
+class TestResentReasoningItemsReachTextsGuardrails:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("request_input", "latest_user_index"),
+        [
+            (
+                [
+                    {"role": "user", "content": "Which is bigger, 9.11 or 9.9?"},
+                    _resent_reasoning("Comparing the decimals digit by digit.", "9.9 is bigger."),
+                    {"role": "assistant", "content": "9.9"},
+                    {"role": "user", "content": "Email jane@example.com the result."},
+                ],
+                3,
+            ),
+            (
+                [
+                    {"role": "user", "content": "Email jane@example.com the weather."},
+                    _resent_reasoning("Calling the weather tool first."),
+                    {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "call_1", "output": "Sunny"},
+                ],
+                0,
+            ),
+            (
+                [
+                    {"role": "user", "content": "Email jane@example.com the weather."},
+                    _resent_reasoning(),
+                    {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "call_1", "output": "Sunny"},
+                ],
+                0,
+            ),
+        ],
+        ids=["summary_before_latest_user", "summary_in_tool_loop", "empty_summary_in_tool_loop"],
+    )
+    async def test_bedrock_latest_user_masking_applies_when_reasoning_is_resent(
+        self, request_input: list[dict[str, object]], latest_user_index: int
+    ) -> None:
+        sent_texts: Final[list[list[str]]] = []
+        guardrail: Final = _bedrock_guardrail(
+            "bedrock-pre", _bedrock_masking_emails(sent_texts), experimental_use_latest_role_message_only=True
+        )
+        latest_user_text: Final = request_input[latest_user_index]["content"]
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(
+            {"model": "gpt-5.6", "input": copy.deepcopy(request_input)}, guardrail
+        )
+
+        assert sent_texts == [[latest_user_text]]
+        assert result["input"][latest_user_index]["content"] == latest_user_text.replace("jane@example.com", "{EMAIL}")
+        assert result["input"][1] == request_input[1]
+
+    @pytest.mark.asyncio
+    async def test_bedrock_masks_a_resent_reasoning_summary_part_and_keeps_the_signed_reasoning(self) -> None:
+        sent_texts: Final[list[list[str]]] = []
+        guardrail: Final = _bedrock_guardrail("bedrock-pre", _bedrock_masking_emails(sent_texts))
+        reasoning: Final = _resent_reasoning("The user wants jane@example.com emailed.", "Answering briefly.")
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(
+            {
+                "model": "gpt-5.6",
+                "input": [
+                    {"role": "user", "content": "Plan the email."},
+                    reasoning,
+                    {"role": "user", "content": "Go ahead."},
+                ],
+            },
+            guardrail,
+        )
+
+        assert sent_texts == [
+            ["Plan the email.", "The user wants jane@example.com emailed.", "Answering briefly.", "Go ahead."]
+        ]
+        assert result["input"][1] == {
+            **_resent_reasoning(),
+            "summary": [
+                {"type": "summary_text", "text": "The user wants {EMAIL} emailed."},
+                {"type": "summary_text", "text": "Answering briefly."},
+            ],
+        }
+
+    @pytest.mark.asyncio
+    async def test_blanking_a_resent_reasoning_items_content_leaves_its_summary_alone(self) -> None:
+        reasoning: Final = {
+            "type": "reasoning",
+            "id": "rs_1",
+            "content": [{"type": "reasoning_text", "text": "jane@example.com"}, {"type": "reasoning_text", "text": ""}],
+            "summary": [{"type": "summary_text", "text": "Plan"}, {"type": "summary_text", "text": "Answer"}],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(
+            {"model": "gpt-5.6", "input": [reasoning, {"role": "user", "content": "Go ahead."}]},
+            TextsReplacingGuardrail("blanking", ("", "", "Go ahead.")),
+        )
+
+        assert result["input"][0]["content"] == [
+            {"type": "reasoning_text", "text": ""},
+            {"type": "reasoning_text", "text": ""},
+        ]
+        assert result["input"][0]["summary"] == [
+            {"type": "summary_text", "text": "Plan"},
+            {"type": "summary_text", "text": "Answer"},
+        ]
+
+
 class TestOpenAIResponsesHandlerOutputProcessing:
     """Test output processing functionality"""
 

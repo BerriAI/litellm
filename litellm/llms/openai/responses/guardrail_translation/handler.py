@@ -1083,7 +1083,11 @@ def _input_item_role(item: object) -> str:
 
 
 def _scanned_text_field(item: Mapping[str, object]) -> str:
-    return "output" if item.get("type") in TOOL_CALL_OUTPUT_ITEM_TYPES else "content"
+    if item.get("type") in TOOL_CALL_OUTPUT_ITEM_TYPES:
+        return "output"
+    if item.get("type") == "reasoning":
+        return LiteLLMCompletionResponsesConfig.inspected_reasoning_field(item)
+    return "content"
 
 
 def _content_part_text_field(part: object) -> str:
@@ -1651,7 +1655,7 @@ class OpenAIResponsesHandler(BaseTranslation):
                 texts_to_check.append(text)
                 task_mappings.append((msg_idx, content_idx))
             return
-        content: Final = message.get("content", None)
+        content: Final = message.get(_scanned_text_field(message), None)
         if content is None:
             return
 
@@ -1692,7 +1696,8 @@ class OpenAIResponsesHandler(BaseTranslation):
 
         Override this method to customize how responses are applied.
         """
-        for guardrail_response, mapping in zip(responses, task_mappings):
+        scanned_fields: Final = tuple(_scanned_text_field(messages[msg_idx]) for msg_idx, _ in task_mappings)
+        for guardrail_response, mapping, field in zip(responses, task_mappings, scanned_fields):
             msg_idx = cast(int, mapping[0])
             content_idx_optional = cast(int | None, mapping[1])
             item = messages[msg_idx]
@@ -1702,7 +1707,6 @@ class OpenAIResponsesHandler(BaseTranslation):
                 _assignable(item)["encrypted_content"] = with_compaction_summary(encrypted_content, guardrail_response)
                 continue
 
-            field = _scanned_text_field(item)
             content = item.get(field, None)
             if content is None:
                 continue
