@@ -31,7 +31,7 @@ The following arguments are supported:
   * `admin`
   * `user`
 
-* `max_budget_in_team` - (Optional) Maximum budget allocated to this team member within the team's budget. When omitted, no member budget is sent and the member falls back to the team's own limits, which are the team budget and the team's `team_member_budget` when one is set. An explicit `0` blocks the member, and removing the argument clears the member budget.
+* `max_budget_in_team` - (Optional) Maximum budget allocated to this team member within the team's budget. When omitted, no member budget is sent and the member falls back to the team's own limits, which are the team budget and the team's `team_member_budget` when one is set. An explicit `0` blocks the member, and removing the argument clears the member budget. Clearing relies on `/team/member_update` treating `null` as a clear, which the LiteLLM proxy does from v1.90.0. A member created without this argument by an earlier provider version still hold a $0 budget that Terraform cannot see, so set `max_budget_in_team`, apply, and remove it again to clear it.
 
 ## Attribute Reference
 
