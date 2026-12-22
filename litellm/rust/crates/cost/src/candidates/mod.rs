@@ -33,6 +33,8 @@ pub enum CostProvider {
     VertexAi,
     #[strum(serialize = "minimax")]
     Minimax,
+    #[strum(serialize = "tencent")]
+    Tencent,
 }
 
 /// The facts of a finished call that pick its row, as `Logging.response_cost_calculator` hands them to

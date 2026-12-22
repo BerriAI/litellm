@@ -582,7 +582,7 @@ fn read_trusted_row(fields: &Fields) -> RowRead {
 
 fn billed_in_rust(provider: &str, model: &str) -> bool {
     match provider {
-        "anthropic" | "azure_ai" | "bedrock" | "bedrock_converse" | "minimax" => true,
+        "anthropic" | "azure_ai" | "bedrock" | "bedrock_converse" | "minimax" | "tencent" => true,
         "bedrock_mantle" => model.to_ascii_lowercase().contains("claude"),
         _ => provider.starts_with("vertex_ai"),
     }

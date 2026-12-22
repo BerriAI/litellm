@@ -283,7 +283,10 @@ def test_a_rejection_before_the_send_names_the_resolved_provider_and_is_raised_a
 
 @pytest.mark.parametrize(
     ("provider", "model", "variable"),
-    (pytest.param("minimax", "MiniMax-M2.5", "MINIMAX_API_KEY", id="minimax"),),
+    (
+        pytest.param("minimax", "MiniMax-M2.5", "MINIMAX_API_KEY", id="minimax"),
+        pytest.param("tencent", "glm-5.4", "TENCENT_API_KEY", id="tencent"),
+    ),
 )
 def test_a_missing_provider_key_names_the_providers_variable(provider: str, model: str, variable: str) -> None:
     missing: Final = ValueError("missing credential")

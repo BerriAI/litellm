@@ -18,6 +18,10 @@ config:
       litellm_params:
         model: minimax/MiniMax-M2.5
         api_key: provider-key
+    - model_name: tencent
+      litellm_params:
+        model: tencent/glm-5.4
+        api_key: provider-key
     - model_name: openai
       litellm_params:
         model: openai/gpt-5.5
@@ -48,6 +52,16 @@ requests:
   - name: minimax for a key with a budget
     headers: {authorization: Bearer sk-budget}
     body: {model: minimax, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: tencent
+    headers: {authorization: Bearer gateway-key}
+    body: {model: tencent, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: tencent for a key with a budget
+    headers: {authorization: Bearer sk-budget}
+    body: {model: tencent, max_tokens: 16, messages: []}
     expect: rust
 
   - name: a minimax model the cost map has no row for
