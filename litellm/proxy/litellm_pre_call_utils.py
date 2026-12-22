@@ -149,6 +149,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     safe_get_request_headers,
 )
 from litellm.proxy.spend_tracking.carried_budget_state import carried_budget_metadata
+from litellm.proxy.spend_tracking.spend_counter_batch import team_spend_excluded_from_user_spend
 from litellm.types.caching import ExactCacheScope
 from litellm.types.integrations.anthropic_cache_control_hook import GATEWAY_INJECTED_CACHE_METADATA_KEY
 from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth, customer_budget_scopes_metadata
@@ -2919,7 +2920,11 @@ class LiteLLMProxyRequestSetup:
             ),
             user_api_key_auth_metadata=auth_metadata,
         )
-        if user_api_key_dict.team_id or not user_api_key_dict.mcp_passthrough_team_id:
+        if (
+            user_api_key_dict.team_id
+            or not user_api_key_dict.mcp_passthrough_team_id
+            or not team_spend_excluded_from_user_spend()
+        ):
             return user_api_key_logged_metadata
         return {**user_api_key_logged_metadata, "user_api_key_team_from_mcp_header": True}
 

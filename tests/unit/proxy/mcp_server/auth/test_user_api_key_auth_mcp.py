@@ -13869,7 +13869,11 @@ async def test_passthrough_team_header_plumbs_to_spend_metadata_when_flag_enable
     from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
     from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
 
-    monkeypatch.setattr(proxy_server, "general_settings", {"mcp_passthrough_trust_team_header": True})
+    monkeypatch.setattr(
+        proxy_server,
+        "general_settings",
+        {"mcp_passthrough_trust_team_header": True, "exclude_team_spend_from_user_spend": True},
+    )
     for server in servers:
         monkeypatch.setitem(global_mcp_server_manager.registry, server.server_id, server)
 
