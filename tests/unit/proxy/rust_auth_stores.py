@@ -299,6 +299,55 @@ class FakeCredentialStore:
             next((row for row in self._side(prefer_writer) if row["credential_name"] == credential_name), None)
         )
 
+    async def insert(
+        self,
+        *,
+        credential_name: str,
+        display_name: str | None,
+        credential_values: str,
+        credential_info: str,
+        written_by: str,
+    ) -> bool:
+        stored: Final = self._side(True)
+        if any(row["credential_name"] == credential_name for row in stored):
+            return False
+        stored.append(
+            {
+                "credential_name": credential_name,
+                "display_name": display_name,
+                "credential_values": json.loads(credential_values),
+                "credential_info": json.loads(credential_info),
+                "written_by": written_by,
+            }
+        )
+        return True
+
+    async def update(
+        self,
+        *,
+        credential_name: str,
+        display_name: str | None,
+        credential_values: str,
+        credential_info: str,
+        written_by: str,
+    ) -> bool:
+        if not await self.delete(credential_name):
+            return False
+        return await self.insert(
+            credential_name=credential_name,
+            display_name=display_name,
+            credential_values=credential_values,
+            credential_info=credential_info,
+            written_by=written_by,
+        )
+
+    async def delete(self, credential_name: str) -> bool:
+        stored: Final = self._side(True)
+        kept: Final = [row for row in stored if row["credential_name"] != credential_name]
+        removed: Final = len(kept) < len(stored)
+        stored[:] = kept
+        return removed
+
 
 _END_USER_RESTRICTIONS: Sequence[str] = (
     "budget_id",

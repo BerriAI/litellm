@@ -1468,17 +1468,17 @@ class TestObjectPermissionRepository:
 class TestCredentialsRepository:
     @pytest.fixture
     def repo(self):
-        client = MockPrismaClient()
-        return CredentialsRepository(client)
+        return CredentialsRepository()
 
-    def test_table_is_wrapped_for_config_sync(self, repo):
-        from litellm.proxy.common_utils.config_sync_pubsub import (
-            _PublishOnWriteActions,
-        )
+    @pytest.fixture
+    def published(self, monkeypatch):
+        messages = []
 
-        table = repo.table
-        assert isinstance(table, _PublishOnWriteActions)
-        assert table._actions is repo.prisma_client.db.litellm_credentialstable
+        async def publish(redis_cache, object_type, model_ids=()):
+            messages.append(object_type)
+
+        monkeypatch.setattr("litellm.proxy.common_utils.config_sync_pubsub.publish_config_change", publish)
+        return messages
 
     @pytest.mark.asyncio
     async def test_find_by_name_returns_stored_values_without_decryption(self, repo, rust_auth_stores):
@@ -1525,21 +1525,30 @@ class TestCredentialsRepository:
         assert writer.credential_values == {"api_key": "writer"}
 
     @pytest.mark.asyncio
-    async def test_update_by_name_changes_the_stored_row_and_delete_by_name_removes_it(self, repo):
-        records = repo._prisma_client.db.litellm_credentialstable._records
-        records["my-key"] = {"credential_name": "my-key", "credential_values": {"api_key": "old"}}
+    async def test_a_write_stores_the_credential_and_tells_other_pods_only_when_it_changed_a_row(
+        self, repo, rust_auth_stores, published
+    ):
+        credential = CredentialItem(
+            credential_name="my-key", credential_values={"api_key": "old", "n": None}, credential_info={}
+        )
+        relabeled = credential.model_copy(update={"display_name": "Équipe 東京", "credential_values": {"api_key": "new"}})
 
-        await repo.update_by_name("my-key", data={"credential_values": {"api_key": "new"}, "updated_by": "admin"})
-        updated = dict(records["my-key"])
-        await repo.delete_by_name("my-key")
+        outcomes = [
+            await repo.update_by_name(credential, written_by="admin"),
+            await repo.create(credential, written_by="admin"),
+            await repo.create(relabeled, written_by="admin"),
+        ]
+        created = await repo.find_by_name("my-key")
+        outcomes.append(await repo.update_by_name(relabeled, written_by="editor"))
+        updated = await repo.find_by_name("my-key")
+        outcomes.append(await repo.delete_by_name("my-key"))
+        outcomes.append(await repo.delete_by_name("my-key"))
 
-        assert updated["credential_values"] == {"api_key": "new"}
-        assert records == {}
-
-    def test_prisma_client_none_raises(self):
-        repo = CredentialsRepository(None)
-        with pytest.raises(RuntimeError, match="No DB Connected"):
-            _ = repo.table
+        assert outcomes == [False, True, False, True, True, False]
+        assert created == credential
+        assert updated == relabeled
+        assert rust_auth_stores.credential.rows == []
+        assert published == ["litellm_credentialstable"] * 3
 
 
 class TestConfigRepository:

@@ -96,7 +96,7 @@ async def hydrate_named_credential_authoritative(
     """
     if prisma_client is None:
         return await hydrate_named_credential(credential_name, prisma_client)
-    db_credential: Final = await CredentialsRepository(prisma_client).find_by_name(credential_name)
+    db_credential: Final = await CredentialsRepository().find_by_name(credential_name)
     if db_credential is None:
         return await hydrate_named_credential(credential_name, prisma_client)
     return decrypted_credential(db_credential)
@@ -111,7 +111,7 @@ async def hydrate_named_credential(
             return credential
     if prisma_client is None:
         return None
-    db_credential: Final = await CredentialsRepository(prisma_client).find_by_name(credential_name)
+    db_credential: Final = await CredentialsRepository().find_by_name(credential_name)
     if db_credential is None:
         return None
     return decrypted_credential(db_credential)
@@ -134,7 +134,7 @@ async def named_credential_wif_fields(
     )
     if prisma_client is None:
         return in_memory
-    db_credential: Final = await CredentialsRepository(prisma_client).find_by_name(credential_name)
+    db_credential: Final = await CredentialsRepository().find_by_name(credential_name)
     stored: Final = (
         ()
         if db_credential is None
