@@ -2526,6 +2526,69 @@ async def test_ui_view_session_spend_logs_pagination(client, monkeypatch):
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
 
+def _tied_rows_page(sql_query: str, page_size: int, skip: int) -> Sequence[Mapping[str, object]]:
+    """Serve one page of ten rows that tie on everything but ``request_id``. As in Postgres, rows that tie on the
+    whole ORDER BY come back in an arbitrary order, here a different one for each page."""
+    ids: Final = tuple(f"req-{n}" for n in range(10))
+    order_by: Final = re.search(r"ORDER BY (.*?)\s+LIMIT", sql_query, re.DOTALL).group(1)
+    ordered: Final = ids[::-1] if skip and "request_id" not in order_by else ids
+    return [
+        {"request_id": request_id, "session_id": "s", "metadata": "{}"}
+        for request_id in ordered[skip : skip + page_size]
+    ]
+
+
+@pytest.mark.parametrize(
+    "path,query",
+    [
+        *(
+            (path, {"sort_by": column})
+            for path in ("/spend/logs/v2", "/spend/logs/ui")
+            for column in ("spend", "model", "total_tokens", "startTime", "ttft_ms")
+        ),
+        ("/spend/logs/session/ui", {"session_id": "s"}),
+    ],
+)
+def test_paging_through_tied_spend_logs_returns_each_request_once(client, monkeypatch, path, query):
+    async def query_raw(sql_query, *params):
+        if "COUNT(*) AS total_count" in sql_query:
+            return [{"total_count": 10}]
+        if "LiteLLM_SpendLogs" not in sql_query or "OFFSET" not in sql_query:
+            return []
+        page_size, skip = params[1:3] if "session" in path else params[-2:]
+        return _tied_rows_page(sql_query, page_size, skip)
+
+    mock_prisma: Final = MagicMock()
+    mock_prisma.db.query_raw = AsyncMock(side_effect=query_raw)
+    mock_prisma.db.litellm_spendlogs.count = AsyncMock(return_value=10)
+    mock_prisma.read_db.query_raw = mock_prisma.db.query_raw
+    mock_prisma.read_db.litellm_spendlogs = mock_prisma.db.litellm_spendlogs
+    statement_timeout_reads(mock_prisma, mock_prisma.db.query_raw)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        ps.user_api_key_auth,
+        lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin_user"),
+    )
+
+    pages: Final = tuple(
+        client.get(
+            path,
+            params={
+                **query,
+                "page": page,
+                "page_size": 5,
+                "start_date": "2025-01-01 00:00:00",
+                "end_date": "2025-01-02 00:00:00",
+            },
+        ).json()["data"]
+        for page in (1, 2)
+    )
+
+    shown: Final = [row["request_id"] for rows in pages for row in rows]
+    assert sorted(shown) == [f"req-{n}" for n in range(10)]
+
+
 @pytest.mark.asyncio
 async def test_ui_view_session_spend_logs_rehydrates_metadata_jsonb_text(client, monkeypatch):
     """The session sidebar reads metadata fields as object properties, so this endpoint
