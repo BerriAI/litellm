@@ -35,7 +35,9 @@ class FakeDatabase:
 @pytest.fixture
 def signed_in(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[UserAPIKeyAuth]]:
     monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
-    caller: Final = [UserAPIKeyAuth(user_id="someone", user_role=LitellmUserRoles.INTERNAL_USER)]
+    caller: Final = [
+        UserAPIKeyAuth(user_id="someone", user_role=LitellmUserRoles.INTERNAL_USER, jwt_claims={"sub": "someone"})
+    ]
     proxy_server.app.dependency_overrides[user_api_key_auth] = lambda: caller[0]
     yield caller
     del proxy_server.app.dependency_overrides[user_api_key_auth]
@@ -53,7 +55,7 @@ def test_a_person_reads_their_own_permissions(
     signed_in: list[UserAPIKeyAuth], monkeypatch: pytest.MonkeyPatch, role: LitellmUserRoles, held: list[str]
 ) -> None:
     monkeypatch.setattr(proxy_server, "prisma_client", FakeDatabase([{"role_id": "mcp-viewer", "permissions": None}]))
-    signed_in[0] = UserAPIKeyAuth(user_id="someone", user_role=role)
+    signed_in[0] = UserAPIKeyAuth(user_id="someone", user_role=role, jwt_claims={"sub": "someone"})
 
     response: Final = TestClient(proxy_server.app).get(MINE)
 
