@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { buildSkillInstallCommand, findPublicSkill } from "./skillInstall";
+import { buildPublicHubInstallCommand, buildSkillInstallCommand, findPublicSkill } from "./skillInstall";
 
 const options = {
   gatewayUrl: "https://gateway.example.test/proxy",
@@ -118,5 +118,29 @@ describe("skill install commands", () => {
       findPublicSkill({ skills: [{ ...right, url: `${right.url}&token=credential` }] }, options.archiveUrl),
     ).toBeUndefined();
     expect(findPublicSkill({ skills: null }, options.archiveUrl)).toBeUndefined();
+  });
+});
+
+describe("public hub install command", () => {
+  const run = (command: string | null) =>
+    spawnSync("bash", ["-c", `npx() { printf '%s\\n' "$DISABLE_TELEMETRY" "$@"; }; ${command}`], { encoding: "utf8" });
+
+  it("adds every public skill from the gateway index when no skill is named", () => {
+    const result = run(buildPublicHubInstallCommand(`${options.gatewayUrl}/`));
+    expect(result.stdout.trim().split("\n")).toEqual(["1", "skills@1.7.6", "add", options.gatewayUrl]);
+  });
+
+  it("quotes a named skill without executing shell substitutions", () => {
+    const name = "review' $(printf injected)";
+    const result = run(buildPublicHubInstallCommand(options.gatewayUrl, name));
+    expect(result.stdout.trim().split("\n")).toEqual(["1", "skills@1.7.6", "add", options.gatewayUrl, "--skill", name]);
+  });
+
+  it("refuses gateway URLs that are not plain http origins", () => {
+    expect(buildPublicHubInstallCommand("javascript:alert(1)")).toBeNull();
+    const withUserInfo = new URL(options.gatewayUrl);
+    withUserInfo.username = "member";
+    expect(buildPublicHubInstallCommand(withUserInfo.href)).toBeNull();
+    expect(buildPublicHubInstallCommand(`${options.gatewayUrl}?next=1`)).toBeNull();
   });
 });

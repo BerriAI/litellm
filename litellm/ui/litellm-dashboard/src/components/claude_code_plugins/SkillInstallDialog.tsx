@@ -1,5 +1,4 @@
 import { useState } from "react";
-import { useQuery, type UseQueryOptions } from "@tanstack/react-query";
 import { Check, Copy } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { getProxyBaseUrl } from "@/components/networking";
@@ -8,9 +7,9 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Label } from "@/components/ui/label";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { createApiClient } from "@/lib/http/client";
 import { getAuthHeaderName } from "@/lib/http/runtime";
 import { buildSkillInstallCommand, findPublicSkill, SKILL_AGENTS, type SkillAgent } from "./skillInstall";
+import { usePublicSkillIndex } from "./usePublicSkillIndex";
 
 interface SkillInstallDialogProps {
   name: string;
@@ -30,22 +29,8 @@ export default function SkillInstallDialog({ name, archivePath, open, onOpenChan
   } | null>(null);
   const gatewayUrl = getProxyBaseUrl().replace(/\/+$/, "");
   const archiveUrl = `${gatewayUrl}${archivePath}`;
-  const indexOptions: UseQueryOptions<unknown> = {
-    queryKey: ["public-skill-install", gatewayUrl, archivePath],
-    queryFn: ({ signal }) =>
-      createApiClient({ getBaseUrl: () => gatewayUrl }).get<unknown>("/.well-known/agent-skills/index.json", {
-        signal,
-        credentials: "omit",
-        redirect: "error",
-      }),
-    enabled: open,
-    retry: false,
-    staleTime: Infinity,
-    gcTime: 0,
-    refetchOnMount: "always",
-  };
-  const index = useQuery(indexOptions);
-  const publicSkill = index.isSuccess && !index.isFetching ? findPublicSkill(index.data, archiveUrl) : undefined;
+  const index = usePublicSkillIndex(gatewayUrl, open);
+  const publicSkill = index === undefined ? undefined : findPublicSkill(index, archiveUrl);
   const publicInstall = mode === "public" && publicSkill !== undefined;
   const commandOptions = {
     gatewayUrl,
