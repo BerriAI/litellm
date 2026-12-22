@@ -25,6 +25,7 @@ from litellm.llms.anthropic.chat.guardrail_translation.handler import (
     AnthropicMessagesHandler,
 )
 from litellm.llms.anthropic.messages.adapters.transformation import truncate_tool_name
+from litellm.llms.anthropic.messages.native.fake_stream_iterator import FakeAnthropicMessagesStreamIterator
 from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
 from litellm.types.llms.anthropic import AnthropicResponseContentBlockText, AnthropicResponseContentBlockToolUse
 from litellm.types.llms.openai import ChatCompletionToolParam
@@ -4726,6 +4727,30 @@ def _mcp_connector_response(mcp_result_content: object) -> dict[str, object]:
     }
 
 
+def _redacting_ticket_lookups(tool_calls: Sequence[object]) -> list[object]:
+    return [
+        _with_arguments(tool_call, '{"id": "[REDACTED]"}')
+        if isinstance(tool_call, dict) and tool_call["function"]["name"] == "get_ticket"
+        else tool_call
+        for tool_call in tool_calls
+    ]
+
+
+def _mcp_connector_stream(mcp_result_content: object) -> list[bytes]:
+    return list(FakeAnthropicMessagesStreamIterator(cast(Any, _mcp_connector_response(mcp_result_content))))
+
+
+def _streamed_content_block(chunks: Sequence[bytes], block_type: str) -> Mapping[str, object]:
+    events: Final = (
+        json.loads(line[len("data:") :]) for line in b"".join(chunks).decode().split("\n") if line.startswith("data:")
+    )
+    return next(
+        event["content_block"]
+        for event in events
+        if event.get("type") == "content_block_start" and event["content_block"].get("type") == block_type
+    )
+
+
 class TestOutputMcpConnectorBlocks:
     @pytest.mark.asyncio
     async def test_mcp_tool_use_reaches_the_guardrail_as_a_tool_call_and_takes_its_rewrite(self) -> None:
@@ -4771,6 +4796,66 @@ class TestOutputMcpConnectorBlocks:
 
         assert _tool_use_block(response, 2)["content"] == masked_content
         assert _tool_use_block(response, 4)["text"] == "Done with [BLOCKED]"
+
+    @pytest.mark.asyncio
+    async def test_streamed_mcp_tool_result_text_reaches_the_guardrail(self) -> None:
+        chunks: Final = _mcp_connector_stream("owner is POISON")
+        guardrail: Final = MockCanaryMaskingGuardrail()
+
+        await AnthropicMessagesHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=guardrail,
+            litellm_logging_obj=MagicMock(),
+        )
+
+        assert "owner is POISON" in guardrail.seen_texts
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("mcp_result_content", "masked_content"),
+        [
+            ("owner is POISON", "owner is [BLOCKED]"),
+            (
+                [{"type": "text", "text": "owner is POISON"}, {"type": "text", "text": "backup is POISON"}],
+                [{"type": "text", "text": "owner is [BLOCKED]"}, {"type": "text", "text": "backup is [BLOCKED]"}],
+            ),
+        ],
+        ids=["string_form", "list_form"],
+    )
+    async def test_streamed_mcp_tool_result_text_is_masked_in_the_delivered_stream(
+        self, mcp_result_content: object, masked_content: object
+    ) -> None:
+        chunks: Final = _mcp_connector_stream(mcp_result_content)
+
+        await AnthropicMessagesHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=MockCanaryMaskingGuardrail(),
+            litellm_logging_obj=MagicMock(),
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert _streamed_content_block(chunks, "mcp_tool_result")["content"] == masked_content
+        assert "POISON" not in b"".join(chunks).decode()
+
+    @pytest.mark.asyncio
+    async def test_streamed_mcp_tool_use_takes_the_guardrail_rewrite(self) -> None:
+        chunks: Final = _mcp_connector_stream("ticket owner")
+
+        await AnthropicMessagesHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=_tool_call_returning_guardrail(_redacting_ticket_lookups),
+            litellm_logging_obj=MagicMock(),
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert _streamed_content_block(chunks, "mcp_tool_use")["input"] == {"id": "[REDACTED]"}
+
+    def test_ended_stream_scan_key_changes_with_the_mcp_tool_result(self) -> None:
+        handler: Final = AnthropicMessagesHandler()
+
+        assert handler.get_streaming_scan_key(_mcp_connector_stream("owner is POISON")) != (
+            handler.get_streaming_scan_key(_mcp_connector_stream("owner is Ada"))
+        )
 
 
 FAILED_TOOL_RESULT_REQUEST: Final = {

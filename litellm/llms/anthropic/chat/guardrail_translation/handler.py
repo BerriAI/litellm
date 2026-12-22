@@ -689,6 +689,7 @@ _TOOL_RESULT_BLOCK_TYPES: Final = frozenset({"tool_result", "mcp_tool_result"})
 _TOOL_CALL_BLOCK_TYPES: Final = frozenset({"tool_use", "mcp_tool_use"})
 _TOOL_USE_INPUT_ADAPTER: Final = TypeAdapter(dict[str, object])
 _REBUILT_TOOL_CALL_BLOCK_TYPES: Final = frozenset({"tool_use", "server_tool_use"})
+_MCP_BLOCK_TYPES: Final = frozenset({"mcp_tool_use", "mcp_tool_result"})
 _RELEASED_TOOL_USE_STOP: Final = (
     b"event: message_delta\n"
     b'data: {"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": null}, '
@@ -1984,7 +1985,9 @@ class AnthropicMessagesHandler(BaseTranslation):
             if built_response is not None and hasattr(built_response, "choices") and built_response.choices:
                 model_response: Final = cast(ModelResponse, built_response)
                 first_choice: Final = cast(Choices, model_response.choices[0])
-                tool_call_blocks: Final = self._streamed_tool_call_blocks(responses_so_far)
+                tool_call_blocks: Final = self._streamed_content_blocks(
+                    responses_so_far, _REBUILT_TOOL_CALL_BLOCK_TYPES
+                )
                 tool_calls_list: Final = _in_stream_block_order(
                     (
                         *anthropic_server_tool_calls(first_choice.message),
@@ -2004,6 +2007,8 @@ class AnthropicMessagesHandler(BaseTranslation):
                     guardrail_inputs["texts"] = texts_to_check
                 if tool_calls_list:
                     guardrail_inputs["tool_calls"] = list(tool_calls_list)
+                mcp_blocks: Final = self._streamed_content_blocks(responses_so_far, _MCP_BLOCK_TYPES)
+                scanned_mcp_blocks: Final = tuple(deepcopy(dict(block)) for _, block in mcp_blocks)
 
                 try:
                     prepared_request_data = self._prepare_request_data(
@@ -2018,6 +2023,14 @@ class AnthropicMessagesHandler(BaseTranslation):
                         input_type="response",
                         logging_obj=litellm_logging_obj,
                     )
+                    if scanned_mcp_blocks:
+                        await self.process_output_response(
+                            response=cast("AnthropicMessagesResponse", {"content": list(scanned_mcp_blocks)}),
+                            guardrail_to_apply=guardrail_to_apply,
+                            litellm_logging_obj=litellm_logging_obj,
+                            user_api_key_dict=user_api_key_dict,
+                            request_data=prepared_request_data,
+                        )
                 except ModifyResponseException as e:
                     if e.original_response is None:
                         e.original_response = built_response or self._build_streaming_usage_response(
@@ -2043,6 +2056,16 @@ class AnthropicMessagesHandler(BaseTranslation):
                     self._write_ended_stream_web_search_rewrites(
                         responses_so_far,
                         _web_search_rewrites_by_block(streamed_result_strings, web_search_rewrites),
+                    )
+                    self._write_ended_stream_mcp_block_rewrites(
+                        responses_so_far,
+                        MappingProxyType(
+                            {
+                                index: after
+                                for (index, before), after in zip(mcp_blocks, scanned_mcp_blocks)
+                                if after != before
+                            }
+                        ),
                     )
                 if deliver_ended_stream_rewrites:
                     returned_tool_calls: Final = _guardrailed_inputs.get("tool_calls")
@@ -2293,7 +2316,9 @@ class AnthropicMessagesHandler(BaseTranslation):
         the original chunks."""
         if post_guardrail_tool_calls == pre_guardrail_tool_calls:
             return
-        block_indices: Final = tuple(index for index, _ in cls._streamed_tool_call_blocks(responses_so_far))
+        block_indices: Final = tuple(
+            index for index, _ in cls._streamed_content_blocks(responses_so_far, _REBUILT_TOOL_CALL_BLOCK_TYPES)
+        )
         if len(block_indices) != len(post_guardrail_tool_calls):
             from litellm.proxy.policy_engine.pipeline_executor import UndeliverableStreamRewrite
 
@@ -2380,8 +2405,8 @@ class AnthropicMessagesHandler(BaseTranslation):
         cls._rewrite_ended_stream_events(responses_so_far, rewrite_result_block)
 
     @classmethod
-    def _streamed_tool_call_blocks(
-        cls, responses_so_far: Sequence[object]
+    def _streamed_content_blocks(
+        cls, responses_so_far: Sequence[object], block_types: frozenset[str]
     ) -> tuple[tuple[int, Mapping[str, object]], ...]:
         events: Final = chain.from_iterable(cls._iter_sse_events(item) for item in responses_so_far)
         return tuple(
@@ -2390,9 +2415,36 @@ class AnthropicMessagesHandler(BaseTranslation):
             if event.get("type") == "content_block_start"
             and (block := as_str_mapping(event.get("content_block"))) is not None
             and isinstance(block_type := block.get("type"), str)
-            and block_type in _REBUILT_TOOL_CALL_BLOCK_TYPES
+            and block_type in block_types
             and isinstance(index := event.get("index"), int)
         )
+
+    @classmethod
+    def _write_ended_stream_mcp_block_rewrites(
+        cls,
+        responses_so_far: MutableSequence[object],  # mutable-ok: rewrites the caller's buffered chunks in place
+        scanned_blocks_by_index: Mapping[int, Mapping[str, object]],
+    ) -> None:
+        if not scanned_blocks_by_index:
+            return
+
+        def rewrite_field(field: str) -> _SSEEventRewriter:
+            def rewrite_block(event: Mapping[str, object]) -> _SSEFieldRewrite | None:
+                index: Final = event.get("index")
+                block: Final = as_str_mapping(event.get("content_block"))
+                scanned: Final = scanned_blocks_by_index.get(index) if isinstance(index, int) else None
+                if event.get("type") != "content_block_start" or block is None or scanned is None:
+                    return None
+                return (
+                    None
+                    if block.get(field) == scanned.get(field)
+                    else _SSEFieldRewrite("content_block", field, scanned.get(field))
+                )
+
+            return rewrite_block
+
+        for field in ("name", "input", "content"):
+            cls._rewrite_ended_stream_events(responses_so_far, rewrite_field(field))
 
     @classmethod
     def _streamed_tool_use_ids(cls, responses_so_far: Sequence[object]) -> Mapping[int, str]:
@@ -2496,9 +2548,12 @@ class AnthropicMessagesHandler(BaseTranslation):
         tool_use_fingerprints: Final = self._streamed_tool_use_fingerprints(responses_so_far)
         streamed_text: Final = self.get_streaming_string_so_far(responses_so_far)
         result_strings: Final = self._streamed_web_search_result_strings(responses_so_far) if stream_ended else ()
+        mcp_blocks: Final = self._streamed_content_blocks(responses_so_far, _MCP_BLOCK_TYPES) if stream_ended else ()
         return StreamingScanKey(
             texts=(*(target.value for target in result_strings), streamed_text),
-            tool_calls=tool_use_fingerprints if stream_ended else (),
+            tool_calls=(*tool_use_fingerprints, *(stream_item_fingerprint(block) for _, block in mcp_blocks))
+            if stream_ended
+            else (),
             stream_ended=stream_ended,
             tool_calls_in_flight=bool(tool_use_fingerprints) and not stream_ended,
         )
@@ -2754,7 +2809,7 @@ class AnthropicMessagesHandler(BaseTranslation):
         """
         for task_idx, guardrail_response in enumerate(responses):
             mapping = task_mappings[task_idx]
-            content_idx = cast(int, mapping[0])
+            content_idx = mapping[0]
 
             # Handle both dict and object responses
             response_content: Sequence[object] = []
