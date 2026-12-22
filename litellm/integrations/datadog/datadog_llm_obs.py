@@ -48,6 +48,7 @@ from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.llms.anthropic.common_utils import anthropic_server_tool_call_params
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
+    get_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # its params argument is a bare dict
     httpxSpecialProvider,
 )
 from litellm.types.integrations.datadog_llm_obs import *
@@ -500,9 +501,10 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             if dd_base_url:
                 self.intake_url = f"{dd_base_url}/api/intake/llm-obs/v1/trace/spans"
 
-            asyncio.create_task(self.periodic_flush())
+            self.sync_client = get_httpx_client()
             self.flush_lock = asyncio.Lock()
             self.log_queue: list[LLMObsPayload] = []
+            self._periodic_flush_task: asyncio.Task[None] | None = None
 
             #########################################################
             # Handle datadog_llm_observability_params set as litellm.datadog_llm_observability_params
@@ -510,6 +512,7 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             dict_datadog_llm_obs_params: Final = self._get_datadog_llm_obs_params()
             kwargs.update(dict_datadog_llm_obs_params)
             CustomBatchLogger.__init__(self, **kwargs, flush_lock=self.flush_lock)
+            self._ensure_periodic_flush()
         except Exception as e:
             verbose_logger.exception("DataDogLLMObs: Error initializing - %s", e)
             raise e
@@ -557,10 +560,84 @@ class DataDogLLMObsLogger(CustomBatchLogger):
                 ).model_dump(exclude_unset=True)
         return dict_datadog_llm_obs_params
 
+    def _ensure_periodic_flush(self) -> None:
+        try:
+            loop: Final = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task: Final = self._periodic_flush_task
+        if task is None or task.done() or task.get_loop() is not loop:
+            self._periodic_flush_task = loop.create_task(self.periodic_flush())
+
+    def _intake_request(self, spans: Sequence[LLMObsPayload]) -> tuple[str, Mapping[str, str]]:
+        body: Final = safe_dumps(
+            {
+                "data": DDIntakePayload(
+                    type="span",
+                    attributes=DDSpanAttributes(
+                        ml_app=get_datadog_service(),
+                        # Datadog copies batch tags onto every span, and each span already carries DD_TAGS
+                        tags=get_datadog_tags(include_dd_tags=False),
+                        spans=list(spans),
+                    ),
+                ),
+            }
+        )
+        api_key_header: Final = {"DD-API-KEY": self.DD_API_KEY} if self.DD_API_KEY else {}
+        return body, {"Content-Type": "application/json", **api_key_header}
+
+    def _log_sync_event(
+        self,
+        kwargs: dict[str, object],  # mutable-ok: create_llm_obs_payload takes the callback kwargs dict
+        start_time: datetime,
+        end_time: datetime,
+    ) -> None:
+        from litellm.litellm_core_utils.litellm_logging import Logging
+
+        if not Logging.is_sync_litellm_request(_mapping_field(kwargs, "litellm_params")):
+            return
+        try:
+            span: Final = self.create_llm_obs_payload(  # pyright: ignore[reportUnknownMemberType]  # bare dict param
+                kwargs, start_time, end_time
+            )
+            body, headers = self._intake_request((span,))
+            response: Final = self.sync_client.post(  # pyright: ignore[reportUnknownMemberType]  # bare dict params
+                url=self.intake_url, content=body, headers=dict(headers)
+            )
+            if response.status_code != 202:
+                verbose_logger.error(
+                    "DataDogLLMObs: Unexpected response - status_code: %s, text: %s",
+                    response.status_code,
+                    response.text,
+                )
+        except httpx.HTTPStatusError as e:
+            verbose_logger.exception("DataDogLLMObs: Error sending sync event - %s", e.response.text)
+        except Exception as e:
+            verbose_logger.exception("DataDogLLMObs: Error sending sync event - %s", e)
+
+    def log_success_event(
+        self,
+        kwargs: dict[str, object],  # mutable-ok: the CustomLogger hook receives the callback kwargs dict
+        response_obj: object,
+        start_time: datetime,
+        end_time: datetime,
+    ) -> None:
+        self._log_sync_event(kwargs, start_time, end_time)
+
+    def log_failure_event(
+        self,
+        kwargs: dict[str, object],  # mutable-ok: the CustomLogger hook receives the callback kwargs dict
+        response_obj: object,
+        start_time: datetime,
+        end_time: datetime,
+    ) -> None:
+        self._log_sync_event(kwargs, start_time, end_time)
+
     async def async_log_success_event(
         self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
     ):
         try:
+            self._ensure_periodic_flush()
             verbose_logger.debug("DataDogLLMObs: Logging success event for model %s", kwargs.get("model", "unknown"))
             payload: Final = self.create_llm_obs_payload(kwargs, start_time, end_time)
             verbose_logger.debug("DataDogLLMObs: Payload: %s", payload)
@@ -575,6 +652,7 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
     ):
         try:
+            self._ensure_periodic_flush()
             verbose_logger.debug("DataDogLLMObs: Logging failure event for model %s", kwargs.get("model", "unknown"))
             payload: Final = self.create_llm_obs_payload(kwargs, start_time, end_time)
             verbose_logger.debug("DataDogLLMObs: Payload: %s", payload)
@@ -595,32 +673,8 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             if self.is_mock_mode:
                 verbose_logger.debug("[DATADOG MOCK] Mock mode enabled - API calls will be intercepted")
 
-            # Prepare the payload
-            payload: Final = {
-                "data": DDIntakePayload(
-                    type="span",
-                    attributes=DDSpanAttributes(
-                        ml_app=get_datadog_service(),
-                        # Datadog copies batch tags onto every span, and each span already carries DD_TAGS
-                        tags=get_datadog_tags(include_dd_tags=False),
-                        spans=self.log_queue,
-                    ),
-                ),
-            }
-
-            # serialize datetime objects - for budget reset time in spend metrics
-            from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
-
-            try:
-                verbose_logger.debug("payload %s", safe_dumps(payload))
-            except Exception as debug_error:
-                verbose_logger.debug("payload serialization failed: %s", str(debug_error))
-
-            json_payload: Final = safe_dumps(payload)
-
-            headers: Final = {"Content-Type": "application/json"}
-            if self.DD_API_KEY:
-                headers["DD-API-KEY"] = self.DD_API_KEY
+            json_payload, headers = self._intake_request(self.log_queue)
+            verbose_logger.debug("payload %s", json_payload)
 
             response: Final = await self.async_client.post(
                 url=self.intake_url,
