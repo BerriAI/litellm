@@ -344,6 +344,47 @@ class TestManagedWebSocketHandlerIntegration:
         assert captured["model"] == "bedrock_mantle/openai.gpt-5.5"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("frame_model", "expected_model"),
+        [
+            ("claude-primary", "anthropic/claude-backup-deployment"),
+            ("claude-backup", "anthropic/claude-backup-deployment"),
+            ("anthropic/claude-per-frame", "anthropic/claude-per-frame"),
+        ],
+    )
+    async def test_frame_naming_the_requested_group_after_a_fallback_reaches_the_backup_deployment(
+        self, monkeypatch: pytest.MonkeyPatch, frame_model: str, expected_model: str
+    ) -> None:
+        import litellm
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler
+
+        aresponses: Final = AsyncMock(side_effect=lambda **kwargs: _no_events())
+        monkeypatch.setattr(litellm, "aresponses", aresponses)
+        websocket: Final = MagicMock()
+        websocket.send_text = AsyncMock()
+        handler: Final = ManagedResponsesWebSocketHandler(
+            websocket=websocket,
+            model="anthropic/claude-backup-deployment",
+            logging_obj=Logging(
+                model="anthropic/claude-backup-deployment",
+                messages=[],
+                stream=True,
+                call_type="aresponses",
+                start_time=0,
+                litellm_call_id="test-id",
+                function_id="test-func",
+            ),
+            litellm_metadata={"model_group": "claude-backup", "original_model_group": "claude-primary"},
+        )
+
+        await handler._process_response_create(
+            json.dumps({"type": "response.create", "model": frame_model, "input": "hi"})
+        )
+
+        assert aresponses.await_args.kwargs["model"] == expected_model
+
+    @pytest.mark.asyncio
     async def test_managed_socket_runs_the_frame_guard_on_every_turn(self, monkeypatch):
         import json
         from unittest.mock import AsyncMock, MagicMock
