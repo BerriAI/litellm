@@ -1242,6 +1242,50 @@ async def test_rest_tool_listing_checks_the_callers_authorization(monkeypatch: p
     assert (refused.value.status_code, refused.value.headers) == _REST_INVALID
 
 
+_REST_GATEWAY_LINK: Final = (
+    'Bearer resource_metadata="https://proxy.example/.well-known/oauth-protected-resource/mcp/billing"'
+)
+_REST_BRIDGE_SERVER: Final = {**_REST_OPENAPI_SERVER, "dcr_bridge": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+@pytest.mark.parametrize(
+    ("server_fields", "credential", "expected"),
+    [
+        pytest.param(
+            _REST_BRIDGE_SERVER,
+            _WRONG_AUDIENCE,
+            (401, {"www-authenticate": _REST_GATEWAY_LINK}),
+            id="true-passthrough-bridge",
+        ),
+        pytest.param(
+            {**_REST_BRIDGE_SERVER, "auth_type": "oauth_delegate"},
+            _WRONG_AUDIENCE,
+            (401, {"www-authenticate": _REST_GATEWAY_LINK}),
+            id="oauth-delegate-bridge",
+        ),
+        pytest.param(
+            _REST_BRIDGE_SERVER,
+            _bearer(_token({"scp": "Other.Read"})),
+            (
+                403,
+                {"www-authenticate": f'{_REST_GATEWAY_LINK}, error="insufficient_scope", scope="Billing.Read"'},
+            ),
+            id="bridge-missing-scope",
+        ),
+        pytest.param(_REST_OPENAPI_SERVER, _WRONG_AUDIENCE, _REST_INVALID, id="not-a-bridge"),
+    ],
+)
+async def test_rest_tool_listing_refusal_points_bridge_clients_at_the_gateway_metadata(
+    monkeypatch: pytest.MonkeyPatch, server_fields: Mapping[str, object], credential: str, expected: object
+) -> None:
+    monkeypatch.setenv("PROXY_BASE_URL", "https://proxy.example")
+    with pytest.raises(HTTPException) as refused:
+        await _rest_list(monkeypatch, server_fields, {"Authorization": credential})
+    assert (refused.value.status_code, refused.value.headers) == expected
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_idp")
 async def test_rest_tool_listing_of_a_stdio_server_checks_every_caller_token(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1284,14 +1328,22 @@ async def test_rest_tool_listing_never_forwards_the_callers_sign_in_token_to_a_d
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_idp")
-async def test_the_pinnable_tool_catalog_checks_the_callers_authorization(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("server_fields", "expected"),
+    [
+        pytest.param(_REST_OPENAPI_SERVER, _REST_INVALID, id="not-a-bridge"),
+        pytest.param(_REST_BRIDGE_SERVER, (401, {"www-authenticate": _REST_GATEWAY_LINK}), id="bridge"),
+    ],
+)
+async def test_the_pinnable_tool_catalog_checks_the_callers_authorization(
+    monkeypatch: pytest.MonkeyPatch, server_fields: Mapping[str, object], expected: object
+) -> None:
     from starlette.requests import Request
 
     from litellm.proxy.mcp_server import rest_endpoints
 
-    server: Final = MCPServer.model_validate(
-        {"server_id": "billing", "name": "billing", **_REST_OPENAPI_SERVER, **_CHECKED}
-    )
+    monkeypatch.setenv("PROXY_BASE_URL", "https://proxy.example")
+    server: Final = MCPServer.model_validate({"server_id": "billing", "name": "billing", **server_fields, **_CHECKED})
     manager: Final = MCPServerManager()
     caller: Final = UserAPIKeyAuth(api_key=_CALLER_KEY, user_role=LitellmUserRoles.PROXY_ADMIN)
     monkeypatch.setitem(manager.registry, server.server_id, server)
@@ -1313,7 +1365,7 @@ async def test_the_pinnable_tool_catalog_checks_the_callers_authorization(monkey
     assert await rest_endpoints.fetch_pinnable_tool_catalog(server, request(_ACCEPTED), caller) == {}
     with pytest.raises(HTTPException) as refused:
         await rest_endpoints.fetch_pinnable_tool_catalog(server, request(_WRONG_AUDIENCE), caller)
-    assert (refused.value.status_code, refused.value.headers) == _REST_INVALID
+    assert (refused.value.status_code, refused.value.headers) == expected
 
 
 _REST_BYOK_SERVER: Final = {**_REST_OPENAPI_SERVER, "is_byok": True}

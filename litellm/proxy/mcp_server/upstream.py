@@ -185,13 +185,17 @@ async def _check_stdio_forwarded_tokens(
         await check_forwarded_token(server, credential)
 
 
+def _config_refusal_reason(server: MCPServer) -> str | None:
+    if has_header(server.static_headers, DEFAULT_CREDENTIAL_HEADER):
+        return _STATIC_AUTHORIZATION_REPLACES_TOKEN
+    return None if server.accepted_audiences else _SCOPES_REQUIRE_ACCEPTED_AUDIENCES
+
+
 async def _verified_claims(
     server: MCPServer, credential: str | None
 ) -> Mapping[str, object] | proxy_jwt.AssertionRejection:
-    if has_header(server.static_headers, DEFAULT_CREDENTIAL_HEADER):
-        return proxy_jwt.AssertionRejection(reason=_STATIC_AUTHORIZATION_REPLACES_TOKEN)
-    if not server.accepted_audiences:
-        return proxy_jwt.AssertionRejection(reason=_SCOPES_REQUIRE_ACCEPTED_AUDIENCES)
+    if reason := _config_refusal_reason(server):
+        return proxy_jwt.AssertionRejection(reason=reason)
     scheme, _, token = (credential or "").partition(" ")
     if scheme.lower() != "bearer" or not token:
         return proxy_jwt.AssertionRejection(reason="no bearer token")
@@ -230,6 +234,7 @@ async def _forwarded_token_refusal(server: MCPServer, credential: str | None) ->
             server.name,
             server_id=server.server_id,
             local_challenge=True,
+            credential_refused=bool(credential) and _config_refusal_reason(server) is None,
         )
     missing: Final = _missing_scopes(server, _granted_scopes(verified, server.scopes_jwt_field))
     if not missing:

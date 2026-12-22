@@ -1417,6 +1417,262 @@ async def test_the_challenge_names_the_url_the_client_addressed(
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("auth_type", "request_path", "addressed", "resource", "method", "gateway_refused", "www_authenticate", "suffix"),
+    [
+        pytest.param(
+            MCPAuth.true_passthrough,
+            "/mcp/docs",
+            "docs",
+            "/mcp/docs",
+            "tools/list",
+            True,
+            'Bearer error="invalid_token"',
+            ', error="invalid_token"',
+            id="true-passthrough-tools-list",
+        ),
+        pytest.param(
+            MCPAuth.oauth_delegate,
+            "/mcp/docs",
+            "docs",
+            "/mcp/docs",
+            "resources/list",
+            True,
+            'Bearer error="invalid_token"',
+            ', error="invalid_token"',
+            id="oauth-delegate-resources-list",
+        ),
+        pytest.param(
+            MCPAuth.true_passthrough,
+            "/Docs/mcp",
+            "Docs",
+            "/Docs/mcp",
+            "prompts/list",
+            True,
+            'Bearer error="invalid_token"',
+            ', error="invalid_token"',
+            id="aliased-legacy-path-prompts-list",
+        ),
+        pytest.param(
+            MCPAuth.oauth_delegate,
+            "/mcp/Docs",
+            "Docs",
+            "/mcp/Docs",
+            "resources/templates/list",
+            True,
+            'Bearer error="invalid_token"',
+            ', error="invalid_token"',
+            id="aliased-standard-path-templates-list",
+        ),
+        pytest.param(
+            MCPAuth.true_passthrough,
+            "/mcp/docs,",
+            "docs",
+            "",
+            "tools/list",
+            True,
+            'Bearer error="invalid_token"',
+            ', error="invalid_token"',
+            id="server-list-of-one-keeps-the-gateway-wide-link",
+        ),
+        pytest.param(
+            MCPAuth.true_passthrough,
+            "/mcp-rest-billing",
+            "mcp-rest-billing",
+            "/mcp/mcp-rest-billing",
+            "tools/list",
+            True,
+            'Bearer error="invalid_token"',
+            ', error="invalid_token"',
+            id="alias-that-starts-like-the-rest-routes",
+        ),
+        pytest.param(
+            MCPAuth.true_passthrough,
+            "/mcp-rest-billing/mcp",
+            "mcp-rest-billing",
+            "/mcp-rest-billing/mcp",
+            "tools/list",
+            True,
+            'Bearer error="invalid_token"',
+            ', error="invalid_token"',
+            id="legacy-path-alias-that-starts-like-the-rest-routes",
+        ),
+        pytest.param(
+            MCPAuth.true_passthrough,
+            "/mcp/docs",
+            "docs",
+            "/mcp/docs",
+            "tools/list",
+            False,
+            'Bearer realm="upstream", error="invalid_token"',
+            "",
+            id="upstream-401-uses-gateway-challenge-only",
+        ),
+    ],
+)
+async def test_local_forwarded_token_refusal_on_listing_keeps_invalid_token_challenge(
+    auth_type: MCPAuth,
+    request_path: str,
+    addressed: str,
+    resource: str,
+    method: str,
+    gateway_refused: bool,
+    www_authenticate: str,
+    suffix: str,
+) -> None:
+    from pydantic import TypeAdapter
+
+    send: Final = AsyncMock()
+    gate: Final = OAuthScopeResponse(send, _GATEWAY, request_path, reauthorize_as=addressed)
+    server: Final = _server(auth_type, name="docs_internal", alias="docs")
+    refusal: Final = MCPUpstreamAuthError(
+        401,
+        www_authenticate,
+        server.name,
+        server_id=server.server_id,
+        local_challenge=gateway_refused,
+        credential_refused=gateway_refused,
+    )
+    token: Final = active_mcp_request_ctx_var.set(_request_context(gate, method))
+    try:
+        started: Final = asyncio.create_task(gate({"type": "http.response.start", "status": 200, "headers": []}))
+        await asyncio.sleep(0)
+        catalog.challenge_rejected_credential(server, _UNAUTHORIZED, [server], refusal)
+        await asyncio.wait_for(started, 1)
+    finally:
+        active_mcp_request_ctx_var.reset(token)
+
+    start: Final = send.await_args_list[0].args[0]
+    assert start["status"] == 401
+    headers: Final = TypeAdapter(list[tuple[bytes, bytes]]).validate_python(start["headers"])
+    assert dict(headers)[b"www-authenticate"].decode() == (
+        f'Bearer resource_metadata="https://gateway.example/.well-known/oauth-protected-resource{resource}"{suffix}'
+    )
+
+
+@pytest.mark.parametrize(
+    ("peers", "reauthorize_as"),
+    [
+        pytest.param((), None, id="aggregate-listing"),
+        pytest.param((_PEER,), "docs", id="multi-server-listing"),
+    ],
+)
+def test_local_forwarded_token_refusal_stays_absorbed_without_single_server_reauth(
+    peers: Sequence[MCPServer], reauthorize_as: str | None
+) -> None:
+    server: Final = _server(MCPAuth.true_passthrough)
+    refusal: Final = MCPUpstreamAuthError(
+        401,
+        'Bearer error="invalid_token"',
+        server.name,
+        server_id=server.server_id,
+        local_challenge=True,
+        credential_refused=True,
+    )
+    gate: Final = OAuthScopeResponse(AsyncMock(), _GATEWAY, "/mcp", reauthorize_as=reauthorize_as)
+    token: Final = active_mcp_request_ctx_var.set(_request_context(gate, "tools/list"))
+    try:
+        catalog.challenge_rejected_credential(server, _UNAUTHORIZED, [server, *peers], refusal)
+    finally:
+        active_mcp_request_ctx_var.reset(token)
+    assert gate.pending is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/mcp-rest/tools/call", "/mcp/docs_bridge"])
+@pytest.mark.parametrize(
+    "accepted_audiences",
+    [pytest.param(["api://billing"], id="refused-by-the-gateway"), pytest.param(None, id="refused-by-the-upstream")],
+)
+async def test_a_refused_bridge_listing_gives_every_other_caller_the_gateway_link_alone(
+    accepted_audiences: list[str] | None, path: str
+) -> None:
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(_upstream_rejecting_the_token))
+    server: Final = _server(MCPAuth.true_passthrough, name="docs_bridge").model_copy(
+        update={"dcr_bridge": True, "accepted_audiences": accepted_audiences}
+    )
+
+    with pytest.raises(MCPUpstreamAuthError) as raised:
+        await manager.get_tools_from_server(server, mcp_auth_header="Bearer rejected", use_tool_list_cache=False)
+
+    assert raised.value.local_challenge is False
+    assert raised.value.to_http_exception(_GATEWAY, path).headers == {
+        "www-authenticate": f'Bearer resource_metadata="{_GATEWAY}/.well-known/oauth-protected-resource/mcp/docs_bridge"'
+    }
+
+
+_CHECKED: Final[Mapping[str, object]] = {"accepted_audiences": ["api://billing"]}
+_STDIO_OTHER_HEADER: Final[Mapping[str, object]] = {
+    "transport": MCPTransport.stdio,
+    "command": "python",
+    "args": ["server.py"],
+    "env": {"UPSTREAM_TOKEN": "${X-Upstream-Token}"},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("config", "authorization", "suffix"),
+    [
+        pytest.param(_CHECKED, "Bearer rejected", ', error="invalid_token"', id="refused-token"),
+        pytest.param(_CHECKED, "Basic rejected", ', error="invalid_token"', id="not-a-bearer-token"),
+        pytest.param(_CHECKED, None, "", id="no-credential"),
+        pytest.param(
+            {**_CHECKED, "dcr_bridge": True}, "Bearer rejected", ', error="invalid_token"', id="bridge-refused-token"
+        ),
+        pytest.param({**_CHECKED, "dcr_bridge": True}, None, "", id="bridge-no-credential"),
+        pytest.param({"dcr_bridge": True}, "Bearer rejected", "", id="bridge-refused-by-the-upstream"),
+        pytest.param(
+            {**_CHECKED, "static_headers": {"Authorization": "Bearer static"}},
+            None,
+            "",
+            id="static-header-no-credential",
+        ),
+        pytest.param(
+            {**_CHECKED, "static_headers": {"Authorization": "Bearer static"}},
+            "Bearer unchecked",
+            "",
+            id="static-header-token-never-checked",
+        ),
+        pytest.param({**_CHECKED, **_STDIO_OTHER_HEADER}, None, "", id="stdio-other-header-no-credential"),
+        pytest.param(
+            {**_CHECKED, **_STDIO_OTHER_HEADER}, "Bearer unchecked", "", id="stdio-other-header-token-never-checked"
+        ),
+    ],
+)
+async def test_a_refused_mcp_listing_says_invalid_token_only_when_the_gateway_checked_and_refused_a_credential(
+    monkeypatch: pytest.MonkeyPatch, config: Mapping[str, object], authorization: str | None, suffix: str
+) -> None:
+    from pydantic import TypeAdapter
+
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(_upstream_rejecting_the_token))
+    monkeypatch.setenv("LITELLM_ENABLE_MCP_STDIO", "true")
+    monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
+    server: Final = _server(MCPAuth.true_passthrough).model_copy(update=dict(config))
+    send: Final = AsyncMock()
+    gate: Final = OAuthScopeResponse(send, _GATEWAY, "/mcp/docs", reauthorize_as="docs")
+    context: Final = mcp_operations.prepare_context(
+        UserAPIKeyAuth(token="h", user_id="u1"),
+        oauth2_headers={"Authorization": authorization} if authorization else None,
+    )
+    token: Final = active_mcp_request_ctx_var.set(_request_context(gate, "tools/list"))
+    try:
+        await catalog.get_filtered_server_tools(
+            server, context=context, allowed_mcp_servers=[server], prefetched_oauth_creds={}
+        )
+    finally:
+        active_mcp_request_ctx_var.reset(token)
+    await asyncio.wait_for(gate({"type": "http.response.start", "status": 200, "headers": []}), 1)
+
+    start: Final = send.await_args_list[0].args[0]
+    assert start["status"] == 401
+    headers: Final = TypeAdapter(list[tuple[bytes, bytes]]).validate_python(start["headers"])
+    assert dict(headers)[b"www-authenticate"].decode() == (
+        f'Bearer resource_metadata="{_GATEWAY}/.well-known/oauth-protected-resource/mcp/docs"{suffix}'
+    )
+
+
 def _server_with_profiles(profiles: Sequence[Mapping[str, object]]) -> MCPServer:
     parsed: Final = parse_auth_profiles("tickets", profiles)
     assert isinstance(parsed, tuple)

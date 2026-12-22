@@ -56,6 +56,7 @@ class MCPUpstreamAuthError(Exception):
         public_detail: object = None,
         managed_reauth: bool = False,
         local_challenge: bool = False,
+        credential_refused: bool = False,
     ) -> None:
         self.status_code = status_code
         self.www_authenticate = www_authenticate
@@ -65,6 +66,7 @@ class MCPUpstreamAuthError(Exception):
         self.public_detail = TOKEN_EXCHANGE_SUBJECT_ERROR if public_detail == TOKEN_EXCHANGE_SUBJECT_ERROR else None
         self.managed_reauth = managed_reauth
         self.local_challenge = local_challenge
+        self.credential_refused = credential_refused
         super().__init__(f"Upstream MCP server {server_name!r} returned {status_code}")
 
     def to_http_exception(
@@ -98,8 +100,7 @@ class MCPUpstreamAuthError(Exception):
         ``get_passthrough_resource_metadata_url`` in ``oauth_utils.py``.
         """
         use_aggregate_metadata: Final = (
-            not self.local_challenge
-            and (self.required_scope is not None or self.managed_reauth)
+            (self.managed_reauth or (self.required_scope is not None and not self.local_challenge))
             and request_path is not None
             and (
                 request_path.rstrip("/") == "/mcp"
@@ -132,11 +133,11 @@ class MCPUpstreamAuthError(Exception):
         )
         challenge: Final = (
             gateway_challenge
-            if self.managed_reauth
+            if self.managed_reauth and not self.local_challenge
             else f"{gateway_challenge}, {self.www_authenticate.removeprefix('Bearer ')}"
             if self.local_challenge
             and gateway_challenge is not None
-            and not (request_path and request_path.startswith("/mcp-rest"))
+            and (self.managed_reauth or not (request_path and request_path.startswith("/mcp-rest")))
             and self.www_authenticate is not None
             and self.www_authenticate.startswith("Bearer ")
             else self.www_authenticate

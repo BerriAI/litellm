@@ -921,6 +921,14 @@ async def prepare_tool_listing_headers(
     return server_auth_header, extra_headers, catalog_auth_header
 
 
+def _gateway_refused_a_credential(error: BaseException | None) -> bool:
+    from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
+
+    # a dcr bridge listing raises a copy without the challenge, from the original refusal
+    refusals: Final = (error, error.__cause__ if error is not None else None)
+    return any(isinstance(refusal, MCPUpstreamAuthError) and refusal.credential_refused for refusal in refusals)
+
+
 def challenge_rejected_credential(
     server: MCPServer,
     outcome: ServerOutcome,
@@ -935,7 +943,7 @@ def challenge_rejected_credential(
     if scope_response is None or len(listed) != 1:
         return
     if outcome.tag == "auth_required" and server.reauthorizes_in_client:
-        scope_response.deny_reauth()
+        scope_response.deny_reauth(invalid_token=_gateway_refused_a_credential(error))
     elif isinstance(error, MCPUpstreamAuthError) and outcome.tag == "forbidden":
         scope_response.deny(error)
 
