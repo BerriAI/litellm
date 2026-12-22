@@ -2684,11 +2684,7 @@ if MCP_AVAILABLE:
             mcp_servers[0], client_ip=client_ip
         )
         # A configured Authorization header replaces the client's token, so signing in again cannot help.
-        if (
-            server is None
-            or not server.is_client_forwarded_token
-            or has_header(server.static_headers, "Authorization")
-        ):
+        if server is None or not server.is_client_forwarded_token or has_header(server.static_headers, "Authorization"):
             return no_challenge
         # A server with claim checks already held its response until the upstream answered.
         return mcp_servers[0], None if checks_forwarded_token(server) else FORWARDED_TOKEN_HOLD_SECONDS

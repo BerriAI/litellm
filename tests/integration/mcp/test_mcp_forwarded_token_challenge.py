@@ -88,8 +88,12 @@ def _headers(key: str, token: str, session: str | None = None) -> dict[str, str]
     }
 
 
-def _rpc(gateway: Gateway, path: str, headers: dict[str, str], method: str, params: dict[str, object]) -> httpx.Response:
-    return gateway.client.post(path, headers=headers, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+def _rpc(
+    gateway: Gateway, path: str, headers: dict[str, str], method: str, params: dict[str, object]
+) -> httpx.Response:
+    return gateway.client.post(
+        path, headers=headers, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+    )
 
 
 def _call(gateway: Gateway, path: str, headers: dict[str, str], tool: str) -> httpx.Response:
