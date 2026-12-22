@@ -30,8 +30,10 @@ const STORE_MODEL_IN_DB: &str = "store_model_in_db";
 const UI_SETTINGS: &str = "ui_settings";
 /// The `general_settings` keys the config types do not name that the Rust app honors.
 /// `require_key_mcp_access_defined` only shapes which MCP servers a key reaches, which `admit` never admits.
-/// The spend log cleanup keys only tune the jobs a `PythonEnforced` setting starts.
-const HONORED_GENERAL_SETTINGS: [&str; 10] = [
+/// The spend log cleanup keys only tune the jobs a `PythonEnforced` setting starts. Every key after
+/// them is read by another route or by a job of the Python process, and
+/// `always_include_stream_usage` only adds `stream_options`, which no Messages call sends on.
+const HONORED_GENERAL_SETTINGS: [&str; 23] = [
     "supported_db_objects",
     "encryption_algorithm",
     "require_key_mcp_access_defined",
@@ -42,15 +44,27 @@ const HONORED_GENERAL_SETTINGS: [&str; 10] = [
     "maximum_spend_logs_cleanup_batch_timeout",
     "maximum_spend_logs_cleanup_max_batches",
     "maximum_spend_logs_cleanup_run_budget",
+    "allow_unmanaged_response_ids",
+    "always_include_stream_usage",
+    "max_file_size_mb",
+    "mcp_event_max_events_per_minute",
+    "mcp_event_max_streams",
+    "mcp_event_max_streams_per_caller",
+    "mcp_event_max_subscriptions_per_key",
+    "mcp_events_enabled",
+    "mcp_events_public_base_url",
+    "mcp_require_explicit_server_scope",
+    "meter_webrtc_calls",
+    "performance_alerts_enabled",
+    "skill_scanner",
 ];
 
 /// The `litellm_settings` keys a variable can fill, as `Config::with_environment` layers them.
-/// `reasoning_auto_summary` and `request_timeout` read their variables as Python does, so neither
-/// is here.
-const LAYERED: [&str; 11] = [
+/// `enable_anthropic_prompt_caching`, `reasoning_auto_summary` and `request_timeout` read their
+/// variables as Python does, so none of them is here.
+const LAYERED: [&str; 10] = [
     "litellm_settings.drop_params",
     "litellm_settings.modify_params",
-    "litellm_settings.enable_anthropic_prompt_caching",
     "litellm_settings.use_chat_completions_url_for_anthropic_messages",
     "litellm_settings.route_all_chat_openai_to_responses",
     "litellm_settings.gemini_live_defer_setup",
@@ -272,8 +286,11 @@ fn set_by_its_variable(config: &Config) -> bool {
 /// crate reads either format. The JWT settings shape only a caller whose token is a JWT, and the public routes only one
 /// who sends no key. `allowed_ips`, `use_x_forwarded_for` and `allowed_routes` are
 /// `middleware::request_allowlist`, and `head::forwarded_for` names the address the Rust app
-/// cannot resolve as Python does. The settings that start the spend log cleanup jobs are
+/// cannot resolve as Python does. `user_header_name` and `user_header_mappings` are read by
+/// `end_user`, and `head::end_user_header` names a request whose header only Python reads. The
+/// settings that start the spend log cleanup jobs are
 /// [`unenforced`], and the interval and the `maximum_spend_logs_cleanup_*` keys only tune those jobs.
+/// `infer_model_from_keys` shapes the model listing alone.
 fn general(
     config: &Config,
     companion: Companion,
@@ -334,8 +351,8 @@ fn general(
         maximum_spend_logs_size: _,
         forward_client_headers_to_llm_api: _,
         cancel_on_disconnect,
-        return_raw_model_name,
-        infer_model_from_keys,
+        return_raw_model_name: _,
+        infer_model_from_keys: _,
         dangerously_permit_weak_or_unset_master_key,
         plugins,
         coordination_redis: _,
@@ -349,8 +366,8 @@ fn general(
         required_customer_headers,
         role_permissions,
         enforce_rbac,
-        user_header_name,
-        user_header_mappings,
+        user_header_name: _,
+        user_header_mappings: _,
         additional_fields,
         database_url: _,
     } = &config.general_settings;
@@ -371,7 +388,6 @@ fn general(
             tracing,
             max_parallel_requests,
             global_max_parallel_requests,
-            max_response_size_mb,
             disable_error_logs,
             plugins,
             enable_oauth2_auth,
@@ -382,19 +398,16 @@ fn general(
             required_customer_headers,
             role_permissions,
             enforce_rbac,
-            user_header_name,
-            user_header_mappings,
         ],
         on: [
             background_health_checks,
             cancel_on_disconnect,
-            return_raw_model_name,
-            infer_model_from_keys,
             dangerously_permit_weak_or_unset_master_key,
         ],
         by: [
             allow_requests_on_db_unavailable => |on: &bool| *on && companion == Companion::Alone,
             proxy_batch_write_at => unschedulable,
+            max_response_size_mb => refuses_every_answer,
             store_prompts_in_spend_logs => stores_prompts,
         ]
     )
@@ -434,6 +447,13 @@ fn unenforced(config: &Config, companion: Companion) -> impl Iterator<Item = Box
 /// or non-finite number of seconds.
 fn unschedulable(set: &Option<Option<f64>>) -> bool {
     set.is_some_and(|seconds| seconds.and_then(crate::periodic::schedulable).is_none())
+}
+
+/// Python measures a Messages answer by `sys.getsizeof` of the dict that holds it, which counts the
+/// dict and none of its values, so an answer is never as large as a megabyte and only a limit of
+/// zero refuses one.
+fn refuses_every_answer(limit: &Option<u64>) -> bool {
+    *limit == Some(0)
 }
 
 /// Python stores prompts only for a `general_settings` value of `True` or `"true"` in any case, which
@@ -560,16 +580,16 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         priority_reservation_settings,
         cost_discount_config: _,
         modify_params,
-        enable_anthropic_prompt_caching,
+        enable_anthropic_prompt_caching: _,
         request_timeout,
         num_retries,
-        cache,
-        cache_params,
+        cache: _,
+        cache_params: _,
         callbacks: _,
         success_callback: _,
         failure_callback: _,
         service_callback,
-        anthropic_prompt_caching_ttl,
+        anthropic_prompt_caching_ttl: _,
         model_cost_map_url,
         anthropic_beta_headers_url,
         additional_fields,
@@ -578,10 +598,9 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         "litellm_settings.",
         [
             num_retries,
-            anthropic_prompt_caching_ttl,
             anthropic_beta_headers_url,
         ],
-        on: [modify_params, enable_anthropic_prompt_caching],
+        on: [modify_params],
         by: [
             priority_reservation_settings => borrows,
             request_timeout => |_| unkept(config),
@@ -598,7 +617,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             }
         ]
     )
-    .chain(response_cache(*cache, cache_params.as_ref()))
+    .chain(response_cache(&config.litellm_settings))
     .chain(other(
         "litellm_settings.",
         additional_fields.keys(),
@@ -607,20 +626,17 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     .map(|key| to_origin_name(config, key))
 }
 
-/// A `type: redis` `cache_params` is served from its Redis (see `redis::response_caching`), with
-/// `cache: true` or alone, unless a value in it is not read as `litellm.Cache` reads it. Any other
-/// cache type, and `cache: true` with no `cache_params`, which Python points at `REDIS_*`, is
-/// Python's.
-fn response_cache(cache: Option<bool>, params: Option<&CacheSettings>) -> Option<Box<str>> {
-    match (cache, params) {
-        (_, Some(CacheSettings::Redis(redis))) => redis
-            .response_cache()
-            .err()
-            .map(|Unread(key)| format!("litellm_settings.cache_params.{key}").into()),
-        (_, Some(CacheSettings::Other(_))) => Some("litellm_settings.cache_params".into()),
-        (Some(true), None) => Some("litellm_settings.cache".into()),
-        (_, None) => None,
-    }
+/// A `type: redis` cache, which `cache: true` alone is too, and a `type: local` one are served by
+/// `redis::response_caching`, unless a value in `cache_params` is not read as `litellm.Cache`
+/// reads it. Any other cache type is Python's.
+fn response_cache(settings: &LiteLlmSettings) -> Option<Box<str>> {
+    let read = match &*settings.response_cache()? {
+        CacheSettings::Redis(redis) => redis.response_cache(),
+        CacheSettings::Local(local) => local.response_cache(),
+        CacheSettings::Other(_) => return Some("litellm_settings.cache_params".into()),
+    };
+    read.err()
+        .map(|Unread(key)| format!("litellm_settings.cache_params.{key}").into())
 }
 
 fn sections(config: &Config, companion: Companion) -> impl Iterator<Item = Box<str>> + '_ {
@@ -917,9 +933,9 @@ mod tests {
         "litellm_settings:\n  model_group_settings:\n    forward_client_headers_to_llm_api: [claude]\n",
         "litellm_settings.model_group_settings"
     )]
-    #[case::the_raw_model_name_opt_out(
-        "general_settings:\n  return_raw_model_name: true\n",
-        "general_settings.return_raw_model_name"
+    #[case::a_response_size_limit_of_zero(
+        "general_settings:\n  max_response_size_mb: 0\n",
+        "general_settings.max_response_size_mb"
     )]
     #[case::files_stripped_from_the_logging_payload(
         "litellm_settings:\n  strip_base64_files_from_logs: true\n",

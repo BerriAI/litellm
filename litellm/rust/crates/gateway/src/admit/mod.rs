@@ -4,7 +4,7 @@
 //! [`Admit`] holds what the Rust app was built from, and each request is put to the three stages
 //! of checks in `checks`. This is the only part that does IO: it authenticates the caller before
 //! the `CALLER` stage, reads the body with `body` before the `BODY` stage, or before it
-//! authenticates when the caller presents a JWT, and reads the end user the body names once every
+//! authenticates when the caller presents a JWT, and reads the end user the request names once every
 //! check has passed. A body that names a model id listed for Claude Code is read as naming the route
 //! the id stands for, so authentication, every check and the Rust call see that route.
 
@@ -15,7 +15,11 @@ mod python_enforced;
 
 use std::{sync::Arc, time::Instant};
 
-use axum::{body::Body, extract::Request, http::request::Parts};
+use axum::{
+    body::Body,
+    extract::Request,
+    http::{HeaderMap, request::Parts},
+};
 use litellm_callbacks_prometheus::services::Services;
 use litellm_config::{Config, Environment};
 use litellm_core_utils::get_llm_provider_logic::LlmProviders;
@@ -113,7 +117,7 @@ pub struct Admit {
     spend: litellm_config::SpendSettings,
 }
 
-/// Where the end user a body names and the customer app definition are read from.
+/// Where the end user a request names and the customer app definition are read from.
 enum EndUsers {
     /// The store a virtual key is read from.
     Store(Arc<AuthStore>),
@@ -376,9 +380,11 @@ impl Admit {
     async fn with_end_user(
         &self,
         caller: Authenticated<RustRows>,
+        headers: &HeaderMap,
         fields: &Fields,
     ) -> Result<Authenticated<RustRows>, EndUserError> {
-        let Some(end_user_id) = checks::end_user_id(fields) else {
+        let Some(end_user_id) = checks::end_user_id(&self.config.general_settings, headers, fields)
+        else {
             return Ok(caller);
         };
         let store = match &self.end_users {
@@ -391,7 +397,7 @@ impl Admit {
                 )));
             }
         };
-        let end_user = match Box::pin(host::auth::find_end_user(store, end_user_id)).await {
+        let end_user = match Box::pin(host::auth::find_end_user(store, &end_user_id)).await {
             Ok(row) => row,
             Err(litellm_gateway_auth_core::Error::DatabaseFault) if self.verified_reads() => {
                 return Err(EndUserError::Reject(AuthError::DatabaseFault));
@@ -553,7 +559,7 @@ impl Admit {
             return Err(refuse(parts, body, reason));
         }
         let authenticated = match authenticated {
-            Ok(caller) => match self.with_end_user(caller, &fields).await {
+            Ok(caller) => match self.with_end_user(caller, &parts.headers, &fields).await {
                 Ok(caller) => Some(caller),
                 Err(EndUserError::Reject(error)) => return Ok(rejected(parts, body, error)),
                 Err(EndUserError::Forward(reason)) => return Err(refuse(parts, body, reason)),
@@ -579,6 +585,11 @@ impl Admit {
             }
             parts.extensions.insert(Preauthenticated(Ok(caller)));
         }
+        fields.extend(checks::user_from_header(
+            &self.config.general_settings,
+            &parts.headers,
+            &fields,
+        ));
         parts.extensions.insert(JsonObject(fields));
         Ok(Request::from_parts(parts, body))
     }
@@ -946,7 +957,11 @@ mod tests {
 
     #[rstest]
     #[case::over_its_caller("Bearer sk-someone-else", "claude", Refused::Credential)]
-    #[case::over_its_body("Bearer gateway-key", "claude\",\"user\":\"end-user", Refused::Body)]
+    #[case::over_its_body(
+        "Bearer gateway-key",
+        "claude\",\"user\":1.5,\"system\":\"terse",
+        Refused::Body
+    )]
     #[case::over_a_body_that_is_not_json("Bearer gateway-key", "claude\"}}", Refused::Body)]
     #[case::over_its_model("Bearer gateway-key", "gpt", Refused::Model)]
     #[tokio::test]

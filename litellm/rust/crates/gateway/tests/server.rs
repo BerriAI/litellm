@@ -1357,6 +1357,51 @@ async fn a_stream_no_other_attempt_may_answer_goes_out_as_the_provider_sent_it(
     );
 }
 
+#[rstest]
+#[case::local("  cache: true\n  cache_params:\n    type: local\n", &["hi", "hi", "bye"], 2)]
+#[case::keys_without_a_type("  cache: true\n  cache_params:\n    ttl: 60\n", &["hi", "hi"], 1)]
+#[case::opt_in("  cache: true\n  cache_params:\n    type: local\n    mode: default_off\n", &["hi", "hi"], 2)]
+#[case::off("  cache_params:\n    type: local\n", &["hi", "hi"], 2)]
+#[tokio::test]
+async fn a_local_response_cache_answers_a_repeated_call(
+    #[case] settings: &str,
+    #[case] sent: &[&str],
+    #[case] served: usize,
+) {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(served_message())
+        .mount(&upstream)
+        .await;
+    let config = Config::from_yaml(&format!(
+        "model_list:\n{}litellm_settings:\n{settings}general_settings:\n  master_key: gateway-key\n",
+        deployment("primary", "primary-1", &upstream),
+    ))
+    .unwrap();
+    let app = global(litellm_gateway::router(
+        without_stores(inference_for(&config).await),
+        &config,
+    ));
+
+    for content in sent {
+        let request = Request::post("/v1/messages")
+            .header("authorization", "Bearer gateway-key")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"model": "primary", "max_tokens": 8, "messages": [{"role": "user", "content": content}]})
+                    .to_string(),
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), 200);
+        axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(upstream.received_requests().await.unwrap().len(), served);
+}
+
 const SERVED_STREAM: &str = concat!(
     "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-unlisted-9\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
     "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
@@ -1372,12 +1417,34 @@ fn reported_model(body: &str) -> Value {
 }
 
 #[rstest]
-#[case::served_by_its_own_group("backup", false, "backup", "0")]
-#[case::served_by_a_fallback("primary", false, "claude-unlisted-9", "1")]
-#[case::a_stream_served_by_its_own_group("backup", true, "backup", "0")]
-#[case::a_stream_served_by_a_fallback("primary", true, "primary", "1")]
+#[case::served_by_its_own_group("", "backup", false, "backup", "0")]
+#[case::served_by_a_fallback("", "primary", false, "claude-unlisted-9", "1")]
+#[case::a_stream_served_by_its_own_group("", "backup", true, "backup", "0")]
+#[case::a_stream_served_by_a_fallback("", "primary", true, "primary", "1")]
+#[case::raw(
+    "  return_raw_model_name: true\n",
+    "backup",
+    false,
+    "claude-unlisted-9",
+    "0"
+)]
+#[case::a_raw_stream(
+    "  return_raw_model_name: true\n",
+    "backup",
+    true,
+    "claude-unlisted-9",
+    "0"
+)]
+#[case::a_raw_stream_served_by_a_fallback(
+    "  return_raw_model_name: true\n",
+    "primary",
+    true,
+    "claude-unlisted-9",
+    "1"
+)]
 #[tokio::test]
 async fn a_messages_answer_reports_the_model_the_client_asked_for_and_how_it_was_routed(
+    #[case] settings: &str,
     #[case] model: &str,
     #[case] stream: bool,
     #[case] expected: &str,
@@ -1399,7 +1466,7 @@ async fn a_messages_answer_reports_the_model_the_client_asked_for_and_how_it_was
         .mount(&healthy)
         .await;
     let config = Config::from_yaml(&format!(
-        "model_list:\n{}{}router_settings:\n  fallbacks:\n    - primary: [backup]\ngeneral_settings:\n  master_key: gateway-key\n",
+        "model_list:\n{}{}router_settings:\n  fallbacks:\n    - primary: [backup]\ngeneral_settings:\n  master_key: gateway-key\n{settings}",
         deployment("primary", "primary-1", &failing),
         deployment("backup", "backup-1", &healthy),
     ))
@@ -1570,6 +1637,49 @@ async fn litellm_settings_reasoning_auto_summary_asks_for_summarized_thinking(
     .await;
 
     assert_eq!(forwarded["thinking"].get("display").cloned(), expected);
+}
+
+#[rstest]
+#[case::off("", json!({}), json!("be terse"), json!("hi"))]
+#[case::on(
+    "  enable_anthropic_prompt_caching: true\n",
+    json!({}),
+    json!([{"type": "text", "text": "be terse", "cache_control": {"type": "ephemeral"}}]),
+    json!([{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}]),
+)]
+#[case::for_an_hour(
+    "  enable_anthropic_prompt_caching: true\n  anthropic_prompt_caching_ttl: 1h\n",
+    json!({}),
+    json!([{"type": "text", "text": "be terse", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]),
+    json!([{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]),
+)]
+#[case::beside_the_clients_automatic_caching(
+    "  enable_anthropic_prompt_caching: true\n",
+    json!({"cache_control": {"type": "ephemeral"}}),
+    json!("be terse"),
+    json!("hi"),
+)]
+#[tokio::test]
+async fn enable_anthropic_prompt_caching_marks_a_prompt_its_client_did_not(
+    #[case] settings: &str,
+    #[case] sent: Value,
+    #[case] system: Value,
+    #[case] content: Value,
+) {
+    let mut body = json!({"system": "be terse", "messages": [{"role": "user", "content": "hi"}]});
+    body.as_object_mut()
+        .unwrap()
+        .extend(sent.as_object().unwrap().clone());
+    let forwarded = forwarded_body(
+        &format!("    model_info:\n      supports_prompt_caching: true\nlitellm_settings:\n  drop_params: true\n{settings}"),
+        body,
+    )
+    .await;
+
+    assert_eq!(
+        [&forwarded["system"], &forwarded["messages"][0]["content"]],
+        [&system, &content]
+    );
 }
 
 #[rstest]

@@ -454,7 +454,8 @@ pub struct LiteLlmSettings {
     pub include_cost_in_streaming_usage: Option<bool>,
     #[serde_as(as = "LaxBool")]
     pub modify_params: Option<bool>,
-    #[serde_as(as = "LaxBool")]
+    /// On only for `true`, as the proxy reads it. Text such as `"true"` turns it off.
+    #[serde_as(as = "Option<IsTrue>")]
     pub enable_anthropic_prompt_caching: Option<bool>,
     /// `bool(value)`, as Python's `litellm.reasoning_auto_summary or ...` reads the setting.
     #[serde_as(as = "Truthy")]

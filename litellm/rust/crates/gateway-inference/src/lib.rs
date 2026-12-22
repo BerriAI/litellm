@@ -8,6 +8,7 @@ mod base_model_billing;
 mod caching;
 mod checked;
 pub mod client_headers;
+mod default_caching;
 mod error;
 mod group_usage;
 mod headers;
@@ -46,6 +47,7 @@ use litellm_secrets::source::SecretSource;
 
 pub use caching::ResponseCaching;
 pub use checked::{BodyCheck, Checked};
+pub use default_caching::DefaultCaching;
 pub use error::{BodyError, Ended, Error};
 pub use group_usage::{GroupLimits, group_limits};
 pub use headers::ExposedHeader;
@@ -69,6 +71,8 @@ pub struct Gateway<H> {
     pricing: Arc<pricing::CostMapPricing>,
     /// What `litellm_settings` sets for a messages call to any deployment.
     messages_settings: MessagesSettings,
+    /// The breakpoints a messages call gets when neither its deployment nor its client sets any.
+    default_caching: Option<DefaultCaching>,
     pub messages: MessagesRoute,
     pub ocr: OcrRoute,
     pub router: litellm_router_core::Router,
@@ -85,11 +89,21 @@ pub struct Gateway<H> {
     /// `general_settings.forward_client_headers_to_llm_api is True`, which sends the client
     /// headers [`client_headers::forwarded`] keeps on to the provider.
     forward_client_headers_to_llm_api: bool,
+    /// `general_settings.return_raw_model_name is True`, which leaves an answer the model name the
+    /// provider gave it.
+    return_raw_model_name: bool,
 }
 
 impl<H: Host> Gateway<H> {
     pub fn with_body_check(self, body_check: BodyCheck) -> Self {
         Self { body_check, ..self }
+    }
+
+    pub fn with_default_caching(self, default_caching: Option<DefaultCaching>) -> Self {
+        Self {
+            default_caching,
+            ..self
+        }
     }
 
     pub fn with_use_x_forwarded_for(self, use_x_forwarded_for: bool) -> Self {
@@ -102,6 +116,13 @@ impl<H: Host> Gateway<H> {
     pub fn with_forward_client_headers_to_llm_api(self, forward: bool) -> Self {
         Self {
             forward_client_headers_to_llm_api: forward,
+            ..self
+        }
+    }
+
+    pub fn with_return_raw_model_name(self, raw: bool) -> Self {
+        Self {
+            return_raw_model_name: raw,
             ..self
         }
     }
@@ -225,6 +246,7 @@ impl<H: Host> Gateway<H> {
             cache: None,
             routing: routing.into(),
             messages_settings,
+            default_caching: None,
             messages: MessagesRoute::new(provider, auth.clone(), secrets.clone())
                 .with_pricing(pricing.clone()),
             cost_map,
@@ -245,6 +267,7 @@ impl<H: Host> Gateway<H> {
             use_x_forwarded_for: false,
             max_base64_length_for_logging: litellm_standard_logging::MAX_BASE64_LENGTH_FOR_LOGGING,
             forward_client_headers_to_llm_api: false,
+            return_raw_model_name: false,
         })
     }
 }
