@@ -93807,7 +93807,10 @@
             "supports_converse_cache_point": false,
             "supports_regex_lookaround": false,
             "token_count_tokenizer": "kimi_k3"
-        }
+        },
+        "deprecation_date": "2027-01-30",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k3.md",
+        "successor_model": "moonshotai.kimi-k3.1"
     },
     "global.moonshotai.kimi-k3": {
         "supports_regex_lookaround": false,
@@ -93848,7 +93851,10 @@
             "supports_converse_cache_point": false,
             "supports_regex_lookaround": false,
             "token_count_tokenizer": "kimi_k3"
-        }
+        },
+        "deprecation_date": "2027-01-30",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k3.md",
+        "successor_model": "global.moonshotai.kimi-k3.1"
     },
     "bedrock/kimi-latest": {
         "alias_of": "global.moonshotai.kimi-k3"
@@ -93892,7 +93898,10 @@
             "supports_converse_cache_point": false,
             "supports_regex_lookaround": false,
             "token_count_tokenizer": "kimi_k3"
-        }
+        },
+        "deprecation_date": "2027-01-30",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k3.md",
+        "successor_model": "us.moonshotai.kimi-k3.1"
     },
     "xiaomi_mimo/mimo-v2.6-pro": {
         "cache_read_input_token_cost": 3.6e-09,
@@ -98947,6 +98956,8 @@
         "cache_read_input_token_cost_batches": 1.56e-07,
         "cache_read_input_token_cost_flex": 1.56e-07,
         "cache_read_input_token_cost_priority": 5.46e-07,
+        "deprecation_date": "2027-01-30",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5-3.md",
         "input_cost_per_token": 1.68e-06,
         "input_cost_per_token_batches": 8.4e-07,
         "input_cost_per_token_flex": 8.4e-07,
@@ -98960,6 +98971,7 @@
         "output_cost_per_token_flex": 2.64e-06,
         "output_cost_per_token_priority": 9.24e-06,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5-3.html",
+        "successor_model": "global.zai.glm-5.4",
         "supports_audio_input": false,
         "supports_function_calling": true,
         "supports_native_structured_output": true,
@@ -98982,6 +98994,8 @@
         "cache_read_input_token_cost_batches": 1.716e-07,
         "cache_read_input_token_cost_flex": 1.716e-07,
         "cache_read_input_token_cost_priority": 6.006e-07,
+        "deprecation_date": "2027-01-30",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5-3.md",
         "input_cost_per_token": 1.848e-06,
         "input_cost_per_token_batches": 9.24e-07,
         "input_cost_per_token_flex": 9.24e-07,
@@ -98995,6 +99009,7 @@
         "output_cost_per_token_flex": 2.904e-06,
         "output_cost_per_token_priority": 1.0164e-05,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5-3.html",
+        "successor_model": "us.zai.glm-5.4",
         "supports_audio_input": false,
         "supports_function_calling": true,
         "supports_native_structured_output": true,
@@ -99288,7 +99303,10 @@
             "supports_converse_cache_point": false,
             "supports_regex_lookaround": false,
             "token_count_tokenizer": "kimi_k3"
-        }
+        },
+        "deprecation_date": "2027-01-30",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k3.md",
+        "successor_model": "in.moonshotai.kimi-k3.1"
     },
     "claude-haiku-5-5": {
         "supports_low_reasoning_effort": true,
