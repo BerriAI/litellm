@@ -7700,6 +7700,35 @@ def _histogram_points(reader: InMemoryMetricReader, name: str) -> tuple[Histogra
 
 
 @patch.dict(os.environ, {"LITELLM_OTEL_INTEGRATION_ENABLE_METRICS": "true"})
+def test_every_histogram_gets_the_bucket_boundaries_for_its_own_unit() -> None:
+    metric_reader: Final = InMemoryMetricReader()
+    otel: Final = OpenTelemetry(meter_provider=MeterProvider(metric_readers=[metric_reader]))
+    expected: Final = {
+        "gen_ai.client.operation.duration": MetricBuckets.OPERATION_DURATION,
+        "gen_ai.client.token.usage": MetricBuckets.TOKEN_USAGE,
+        "gen_ai.usage.cost": MetricBuckets.TOKEN_COST,
+        "gen_ai.server.time_to_first_token": MetricBuckets.TIME_TO_FIRST_TOKEN,
+        "gen_ai.server.time_per_output_token": MetricBuckets.TIME_PER_OUTPUT_TOKEN,
+        "gen_ai.client.response.duration": MetricBuckets.RESPONSE_DURATION,
+    }
+
+    for histogram in (
+        otel._operation_duration_histogram,
+        otel._token_usage_histogram,
+        otel._cost_histogram,
+        otel._time_to_first_token_histogram,
+        otel._time_per_output_token_histogram,
+        otel._response_duration_histogram,
+    ):
+        assert histogram is not None
+        histogram.record(1)
+
+    assert {
+        name: {tuple(point.explicit_bounds) for point in _histogram_points(metric_reader, name)} for name in expected
+    } == {name: {boundaries} for name, boundaries in expected.items()}
+
+
+@patch.dict(os.environ, {"LITELLM_OTEL_INTEGRATION_ENABLE_METRICS": "true"})
 def test_decision_usage_reaches_the_span_and_the_token_metrics() -> None:
     span_exporter: Final = InMemorySpanExporter()
     tracer_provider: Final = TracerProvider()
