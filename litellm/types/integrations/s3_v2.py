@@ -1,8 +1,24 @@
-from typing import Literal
+from typing import Final, Literal
 
 from typing_extensions import ReadOnly, TypedDict
 
 S3PartitionGranularity = Literal["day", "hour"]
+
+S3_DESTINATION_CALLBACK_VARS: Final[frozenset[str]] = frozenset(
+    {
+        "s3_bucket_name",
+        "s3_region_name",
+        "s3_path",
+        "s3_aws_role_name",
+        "s3_aws_session_name",
+    }
+)
+"""The S3 destination fields an organization may set on its logging callback.
+
+These are the only ``s3_callback_params`` keys that route an org's request logs to its own
+bucket and account. The object layout, encryption, endpoint, and base credentials always come
+from the proxy's ``s3_callback_params``, and a key or team entry may not set any of these.
+"""
 
 
 class S3LoggerSettings(TypedDict, total=False):

@@ -106,6 +106,7 @@ from litellm.llms.anthropic.messages.utils import (
     prompt_cache_key_from_user_id,
 )
 from litellm.proxy._types import (
+    ORG_CALLBACK_ENTRY,
     STORED_CALLBACK_ENTRY,
     AddTeamCallback,
     CommonProxyErrors,
@@ -504,6 +505,7 @@ from litellm.proxy.pricing_currency import (
 )
 from litellm.router import Router
 from litellm.secret_managers.main import get_secret_bool, str_to_bool
+from litellm.types.integrations.s3_v2 import S3_DESTINATION_CALLBACK_VARS
 from litellm.types.litellm_params import (
     AGENTIC_LOOP_KWARG_NAMES,
     PROMPT_MANAGEMENT_APPLIED_FIELD,
@@ -530,7 +532,7 @@ from litellm.types.utils import (
     SupportedCacheControls,
 )
 
-_DESTINATION_ONLY_CALLBACK_VARS: Final[frozenset[str]] = frozenset(OTEL_DESTINATION_VARS)
+_DESTINATION_ONLY_CALLBACK_VARS: Final[frozenset[str]] = frozenset(OTEL_DESTINATION_VARS) | S3_DESTINATION_CALLBACK_VARS
 
 _CALLBACK_CREDENTIAL_KEYS: Final = frozenset(StandardCallbackDynamicParams.__annotations__) | frozenset(
     {TRUSTED_CALLBACK_VARS_FIELD}
@@ -1890,10 +1892,68 @@ def resolve_dynamic_logging_metadata(
     return callback_settings_obj
 
 
+def _org_s3_entry_destination(entry: Mapping[str, object]) -> Mapping[str, str] | None:
+    if entry.get("callback_name") != "s3_v2" or entry.get("callback_type") == "failure":
+        return None
+    try:
+        validated: Final = AddTeamCallback.model_validate(
+            _detached_logging_entry(entry),
+            context={STORED_CALLBACK_ENTRY: True, ORG_CALLBACK_ENTRY: True},
+        )
+    except PydanticValidationError:
+        verbose_proxy_logger.warning("Ignoring invalid organization s3_v2 logging entry")
+        return None
+    destination: Final = {
+        name: value for name, value in validated.callback_vars.items() if name in S3_DESTINATION_CALLBACK_VARS
+    }
+    return MappingProxyType(destination) if destination.get("s3_bucket_name") else None
+
+
+def _org_s3_destination_vars(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, str] | None:
+    """The S3 destination an organization set on its ``metadata.logging`` ``s3_v2`` entry.
+
+    Validated with the organization context, where the destination fields are accepted and a key
+    or team entry carrying them is rejected. Returns the bucket, region, prefix, role, and
+    session-name vars of the first usable success entry, or ``None`` when the org sets no S3 destination.
+    """
+    entries: Final = key_logging_entries(user_api_key_dict.organization_metadata)
+    if not entries:
+        return None
+    return next(
+        (
+            destination
+            for item in iter_items(entries)
+            if (mapping := as_str_mapping(item)) is not None
+            and (destination := _org_s3_entry_destination(mapping)) is not None
+        ),
+        None,
+    )
+
+
+def _with_org_s3_destination(
+    base: TeamCallbackMetadata | None, user_api_key_dict: UserAPIKeyAuth
+) -> TeamCallbackMetadata | None:
+    """Always apply the organization's S3 destination on top of the key/team resolution.
+
+    The org destination routes that org's request logs to its own bucket. Key and team entries for
+    other backends still resolve into ``base`` and add on top, but they cannot redirect or drop the
+    org's S3. The per-destination sink and the proxy-wide ``s3_v2`` replacement are handled when the
+    stamped ``s3_v2`` callback resolves.
+    """
+    destination: Final = _org_s3_destination_vars(user_api_key_dict)
+    if destination is None:
+        return base
+    current: Final = base or TeamCallbackMetadata()
+    success: Final = list(dict.fromkeys([*(current.success_callback or []), "s3_v2"]))
+    callback_vars: Final = {**(current.callback_vars or {}), **destination}
+    return current.model_copy(update={"success_callback": success, "callback_vars": callback_vars})
+
+
 def get_dynamic_logging_metadata(
     user_api_key_dict: UserAPIKeyAuth, proxy_config: ProxyConfig
 ) -> TeamCallbackMetadata | None:
-    return _kept_team_callback_settings(resolve_dynamic_logging_metadata(user_api_key_dict, proxy_config))
+    base: Final = _kept_team_callback_settings(resolve_dynamic_logging_metadata(user_api_key_dict, proxy_config))
+    return _with_org_s3_destination(base, user_api_key_dict)
 
 
 def _callback_settings_fields(callback_settings_obj: TeamCallbackMetadata) -> Mapping[str, object]:

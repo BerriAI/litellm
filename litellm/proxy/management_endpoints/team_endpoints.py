@@ -280,6 +280,7 @@ from litellm.repositories.verification_token_repository import (
     VerificationTokenRepository,
 )
 from litellm.router import Router
+from litellm.types.integrations.s3_v2 import S3_DESTINATION_CALLBACK_VARS
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 from litellm.types.proxy.management_endpoints.common_daily_activity import (
@@ -324,10 +325,24 @@ class _TeamIdGroupRow(TypedDict):
     _count: _TeamIdKeyCount
 
 
+def _entry_sets_s3_destination(entry: object) -> bool:
+    callback_vars: Final = string_keyed(entry).get("callback_vars")
+    return isinstance(callback_vars, Mapping) and any(name in callback_vars for name in S3_DESTINATION_CALLBACK_VARS)
+
+
 def raise_on_invalid_team_logging_shape(metadata: object) -> None:
     entries: Final = normalize_logging_entries(string_keyed(metadata).get("logging"))
     if isinstance(entries, InvalidLoggingMetadata):
         raise HTTPException(status_code=400, detail={"error": entries.message})
+    if any(_entry_sets_s3_destination(entry) for entry in entries):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "S3 destination fields (bucket, region, prefix, role ARN, session name) can only be set on "
+                "an organization's logging callback, not on a team. Configure a per-organization S3 destination "
+                "through /organization/update instead."
+            },
+        )
 
 
 def _as_object(value: object) -> object:

@@ -15,6 +15,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+from litellm.types.integrations.s3_v2 import S3_DESTINATION_CALLBACK_VARS
 from litellm.types.utils import (
     BAGGAGE_METADATA_KEYS_VAR,
     EXCLUDED_SERVICES_VAR,
@@ -47,6 +48,12 @@ def callback_config_error(
         return mixpanel_v2_error
     if not callback_vars:
         return None
+    s3_destination_var: Final = next((name for name in S3_DESTINATION_CALLBACK_VARS if name in callback_vars), None)
+    if s3_destination_var is not None:
+        return (
+            f"{s3_destination_var} can only be set on an organization's logging callback, not on a key or team entry. "
+            "Configure a per-organization S3 destination through /organization/update instead."
+        )
     arize_error: Final = (
         _arize_sampling_rate_error(callback_name, callback_vars)
         or _arize_otlp_protocol_error(callback_name, callback_vars, callback_type)

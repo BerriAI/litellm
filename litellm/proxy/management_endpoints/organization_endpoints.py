@@ -47,6 +47,7 @@ from litellm.proxy.auth.auth_checks import (
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
+from litellm.proxy.common_utils.callback_config_validation import InvalidLoggingMetadata, normalize_logging_entries
 from litellm.proxy.common_utils.openai_error_payload import proxy_exception_for
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -511,6 +512,7 @@ async def new_organization(
             detail={"error": f"soft_budget must be a non-negative finite number. Received: {data.soft_budget}"},
         )
     validate_budget_duration(data.budget_duration)
+    _validate_org_logging_metadata(data.metadata)
 
     user_object_correct_type: LiteLLM_UserTable | None = None
 
@@ -767,6 +769,36 @@ def _parse_organization_update(payload: dict[str, object]) -> LiteLLM_Organizati
         raise RequestValidationError(exc.errors(include_input=False, include_context=False)) from exc
 
 
+def _validate_org_logging_entry(entry: Mapping[str, object], *, status_code: int) -> None:
+    try:
+        validated: Final = AddTeamCallback.model_validate(dict(entry), context={ORG_CALLBACK_ENTRY: True})
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status_code,
+            detail={"error": f"Invalid organization logging callback: {exc.errors(include_url=False)}"},
+        ) from exc
+    if validated.callback_name == "s3_v2" and not validated.callback_vars.get("s3_bucket_name"):
+        raise HTTPException(
+            status_code=status_code,
+            detail={"error": "An s3_v2 organization logging destination requires s3_bucket_name."},
+        )
+
+
+def _validate_org_logging_metadata(metadata: Mapping[str, object] | None, *, status_code: int = 400) -> None:
+    """Reject an organization's ``metadata.logging`` write the runtime cannot honor.
+
+    Validated with the organization context, so S3 destination fields are accepted here (and only
+    here). An ``s3_v2`` destination must name a bucket.
+    """
+    if not metadata or "logging" not in metadata:
+        return
+    entries: Final = normalize_logging_entries(metadata.get("logging"))
+    if isinstance(entries, InvalidLoggingMetadata):
+        raise HTTPException(status_code=status_code, detail={"error": entries.message})
+    for entry in entries:
+        _validate_org_logging_entry(entry, status_code=status_code)
+
+
 @router.patch(
     "/organization/update",
     tags=["organization management"],
@@ -810,6 +842,8 @@ async def update_organization(
             status_code=400,
             detail={"error": f"soft_budget must be a non-negative finite number. Received: {data.soft_budget}"},
         )
+
+    _validate_org_logging_metadata(data.metadata)
 
     if data.updated_by is None:
         data.updated_by = user_api_key_dict.user_id
@@ -1011,6 +1045,7 @@ async def update_organization_v2(
                 "error": "object_permission cannot be an empty object; send null to clear it, or a non-empty object to set grants"
             },
         )
+    _validate_org_logging_metadata(data.metadata, status_code=422)
 
     await verify_org_access(
         organization_id=organization_id,
