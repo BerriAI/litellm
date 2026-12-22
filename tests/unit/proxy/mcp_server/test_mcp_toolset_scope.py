@@ -92,7 +92,7 @@ class TestApplyToolsetScope:
         from litellm.proxy.mcp_server.server import apply_toolset_scope
 
         auth: Final = UserAPIKeyAuth(
-            api_key="sk-test",
+            api_key="<API_KEY>",
             team_id="team-a",
             object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="key-op", mcp_toolsets=["toolset-123"]),
         )
