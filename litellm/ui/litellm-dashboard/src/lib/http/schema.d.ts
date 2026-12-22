@@ -12408,7 +12408,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Google Generate Content */
+        /**
+         * Google Generate Content
+         * @description Run one Gemini API generateContent request against any proxy model and return a GenerateContentResponse
+         */
         post: operations["google_generate_content_models__model_name__generateContent_post"];
         delete?: never;
         options?: never;
@@ -12425,7 +12428,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Google Stream Generate Content */
+        /**
+         * Google Stream Generate Content
+         * @description Stream a Gemini API generateContent request as server-sent events, one GenerateContentResponse per event
+         */
         post: operations["google_stream_generate_content_models__model_name__streamGenerateContent_post"];
         delete?: never;
         options?: never;
@@ -23141,6 +23147,90 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/interactions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create Interaction
+         * @description Create a new interaction using Google's Interactions API.
+         *
+         *     Per OpenAPI spec: POST /{api_version}/interactions
+         *
+         *     Supports both model interactions and agent interactions:
+         *     - Model: Provide `model` parameter (e.g., "gemini-2.5-flash")
+         *     - Agent: Provide `agent` parameter (e.g., "deep-research-pro-preview-12-2025")
+         *
+         *     Example:
+         *     ```bash
+         *     curl -X POST "http://localhost:4000/v1beta/interactions"         -H "Authorization: Bearer $LITELLM_MASTER_KEY"         -H "Content-Type: application/json"         -d '{
+         *             "model": "gemini/gemini-2.5-flash",
+         *             "input": "Hello, how are you?"
+         *         }'
+         *     ```
+         */
+        post: operations["create_interaction_v1_interactions_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/interactions/{interaction_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Interaction
+         * @description Get an interaction by ID.
+         *
+         *     Per OpenAPI spec: GET /{api_version}/interactions/{interaction_id}
+         */
+        get: operations["get_interaction_v1_interactions__interaction_id__get"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete Interaction
+         * @description Delete an interaction by ID.
+         *
+         *     Per OpenAPI spec: DELETE /{api_version}/interactions/{interaction_id}
+         */
+        delete: operations["delete_interaction_v1_interactions__interaction_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/interactions/{interaction_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel Interaction
+         * @description Cancel an interaction by ID.
+         *
+         *     Per OpenAPI spec: POST /{api_version}/interactions/{interaction_id}/cancel
+         */
+        post: operations["cancel_interaction_v1_interactions__interaction_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/litellm-chat/a2a-agents": {
         parameters: {
             query?: never;
@@ -24158,6 +24248,77 @@ export interface paths {
         get: operations["model_info_v1_models__model_id__get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/models/{model_name}:countTokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Google Count Tokens
+         * @description ```json
+         *     return {
+         *         "totalTokens": 31,
+         *         "totalBillableCharacters": 96,
+         *         "promptTokensDetails": [
+         *             {
+         *             "modality": "TEXT",
+         *             "tokenCount": 31
+         *             }
+         *         ]
+         *     }
+         *     ```
+         */
+        post: operations["google_count_tokens_v1_models__model_name__countTokens_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/models/{model_name}:generateContent": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Google Generate Content
+         * @description Run one Gemini API generateContent request against any proxy model and return a GenerateContentResponse
+         */
+        post: operations["google_generate_content_v1_models__model_name__generateContent_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/models/{model_name}:streamGenerateContent": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Google Stream Generate Content
+         * @description Stream a Gemini API generateContent request as server-sent events, one GenerateContentResponse per event
+         */
+        post: operations["google_stream_generate_content_v1_models__model_name__streamGenerateContent_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -26259,7 +26420,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Google Generate Content */
+        /**
+         * Google Generate Content
+         * @description Run one Gemini API generateContent request against any proxy model and return a GenerateContentResponse
+         */
         post: operations["google_generate_content_v1beta_models__model_name__generateContent_post"];
         delete?: never;
         options?: never;
@@ -26276,7 +26440,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Google Stream Generate Content */
+        /**
+         * Google Stream Generate Content
+         * @description Stream a Gemini API generateContent request as server-sent events, one GenerateContentResponse per event
+         */
         post: operations["google_stream_generate_content_v1beta_models__model_name__streamGenerateContent_post"];
         delete?: never;
         options?: never;
@@ -31083,6 +31250,13 @@ export interface components {
              */
             start: string;
         };
+        /** BlobType */
+        BlobType: {
+            /** Data */
+            data: string;
+            /** Mime Type */
+            mime_type: string;
+        };
         /** BlockKeyRequest */
         BlockKeyRequest: {
             /** Key */
@@ -32711,6 +32885,18 @@ export interface components {
             status: "cancelled";
         };
         /**
+         * CancelInteractionResult
+         * @description Result of cancelling an interaction.
+         */
+        CancelInteractionResult: {
+            /** Id */
+            id?: string | null;
+            /** Status */
+            status?: string | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /**
          * CancelRunResponse
          * @description Response from cancelling a run
          */
@@ -32727,6 +32913,30 @@ export interface components {
              * @constant
              */
             status: "cancelled";
+        };
+        /** Candidates */
+        Candidates: {
+            /** Citationmetadata */
+            citationMetadata?: components["schemas"]["CitationMetadata"] | components["schemas"]["CitationMetadata"][];
+            content?: components["schemas"]["HttpxContentType"];
+            /** Continuationtoken */
+            continuationToken?: string;
+            /** Finishmessage */
+            finishMessage?: string;
+            /**
+             * Finishreason
+             * @enum {string}
+             */
+            finishReason?: "FINISH_REASON_UNSPECIFIED" | "STOP" | "MAX_TOKENS" | "CONTINUATION" | "SAFETY" | "RECITATION" | "LANGUAGE" | "OTHER" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "MALFORMED_FUNCTION_CALL" | "IMAGE_SAFETY" | "IMAGE_PROHIBITED_CONTENT" | "TOO_MANY_TOOL_CALLS" | "MALFORMED_RESPONSE" | "NO_IMAGE" | "IMAGE_RECITATION" | "IMAGE_OTHER" | "ESCALATION" | "UNEXPECTED_TOOL_CALL" | "MISSING_THOUGHT_SIGNATURE";
+            /** Groundingmetadata */
+            groundingMetadata?: components["schemas"]["GroundingMetadata"] | components["schemas"]["GroundingMetadata"][];
+            /** Index */
+            index?: number;
+            logprobsResult?: components["schemas"]["LogprobsResult"];
+            /** Safetyratings */
+            safetyRatings?: components["schemas"]["SafetyRatings"][];
+            /** Urlcontextmetadata */
+            urlContextMetadata?: components["schemas"]["UrlContextMetadata"] | components["schemas"]["UrlContextMetadata"][];
         };
         /** CapabilityCalibrationConfig */
         CapabilityCalibrationConfig: {
@@ -33434,6 +33644,27 @@ export interface components {
              * @enum {string}
              */
             rule_name: "Code Detection" | "Harassment" | "Hate Speech" | "PCI" | "PHI" | "PII" | "Prompt Injection" | "Profanity" | "Sexual Content & Exploitation" | "Social Division & Polarization" | "Violence & Public Safety Threats";
+        };
+        /** Citation */
+        Citation: {
+            /** Endindex */
+            endIndex: number;
+            /** License */
+            license: string;
+            publicationDate: components["schemas"]["Date"];
+            /** Startindex */
+            startIndex: number;
+            /** Title */
+            title: string;
+            /** Uri */
+            uri: string;
+        };
+        /** CitationMetadata */
+        CitationMetadata: {
+            /** Citationsources */
+            citationSources?: components["schemas"]["Citation"][];
+            /** Citations */
+            citations?: components["schemas"]["Citation"][];
         };
         /** CitationsObject */
         CitationsObject: {
@@ -36126,6 +36357,15 @@ export interface components {
              */
             total_tokens: number;
         };
+        /** Date */
+        Date: {
+            /** Date */
+            date: number;
+            /** Month */
+            month: number;
+            /** Year */
+            year: number;
+        };
         /**
          * DecisionModelCheck
          * @description One predicate the decision model scores the request or response against.
@@ -36334,6 +36574,21 @@ export interface components {
              * @default eval.deleted
              */
             object: string;
+        };
+        /**
+         * DeleteInteractionResult
+         * @description Result of deleting an interaction.
+         */
+        DeleteInteractionResult: {
+            /** Id */
+            id?: string | null;
+            /**
+             * Success
+             * @default true
+             */
+            success: boolean;
+        } & {
+            [key: string]: unknown;
         };
         /** DeleteJWTKeyMappingRequest */
         DeleteJWTKeyMappingRequest: {
@@ -37259,6 +37514,13 @@ export interface components {
             /** Stored In Db */
             stored_in_db: boolean | null;
         };
+        /** FileDataType */
+        FileDataType: {
+            /** File Uri */
+            file_uri: string;
+            /** Mime Type */
+            mime_type: string;
+        };
         /**
          * FileSearchTool
          * @description A tool that searches for relevant content from uploaded files.
@@ -37351,6 +37613,41 @@ export interface components {
              * @constant
              */
             type: "function_call_output";
+        };
+        /** FunctionResponse */
+        FunctionResponse: {
+            /** Id */
+            id?: string;
+            /** Name */
+            name: string;
+            /** Parts */
+            parts?: components["schemas"]["FunctionResponsePartType"][];
+            /** Response */
+            response?: {
+                [key: string]: unknown;
+            } | null;
+        };
+        /** FunctionResponsePartType */
+        FunctionResponsePartType: {
+            /** Audio Metadata */
+            audio_metadata?: {
+                [key: string]: unknown;
+            };
+            /** Document Metadata */
+            document_metadata?: {
+                [key: string]: unknown;
+            };
+            file_data?: components["schemas"]["FileDataType"];
+            inline_data?: components["schemas"]["BlobType"];
+            /** Media Resolution */
+            media_resolution?: {
+                [key: string]: string;
+            };
+            /** Spreadsheet Metadata */
+            spreadsheet_metadata?: {
+                [key: string]: unknown;
+            };
+            video_metadata?: components["schemas"]["VideoMetadataType"];
         };
         /**
          * FunctionShellTool
@@ -37586,6 +37883,15 @@ export interface components {
              * @default false
              */
             supports_gateway_connect: boolean;
+        };
+        /** GenerateContentResponseBody */
+        GenerateContentResponseBody: {
+            /** Candidates */
+            candidates?: components["schemas"]["Candidates"][];
+            promptFeedback?: components["schemas"]["PromptFeedback"];
+            /** Responseid */
+            responseId?: string;
+            usageMetadata: components["schemas"]["UsageMetadata"];
         };
         /** GenerateKeyRequest */
         GenerateKeyRequest: {
@@ -38036,6 +38342,37 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** GroundingMetadata */
+        GroundingMetadata: {
+            /** Groundingattributions */
+            groundingAttributions?: {
+                [key: string]: unknown;
+            }[];
+            /** Groundingsupports */
+            groundingSupports?: components["schemas"]["GroundingSupport"][];
+            searchEntryPoint?: components["schemas"]["SearchEntryPoint"];
+            /** Websearchqueries */
+            webSearchQueries?: string[];
+        };
+        /** GroundingSegment */
+        GroundingSegment: {
+            /** Endindex */
+            endIndex?: number;
+            /** Partindex */
+            partIndex?: number;
+            /** Startindex */
+            startIndex?: number;
+            /** Text */
+            text?: string;
+        };
+        /** GroundingSupport */
+        GroundingSupport: {
+            /** Confidencescores */
+            confidenceScores?: number[];
+            /** Groundingchunkindices */
+            groundingChunkIndices?: number[];
+            segment?: components["schemas"]["GroundingSegment"];
+        };
         /** Guardrail */
         Guardrail: {
             /** Created At */
@@ -38296,6 +38633,92 @@ export interface components {
              * @description Token for Vault token-based authentication
              */
             vault_token?: string | null;
+        };
+        /** HttpxBlobType */
+        HttpxBlobType: {
+            /** Data */
+            data?: string;
+            /** Mimetype */
+            mimeType?: string;
+        };
+        /** HttpxCodeExecutionResult */
+        HttpxCodeExecutionResult: {
+            /** Outcome */
+            outcome: string;
+            /** Output */
+            output: string;
+        };
+        /** HttpxContentType */
+        HttpxContentType: {
+            /** Parts */
+            parts?: components["schemas"]["HttpxPartType"][];
+            /**
+             * Role
+             * @enum {string}
+             */
+            role?: "user" | "model";
+        };
+        /** HttpxExecutableCode */
+        HttpxExecutableCode: {
+            /** Code */
+            code: string;
+            /** Language */
+            language: string;
+        };
+        /** HttpxFunctionCall */
+        HttpxFunctionCall: {
+            /** Args */
+            args?: {
+                [key: string]: unknown;
+            };
+            /** Id */
+            id?: string;
+            /** Name */
+            name: string;
+        };
+        /** HttpxPartType */
+        HttpxPartType: {
+            codeExecutionResult?: components["schemas"]["HttpxCodeExecutionResult"];
+            executableCode?: components["schemas"]["HttpxExecutableCode"];
+            fileData?: components["schemas"]["FileDataType"];
+            functionCall?: components["schemas"]["HttpxFunctionCall"];
+            functionResponse?: components["schemas"]["FunctionResponse"];
+            inlineData?: components["schemas"]["HttpxBlobType"];
+            /**
+             * Mediaresolution
+             * @enum {string}
+             */
+            mediaResolution?: "low" | "medium" | "high";
+            /** Text */
+            text?: string;
+            /** Thought */
+            thought?: boolean;
+            /** Thoughtsignature */
+            thoughtSignature?: string;
+            toolCall?: components["schemas"]["HttpxServerSideToolCall"];
+            toolResponse?: components["schemas"]["HttpxServerSideToolResponse"];
+        };
+        /** HttpxServerSideToolCall */
+        HttpxServerSideToolCall: {
+            /** Args */
+            args?: {
+                [key: string]: unknown;
+            };
+            /** Id */
+            id?: string;
+            /** Tooltype */
+            toolType?: string;
+        };
+        /** HttpxServerSideToolResponse */
+        HttpxServerSideToolResponse: {
+            /** Id */
+            id?: string;
+            /** Response */
+            response?: string | {
+                [key: string]: unknown;
+            };
+            /** Tooltype */
+            toolType?: string;
         };
         /** Hyperparameters */
         Hyperparameters: {
@@ -38571,6 +38994,52 @@ export interface components {
             text_tokens?: number | null;
             /** Video Tokens */
             video_tokens?: number | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /**
+         * InteractionsAPIResponse
+         * @description Response from the Interactions API.
+         *
+         *     Wraps the API response with LiteLLM-specific hidden params.
+         *
+         *     Schema notes:
+         *     - New schema (Api-Revision: 2026-05-20, default): response contains ``steps``.
+         *     - Legacy schema (Api-Revision: 2026-05-07, removed June 8 2026): response contains ``outputs``.
+         *     Both fields are kept here so callers work with either schema.
+         */
+        InteractionsAPIResponse: {
+            /** Agent */
+            agent?: string | null;
+            /** Continuation Token */
+            continuation_token?: string | null;
+            /** Created */
+            created?: string | null;
+            /** Id */
+            id?: string | null;
+            /** Model */
+            model?: string | null;
+            /**
+             * Object
+             * @default interaction
+             */
+            object: string | null;
+            /** Outputs */
+            outputs?: {
+                [key: string]: unknown;
+            }[] | null;
+            /** Status */
+            status?: string | null;
+            /** Steps */
+            steps?: {
+                [key: string]: unknown;
+            }[] | null;
+            /** Updated */
+            updated?: string | null;
+            /** Usage */
+            usage?: {
+                [key: string]: unknown;
+            } | null;
         } & {
             [key: string]: unknown;
         };
@@ -42789,6 +43258,27 @@ export interface components {
             token: string;
         } & {
             [key: string]: unknown;
+        };
+        /** LogprobsCandidate */
+        LogprobsCandidate: {
+            /** Logprobability */
+            logProbability: number;
+            /** Token */
+            token: string;
+            /** Tokenid */
+            tokenId: number;
+        };
+        /** LogprobsResult */
+        LogprobsResult: {
+            /** Chosencandidates */
+            chosenCandidates?: components["schemas"]["LogprobsCandidate"][];
+            /** Topcandidates */
+            topCandidates?: components["schemas"]["LogprobsTopCandidate"][];
+        };
+        /** LogprobsTopCandidate */
+        LogprobsTopCandidate: {
+            /** Candidates */
+            candidates: components["schemas"]["LogprobsCandidate"][];
         };
         /**
          * MCPAllowedClient
@@ -47908,6 +48398,15 @@ export interface components {
             /** Requests */
             requests: components["schemas"]["PromptCachingRequest"][];
         };
+        /** PromptFeedback */
+        PromptFeedback: {
+            /** Blockreason */
+            blockReason: string;
+            /** Blockreasonmessage */
+            blockReasonMessage: string;
+            /** Safetyratings */
+            safetyRatings: components["schemas"]["SafetyRatings"][];
+        };
         /** PromptInfo */
         PromptInfo: {
             /**
@@ -51459,6 +51958,28 @@ export interface components {
                 [key: string]: unknown;
             };
         };
+        /** SafetyRatings */
+        SafetyRatings: {
+            /** Blocked */
+            blocked: boolean;
+            /**
+             * Category
+             * @enum {string}
+             */
+            category: "HARM_CATEGORY_UNSPECIFIED" | "HARM_CATEGORY_HATE_SPEECH" | "HARM_CATEGORY_DANGEROUS_CONTENT" | "HARM_CATEGORY_HARASSMENT" | "HARM_CATEGORY_SEXUALLY_EXPLICIT";
+            /**
+             * Probability
+             * @enum {string}
+             */
+            probability: "HARM_PROBABILITY_UNSPECIFIED" | "NEGLIGIBLE" | "LOW" | "MEDIUM" | "HIGH";
+            /** Probabilityscore */
+            probabilityScore: number;
+            /**
+             * Severity
+             * @enum {string}
+             */
+            severity: "HARM_SEVERITY_UNSPECIFIED" | "HARM_SEVERITY_NEGLIGIBLE" | "HARM_SEVERITY_LOW" | "HARM_SEVERITY_MEDIUM" | "HARM_SEVERITY_HIGH";
+        };
         /** SaveMemory */
         SaveMemory: {
             /** Content */
@@ -51569,6 +52090,13 @@ export interface components {
             search_context_size_medium?: number;
         } & {
             [key: string]: unknown;
+        };
+        /** SearchEntryPoint */
+        SearchEntryPoint: {
+            /** Renderedcontent */
+            renderedContent?: string;
+            /** Sdkblob */
+            sdkBlob?: string;
         };
         /**
          * SearchTool
@@ -57005,6 +57533,18 @@ export interface components {
              */
             version: string | null;
         };
+        /** UrlContextMetadata */
+        UrlContextMetadata: {
+            /** Urlmetadata */
+            urlMetadata?: components["schemas"]["UrlMetadata"][];
+        };
+        /** UrlMetadata */
+        UrlMetadata: {
+            /** Retrievedurl */
+            retrievedUrl?: string;
+            /** Urlretrievalstatus */
+            urlRetrievalStatus?: string;
+        };
         /** UsageChartPoint */
         UsageChartPoint: {
             /** Blocked */
@@ -57122,6 +57662,33 @@ export interface components {
             page_size: number;
             /** Total */
             total: number;
+        };
+        /** UsageMetadata */
+        UsageMetadata: {
+            /** Cachetokensdetails */
+            cacheTokensDetails?: components["schemas"]["PromptTokensDetails"][];
+            /** Cachedcontenttokencount */
+            cachedContentTokenCount?: number;
+            /** Candidatestokencount */
+            candidatesTokenCount?: number;
+            /** Candidatestokensdetails */
+            candidatesTokensDetails?: components["schemas"]["PromptTokensDetails"][];
+            /** Prompttokencount */
+            promptTokenCount?: number;
+            /** Prompttokensdetails */
+            promptTokensDetails?: components["schemas"]["PromptTokensDetails"][];
+            /** Responsetokencount */
+            responseTokenCount?: number;
+            /** Responsetokensdetails */
+            responseTokensDetails?: components["schemas"]["PromptTokensDetails"][];
+            /** Thoughtstokencount */
+            thoughtsTokenCount?: number;
+            /** Tooluseprompttokencount */
+            toolUsePromptTokenCount?: number;
+            /** Tooluseprompttokensdetails */
+            toolUsePromptTokensDetails?: components["schemas"]["PromptTokensDetails"][];
+            /** Totaltokencount */
+            totalTokenCount?: number;
         };
         /** UsageOverviewResponse */
         UsageOverviewResponse: {
@@ -58004,6 +58571,17 @@ export interface components {
             } | null;
             /** Vector Store Name */
             vector_store_name?: string | null;
+        };
+        /** VideoMetadataType */
+        VideoMetadataType: {
+            /** Contentlayers */
+            contentLayers?: string[];
+            /** Endoffset */
+            endOffset?: string;
+            /** Fps */
+            fps?: number;
+            /** Startoffset */
+            startOffset?: string;
         };
         /**
          * Wait
@@ -72059,7 +72637,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["InteractionsAPIResponse"];
                 };
             };
         };
@@ -72081,7 +72659,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["InteractionsAPIResponse"];
                 };
             };
             /** @description Validation Error */
@@ -72112,7 +72690,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["DeleteInteractionResult"];
                 };
             };
             /** @description Validation Error */
@@ -72143,7 +72721,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["CancelInteractionResult"];
                 };
             };
             /** @description Validation Error */
@@ -78033,7 +78611,61 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "contents": [
+                 *         {
+                 *           "parts": [
+                 *             {
+                 *               "text": "Say hi in three words"
+                 *             }
+                 *           ],
+                 *           "role": "user"
+                 *         }
+                 *       ]
+                 *     }
+                 */
+                "application/json": {
+                    /**
+                     * Contents
+                     * @default []
+                     */
+                    contents?: {
+                        [key: string]: unknown;
+                    }[];
+                    systemInstruction?: {
+                        /**
+                         * Parts
+                         * @default []
+                         */
+                        parts?: {
+                            /** Text */
+                            text: string | null;
+                        }[];
+                    } | null;
+                    /**
+                     * Tools
+                     * @default []
+                     */
+                    tools?: {
+                        /**
+                         * Functiondeclarations
+                         * @default []
+                         */
+                        functionDeclarations?: {
+                            /** Description */
+                            description?: string | null;
+                            /** Name */
+                            name: string;
+                            parameters?: unknown | null;
+                            parametersJsonSchema?: unknown | null;
+                        }[];
+                    }[];
+                };
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -78064,7 +78696,58 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "contents": [
+                 *         {
+                 *           "parts": [
+                 *             {
+                 *               "text": "Say hi in three words"
+                 *             }
+                 *           ],
+                 *           "role": "user"
+                 *         }
+                 *       ]
+                 *     }
+                 */
+                "application/json": {
+                    /** Cachedcontent */
+                    cachedContent?: string | null;
+                    /** Contents */
+                    contents: {
+                        [key: string]: unknown;
+                    }[];
+                    /** Generationconfig */
+                    generationConfig?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /**
+                     * Safetysettings
+                     * @default []
+                     */
+                    safetySettings?: {
+                        [key: string]: unknown;
+                    }[];
+                    /** Systeminstruction */
+                    systemInstruction?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /** Toolconfig */
+                    toolConfig?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /**
+                     * Tools
+                     * @default []
+                     */
+                    tools?: {
+                        [key: string]: unknown;
+                    }[];
+                };
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -78072,7 +78755,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["GenerateContentResponseBody"];
                 };
             };
             /** @description Validation Error */
@@ -78095,15 +78778,67 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "contents": [
+                 *         {
+                 *           "parts": [
+                 *             {
+                 *               "text": "Say hi in three words"
+                 *             }
+                 *           ],
+                 *           "role": "user"
+                 *         }
+                 *       ]
+                 *     }
+                 */
+                "application/json": {
+                    /** Cachedcontent */
+                    cachedContent?: string | null;
+                    /** Contents */
+                    contents: {
+                        [key: string]: unknown;
+                    }[];
+                    /** Generationconfig */
+                    generationConfig?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /**
+                     * Safetysettings
+                     * @default []
+                     */
+                    safetySettings?: {
+                        [key: string]: unknown;
+                    }[];
+                    /** Systeminstruction */
+                    systemInstruction?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /** Toolconfig */
+                    toolConfig?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /**
+                     * Tools
+                     * @default []
+                     */
+                    tools?: {
+                        [key: string]: unknown;
+                    }[];
+                };
+            };
+        };
         responses: {
-            /** @description Successful Response */
+            /** @description Server-sent events, each data line one GenerateContentResponse */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": unknown;
+                    "text/event-stream": string;
                 };
             };
             /** @description Validation Error */
@@ -93415,6 +94150,119 @@ export interface operations {
             };
         };
     };
+    create_interaction_v1_interactions_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InteractionsAPIResponse"];
+                };
+            };
+        };
+    };
+    get_interaction_v1_interactions__interaction_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                interaction_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InteractionsAPIResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_interaction_v1_interactions__interaction_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                interaction_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeleteInteractionResult"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_interaction_v1_interactions__interaction_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                interaction_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CancelInteractionResult"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_chat_agents_v1_litellm_chat_a2a_agents_get: {
         parameters: {
             query?: never;
@@ -95209,6 +96057,256 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    google_count_tokens_v1_models__model_name__countTokens_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                model_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "contents": [
+                 *         {
+                 *           "parts": [
+                 *             {
+                 *               "text": "Say hi in three words"
+                 *             }
+                 *           ],
+                 *           "role": "user"
+                 *         }
+                 *       ]
+                 *     }
+                 */
+                "application/json": {
+                    /**
+                     * Contents
+                     * @default []
+                     */
+                    contents?: {
+                        [key: string]: unknown;
+                    }[];
+                    systemInstruction?: {
+                        /**
+                         * Parts
+                         * @default []
+                         */
+                        parts?: {
+                            /** Text */
+                            text: string | null;
+                        }[];
+                    } | null;
+                    /**
+                     * Tools
+                     * @default []
+                     */
+                    tools?: {
+                        /**
+                         * Functiondeclarations
+                         * @default []
+                         */
+                        functionDeclarations?: {
+                            /** Description */
+                            description?: string | null;
+                            /** Name */
+                            name: string;
+                            parameters?: unknown | null;
+                            parametersJsonSchema?: unknown | null;
+                        }[];
+                    }[];
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TokenCountDetailsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    google_generate_content_v1_models__model_name__generateContent_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                model_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "contents": [
+                 *         {
+                 *           "parts": [
+                 *             {
+                 *               "text": "Say hi in three words"
+                 *             }
+                 *           ],
+                 *           "role": "user"
+                 *         }
+                 *       ]
+                 *     }
+                 */
+                "application/json": {
+                    /** Cachedcontent */
+                    cachedContent?: string | null;
+                    /** Contents */
+                    contents: {
+                        [key: string]: unknown;
+                    }[];
+                    /** Generationconfig */
+                    generationConfig?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /**
+                     * Safetysettings
+                     * @default []
+                     */
+                    safetySettings?: {
+                        [key: string]: unknown;
+                    }[];
+                    /** Systeminstruction */
+                    systemInstruction?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /** Toolconfig */
+                    toolConfig?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /**
+                     * Tools
+                     * @default []
+                     */
+                    tools?: {
+                        [key: string]: unknown;
+                    }[];
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GenerateContentResponseBody"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    google_stream_generate_content_v1_models__model_name__streamGenerateContent_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                model_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "contents": [
+                 *         {
+                 *           "parts": [
+                 *             {
+                 *               "text": "Say hi in three words"
+                 *             }
+                 *           ],
+                 *           "role": "user"
+                 *         }
+                 *       ]
+                 *     }
+                 */
+                "application/json": {
+                    /** Cachedcontent */
+                    cachedContent?: string | null;
+                    /** Contents */
+                    contents: {
+                        [key: string]: unknown;
+                    }[];
+                    /** Generationconfig */
+                    generationConfig?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /**
+                     * Safetysettings
+                     * @default []
+                     */
+                    safetySettings?: {
+                        [key: string]: unknown;
+                    }[];
+                    /** Systeminstruction */
+                    systemInstruction?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /** Toolconfig */
+                    toolConfig?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /**
+                     * Tools
+                     * @default []
+                     */
+                    tools?: {
+                        [key: string]: unknown;
+                    }[];
+                };
+            };
+        };
+        responses: {
+            /** @description Server-sent events, each data line one GenerateContentResponse */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                    "text/event-stream": string;
                 };
             };
             /** @description Validation Error */
@@ -98357,7 +99455,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["InteractionsAPIResponse"];
                 };
             };
         };
@@ -98379,7 +99477,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["InteractionsAPIResponse"];
                 };
             };
             /** @description Validation Error */
@@ -98410,7 +99508,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["DeleteInteractionResult"];
                 };
             };
             /** @description Validation Error */
@@ -98441,7 +99539,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["CancelInteractionResult"];
                 };
             };
             /** @description Validation Error */
@@ -98464,7 +99562,61 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "contents": [
+                 *         {
+                 *           "parts": [
+                 *             {
+                 *               "text": "Say hi in three words"
+                 *             }
+                 *           ],
+                 *           "role": "user"
+                 *         }
+                 *       ]
+                 *     }
+                 */
+                "application/json": {
+                    /**
+                     * Contents
+                     * @default []
+                     */
+                    contents?: {
+                        [key: string]: unknown;
+                    }[];
+                    systemInstruction?: {
+                        /**
+                         * Parts
+                         * @default []
+                         */
+                        parts?: {
+                            /** Text */
+                            text: string | null;
+                        }[];
+                    } | null;
+                    /**
+                     * Tools
+                     * @default []
+                     */
+                    tools?: {
+                        /**
+                         * Functiondeclarations
+                         * @default []
+                         */
+                        functionDeclarations?: {
+                            /** Description */
+                            description?: string | null;
+                            /** Name */
+                            name: string;
+                            parameters?: unknown | null;
+                            parametersJsonSchema?: unknown | null;
+                        }[];
+                    }[];
+                };
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -98495,7 +99647,58 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "contents": [
+                 *         {
+                 *           "parts": [
+                 *             {
+                 *               "text": "Say hi in three words"
+                 *             }
+                 *           ],
+                 *           "role": "user"
+                 *         }
+                 *       ]
+                 *     }
+                 */
+                "application/json": {
+                    /** Cachedcontent */
+                    cachedContent?: string | null;
+                    /** Contents */
+                    contents: {
+                        [key: string]: unknown;
+                    }[];
+                    /** Generationconfig */
+                    generationConfig?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /**
+                     * Safetysettings
+                     * @default []
+                     */
+                    safetySettings?: {
+                        [key: string]: unknown;
+                    }[];
+                    /** Systeminstruction */
+                    systemInstruction?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /** Toolconfig */
+                    toolConfig?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /**
+                     * Tools
+                     * @default []
+                     */
+                    tools?: {
+                        [key: string]: unknown;
+                    }[];
+                };
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -98503,7 +99706,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["GenerateContentResponseBody"];
                 };
             };
             /** @description Validation Error */
@@ -98526,15 +99729,67 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "contents": [
+                 *         {
+                 *           "parts": [
+                 *             {
+                 *               "text": "Say hi in three words"
+                 *             }
+                 *           ],
+                 *           "role": "user"
+                 *         }
+                 *       ]
+                 *     }
+                 */
+                "application/json": {
+                    /** Cachedcontent */
+                    cachedContent?: string | null;
+                    /** Contents */
+                    contents: {
+                        [key: string]: unknown;
+                    }[];
+                    /** Generationconfig */
+                    generationConfig?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /**
+                     * Safetysettings
+                     * @default []
+                     */
+                    safetySettings?: {
+                        [key: string]: unknown;
+                    }[];
+                    /** Systeminstruction */
+                    systemInstruction?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /** Toolconfig */
+                    toolConfig?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /**
+                     * Tools
+                     * @default []
+                     */
+                    tools?: {
+                        [key: string]: unknown;
+                    }[];
+                };
+            };
+        };
         responses: {
-            /** @description Successful Response */
+            /** @description Server-sent events, each data line one GenerateContentResponse */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": unknown;
+                    "text/event-stream": string;
                 };
             };
             /** @description Validation Error */
