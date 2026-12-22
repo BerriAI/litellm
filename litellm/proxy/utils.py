@@ -255,7 +255,7 @@ from litellm.litellm_core_utils.served_output_texts import (
     served_stream_output_texts,
 )
 from litellm.litellm_core_utils.service_tier_utils import usage_with_service_tier
-from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.litellm_core_utils.streaming_handler import CompactingChunkList, CustomStreamWrapper
 from litellm.litellm_core_utils.token_counter import offload_token_count, usage_tokenizer_model
 from litellm.litellm_core_utils.total_deadline import TotalTimeoutExpired
 from litellm.llms import load_guardrail_translation_mappings
@@ -6382,7 +6382,7 @@ class ProxyLogging:
             )
             guarded_layers.append(current_response)
 
-        served_chunks: Final[list[object]] = []  # mutable-ok: accumulates while yielding to the client
+        served_chunks: Final[list[object]] = CompactingChunkList()  # mutable-ok: appended while serving
         try:
             async for chunk in current_response:
                 served_chunks.append(chunk)
