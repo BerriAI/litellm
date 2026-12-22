@@ -114,6 +114,7 @@ def token_cost(
         bedrock_model_info=request.bedrock_model_info,
         api_base=api_base,
         api_key=api_key,
+        completion_window=request.completion_window,
     )
     prompt_cost, completion_cost = request_rates(
         prompt_tokens=prompt_tokens,
@@ -192,6 +193,7 @@ def token_cost(
         bedrock_model_info=request.deployment_model_info or request.bedrock_model_info,
         api_base=api_base,
         api_key=api_key,
+        completion_window=request.completion_window,
     )
 
 

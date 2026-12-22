@@ -1826,6 +1826,33 @@ def test_swagger_documents_the_request_format_and_response_of_each_decisions_rou
     assert "answers" in decisions_openapi["components"]["schemas"][response_schema]["properties"]
 
 
+@pytest.mark.parametrize(
+    "answer",
+    (
+        {"type": "noul", "noul": 0.04},
+        {"type": "choice", "choice": "refund", "confidence": 0.71, "probabilities": {"refuse": 0.29, "refund": 0.71}},
+        {"type": "choice", "multiple": True, "choices": ["refund"], "probabilities": {"refuse": 0.1, "refund": 0.8}},
+        {
+            "type": "score",
+            "score": 1,
+            "confidence": 0.58,
+            "legend": {"0": "Not urgent", "1": "Urgent"},
+            "probabilities": {"0": 0.42, "1": 0.58},
+        },
+        {"type": "box", "box": None, "found": 0.03},
+    ),
+    ids=("noul", "single_choice", "multi_choice", "score", "box_not_found"),
+)
+def test_swagger_maps_each_system_one_answer_type_to_a_schema_that_accepts_the_answer(
+    decisions_openapi: dict[str, object], answer: Mapping[str, object]
+) -> None:
+    answers: Final = decisions_openapi["components"]["schemas"]["DecisionsResponse"]["properties"]["answers"]
+    mapped: Final = answers["additionalProperties"]["discriminator"]["mapping"][answer["type"]]
+
+    validator: Final = jsonschema.Draft202012Validator({"$ref": mapped, "components": decisions_openapi["components"]})
+    assert [error.message for error in validator.iter_errors(answer)] == []
+
+
 @pytest.mark.parametrize("path", ("/v1/systemone", "/systemone"))
 def test_swagger_documents_the_multipart_form_only_on_the_system_one_routes(
     decisions_openapi: dict[str, object], path: str
