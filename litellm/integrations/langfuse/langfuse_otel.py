@@ -8,7 +8,7 @@ from datetime import datetime
 from hashlib import sha256
 from itertools import chain
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Optional, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Optional, Protocol, runtime_checkable
 
 from opentelemetry import context as otel_context
 from opentelemetry import trace
@@ -408,7 +408,7 @@ class LangfuseOtelLogger(OpenTelemetry):
         if isinstance(response_obj, DecisionsResponse):
             if not capture_decision_answers or not response_obj.answers:
                 return None
-            return safe_dumps(cast("Mapping[str, object]", response_obj.model_dump())["answers"])
+            return safe_dumps({name: answer.model_dump() for name, answer in response_obj.answers.items()})
         if not response_obj or not hasattr(response_obj, "get"):
             return None
         return (
