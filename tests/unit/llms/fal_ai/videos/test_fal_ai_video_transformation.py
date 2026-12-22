@@ -200,41 +200,41 @@ async def test_pixverse_duration_reaches_request_usage_and_clip_billing(
     assert video._hidden_params["response_cost"] == pytest.approx(expected_cost)
 
 
+_SECONDS_SUFFIX_ROW: Final = {
+    "litellm_provider": "fal_ai",
+    "mode": "video_generation",
+    "output_cost_per_second": 0.25,
+    "output_cost_per_second_4k": 0.5,
+    "provider_specific_entry": {"fal_ai_default_duration_seconds": 8, "fal_ai_uses_duration_seconds_suffix": True},
+}
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "model", ["fal-ai/veo3", "fal-ai/veo3.1/fast", "fal-ai/veo3.1/lite/image-to-video", "veo3.1/first-last-frame-to-video"]
-)
 @pytest.mark.parametrize(
     ("seconds", "native_duration", "billed_seconds"),
     [(None, None, 8), ("4", None, 4), (6, None, 6), ("8s", None, 8), (None, "4s", 4)],
 )
-async def test_veo_duration_is_sent_with_seconds_suffix_and_billed_per_second(
+async def test_cost_map_seconds_suffix_flag_sends_suffixed_duration_and_bills_its_seconds(
     monkeypatch: pytest.MonkeyPatch,
-    model: str,
     seconds: str | int | None,
     native_duration: str | None,
     billed_seconds: int,
 ) -> None:
+    model: Final = "fal-ai/synthetic/suffixed-duration"
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost})
-    router: Final = litellm.Router(
-        model_list=[
-            {
-                "model_name": "veo",
-                "litellm_params": {"model": f"fal_ai/{model}", "api_key": "synthetic-fal-key"},
-                "model_info": {"output_cost_per_second": 0.25, "output_cost_per_second_4k": 0.5},
-            }
-        ]
-    )
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost, f"fal_ai/{model}": _SECONDS_SUFFIX_ROW})
+    litellm.get_model_info.cache_clear()
     with respx.mock:
-        upstream: Final = respx.post(f"https://queue.fal.run/{model}").respond(200, json={"request_id": "veo-duration"})
-        video: Final = await router.avideo_generation(
-            model="veo",
+        upstream: Final = respx.post(f"https://queue.fal.run/{model}").respond(200, json={"request_id": "suffixed"})
+        video: Final = await litellm.avideo_generation(
+            model=f"fal_ai/{model}",
+            api_key="synthetic-fal-key",
             prompt="clip",
             size="4k",
             seconds=seconds,
             extra_body={"duration": native_duration} if native_duration is not None else None,
         )
+    litellm.get_model_info.cache_clear()
     assert json.loads(upstream.calls.last.request.content) == {
         "prompt": "clip",
         "duration": f"{billed_seconds}s",
@@ -246,18 +246,67 @@ async def test_veo_duration_is_sent_with_seconds_suffix_and_billed_per_second(
 
 
 @pytest.mark.parametrize(
-    ("model", "expected"),
+    ("entry", "expected"),
     [
-        ("fal-ai/veo3.1/fast/reference-to-video", {"image_urls": ["https://example.com/a.png"], "duration": "8s"}),
-        ("fal-ai/veo3.1/reference-to-video", {"image_urls": ["https://example.com/a.png"], "duration": "8s"}),
-        ("fal-ai/veo3.1/image-to-video", {"image_url": "https://example.com/a.png", "duration": "8s"}),
-        ("fal-ai/veo3.1/fast/extend-video", {"image_url": "https://example.com/a.png"}),
+        ({"fal_ai_uses_duration_seconds_suffix": True}, {"duration": "6s"}),
+        ({"fal_ai_default_duration_seconds": 7}, {"duration": "6"}),
+        ({}, {"duration": "6"}),
     ],
 )
-def test_veo_reference_field_and_default_duration_follow_the_endpoint(model: str, expected: dict[str, object]) -> None:
-    assert (
-        FalAIVideoConfig().map_openai_params({"input_reference": "https://example.com/a.png"}, model, False) == expected
+def test_duration_suffix_follows_the_cost_map_flag_alone(
+    monkeypatch: pytest.MonkeyPatch, entry: dict[str, object], expected: dict[str, object]
+) -> None:
+    model: Final = "fal-ai/veo3-named-but-unflagged"
+    row: Final = {**_SECONDS_SUFFIX_ROW, "provider_specific_entry": entry}
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost, f"fal_ai/{model}": row})
+    litellm.get_model_info.cache_clear()
+    mapped: Final = FalAIVideoConfig().map_openai_params({"seconds": "6"}, model, False)
+    litellm.get_model_info.cache_clear()
+    assert mapped == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entry", "generate_audio", "billed"),
+    [
+        ({"fal_ai_uses_audio_off_rate": True}, False, False),
+        ({"fal_ai_uses_audio_off_rate": True}, True, True),
+        ({"fal_ai_uses_audio_off_rate": True}, None, True),
+        ({}, False, True),
+    ],
+)
+async def test_audio_off_request_is_left_unpriced_only_where_the_cost_map_says_fal_bills_another_rate(
+    monkeypatch: pytest.MonkeyPatch, entry: dict[str, object], generate_audio: bool | None, billed: bool
+) -> None:
+    model: Final = "fal-ai/synthetic/audio-priced"
+    row: Final = {**_SECONDS_SUFFIX_ROW, "provider_specific_entry": entry}
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost, f"fal_ai/{model}": row})
+    litellm.get_model_info.cache_clear()
+    with respx.mock:
+        respx.post(f"https://queue.fal.run/{model}").respond(200, json={"request_id": "audio"})
+        video: Final = await litellm.avideo_generation(
+            model=f"fal_ai/{model}",
+            api_key="synthetic-fal-key",
+            prompt="clip",
+            seconds="4",
+            extra_body={"generate_audio": generate_audio} if generate_audio is not None else None,
+        )
+    litellm.get_model_info.cache_clear()
+    assert video.usage == ({"duration_seconds": 4.0} if billed else {})
+    assert video._hidden_params["response_cost"] == pytest.approx(0.25 * 4 if billed else 0.0)
+
+
+def test_bundled_fal_veo_rows_send_suffixed_durations_with_fal_default_length(local_model_cost_map: None) -> None:
+    veo_models: Final = sorted(
+        key.removeprefix("fal_ai/") for key in litellm.model_cost if key.startswith("fal_ai/fal-ai/veo3")
     )
+    assert veo_models, "the bundled cost map lists no fal_ai Veo rows"
+    mapped: Final = {model: FalAIVideoConfig().map_openai_params({}, model, False) for model in veo_models}
+    # https://fal.ai/api/openapi/queue/openapi.json?endpoint_id=<model> (2026-12-22): extend-video defaults to 7s
+    assert mapped == {
+        model: {"duration": "7s" if model.endswith("/extend-video") else "8s"} for model in veo_models
+    }
 
 
 @pytest.mark.parametrize("drop_params", [False, True])

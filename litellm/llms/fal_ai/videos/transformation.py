@@ -32,6 +32,7 @@ from litellm.types.videos.utils import (
     decode_video_id_with_provider,
     encode_video_id_with_provider,
 )
+from litellm.utils import get_model_info
 
 
 class FalAIVideoError(BaseLLMException):
@@ -127,19 +128,6 @@ _MISCHIEF_2_PROFILE: Final[_ModelProfile] = _ModelProfile(
     default_duration="5",
     size_mapping="orientation",
 )
-# https://fal.ai/models/fal-ai/veo3.1/fast/llms.txt (2026-12-22)
-_VEO_PROFILE: Final[_ModelProfile] = _ModelProfile(
-    resolutions=frozenset({"720p", "1080p", "4k"}),
-    resolution_tiers=((720, "720p"), (1080, "1080p"), (sys.maxsize, "4k")),
-    default_resolution=None,
-    integer_duration=False,
-    reference_key="image_url",
-    reference_as_list=False,
-    default_duration="8",
-    duration_suffix="s",
-)
-_VEO_REFERENCE_PROFILE: Final[_ModelProfile] = replace(_VEO_PROFILE, reference_key="image_urls", reference_as_list=True)
-_VEO_EXTEND_PROFILE: Final[_ModelProfile] = replace(_VEO_PROFILE, default_duration=None)
 _COST_MAP_RESOLUTION_LABELS: Final[Mapping[str, str]] = MappingProxyType({"1440p": "2k", "2160p": "4k"})
 _QUEUE_NAMESPACES: Final[frozenset[str]] = frozenset(("workflows", "comfy"))
 _STATUS_MAP: Final[Mapping[str, str]] = MappingProxyType(
@@ -177,18 +165,19 @@ def _duration_value(value: object) -> str | None:
         return None
 
 
-def _veo_profile(model: str) -> _ModelProfile:
-    if model.endswith("/extend-video"):
-        return _VEO_EXTEND_PROFILE
-    return _VEO_REFERENCE_PROFILE if model.endswith("/reference-to-video") else _VEO_PROFILE
+def _cost_map_entry(model: str) -> Mapping[str, object]:
+    try:
+        entry: Final[object] = get_model_info(model=model, custom_llm_provider=_FAL_AI_PROVIDER).get(
+            "provider_specific_entry"
+        )
+    except Exception:  # noqa: BLE001  # get_model_info raises plain Exception for an unmapped model
+        return MappingProxyType({})
+    return entry if isinstance(entry, Mapping) else MappingProxyType({})
 
 
-def _profile_for_model(model: str) -> _ModelProfile:
-    fal_model: Final[str] = model.removeprefix("fal_ai/").removeprefix("fal-ai/")
-    if fal_model.startswith("pixverse/"):
+def _profile_from_model_name(model: str) -> _ModelProfile:
+    if model.removeprefix("fal_ai/").removeprefix("fal-ai/").startswith("pixverse/"):
         return _PIXVERSE_PROFILE
-    if fal_model.startswith("veo3"):
-        return _veo_profile(fal_model)
     if model.startswith("minimax/h3/"):
         return _H3_PROFILE
     if model == "minimax/h3-max-turbo/reference-to-video":
@@ -205,6 +194,17 @@ def _profile_for_model(model: str) -> _ModelProfile:
         model.endswith("/reference-to-video")
     )
     return _SEEDANCE_REFERENCE_PROFILE if takes_reference_list else _SEEDANCE_PROFILE
+
+
+def _profile_for_model(model: str) -> _ModelProfile:
+    profile: Final[_ModelProfile] = _profile_from_model_name(model)
+    entry: Final[Mapping[str, object]] = _cost_map_entry(model)
+    default_seconds: Final[object] = entry.get("fal_ai_default_duration_seconds")
+    return replace(
+        profile,
+        duration_suffix="s" if entry.get("fal_ai_uses_duration_seconds_suffix") is True else profile.duration_suffix,
+        default_duration=str(default_seconds) if type(default_seconds) is int else profile.default_duration,
+    )
 
 
 def _billed_resolution(resolution: object, profile: _ModelProfile) -> str | None:
@@ -551,13 +551,18 @@ class FalAIVideoConfig(BaseVideoConfig):
         request_id: Final[str] = _response_string(response_data, "request_id")
         provider: Final[str] = custom_llm_provider or _FAL_AI_PROVIDER
         duration: Final[float | None] = _numeric_duration(request_params.get("duration"))
+        audio_off_rate_applies: Final[bool] = (
+            request_params.get("generate_audio") is False
+            and _cost_map_entry(model).get("fal_ai_uses_audio_off_rate") is True
+        )
         resolution: Final[object] = request_params.get("resolution")
         seconds: Final[str | None] = _duration_value(request_params["duration"]) if duration is not None else None
         size: Final[str | None] = resolution if isinstance(resolution, str) else None
         usage: Final[_VideoParams] = {
             key: value
             for key, value in (
-                ("duration_seconds", duration),
+                # TODO: price these seconds once the cost map can hold an audio-off video rate
+                ("duration_seconds", None if audio_off_rate_applies else duration),
                 ("video_resolution", _billed_resolution(resolution, profile)),
                 ("video_count", _billed_video_count(model, request_params)),
             )

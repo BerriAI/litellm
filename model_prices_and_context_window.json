@@ -147438,6 +147438,11 @@
         },
         "mode": "video_generation",
         "output_cost_per_second": 0.4,
+        "provider_specific_entry": {
+            "fal_ai_default_duration_seconds": 8,
+            "fal_ai_uses_audio_off_rate": true,
+            "fal_ai_uses_duration_seconds_suffix": true
+        },
         "source": "https://fal.ai/models/fal-ai/veo3",
         "supported_endpoints": [
             "/v1/videos"
@@ -147459,6 +147464,11 @@
         "output_cost_per_second_1080p": 0.4,
         "output_cost_per_second_4k": 0.6,
         "output_cost_per_second_720p": 0.4,
+        "provider_specific_entry": {
+            "fal_ai_default_duration_seconds": 8,
+            "fal_ai_uses_audio_off_rate": true,
+            "fal_ai_uses_duration_seconds_suffix": true
+        },
         "source": "https://fal.ai/models/fal-ai/veo3.1",
         "supported_endpoints": [
             "/v1/videos"
@@ -147477,6 +147487,11 @@
         },
         "mode": "video_generation",
         "output_cost_per_second": 0.4,
+        "provider_specific_entry": {
+            "fal_ai_default_duration_seconds": 7,
+            "fal_ai_uses_audio_off_rate": true,
+            "fal_ai_uses_duration_seconds_suffix": true
+        },
         "source": "https://fal.ai/models/fal-ai/veo3.1/extend-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -147499,6 +147514,11 @@
         "output_cost_per_second_1080p": 0.15,
         "output_cost_per_second_4k": 0.35,
         "output_cost_per_second_720p": 0.15,
+        "provider_specific_entry": {
+            "fal_ai_default_duration_seconds": 8,
+            "fal_ai_uses_audio_off_rate": true,
+            "fal_ai_uses_duration_seconds_suffix": true
+        },
         "source": "https://fal.ai/models/fal-ai/veo3.1/fast",
         "supported_endpoints": [
             "/v1/videos"
@@ -147517,6 +147537,11 @@
         },
         "mode": "video_generation",
         "output_cost_per_second": 0.15,
+        "provider_specific_entry": {
+            "fal_ai_default_duration_seconds": 7,
+            "fal_ai_uses_audio_off_rate": true,
+            "fal_ai_uses_duration_seconds_suffix": true
+        },
         "source": "https://fal.ai/models/fal-ai/veo3.1/fast/extend-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -147539,6 +147564,11 @@
         "output_cost_per_second_1080p": 0.15,
         "output_cost_per_second_4k": 0.35,
         "output_cost_per_second_720p": 0.15,
+        "provider_specific_entry": {
+            "fal_ai_default_duration_seconds": 8,
+            "fal_ai_uses_audio_off_rate": true,
+            "fal_ai_uses_duration_seconds_suffix": true
+        },
         "source": "https://fal.ai/models/fal-ai/veo3.1/fast/first-last-frame-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -147561,6 +147591,11 @@
         "output_cost_per_second_1080p": 0.15,
         "output_cost_per_second_4k": 0.35,
         "output_cost_per_second_720p": 0.15,
+        "provider_specific_entry": {
+            "fal_ai_default_duration_seconds": 8,
+            "fal_ai_uses_audio_off_rate": true,
+            "fal_ai_uses_duration_seconds_suffix": true
+        },
         "source": "https://fal.ai/models/fal-ai/veo3.1/fast/image-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -147581,6 +147616,11 @@
         "output_cost_per_second_1080p": 0.15,
         "output_cost_per_second_4k": 0.35,
         "output_cost_per_second_720p": 0.15,
+        "provider_specific_entry": {
+            "fal_ai_default_duration_seconds": 8,
+            "fal_ai_uses_audio_off_rate": true,
+            "fal_ai_uses_duration_seconds_suffix": true
+        },
         "source": "https://fal.ai/models/fal-ai/veo3.1/fast/reference-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -147603,6 +147643,11 @@
         "output_cost_per_second_1080p": 0.4,
         "output_cost_per_second_4k": 0.6,
         "output_cost_per_second_720p": 0.4,
+        "provider_specific_entry": {
+            "fal_ai_default_duration_seconds": 8,
+            "fal_ai_uses_audio_off_rate": true,
+            "fal_ai_uses_duration_seconds_suffix": true
+        },
         "source": "https://fal.ai/models/fal-ai/veo3.1/first-last-frame-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -147625,6 +147670,11 @@
         "output_cost_per_second_1080p": 0.4,
         "output_cost_per_second_4k": 0.6,
         "output_cost_per_second_720p": 0.4,
+        "provider_specific_entry": {
+            "fal_ai_default_duration_seconds": 8,
+            "fal_ai_uses_audio_off_rate": true,
+            "fal_ai_uses_duration_seconds_suffix": true
+        },
         "source": "https://fal.ai/models/fal-ai/veo3.1/image-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -147646,6 +147696,11 @@
         "output_cost_per_second": 0.05,
         "output_cost_per_second_1080p": 0.08,
         "output_cost_per_second_720p": 0.05,
+        "provider_specific_entry": {
+            "fal_ai_default_duration_seconds": 8,
+            "fal_ai_uses_audio_off_rate": true,
+            "fal_ai_uses_duration_seconds_suffix": true
+        },
         "source": "https://fal.ai/models/fal-ai/veo3.1/lite",
         "supported_endpoints": [
             "/v1/videos"
@@ -147666,6 +147721,11 @@
         "output_cost_per_second": 0.05,
         "output_cost_per_second_1080p": 0.08,
         "output_cost_per_second_720p": 0.05,
+        "provider_specific_entry": {
+            "fal_ai_default_duration_seconds": 8,
+            "fal_ai_uses_audio_off_rate": true,
+            "fal_ai_uses_duration_seconds_suffix": true
+        },
         "source": "https://fal.ai/models/fal-ai/veo3.1/lite/first-last-frame-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -147687,6 +147747,11 @@
         "output_cost_per_second": 0.05,
         "output_cost_per_second_1080p": 0.08,
         "output_cost_per_second_720p": 0.05,
+        "provider_specific_entry": {
+            "fal_ai_default_duration_seconds": 8,
+            "fal_ai_uses_audio_off_rate": true,
+            "fal_ai_uses_duration_seconds_suffix": true
+        },
         "source": "https://fal.ai/models/fal-ai/veo3.1/lite/image-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -147709,6 +147774,11 @@
         "output_cost_per_second_1080p": 0.4,
         "output_cost_per_second_4k": 0.6,
         "output_cost_per_second_720p": 0.4,
+        "provider_specific_entry": {
+            "fal_ai_default_duration_seconds": 8,
+            "fal_ai_uses_audio_off_rate": true,
+            "fal_ai_uses_duration_seconds_suffix": true
+        },
         "source": "https://fal.ai/models/fal-ai/veo3.1/reference-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -147728,6 +147798,11 @@
         },
         "mode": "video_generation",
         "output_cost_per_second": 0.15,
+        "provider_specific_entry": {
+            "fal_ai_default_duration_seconds": 8,
+            "fal_ai_uses_audio_off_rate": true,
+            "fal_ai_uses_duration_seconds_suffix": true
+        },
         "source": "https://fal.ai/models/fal-ai/veo3/fast",
         "supported_endpoints": [
             "/v1/videos"
@@ -147746,6 +147821,11 @@
         },
         "mode": "video_generation",
         "output_cost_per_second": 0.15,
+        "provider_specific_entry": {
+            "fal_ai_default_duration_seconds": 8,
+            "fal_ai_uses_audio_off_rate": true,
+            "fal_ai_uses_duration_seconds_suffix": true
+        },
         "source": "https://fal.ai/models/fal-ai/veo3/fast/image-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -147765,6 +147845,11 @@
         },
         "mode": "video_generation",
         "output_cost_per_second": 0.4,
+        "provider_specific_entry": {
+            "fal_ai_default_duration_seconds": 8,
+            "fal_ai_uses_audio_off_rate": true,
+            "fal_ai_uses_duration_seconds_suffix": true
+        },
         "source": "https://fal.ai/models/fal-ai/veo3/image-to-video",
         "supported_endpoints": [
             "/v1/videos"
