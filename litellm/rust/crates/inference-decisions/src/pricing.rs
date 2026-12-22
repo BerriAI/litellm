@@ -11,10 +11,7 @@ use litellm_host::interceptors::{Cost, PricedCost};
 use litellm_inference::pricing::PricingIdentity;
 use litellm_llms_types::formats::decisions::DecisionsIRUsage;
 
-use crate::{
-    prepare::{self, CallerFormat},
-    provider::DecisionsProvider,
-};
+use crate::{prepare, provider::DecisionsProvider, types::CallerFormat};
 
 /// One finished call to price
 pub(crate) struct PricedDecision<'a> {

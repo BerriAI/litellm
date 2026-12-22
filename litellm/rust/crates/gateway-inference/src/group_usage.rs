@@ -8,14 +8,12 @@ use axum::{
     middleware::Next,
     response::Response,
 };
+use litellm_inference_decisions::types::catalog_row;
 use litellm_model_catalog::Catalog;
 use litellm_redis_store::{Number, router_usage::Kind};
 use litellm_router_core::{Deployment, UsageWindow, health::current_minute};
 
-use crate::{
-    Gateway, decisions::catalog_row, headers::Routing, record, routing::Host,
-    routing_cache::counter,
-};
+use crate::{Gateway, headers::Routing, record, routing::Host, routing_cache::counter};
 
 const TOKENS: [&str; 2] = ["x-ratelimit-remaining-tokens", "x-ratelimit-limit-tokens"];
 const REQUESTS: [&str; 2] = [
