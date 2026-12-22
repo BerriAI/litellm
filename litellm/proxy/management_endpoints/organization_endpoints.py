@@ -1804,7 +1804,7 @@ async def _remove_user_from_organization_teams(
 ) -> None:
     """Membership in an organization's teams is granted through the organization, so leaving it takes the user off
     every one of its teams."""
-    organization_teams: Final = await TeamRepository(prisma_client, use_writer=True).find_by_organization_id(
+    organization_teams: Final = await TeamRepository(prisma_client, use_writer=True).rosters_of_organization(
         organization_id
     )
     user: Final = await _table(UserRepository(prisma_client, use_writer=True)).find_unique(where={"user_id": user_id})

@@ -1,0 +1,42 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_UserTable\"\nSET lens_self_opted_out = COALESCE($2, lens_self_opted_out),\n    lens_admin_excluded = COALESCE($3, lens_admin_excluded)\nWHERE user_id = $1\nRETURNING lens_self_opted_out AS opted_out, lens_admin_excluded AS excluded\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "opted_out",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_UserTable\"",
+            "name": "lens_self_opted_out"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "excluded",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_UserTable\"",
+            "name": "lens_admin_excluded"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bool",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "d9149997f6e3a2687b9a171d3c2586c6c5e4302d142d03c573bb461a66f6a288"
+}

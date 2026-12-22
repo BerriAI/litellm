@@ -2005,6 +2005,12 @@ class _OrgMemberDeletePrisma:
         self.writer_db = self.db
         self.locked_rosters: dict[str, Sequence[object] | None] = {}
 
+    def install(self, monkeypatch: pytest.MonkeyPatch, stores: RustAuthStores) -> None:
+        """Serves these teams to the Prisma client and to the Rust team repository alike."""
+        stores.team.rows = dict(self.db.litellm_teamtable.rows)
+        stores.team.writer = dict(self.writer_db.litellm_teamtable.rows)
+        monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", self)
+
     def lag_replica(self, teams: Sequence[Mapping[str, object]], users: Sequence[Mapping[str, object]]) -> None:
         self.db = SimpleNamespace(
             **{**vars(self.writer_db), "litellm_teamtable": _TeamRows(teams), "litellm_usertable": _UserRows(users)}
@@ -2072,7 +2078,7 @@ async def test_organization_member_delete_removes_the_user_from_every_team_of_th
         AuthObject.virtual_key(personal_key.token),
     ):
         cache.set_cache(key=cache_key, value={"cached": True})
-    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+    prisma.install(monkeypatch, rust_auth_stores)
     monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", cache)
     monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", None)
 
@@ -2123,12 +2129,14 @@ def _org_with_a_team_whose_roster_changes_under_the_lock(
     return prisma, lead
 
 
-async def _remove_dev_from_org_eng(monkeypatch, prisma: _OrgMemberDeletePrisma) -> object:
+async def _remove_dev_from_org_eng(
+    monkeypatch, prisma: _OrgMemberDeletePrisma, rust_auth_stores: RustAuthStores
+) -> object:
     from litellm.proxy._types import LitellmUserRoles, OrganizationMemberDeleteRequest, UserAPIKeyAuth
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.proxy.management_endpoints.organization_endpoints import organization_member_delete
 
-    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+    prisma.install(monkeypatch, rust_auth_stores)
     monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
     monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", None)
     return await organization_member_delete(
@@ -2143,7 +2151,7 @@ async def test_organization_member_delete_finishes_when_a_team_already_lost_the_
 ):
     prisma, lead = _org_with_a_team_whose_roster_changes_under_the_lock([{"user_id": "lead", "role": "admin"}])
 
-    await _remove_dev_from_org_eng(monkeypatch, prisma)
+    await _remove_dev_from_org_eng(monkeypatch, prisma, rust_auth_stores)
 
     assert prisma.writer_db.litellm_organizationmembership.rows == set()
     assert prisma.writer_db.litellm_teamtable.rows["team-eng"]["members_with_roles"] == [lead]
@@ -2159,7 +2167,7 @@ async def test_organization_member_delete_keeps_the_membership_when_a_team_step_
     prisma, _ = _org_with_a_team_whose_roster_changes_under_the_lock(None)
 
     with pytest.raises(HTTPException) as raised:
-        await _remove_dev_from_org_eng(monkeypatch, prisma)
+        await _remove_dev_from_org_eng(monkeypatch, prisma, rust_auth_stores)
 
     assert raised.value.detail == {"error": "Team id=team-raced does not exist in db"}
     assert prisma.writer_db.litellm_organizationmembership.rows == {("dev", "org-eng")}
@@ -2175,7 +2183,7 @@ async def test_organization_member_delete_by_unknown_email_touches_nothing(
     from litellm.proxy.management_endpoints.organization_endpoints import organization_member_delete
 
     prisma, _ = _org_with_a_team_whose_roster_changes_under_the_lock([{"user_id": "lead", "role": "admin"}])
-    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+    prisma.install(monkeypatch, rust_auth_stores)
 
     with pytest.raises(HTTPException) as raised:
         await organization_member_delete(
@@ -2333,13 +2341,16 @@ def _caller_of_org_eng(rust_auth_stores: RustAuthStores, caller_role: str) -> "U
 
 
 async def _remove_global_admin_from_org_eng(
-    monkeypatch: pytest.MonkeyPatch, prisma: _OrgMemberDeletePrisma, caller: "UserAPIKeyAuth"
+    monkeypatch: pytest.MonkeyPatch,
+    prisma: _OrgMemberDeletePrisma,
+    caller: "UserAPIKeyAuth",
+    rust_auth_stores: RustAuthStores,
 ) -> object:
     from litellm.proxy._types import OrganizationMemberDeleteRequest
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.proxy.management_endpoints.organization_endpoints import organization_member_delete
 
-    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+    prisma.install(monkeypatch, rust_auth_stores)
     monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
     monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", None)
     return await organization_member_delete(
@@ -2357,7 +2368,7 @@ async def test_organization_member_delete_removes_only_the_org_membership_of_a_g
     prisma: Final = _org_with_a_global_admin_member(target_role, is_member=True)
 
     removed: Final = await _remove_global_admin_from_org_eng(
-        monkeypatch, prisma, _caller_of_org_eng(rust_auth_stores, caller_role)
+        monkeypatch, prisma, _caller_of_org_eng(rust_auth_stores, caller_role), rust_auth_stores
     )
 
     assert (removed.user_id, removed.organization_id) == ("global-admin", "org-eng")
@@ -2382,7 +2393,7 @@ async def test_organization_member_delete_of_a_non_member_returns_the_same_resul
     prisma: Final = _org_with_a_global_admin_member("proxy_admin", is_member=False)
 
     removed: Final = await _remove_global_admin_from_org_eng(
-        monkeypatch, prisma, _caller_of_org_eng(rust_auth_stores, caller_role)
+        monkeypatch, prisma, _caller_of_org_eng(rust_auth_stores, caller_role), rust_auth_stores
     )
 
     assert removed is None

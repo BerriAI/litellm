@@ -1,5 +1,5 @@
 mod queries;
 mod repository;
 
-pub use queries::Team;
+pub use queries::{Team, TeamRoster};
 pub use repository::{InsertedTeam, NewTeam, TeamRepository};
