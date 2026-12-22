@@ -10629,7 +10629,7 @@ def test_anthropic_messages_pt_keeps_the_cache_breakpoint_when_a_final_recorded_
         ("The answer is 42.", {"type": "ephemeral"}),
     ]
     assert not any("cache_control" in block for block in content if block["type"] == "thinking")
-    assert content[-1]["type"] == ("thinking" if ends_on_thinking else "text")
+    assert content[-1]["type"] == "text"
 
 
 def test_anthropic_messages_pt_moves_a_dropped_breakpoint_onto_a_copy_of_the_recorded_search_result():

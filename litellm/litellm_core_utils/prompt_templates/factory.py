@@ -3534,9 +3534,17 @@ def _without_repeated_thinking(
     )
 
 
-def _without_trailing_empty_text(blocks: Sequence[_Replayed]) -> tuple[_Replayed, ...]:
-    trailing_empty: Final = sum(1 for _ in itertools.takewhile(_is_empty_text_block, reversed(blocks)))
-    return tuple(blocks[: len(blocks) - trailing_empty])
+def _cannot_end_a_final_assistant_message(block: object) -> bool:
+    match _dict_block(block):
+        case {"type": "thinking" | "redacted_thinking"}:
+            return True
+        case _:
+            return _is_empty_text_block(block)
+
+
+def _without_unsendable_ending(blocks: Sequence[_Replayed]) -> tuple[_Replayed, ...]:
+    unsendable: Final = sum(1 for _ in itertools.takewhile(_cannot_end_a_final_assistant_message, reversed(blocks)))
+    return tuple(blocks[: len(blocks) - unsendable])
 
 
 def _cache_control_of(block: object) -> object:
@@ -3563,7 +3571,7 @@ def _with_breakpoint(block: _Replayed, source: Mapping[str, object]) -> _Replaye
 
 
 def _final_assistant_blocks(blocks: Sequence[_Replayed]) -> tuple[_Replayed, ...]:
-    kept: Final = _without_trailing_empty_text(blocks)
+    kept: Final = _without_unsendable_ending(blocks)
     dropped_breakpoint: Final = next(
         (fields for fields in map(_dict_block, reversed(blocks[len(kept) :])) if _cache_control_of(fields) is not None),
         None,
