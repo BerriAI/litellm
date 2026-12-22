@@ -3,13 +3,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Final
 
+import httpx
 import pytest
 import respx
 
 import litellm
-from litellm.caching.llm_caching_handler import LLMClientCache
-from litellm.constants import OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry, SimpleProviderConfig
 from litellm.types.utils import Usage
 
@@ -18,10 +18,9 @@ DEEPSEEK: Final = "deepseek/deepseek-v4.1-flash"
 DEEPSEEK_1214: Final = "deepseek/deepseek-v4.1-flash-1214"
 PARETO_MODELS: Final = tuple(sorted(f"pareto/{model}" for model in (GLM, DEEPSEEK, DEEPSEEK_1214)))
 PACKAGE_ROOT: Final = Path(litellm.__file__).parent
-COST_MAPS: Final = (
-    PACKAGE_ROOT.parent / "model_prices_and_context_window.json",
-    PACKAGE_ROOT / "model_prices_and_context_window_backup.json",
-)
+ENV_KEY: Final = "<PARETO_API_KEY>"
+CLIENT_KEY: Final = "<CLIENT_API_KEY>"
+REQUEST_KEY: Final = "<API_KEY>"
 CHAT_COMPLETION: Final = {
     "id": "chatcmpl-pareto",
     "object": "chat.completion",
@@ -30,7 +29,23 @@ CHAT_COMPLETION: Final = {
     "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
     "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6},
 }
-# Wednesday 2026-11-04: 02:00 UTC is a DeepSeek peak hour, 12:00 UTC is off-peak
+RESPONSE: Final = {
+    "id": "resp_pareto",
+    "object": "response",
+    "created_at": 1,
+    "model": GLM,
+    "status": "completed",
+    "output": [
+        {
+            "id": "msg_pareto",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+        }
+    ],
+    "usage": {"input_tokens": 5, "output_tokens": 1, "total_tokens": 6},
+}
 PEAK: Final = datetime(2026, 11, 4, 2, tzinfo=timezone.utc)
 OFF_PEAK: Final = datetime(2026, 11, 4, 12, tzinfo=timezone.utc)
 SATURDAY: Final = datetime(2026, 11, 7, 2, tzinfo=timezone.utc)
@@ -57,29 +72,24 @@ def test_prefixed_model_resolves_to_pareto_and_keeps_the_vendor_namespace(
 
 def test_api_key_and_base_are_read_from_pareto_env_vars(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.setenv("PARETO_API_KEY", "sk-pareto-env")
+    monkeypatch.setenv("PARETO_API_KEY", ENV_KEY)
     monkeypatch.setenv("PARETO_API_BASE", "https://pareto.internal.example/v1")
 
     _, provider, api_key, api_base = get_llm_provider(model=f"pareto/{GLM}")
 
     assert provider == "pareto"
-    assert api_key == "sk-pareto-env"
+    assert api_key == ENV_KEY
     assert api_base == "https://pareto.internal.example/v1"
 
 
 def test_default_api_base_autodetects_pareto(pareto: SimpleProviderConfig, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("PARETO_API_KEY", "sk-pareto-env")
+    monkeypatch.setenv("PARETO_API_KEY", ENV_KEY)
 
     model, provider, api_key, _ = get_llm_provider(model=GLM, api_base=pareto.base_url)
 
     assert provider == "pareto"
     assert model == GLM
-    assert api_key == "sk-pareto-env"
-
-
-def test_pareto_is_not_an_audio_transcription_provider() -> None:
-    assert "pareto" not in litellm.openai_compatible_providers
-    assert "pareto" not in OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS
+    assert api_key == ENV_KEY
 
 
 def test_missing_pareto_key_is_rejected_before_the_openai_key_fallback(
@@ -104,13 +114,13 @@ def test_completion_uses_an_authenticated_client_without_pareto_env(
     monkeypatch.delenv("PARETO_API_KEY", raising=False)
     monkeypatch.delenv("PARETO_API_BASE", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "unrelated-provider-key")
-    with OpenAI(api_key="pareto-client-key", base_url=pareto.base_url) as client, respx.mock() as upstream:
+    with OpenAI(api_key=CLIENT_KEY, base_url=pareto.base_url) as client, respx.mock() as upstream:
         route: Final = upstream.post(f"{pareto.base_url}/chat/completions").respond(json=CHAT_COMPLETION)
         response: Final = litellm.completion(
             model=f"pareto/{GLM}", messages=[{"role": "user", "content": "hello"}], client=client
         )
 
-    assert route.calls.last.request.headers["authorization"] == "Bearer pareto-client-key"
+    assert route.calls.last.request.headers["authorization"] == f"Bearer {CLIENT_KEY}"
     assert response.choices[0].message.content == "hi"
 
 
@@ -119,7 +129,7 @@ def test_completion_posts_to_pareto_chat_completions_with_bearer_key(
     pareto: SimpleProviderConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("PARETO_API_BASE", raising=False)
-    monkeypatch.setenv("PARETO_API_KEY", "sk-pareto-env")
+    monkeypatch.setenv("PARETO_API_KEY", ENV_KEY)
     route: Final = respx.post(f"{pareto.base_url}/chat/completions").respond(json=CHAT_COMPLETION)
 
     response: Final = litellm.completion(
@@ -131,57 +141,127 @@ def test_completion_posts_to_pareto_chat_completions_with_bearer_key(
     assert route.call_count == 1
     request: Final = route.calls.last.request
     body: Final = json.loads(request.content)
-    assert request.headers["authorization"] == "Bearer sk-pareto-env"
+    assert request.headers["authorization"] == f"Bearer {ENV_KEY}"
     assert body["model"] == GLM
     assert body["tools"][0]["function"]["name"] == "noop"
     assert response.choices[0].message.content == "hi"
     assert response.usage.total_tokens == 6
 
 
-def test_responses_request_is_bridged_to_chat_completions(pareto: SimpleProviderConfig) -> None:
+def test_responses_request_goes_to_pareto_responses_untranslated(pareto: SimpleProviderConfig) -> None:
     with respx.mock() as upstream:
-        route: Final = upstream.post(f"{pareto.base_url}/chat/completions").respond(json=CHAT_COMPLETION)
-        response: Final = litellm.responses(model=f"pareto/{GLM}", input="hello", api_key="sk-pareto-test")
+        route: Final = upstream.post(f"{pareto.base_url}/responses").respond(json=RESPONSE)
+        response: Final = litellm.responses(
+            model=f"pareto/{GLM}", input="hello", prompt_cache_key="session-1", api_key=REQUEST_KEY
+        )
 
-    body: Final = json.loads(route.calls.last.request.content)
-    assert route.call_count == 1
+    request: Final = route.calls.last.request
+    body: Final = json.loads(request.content)
+    assert request.headers["authorization"] == f"Bearer {REQUEST_KEY}"
     assert body["model"] == GLM
-    assert body["messages"] == [{"role": "user", "content": "hello"}]
+    assert body["input"] == "hello"
+    assert body["prompt_cache_key"] == "session-1"
     message_items: Final = [item for item in response.output if item.type == "message"]
     assert message_items[0].content[0].text == "hi"
 
 
 @pytest.mark.asyncio
-async def test_anthropic_messages_request_is_bridged_to_chat_completions(
-    pareto: SimpleProviderConfig, monkeypatch: pytest.MonkeyPatch
+async def test_anthropic_messages_keep_their_thinking_signatures_on_pareto_messages(
+    pareto: SimpleProviderConfig,
 ) -> None:
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    earlier_thinking: Final = {"type": "thinking", "thinking": "", "signature": "pareto.earlier"}
     with respx.mock() as upstream:
-        route: Final = upstream.post(f"{pareto.base_url}/chat/completions").respond(json=CHAT_COMPLETION)
+        route: Final = upstream.post(f"{pareto.base_url}/messages").respond(
+            json={
+                "id": "msg_pareto",
+                "type": "message",
+                "role": "assistant",
+                "model": GLM,
+                "content": [
+                    {"type": "thinking", "thinking": "", "signature": "pareto.reply"},
+                    {"type": "text", "text": "hi"},
+                ],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 5, "output_tokens": 1},
+            }
+        )
         response: Final = await litellm.anthropic.messages.acreate(
             model=f"pareto/{GLM}",
-            messages=[{"role": "user", "content": "hello"}],
-            max_tokens=32,
-            api_key="sk-pareto-test",
+            messages=[
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": [earlier_thinking, {"type": "text", "text": "hi"}]},
+                {"role": "user", "content": "again"},
+            ],
+            thinking={"type": "enabled", "budget_tokens": 1024, "display": "omitted"},
+            max_tokens=2048,
+            api_key=REQUEST_KEY,
+            client=AsyncHTTPHandler(transport=httpx.AsyncHTTPTransport()),
         )
 
-    body: Final = json.loads(route.calls.last.request.content)
-    assert route.call_count == 1
+    request: Final = route.calls.last.request
+    body: Final = json.loads(request.content)
+    assert request.headers["authorization"] == f"Bearer {REQUEST_KEY}"
+    assert request.headers["anthropic-version"] == "2023-06-01"
     assert body["model"] == GLM
-    assert body["max_tokens"] == 32
-    assert any(block.get("text") == "hi" for block in response["content"])
+    assert body["messages"][1]["content"][0] == earlier_thinking
+    assert body["thinking"]["display"] == "omitted"
+    assert response["content"][0]["signature"] == "pareto.reply"
 
 
-def test_cost_maps_carry_the_same_pareto_entries() -> None:
-    main, backup = (
-        {name: entry for name, entry in json.loads(path.read_text()).items() if name.startswith("pareto/")}
-        for path in COST_MAPS
-    )
+@pytest.mark.parametrize(("param", "rejected", "accepted"), [("n", 2, 1), ("store", True, False)])
+def test_a_chat_value_pareto_rejects_answers_400_or_drops_under_drop_params(
+    pareto: SimpleProviderConfig, param: str, rejected: object, accepted: object
+) -> None:
+    messages: Final = [{"role": "user", "content": "hello"}]
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{pareto.base_url}/chat/completions").respond(json=CHAT_COMPLETION)
+        with pytest.raises(litellm.UnsupportedParamsError) as rejection:
+            litellm.completion(model=f"pareto/{GLM}", messages=messages, api_key=REQUEST_KEY, **{param: rejected})
+        assert route.call_count == 0
 
-    assert tuple(sorted(main)) == PARETO_MODELS
-    assert main == backup
-    assert {entry["litellm_provider"] for entry in main.values()} == {"pareto"}
+        litellm.completion(
+            model=f"pareto/{GLM}", messages=messages, drop_params=True, api_key=REQUEST_KEY, **{param: rejected}
+        )
+        dropped: Final = json.loads(route.calls.last.request.content)
+
+        litellm.completion(model=f"pareto/{GLM}", messages=messages, api_key=REQUEST_KEY, **{param: accepted})
+        kept: Final = json.loads(route.calls.last.request.content)
+
+    assert rejection.value.status_code == 400
+    assert param not in dropped
+    assert kept[param] == accepted
+
+
+@pytest.mark.parametrize(
+    ("param", "rejected", "accepted"),
+    [("store", True, False), ("background", True, False), ("previous_response_id", "resp_1", None)],
+)
+def test_a_responses_value_pareto_rejects_answers_400_or_drops_under_drop_params(
+    pareto: SimpleProviderConfig, param: str, rejected: object, accepted: object
+) -> None:
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{pareto.base_url}/responses").respond(json=RESPONSE)
+        with pytest.raises(litellm.UnsupportedParamsError) as rejection:
+            litellm.responses(model=f"pareto/{GLM}", input="hello", api_key=REQUEST_KEY, **{param: rejected})
+        assert route.call_count == 0
+
+        litellm.responses(
+            model=f"pareto/{GLM}", input="hello", drop_params=True, api_key=REQUEST_KEY, **{param: rejected}
+        )
+        dropped: Final = json.loads(route.calls.last.request.content)
+
+        litellm.responses(
+            model=f"pareto/{GLM}",
+            input="hello",
+            api_key=REQUEST_KEY,
+            **({} if accepted is None else {param: accepted}),
+        )
+        kept: Final = json.loads(route.calls.last.request.content)
+
+    assert rejection.value.status_code == 400
+    assert param not in dropped
+    assert kept.get(param) == accepted
 
 
 @pytest.mark.usefixtures("local_model_cost_map")

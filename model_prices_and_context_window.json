@@ -79475,7 +79475,7 @@
         "cache_read_input_token_cost": 2.7e-09,
         "input_cost_per_token": 1.35e-07,
         "litellm_provider": "pareto",
-        "max_input_tokens": 917504,
+        "max_input_tokens": 1048576,
         "max_output_tokens": 131072,
         "mode": "chat",
         "off_peak_pricing": {
@@ -79518,7 +79518,7 @@
         "cache_read_input_token_cost": 2.7e-09,
         "input_cost_per_token": 1.35e-07,
         "litellm_provider": "pareto",
-        "max_input_tokens": 917504,
+        "max_input_tokens": 1048576,
         "max_output_tokens": 131072,
         "mode": "chat",
         "off_peak_pricing": {
