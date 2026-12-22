@@ -27,7 +27,6 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.llms.anthropic.common_utils import anthropic_server_tool_call_params
-from litellm.llms.base_llm.guardrail_translation.utils import speech_style
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -49,7 +48,24 @@ _DECODED_JSON: Final = TypeAdapter(object)
 THRESHOLD_CATEGORIES: Final[tuple[Literal["jailbreak", "prompt_injection"], ...]] = ("jailbreak", "prompt_injection")
 
 
-_INPUT_TEXT_FIELDS: Final = ("text", "content", "output", "arguments", "input", "summary", "refusal")
+_NON_TEXT_FIELDS: Final = frozenset(
+    {
+        "type",
+        "role",
+        "id",
+        "call_id",
+        "tool_use_id",
+        "status",
+        "detail",
+        "image_url",
+        "file_id",
+        "file_url",
+        "file_data",
+        "input_audio",
+        "audio",
+        "encrypted_content",
+    }
+)
 
 
 def _iter_input_text(value: object) -> Iterator[str]:
@@ -66,8 +82,8 @@ def _iter_input_text(value: object) -> Iterator[str]:
         elif fields.get("type") == "input_json" and "data" in fields:
             yield json.dumps(fields["data"], ensure_ascii=False)
         else:
-            pending.extend(fields.get(field) for field in reversed(_INPUT_TEXT_FIELDS))
-            yield from filter(None, (compaction_summary(fields), speech_style(fields)))
+            pending.extend(reversed([field for name, field in fields.items() if name not in _NON_TEXT_FIELDS]))
+            yield from filter(None, (compaction_summary(fields),))
 
 
 def _category_score(scores: Mapping[str, object], category: str) -> float | None:
