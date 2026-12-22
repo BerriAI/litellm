@@ -1208,7 +1208,7 @@ class TestMCPRequestHandler:
             pytest.param(["ts-1"], {"server-a": ["add"]}, None, False, id="declared-toolsets-grant-tools"),
             pytest.param([], {}, None, False, id="empty-toolset-list-declares-none"),
             pytest.param(
-                ["ts-1"], {"server-a": ["add"]}, RuntimeError("database unavailable"), True, id="row-cannot-be-read"
+                ["ts-1"], {}, RuntimeError("database unavailable"), False, id="row-that-cannot-be-read-is-not-judged"
             ),
         ],
     )

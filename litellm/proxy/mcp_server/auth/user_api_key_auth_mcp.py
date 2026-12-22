@@ -3287,11 +3287,14 @@ class MCPRequestHandler:
     @staticmethod
     async def refused_by_key_toolsets(user_api_key_auth: UserAPIKeyAuth) -> bool:
         try:
+            row: Final = await MCPRequestHandler._key_object_permission_hydrated(user_api_key_auth)
+        except Exception:  # noqa: BLE001  # an unreadable key row is indeterminate and keeps the toolset scope
+            return False
+        try:
             await MCPRequestHandler._key_toolset_tool_permissions(
-                await MCPRequestHandler._key_object_permission_hydrated(user_api_key_auth),
-                requires_fresh_policy=bool(user_api_key_auth.requires_fresh_policy),
+                row, requires_fresh_policy=bool(user_api_key_auth.requires_fresh_policy)
             )
-        except Exception:  # noqa: BLE001  # a key row or toolset that cannot be read refuses, as on every MCP path
+        except UnloadableEntitlementError:
             return True
         return False
 
