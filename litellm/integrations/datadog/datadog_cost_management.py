@@ -10,6 +10,7 @@ from typing_extensions import ReadOnly, TypedDict
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
 from litellm.integrations.datadog.datadog_handler import (
+    datadog_refused_for_good,
     get_datadog_env,
     get_datadog_hostname,
     get_datadog_pod_name,
@@ -96,11 +97,16 @@ class DatadogCostManagementLogger(CustomBatchLogger):
             if standard_logging_object.get("response_cost", 0) > 0:
                 self.log_queue.append(standard_logging_object)
 
-                if len(self.log_queue) >= self.batch_size:
-                    await self.async_send_batch()
+                if len(self.log_queue) % self.batch_size == 0:
+                    await self.flush_queue()
 
         except Exception as e:
             verbose_logger.exception("Datadog Cost Management: Error in async_log_success_event: %s", e)
+
+    async def flush_queue(self) -> None:
+        async with self.flush_lock:
+            await self.async_send_batch()
+            self.last_flush_time = time.time()
 
     async def async_send_batch(self):
         if not self.log_queue:
@@ -119,7 +125,8 @@ class DatadogCostManagementLogger(CustomBatchLogger):
                 return
             await self._upload_to_datadog(aggregated_entries)
         except Exception as e:
-            self.log_queue = batch_to_send + self.log_queue
+            if not datadog_refused_for_good(e):
+                self.log_queue = (batch_to_send + self.log_queue)[-self.max_queue_size :]
             verbose_logger.exception("Datadog Cost Management: Error in async_send_batch: %s", e)
 
     def _aggregate_costs(self, logs: list[StandardLoggingPayload]) -> list[DatadogFOCUSCostEntry]:

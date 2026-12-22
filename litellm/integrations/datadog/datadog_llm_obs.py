@@ -32,6 +32,7 @@ from litellm.cost.shared.cache_tokens import (
 from litellm.cost.shared.decisions_pricing import DECISIONS_CALL_TYPES
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
 from litellm.integrations.datadog.datadog_handler import (
+    datadog_refused_for_good,
     get_datadog_base_url_from_env,
     get_datadog_service,
     get_datadog_tags,
@@ -525,6 +526,8 @@ class _RememberedCalls:
 
 
 class DataDogLLMObsLogger(CustomBatchLogger):
+    preserve_events_added_during_flush = True
+
     def __init__(self, **kwargs):
         try:
             verbose_logger.debug("DataDogLLMObs: Initializing logger")
@@ -792,8 +795,8 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             verbose_logger.debug("DataDogLLMObs: Payload: %s", payload)
             self.log_queue.append(payload)
 
-            if len(self.log_queue) >= self.batch_size:
-                await self.async_send_batch()
+            if len(self.log_queue) % self.batch_size == 0:
+                await self.flush_queue()
         except Exception as e:
             verbose_logger.exception("DataDogLLMObs: Error logging success event - %s", e)
 
@@ -809,8 +812,8 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             verbose_logger.debug("DataDogLLMObs: Payload: %s", payload)
             self.log_queue.append(payload)
 
-            if len(self.log_queue) >= self.batch_size:
-                await self.async_send_batch()
+            if len(self.log_queue) % self.batch_size == 0:
+                await self.flush_queue()
         except Exception as e:
             verbose_logger.exception("DataDogLLMObs: Error logging failure event - %s", e)
 
@@ -819,12 +822,13 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             if not self.log_queue:
                 return
 
-            verbose_logger.debug("DataDogLLMObs: Flushing %s events", len(self.log_queue))
+            batch: Final = tuple(self.log_queue)
+            verbose_logger.debug("DataDogLLMObs: Flushing %s events", len(batch))
 
             if self.is_mock_mode:
                 verbose_logger.debug("[DATADOG MOCK] Mock mode enabled - API calls will be intercepted")
 
-            json_payload, headers = self._intake_request(self.log_queue)
+            json_payload, headers = self._intake_request(batch)
             verbose_logger.debug("payload %s", json_payload)
 
             response: Final = await self.async_client.post(
@@ -839,12 +843,15 @@ class DataDogLLMObsLogger(CustomBatchLogger):
                 )
 
             if self.is_mock_mode:
-                verbose_logger.debug("[DATADOG MOCK] Batch of %s events successfully mocked", len(self.log_queue))
+                verbose_logger.debug("[DATADOG MOCK] Batch of %s events successfully mocked", len(batch))
             else:
                 verbose_logger.debug("DataDogLLMObs: Successfully sent batch - status_code: %s", response.status_code)
-            self.log_queue.clear()
         except httpx.HTTPStatusError as e:
             verbose_logger.exception("DataDogLLMObs: Error sending batch - %s", e.response.text)
+            if not datadog_refused_for_good(e):
+                raise
+        except (httpx.TransportError, litellm.Timeout):
+            raise
         except Exception as e:
             verbose_logger.exception("DataDogLLMObs: Error sending batch - %s", e)
 

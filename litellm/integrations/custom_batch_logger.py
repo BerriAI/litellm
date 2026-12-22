@@ -14,7 +14,7 @@ from litellm.integrations.custom_logger import CustomLogger
 
 
 class CustomBatchLogger(CustomLogger):
-    preserve_events_added_during_flush = False
+    preserve_events_added_during_flush = True
 
     # Default cap on the in-memory log queue. Prevents unbounded memory growth
     # if ``async_send_batch`` consistently fails (e.g. the destination is
