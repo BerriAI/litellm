@@ -8,11 +8,12 @@ from pydantic import TypeAdapter
 import litellm
 from litellm._logging import verbose_logger
 from litellm.cost.video.pricing import video_output_cost_per_second
+from litellm.litellm_core_utils.model_cost_table import published
 from litellm.litellm_core_utils.mp4_duration import mp4_duration_seconds
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.videos.async_task_utils import OPENROUTER_VIDEO_FIELDS
-from litellm.llms.custom_httpx.http_handler import _get_httpx_client, get_async_httpx_client
+from litellm.llms.custom_httpx.http_handler import HTTPHandler, get_async_httpx_client
 from litellm.llms.openai.videos.transformation import OpenAIVideoConfig
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
@@ -23,11 +24,10 @@ from ..common_utils import BosonException, boson_api_base, boson_api_key, boson_
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 else:
     LiteLLMLoggingObj: TypeAlias = object
     AsyncHTTPHandler: TypeAlias = object
-    HTTPHandler: TypeAlias = object
 
 _FIELDS: Final = TypeAdapter(dict[str, object])
 _BOSON_VIDEO_FIELDS: Final = frozenset({"ref_image", "avatar_id", "tier", "orientation", "input", "input_tts", "size"})
@@ -61,29 +61,38 @@ def _content_request(raw_response: httpx.Response) -> tuple[str, dict[str, str]]
 
 
 def _rates(model: str) -> Mapping[str, object]:
-    return _FIELDS.validate_python(litellm.model_cost.get(f"boson/{model}") or {})
+    return _FIELDS.validate_python(published().get(f"boson/{model}") or {})
 
 
 def _with_cost(video: VideoObject, cost: float) -> VideoObject:
-    video.hidden_params = {**video.hidden_params, "response_cost": cost}
-    return video
+    priced: Final = video.model_copy()
+    priced.hidden_params = {**video.hidden_params, "response_cost": cost}
+    return priced
 
 
 def _with_length(video: VideoObject, seconds: float | None) -> VideoObject:
     if seconds is None:
         verbose_logger.warning("Boson AI returned a finished video without a readable length, so it logs no cost")
         return video
-    video.seconds = str(seconds)
-    video.usage = {"duration_seconds": seconds, "video_resolution": video.size}
-    return _with_cost(video, (video_output_cost_per_second(_rates(_AVATAR_MODEL), video.size) or 0.0) * seconds)
+    return _with_cost(
+        video.model_copy(
+            update={
+                "seconds": str(seconds),
+                "usage": {"duration_seconds": seconds, "video_resolution": video.size},
+            }
+        ),
+        (video_output_cost_per_second(_rates(_AVATAR_MODEL), video.size) or 0.0) * seconds,
+    )
 
 
 def _speech_cost(request_data: Mapping[str, object] | None) -> float:
-    speech: Final = (request_data or {}).get("input_tts")
-    if not isinstance(speech, Mapping) or not isinstance(speech.get("input"), str):
+    sent: Final = (request_data or {}).get("input_tts")
+    speech: Final = _FIELDS.validate_python(sent) if isinstance(sent, Mapping) else {}
+    text: Final = speech.get("input")
+    rate: Final = _rates(str(speech.get("model"))).get("input_cost_per_character")
+    if not isinstance(text, str) or not isinstance(rate, (int, float)):
         return 0.0
-    rate: Final = _rates(str(speech.get("model") or _DEFAULT_SPEECH_MODEL)).get("input_cost_per_character")
-    return boson_billed_characters(speech["input"]) * (rate if isinstance(rate, (int, float)) else 0.0)
+    return boson_billed_characters(text) * rate
 
 
 def _read_seconds(content: httpx.Response) -> float | None:
@@ -219,7 +228,7 @@ class BosonVideoConfig(OpenAIVideoConfig):
         if video.status != "completed":
             return video
         url, headers = _content_request(raw_response)
-        http: Final = client or _get_httpx_client()
+        http: Final = client or HTTPHandler()
         return _with_length(video, _read_seconds(http.get(url=url, headers=headers, stream=True)))
 
     async def async_transform_video_status_retrieve_response(

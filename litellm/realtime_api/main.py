@@ -1077,7 +1077,7 @@ async def _zoom_ai_realtime(
 
 
 @wrapper_client
-async def _arealtime(  # noqa: C901  # provider dispatch table, one branch per provider
+async def _arealtime(
     model: str,
     websocket: "WebSocket",  # fastapi websocket
     api_base: str | None = None,

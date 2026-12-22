@@ -12893,7 +12893,7 @@ class ProviderConfigManager:
         return VertexAITextToSpeechConfig()
 
     @staticmethod
-    def get_provider_text_to_speech_config(
+    def get_provider_text_to_speech_config(  # noqa: C901  # provider dispatch table, one branch per provider
         model: str,
         provider: LlmProviders,
     ) -> BaseTextToSpeechConfig | None:
