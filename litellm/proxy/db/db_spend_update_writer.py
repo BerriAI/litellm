@@ -83,7 +83,11 @@ from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     WindowSpendUpdateQueue,
 )
 from litellm.proxy.db.destructive_migrations import destructive_migration_runner, is_conflict_key_mismatch
-from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, db_write_failure_is_requeue_safe
+from litellm.proxy.db.exception_handler import (
+    PrismaDBExceptionHandler,
+    db_write_failure_is_requeue_safe,
+    transaction_reporting_lost_commits,
+)
 from litellm.proxy.db.model_usage_rollup import build_model_usage_transaction, utc_date_from_start_time
 from litellm.proxy.db.request_error_tracking import request_error_accumulator
 from litellm.proxy.db.rollup_lock_timeout import apply_rollup_lock_timeout
@@ -659,7 +663,7 @@ async def _spend_update_tx(
         yield outer_transaction
         return
     tx: Final[_SpendTransactionManager] = prisma_client.db.tx(timeout=timedelta(seconds=60))
-    async with db_span(call_type, table), tx as transaction:
+    async with db_span(call_type, table), transaction_reporting_lost_commits(tx) as transaction:
         await apply_rollup_lock_timeout(transaction)
         yield transaction
 
