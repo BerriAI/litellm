@@ -200,6 +200,17 @@ async def test_async_completion_with_fallbacks_tries_no_fallback_when_the_nested
         )
 
 
+@pytest.mark.asyncio
+async def test_async_completion_with_fallbacks_uses_top_level_fallbacks_when_the_nested_value_is_none():
+    response: Final = await async_completion_with_fallbacks(
+        **_failing_primary_request(),
+        fallbacks=[{"model": "openai/backup-llm", "mock_response": "backup-resp"}],
+        kwargs={"fallbacks": None},
+    )
+
+    assert _answer_and_attempted_fallbacks(response) == ("backup-resp", 1)
+
+
 def test_process_response_headers_preserves_x_litellm_headers_when_internal():
     """
     `process_response_headers` must not add the `llm_provider-` prefix to

@@ -175,13 +175,16 @@ def _fallback_attempt(plan: _FallbackPlan, fallback: str | Mapping[str, object])
 def _fallback_plan(runner_kwargs: Mapping[str, object]) -> _FallbackPlan:
     nested_kwargs: Final = _REQUEST_KWARGS.validate_python(runner_kwargs.get("kwargs") or {})
     merged: Final = {**runner_kwargs, **nested_kwargs}
+    nested_fallbacks: Final = nested_kwargs.get("fallbacks")
     return _FallbackPlan(
         original_model=str(runner_kwargs["model"]),
         base_kwargs={
             **{key: value for key, value in merged.items() if key not in _RUNNER_PARAMS},
             "litellm_call_id": merged.get("litellm_call_id") or str(uuid.uuid4()),
         },
-        fallbacks=_FALLBACK_CHAIN.validate_python(merged.get("fallbacks") or ()),
+        fallbacks=_FALLBACK_CHAIN.validate_python(
+            (runner_kwargs.get("fallbacks") if nested_fallbacks is None else nested_fallbacks) or ()
+        ),
         logging_obj=merged.get("litellm_logging_obj"),
     )
 
