@@ -214,7 +214,7 @@ const ENABLE_TOKEN_REFRESH: &str = "enable_azure_ad_token_refresh";
 const BEDROCK_PROVIDER: &str = "bedrock";
 
 /// The providers beside Azure AI whose Python Messages config reads `litellm.api_key`.
-const MODULE_API_KEY_PROVIDERS: [&str; 1] = ["minimax"];
+const MODULE_API_KEY_PROVIDERS: [&str; 2] = ["minimax", "tencent"];
 const BEDROCK_PASSTHROUGH_PARAMS: [&str; 2] = ["model_id", "guardrailConfig"];
 const BEDROCK_METADATA_PARAMS: [&str; 2] = ["metadata", "litellm_metadata"];
 const BEDROCK_SPEND_LOGS_METADATA: &str = "spend_logs_metadata";
@@ -1805,6 +1805,7 @@ mod tests {
 
     #[rstest]
     #[case::a_provider_that_reads_it(Some("minimax"), json!({"api_key": "module"}), Some("module"))]
+    #[case::tencent_reads_it(Some("tencent"), json!({"api_key": "module"}), Some("module"))]
     #[case::empty(Some("minimax"), json!({"api_key": ""}), None)]
     #[case::unset(Some("minimax"), json!({}), None)]
     #[case::a_provider_that_does_not(Some("anthropic"), json!({"api_key": "module"}), None)]

@@ -878,7 +878,7 @@ async fn safeguards_add_the_dangerous_tool_use_beta_only_where_the_beta_map_has_
 #[tokio::test]
 async fn a_provider_without_a_beta_column_is_sent_no_beta(
     call: MessagesCall,
-    #[values("minimax")] provider: &str,
+    #[values("minimax", "tencent")] provider: &str,
     #[case] fields: Value,
     #[case] extra_headers: &[(&str, &str)],
 ) {
@@ -905,12 +905,13 @@ async fn a_provider_without_a_beta_column_is_sent_no_beta(
 
 /// Python reads the provider's own variable before `litellm.api_key`.
 #[rstest]
-#[case::the_calls_key(Some("call-key"), &[("MINIMAX_API_KEY", "env-key")], "call-key")]
-#[case::the_environments(None, &[("MINIMAX_API_KEY", "env-key")], "env-key")]
+#[case::the_calls_key(Some("call-key"), &[("MINIMAX_API_KEY", "env-key"), ("TENCENT_API_KEY", "env-key")], "call-key")]
+#[case::the_environments(None, &[("MINIMAX_API_KEY", "env-key"), ("TENCENT_API_KEY", "env-key")], "env-key")]
 #[case::the_modules(None, &[], "module-key")]
 #[tokio::test]
-async fn the_module_key_is_the_last_one_minimax_is_sent(
+async fn the_module_key_is_the_last_one_a_provider_is_sent(
     call: MessagesCall,
+    #[values("minimax", "tencent")] provider: &str,
     #[case] api_key: Option<&str>,
     #[case] secrets: &[(&str, &str)],
     #[case] expected: &str,
@@ -920,7 +921,7 @@ async fn the_module_key_is_the_last_one_minimax_is_sent(
     run_hosted_with(
         Arc::new(RecordingSecrets::new(secrets.iter().copied())),
         MessagesCall {
-            custom_llm_provider: Some("minimax".into()),
+            custom_llm_provider: Some(provider.into()),
             litellm_params: Default::default(),
             api_key: api_key.map(Into::into),
             api_base: Some(upstream.uri()),

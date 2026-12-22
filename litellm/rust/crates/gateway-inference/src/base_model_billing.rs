@@ -71,6 +71,7 @@ fn seller(table: &impl PricingTable, key: &str) -> Option<CostProvider> {
         Provider::VertexAi => Some(CostProvider::VertexAi),
         Provider::AzureAi => Some(CostProvider::AzureAi),
         Provider::Minimax => Some(CostProvider::Minimax),
+        Provider::Tencent => Some(CostProvider::Tencent),
         Provider::Other(_) => None,
     }
 }

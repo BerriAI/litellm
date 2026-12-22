@@ -820,6 +820,7 @@ _MISSING_KEY: Final = (
 )
 _PROVIDER_MISSING_KEY: Final[Mapping[str, str]] = {
     "minimax": "Missing MiniMax API key: set MINIMAX_API_KEY or pass api_key",
+    "tencent": "Missing Tencent API key: set TENCENT_API_KEY or pass api_key",
 }
 
 
