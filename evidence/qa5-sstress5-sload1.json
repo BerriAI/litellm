@@ -1,0 +1,4061 @@
+{
+ "label": "sload1",
+ "mode": "load",
+ "seconds": 120.0,
+ "rps": 2.0,
+ "legs": {
+  "base": [
+   25410
+  ],
+  "head": [
+   25411
+  ]
+ },
+ "summary": {
+  "base/chat-nolog": {
+   "sent": 60,
+   "ok": 60,
+   "errors": {},
+   "p50": 0.87,
+   "p99": 1.29,
+   "prom_requests": {},
+   "cb_success": 0,
+   "cb_success_shadow": 0,
+   "cb_failure": 0,
+   "cb_with_prompt": 0,
+   "langfuse_observations": 60,
+   "rows": 60,
+   "rows_shadow": 0,
+   "rows_content_free": 60,
+   "rows_with_prompt": 0,
+   "key_spend": 0.002909,
+   "rows_spend": 0.002909
+  },
+  "base/shadow-nolog-dis": {
+   "sent": 60,
+   "ok": 60,
+   "errors": {},
+   "p50": 0.9,
+   "p99": 2.57,
+   "prom_requests": {},
+   "cb_success": 0,
+   "cb_success_shadow": 0,
+   "cb_failure": 0,
+   "cb_with_prompt": 0,
+   "langfuse_observations": 0,
+   "rows": 120,
+   "rows_shadow": 60,
+   "rows_content_free": 120,
+   "rows_with_prompt": 0,
+   "key_spend": 0.006382,
+   "rows_spend": 0.006383
+  },
+  "base/adaptive-nolog": {
+   "sent": 60,
+   "ok": 60,
+   "errors": {},
+   "p50": 0.85,
+   "p99": 1.81,
+   "prom_requests": {},
+   "cb_success": 0,
+   "cb_success_shadow": 0,
+   "cb_failure": 0,
+   "cb_with_prompt": 0,
+   "langfuse_observations": 60,
+   "rows": 60,
+   "rows_shadow": 0,
+   "rows_content_free": 60,
+   "rows_with_prompt": 0,
+   "key_spend": 0.003041,
+   "rows_spend": 0.003041
+  },
+  "base/chat-plain": {
+   "sent": 60,
+   "ok": 60,
+   "errors": {},
+   "p50": 0.86,
+   "p99": 1.85,
+   "prom_requests": {
+    "gpt-mini": 60.0
+   },
+   "cb_success": 60,
+   "cb_success_shadow": 0,
+   "cb_failure": 0,
+   "cb_with_prompt": 60,
+   "langfuse_observations": 120,
+   "rows": 60,
+   "rows_shadow": 0,
+   "rows_content_free": 0,
+   "rows_with_prompt": 60,
+   "key_spend": 0.002912,
+   "rows_spend": 0.002912
+  },
+  "head/chat-nolog": {
+   "sent": 60,
+   "ok": 60,
+   "errors": {},
+   "p50": 0.88,
+   "p99": 2.77,
+   "prom_requests": {
+    "gpt-mini": 60.0
+   },
+   "cb_success": 60,
+   "cb_success_shadow": 0,
+   "cb_failure": 0,
+   "cb_with_prompt": 0,
+   "langfuse_observations": 60,
+   "rows": 60,
+   "rows_shadow": 0,
+   "rows_content_free": 60,
+   "rows_with_prompt": 0,
+   "key_spend": 0.002917,
+   "rows_spend": 0.002917
+  },
+  "head/shadow-nolog-dis": {
+   "sent": 60,
+   "ok": 60,
+   "errors": {},
+   "p50": 0.84,
+   "p99": 2.73,
+   "prom_requests": {
+    "resp-primary": 60.0,
+    "resp-shadow": 60.0
+   },
+   "cb_success": 120,
+   "cb_success_shadow": 60,
+   "cb_failure": 0,
+   "cb_with_prompt": 0,
+   "langfuse_observations": 0,
+   "rows": 120,
+   "rows_shadow": 60,
+   "rows_content_free": 120,
+   "rows_with_prompt": 0,
+   "key_spend": 0.006424,
+   "rows_spend": 0.006424
+  },
+  "head/adaptive-nolog": {
+   "sent": 60,
+   "ok": 60,
+   "errors": {},
+   "p50": 0.77,
+   "p99": 2.56,
+   "prom_requests": {
+    "adaptive": 60.0
+   },
+   "cb_success": 60,
+   "cb_success_shadow": 0,
+   "cb_failure": 0,
+   "cb_with_prompt": 0,
+   "langfuse_observations": 60,
+   "rows": 60,
+   "rows_shadow": 0,
+   "rows_content_free": 60,
+   "rows_with_prompt": 0,
+   "key_spend": 0.003028,
+   "rows_spend": 0.003028
+  },
+  "head/chat-plain": {
+   "sent": 60,
+   "ok": 60,
+   "errors": {},
+   "p50": 0.86,
+   "p99": 1.45,
+   "prom_requests": {
+    "gpt-mini": 60.0
+   },
+   "cb_success": 60,
+   "cb_success_shadow": 0,
+   "cb_failure": 0,
+   "cb_with_prompt": 60,
+   "langfuse_observations": 120,
+   "rows": 60,
+   "rows_shadow": 0,
+   "rows_content_free": 0,
+   "rows_with_prompt": 60,
+   "key_spend": 0.002966,
+   "rows_spend": 0.002966
+  }
+ },
+ "adaptive_state_before": {
+  "base": [
+   [
+    25410,
+    0,
+    2,
+    3
+   ]
+  ],
+  "head": [
+   [
+    25411,
+    0,
+    2,
+    3
+   ]
+  ]
+ },
+ "adaptive_state_after": {
+  "base": [
+   [
+    25410,
+    0,
+    2,
+    3
+   ]
+  ],
+  "head": [
+   [
+    25411,
+    0,
+    2,
+    3
+   ]
+  ]
+ },
+ "records": {
+  "base": [
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 3.25,
+    "lat": 1.108,
+    "status": 200,
+    "mark": "pme636778d7c6545bf"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 3.75,
+    "lat": 0.739,
+    "status": 200,
+    "mark": "pmf45457150763453b"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 4.25,
+    "lat": 1.287,
+    "status": 200,
+    "mark": "pma5212d35542a46ea"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 4.75,
+    "lat": 0.855,
+    "status": 200,
+    "mark": "pmc48f8827fe114076"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 5.25,
+    "lat": 0.849,
+    "status": 200,
+    "mark": "pmfb8ac156bb6a471b"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 5.75,
+    "lat": 0.685,
+    "status": 200,
+    "mark": "pm3330cbe712604d67"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 6.25,
+    "lat": 0.865,
+    "status": 200,
+    "mark": "pm621eaecf0afe4fc8"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 7.25,
+    "lat": 0.907,
+    "status": 200,
+    "mark": "pm0e8b7ddd747341d7"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 6.75,
+    "lat": 1.513,
+    "status": 200,
+    "mark": "pm295a19018183440d"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 7.75,
+    "lat": 0.564,
+    "status": 200,
+    "mark": "pma57a8419c9b7435b"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 8.25,
+    "lat": 0.693,
+    "status": 200,
+    "mark": "pmc51d6e3c5eef40b0"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 8.75,
+    "lat": 0.799,
+    "status": 200,
+    "mark": "pm2ebe7980cf224ae8"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 9.25,
+    "lat": 1.289,
+    "status": 200,
+    "mark": "pmca3e2af36a984173"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 9.75,
+    "lat": 1.022,
+    "status": 200,
+    "mark": "pm6f88e132a0174a24"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 10.25,
+    "lat": 0.808,
+    "status": 200,
+    "mark": "pm92a744688c124579"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 11.25,
+    "lat": 0.966,
+    "status": 200,
+    "mark": "pmd2e94482801d4a1c"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 11.75,
+    "lat": 0.956,
+    "status": 200,
+    "mark": "pmff452cca47d844a3"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 12.25,
+    "lat": 0.979,
+    "status": 200,
+    "mark": "pm3bfabceb3a9c4fb5"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 10.75,
+    "lat": 2.765,
+    "status": 200,
+    "mark": "pmbaa2a37369c9475b"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 12.75,
+    "lat": 0.913,
+    "status": 200,
+    "mark": "pma9558d6ba6f048bd"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 13.25,
+    "lat": 0.976,
+    "status": 200,
+    "mark": "pmfdb6a4d0cb0a47bd"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 13.75,
+    "lat": 0.926,
+    "status": 200,
+    "mark": "pm309ae353c1ff469e"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 14.25,
+    "lat": 0.849,
+    "status": 200,
+    "mark": "pm19d2381eb06b4097"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 14.75,
+    "lat": 0.892,
+    "status": 200,
+    "mark": "pm42bbb542e1524df9"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 15.25,
+    "lat": 0.868,
+    "status": 200,
+    "mark": "pma8d1a70191434378"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 15.75,
+    "lat": 0.929,
+    "status": 200,
+    "mark": "pmee31a43d1b9341fe"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 16.25,
+    "lat": 0.83,
+    "status": 200,
+    "mark": "pm3e204baca5b04984"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 16.75,
+    "lat": 0.893,
+    "status": 200,
+    "mark": "pmcb17bc0be5a64074"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 17.25,
+    "lat": 0.894,
+    "status": 200,
+    "mark": "pmf448acf5c1d7475e"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 17.75,
+    "lat": 0.889,
+    "status": 200,
+    "mark": "pm128d8ac2fe08498b"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 18.25,
+    "lat": 0.783,
+    "status": 200,
+    "mark": "pm550278b344c34edd"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 18.75,
+    "lat": 0.848,
+    "status": 200,
+    "mark": "pm150fc54a9699472a"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 19.25,
+    "lat": 1.006,
+    "status": 200,
+    "mark": "pmccb97a3b6409454c"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 19.75,
+    "lat": 0.624,
+    "status": 200,
+    "mark": "pmdc8c9eefd5de4584"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 20.25,
+    "lat": 0.799,
+    "status": 200,
+    "mark": "pme83a9201bf4a4328"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 20.75,
+    "lat": 0.865,
+    "status": 200,
+    "mark": "pm1a24fd97713f4461"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 21.25,
+    "lat": 1.217,
+    "status": 200,
+    "mark": "pm263a8216f0614914"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 21.75,
+    "lat": 1.174,
+    "status": 200,
+    "mark": "pmb7f949eb24b942a1"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 22.25,
+    "lat": 0.78,
+    "status": 200,
+    "mark": "pmb1fe7786602d4cc7"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 22.75,
+    "lat": 0.959,
+    "status": 200,
+    "mark": "pm1df93ed7539543d6"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 23.25,
+    "lat": 0.844,
+    "status": 200,
+    "mark": "pm3f3c066d80bc42ac"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 23.75,
+    "lat": 0.832,
+    "status": 200,
+    "mark": "pm99889eb9abb04d4b"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 24.25,
+    "lat": 0.61,
+    "status": 200,
+    "mark": "pm1c35183645fa40bf"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 24.75,
+    "lat": 1.047,
+    "status": 200,
+    "mark": "pmdc6b2bb9229342fe"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 25.25,
+    "lat": 0.726,
+    "status": 200,
+    "mark": "pm97aadfa2076f4463"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 25.75,
+    "lat": 0.896,
+    "status": 200,
+    "mark": "pm0d0dc507c8154da2"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 26.25,
+    "lat": 0.847,
+    "status": 200,
+    "mark": "pme4660dd7cd2e4e24"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 26.75,
+    "lat": 0.801,
+    "status": 200,
+    "mark": "pm3a80e01e58ce4fd5"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 27.25,
+    "lat": 0.672,
+    "status": 200,
+    "mark": "pmff25b4d97c1a46d0"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 27.75,
+    "lat": 0.759,
+    "status": 200,
+    "mark": "pm7ea12af00c75462f"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 28.25,
+    "lat": 0.872,
+    "status": 200,
+    "mark": "pm8289933d1c7c4fb4"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 28.75,
+    "lat": 0.765,
+    "status": 200,
+    "mark": "pm2117b4ff214e49f5"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 29.25,
+    "lat": 0.931,
+    "status": 200,
+    "mark": "pm0c48b806f3934809"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 29.75,
+    "lat": 0.989,
+    "status": 200,
+    "mark": "pmddaa64067e484228"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 30.25,
+    "lat": 0.854,
+    "status": 200,
+    "mark": "pm0764c85ecd3b493e"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 30.75,
+    "lat": 0.713,
+    "status": 200,
+    "mark": "pm6909108b220642a4"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 31.25,
+    "lat": 0.941,
+    "status": 200,
+    "mark": "pm002d90f41d8f4df7"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 31.75,
+    "lat": 0.739,
+    "status": 200,
+    "mark": "pm5f704be1b43e4526"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 33.25,
+    "lat": 0.841,
+    "status": 200,
+    "mark": "pm53af25992b224fed"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 33.75,
+    "lat": 0.687,
+    "status": 200,
+    "mark": "pm4d3dadf59f564ffa"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 32.75,
+    "lat": 1.855,
+    "status": 200,
+    "mark": "pm19ac0562c3de4c80"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 32.25,
+    "lat": 2.719,
+    "status": 200,
+    "mark": "pm64b073f02d3d4f39"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 34.25,
+    "lat": 1.163,
+    "status": 200,
+    "mark": "pme8ff1b5d7e2c4b14"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 34.75,
+    "lat": 1.044,
+    "status": 200,
+    "mark": "pm64f8959517d84bd5"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 35.25,
+    "lat": 0.734,
+    "status": 200,
+    "mark": "pm8711b9d313cd4f1a"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 35.75,
+    "lat": 0.966,
+    "status": 200,
+    "mark": "pmed2043361d6d41c3"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 36.25,
+    "lat": 0.92,
+    "status": 200,
+    "mark": "pm1c30f86fbc484bc4"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 36.75,
+    "lat": 0.936,
+    "status": 200,
+    "mark": "pm7f55573b3ae74ab2"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 37.25,
+    "lat": 1.128,
+    "status": 200,
+    "mark": "pm16f3d5086e9c4e5c"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 37.75,
+    "lat": 1.044,
+    "status": 200,
+    "mark": "pme73795353d1941f3"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 38.25,
+    "lat": 0.616,
+    "status": 200,
+    "mark": "pm72f7117b76ec42c6"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 39.25,
+    "lat": 0.573,
+    "status": 200,
+    "mark": "pm95f5275577f34bbc"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 38.75,
+    "lat": 1.153,
+    "status": 200,
+    "mark": "pm4428f312d8064883"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 39.75,
+    "lat": 0.709,
+    "status": 200,
+    "mark": "pmb1e8efec2cc94192"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 40.75,
+    "lat": 0.718,
+    "status": 200,
+    "mark": "pm0084bd058f294bdf"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 40.25,
+    "lat": 1.808,
+    "status": 200,
+    "mark": "pm78c80863dc6a436a"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 41.25,
+    "lat": 0.979,
+    "status": 200,
+    "mark": "pmf2297046d2ec4490"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 41.75,
+    "lat": 0.741,
+    "status": 200,
+    "mark": "pmdd5a0324c71c4adc"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 42.25,
+    "lat": 1.087,
+    "status": 200,
+    "mark": "pm5269619aaac0424b"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 42.75,
+    "lat": 0.847,
+    "status": 200,
+    "mark": "pmdbb0af8681d14534"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 43.25,
+    "lat": 0.803,
+    "status": 200,
+    "mark": "pm70ac99a66d354160"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 43.75,
+    "lat": 0.895,
+    "status": 200,
+    "mark": "pm22c4d6ac0f4e4da0"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 44.25,
+    "lat": 1.054,
+    "status": 200,
+    "mark": "pm93f785131976408a"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 44.75,
+    "lat": 1.262,
+    "status": 200,
+    "mark": "pm240dc83e75b24e76"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 45.25,
+    "lat": 0.925,
+    "status": 200,
+    "mark": "pm9e5948e0a9944783"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 45.75,
+    "lat": 0.797,
+    "status": 200,
+    "mark": "pm0a936962ea6e442a"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 46.25,
+    "lat": 0.871,
+    "status": 200,
+    "mark": "pm49a19b75b5444a09"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 46.75,
+    "lat": 0.883,
+    "status": 200,
+    "mark": "pmb8772be133c444f8"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 47.25,
+    "lat": 1.025,
+    "status": 200,
+    "mark": "pm472c14ed47da436f"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 47.75,
+    "lat": 1.044,
+    "status": 200,
+    "mark": "pm237cda635e8c4996"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 48.75,
+    "lat": 0.513,
+    "status": 200,
+    "mark": "pmb971e7fe10f244d9"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 48.25,
+    "lat": 1.079,
+    "status": 200,
+    "mark": "pm1f7f435d5db14b71"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 49.75,
+    "lat": 0.575,
+    "status": 200,
+    "mark": "pm9815c2e260884d6c"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 49.25,
+    "lat": 1.195,
+    "status": 200,
+    "mark": "pmfb9f36640a7f476a"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 50.25,
+    "lat": 0.889,
+    "status": 200,
+    "mark": "pmeecb8af597e34cad"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 50.75,
+    "lat": 0.75,
+    "status": 200,
+    "mark": "pm79fc2da796194452"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 51.25,
+    "lat": 0.703,
+    "status": 200,
+    "mark": "pm72e3ca0923304f34"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 51.75,
+    "lat": 0.817,
+    "status": 200,
+    "mark": "pm8ce0574874234b4d"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 52.25,
+    "lat": 1.089,
+    "status": 200,
+    "mark": "pma40cfc3e095144fe"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 52.75,
+    "lat": 1.017,
+    "status": 200,
+    "mark": "pm7c88c626fe5c48b4"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 53.25,
+    "lat": 0.834,
+    "status": 200,
+    "mark": "pmbd2bed6e0caa4282"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 54.25,
+    "lat": 0.632,
+    "status": 200,
+    "mark": "pmca764268d24a4b58"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 53.75,
+    "lat": 1.235,
+    "status": 200,
+    "mark": "pm6214720903814a0e"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 54.75,
+    "lat": 0.9,
+    "status": 200,
+    "mark": "pm8244f0370a5d41f8"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 55.25,
+    "lat": 0.833,
+    "status": 200,
+    "mark": "pmd9221b1fb6134429"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 56.25,
+    "lat": 0.723,
+    "status": 200,
+    "mark": "pm81e2a06a259542e6"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 56.75,
+    "lat": 0.761,
+    "status": 200,
+    "mark": "pm2b6c41175be642a8"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 57.25,
+    "lat": 0.942,
+    "status": 200,
+    "mark": "pm10cb267288a6409b"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 55.75,
+    "lat": 2.597,
+    "status": 200,
+    "mark": "pmddffde69ac2544f4"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 57.75,
+    "lat": 0.833,
+    "status": 200,
+    "mark": "pm623559c53b99474b"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 58.75,
+    "lat": 0.523,
+    "status": 200,
+    "mark": "pme03402039a6a432d"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 58.25,
+    "lat": 1.062,
+    "status": 200,
+    "mark": "pm65a2e0bd21fe4670"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 59.25,
+    "lat": 0.967,
+    "status": 200,
+    "mark": "pmbb3b16a8dd344762"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 59.75,
+    "lat": 0.901,
+    "status": 200,
+    "mark": "pm3be9743841bc4173"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 60.25,
+    "lat": 0.873,
+    "status": 200,
+    "mark": "pm4e385e377bc24b03"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 60.75,
+    "lat": 0.697,
+    "status": 200,
+    "mark": "pmb4be7b4e0899451a"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 61.25,
+    "lat": 0.702,
+    "status": 200,
+    "mark": "pm0da47b56bb39477c"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 61.75,
+    "lat": 0.653,
+    "status": 200,
+    "mark": "pmbe7393a9a5ca4d57"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 62.25,
+    "lat": 0.961,
+    "status": 200,
+    "mark": "pm3b8211497f224916"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 62.75,
+    "lat": 0.619,
+    "status": 200,
+    "mark": "pm82cf0d960fd04ada"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 63.25,
+    "lat": 0.831,
+    "status": 200,
+    "mark": "pmad94105a6168494b"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 63.75,
+    "lat": 1.021,
+    "status": 200,
+    "mark": "pm6dd4c771096f41ce"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 64.25,
+    "lat": 0.893,
+    "status": 200,
+    "mark": "pmc8c63954a8dd4b0e"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 64.75,
+    "lat": 0.698,
+    "status": 200,
+    "mark": "pm2870bab314244070"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 65.25,
+    "lat": 0.72,
+    "status": 200,
+    "mark": "pmd906652d2f05456d"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 65.75,
+    "lat": 0.899,
+    "status": 200,
+    "mark": "pm27ef0fd246f145f7"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 66.25,
+    "lat": 0.727,
+    "status": 200,
+    "mark": "pmb5544bc17f5b417a"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 66.75,
+    "lat": 0.822,
+    "status": 200,
+    "mark": "pm096e5a556d674c65"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 67.25,
+    "lat": 0.926,
+    "status": 200,
+    "mark": "pm75477360531545b7"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 67.75,
+    "lat": 0.695,
+    "status": 200,
+    "mark": "pmf230594c29fb408d"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 68.25,
+    "lat": 0.818,
+    "status": 200,
+    "mark": "pma9c4c4a95ca6495a"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 68.75,
+    "lat": 0.835,
+    "status": 200,
+    "mark": "pm64c9db25a4ca4262"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 69.75,
+    "lat": 0.794,
+    "status": 200,
+    "mark": "pmf6b4e9be992a4434"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 70.25,
+    "lat": 0.877,
+    "status": 200,
+    "mark": "pmedd58b12ca374208"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 70.75,
+    "lat": 0.724,
+    "status": 200,
+    "mark": "pm3232a16aa3c2483c"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 69.25,
+    "lat": 2.862,
+    "status": 200,
+    "mark": "pmf37f4a0dec054692"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 71.25,
+    "lat": 0.864,
+    "status": 200,
+    "mark": "pm929a8995aa844bb2"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 71.75,
+    "lat": 0.64,
+    "status": 200,
+    "mark": "pm313060d44ecd40a9"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 72.25,
+    "lat": 0.911,
+    "status": 200,
+    "mark": "pme582243dd7224eaa"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 72.75,
+    "lat": 1.13,
+    "status": 200,
+    "mark": "pm0f302ebac9ef4b5c"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 73.25,
+    "lat": 0.98,
+    "status": 200,
+    "mark": "pm6df5f94b60ea4e6c"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 73.75,
+    "lat": 0.767,
+    "status": 200,
+    "mark": "pm5d14a1d71fe445e2"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 74.25,
+    "lat": 1.008,
+    "status": 200,
+    "mark": "pm24cacb75762d4ca2"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 74.75,
+    "lat": 0.772,
+    "status": 200,
+    "mark": "pmd435c2a751444241"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 75.25,
+    "lat": 0.879,
+    "status": 200,
+    "mark": "pmaeddb567a3ae4385"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 75.75,
+    "lat": 0.786,
+    "status": 200,
+    "mark": "pm5931cd54f1b148b0"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 76.25,
+    "lat": 0.856,
+    "status": 200,
+    "mark": "pm2ebd9ead62104445"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 76.75,
+    "lat": 0.915,
+    "status": 200,
+    "mark": "pm221f080ff33245da"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 77.25,
+    "lat": 0.724,
+    "status": 200,
+    "mark": "pmc6af16e81f774090"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 77.75,
+    "lat": 1.028,
+    "status": 200,
+    "mark": "pm441df93914144111"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 78.25,
+    "lat": 0.762,
+    "status": 200,
+    "mark": "pm5f07fa41bb0149bc"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 78.75,
+    "lat": 0.987,
+    "status": 200,
+    "mark": "pm4def767989d34db6"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 79.25,
+    "lat": 0.93,
+    "status": 200,
+    "mark": "pmb764797bfd694355"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 79.75,
+    "lat": 1.274,
+    "status": 200,
+    "mark": "pm174e38ce5e634cf9"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 80.25,
+    "lat": 1.016,
+    "status": 200,
+    "mark": "pm38bd2e0ce04543ea"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 81.25,
+    "lat": 0.706,
+    "status": 200,
+    "mark": "pmb8f791e6d0ef4fde"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 80.75,
+    "lat": 1.214,
+    "status": 200,
+    "mark": "pm2bb78dfd9b3746c6"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 81.75,
+    "lat": 1.142,
+    "status": 200,
+    "mark": "pmd5e98529d06d4f79"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 82.25,
+    "lat": 0.756,
+    "status": 200,
+    "mark": "pm7c875f8b1ce14b6c"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 82.75,
+    "lat": 1.201,
+    "status": 200,
+    "mark": "pmde7d113e8e0d4de7"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 83.25,
+    "lat": 0.996,
+    "status": 200,
+    "mark": "pm4ecbfbdbb33f4cb6"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 83.75,
+    "lat": 0.945,
+    "status": 200,
+    "mark": "pm57abfa7d0a1147cb"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 84.25,
+    "lat": 0.846,
+    "status": 200,
+    "mark": "pm7e26f891d9d848e2"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 84.75,
+    "lat": 0.775,
+    "status": 200,
+    "mark": "pm4644ec5318b44ba7"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 85.25,
+    "lat": 1.019,
+    "status": 200,
+    "mark": "pm2e9b761a24ca49bd"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 85.75,
+    "lat": 1.278,
+    "status": 200,
+    "mark": "pm223a2a522f1a4f94"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 86.25,
+    "lat": 0.805,
+    "status": 200,
+    "mark": "pm9aabfca8e64e4be0"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 86.75,
+    "lat": 0.751,
+    "status": 200,
+    "mark": "pm3a0eebd92a1b4749"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 87.25,
+    "lat": 0.874,
+    "status": 200,
+    "mark": "pm780323fe03504c71"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 87.75,
+    "lat": 0.755,
+    "status": 200,
+    "mark": "pm4c56108a735b4aeb"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 88.25,
+    "lat": 0.648,
+    "status": 200,
+    "mark": "pm2267a71c1bc547b6"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 88.75,
+    "lat": 0.76,
+    "status": 200,
+    "mark": "pm580a46d7ac584e9c"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 89.25,
+    "lat": 0.799,
+    "status": 200,
+    "mark": "pm0f3c7db829d9475e"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 89.75,
+    "lat": 0.986,
+    "status": 200,
+    "mark": "pmbcd4f6b941594d72"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 90.25,
+    "lat": 0.853,
+    "status": 200,
+    "mark": "pmc8396b01de4d4997"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 90.75,
+    "lat": 0.787,
+    "status": 200,
+    "mark": "pmb388b72f3f0042e4"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 91.25,
+    "lat": 0.701,
+    "status": 200,
+    "mark": "pm4182f906696c4306"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 92.25,
+    "lat": 0.753,
+    "status": 200,
+    "mark": "pm6dd89055ab014f50"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 91.75,
+    "lat": 1.476,
+    "status": 200,
+    "mark": "pm66bfdeab47f040a3"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 92.75,
+    "lat": 0.857,
+    "status": 200,
+    "mark": "pm5c12decbcb7c419a"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 93.25,
+    "lat": 0.881,
+    "status": 200,
+    "mark": "pm98bb960d0b364e2d"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 93.75,
+    "lat": 0.905,
+    "status": 200,
+    "mark": "pm80feefc039874bed"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 94.25,
+    "lat": 0.671,
+    "status": 200,
+    "mark": "pmf1cd91ecb81549e7"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 94.75,
+    "lat": 0.861,
+    "status": 200,
+    "mark": "pmbf3571c58da447f8"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 95.25,
+    "lat": 0.679,
+    "status": 200,
+    "mark": "pmf3e20864d5d44226"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 95.75,
+    "lat": 0.711,
+    "status": 200,
+    "mark": "pma70579040de54d82"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 96.25,
+    "lat": 0.763,
+    "status": 200,
+    "mark": "pmceffc75cb16f4673"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 96.75,
+    "lat": 0.866,
+    "status": 200,
+    "mark": "pm71fb4c6a5b6a4064"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 97.25,
+    "lat": 0.736,
+    "status": 200,
+    "mark": "pm53b1aa1d85b448e7"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 97.75,
+    "lat": 0.945,
+    "status": 200,
+    "mark": "pm1cd59f01480e4ab3"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 98.25,
+    "lat": 0.957,
+    "status": 200,
+    "mark": "pm1a72d5131ffc4486"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 98.75,
+    "lat": 0.763,
+    "status": 200,
+    "mark": "pm79644952b0fc4b88"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 99.25,
+    "lat": 0.945,
+    "status": 200,
+    "mark": "pm154891eb938e4b35"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 99.75,
+    "lat": 0.898,
+    "status": 200,
+    "mark": "pmbdb21f0ee8694792"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 100.25,
+    "lat": 0.822,
+    "status": 200,
+    "mark": "pm8ab4996964354cb5"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 101.25,
+    "lat": 0.567,
+    "status": 200,
+    "mark": "pmfcb80aee68fb44cd"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 100.75,
+    "lat": 1.136,
+    "status": 200,
+    "mark": "pm6a0bbb250328438c"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 101.75,
+    "lat": 0.896,
+    "status": 200,
+    "mark": "pmcd902752facc491c"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 102.25,
+    "lat": 0.632,
+    "status": 200,
+    "mark": "pmc6ce3196fd4c4fe1"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 102.75,
+    "lat": 0.633,
+    "status": 200,
+    "mark": "pma60c7b6378da4fad"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 103.25,
+    "lat": 0.707,
+    "status": 200,
+    "mark": "pm444ba606ffd4430e"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 103.75,
+    "lat": 0.929,
+    "status": 200,
+    "mark": "pm0b7ccef8b60446f3"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 104.25,
+    "lat": 0.593,
+    "status": 200,
+    "mark": "pm54a3499538ae4b9a"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 104.75,
+    "lat": 0.722,
+    "status": 200,
+    "mark": "pm618db7ec87a44e8a"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 105.25,
+    "lat": 0.94,
+    "status": 200,
+    "mark": "pmefeaeb4434ec4823"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 105.75,
+    "lat": 1.022,
+    "status": 200,
+    "mark": "pm38a9da69bf2c41af"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 106.25,
+    "lat": 0.986,
+    "status": 200,
+    "mark": "pm1c2861c6a41a46dc"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 106.75,
+    "lat": 0.729,
+    "status": 200,
+    "mark": "pmf33826ff60164e81"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 107.25,
+    "lat": 0.787,
+    "status": 200,
+    "mark": "pm090e2ffccf6d442c"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 108.25,
+    "lat": 0.774,
+    "status": 200,
+    "mark": "pmefb1a6a371d74dd6"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 107.75,
+    "lat": 1.463,
+    "status": 200,
+    "mark": "pm4bc03d11598c4c1f"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 108.75,
+    "lat": 1.18,
+    "status": 200,
+    "mark": "pm6f53c457556f4a6d"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 109.25,
+    "lat": 0.833,
+    "status": 200,
+    "mark": "pmce732ae504de4cb8"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 110.25,
+    "lat": 0.683,
+    "status": 200,
+    "mark": "pm386b7d2bad144bdf"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 110.75,
+    "lat": 1.029,
+    "status": 200,
+    "mark": "pmecbb7fe84c1b48db"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 111.25,
+    "lat": 0.815,
+    "status": 200,
+    "mark": "pm0fd23cee022543ef"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 109.75,
+    "lat": 2.572,
+    "status": 200,
+    "mark": "pm4ad3dfe6debe4b45"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 111.75,
+    "lat": 0.634,
+    "status": 200,
+    "mark": "pmde809c8c5c4f41b2"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 112.25,
+    "lat": 0.77,
+    "status": 200,
+    "mark": "pm4294a3b1f729408d"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 113.25,
+    "lat": 0.843,
+    "status": 200,
+    "mark": "pmb029b15e6e494ec7"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 112.75,
+    "lat": 1.383,
+    "status": 200,
+    "mark": "pm75f1ff3a3a4e4ba2"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 113.75,
+    "lat": 0.837,
+    "status": 200,
+    "mark": "pm21e4d3c938ae4e88"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 114.25,
+    "lat": 1.127,
+    "status": 200,
+    "mark": "pm379e370c98514847"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 114.75,
+    "lat": 0.933,
+    "status": 200,
+    "mark": "pmbe0f8c46553741b5"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 115.25,
+    "lat": 0.723,
+    "status": 200,
+    "mark": "pm7e9891a2ac194362"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 115.75,
+    "lat": 1.048,
+    "status": 200,
+    "mark": "pm9140f361abda4559"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 116.25,
+    "lat": 0.686,
+    "status": 200,
+    "mark": "pm4f59d85cd4104912"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 116.75,
+    "lat": 0.7,
+    "status": 200,
+    "mark": "pmafb5ca6b49bf478f"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 117.75,
+    "lat": 0.651,
+    "status": 200,
+    "mark": "pm7da0e3aefb794ac1"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 117.25,
+    "lat": 1.218,
+    "status": 200,
+    "mark": "pm22ab4837516b4fc5"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 118.25,
+    "lat": 1.241,
+    "status": 200,
+    "mark": "pm88b47a1a10da48ba"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 118.75,
+    "lat": 0.8,
+    "status": 200,
+    "mark": "pmb20dcfdb3af042f0"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 119.25,
+    "lat": 0.76,
+    "status": 200,
+    "mark": "pm65b7100d131345c4"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 119.75,
+    "lat": 0.718,
+    "status": 200,
+    "mark": "pm7f98805603c345a7"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 120.25,
+    "lat": 0.812,
+    "status": 200,
+    "mark": "pm0188ce0ecbeb462c"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 120.75,
+    "lat": 0.692,
+    "status": 200,
+    "mark": "pmff761f41d46b47d1"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25410,
+    "t": 121.25,
+    "lat": 0.723,
+    "status": 200,
+    "mark": "pm825b00a5ebda4bbc"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25410,
+    "t": 121.75,
+    "lat": 1.027,
+    "status": 200,
+    "mark": "pmf60db3b89212421c"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25410,
+    "t": 122.25,
+    "lat": 0.81,
+    "status": 200,
+    "mark": "pmb6b09734f5d84adc"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25410,
+    "t": 122.75,
+    "lat": 1.042,
+    "status": 200,
+    "mark": "pm771d0cdf92044ddb"
+   }
+  ],
+  "head": [
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 3.25,
+    "lat": 1.121,
+    "status": 200,
+    "mark": "pmf48b67fcc1a94aab"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 3.75,
+    "lat": 0.84,
+    "status": 200,
+    "mark": "pmde670eaa1ccb4640"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 4.25,
+    "lat": 0.889,
+    "status": 200,
+    "mark": "pmde918c8271dd41d1"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 4.75,
+    "lat": 0.807,
+    "status": 200,
+    "mark": "pm51f0d572f1e24b5a"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 5.25,
+    "lat": 0.903,
+    "status": 200,
+    "mark": "pme53c4caf7a374c9a"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 5.75,
+    "lat": 0.861,
+    "status": 200,
+    "mark": "pmf48499d403094726"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 6.25,
+    "lat": 0.737,
+    "status": 200,
+    "mark": "pm8f945ad1ccda4532"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 6.75,
+    "lat": 0.894,
+    "status": 200,
+    "mark": "pma5b8c76f5b91437b"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 7.25,
+    "lat": 0.921,
+    "status": 200,
+    "mark": "pm97bd5f5332ac43d3"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 7.75,
+    "lat": 0.749,
+    "status": 200,
+    "mark": "pm5fabb19463d4446f"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 8.25,
+    "lat": 0.995,
+    "status": 200,
+    "mark": "pma11a005620eb450f"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 8.75,
+    "lat": 1.283,
+    "status": 200,
+    "mark": "pma55080cb15784613"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 9.25,
+    "lat": 1.431,
+    "status": 200,
+    "mark": "pmce957ceca64548fd"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 9.75,
+    "lat": 1.023,
+    "status": 200,
+    "mark": "pm8459ee55e9ca4f1d"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 10.25,
+    "lat": 0.841,
+    "status": 200,
+    "mark": "pm71a8646c681d4cca"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 10.75,
+    "lat": 0.851,
+    "status": 200,
+    "mark": "pm3e4e5990ad5641f3"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 11.25,
+    "lat": 1.149,
+    "status": 200,
+    "mark": "pm6643013fc5f04b8a"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 11.75,
+    "lat": 0.676,
+    "status": 200,
+    "mark": "pm19e67aa187f1447b"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 12.25,
+    "lat": 0.783,
+    "status": 200,
+    "mark": "pm065b5fd66c8c4fad"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 12.75,
+    "lat": 0.993,
+    "status": 200,
+    "mark": "pm7262a00b5157484d"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 13.25,
+    "lat": 0.723,
+    "status": 200,
+    "mark": "pmf81aa36bf2dd44fa"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 13.75,
+    "lat": 0.939,
+    "status": 200,
+    "mark": "pm29abad853c7c4caa"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 14.25,
+    "lat": 0.8,
+    "status": 200,
+    "mark": "pma0930d23ea0c423a"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 14.75,
+    "lat": 0.811,
+    "status": 200,
+    "mark": "pm2b91a971d56a4158"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 15.25,
+    "lat": 0.994,
+    "status": 200,
+    "mark": "pm40bd6ce638c44b35"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 15.75,
+    "lat": 0.795,
+    "status": 200,
+    "mark": "pm15bab593dee944be"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 16.25,
+    "lat": 1.096,
+    "status": 200,
+    "mark": "pmef5defa7336a4bd4"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 16.75,
+    "lat": 0.945,
+    "status": 200,
+    "mark": "pm57b03974e2844b06"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 17.25,
+    "lat": 0.869,
+    "status": 200,
+    "mark": "pme6beb92a62284e1a"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 17.75,
+    "lat": 0.767,
+    "status": 200,
+    "mark": "pmadff21c86a6742b0"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 18.25,
+    "lat": 0.719,
+    "status": 200,
+    "mark": "pm1d30f6e7e3bb44b5"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 18.75,
+    "lat": 1.018,
+    "status": 200,
+    "mark": "pm02ef369b0383402a"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 19.25,
+    "lat": 0.809,
+    "status": 200,
+    "mark": "pm2110a3300ff844f9"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 19.75,
+    "lat": 0.729,
+    "status": 200,
+    "mark": "pm3fbc9545e2d74619"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 20.25,
+    "lat": 0.899,
+    "status": 200,
+    "mark": "pm02e188292ee44582"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 20.75,
+    "lat": 0.809,
+    "status": 200,
+    "mark": "pme737c5a3deef4ad2"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 21.25,
+    "lat": 0.966,
+    "status": 200,
+    "mark": "pmf511249d21be4d27"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 21.75,
+    "lat": 0.986,
+    "status": 200,
+    "mark": "pm579eced83f294d10"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 22.25,
+    "lat": 0.658,
+    "status": 200,
+    "mark": "pm2b2902ff63fa48f7"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 22.75,
+    "lat": 1.13,
+    "status": 200,
+    "mark": "pm2b256ef161cc415a"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 23.25,
+    "lat": 0.846,
+    "status": 200,
+    "mark": "pm4642530e18c64a07"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 23.75,
+    "lat": 0.685,
+    "status": 200,
+    "mark": "pme4256332ac184415"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 24.75,
+    "lat": 0.754,
+    "status": 200,
+    "mark": "pm16346a30d9bc47a5"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 25.25,
+    "lat": 0.727,
+    "status": 200,
+    "mark": "pm588c01e8c3b6437f"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 25.75,
+    "lat": 0.632,
+    "status": 200,
+    "mark": "pme3159b17783f4e7a"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 24.25,
+    "lat": 2.565,
+    "status": 200,
+    "mark": "pmace602cca47846d0"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 26.25,
+    "lat": 0.656,
+    "status": 200,
+    "mark": "pm5ee730ffd1254f2f"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 26.75,
+    "lat": 0.801,
+    "status": 200,
+    "mark": "pm18e802136a1646a2"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 27.25,
+    "lat": 0.909,
+    "status": 200,
+    "mark": "pm99ebdc9409974b07"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 27.75,
+    "lat": 1.14,
+    "status": 200,
+    "mark": "pm2c29bfc3af0948e8"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 28.25,
+    "lat": 1.013,
+    "status": 200,
+    "mark": "pm3d4edcecb8d94ddc"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 28.75,
+    "lat": 1.454,
+    "status": 200,
+    "mark": "pmc80ce2810b9146b5"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 29.25,
+    "lat": 1.225,
+    "status": 200,
+    "mark": "pmb2168eb729c04c8e"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 29.75,
+    "lat": 1.094,
+    "status": 200,
+    "mark": "pme1e9dcb4b4bd4f6a"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 30.25,
+    "lat": 0.879,
+    "status": 200,
+    "mark": "pm2a2448464c73427e"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 30.75,
+    "lat": 0.839,
+    "status": 200,
+    "mark": "pme1110252883d4519"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 31.25,
+    "lat": 0.942,
+    "status": 200,
+    "mark": "pm811e44974f914151"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 31.75,
+    "lat": 0.768,
+    "status": 200,
+    "mark": "pm6b2c9dc5994140a8"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 32.25,
+    "lat": 0.838,
+    "status": 200,
+    "mark": "pm03803136dd8e4e8a"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 32.75,
+    "lat": 0.821,
+    "status": 200,
+    "mark": "pm1f645eb055f84d7d"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 33.25,
+    "lat": 0.99,
+    "status": 200,
+    "mark": "pm4e18512a20304d96"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 33.75,
+    "lat": 0.825,
+    "status": 200,
+    "mark": "pmd360c978c0d64bb4"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 34.25,
+    "lat": 0.664,
+    "status": 200,
+    "mark": "pm0ba09fa6f0434c75"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 34.75,
+    "lat": 0.826,
+    "status": 200,
+    "mark": "pm0421858a46aa47dd"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 35.25,
+    "lat": 0.738,
+    "status": 200,
+    "mark": "pma4a01129fc88406d"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 35.75,
+    "lat": 0.585,
+    "status": 200,
+    "mark": "pm7656540d5b3e4b3d"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 36.25,
+    "lat": 0.826,
+    "status": 200,
+    "mark": "pmf3c36fe50ad04e4e"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 36.75,
+    "lat": 0.822,
+    "status": 200,
+    "mark": "pmcca533fbe0194e4a"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 37.25,
+    "lat": 0.782,
+    "status": 200,
+    "mark": "pmc6033c6a61d84803"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 37.75,
+    "lat": 0.704,
+    "status": 200,
+    "mark": "pm4a5fddf5cfc44b5b"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 38.25,
+    "lat": 0.867,
+    "status": 200,
+    "mark": "pma2289ea924e34cea"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 38.75,
+    "lat": 0.859,
+    "status": 200,
+    "mark": "pm9b3f9a68f52f4369"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 39.25,
+    "lat": 1.239,
+    "status": 200,
+    "mark": "pm5f1e924da839459c"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 39.75,
+    "lat": 0.906,
+    "status": 200,
+    "mark": "pm2da9e24010d74ada"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 40.25,
+    "lat": 0.534,
+    "status": 200,
+    "mark": "pm761b0ed1382a4ceb"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 40.75,
+    "lat": 1.111,
+    "status": 200,
+    "mark": "pm63190899b4d045ad"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 41.25,
+    "lat": 0.631,
+    "status": 200,
+    "mark": "pmc8c0e98aadcc4242"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 41.75,
+    "lat": 0.73,
+    "status": 200,
+    "mark": "pmc372639ed4bd46c6"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 42.25,
+    "lat": 0.578,
+    "status": 200,
+    "mark": "pm0d3b191654e04213"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 42.75,
+    "lat": 0.758,
+    "status": 200,
+    "mark": "pm32843c38b0264f17"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 43.25,
+    "lat": 0.672,
+    "status": 200,
+    "mark": "pm1c263dcdcadf41a5"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 44.25,
+    "lat": 0.643,
+    "status": 200,
+    "mark": "pmbdb30610c1624713"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 44.75,
+    "lat": 1.043,
+    "status": 200,
+    "mark": "pm0de3ce20ccff4dcd"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 45.25,
+    "lat": 0.688,
+    "status": 200,
+    "mark": "pmef43decc00c3416c"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 45.75,
+    "lat": 0.715,
+    "status": 200,
+    "mark": "pm1b00607d88e2461e"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 43.75,
+    "lat": 2.728,
+    "status": 200,
+    "mark": "pme35d3f0b41e34e35"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 46.25,
+    "lat": 0.695,
+    "status": 200,
+    "mark": "pm2753412c476a49a5"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 46.75,
+    "lat": 0.724,
+    "status": 200,
+    "mark": "pm5b42755dbf24465b"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 47.25,
+    "lat": 1.4,
+    "status": 200,
+    "mark": "pm0890c6dee5dc420a"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 47.75,
+    "lat": 1.023,
+    "status": 200,
+    "mark": "pm3cafb12d8b184f0f"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 48.25,
+    "lat": 0.619,
+    "status": 200,
+    "mark": "pm6990818f1e294b61"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 48.75,
+    "lat": 0.544,
+    "status": 200,
+    "mark": "pmd14cbf6c6ff345e4"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 49.25,
+    "lat": 0.865,
+    "status": 200,
+    "mark": "pm0c112cf0dec1496d"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 49.75,
+    "lat": 1.079,
+    "status": 200,
+    "mark": "pm1f53f44d932943b8"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 50.25,
+    "lat": 1.072,
+    "status": 200,
+    "mark": "pm8b9abb8bb4f54c23"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 50.75,
+    "lat": 0.946,
+    "status": 200,
+    "mark": "pmf83088c25a2c447e"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 51.25,
+    "lat": 0.938,
+    "status": 200,
+    "mark": "pmfdfb8e2b3a024668"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 51.75,
+    "lat": 0.974,
+    "status": 200,
+    "mark": "pm22277d4881a146e5"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 52.25,
+    "lat": 0.527,
+    "status": 200,
+    "mark": "pm3a02c22ca3c749a2"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 52.75,
+    "lat": 0.727,
+    "status": 200,
+    "mark": "pm3c9a7c6dbb5e4f1b"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 53.25,
+    "lat": 0.855,
+    "status": 200,
+    "mark": "pm12b71887cb344adf"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 53.75,
+    "lat": 0.941,
+    "status": 200,
+    "mark": "pm83a3a23d882b4c47"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 54.25,
+    "lat": 0.676,
+    "status": 200,
+    "mark": "pmd3598ef748614aaa"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 54.75,
+    "lat": 0.66,
+    "status": 200,
+    "mark": "pmc11acaee6e13457c"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 55.25,
+    "lat": 0.881,
+    "status": 200,
+    "mark": "pm172a5e80d74144d8"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 55.75,
+    "lat": 0.791,
+    "status": 200,
+    "mark": "pm4d94824ccf7c4894"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 56.25,
+    "lat": 0.783,
+    "status": 200,
+    "mark": "pm1de16780dec643ad"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 56.75,
+    "lat": 0.721,
+    "status": 200,
+    "mark": "pm8b9784b596ba4f41"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 57.25,
+    "lat": 0.635,
+    "status": 200,
+    "mark": "pm7c0ca8b6ccf546fc"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 57.75,
+    "lat": 0.649,
+    "status": 200,
+    "mark": "pm965b8a80b6724c92"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 58.25,
+    "lat": 0.755,
+    "status": 200,
+    "mark": "pm33ff0881c79c440b"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 58.75,
+    "lat": 0.534,
+    "status": 200,
+    "mark": "pm1f11b03d24794822"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 59.25,
+    "lat": 0.658,
+    "status": 200,
+    "mark": "pmd4ccb9240e6a4d9c"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 60.25,
+    "lat": 0.708,
+    "status": 200,
+    "mark": "pm67dc0fcb38544265"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 59.75,
+    "lat": 1.454,
+    "status": 200,
+    "mark": "pm516af644e0914b1a"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 60.75,
+    "lat": 0.91,
+    "status": 200,
+    "mark": "pm9540936afc874838"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 61.25,
+    "lat": 0.831,
+    "status": 200,
+    "mark": "pm9c2ef15faf8d41e3"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 61.75,
+    "lat": 0.653,
+    "status": 200,
+    "mark": "pm7c34d2daf1b14a91"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 62.75,
+    "lat": 0.755,
+    "status": 200,
+    "mark": "pm24bf24969402412e"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 63.25,
+    "lat": 0.895,
+    "status": 200,
+    "mark": "pm89c7154d50d44676"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 63.75,
+    "lat": 0.645,
+    "status": 200,
+    "mark": "pmb7b15c2e99844777"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 64.25,
+    "lat": 0.775,
+    "status": 200,
+    "mark": "pm241019f43e9643a3"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 62.25,
+    "lat": 3.045,
+    "status": 200,
+    "mark": "pm5a3b209116994d21"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 64.75,
+    "lat": 0.707,
+    "status": 200,
+    "mark": "pmbfe3d73455c347a8"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 65.75,
+    "lat": 0.957,
+    "status": 200,
+    "mark": "pm3cb3b72ed66743a9"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 66.25,
+    "lat": 0.986,
+    "status": 200,
+    "mark": "pme252d3d3514e4d31"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 66.75,
+    "lat": 0.914,
+    "status": 200,
+    "mark": "pmcde38830b9e3401d"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 67.25,
+    "lat": 0.857,
+    "status": 200,
+    "mark": "pm0c03e29fdcc14976"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 65.25,
+    "lat": 2.896,
+    "status": 200,
+    "mark": "pm29426b654dcf4cfc"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 67.75,
+    "lat": 0.695,
+    "status": 200,
+    "mark": "pm52d8e417ce034ea7"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 68.25,
+    "lat": 0.715,
+    "status": 200,
+    "mark": "pmd1cf7c270b6846bb"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 68.75,
+    "lat": 0.613,
+    "status": 200,
+    "mark": "pmd0af55ead37648a1"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 69.25,
+    "lat": 1.116,
+    "status": 200,
+    "mark": "pm30a6c7ee4c8843f5"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 69.75,
+    "lat": 0.789,
+    "status": 200,
+    "mark": "pm5ed8c98ebe694431"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 70.25,
+    "lat": 0.688,
+    "status": 200,
+    "mark": "pm6c62c7ee7c944fcb"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 70.75,
+    "lat": 0.644,
+    "status": 200,
+    "mark": "pmb9cb90f9a25a4feb"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 71.25,
+    "lat": 0.862,
+    "status": 200,
+    "mark": "pm213678c1bad04131"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 72.25,
+    "lat": 0.743,
+    "status": 200,
+    "mark": "pmc5d6009fef88437a"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 71.75,
+    "lat": 1.48,
+    "status": 200,
+    "mark": "pm322c358dfafa4e0c"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 72.75,
+    "lat": 1.099,
+    "status": 200,
+    "mark": "pm35549824e7304c07"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 73.25,
+    "lat": 0.679,
+    "status": 200,
+    "mark": "pmbf38940261f042c8"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 73.75,
+    "lat": 0.982,
+    "status": 200,
+    "mark": "pm1920e9a611ea49f1"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 74.25,
+    "lat": 1.006,
+    "status": 200,
+    "mark": "pmd84363e7c6664634"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 74.75,
+    "lat": 0.837,
+    "status": 200,
+    "mark": "pmf8c8471d58284577"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 75.25,
+    "lat": 0.754,
+    "status": 200,
+    "mark": "pm25b6c382582244ac"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 75.75,
+    "lat": 0.844,
+    "status": 200,
+    "mark": "pm9ad5ca041ba64073"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 76.25,
+    "lat": 0.58,
+    "status": 200,
+    "mark": "pma18daa2596394eb5"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 76.75,
+    "lat": 0.722,
+    "status": 200,
+    "mark": "pm333acc2352ce4684"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 77.25,
+    "lat": 0.976,
+    "status": 200,
+    "mark": "pm0b43c0b221b54ff7"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 77.75,
+    "lat": 0.828,
+    "status": 200,
+    "mark": "pm984b87f9405f4914"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 78.25,
+    "lat": 0.935,
+    "status": 200,
+    "mark": "pm0d2cdb07446b49fd"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 78.75,
+    "lat": 0.911,
+    "status": 200,
+    "mark": "pmd50e27950d714b31"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 79.25,
+    "lat": 1.177,
+    "status": 200,
+    "mark": "pmdd199952eb934f84"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 79.75,
+    "lat": 0.751,
+    "status": 200,
+    "mark": "pm448a1751f88b42e8"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 80.25,
+    "lat": 0.774,
+    "status": 200,
+    "mark": "pme842608b9173487d"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 80.75,
+    "lat": 0.882,
+    "status": 200,
+    "mark": "pm2d316aa0048b46bf"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 81.25,
+    "lat": 0.63,
+    "status": 200,
+    "mark": "pmd39f6dba21d049ee"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 81.75,
+    "lat": 0.98,
+    "status": 200,
+    "mark": "pm41ac939139984fdc"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 82.25,
+    "lat": 0.909,
+    "status": 200,
+    "mark": "pm93a87af8aeaf41b5"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 83.25,
+    "lat": 1.041,
+    "status": 200,
+    "mark": "pm962e33698b844151"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 83.75,
+    "lat": 0.843,
+    "status": 200,
+    "mark": "pme04504ce19ce401f"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 84.25,
+    "lat": 1.083,
+    "status": 200,
+    "mark": "pmfcef8ff19b5f4407"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 84.75,
+    "lat": 0.755,
+    "status": 200,
+    "mark": "pmd63ad5abf3814803"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 82.75,
+    "lat": 3.08,
+    "status": 200,
+    "mark": "pm2f404058d6e84723"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 85.25,
+    "lat": 1.018,
+    "status": 200,
+    "mark": "pm2a5aca19f8124d32"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 85.75,
+    "lat": 0.912,
+    "status": 200,
+    "mark": "pm9ae39ea438a245c8"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 86.25,
+    "lat": 0.774,
+    "status": 200,
+    "mark": "pm546fa60ba03946db"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 86.75,
+    "lat": 0.886,
+    "status": 200,
+    "mark": "pm3569c4d2eab74f3f"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 87.25,
+    "lat": 1.116,
+    "status": 200,
+    "mark": "pmbc5f84c812e944c2"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 87.75,
+    "lat": 0.759,
+    "status": 200,
+    "mark": "pmda04a014984348cb"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 88.25,
+    "lat": 1.014,
+    "status": 200,
+    "mark": "pm1747259a9660422e"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 88.75,
+    "lat": 1.041,
+    "status": 200,
+    "mark": "pmb7df796e08f14626"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 89.25,
+    "lat": 0.774,
+    "status": 200,
+    "mark": "pm10ef7ac36ee842f9"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 89.75,
+    "lat": 0.752,
+    "status": 200,
+    "mark": "pm967fc706f7934726"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 90.25,
+    "lat": 0.734,
+    "status": 200,
+    "mark": "pm1c9abe42c18d4fc0"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 90.75,
+    "lat": 0.989,
+    "status": 200,
+    "mark": "pm77ef5f200910493e"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 91.25,
+    "lat": 0.684,
+    "status": 200,
+    "mark": "pm84bda773595d4906"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 91.75,
+    "lat": 0.814,
+    "status": 200,
+    "mark": "pm50bc8a7480c14ddb"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 92.25,
+    "lat": 0.888,
+    "status": 200,
+    "mark": "pmc19e3c22492841f6"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 92.75,
+    "lat": 0.726,
+    "status": 200,
+    "mark": "pmc70854d9c88c4ee7"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 93.25,
+    "lat": 1.046,
+    "status": 200,
+    "mark": "pmd319a00a5d704259"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 93.75,
+    "lat": 0.81,
+    "status": 200,
+    "mark": "pm76b4f6bd417e4422"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 94.25,
+    "lat": 1.01,
+    "status": 200,
+    "mark": "pm2676355f1e90427e"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 94.75,
+    "lat": 0.777,
+    "status": 200,
+    "mark": "pm3f15880a95db4bb2"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 95.25,
+    "lat": 0.734,
+    "status": 200,
+    "mark": "pmcb71c7efde184226"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 95.75,
+    "lat": 0.882,
+    "status": 200,
+    "mark": "pmac8f0011c12b46ed"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 96.25,
+    "lat": 0.598,
+    "status": 200,
+    "mark": "pme7d4049fe9d44f81"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 96.75,
+    "lat": 0.928,
+    "status": 200,
+    "mark": "pm4a257433e453404f"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 97.25,
+    "lat": 1.076,
+    "status": 200,
+    "mark": "pm5389023aaa844a27"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 97.75,
+    "lat": 0.845,
+    "status": 200,
+    "mark": "pmb7bff96071d648b9"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 98.25,
+    "lat": 0.868,
+    "status": 200,
+    "mark": "pm40576b1aee134515"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 98.75,
+    "lat": 0.885,
+    "status": 200,
+    "mark": "pma2de05fb0f9a41d8"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 99.25,
+    "lat": 0.655,
+    "status": 200,
+    "mark": "pm77d7ad3200954642"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 99.75,
+    "lat": 0.674,
+    "status": 200,
+    "mark": "pm8f369c9215004b21"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 100.25,
+    "lat": 0.706,
+    "status": 200,
+    "mark": "pm0c7bf0c2b4e540c9"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 100.75,
+    "lat": 0.505,
+    "status": 200,
+    "mark": "pm5bf1ad1cdb0e4fad"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 101.25,
+    "lat": 0.837,
+    "status": 200,
+    "mark": "pma2acae46d9704d82"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 102.25,
+    "lat": 0.649,
+    "status": 200,
+    "mark": "pm07d0f11a300045fb"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 101.75,
+    "lat": 1.406,
+    "status": 200,
+    "mark": "pmef6de84c7d1a4b02"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 102.75,
+    "lat": 0.891,
+    "status": 200,
+    "mark": "pm7a55a10338804510"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 103.25,
+    "lat": 1.199,
+    "status": 200,
+    "mark": "pm9bd7f58845374830"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 103.75,
+    "lat": 0.867,
+    "status": 200,
+    "mark": "pm77605554c27f4d18"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 104.25,
+    "lat": 0.59,
+    "status": 200,
+    "mark": "pm75c2e48b651b42ef"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 104.75,
+    "lat": 1.115,
+    "status": 200,
+    "mark": "pmd7358c0d962b4588"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 105.25,
+    "lat": 0.843,
+    "status": 200,
+    "mark": "pma4a327cce1b54e2e"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 105.75,
+    "lat": 0.841,
+    "status": 200,
+    "mark": "pm6c86acef00af466f"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 106.25,
+    "lat": 0.817,
+    "status": 200,
+    "mark": "pm413c085808a14b97"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 107.25,
+    "lat": 0.659,
+    "status": 200,
+    "mark": "pm4fbb40c0f63a4433"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 106.75,
+    "lat": 1.221,
+    "status": 200,
+    "mark": "pm57d8356213ce46ea"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 107.75,
+    "lat": 0.818,
+    "status": 200,
+    "mark": "pmb419d4c5594c4a7c"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 108.25,
+    "lat": 0.8,
+    "status": 200,
+    "mark": "pm490a9a9b45df4276"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 108.75,
+    "lat": 1.215,
+    "status": 200,
+    "mark": "pm900ec4be97c0460f"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 109.25,
+    "lat": 0.732,
+    "status": 200,
+    "mark": "pmf4e6426fbc484084"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 109.75,
+    "lat": 0.662,
+    "status": 200,
+    "mark": "pmc28021197ccc40d3"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 110.25,
+    "lat": 0.581,
+    "status": 200,
+    "mark": "pm7ce880aff3bc42be"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 110.75,
+    "lat": 0.989,
+    "status": 200,
+    "mark": "pm52230d63b8354056"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 111.25,
+    "lat": 1.112,
+    "status": 200,
+    "mark": "pmb61c434da0aa4269"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 111.75,
+    "lat": 1.04,
+    "status": 200,
+    "mark": "pmee7202059e264434"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 112.25,
+    "lat": 0.77,
+    "status": 200,
+    "mark": "pm92925482ebbe49bc"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 112.75,
+    "lat": 0.782,
+    "status": 200,
+    "mark": "pma3978ddd86444815"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 113.25,
+    "lat": 0.679,
+    "status": 200,
+    "mark": "pm891e12496fec4d69"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 113.75,
+    "lat": 0.558,
+    "status": 200,
+    "mark": "pm33fbb4d1bbb240a0"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 114.25,
+    "lat": 0.752,
+    "status": 200,
+    "mark": "pmc56e332909b34eab"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 114.75,
+    "lat": 0.923,
+    "status": 200,
+    "mark": "pme5260ffde461433c"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 115.25,
+    "lat": 1.021,
+    "status": 200,
+    "mark": "pmd520516031eb4109"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 115.75,
+    "lat": 1.032,
+    "status": 200,
+    "mark": "pmae45ab1cb86f4640"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 116.25,
+    "lat": 0.664,
+    "status": 200,
+    "mark": "pm45188bcc3a7c4630"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 116.75,
+    "lat": 0.782,
+    "status": 200,
+    "mark": "pme7a2e3805978437a"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 117.25,
+    "lat": 0.719,
+    "status": 200,
+    "mark": "pm9fc2134efd64421c"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 117.75,
+    "lat": 0.669,
+    "status": 200,
+    "mark": "pm5625cd9aeaa94687"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 118.25,
+    "lat": 0.86,
+    "status": 200,
+    "mark": "pm8842cae6e7244008"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 118.75,
+    "lat": 1.074,
+    "status": 200,
+    "mark": "pm4e2a7ad5ef414cd5"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 119.25,
+    "lat": 1.017,
+    "status": 200,
+    "mark": "pmb171b9874fcb419e"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 120.25,
+    "lat": 0.769,
+    "status": 200,
+    "mark": "pm820b321af3c94bcc"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 120.75,
+    "lat": 0.973,
+    "status": 200,
+    "mark": "pmd8045f0a4b724bb8"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 119.75,
+    "lat": 2.722,
+    "status": 200,
+    "mark": "pmdd21048547c74d93"
+   },
+   {
+    "kind": "adaptive-nolog",
+    "port": 25411,
+    "t": 122.25,
+    "lat": 0.619,
+    "status": 200,
+    "mark": "pm89e1b18c295f4986"
+   },
+   {
+    "kind": "chat-plain",
+    "port": 25411,
+    "t": 122.75,
+    "lat": 0.594,
+    "status": 200,
+    "mark": "pmf58ecc4e2a7d4d0c"
+   },
+   {
+    "kind": "chat-nolog",
+    "port": 25411,
+    "t": 121.25,
+    "lat": 2.765,
+    "status": 200,
+    "mark": "pmacaf55234e35473a"
+   },
+   {
+    "kind": "shadow-nolog-dis",
+    "port": 25411,
+    "t": 121.75,
+    "lat": 2.819,
+    "status": 200,
+    "mark": "pm2e95185d680e4dcc"
+   }
+  ]
+ }
+}

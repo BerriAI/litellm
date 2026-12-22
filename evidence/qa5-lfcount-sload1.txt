@@ -1,0 +1,8 @@
+base/sload1-adaptive-nolog 0
+base/sload1-chat-nolog 0
+base/sload1-chat-plain 60
+base/sload1-shadow-nolog-dis 0
+head/sload1-adaptive-nolog 60
+head/sload1-chat-nolog 60
+head/sload1-chat-plain 60
+head/sload1-shadow-nolog-dis 0

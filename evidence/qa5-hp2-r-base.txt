@@ -1,0 +1,25 @@
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"hidden-params$HP_TAG-$NAME\"}" | jq -r .key)
+
+$ curl -sN -D $HDR localhost:$PORT/v1/chat/completions -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -d "{\"model\": \"gpt-mini\", \"stream\": true, \"messages\": [{\"role\": \"user\", \"content\": \"Write one short sentence about a lighthouse at night. ref $MARK\"}]}" | sed -n "s/^data: //p" | grep -v "^\[DONE\]" | jq -rj ".choices[0].delta.content // empty"; echo
+The lighthouse cast a steady beam over the dark waves.
+
+plain-stream: HTTP 200, x-litellm-call-id faa1e798-d90e-4ca9-bb46-1579f77095bc, prompt marker pm16440387825c6ec6
+
+$ curl -sN -D $HDR localhost:$PORT/v1/chat/completions -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -d "{\"model\": \"gpt-mini\", \"stream\": true, \"messages\": [{\"role\": \"user\", \"content\": \"Write one short sentence about a lighthouse at night. ref $MARK\"}], \"no-log\": true}" | sed -n "s/^data: //p" | grep -v "^\[DONE\]" | jq -rj ".choices[0].delta.content // empty"; echo
+A lighthouse glows steadily through the night, guiding ships safely across the dark sea.
+
+no-log-stream: HTTP 200, x-litellm-call-id cdd7a3ea-399f-46e4-b8ce-e223779af50b, prompt marker pm4cd4c4353e4902d5
+
+## plain-stream
+$ jq -c --arg id $CALL_ID "select(.call_id == \$id) | {event, hidden_params_from, hidden_params: (.hidden_params // {} | with_entries(select(.value != \"redacted-by-litellm\"))), redacted_fields: [(.hidden_params // {}) | to_entries[] | select(.value == \"redacted-by-litellm\") | .key], prompt_marker_in_hidden_params: (.hidden_params_prompt_marks | length > 0), prompt_marker_in_event: (.prompt_marks | length > 0)}" $CB_EVENTS
+{"event":"success","hidden_params_from":"metadata","hidden_params":{"additional_headers":"<dict>","api_base":"https://api.openai.com/v1","created_at":"<float>","custom_llm_provider":"openai","model_id":"f0eaae7bdb6d3cbb070d4c5ea20d3c0c2b5df5f68dc6fcb0eee72bc7f3e55336","provider_response_model":"gpt-5.4-mini-2026-03-17","received_model_id":"<str>","response_cost":0.0000825,"upstream_usage_cost":"<NoneType>"},"redacted_fields":[],"prompt_marker_in_hidden_params":false,"prompt_marker_in_event":true}
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:25405/api/public/observations?limit=100" | jq -c --arg id $CALL_ID "[.data[] | select(.metadata.litellm_call_id == \$id) | {name, hidden_params: (.metadata.hidden_params // {} | {custom_llm_provider, provider_response_model, litellm_call_id, _response_ms, callback_duration_ms})}]"
+[{"name":"litellm:hidden-params2-r-base","hidden_params":{"custom_llm_provider":null,"provider_response_model":null,"litellm_call_id":null,"_response_ms":null,"callback_duration_ms":null}}]
+
+## no-log-stream
+$ jq -c --arg id $CALL_ID "select(.call_id == \$id) | {event, hidden_params_from, hidden_params: (.hidden_params // {} | with_entries(select(.value != \"redacted-by-litellm\"))), redacted_fields: [(.hidden_params // {}) | to_entries[] | select(.value == \"redacted-by-litellm\") | .key], prompt_marker_in_hidden_params: (.hidden_params_prompt_marks | length > 0), prompt_marker_in_event: (.prompt_marks | length > 0)}" $CB_EVENTS
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:25405/api/public/observations?limit=100" | jq -c --arg id $CALL_ID "[.data[] | select(.metadata.litellm_call_id == \$id) | {name, hidden_params: (.metadata.hidden_params // {} | {custom_llm_provider, provider_response_model, litellm_call_id, _response_ms, callback_duration_ms})}]"
+[]
+

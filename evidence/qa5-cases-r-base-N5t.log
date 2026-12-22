@@ -1,0 +1,4 @@
+r-base chat-nolog-timeout-long: status=200 call_id=None answer='' err=None extra={}
+r-base chat-plain-timeout-long: status=200 call_id=None answer='' err=None extra={}
+{"case": "chat-nolog-timeout-long", "status": 200, "extra": {}, "prom_requests": null, "prom_spend": null, "jaeger": [false, [], [], false, false], "langfuse": [0, false, false], "spend": [0, [], [], [], [], [], [], false, false, []], "key_spend": 0.001002, "cb": [[], [], [], false, false, []]}
+{"case": "chat-plain-timeout-long", "status": 200, "extra": {}, "prom_requests": 1.0, "prom_spend": 0.000906, "jaeger": [false, [], [], false, false], "langfuse": [0, false, false], "spend": [0, [], [], [], [], [], [], false, false, []], "key_spend": 0.000906, "cb": [["failure", "success"], [0, 476], [0.0, 0.000906], false, false, []]}

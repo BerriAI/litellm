@@ -1,0 +1,2383 @@
+[
+ {
+  "case": "chat-nolog",
+  "label": "chat, no-log",
+  "alias": "R5-chat-nolog",
+  "mark": "pmef3f3c2bf39a402e",
+  "status": 200,
+  "call_id": "b23d488f-d013-4813-9ff7-d0b59938ec70",
+  "answer": "A lighthouse at night casts a steady beam across the dark sea.",
+  "err": null,
+  "secs": 1.07,
+  "extra": {},
+  "answer_needle": "A lighthouse at night casts a ",
+  "prometheus": {
+   "litellm_requests_metric_total": 1.0,
+   "litellm_spend_metric_total": 9.45e-05,
+   "litellm_total_tokens_metric_total": 46.0,
+   "litellm_input_tokens_metric_total": 30.0,
+   "litellm_output_tokens_metric_total": 16.0,
+   "litellm_deployment_success_responses_total": 1.0,
+   "litellm_deployment_total_requests_total": 1.0,
+   "litellm_proxy_total_requests_metric_total": 1.0
+  },
+  "jaeger": {
+   "trace": true,
+   "span_names": [
+    "POST /v1/chat/completions",
+    "auth /v1/chat/completions",
+    "chat gpt-mini",
+    "postgres.select LiteLLM_Config",
+    "postgres.select LiteLLM_ModelAccessGroupBudgetTable",
+    "postgres.select LiteLLM_VerificationToken",
+    "redis.pipeline router_cooldowns",
+    "route gpt-mini"
+   ],
+   "input_tokens": [
+    30
+   ],
+   "prompt_in_trace": false,
+   "router_needles_in_trace": [],
+   "routing_attrs": {},
+   "answer_in_trace": false,
+   "needles_in_trace": []
+  },
+  "langfuse": {
+   "observations": 1,
+   "usage": [
+    {
+     "input": 30,
+     "output": 16,
+     "total": 46,
+     "cache_creation_input_tokens": 0,
+     "cache_read_input_tokens": 0
+    }
+   ],
+   "cost": [
+    9.45e-05
+   ],
+   "input": [
+    "{'messages': [{'role': 'user', 'content': 'redacted-by-litellm'}]}"
+   ],
+   "output": [
+    "{'content': 'redacted-by-litellm', 'role': 'assistant', 'tool_calls': None, 'fun"
+   ],
+   "prompt_in_langfuse": false,
+   "router_needles_in_langfuse": [],
+   "answer_in_langfuse": false,
+   "needles_in_langfuse": []
+  },
+  "spend_logs": {
+   "rows": 1,
+   "spend": [
+    9.45e-05
+   ],
+   "total_tokens": [
+    46
+   ],
+   "prompt_tokens": [
+    30
+   ],
+   "completion_tokens": [
+    16
+   ],
+   "routing_decision_keys": [
+    []
+   ],
+   "router_needles_in_row": [],
+   "status": [
+    "success"
+   ],
+   "stored_no_log": [
+    null
+   ],
+   "messages": [
+    "{}"
+   ],
+   "response": [
+    "{}"
+   ],
+   "request": [
+    "{}"
+   ],
+   "guardrail_information": [
+    []
+   ],
+   "error_message": [
+    "None"
+   ],
+   "prompt_in_row": false,
+   "answer_in_row": false,
+   "needles_in_row": [],
+   "guard_word_in_row": false
+  },
+  "key_spend": 9.45e-05,
+  "callback": {
+   "events": [
+    "success"
+   ],
+   "prompt_tokens": [
+    30
+   ],
+   "response_cost": [
+    9.45e-05
+   ],
+   "slo_messages": [
+    "[{'role': 'user', 'content': 'redacted-by-litellm'}]"
+   ],
+   "slo_response": [
+    "{'id': 'chatcmpl-Exw92UaexZXLhv5NaiNCrolndlzud', 'created': "
+   ],
+   "stored_body_no_log": [
+    true
+   ],
+   "prompt_in_callback": false,
+   "router_needles_in_callback": [],
+   "routing_decision": [
+    null
+   ],
+   "answer_in_callback": false,
+   "needles_in_callback": []
+  }
+ },
+ {
+  "case": "chat-stream-nolog",
+  "label": "chat stream (async client), no-log",
+  "alias": "R5-chat-stream-nolog",
+  "mark": "pm7bfcfc4518c1420f",
+  "status": 200,
+  "call_id": "a592294f-f6a4-43db-9e08-6bae47e5e7da",
+  "answer": "The lighthouse beams steadily through the night, guiding ships safely home.",
+  "err": null,
+  "secs": 0.82,
+  "extra": {},
+  "answer_needle": "The lighthouse beams steadily ",
+  "prometheus": {
+   "litellm_requests_metric_total": 1.0,
+   "litellm_spend_metric_total": 9.300000000000001e-05,
+   "litellm_total_tokens_metric_total": 44.0,
+   "litellm_input_tokens_metric_total": 28.0,
+   "litellm_output_tokens_metric_total": 16.0,
+   "litellm_deployment_success_responses_total": 1.0,
+   "litellm_deployment_total_requests_total": 1.0,
+   "litellm_proxy_total_requests_metric_total": 1.0,
+   "litellm_cache_misses_metric_total": 1.0
+  },
+  "jaeger": {
+   "trace": true,
+   "span_names": [
+    "POST /v1/chat/completions",
+    "auth /v1/chat/completions",
+    "chat gpt-mini",
+    "postgres.select LiteLLM_VerificationToken",
+    "redis.pipeline router_cooldowns",
+    "route gpt-mini"
+   ],
+   "input_tokens": [
+    28
+   ],
+   "prompt_in_trace": false,
+   "router_needles_in_trace": [],
+   "routing_attrs": {},
+   "answer_in_trace": false,
+   "needles_in_trace": []
+  },
+  "langfuse": {
+   "observations": 1,
+   "usage": [
+    {
+     "input": 28,
+     "output": 16,
+     "total": 44,
+     "cache_creation_input_tokens": 0,
+     "cache_read_input_tokens": 0
+    }
+   ],
+   "cost": [
+    9.3e-05
+   ],
+   "input": [
+    "{'messages': [{'role': 'user', 'content': 'redacted-by-litellm'}]}"
+   ],
+   "output": [
+    "{'content': 'redacted-by-litellm', 'role': 'assistant', 'tool_calls': None, 'fun"
+   ],
+   "prompt_in_langfuse": false,
+   "router_needles_in_langfuse": [],
+   "answer_in_langfuse": false,
+   "needles_in_langfuse": []
+  },
+  "spend_logs": {
+   "rows": 1,
+   "spend": [
+    9.300000000000001e-05
+   ],
+   "total_tokens": [
+    44
+   ],
+   "prompt_tokens": [
+    28
+   ],
+   "completion_tokens": [
+    16
+   ],
+   "routing_decision_keys": [
+    []
+   ],
+   "router_needles_in_row": [],
+   "status": [
+    "success"
+   ],
+   "stored_no_log": [
+    null
+   ],
+   "messages": [
+    "{}"
+   ],
+   "response": [
+    "{}"
+   ],
+   "request": [
+    "{}"
+   ],
+   "guardrail_information": [
+    []
+   ],
+   "error_message": [
+    "None"
+   ],
+   "prompt_in_row": false,
+   "answer_in_row": false,
+   "needles_in_row": [],
+   "guard_word_in_row": false
+  },
+  "key_spend": 9.300000000000001e-05,
+  "callback": {
+   "events": [
+    "success"
+   ],
+   "prompt_tokens": [
+    28
+   ],
+   "response_cost": [
+    9.300000000000001e-05
+   ],
+   "slo_messages": [
+    "[{'role': 'user', 'content': 'redacted-by-litellm'}]"
+   ],
+   "slo_response": [
+    "{'id': 'chatcmpl-Exw93ATYoj0H8QEVvFDyOJOuO0c4u', 'created': "
+   ],
+   "stored_body_no_log": [
+    true
+   ],
+   "prompt_in_callback": false,
+   "router_needles_in_callback": [],
+   "routing_decision": [
+    null
+   ],
+   "answer_in_callback": false,
+   "needles_in_callback": []
+  }
+ },
+ {
+  "case": "chat-nolog-disable-lf",
+  "label": "chat, no-log + x-litellm-disable-callbacks: langfuse",
+  "alias": "R5-chat-nolog-disable-lf",
+  "mark": "pm3b636fb2a07e4d7d",
+  "status": 200,
+  "call_id": "5996ceb2-f567-4e0f-a988-3fb38ff0105c",
+  "answer": "The lighthouse beams through the dark night, guiding ships safely to shore.",
+  "err": null,
+  "secs": 2.65,
+  "extra": {},
+  "answer_needle": "The lighthouse beams through t",
+  "prometheus": {
+   "litellm_requests_metric_total": 1.0,
+   "litellm_spend_metric_total": 9.900000000000001e-05,
+   "litellm_total_tokens_metric_total": 47.0,
+   "litellm_input_tokens_metric_total": 30.0,
+   "litellm_output_tokens_metric_total": 17.0,
+   "litellm_deployment_success_responses_total": 1.0,
+   "litellm_deployment_total_requests_total": 1.0,
+   "litellm_proxy_total_requests_metric_total": 1.0
+  },
+  "jaeger": {
+   "trace": true,
+   "span_names": [
+    "POST /v1/chat/completions",
+    "auth /v1/chat/completions",
+    "chat gpt-mini",
+    "postgres.select LiteLLM_VerificationToken",
+    "route gpt-mini"
+   ],
+   "input_tokens": [
+    30
+   ],
+   "prompt_in_trace": false,
+   "router_needles_in_trace": [],
+   "routing_attrs": {},
+   "answer_in_trace": false,
+   "needles_in_trace": []
+  },
+  "langfuse": {
+   "observations": 0,
+   "usage": [],
+   "cost": [],
+   "input": [],
+   "output": [],
+   "prompt_in_langfuse": false,
+   "router_needles_in_langfuse": [],
+   "answer_in_langfuse": false,
+   "needles_in_langfuse": []
+  },
+  "spend_logs": {
+   "rows": 1,
+   "spend": [
+    9.900000000000001e-05
+   ],
+   "total_tokens": [
+    47
+   ],
+   "prompt_tokens": [
+    30
+   ],
+   "completion_tokens": [
+    17
+   ],
+   "routing_decision_keys": [
+    []
+   ],
+   "router_needles_in_row": [],
+   "status": [
+    "success"
+   ],
+   "stored_no_log": [
+    null
+   ],
+   "messages": [
+    "{}"
+   ],
+   "response": [
+    "{}"
+   ],
+   "request": [
+    "{}"
+   ],
+   "guardrail_information": [
+    []
+   ],
+   "error_message": [
+    "None"
+   ],
+   "prompt_in_row": false,
+   "answer_in_row": false,
+   "needles_in_row": [],
+   "guard_word_in_row": false
+  },
+  "key_spend": 9.900000000000001e-05,
+  "callback": {
+   "events": [
+    "success"
+   ],
+   "prompt_tokens": [
+    30
+   ],
+   "response_cost": [
+    9.900000000000001e-05
+   ],
+   "slo_messages": [
+    "[{'role': 'user', 'content': 'redacted-by-litellm'}]"
+   ],
+   "slo_response": [
+    "{'id': 'chatcmpl-Exw94lCvah0g9Q3sjMfG9JqlG0jk0', 'created': "
+   ],
+   "stored_body_no_log": [
+    true
+   ],
+   "prompt_in_callback": false,
+   "router_needles_in_callback": [],
+   "routing_decision": [
+    null
+   ],
+   "answer_in_callback": false,
+   "needles_in_callback": []
+  }
+ },
+ {
+  "case": "chat-plain",
+  "label": "chat, plain",
+  "alias": "R5-chat-plain",
+  "mark": "pme6e994e71c004b0b",
+  "status": 200,
+  "call_id": "3b620f09-c686-48a9-ada5-21d3f343c87c",
+  "answer": "A lighthouse beams across the dark sea, guiding ships safely through the night.",
+  "err": null,
+  "secs": 1.07,
+  "extra": {},
+  "answer_needle": "guiding ships safely through t",
+  "prometheus": {
+   "litellm_requests_metric_total": 1.0,
+   "litellm_spend_metric_total": 0.00010275,
+   "litellm_total_tokens_metric_total": 47.0,
+   "litellm_input_tokens_metric_total": 29.0,
+   "litellm_output_tokens_metric_total": 18.0,
+   "litellm_deployment_success_responses_total": 1.0,
+   "litellm_deployment_total_requests_total": 1.0,
+   "litellm_proxy_total_requests_metric_total": 1.0
+  },
+  "jaeger": {
+   "trace": true,
+   "span_names": [
+    "POST /v1/chat/completions",
+    "auth /v1/chat/completions",
+    "chat gpt-mini",
+    "postgres.select LiteLLM_VerificationToken",
+    "redis.pipeline router_cooldowns",
+    "route gpt-mini"
+   ],
+   "input_tokens": [
+    29
+   ],
+   "prompt_in_trace": false,
+   "router_needles_in_trace": [],
+   "routing_attrs": {},
+   "answer_in_trace": false,
+   "needles_in_trace": []
+  },
+  "langfuse": {
+   "observations": 1,
+   "usage": [
+    {
+     "input": 29,
+     "output": 18,
+     "total": 47,
+     "cache_creation_input_tokens": 0,
+     "cache_read_input_tokens": 0
+    }
+   ],
+   "cost": [
+    0.00010275
+   ],
+   "input": [
+    "{'messages': [{'role': 'user', 'content': 'Write one short sentence about a ligh"
+   ],
+   "output": [
+    "{'content': 'A lighthouse beams across the dark sea, guiding ships safely throug"
+   ],
+   "prompt_in_langfuse": true,
+   "router_needles_in_langfuse": [],
+   "answer_in_langfuse": true,
+   "needles_in_langfuse": []
+  },
+  "spend_logs": {
+   "rows": 1,
+   "spend": [
+    0.00010275
+   ],
+   "total_tokens": [
+    47
+   ],
+   "prompt_tokens": [
+    29
+   ],
+   "completion_tokens": [
+    18
+   ],
+   "routing_decision_keys": [
+    []
+   ],
+   "router_needles_in_row": [],
+   "status": [
+    "success"
+   ],
+   "stored_no_log": [
+    null
+   ],
+   "messages": [
+    "{}"
+   ],
+   "response": [
+    "{'id': 'chatcmpl-Exw961uPxTIjqZ68IWaBFUqwzSARl', 'model': 'gpt-mini', 'usage': {"
+   ],
+   "request": [
+    "{'model': 'gpt-mini', 'messages': [{'role': 'user', 'content': 'Write one short "
+   ],
+   "guardrail_information": [
+    []
+   ],
+   "error_message": [
+    "None"
+   ],
+   "prompt_in_row": true,
+   "answer_in_row": true,
+   "needles_in_row": [],
+   "guard_word_in_row": false
+  },
+  "key_spend": 0.00010275,
+  "callback": {
+   "events": [
+    "success"
+   ],
+   "prompt_tokens": [
+    29
+   ],
+   "response_cost": [
+    0.00010275
+   ],
+   "slo_messages": [
+    "[{'role': 'user', 'content': 'Write one short sentence about"
+   ],
+   "slo_response": [
+    "{'id': 'chatcmpl-Exw961uPxTIjqZ68IWaBFUqwzSARl', 'created': "
+   ],
+   "stored_body_no_log": [
+    null
+   ],
+   "prompt_in_callback": true,
+   "router_needles_in_callback": [],
+   "routing_decision": [
+    null
+   ],
+   "answer_in_callback": true,
+   "needles_in_callback": []
+  }
+ },
+ {
+  "case": "chat-plain-disable-lf",
+  "label": "chat, plain + x-litellm-disable-callbacks: langfuse",
+  "alias": "R5-chat-plain-disable-lf",
+  "mark": "pm638770dcfb784e1b",
+  "status": 200,
+  "call_id": "446e79f3-c184-4d3f-aeca-304031b57cdc",
+  "answer": "The lighthouse cast a steady beam across the dark sea.",
+  "err": null,
+  "secs": 0.94,
+  "extra": {},
+  "answer_needle": "The lighthouse cast a steady b",
+  "prometheus": {
+   "litellm_requests_metric_total": 1.0,
+   "litellm_spend_metric_total": 8.25e-05,
+   "litellm_total_tokens_metric_total": 40.0,
+   "litellm_input_tokens_metric_total": 26.0,
+   "litellm_output_tokens_metric_total": 14.0,
+   "litellm_deployment_success_responses_total": 1.0,
+   "litellm_deployment_total_requests_total": 1.0,
+   "litellm_proxy_total_requests_metric_total": 1.0
+  },
+  "jaeger": {
+   "trace": true,
+   "span_names": [
+    "POST /v1/chat/completions",
+    "auth /v1/chat/completions",
+    "chat gpt-mini",
+    "postgres.select LiteLLM_VerificationToken",
+    "redis.pipeline router_cooldowns",
+    "route gpt-mini"
+   ],
+   "input_tokens": [
+    26
+   ],
+   "prompt_in_trace": false,
+   "router_needles_in_trace": [],
+   "routing_attrs": {},
+   "answer_in_trace": false,
+   "needles_in_trace": []
+  },
+  "langfuse": {
+   "observations": 0,
+   "usage": [],
+   "cost": [],
+   "input": [],
+   "output": [],
+   "prompt_in_langfuse": false,
+   "router_needles_in_langfuse": [],
+   "answer_in_langfuse": false,
+   "needles_in_langfuse": []
+  },
+  "spend_logs": {
+   "rows": 1,
+   "spend": [
+    8.25e-05
+   ],
+   "total_tokens": [
+    40
+   ],
+   "prompt_tokens": [
+    26
+   ],
+   "completion_tokens": [
+    14
+   ],
+   "routing_decision_keys": [
+    []
+   ],
+   "router_needles_in_row": [],
+   "status": [
+    "success"
+   ],
+   "stored_no_log": [
+    null
+   ],
+   "messages": [
+    "{}"
+   ],
+   "response": [
+    "{'id': 'chatcmpl-Exw97c3ZeihNoXd8xXsZW2GlYOi0U', 'model': 'gpt-mini', 'usage': {"
+   ],
+   "request": [
+    "{'model': 'gpt-mini', 'messages': [{'role': 'user', 'content': 'Write one short "
+   ],
+   "guardrail_information": [
+    []
+   ],
+   "error_message": [
+    "None"
+   ],
+   "prompt_in_row": true,
+   "answer_in_row": true,
+   "needles_in_row": [],
+   "guard_word_in_row": false
+  },
+  "key_spend": 8.25e-05,
+  "callback": {
+   "events": [
+    "success"
+   ],
+   "prompt_tokens": [
+    26
+   ],
+   "response_cost": [
+    8.25e-05
+   ],
+   "slo_messages": [
+    "[{'role': 'user', 'content': 'Write one short sentence about"
+   ],
+   "slo_response": [
+    "{'id': 'chatcmpl-Exw97c3ZeihNoXd8xXsZW2GlYOi0U', 'created': "
+   ],
+   "stored_body_no_log": [
+    null
+   ],
+   "prompt_in_callback": true,
+   "router_needles_in_callback": [],
+   "routing_decision": [
+    null
+   ],
+   "answer_in_callback": true,
+   "needles_in_callback": []
+  }
+ },
+ {
+  "case": "chat-redact-header",
+  "label": "chat, x-litellm-enable-message-redaction: true",
+  "alias": "R5-chat-redact-header",
+  "mark": "pm1c14dc99c3f14a0d",
+  "status": 200,
+  "call_id": "4f8bb6a6-f9ad-4cc8-b570-03b189a8420c",
+  "answer": "The lighthouse beam swept across the dark sea, guiding ships safely through the night.",
+  "err": null,
+  "secs": 0.82,
+  "extra": {},
+  "answer_needle": "The lighthouse beam swept acro",
+  "prometheus": {
+   "litellm_requests_metric_total": 1.0,
+   "litellm_spend_metric_total": 0.00010800000000000001,
+   "litellm_total_tokens_metric_total": 49.0,
+   "litellm_input_tokens_metric_total": 30.0,
+   "litellm_output_tokens_metric_total": 19.0,
+   "litellm_deployment_success_responses_total": 1.0,
+   "litellm_deployment_total_requests_total": 1.0,
+   "litellm_proxy_total_requests_metric_total": 1.0
+  },
+  "jaeger": {
+   "trace": true,
+   "span_names": [
+    "POST /v1/chat/completions",
+    "auth /v1/chat/completions",
+    "chat gpt-mini",
+    "postgres.select LiteLLM_VerificationToken",
+    "redis.pipeline router_cooldowns",
+    "route gpt-mini"
+   ],
+   "input_tokens": [
+    30
+   ],
+   "prompt_in_trace": false,
+   "router_needles_in_trace": [],
+   "routing_attrs": {},
+   "answer_in_trace": false,
+   "needles_in_trace": []
+  },
+  "langfuse": {
+   "observations": 1,
+   "usage": [
+    {
+     "input": 30,
+     "output": 19,
+     "total": 49,
+     "cache_creation_input_tokens": 0,
+     "cache_read_input_tokens": 0
+    }
+   ],
+   "cost": [
+    0.000108
+   ],
+   "input": [
+    "{'messages': [{'role': 'user', 'content': 'redacted-by-litellm'}]}"
+   ],
+   "output": [
+    "{'content': 'redacted-by-litellm', 'role': 'assistant', 'tool_calls': None, 'fun"
+   ],
+   "prompt_in_langfuse": false,
+   "router_needles_in_langfuse": [],
+   "answer_in_langfuse": false,
+   "needles_in_langfuse": []
+  },
+  "spend_logs": {
+   "rows": 1,
+   "spend": [
+    0.000108
+   ],
+   "total_tokens": [
+    49
+   ],
+   "prompt_tokens": [
+    30
+   ],
+   "completion_tokens": [
+    19
+   ],
+   "routing_decision_keys": [
+    []
+   ],
+   "router_needles_in_row": [],
+   "status": [
+    "success"
+   ],
+   "stored_no_log": [
+    null
+   ],
+   "messages": [
+    "{}"
+   ],
+   "response": [
+    "{'id': 'chatcmpl-Exw98zrbYuCvum5bnBWoJ9Hxlq3xL', 'model': 'gpt-mini', 'usage': {"
+   ],
+   "request": [
+    "{'input': '', 'model': 'gpt-mini', 'prompt': '', 'messages': [{'role': 'user', '"
+   ],
+   "guardrail_information": [
+    []
+   ],
+   "error_message": [
+    "None"
+   ],
+   "prompt_in_row": false,
+   "answer_in_row": false,
+   "needles_in_row": [],
+   "guard_word_in_row": false
+  },
+  "key_spend": 0.000108,
+  "callback": {
+   "events": [
+    "success"
+   ],
+   "prompt_tokens": [
+    30
+   ],
+   "response_cost": [
+    0.00010800000000000001
+   ],
+   "slo_messages": [
+    "[{'role': 'user', 'content': 'redacted-by-litellm'}]"
+   ],
+   "slo_response": [
+    "{'id': 'chatcmpl-Exw98zrbYuCvum5bnBWoJ9Hxlq3xL', 'created': "
+   ],
+   "stored_body_no_log": [
+    null
+   ],
+   "prompt_in_callback": true,
+   "router_needles_in_callback": [],
+   "routing_decision": [
+    null
+   ],
+   "answer_in_callback": true,
+   "needles_in_callback": []
+  }
+ },
+ {
+  "case": "chat-nolog-false",
+  "label": "chat, \"no-log\": false",
+  "alias": "R5-chat-nolog-false",
+  "mark": "pmec579f6ed3f1498e",
+  "status": 200,
+  "call_id": "fd72787f-f290-4de4-b8e1-7b3d03de5175",
+  "answer": "A lighthouse beams steadily through the dark night, guiding ships safely along the coast.",
+  "err": null,
+  "secs": 1.04,
+  "extra": {},
+  "answer_needle": "A lighthouse beams steadily th",
+  "prometheus": {
+   "litellm_requests_metric_total": 1.0,
+   "litellm_spend_metric_total": 0.00010650000000000001,
+   "litellm_total_tokens_metric_total": 47.0,
+   "litellm_input_tokens_metric_total": 28.0,
+   "litellm_output_tokens_metric_total": 19.0,
+   "litellm_deployment_success_responses_total": 1.0,
+   "litellm_deployment_total_requests_total": 1.0,
+   "litellm_proxy_total_requests_metric_total": 1.0
+  },
+  "jaeger": {
+   "trace": true,
+   "span_names": [
+    "POST /v1/chat/completions",
+    "auth /v1/chat/completions",
+    "chat gpt-mini",
+    "postgres.select LiteLLM_VerificationToken",
+    "redis.pipeline router_cooldowns",
+    "route gpt-mini"
+   ],
+   "input_tokens": [
+    28
+   ],
+   "prompt_in_trace": false,
+   "router_needles_in_trace": [],
+   "routing_attrs": {},
+   "answer_in_trace": false,
+   "needles_in_trace": []
+  },
+  "langfuse": {
+   "observations": 1,
+   "usage": [
+    {
+     "input": 28,
+     "output": 19,
+     "total": 47,
+     "cache_creation_input_tokens": 0,
+     "cache_read_input_tokens": 0
+    }
+   ],
+   "cost": [
+    0.0001065
+   ],
+   "input": [
+    "{'messages': [{'role': 'user', 'content': 'Write one short sentence about a ligh"
+   ],
+   "output": [
+    "{'content': 'A lighthouse beams steadily through the dark night, guiding ships s"
+   ],
+   "prompt_in_langfuse": true,
+   "router_needles_in_langfuse": [],
+   "answer_in_langfuse": true,
+   "needles_in_langfuse": []
+  },
+  "spend_logs": {
+   "rows": 1,
+   "spend": [
+    0.0001065
+   ],
+   "total_tokens": [
+    47
+   ],
+   "prompt_tokens": [
+    28
+   ],
+   "completion_tokens": [
+    19
+   ],
+   "routing_decision_keys": [
+    []
+   ],
+   "router_needles_in_row": [],
+   "status": [
+    "success"
+   ],
+   "stored_no_log": [
+    false
+   ],
+   "messages": [
+    "{}"
+   ],
+   "response": [
+    "{'id': 'chatcmpl-Exw99uhkbKAf6nlUgl3rMooWSChBT', 'model': 'gpt-mini', 'usage': {"
+   ],
+   "request": [
+    "{'model': 'gpt-mini', 'no-log': False, 'messages': [{'role': 'user', 'content': "
+   ],
+   "guardrail_information": [
+    []
+   ],
+   "error_message": [
+    "None"
+   ],
+   "prompt_in_row": true,
+   "answer_in_row": true,
+   "needles_in_row": [],
+   "guard_word_in_row": false
+  },
+  "key_spend": 0.0001065,
+  "callback": {
+   "events": [
+    "success"
+   ],
+   "prompt_tokens": [
+    28
+   ],
+   "response_cost": [
+    0.00010650000000000001
+   ],
+   "slo_messages": [
+    "[{'role': 'user', 'content': 'Write one short sentence about"
+   ],
+   "slo_response": [
+    "{'id': 'chatcmpl-Exw99uhkbKAf6nlUgl3rMooWSChBT', 'created': "
+   ],
+   "stored_body_no_log": [
+    false
+   ],
+   "prompt_in_callback": true,
+   "router_needles_in_callback": [],
+   "routing_decision": [
+    null
+   ],
+   "answer_in_callback": true,
+   "needles_in_callback": []
+  }
+ },
+ {
+  "case": "chat-nolog-optout",
+  "label": "chat, no-log + litellm-disable-message-redaction: true, key allowed to opt out",
+  "alias": "R5-chat-nolog-optout",
+  "mark": "pmed945b6d241c453d",
+  "status": 200,
+  "call_id": "e7abc647-bb23-467f-9037-b4b67ada38d7",
+  "answer": "The lighthouse beamed across the dark sea, guiding ships safely through the night.",
+  "err": null,
+  "secs": 1.35,
+  "extra": {},
+  "answer_needle": "The lighthouse beamed across t",
+  "prometheus": {
+   "litellm_requests_metric_total": 1.0,
+   "litellm_spend_metric_total": 0.00010575000000000001,
+   "litellm_total_tokens_metric_total": 46.0,
+   "litellm_input_tokens_metric_total": 27.0,
+   "litellm_output_tokens_metric_total": 19.0,
+   "litellm_deployment_success_responses_total": 1.0,
+   "litellm_deployment_total_requests_total": 1.0,
+   "litellm_proxy_total_requests_metric_total": 1.0
+  },
+  "jaeger": {
+   "trace": true,
+   "span_names": [
+    "POST /v1/chat/completions",
+    "auth /v1/chat/completions",
+    "chat gpt-mini",
+    "postgres.select LiteLLM_VerificationToken",
+    "redis.pipeline router_cooldowns",
+    "route gpt-mini"
+   ],
+   "input_tokens": [
+    27
+   ],
+   "prompt_in_trace": false,
+   "router_needles_in_trace": [],
+   "routing_attrs": {},
+   "answer_in_trace": false,
+   "needles_in_trace": []
+  },
+  "langfuse": {
+   "observations": 1,
+   "usage": [
+    {
+     "input": 27,
+     "output": 19,
+     "total": 46,
+     "cache_creation_input_tokens": 0,
+     "cache_read_input_tokens": 0
+    }
+   ],
+   "cost": [
+    0.00010575
+   ],
+   "input": [
+    "{'messages': [{'role': 'user', 'content': 'redacted-by-litellm'}]}"
+   ],
+   "output": [
+    "{'content': 'redacted-by-litellm', 'role': 'assistant', 'tool_calls': None, 'fun"
+   ],
+   "prompt_in_langfuse": false,
+   "router_needles_in_langfuse": [],
+   "answer_in_langfuse": false,
+   "needles_in_langfuse": []
+  },
+  "spend_logs": {
+   "rows": 1,
+   "spend": [
+    0.00010575
+   ],
+   "total_tokens": [
+    46
+   ],
+   "prompt_tokens": [
+    27
+   ],
+   "completion_tokens": [
+    19
+   ],
+   "routing_decision_keys": [
+    []
+   ],
+   "router_needles_in_row": [],
+   "status": [
+    "success"
+   ],
+   "stored_no_log": [
+    null
+   ],
+   "messages": [
+    "{}"
+   ],
+   "response": [
+    "{}"
+   ],
+   "request": [
+    "{}"
+   ],
+   "guardrail_information": [
+    []
+   ],
+   "error_message": [
+    "None"
+   ],
+   "prompt_in_row": false,
+   "answer_in_row": false,
+   "needles_in_row": [],
+   "guard_word_in_row": false
+  },
+  "key_spend": 0.00010575,
+  "callback": {
+   "events": [
+    "success"
+   ],
+   "prompt_tokens": [
+    27
+   ],
+   "response_cost": [
+    0.00010575000000000001
+   ],
+   "slo_messages": [
+    "[{'role': 'user', 'content': 'redacted-by-litellm'}]"
+   ],
+   "slo_response": [
+    "{'id': 'chatcmpl-Exw9AyTxVoaxqvnpVbHOuW9ZZdedG', 'created': "
+   ],
+   "stored_body_no_log": [
+    true
+   ],
+   "prompt_in_callback": false,
+   "router_needles_in_callback": [],
+   "routing_decision": [
+    null
+   ],
+   "answer_in_callback": false,
+   "needles_in_callback": []
+  }
+ },
+ {
+  "case": "chat-header-optout",
+  "label": "chat, redaction header + litellm-disable-message-redaction: true, key allowed to opt out",
+  "alias": "R5-chat-header-optout",
+  "mark": "pm732cadc2bd6e44f8",
+  "status": 200,
+  "call_id": "b6f02e76-d97c-4416-894c-102bce83fb35",
+  "answer": "The lighthouse glowed through the dark night, guiding ships safely along the coast.",
+  "err": null,
+  "secs": 0.72,
+  "extra": {},
+  "answer_needle": "The lighthouse glowed through ",
+  "prometheus": {
+   "litellm_requests_metric_total": 1.0,
+   "litellm_spend_metric_total": 0.00010650000000000001,
+   "litellm_total_tokens_metric_total": 47.0,
+   "litellm_input_tokens_metric_total": 28.0,
+   "litellm_output_tokens_metric_total": 19.0,
+   "litellm_deployment_success_responses_total": 1.0,
+   "litellm_deployment_total_requests_total": 1.0,
+   "litellm_proxy_total_requests_metric_total": 1.0
+  },
+  "jaeger": {
+   "trace": true,
+   "span_names": [
+    "POST /v1/chat/completions",
+    "auth /v1/chat/completions",
+    "chat gpt-mini",
+    "postgres.select LiteLLM_VerificationToken",
+    "redis.pipeline router_cooldowns",
+    "route gpt-mini"
+   ],
+   "input_tokens": [
+    28
+   ],
+   "prompt_in_trace": false,
+   "router_needles_in_trace": [],
+   "routing_attrs": {},
+   "answer_in_trace": false,
+   "needles_in_trace": []
+  },
+  "langfuse": {
+   "observations": 1,
+   "usage": [
+    {
+     "input": 28,
+     "output": 19,
+     "total": 47,
+     "cache_creation_input_tokens": 0,
+     "cache_read_input_tokens": 0
+    }
+   ],
+   "cost": [
+    0.0001065
+   ],
+   "input": [
+    "{'messages': [{'role': 'user', 'content': 'Write one short sentence about a ligh"
+   ],
+   "output": [
+    "{'content': 'The lighthouse glowed through the dark night, guiding ships safely "
+   ],
+   "prompt_in_langfuse": true,
+   "router_needles_in_langfuse": [],
+   "answer_in_langfuse": true,
+   "needles_in_langfuse": []
+  },
+  "spend_logs": {
+   "rows": 1,
+   "spend": [
+    0.0001065
+   ],
+   "total_tokens": [
+    47
+   ],
+   "prompt_tokens": [
+    28
+   ],
+   "completion_tokens": [
+    19
+   ],
+   "routing_decision_keys": [
+    []
+   ],
+   "router_needles_in_row": [],
+   "status": [
+    "success"
+   ],
+   "stored_no_log": [
+    null
+   ],
+   "messages": [
+    "{}"
+   ],
+   "response": [
+    "{'id': 'chatcmpl-Exw9BZzlJsdggFQVUZpB74asE1nLX', 'model': 'gpt-mini', 'usage': {"
+   ],
+   "request": [
+    "{'model': 'gpt-mini', 'messages': [{'role': 'user', 'content': 'Write one short "
+   ],
+   "guardrail_information": [
+    []
+   ],
+   "error_message": [
+    "None"
+   ],
+   "prompt_in_row": true,
+   "answer_in_row": true,
+   "needles_in_row": [],
+   "guard_word_in_row": false
+  },
+  "key_spend": 0.0001065,
+  "callback": {
+   "events": [
+    "success"
+   ],
+   "prompt_tokens": [
+    28
+   ],
+   "response_cost": [
+    0.00010650000000000001
+   ],
+   "slo_messages": [
+    "[{'role': 'user', 'content': 'Write one short sentence about"
+   ],
+   "slo_response": [
+    "{'id': 'chatcmpl-Exw9BZzlJsdggFQVUZpB74asE1nLX', 'created': "
+   ],
+   "stored_body_no_log": [
+    null
+   ],
+   "prompt_in_callback": true,
+   "router_needles_in_callback": [],
+   "routing_decision": [
+    null
+   ],
+   "answer_in_callback": true,
+   "needles_in_callback": []
+  }
+ },
+ {
+  "case": "chat-nolog-provider401",
+  "label": "chat, no-log, provider rejects (401)",
+  "alias": "R5-chat-nolog-provider401",
+  "mark": "pm12c78f8bbb3941e8",
+  "status": 401,
+  "call_id": "15aaf77e-7cc3-43c5-a048-d610d8162c60",
+  "answer": "",
+  "err": null,
+  "secs": 0.09,
+  "extra": {},
+  "answer_needle": "",
+  "prometheus": {
+   "litellm_deployment_total_requests_total": 1.0,
+   "litellm_proxy_total_requests_metric_total": 1.0,
+   "litellm_llm_api_failed_requests_metric_total": 1.0,
+   "litellm_deployment_failure_responses_total": 1.0,
+   "litellm_proxy_failed_requests_metric_total": 1.0
+  },
+  "jaeger": {
+   "trace": true,
+   "span_names": [
+    "POST /v1/chat/completions",
+    "auth /v1/chat/completions",
+    "chat gpt-badkey",
+    "postgres.select LiteLLM_VerificationToken",
+    "redis.incr router_usage",
+    "redis.pipeline router_cooldowns",
+    "redis.set router_cooldowns",
+    "route gpt-badkey"
+   ],
+   "input_tokens": [
+    0
+   ],
+   "prompt_in_trace": false,
+   "router_needles_in_trace": [],
+   "routing_attrs": {},
+   "answer_in_trace": false,
+   "needles_in_trace": []
+  },
+  "langfuse": {
+   "observations": 1,
+   "usage": [
+    {
+     "unit": "TOKENS",
+     "input": 0,
+     "output": 0,
+     "total": 0
+    }
+   ],
+   "cost": [
+    {}
+   ],
+   "input": [
+    "{'messages': [{'role': 'user', 'content': 'redacted-by-litellm'}]}"
+   ],
+   "output": [
+    "litellm.AuthenticationError: AuthenticationError: OpenAIException - Incorrect AP"
+   ],
+   "prompt_in_langfuse": false,
+   "router_needles_in_langfuse": [],
+   "answer_in_langfuse": false,
+   "needles_in_langfuse": []
+  },
+  "spend_logs": {
+   "rows": 1,
+   "spend": [
+    0.0
+   ],
+   "total_tokens": [
+    29
+   ],
+   "prompt_tokens": [
+    29
+   ],
+   "completion_tokens": [
+    0
+   ],
+   "routing_decision_keys": [
+    []
+   ],
+   "router_needles_in_row": [],
+   "status": [
+    "failure"
+   ],
+   "stored_no_log": [
+    null
+   ],
+   "messages": [
+    "{}"
+   ],
+   "response": [
+    "{}"
+   ],
+   "request": [
+    "{}"
+   ],
+   "guardrail_information": [
+    []
+   ],
+   "error_message": [
+    "litellm.AuthenticationError: AuthenticationError: OpenAIException - Incorrect API key provided: inva"
+   ],
+   "prompt_in_row": false,
+   "answer_in_row": false,
+   "needles_in_row": [],
+   "guard_word_in_row": false
+  },
+  "key_spend": 0.0,
+  "callback": {
+   "events": [
+    "failure"
+   ],
+   "prompt_tokens": [
+    0
+   ],
+   "response_cost": [
+    0.0
+   ],
+   "slo_messages": [
+    "[{'role': 'user', 'content': 'redacted-by-litellm'}]"
+   ],
+   "slo_response": [
+    "{'text': 'redacted-by-litellm'}"
+   ],
+   "stored_body_no_log": [
+    true
+   ],
+   "prompt_in_callback": false,
+   "router_needles_in_callback": [],
+   "routing_decision": [
+    null
+   ],
+   "answer_in_callback": false,
+   "needles_in_callback": []
+  }
+ },
+ {
+  "case": "messages-stream-nolog",
+  "label": "/v1/messages stream (Anthropic SDK), no-log",
+  "alias": "R5-messages-stream-nolog",
+  "mark": "pm185046e08ec64dd3",
+  "status": 200,
+  "call_id": "101bb5c9-205c-414e-946e-abee490c8b10",
+  "answer": "The lighthouse beam swept across the dark waves, guiding weary sailors safely home.",
+  "err": null,
+  "secs": 0.51,
+  "extra": {},
+  "answer_needle": "The lighthouse beam swept acro",
+  "prometheus": {
+   "litellm_requests_metric_total": 1.0,
+   "litellm_spend_metric_total": 1.94e-05,
+   "litellm_total_tokens_metric_total": 70.0,
+   "litellm_input_tokens_metric_total": 39.0,
+   "litellm_output_tokens_metric_total": 31.0,
+   "litellm_deployment_success_responses_total": 1.0,
+   "litellm_deployment_total_requests_total": 1.0,
+   "litellm_proxy_total_requests_metric_total": 1.0,
+   "litellm_cache_misses_metric_total": 1.0
+  },
+  "jaeger": {
+   "trace": true,
+   "span_names": [
+    "POST /v1/messages",
+    "auth /v1/messages",
+    "chat haiku",
+    "postgres.select LiteLLM_VerificationToken",
+    "redis.pipeline router_cooldowns",
+    "route haiku"
+   ],
+   "input_tokens": [
+    39
+   ],
+   "prompt_in_trace": false,
+   "router_needles_in_trace": [],
+   "routing_attrs": {},
+   "answer_in_trace": false,
+   "needles_in_trace": []
+  },
+  "langfuse": {
+   "observations": 1,
+   "usage": [
+    {
+     "input": 39,
+     "output": 31,
+     "total": 70,
+     "cache_creation_input_tokens": 0,
+     "cache_read_input_tokens": 0
+    }
+   ],
+   "cost": [
+    1.94e-05
+   ],
+   "input": [
+    "{'messages': [{'role': 'user', 'content': 'redacted-by-litellm'}]}"
+   ],
+   "output": [
+    "{'content': 'redacted-by-litellm', 'role': 'assistant', 'tool_calls': None, 'fun"
+   ],
+   "prompt_in_langfuse": false,
+   "router_needles_in_langfuse": [],
+   "answer_in_langfuse": false,
+   "needles_in_langfuse": []
+  },
+  "spend_logs": {
+   "rows": 1,
+   "spend": [
+    1.94e-05
+   ],
+   "total_tokens": [
+    70
+   ],
+   "prompt_tokens": [
+    39
+   ],
+   "completion_tokens": [
+    31
+   ],
+   "routing_decision_keys": [
+    []
+   ],
+   "router_needles_in_row": [],
+   "status": [
+    "success"
+   ],
+   "stored_no_log": [
+    null
+   ],
+   "messages": [
+    "{}"
+   ],
+   "response": [
+    "{}"
+   ],
+   "request": [
+    "{}"
+   ],
+   "guardrail_information": [
+    []
+   ],
+   "error_message": [
+    "None"
+   ],
+   "prompt_in_row": false,
+   "answer_in_row": false,
+   "needles_in_row": [],
+   "guard_word_in_row": false
+  },
+  "key_spend": 1.94e-05,
+  "callback": {
+   "events": [
+    "success"
+   ],
+   "prompt_tokens": [
+    39
+   ],
+   "response_cost": [
+    1.94e-05
+   ],
+   "slo_messages": [
+    "[{'role': 'user', 'content': 'redacted-by-litellm'}]"
+   ],
+   "slo_response": [
+    "{'id': 'msg_011CiH1Me37AE3fiMqcM4mzs', 'created': 1797953579"
+   ],
+   "stored_body_no_log": [
+    true
+   ],
+   "prompt_in_callback": false,
+   "router_needles_in_callback": [],
+   "routing_decision": [
+    null
+   ],
+   "answer_in_callback": false,
+   "needles_in_callback": []
+  }
+ },
+ {
+  "case": "responses-nolog",
+  "label": "/v1/responses, no-log",
+  "alias": "R5-responses-nolog",
+  "mark": "pm63dbae3ba40a4bd5",
+  "status": 200,
+  "call_id": "1fb3c7fd-8805-4477-af0c-86a55049aaa2",
+  "answer": "A lighthouse glows steadily through the dark night, guiding ships safely home.",
+  "err": null,
+  "secs": 0.92,
+  "extra": {},
+  "answer_needle": "A lighthouse glows steadily th",
+  "prometheus": {
+   "litellm_requests_metric_total": 1.0,
+   "litellm_spend_metric_total": 0.00010650000000000001,
+   "litellm_total_tokens_metric_total": 47.0,
+   "litellm_input_tokens_metric_total": 28.0,
+   "litellm_output_tokens_metric_total": 19.0,
+   "litellm_deployment_success_responses_total": 1.0,
+   "litellm_deployment_total_requests_total": 1.0,
+   "litellm_proxy_total_requests_metric_total": 1.0
+  },
+  "jaeger": {
+   "trace": true,
+   "span_names": [
+    "POST /v1/responses",
+    "auth /v1/responses",
+    "chat gpt-mini",
+    "postgres.select LiteLLM_VerificationToken",
+    "redis.pipeline router_cooldowns",
+    "route gpt-mini"
+   ],
+   "input_tokens": [
+    28
+   ],
+   "prompt_in_trace": false,
+   "router_needles_in_trace": [],
+   "routing_attrs": {},
+   "answer_in_trace": false,
+   "needles_in_trace": []
+  },
+  "langfuse": {
+   "observations": 1,
+   "usage": [
+    {
+     "input": 28,
+     "output": 19,
+     "total": 47,
+     "cache_creation_input_tokens": 0,
+     "cache_read_input_tokens": 0
+    }
+   ],
+   "cost": [
+    0.0001065
+   ],
+   "input": [
+    "{'messages': [{'role': 'user', 'content': 'redacted-by-litellm'}]}"
+   ],
+   "output": [
+    "[{'id': 'msg_07ca3aab48c6e4e8006b2a982b6ea487d0a4ad3a6f573e952b', 'content': [{'"
+   ],
+   "prompt_in_langfuse": false,
+   "router_needles_in_langfuse": [],
+   "answer_in_langfuse": false,
+   "needles_in_langfuse": []
+  },
+  "spend_logs": {
+   "rows": 1,
+   "spend": [
+    0.0001065
+   ],
+   "total_tokens": [
+    47
+   ],
+   "prompt_tokens": [
+    28
+   ],
+   "completion_tokens": [
+    19
+   ],
+   "routing_decision_keys": [
+    []
+   ],
+   "router_needles_in_row": [],
+   "status": [
+    "success"
+   ],
+   "stored_no_log": [
+    null
+   ],
+   "messages": [
+    "{}"
+   ],
+   "response": [
+    "{}"
+   ],
+   "request": [
+    "{}"
+   ],
+   "guardrail_information": [
+    []
+   ],
+   "error_message": [
+    "None"
+   ],
+   "prompt_in_row": false,
+   "answer_in_row": false,
+   "needles_in_row": [],
+   "guard_word_in_row": false
+  },
+  "key_spend": 0.0001065,
+  "callback": {
+   "events": [
+    "success"
+   ],
+   "prompt_tokens": [
+    28
+   ],
+   "response_cost": [
+    0.00010650000000000001
+   ],
+   "slo_messages": [
+    "[{'role': 'user', 'content': 'redacted-by-litellm'}]"
+   ],
+   "slo_response": [
+    "{'id': 'resp_TnBCPF6Jh4CwqoskGbnD3op9cqvco9BOqLcZ2wLoi2Hbfj1"
+   ],
+   "stored_body_no_log": [
+    true
+   ],
+   "prompt_in_callback": false,
+   "router_needles_in_callback": [],
+   "routing_decision": [
+    null
+   ],
+   "answer_in_callback": false,
+   "needles_in_callback": []
+  }
+ },
+ {
+  "case": "embeddings-nolog",
+  "label": "/v1/embeddings, no-log",
+  "alias": "R5-embeddings-nolog",
+  "mark": "pmc7c2d50bec70467d",
+  "status": 200,
+  "call_id": "684d5f15-9c6f-483a-adad-4dd0ddf5e127",
+  "answer": "",
+  "err": null,
+  "secs": 0.32,
+  "extra": {},
+  "answer_needle": "",
+  "prometheus": {
+   "litellm_requests_metric_total": 1.0,
+   "litellm_spend_metric_total": 3.4000000000000003e-07,
+   "litellm_total_tokens_metric_total": 17.0,
+   "litellm_input_tokens_metric_total": 17.0,
+   "litellm_output_tokens_metric_total": 0.0,
+   "litellm_deployment_success_responses_total": 1.0,
+   "litellm_deployment_total_requests_total": 1.0,
+   "litellm_proxy_total_requests_metric_total": 1.0
+  },
+  "jaeger": {
+   "trace": true,
+   "span_names": [
+    "POST /v1/embeddings",
+    "auth /v1/embeddings",
+    "embeddings embed-small",
+    "postgres.select LiteLLM_VerificationToken",
+    "redis.pipeline router_cooldowns",
+    "route embed-small"
+   ],
+   "input_tokens": [
+    17
+   ],
+   "prompt_in_trace": false,
+   "router_needles_in_trace": [],
+   "routing_attrs": {},
+   "answer_in_trace": false,
+   "needles_in_trace": []
+  },
+  "langfuse": {
+   "observations": 1,
+   "usage": [
+    {
+     "input": 17,
+     "output": 0,
+     "total": 17,
+     "cache_creation_input_tokens": 0,
+     "cache_read_input_tokens": 0
+    }
+   ],
+   "cost": [
+    3.4e-07
+   ],
+   "input": [
+    "{'messages': [{'role': 'user', 'content': 'redacted-by-litellm'}]}"
+   ],
+   "output": [
+    "None"
+   ],
+   "prompt_in_langfuse": false,
+   "router_needles_in_langfuse": [],
+   "answer_in_langfuse": false,
+   "needles_in_langfuse": []
+  },
+  "spend_logs": {
+   "rows": 1,
+   "spend": [
+    3.4e-07
+   ],
+   "total_tokens": [
+    17
+   ],
+   "prompt_tokens": [
+    17
+   ],
+   "completion_tokens": [
+    0
+   ],
+   "routing_decision_keys": [
+    []
+   ],
+   "router_needles_in_row": [],
+   "status": [
+    "success"
+   ],
+   "stored_no_log": [
+    null
+   ],
+   "messages": [
+    "{}"
+   ],
+   "response": [
+    "{}"
+   ],
+   "request": [
+    "{}"
+   ],
+   "guardrail_information": [
+    []
+   ],
+   "error_message": [
+    "None"
+   ],
+   "prompt_in_row": false,
+   "answer_in_row": false,
+   "needles_in_row": [],
+   "guard_word_in_row": false
+  },
+  "key_spend": 3.4e-07,
+  "callback": {
+   "events": [
+    "success"
+   ],
+   "prompt_tokens": [
+    17
+   ],
+   "response_cost": [
+    3.4000000000000003e-07
+   ],
+   "slo_messages": [
+    "[{'role': 'user', 'content': 'redacted-by-litellm'}]"
+   ],
+   "slo_response": [
+    "{'text': 'redacted-by-litellm'}"
+   ],
+   "stored_body_no_log": [
+    true
+   ],
+   "prompt_in_callback": false,
+   "router_needles_in_callback": [],
+   "routing_decision": [
+    null
+   ],
+   "answer_in_callback": false,
+   "needles_in_callback": []
+  }
+ },
+ {
+  "case": "chat-nolog-tools-meta",
+  "label": "chat, no-log, with a tool definition and caller metadata",
+  "alias": "R5-chat-nolog-tools-meta",
+  "mark": "pm1749b23ed4494b2a",
+  "status": 200,
+  "call_id": "96cd0433-cad6-4759-9890-4bca18309b76",
+  "answer": "",
+  "err": null,
+  "secs": 1.0,
+  "extra": {
+   "needles": [
+    "qa_tool_1749b23e",
+    "caller-d4494b2a"
+   ]
+  },
+  "answer_needle": "",
+  "prometheus": {
+   "litellm_requests_metric_total": 1.0,
+   "litellm_spend_metric_total": 0.00026325000000000003,
+   "litellm_total_tokens_metric_total": 186.0,
+   "litellm_input_tokens_metric_total": 153.0,
+   "litellm_output_tokens_metric_total": 33.0,
+   "litellm_deployment_success_responses_total": 1.0,
+   "litellm_deployment_total_requests_total": 1.0,
+   "litellm_proxy_total_requests_metric_total": 1.0
+  },
+  "jaeger": {
+   "trace": true,
+   "span_names": [
+    "POST /v1/chat/completions",
+    "auth /v1/chat/completions",
+    "chat gpt-mini",
+    "postgres.select LiteLLM_VerificationToken",
+    "redis.pipeline router_cooldowns",
+    "route gpt-mini"
+   ],
+   "input_tokens": [
+    153
+   ],
+   "prompt_in_trace": false,
+   "router_needles_in_trace": [],
+   "routing_attrs": {},
+   "answer_in_trace": false,
+   "needles_in_trace": [
+    "qa_tool_1749b23e"
+   ]
+  },
+  "langfuse": {
+   "observations": 1,
+   "usage": [
+    {
+     "input": 153,
+     "output": 33,
+     "total": 186,
+     "cache_creation_input_tokens": 0,
+     "cache_read_input_tokens": 0
+    }
+   ],
+   "cost": [
+    0.00026325
+   ],
+   "input": [
+    "{'messages': [{'role': 'user', 'content': 'redacted-by-litellm'}], 'tools': [{'t"
+   ],
+   "output": [
+    "{'content': None, 'role': 'assistant', 'tool_calls': [{'function': {'arguments':"
+   ],
+   "prompt_in_langfuse": false,
+   "router_needles_in_langfuse": [],
+   "answer_in_langfuse": false,
+   "needles_in_langfuse": [
+    "qa_tool_1749b23e",
+    "caller-d4494b2a"
+   ]
+  },
+  "spend_logs": {
+   "rows": 1,
+   "spend": [
+    0.00026325
+   ],
+   "total_tokens": [
+    186
+   ],
+   "prompt_tokens": [
+    153
+   ],
+   "completion_tokens": [
+    33
+   ],
+   "routing_decision_keys": [
+    []
+   ],
+   "router_needles_in_row": [],
+   "status": [
+    "success"
+   ],
+   "stored_no_log": [
+    null
+   ],
+   "messages": [
+    "{}"
+   ],
+   "response": [
+    "{}"
+   ],
+   "request": [
+    "{}"
+   ],
+   "guardrail_information": [
+    []
+   ],
+   "error_message": [
+    "None"
+   ],
+   "prompt_in_row": false,
+   "answer_in_row": false,
+   "needles_in_row": [],
+   "guard_word_in_row": false
+  },
+  "key_spend": 0.00026325,
+  "callback": {
+   "events": [
+    "success"
+   ],
+   "prompt_tokens": [
+    153
+   ],
+   "response_cost": [
+    0.00026325000000000003
+   ],
+   "slo_messages": [
+    "[{'role': 'user', 'content': 'redacted-by-litellm'}]"
+   ],
+   "slo_response": [
+    "{'id': 'chatcmpl-Exw9Einf2OUKbEBnJvLHgFpfwn10x', 'created': "
+   ],
+   "stored_body_no_log": [
+    true
+   ],
+   "prompt_in_callback": false,
+   "router_needles_in_callback": [],
+   "routing_decision": [
+    null
+   ],
+   "answer_in_callback": false,
+   "needles_in_callback": [
+    "qa_tool_1749b23e",
+    "caller-d4494b2a"
+   ]
+  }
+ },
+ {
+  "case": "chat-plain-tools-meta",
+  "label": "chat, plain, with a tool definition and caller metadata",
+  "alias": "R5-chat-plain-tools-meta",
+  "mark": "pmb5c2e546866b4b01",
+  "status": 200,
+  "call_id": "40c2e92a-4d9d-4378-82cf-edf6d3510f83",
+  "answer": "",
+  "err": null,
+  "secs": 0.88,
+  "extra": {
+   "needles": [
+    "qa_tool_b5c2e546",
+    "caller-866b4b01"
+   ]
+  },
+  "answer_needle": "",
+  "prometheus": {
+   "litellm_requests_metric_total": 1.0,
+   "litellm_spend_metric_total": 0.0002685,
+   "litellm_total_tokens_metric_total": 188.0,
+   "litellm_input_tokens_metric_total": 154.0,
+   "litellm_output_tokens_metric_total": 34.0,
+   "litellm_deployment_success_responses_total": 1.0,
+   "litellm_deployment_total_requests_total": 1.0,
+   "litellm_proxy_total_requests_metric_total": 1.0
+  },
+  "jaeger": {
+   "trace": true,
+   "span_names": [
+    "POST /v1/chat/completions",
+    "auth /v1/chat/completions",
+    "chat gpt-mini",
+    "postgres.select LiteLLM_VerificationToken",
+    "redis.pipeline router_cooldowns",
+    "route gpt-mini"
+   ],
+   "input_tokens": [
+    154
+   ],
+   "prompt_in_trace": false,
+   "router_needles_in_trace": [],
+   "routing_attrs": {},
+   "answer_in_trace": false,
+   "needles_in_trace": [
+    "qa_tool_b5c2e546"
+   ]
+  },
+  "langfuse": {
+   "observations": 1,
+   "usage": [
+    {
+     "input": 154,
+     "output": 34,
+     "total": 188,
+     "cache_creation_input_tokens": 0,
+     "cache_read_input_tokens": 0
+    }
+   ],
+   "cost": [
+    0.0002685
+   ],
+   "input": [
+    "{'messages': [{'role': 'user', 'content': 'Write one short sentence about a ligh"
+   ],
+   "output": [
+    "{'content': None, 'role': 'assistant', 'tool_calls': [{'function': {'arguments':"
+   ],
+   "prompt_in_langfuse": true,
+   "router_needles_in_langfuse": [],
+   "answer_in_langfuse": false,
+   "needles_in_langfuse": [
+    "qa_tool_b5c2e546",
+    "caller-866b4b01"
+   ]
+  },
+  "spend_logs": {
+   "rows": 1,
+   "spend": [
+    0.0002685
+   ],
+   "total_tokens": [
+    188
+   ],
+   "prompt_tokens": [
+    154
+   ],
+   "completion_tokens": [
+    34
+   ],
+   "routing_decision_keys": [
+    []
+   ],
+   "router_needles_in_row": [],
+   "status": [
+    "success"
+   ],
+   "stored_no_log": [
+    null
+   ],
+   "messages": [
+    "{}"
+   ],
+   "response": [
+    "{'id': 'chatcmpl-Exw9FoVRABnSiONKKxX0j2y6WMBgN', 'model': 'gpt-mini', 'usage': {"
+   ],
+   "request": [
+    "{'model': 'gpt-mini', 'tools': [{'type': 'function', 'function': {'name': 'qa_to"
+   ],
+   "guardrail_information": [
+    []
+   ],
+   "error_message": [
+    "None"
+   ],
+   "prompt_in_row": true,
+   "answer_in_row": false,
+   "needles_in_row": [
+    "qa_tool_b5c2e546",
+    "caller-866b4b01"
+   ],
+   "guard_word_in_row": false
+  },
+  "key_spend": 0.0002685,
+  "callback": {
+   "events": [
+    "success"
+   ],
+   "prompt_tokens": [
+    154
+   ],
+   "response_cost": [
+    0.0002685
+   ],
+   "slo_messages": [
+    "[{'role': 'user', 'content': 'Write one short sentence about"
+   ],
+   "slo_response": [
+    "{'id': 'chatcmpl-Exw9FoVRABnSiONKKxX0j2y6WMBgN', 'created': "
+   ],
+   "stored_body_no_log": [
+    null
+   ],
+   "prompt_in_callback": true,
+   "router_needles_in_callback": [],
+   "routing_decision": [
+    null
+   ],
+   "answer_in_callback": false,
+   "needles_in_callback": [
+    "qa_tool_b5c2e546",
+    "caller-866b4b01"
+   ]
+  }
+ },
+ {
+  "case": "resp-prev-nolog",
+  "label": "/v1/responses on haiku, no-log turn, then previous_response_id (no-log)",
+  "alias": "R5-resp-prev-nolog",
+  "mark": "pmb3a30b6ee2d846ae",
+  "status": 200,
+  "call_id": "176c001e-c73b-42ff-b044-342d8ff2e255",
+  "answer": "I'll remember the code word pmb3a30b6ee2d846ae.",
+  "err": null,
+  "secs": 12.67,
+  "extra": {
+   "turn2": {
+    "status": 400,
+    "error": "Error code: 400 - litellm.BadRequestError: Previous response with id 'resp_sNdaXsycPEOwH6QU2wY_cVwG079qyQKcKIitZQAVOqxzfnHaphLLUU2tIVLC5S0U9Al91MtrsWk6HexHZMgQ8",
+    "call_id": "a9eae77b-75b3-4fb3-a9b1-9296d85e2256"
+   }
+  },
+  "answer_needle": "ll remember the code word pmb3",
+  "prometheus": {
+   "litellm_requests_metric_total": 1.0,
+   "litellm_spend_metric_total": 1.7e-05,
+   "litellm_total_tokens_metric_total": 66.0,
+   "litellm_input_tokens_metric_total": 40.0,
+   "litellm_output_tokens_metric_total": 26.0,
+   "litellm_deployment_success_responses_total": 1.0,
+   "litellm_deployment_total_requests_total": 2.0,
+   "litellm_proxy_total_requests_metric_total": 2.0,
+   "litellm_llm_api_failed_requests_metric_total": 1.0,
+   "litellm_deployment_failure_responses_total": 1.0,
+   "litellm_proxy_failed_requests_metric_total": 1.0
+  },
+  "jaeger": {
+   "trace": true,
+   "span_names": [
+    "POST /v1/responses",
+    "auth /v1/responses",
+    "chat haiku",
+    "postgres.select LiteLLM_VerificationToken",
+    "redis.pipeline router_cooldowns",
+    "route haiku"
+   ],
+   "input_tokens": [
+    40
+   ],
+   "prompt_in_trace": false,
+   "router_needles_in_trace": [],
+   "routing_attrs": {},
+   "answer_in_trace": false,
+   "needles_in_trace": []
+  },
+  "langfuse": {
+   "observations": 1,
+   "usage": [
+    {
+     "input": 40,
+     "output": 26,
+     "total": 66,
+     "cache_creation_input_tokens": 0,
+     "cache_read_input_tokens": 0
+    }
+   ],
+   "cost": [
+    1.7e-05
+   ],
+   "input": [
+    "{'messages': [{'role': 'user', 'content': 'redacted-by-litellm'}]}"
+   ],
+   "output": [
+    "{'content': 'redacted-by-litellm', 'role': 'assistant', 'tool_calls': None, 'fun"
+   ],
+   "prompt_in_langfuse": false,
+   "router_needles_in_langfuse": [],
+   "answer_in_langfuse": false,
+   "needles_in_langfuse": []
+  },
+  "spend_logs": {
+   "rows": 1,
+   "spend": [
+    1.7e-05
+   ],
+   "total_tokens": [
+    66
+   ],
+   "prompt_tokens": [
+    40
+   ],
+   "completion_tokens": [
+    26
+   ],
+   "routing_decision_keys": [
+    []
+   ],
+   "router_needles_in_row": [],
+   "status": [
+    "success"
+   ],
+   "stored_no_log": [
+    null
+   ],
+   "messages": [
+    "{}"
+   ],
+   "response": [
+    "{}"
+   ],
+   "request": [
+    "{}"
+   ],
+   "guardrail_information": [
+    []
+   ],
+   "error_message": [
+    "None"
+   ],
+   "prompt_in_row": false,
+   "answer_in_row": false,
+   "needles_in_row": [],
+   "guard_word_in_row": false
+  },
+  "key_spend": 1.7e-05,
+  "callback": {
+   "events": [
+    "success"
+   ],
+   "prompt_tokens": [
+    40
+   ],
+   "response_cost": [
+    1.7e-05
+   ],
+   "slo_messages": [
+    "[{'role': 'user', 'content': 'redacted-by-litellm'}]"
+   ],
+   "slo_response": [
+    "{'id': 'chatcmpl-13bda817-fd4c-4072-9c13-50bb5a979e20', 'cre"
+   ],
+   "stored_body_no_log": [
+    true
+   ],
+   "prompt_in_callback": false,
+   "router_needles_in_callback": [],
+   "routing_decision": [
+    null
+   ],
+   "answer_in_callback": false,
+   "needles_in_callback": []
+  }
+ },
+ {
+  "case": "resp-prev-plain",
+  "label": "/v1/responses on haiku, plain turn, then previous_response_id",
+  "alias": "R5-resp-prev-plain",
+  "mark": "pm61f3657bfe99494f",
+  "status": 200,
+  "call_id": "bba13251-ca37-4b21-9ab1-f98c7ccb5fdb",
+  "answer": "I'll remember the code word pm61f3657bfe99494f.",
+  "err": null,
+  "secs": 13.5,
+  "extra": {
+   "turn2": {
+    "status": 200,
+    "answer": "pm61f3657bfe99494f",
+    "call_id": "b2f0aeae-8ca8-4f45-b56b-a365e4ee2635"
+   }
+  },
+  "answer_needle": "ll remember the code word pm61",
+  "prometheus": {
+   "litellm_requests_metric_total": 2.0,
+   "litellm_spend_metric_total": 4.58e-05,
+   "litellm_total_tokens_metric_total": 182.0,
+   "litellm_input_tokens_metric_total": 113.0,
+   "litellm_output_tokens_metric_total": 69.0,
+   "litellm_deployment_success_responses_total": 2.0,
+   "litellm_deployment_total_requests_total": 2.0,
+   "litellm_proxy_total_requests_metric_total": 2.0,
+   "litellm_output_reasoning_tokens_metric_total": 32.0
+  },
+  "jaeger": {
+   "trace": true,
+   "span_names": [
+    "POST /v1/responses",
+    "auth /v1/responses",
+    "chat haiku",
+    "postgres.select LiteLLM_VerificationToken",
+    "redis.pipeline router_cooldowns",
+    "route haiku"
+   ],
+   "input_tokens": [
+    37
+   ],
+   "prompt_in_trace": false,
+   "router_needles_in_trace": [],
+   "routing_attrs": {},
+   "answer_in_trace": false,
+   "needles_in_trace": []
+  },
+  "langfuse": {
+   "observations": 1,
+   "usage": [
+    {
+     "input": 37,
+     "output": 23,
+     "total": 60,
+     "cache_creation_input_tokens": 0,
+     "cache_read_input_tokens": 0
+    }
+   ],
+   "cost": [
+    1.52e-05
+   ],
+   "input": [
+    "{'messages': [{'role': 'user', 'content': 'Remember the code word pm61f3657bfe99"
+   ],
+   "output": [
+    "{'content': \"I'll remember the code word pm61f3657bfe99494f.\", 'role': 'assistan"
+   ],
+   "prompt_in_langfuse": true,
+   "router_needles_in_langfuse": [],
+   "answer_in_langfuse": true,
+   "needles_in_langfuse": []
+  },
+  "spend_logs": {
+   "rows": 1,
+   "spend": [
+    1.52e-05
+   ],
+   "total_tokens": [
+    60
+   ],
+   "prompt_tokens": [
+    37
+   ],
+   "completion_tokens": [
+    23
+   ],
+   "routing_decision_keys": [
+    []
+   ],
+   "router_needles_in_row": [],
+   "status": [
+    "success"
+   ],
+   "stored_no_log": [
+    null
+   ],
+   "messages": [
+    "{}"
+   ],
+   "response": [
+    "{'id': 'chatcmpl-440ae587-3aca-4841-ab48-4d2372c36cb9', 'model': 'claude-haiku-5"
+   ],
+   "request": [
+    "{'input': 'Remember the code word pm61f3657bfe99494f. Reply with one short sente"
+   ],
+   "guardrail_information": [
+    []
+   ],
+   "error_message": [
+    "None"
+   ],
+   "prompt_in_row": true,
+   "answer_in_row": true,
+   "needles_in_row": [],
+   "guard_word_in_row": false
+  },
+  "key_spend": 4.58e-05,
+  "callback": {
+   "events": [
+    "success"
+   ],
+   "prompt_tokens": [
+    37
+   ],
+   "response_cost": [
+    1.52e-05
+   ],
+   "slo_messages": [
+    "[{'role': 'user', 'content': 'Remember the code word pm61f36"
+   ],
+   "slo_response": [
+    "{'id': 'chatcmpl-440ae587-3aca-4841-ab48-4d2372c36cb9', 'cre"
+   ],
+   "stored_body_no_log": [
+    null
+   ],
+   "prompt_in_callback": true,
+   "router_needles_in_callback": [],
+   "routing_decision": [
+    null
+   ],
+   "answer_in_callback": true,
+   "needles_in_callback": []
+  }
+ }
+]

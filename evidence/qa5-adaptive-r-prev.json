@@ -1,0 +1,64 @@
+[
+ {
+  "variant": "no-log",
+  "session": "qa5-no-log-ef43ca5973",
+  "call_ids": [
+   "0b0f4233-7d6b-446e-9151-e3717944f13a",
+   "9f69a2f0-8113-4b83-9ea3-5229cdae29cd",
+   "66279437-37db-445a-ba5b-a92b8e8ef8bf"
+  ],
+  "changed_cells": {
+   "general/gpt-mini": {
+    "before": null,
+    "after": [
+     5.0,
+     6.0,
+     1
+    ]
+   },
+   "general/gpt-mini-b": {
+    "before": null,
+    "after": [
+     5.0,
+     6.0,
+     1
+    ]
+   }
+  },
+  "counter_deltas": {
+   "feedback_attributed_total": 0,
+   "response_signal_updates_total": 2,
+   "cross_model_feedback_total": 0,
+   "feedback_without_context_total": 0
+  }
+ },
+ {
+  "variant": "plain",
+  "session": "qa5-plain-f6aed6f354",
+  "call_ids": [
+   "6da0c1c6-6848-480d-9c1f-fdfb2d1b3aa8",
+   "e2c12ccf-766e-4613-a86e-832dea894ef3",
+   "f4f6907c-0a86-41e4-9369-a006476d8aef"
+  ],
+  "changed_cells": {
+   "general/gpt-mini": {
+    "before": [
+     5.0,
+     6.0,
+     1
+    ],
+    "after": [
+     6.0,
+     8.0,
+     4
+    ]
+   }
+  },
+  "counter_deltas": {
+   "feedback_attributed_total": 2,
+   "response_signal_updates_total": 0,
+   "cross_model_feedback_total": 1,
+   "feedback_without_context_total": 0
+  }
+ }
+]

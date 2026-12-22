@@ -1,0 +1,50 @@
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"hidden-params-$NAME\"}" | jq -r .key)
+
+$ curl -s -D $HDR localhost:$PORT/v1/chat/completions -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -d "{\"model\": \"gpt-mini\", \"messages\": [{\"role\": \"user\", \"content\": \"Write one short sentence about a lighthouse at night. ref $MARK\"}], \"no-log\": true}" | jq -c "{answer: .choices[0].message.content}"
+{"answer":"A lighthouse at night sends a steady beam across the dark sea."}
+
+no-log: HTTP 200, x-litellm-call-id 984b0e6d-f25f-42ed-bd55-ca35092197d3, prompt marker pm24c9fbd3b36d78b2
+
+$ curl -s -D $HDR localhost:$PORT/v1/chat/completions -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -d "{\"model\": \"gpt-mini\", \"messages\": [{\"role\": \"user\", \"content\": \"Write one short sentence about a lighthouse at night. ref $MARK\"}]}" | jq -c "{answer: .choices[0].message.content}"
+{"answer":"A lighthouse glows through the dark night, guiding ships safely home."}
+
+plain: HTTP 200, x-litellm-call-id 576c6cdc-8afa-4d65-96c5-0f0f77e1d94d, prompt marker pm8d95a7cf908640f3
+
+$ curl -s -D $HDR localhost:$PORT/v1/chat/completions -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -H "x-litellm-enable-message-redaction: true" -d "{\"model\": \"gpt-mini\", \"messages\": [{\"role\": \"user\", \"content\": \"Write one short sentence about a lighthouse at night. ref $MARK\"}]}" | jq -c "{answer: .choices[0].message.content}"
+{"answer":"A lighthouse glows steadily at night, guiding ships through the dark sea."}
+
+redaction-header: HTTP 200, x-litellm-call-id 25a1ffa4-7bc6-49c5-8901-53bab1f57baf, prompt marker pm82c22cfe82bbe478
+
+$ curl -sN -D $HDR localhost:$PORT/v1/chat/completions -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -d "{\"model\": \"gpt-mini\", \"stream\": true, \"messages\": [{\"role\": \"user\", \"content\": \"Write one short sentence about a lighthouse at night. ref $MARK\"}], \"no-log\": true}" | sed -n "s/^data: //p" | grep -v "^\[DONE\]" | jq -rj ".choices[0].delta.content // empty"; echo
+The lighthouse beacon cut through the dark night, guiding ships safely home.
+
+no-log-stream: HTTP 200, x-litellm-call-id 7433e7ca-cdb7-4b9b-88e8-3bbbf4c9ac63, prompt marker pm47b914bfb29f7e31
+
+## no-log
+$ jq -c --arg id $CALL_ID "select(.call_id == \$id) | {event, hidden_params_from, hidden_params: (.hidden_params // {} | with_entries(select(.value != \"redacted-by-litellm\"))), redacted_fields: [(.hidden_params // {}) | to_entries[] | select(.value == \"redacted-by-litellm\") | .key], prompt_marker_in_hidden_params: (.hidden_params_prompt_marks | length > 0), prompt_marker_in_event: (.prompt_marks | length > 0)}" $CB_EVENTS
+{"event":"success","hidden_params_from":"metadata","hidden_params":{"_response_ms":979.5241355895996,"additional_headers":"<dict>","api_base":"https://api.openai.com","callback_duration_ms":0.0,"custom_llm_provider":"openai","litellm_call_id":"984b0e6d-f25f-42ed-bd55-ca35092197d3","litellm_model_name":"openai/gpt-5.4-mini","litellm_overhead_time_ms":16.7501,"model_id":"f0eaae7bdb6d3cbb070d4c5ea20d3c0c2b5df5f68dc6fcb0eee72bc7f3e55336","provider_response_model":"gpt-5.4-mini-2026-03-17","region_name":"<NoneType>","response_cost":0.0000945},"redacted_fields":["headers"],"prompt_marker_in_hidden_params":false,"prompt_marker_in_event":false}
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:25405/api/public/observations?limit=100" | jq -c --arg id $CALL_ID "[.data[] | select(.metadata.litellm_call_id == \$id) | {name, hidden_params: (.metadata.hidden_params // {} | {custom_llm_provider, provider_response_model, litellm_call_id, _response_ms, callback_duration_ms})}]"
+[{"name":"litellm:hidden-params-r-head","hidden_params":{"custom_llm_provider":null,"provider_response_model":null,"litellm_call_id":null,"_response_ms":null,"callback_duration_ms":null}}]
+
+## plain
+$ jq -c --arg id $CALL_ID "select(.call_id == \$id) | {event, hidden_params_from, hidden_params: (.hidden_params // {} | with_entries(select(.value != \"redacted-by-litellm\"))), redacted_fields: [(.hidden_params // {}) | to_entries[] | select(.value == \"redacted-by-litellm\") | .key], prompt_marker_in_hidden_params: (.hidden_params_prompt_marks | length > 0), prompt_marker_in_event: (.prompt_marks | length > 0)}" $CB_EVENTS
+{"event":"success","hidden_params_from":"metadata","hidden_params":{"_response_ms":836.8730545043945,"additional_headers":"<dict>","api_base":"https://api.openai.com","callback_duration_ms":0.0,"custom_llm_provider":"openai","headers":"<dict>","litellm_call_id":"576c6cdc-8afa-4d65-96c5-0f0f77e1d94d","litellm_model_name":"openai/gpt-5.4-mini","litellm_overhead_time_ms":45.8641,"model_id":"f0eaae7bdb6d3cbb070d4c5ea20d3c0c2b5df5f68dc6fcb0eee72bc7f3e55336","provider_response_model":"gpt-5.4-mini-2026-03-17","region_name":"<NoneType>","response_cost":0.00009750000000000001},"redacted_fields":[],"prompt_marker_in_hidden_params":false,"prompt_marker_in_event":true}
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:25405/api/public/observations?limit=100" | jq -c --arg id $CALL_ID "[.data[] | select(.metadata.litellm_call_id == \$id) | {name, hidden_params: (.metadata.hidden_params // {} | {custom_llm_provider, provider_response_model, litellm_call_id, _response_ms, callback_duration_ms})}]"
+[{"name":"litellm:hidden-params-r-head","hidden_params":{"custom_llm_provider":null,"provider_response_model":null,"litellm_call_id":null,"_response_ms":null,"callback_duration_ms":null}}]
+
+## redaction-header
+$ jq -c --arg id $CALL_ID "select(.call_id == \$id) | {event, hidden_params_from, hidden_params: (.hidden_params // {} | with_entries(select(.value != \"redacted-by-litellm\"))), redacted_fields: [(.hidden_params // {}) | to_entries[] | select(.value == \"redacted-by-litellm\") | .key], prompt_marker_in_hidden_params: (.hidden_params_prompt_marks | length > 0), prompt_marker_in_event: (.prompt_marks | length > 0)}" $CB_EVENTS
+{"event":"success","hidden_params_from":"metadata","hidden_params":{"_response_ms":1053.657054901123,"additional_headers":"<dict>","api_base":"https://api.openai.com","callback_duration_ms":0.0,"custom_llm_provider":"openai","headers":"<dict>","litellm_call_id":"25a1ffa4-7bc6-49c5-8901-53bab1f57baf","litellm_model_name":"openai/gpt-5.4-mini","litellm_overhead_time_ms":9.7499,"model_id":"f0eaae7bdb6d3cbb070d4c5ea20d3c0c2b5df5f68dc6fcb0eee72bc7f3e55336","provider_response_model":"gpt-5.4-mini-2026-03-17","region_name":"<NoneType>","response_cost":0.0001005},"redacted_fields":[],"prompt_marker_in_hidden_params":false,"prompt_marker_in_event":true}
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:25405/api/public/observations?limit=100" | jq -c --arg id $CALL_ID "[.data[] | select(.metadata.litellm_call_id == \$id) | {name, hidden_params: (.metadata.hidden_params // {} | {custom_llm_provider, provider_response_model, litellm_call_id, _response_ms, callback_duration_ms})}]"
+[{"name":"litellm:hidden-params-r-head","hidden_params":{"custom_llm_provider":null,"provider_response_model":null,"litellm_call_id":null,"_response_ms":null,"callback_duration_ms":null}}]
+
+## no-log-stream
+$ jq -c --arg id $CALL_ID "select(.call_id == \$id) | {event, hidden_params_from, hidden_params: (.hidden_params // {} | with_entries(select(.value != \"redacted-by-litellm\"))), redacted_fields: [(.hidden_params // {}) | to_entries[] | select(.value == \"redacted-by-litellm\") | .key], prompt_marker_in_hidden_params: (.hidden_params_prompt_marks | length > 0), prompt_marker_in_event: (.prompt_marks | length > 0)}" $CB_EVENTS
+{"event":"success","hidden_params_from":"metadata","hidden_params":{"additional_headers":"<dict>","api_base":"https://api.openai.com/v1","custom_llm_provider":"openai","model_id":"f0eaae7bdb6d3cbb070d4c5ea20d3c0c2b5df5f68dc6fcb0eee72bc7f3e55336","provider_response_model":"gpt-5.4-mini-2026-03-17","response_cost":0.00009750000000000001,"upstream_usage_cost":"<NoneType>"},"redacted_fields":["created_at","received_model_id"],"prompt_marker_in_hidden_params":false,"prompt_marker_in_event":false}
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:25405/api/public/observations?limit=100" | jq -c --arg id $CALL_ID "[.data[] | select(.metadata.litellm_call_id == \$id) | {name, hidden_params: (.metadata.hidden_params // {} | {custom_llm_provider, provider_response_model, litellm_call_id, _response_ms, callback_duration_ms})}]"
+[{"name":"litellm:hidden-params-r-head","hidden_params":{"custom_llm_provider":null,"provider_response_model":null,"litellm_call_id":null,"_response_ms":null,"callback_duration_ms":null}}]
+

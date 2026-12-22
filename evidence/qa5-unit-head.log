@@ -1,0 +1,396 @@
+........................................................................ [ 13%]
+........................................................................ [ 27%]
+........................................................................ [ 41%]
+........................................................................ [ 54%]
+........................................................................ [ 68%]
+........................................................................ [ 82%]
+........................................................................ [ 96%]
+.....................                                                    [100%]
+=============================== warnings summary ===============================
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'index' on TypedDict class 'ChatCompletionThinkingBlock' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'index' on TypedDict class 'ChatCompletionRedactedThinkingBlock' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'style', 'speaker' on TypedDict class 'ChatCompletionSpeechMetadata' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'speech_metadata' on TypedDict class 'ChatCompletionTextObject' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'video_metadata', 'audio_metadata' on TypedDict class 'ChatCompletionImageUrlObject' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'data', 'format', 'audio_metadata' on TypedDict class 'ChatCompletionInputAudio' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'type', 'input_audio', 'audio_metadata' on TypedDict class 'ChatCompletionAudioObject' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'type', 'text' on TypedDict class 'ChatCompletionReasoningTextBlock' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'summary', 'content' on TypedDict class 'ChatCompletionReasoningItem' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'eager_input_streaming' on TypedDict class 'ChatCompletionToolParamFunctionChunk' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'eager_input_streaming', 'defer_loading' on TypedDict class 'ChatCompletionToolParam' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'enabled', 'defer_loading' on TypedDict class 'AnthropicMcpToolConfig' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'type', 'mcp_server_name', 'default_config', 'configs' on TypedDict class 'AnthropicMcpToolset' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'enabled' on TypedDict class 'AnthropicMcpServerToolConfiguration' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'prefix_mismatch_behavior' on TypedDict class 'AnthropicThinkingBlockBinding' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'type', 'display', 'block_binding' on TypedDict class 'AnthropicThinkingParam' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'input_tokens', 'output_tokens' on TypedDict class 'RerankBilledUnits' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/litellm_core_utils/test_redact_messages.py:2461
+  /Users/yucheng/wt/lit11195-qa-h5/tests/unit/litellm_core_utils/test_redact_messages.py:2461: PytestCollectionWarning: cannot collect test class 'TestCustomLogger' because it has a __init__ constructor (from: tests/unit/litellm_core_utils/test_redact_messages.py)
+    class TestCustomLogger(CustomLogger):
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'id' on TypedDict class '_ModelInfo' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'model_group', 'deployment_model_name', 'model_info' on TypedDict class '_Metadata' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'metadata', 'litellm_metadata', 'model_info' on TypedDict class '_LitellmParams' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'litellm_params' on TypedDict class '_CallKwargs' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'litellm_call_id' on TypedDict class 'CallIdentity' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'id' on TypedDict class '_DeploymentModelInfo' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+../lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'model_info', 'model_name' on TypedDict class '_Deployment' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/litellm_core_utils/test_redact_messages.py::test_redaction_reuses_message_rules_for_request_body_and_provider_fields[object]
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'modality', 'tokenCount' on TypedDict class '_ModalityTokenCount' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/litellm_core_utils/test_redact_messages.py::test_an_opted_out_callback_gets_the_result_type_with_usage_and_cost_kept_and_the_next_gets_it_as_served[realtime-sync]
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'type', 'event_id', 'response_id', 'item_id', 'output_index', 'call_id', 'delta' on TypedDict class 'OpenAIRealtimeFunctionCallArgumentsDelta' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/litellm_core_utils/test_redact_messages.py::test_an_opted_out_callback_gets_the_result_type_with_usage_and_cost_kept_and_the_next_gets_it_as_served[realtime-sync]
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'type', 'event_id', 'item_id' on TypedDict class 'OpenAIRealtimeInputAudioBufferSpeechEvent' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/litellm_core_utils/test_redact_messages.py::test_an_opted_out_callback_gets_the_result_type_with_usage_and_cost_kept_and_the_next_gets_it_as_served[realtime-sync]
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'type', 'event_id' on TypedDict class 'OpenAIRealtimeInputAudioBufferCleared' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/litellm_core_utils/test_redact_messages.py::test_an_opted_out_callback_gets_the_result_type_with_usage_and_cost_kept_and_the_next_gets_it_as_served[realtime-sync]
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'type', 'event_id', 'response_id', 'item_id', 'output_index', 'content_index', 'mime_type', 'delta' on TypedDict class 'OpenAIRealtimeOutputVideoDelta' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/litellm_core_utils/test_redact_messages.py::test_an_opted_out_callback_gets_the_result_type_with_usage_and_cost_kept_and_the_next_gets_it_as_served[realtime-sync]
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'type', 'event_id', 'item_id', 'content_index', 'delta' on TypedDict class 'OpenAIRealtimeInputAudioTranscriptionDelta' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/litellm_core_utils/test_redact_messages.py::test_an_opted_out_callback_gets_the_result_type_with_usage_and_cost_kept_and_the_next_gets_it_as_served[realtime-sync]
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'type', 'event_id', 'item_id', 'content_index', 'transcript', 'usage' on TypedDict class 'OpenAIRealtimeInputAudioTranscriptionCompleted' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/litellm_core_utils/test_redact_messages.py::test_an_opted_out_callback_gets_the_result_type_with_usage_and_cost_kept_and_the_next_gets_it_as_served[realtime-sync]
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'type', 'rate' on TypedDict class 'OpenAIRealtimeTranscriptionAudioFormat' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/litellm_core_utils/test_redact_messages.py::test_an_opted_out_callback_gets_the_result_type_with_usage_and_cost_kept_and_the_next_gets_it_as_served[realtime-sync]
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'model', 'language' on TypedDict class 'OpenAIRealtimeTranscriptionSettings' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/litellm_core_utils/test_redact_messages.py::test_an_opted_out_callback_gets_the_result_type_with_usage_and_cost_kept_and_the_next_gets_it_as_served[realtime-sync]
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'type' on TypedDict class 'OpenAIRealtimeServerVadTurnDetection' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/litellm_core_utils/test_redact_messages.py::test_an_opted_out_callback_gets_the_result_type_with_usage_and_cost_kept_and_the_next_gets_it_as_served[realtime-sync]
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'format', 'transcription', 'turn_detection' on TypedDict class 'OpenAIRealtimeTranscriptionAudioInput' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/litellm_core_utils/test_redact_messages.py::test_an_opted_out_callback_gets_the_result_type_with_usage_and_cost_kept_and_the_next_gets_it_as_served[realtime-sync]
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'input' on TypedDict class 'OpenAIRealtimeTranscriptionAudio' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/litellm_core_utils/test_redact_messages.py::test_an_opted_out_callback_gets_the_result_type_with_usage_and_cost_kept_and_the_next_gets_it_as_served[realtime-sync]
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'id', 'object', 'type', 'audio' on TypedDict class 'OpenAIRealtimeTranscriptionSession' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/litellm_core_utils/test_redact_messages.py::test_an_opted_out_callback_gets_the_result_type_with_usage_and_cost_kept_and_the_next_gets_it_as_served[realtime-sync]
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'type', 'event_id', 'session' on TypedDict class 'OpenAIRealtimeTranscriptionSessionCreated' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/litellm_core_utils/test_redact_messages.py::test_an_opted_out_callback_gets_the_result_type_with_usage_and_cost_kept_and_the_next_gets_it_as_served[realtime-sync]
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'type', 'event_id', 'session' on TypedDict class 'OpenAIRealtimeTranscriptionSessionUpdated' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/litellm_core_utils/test_redact_messages.py::test_an_opted_out_callback_gets_the_result_type_with_usage_and_cost_kept_and_the_next_gets_it_as_served[realtime-sync]
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'type', 'event_id', 'item_id', 'previous_item_id' on TypedDict class 'OpenAIRealtimeInputAudioBufferCommitted' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/litellm_core_utils/test_redact_messages.py::test_an_opted_out_callback_gets_the_result_type_with_usage_and_cost_kept_and_the_next_gets_it_as_served[realtime-sync]
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'type', 'message' on TypedDict class 'OpenAIRealtimeErrorDetail' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/litellm_core_utils/test_redact_messages.py::test_an_opted_out_callback_gets_the_result_type_with_usage_and_cost_kept_and_the_next_gets_it_as_served[realtime-sync]
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'type', 'error' on TypedDict class 'OpenAIRealtimeErrorEvent' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/litellm_core_utils/test_redact_messages.py::test_an_opted_out_callback_gets_the_result_type_with_usage_and_cost_kept_and_the_next_gets_it_as_served[realtime-sync]
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'type', 'output_seconds', 'input_seconds' on TypedDict class 'OpenAIRealtimeTranslationDurationUsage' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/litellm_core_utils/test_redact_messages.py::test_an_opted_out_callback_gets_the_result_type_with_usage_and_cost_kept_and_the_next_gets_it_as_served[realtime-sync]
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'type', 'usage' on TypedDict class 'OpenAIRealtimeTranslationClosedEvent' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/litellm_core_utils/test_redact_messages.py::test_redaction_with_coroutine_objects
+  /Users/yucheng/.local/share/uv/python/cpython-3.13.14-macos-aarch64-none/lib/python3.13/asyncio/events.py:89: RuntimeWarning: coroutine 'test_redaction_with_coroutine_objects.<locals>.mock_async_function' was never awaited
+    self._context.run(self._callback, *self._args)
+  Enable tracemalloc to get traceback where the object was allocated.
+  See https://docs.pytest.org/en/stable/how-to/capture-warnings.html#resource-warnings for more info.
+
+tests/unit/test_router_silent_experiment.py::test_streaming_shadow_is_streamed_and_drained_async
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'exception_received', 'status_code', 'timestamp', 'cooldown_time' on TypedDict class 'CooldownCacheValue' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/test_router_silent_experiment.py::test_streaming_shadow_is_streamed_and_drained_async
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'litellm_params' on TypedDict class '_SuccessKwargs' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/test_router_silent_experiment.py::test_multiple_shadow_targets_fan_out_async
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pytest_socket/__init__.py:365: UserWarning: A test tried to use socket.socket.connect() with host "2606:50c0:8001::154" (allowed: "127.0.0.1,::1,localhost (127.0.0.1,::1)").
+    raise SocketConnectBlockedError(allowed_list, host)
+
+tests/unit/test_router_silent_experiment.py::test_spend_rows_mark_only_the_mirrored_calls_when_the_caller_sends_litellm_metadata[in_process]
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/_pytest/unraisableexception.py:67: PytestUnraisableExceptionWarning: Exception ignored in: <coroutine object LoggingWorker._worker_loop at 0x11d984a40>
+  
+  Traceback (most recent call last):
+    File "/Users/yucheng/.local/share/uv/python/cpython-3.13.14-macos-aarch64-none/lib/python3.13/asyncio/queues.py", line 186, in get
+      await getter
+  GeneratorExit
+  
+  During handling of the above exception, another exception occurred:
+  
+  Traceback (most recent call last):
+    File "/Users/yucheng/wt/lit11195-qa-h5/litellm/litellm_core_utils/logging_worker.py", line 292, in _worker_loop
+      task = await queue.get()
+             ^^^^^^^^^^^^^^^^^
+    File "/Users/yucheng/.local/share/uv/python/cpython-3.13.14-macos-aarch64-none/lib/python3.13/asyncio/queues.py", line 188, in get
+      getter.cancel()  # Just in case getter is not done yet.
+      ~~~~~~~~~~~~~^^
+    File "/Users/yucheng/.local/share/uv/python/cpython-3.13.14-macos-aarch64-none/lib/python3.13/asyncio/base_events.py", line 833, in call_soon
+      self._check_closed()
+      ~~~~~~~~~~~~~~~~~~^^
+    File "/Users/yucheng/.local/share/uv/python/cpython-3.13.14-macos-aarch64-none/lib/python3.13/asyncio/base_events.py", line 556, in _check_closed
+      raise RuntimeError('Event loop is closed')
+  RuntimeError: Event loop is closed
+  
+  Enable tracemalloc to get traceback where the object was allocated.
+  See https://docs.pytest.org/en/stable/how-to/capture-warnings.html#resource-warnings for more info.
+    warnings.warn(pytest.PytestUnraisableExceptionWarning(msg))
+
+tests/unit/test_router_silent_experiment.py::test_spend_rows_mark_only_the_mirrored_calls_when_the_caller_sends_litellm_metadata[in_process]
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/_pytest/unraisableexception.py:67: PytestUnraisableExceptionWarning: Exception ignored in: <coroutine object LoggingWorker._worker_loop at 0x11d984b40>
+  
+  Traceback (most recent call last):
+    File "/Users/yucheng/.local/share/uv/python/cpython-3.13.14-macos-aarch64-none/lib/python3.13/asyncio/queues.py", line 186, in get
+      await getter
+  GeneratorExit
+  
+  During handling of the above exception, another exception occurred:
+  
+  Traceback (most recent call last):
+    File "/Users/yucheng/wt/lit11195-qa-h5/litellm/litellm_core_utils/logging_worker.py", line 292, in _worker_loop
+      task = await queue.get()
+             ^^^^^^^^^^^^^^^^^
+    File "/Users/yucheng/.local/share/uv/python/cpython-3.13.14-macos-aarch64-none/lib/python3.13/asyncio/queues.py", line 188, in get
+      getter.cancel()  # Just in case getter is not done yet.
+      ~~~~~~~~~~~~~^^
+    File "/Users/yucheng/.local/share/uv/python/cpython-3.13.14-macos-aarch64-none/lib/python3.13/asyncio/base_events.py", line 833, in call_soon
+      self._check_closed()
+      ~~~~~~~~~~~~~~~~~~^^
+    File "/Users/yucheng/.local/share/uv/python/cpython-3.13.14-macos-aarch64-none/lib/python3.13/asyncio/base_events.py", line 556, in _check_closed
+      raise RuntimeError('Event loop is closed')
+  RuntimeError: Event loop is closed
+  
+  Enable tracemalloc to get traceback where the object was allocated.
+  See https://docs.pytest.org/en/stable/how-to/capture-warnings.html#resource-warnings for more info.
+    warnings.warn(pytest.PytestUnraisableExceptionWarning(msg))
+
+tests/unit/test_router_silent_experiment.py::test_spend_rows_mark_only_the_mirrored_calls_when_the_caller_sends_litellm_metadata[collector]
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'no-log', 'api_base', 'custom_llm_provider', 'litellm_call_id', 'user_api_key_end_user_id', 'metadata', 'litellm_metadata', 'proxy_server_request', 'preset_cache_key' on TypedDict class '_LitellmParams' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/test_router_silent_experiment.py::test_spend_rows_mark_only_the_mirrored_calls_when_the_caller_sends_litellm_metadata[collector]
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'turn_off_message_logging' on TypedDict class '_DynamicParams' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/test_router_silent_experiment.py::test_spend_rows_mark_only_the_mirrored_calls_when_the_caller_sends_litellm_metadata[collector]
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'name', 'arguments' on TypedDict class '_ToolCallFunction' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/test_router_silent_experiment.py::test_spend_rows_mark_only_the_mirrored_calls_when_the_caller_sends_litellm_metadata[collector]
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'id', 'type', 'function' on TypedDict class '_ToolCall' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/test_router_silent_experiment.py::test_spend_rows_mark_only_the_mirrored_calls_when_the_caller_sends_litellm_metadata[collector]
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'role', 'content', 'tool_calls' on TypedDict class '_ToolCallMessage' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/test_router_silent_experiment.py::test_spend_rows_mark_only_the_mirrored_calls_when_the_caller_sends_litellm_metadata[collector]
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'index', 'finish_reason', 'message' on TypedDict class '_ToolCallChoice' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/test_router_silent_experiment.py::test_spend_rows_mark_only_the_mirrored_calls_when_the_caller_sends_litellm_metadata[collector]
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'id', 'model', 'usage', 'usage_info', 'status', 'background', 'choices' on TypedDict class 'CompactResponse' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/test_router_silent_experiment.py::test_router_counts_a_mirrored_call_once_against_its_target_rate_limits
+  /Users/yucheng/wt/lit11195-qa-h5/tests/unit/test_router_silent_experiment.py:433: DeprecationWarning: Router.get_model_group_usage is deprecated; use Router.health().usage(group)
+    assert await router.get_model_group_usage("shadow-b") == (shadow_tokens, 1)
+
+tests/unit/test_router_silent_experiment.py::test_router_silent_experiment_acompletion
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/_pytest/unraisableexception.py:67: PytestUnraisableExceptionWarning: Exception ignored in: <coroutine object LoggingWorker._worker_loop at 0x11e4d6c40>
+  
+  Traceback (most recent call last):
+    File "/Users/yucheng/.local/share/uv/python/cpython-3.13.14-macos-aarch64-none/lib/python3.13/asyncio/queues.py", line 186, in get
+      await getter
+  GeneratorExit
+  
+  During handling of the above exception, another exception occurred:
+  
+  Traceback (most recent call last):
+    File "/Users/yucheng/wt/lit11195-qa-h5/litellm/litellm_core_utils/logging_worker.py", line 292, in _worker_loop
+      task = await queue.get()
+             ^^^^^^^^^^^^^^^^^
+    File "/Users/yucheng/.local/share/uv/python/cpython-3.13.14-macos-aarch64-none/lib/python3.13/asyncio/queues.py", line 188, in get
+      getter.cancel()  # Just in case getter is not done yet.
+      ~~~~~~~~~~~~~^^
+    File "/Users/yucheng/.local/share/uv/python/cpython-3.13.14-macos-aarch64-none/lib/python3.13/asyncio/base_events.py", line 833, in call_soon
+      self._check_closed()
+      ~~~~~~~~~~~~~~~~~~^^
+    File "/Users/yucheng/.local/share/uv/python/cpython-3.13.14-macos-aarch64-none/lib/python3.13/asyncio/base_events.py", line 556, in _check_closed
+      raise RuntimeError('Event loop is closed')
+  RuntimeError: Event loop is closed
+  
+  Enable tracemalloc to get traceback where the object was allocated.
+  See https://docs.pytest.org/en/stable/how-to/capture-warnings.html#resource-warnings for more info.
+    warnings.warn(pytest.PytestUnraisableExceptionWarning(msg))
+
+tests/unit/test_router_silent_experiment.py::test_router_silent_experiment_acompletion
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/_pytest/unraisableexception.py:67: PytestUnraisableExceptionWarning: Exception ignored in: <coroutine object LoggingWorker._worker_loop at 0x112594e40>
+  
+  Traceback (most recent call last):
+    File "/Users/yucheng/.local/share/uv/python/cpython-3.13.14-macos-aarch64-none/lib/python3.13/asyncio/queues.py", line 186, in get
+      await getter
+  GeneratorExit
+  
+  During handling of the above exception, another exception occurred:
+  
+  Traceback (most recent call last):
+    File "/Users/yucheng/wt/lit11195-qa-h5/litellm/litellm_core_utils/logging_worker.py", line 292, in _worker_loop
+      task = await queue.get()
+             ^^^^^^^^^^^^^^^^^
+    File "/Users/yucheng/.local/share/uv/python/cpython-3.13.14-macos-aarch64-none/lib/python3.13/asyncio/queues.py", line 188, in get
+      getter.cancel()  # Just in case getter is not done yet.
+      ~~~~~~~~~~~~~^^
+    File "/Users/yucheng/.local/share/uv/python/cpython-3.13.14-macos-aarch64-none/lib/python3.13/asyncio/base_events.py", line 833, in call_soon
+      self._check_closed()
+      ~~~~~~~~~~~~~~~~~~^^
+    File "/Users/yucheng/.local/share/uv/python/cpython-3.13.14-macos-aarch64-none/lib/python3.13/asyncio/base_events.py", line 556, in _check_closed
+      raise RuntimeError('Event loop is closed')
+  RuntimeError: Event loop is closed
+  
+  Enable tracemalloc to get traceback where the object was allocated.
+  See https://docs.pytest.org/en/stable/how-to/capture-warnings.html#resource-warnings for more info.
+    warnings.warn(pytest.PytestUnraisableExceptionWarning(msg))
+
+tests/unit/test_router_silent_experiment.py::test_a_caller_sent_silent_experiment_flag_does_not_turn_off_mirroring_on_the_async_path
+  /Users/yucheng/wt/lit11195/.venv/lib/python3.13/site-packages/_pytest/unraisableexception.py:67: PytestUnraisableExceptionWarning: Exception ignored in: <coroutine object LoggingWorker._worker_loop at 0x112596f40>
+  
+  Traceback (most recent call last):
+    File "/Users/yucheng/.local/share/uv/python/cpython-3.13.14-macos-aarch64-none/lib/python3.13/asyncio/queues.py", line 186, in get
+      await getter
+  GeneratorExit
+  
+  During handling of the above exception, another exception occurred:
+  
+  Traceback (most recent call last):
+    File "/Users/yucheng/wt/lit11195-qa-h5/litellm/litellm_core_utils/logging_worker.py", line 292, in _worker_loop
+      task = await queue.get()
+             ^^^^^^^^^^^^^^^^^
+    File "/Users/yucheng/.local/share/uv/python/cpython-3.13.14-macos-aarch64-none/lib/python3.13/asyncio/queues.py", line 188, in get
+      getter.cancel()  # Just in case getter is not done yet.
+      ~~~~~~~~~~~~~^^
+    File "/Users/yucheng/.local/share/uv/python/cpython-3.13.14-macos-aarch64-none/lib/python3.13/asyncio/base_events.py", line 833, in call_soon
+      self._check_closed()
+      ~~~~~~~~~~~~~~~~~~^^
+    File "/Users/yucheng/.local/share/uv/python/cpython-3.13.14-macos-aarch64-none/lib/python3.13/asyncio/base_events.py", line 556, in _check_closed
+      raise RuntimeError('Event loop is closed')
+  RuntimeError: Event loop is closed
+  
+  Enable tracemalloc to get traceback where the object was allocated.
+  See https://docs.pytest.org/en/stable/how-to/capture-warnings.html#resource-warnings for more info.
+    warnings.warn(pytest.PytestUnraisableExceptionWarning(msg))
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+525 passed, 77 warnings in 30.36s

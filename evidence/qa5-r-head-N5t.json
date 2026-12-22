@@ -1,0 +1,242 @@
+[
+ {
+  "case": "chat-nolog-timeout-long",
+  "label": "chat, no-log, ~480-token prompt, provider read timeout (2 s deployment timeout)",
+  "alias": "N5t-chat-nolog-timeout-long",
+  "mark": "pmba4d6b655e744caf",
+  "status": 200,
+  "call_id": null,
+  "answer": "",
+  "err": null,
+  "secs": 1.66,
+  "extra": {},
+  "answer_needle": "",
+  "prometheus": {
+   "litellm_requests_metric_total": 1.0,
+   "litellm_spend_metric_total": 0.0007185,
+   "litellm_total_tokens_metric_total": 558.0,
+   "litellm_input_tokens_metric_total": 478.0,
+   "litellm_output_tokens_metric_total": 80.0,
+   "litellm_deployment_success_responses_total": 1.0,
+   "litellm_deployment_total_requests_total": 1.0,
+   "litellm_proxy_total_requests_metric_total": 1.0
+  },
+  "jaeger": {
+   "trace": false,
+   "span_names": [],
+   "input_tokens": [],
+   "prompt_in_trace": false,
+   "router_needles_in_trace": [],
+   "routing_attrs": {},
+   "answer_in_trace": false,
+   "needles_in_trace": []
+  },
+  "langfuse": {
+   "observations": 0,
+   "usage": [],
+   "cost": [],
+   "input": [],
+   "output": [],
+   "prompt_in_langfuse": false,
+   "router_needles_in_langfuse": [],
+   "answer_in_langfuse": false,
+   "needles_in_langfuse": []
+  },
+  "spend_logs": {
+   "rows": 0,
+   "spend": [],
+   "total_tokens": [],
+   "prompt_tokens": [],
+   "completion_tokens": [],
+   "routing_decision_keys": [],
+   "router_needles_in_row": [],
+   "status": [],
+   "stored_no_log": [],
+   "messages": [],
+   "response": [],
+   "request": [],
+   "guardrail_information": [],
+   "error_message": [],
+   "prompt_in_row": false,
+   "answer_in_row": false,
+   "needles_in_row": [],
+   "guard_word_in_row": false
+  },
+  "key_spend": 0.0007185,
+  "callback": {
+   "events": [
+    "success"
+   ],
+   "prompt_tokens": [
+    478
+   ],
+   "response_cost": [
+    0.0007185
+   ],
+   "slo_messages": [
+    "[{'role': 'user', 'content': 'redacted-by-litellm'}]"
+   ],
+   "slo_response": [
+    "{'id': 'chatcmpl-ExwAo7j4PoRCz8QvFjZb4ozEkwDst', 'created': "
+   ],
+   "stored_body_no_log": [
+    true
+   ],
+   "prompt_in_callback": false,
+   "router_needles_in_callback": [],
+   "routing_decision": [
+    null
+   ],
+   "answer_in_callback": false,
+   "needles_in_callback": []
+  }
+ },
+ {
+  "case": "chat-plain-timeout-long",
+  "label": "chat, plain, ~480-token prompt, provider read timeout (2 s deployment timeout)",
+  "alias": "N5t-chat-plain-timeout-long",
+  "mark": "pm7fd3047f88bb4c15",
+  "status": 408,
+  "call_id": "6601b65a-6272-41be-a632-f1606b938415",
+  "answer": "",
+  "err": null,
+  "secs": 11.06,
+  "extra": {},
+  "answer_needle": "",
+  "prometheus": {
+   "litellm_spend_metric_total": 0.00108,
+   "litellm_total_tokens_metric_total": 1440.0,
+   "litellm_input_tokens_metric_total": 1440.0,
+   "litellm_output_tokens_metric_total": 0.0,
+   "litellm_deployment_total_requests_total": 1.0,
+   "litellm_proxy_total_requests_metric_total": 1.0,
+   "litellm_llm_api_failed_requests_metric_total": 1.0,
+   "litellm_deployment_failure_responses_total": 1.0,
+   "litellm_proxy_failed_requests_metric_total": 1.0
+  },
+  "jaeger": {
+   "trace": true,
+   "span_names": [
+    "POST /v1/chat/completions",
+    "auth /v1/chat/completions",
+    "chat gpt-slow-2",
+    "postgres.select LiteLLM_Config",
+    "postgres.select LiteLLM_ModelAccessGroupBudgetTable",
+    "postgres.select LiteLLM_VerificationToken",
+    "redis.incr router_usage",
+    "redis.mget router_cooldowns",
+    "redis.pipeline",
+    "redis.pipeline router_cooldowns",
+    "redis.pipeline spend_counters",
+    "redis.set spend_counters",
+    "route gpt-slow-2"
+   ],
+   "input_tokens": [
+    0,
+    0,
+    0
+   ],
+   "prompt_in_trace": false,
+   "router_needles_in_trace": [],
+   "routing_attrs": {},
+   "answer_in_trace": false,
+   "needles_in_trace": []
+  },
+  "langfuse": {
+   "observations": 1,
+   "usage": [
+    {
+     "unit": "TOKENS",
+     "input": 0,
+     "output": 0,
+     "total": 0
+    }
+   ],
+   "cost": [
+    {}
+   ],
+   "input": [
+    "{'messages': [{'role': 'user', 'content': 'First write a 1500-word essay about l"
+   ],
+   "output": [
+    "litellm.Timeout: APITimeoutError - Request timed out. Error_str: Request timed o"
+   ],
+   "prompt_in_langfuse": true,
+   "router_needles_in_langfuse": [],
+   "answer_in_langfuse": false,
+   "needles_in_langfuse": []
+  },
+  "spend_logs": {
+   "rows": 1,
+   "spend": [
+    0.00036
+   ],
+   "total_tokens": [
+    480
+   ],
+   "prompt_tokens": [
+    480
+   ],
+   "completion_tokens": [
+    0
+   ],
+   "routing_decision_keys": [
+    []
+   ],
+   "router_needles_in_row": [],
+   "status": [
+    "failure"
+   ],
+   "stored_no_log": [
+    null
+   ],
+   "messages": [
+    "{}"
+   ],
+   "response": [
+    "{}"
+   ],
+   "request": [
+    "{'model': 'gpt-slow-2', 'messages': [{'role': 'user', 'content': 'First write a "
+   ],
+   "guardrail_information": [
+    []
+   ],
+   "error_message": [
+    "litellm.Timeout: APITimeoutError - Request timed out. Error_str: Request timed out. - timeout value="
+   ],
+   "prompt_in_row": true,
+   "answer_in_row": false,
+   "needles_in_row": [],
+   "guard_word_in_row": false
+  },
+  "key_spend": 0.00108,
+  "callback": {
+   "events": [
+    "failure"
+   ],
+   "prompt_tokens": [
+    0
+   ],
+   "response_cost": [
+    0.0
+   ],
+   "slo_messages": [
+    "[{'role': 'user', 'content': 'First write a 1500-word essay "
+   ],
+   "slo_response": [
+    "{}"
+   ],
+   "stored_body_no_log": [
+    null
+   ],
+   "prompt_in_callback": true,
+   "router_needles_in_callback": [],
+   "routing_decision": [
+    null
+   ],
+   "answer_in_callback": false,
+   "needles_in_callback": []
+  }
+ }
+]

@@ -1,0 +1,43 @@
+[
+ {
+  "variant": "no-log",
+  "session": "qa5-no-log-8e076066c7",
+  "call_ids": [
+   "122a252d-2b44-4439-8a30-a83c9575b92b",
+   "f8eb2b1b-974d-402f-9807-c517a18bc024",
+   "9020c1f6-19e7-4cd9-8afd-c37629c16ea5"
+  ],
+  "changed_cells": {},
+  "counter_deltas": {
+   "feedback_attributed_total": 0,
+   "response_signal_updates_total": 0,
+   "cross_model_feedback_total": 0,
+   "feedback_without_context_total": 0
+  }
+ },
+ {
+  "variant": "plain",
+  "session": "qa5-plain-77925c7d34",
+  "call_ids": [
+   "74c4d56a-16e3-44c5-814e-3de23f6b8e49",
+   "00b5f81d-0f3b-449f-bcb1-8db0db53cbac",
+   "ec7bc9f7-60a1-4870-ac9d-9f91d24b7115"
+  ],
+  "changed_cells": {
+   "general/gpt-mini": {
+    "before": null,
+    "after": [
+     6.0,
+     7.0,
+     3
+    ]
+   }
+  },
+  "counter_deltas": {
+   "feedback_attributed_total": 2,
+   "response_signal_updates_total": 0,
+   "cross_model_feedback_total": 1,
+   "feedback_without_context_total": 0
+  }
+ }
+]

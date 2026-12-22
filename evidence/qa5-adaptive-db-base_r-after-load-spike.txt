@@ -1,0 +1,11 @@
+ router_name | request_type | model_name | alpha | beta | total_samples 
+-------------+--------------+------------+-------+------+---------------
+ adaptive    | general      | gpt-mini   |     1 |    2 |             2
+(1 row)
+
+      session_id      | model_name | misalignment_count | stagnation_count | satisfaction_count 
+----------------------+------------+--------------------+------------------+--------------------
+ qa5-plain-b45105de5e | gpt-mini   |                  2 |                0 |                  1
+ qa5-plain-b45105de5e | gpt-mini-b |                  0 |                0 |                  0
+(2 rows)
+

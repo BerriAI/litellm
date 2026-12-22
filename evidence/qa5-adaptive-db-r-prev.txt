@@ -1,0 +1,14 @@
+ router_name | request_type | model_name | alpha | beta | total_samples 
+-------------+--------------+------------+-------+------+---------------
+ adaptive    | general      | gpt-mini   |     1 |    3 |             3
+ adaptive    | general      | gpt-mini-b |     0 |    1 |             1
+(2 rows)
+
+      session_id       | model_name | misalignment_count | stagnation_count | satisfaction_count 
+-----------------------+------------+--------------------+------------------+--------------------
+ qa5-no-log-ef43ca5973 | gpt-mini   |                  0 |                1 |                  0
+ qa5-no-log-ef43ca5973 | gpt-mini-b |                  0 |                1 |                  0
+ qa5-plain-f6aed6f354  | gpt-mini   |                  2 |                0 |                  1
+ qa5-plain-f6aed6f354  | gpt-mini-b |                  0 |                0 |                  0
+(4 rows)
+

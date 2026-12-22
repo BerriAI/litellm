@@ -1,0 +1,24 @@
+## no-log: session qa5-no-log-4cb6c49e4d
+  state before [local port 64873] cells with samples (alpha, beta, samples): {}
+  state before [local port 64873] counters: {"feedback_attributed_total": 0, "response_signal_updates_total": 0, "cross_model_feedback_total": 0, "feedback_without_context_total": 0}
+$ POST http://127.0.0.1:25410/v1/chat/completions  headers={"x-litellm-session-id": "qa5-no-log-4cb6c49e4d"}  body={"model": "adaptive", "messages": [{"role": "user", "content": "Name one planet in our solar system. Reply with one word."}], "no-log": true}
+  HTTP 200 [local port 64873] x-litellm-adaptive-router-model=gpt-mini-b x-litellm-call-id=48588dd3-81ac-4f80-8136-269729c96fb0 answer='Mars'
+$ POST http://127.0.0.1:25410/v1/chat/completions  headers={"x-litellm-session-id": "qa5-no-log-4cb6c49e4d"}  body={"model": "adaptive", "messages": [{"role": "user", "content": "Name one planet in our solar system. Reply with one word."}, {"role": "assistant", "content": "Mars"}, {"role": "user", "content": "Now name a color. Reply with one word."}], "no-log": true}
+  HTTP 200 [local port 64873] x-litellm-adaptive-router-model=gpt-mini x-litellm-call-id=b04c4b78-3636-4448-be5c-a98cd926e948 answer='Blue'
+$ POST http://127.0.0.1:25410/v1/chat/completions  headers={"x-litellm-session-id": "qa5-no-log-4cb6c49e4d"}  body={"model": "adaptive", "messages": [{"role": "user", "content": "Name one planet in our solar system. Reply with one word."}, {"role": "assistant", "content": "Mars"}, {"role": "user", "content": "Now name a color. Reply with one word."}, {"role": "assistant", "content": "Blue"}, {"role": "user", "content": "Thanks, that's perfect. Now name an ocean on Earth. Reply with one word."}], "no-log": true}
+  HTTP 200 [local port 64873] x-litellm-adaptive-router-model=gpt-mini x-litellm-call-id=72cc5d40-6670-4b15-9054-252c7d05f528 answer='Pacific'
+  state after [local port 64873] cells with samples (alpha, beta, samples): {}
+  state after [local port 64873] counters: {"feedback_attributed_total": 0, "response_signal_updates_total": 0, "cross_model_feedback_total": 0, "feedback_without_context_total": 0}
+  learned from this conversation: cells changed {}; counter deltas {"feedback_attributed_total": 0, "response_signal_updates_total": 0, "cross_model_feedback_total": 0, "feedback_without_context_total": 0}
+## plain: session qa5-plain-b45105de5e
+  state before [local port 64929] cells with samples (alpha, beta, samples): {}
+  state before [local port 64929] counters: {"feedback_attributed_total": 0, "response_signal_updates_total": 0, "cross_model_feedback_total": 0, "feedback_without_context_total": 0}
+$ POST http://127.0.0.1:25410/v1/chat/completions  headers={"x-litellm-session-id": "qa5-plain-b45105de5e"}  body={"model": "adaptive", "messages": [{"role": "user", "content": "Name one planet in our solar system. Reply with one word."}]}
+  HTTP 200 [local port 64929] x-litellm-adaptive-router-model=gpt-mini x-litellm-call-id=c7a63346-6db7-41ec-8ccf-4a35cb972fcc answer='Mars'
+$ POST http://127.0.0.1:25410/v1/chat/completions  headers={"x-litellm-session-id": "qa5-plain-b45105de5e"}  body={"model": "adaptive", "messages": [{"role": "user", "content": "Name one planet in our solar system. Reply with one word."}, {"role": "assistant", "content": "Mars"}, {"role": "user", "content": "Now name a color. Reply with one word."}]}
+  HTTP 200 [local port 64929] x-litellm-adaptive-router-model=gpt-mini x-litellm-call-id=3102beb0-2d53-491d-8a8f-4b33902fa159 answer='Blue'
+$ POST http://127.0.0.1:25410/v1/chat/completions  headers={"x-litellm-session-id": "qa5-plain-b45105de5e"}  body={"model": "adaptive", "messages": [{"role": "user", "content": "Name one planet in our solar system. Reply with one word."}, {"role": "assistant", "content": "Mars"}, {"role": "user", "content": "Now name a color. Reply with one word."}, {"role": "assistant", "content": "Blue"}, {"role": "user", "content": "Thanks, that's perfect. Now name an ocean on Earth. Reply with one word."}]}
+  HTTP 200 [local port 64929] x-litellm-adaptive-router-model=gpt-mini-b x-litellm-call-id=6695f811-82e7-4206-a5ee-9700f8770912 answer='Pacific'
+  state after [local port 64929] cells with samples (alpha, beta, samples): {"general/gpt-mini": [6.0, 7.0, 3]}
+  state after [local port 64929] counters: {"feedback_attributed_total": 2, "response_signal_updates_total": 0, "cross_model_feedback_total": 1, "feedback_without_context_total": 0}
+  learned from this conversation: cells changed {"general/gpt-mini": {"before": null, "after": [6.0, 7.0, 3]}}; counter deltas {"feedback_attributed_total": 2, "response_signal_updates_total": 0, "cross_model_feedback_total": 1, "feedback_without_context_total": 0}
