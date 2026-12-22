@@ -226,8 +226,13 @@ class TestValidateUrl:
     )
     @pytest.mark.parametrize("validate", [validate_url, url_utils.validate_outbound_url])
     def test_blocked_hostname_error_keeps_the_resolved_address_server_side(
-        self, monkeypatch, caplog, validate, family, sockaddr
-    ):
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        validate: Callable[[str], tuple[str, ...]],
+        family: socket.AddressFamily,
+        sockaddr: tuple[str, int] | tuple[str, int, int, int],
+    ) -> None:
         monkeypatch.setattr(litellm, "user_url_validation", True)
         monkeypatch.setattr(litellm, "user_url_allowed_hosts", [])
         monkeypatch.setattr(
