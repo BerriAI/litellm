@@ -125,12 +125,17 @@ def _as_str_object_mapping(mapping: Mapping[str, object]) -> Mapping[str, object
     return mapping
 
 
-_ENTITY_KEYED_PARAMS: Final = frozenset({"pii_entities_config"})
+_HEADER_PARAMS: Final = frozenset({"headers", "custom_headers"})
+
+
+def _masked_headers(value: object) -> object:
+    headers: Final = as_str_mapping(value)
+    return value if headers is None else get_masked_values(headers, unmasked_length=4, number_of_asterisks=4)
 
 
 def _masked_guardrail_params(params: Mapping[str, object]) -> Mapping[str, object]:
     masked: Final = get_masked_values(params, unmasked_length=4, number_of_asterisks=4)
-    return {key: params[key] if key in _ENTITY_KEYED_PARAMS else value for key, value in masked.items()}
+    return {key: _masked_headers(value) if key in _HEADER_PARAMS else value for key, value in masked.items()}
 
 
 def _stored_unless_changed(requested: object, stored: object, shown: object, depth: int = 0) -> object:

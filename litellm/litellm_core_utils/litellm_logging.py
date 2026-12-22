@@ -7724,13 +7724,6 @@ def is_masked_value(value: object, unmasked_length: int = 4, number_of_asterisks
     )
 
 
-def _is_text_keyed_dict(value: object) -> bool:
-    return isinstance(value, dict) and all(
-        isinstance(key, str)
-        for key in cast(dict[object, object], value)  # cast-ok: nested config can carry non-string keys
-    )
-
-
 def get_masked_values(
     sensitive_object: Mapping[str, object],
     ignore_sensitive_values: bool = False,
@@ -7775,7 +7768,7 @@ def get_masked_values(
         return v[: unmasked_length // 2] + "*" * (len(v) - unmasked_length) + v[-unmasked_length // 2 :]
 
     return {
-        k: _mask_value(v) if not ignore_sensitive_values and (has_sensitive_keyword(k) or _is_text_keyed_dict(v)) else v
+        k: (v if ignore_sensitive_values or not has_sensitive_keyword(k) else _mask_value(v))
         for k, v in sensitive_object.items()
     }
 
