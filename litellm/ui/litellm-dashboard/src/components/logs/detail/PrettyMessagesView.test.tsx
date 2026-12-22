@@ -56,6 +56,36 @@ describe("PrettyMessagesView", () => {
     expect(screen.getAllByText("get_weather").length).toBeGreaterThanOrEqual(2);
   });
 
+  it("shows the commentary a bridged Responses model wrote before its answer, in history and in the response", () => {
+    const request = {
+      messages: [
+        { role: "user", content: "Plan my day" },
+        {
+          role: "assistant",
+          content: "Here is your plan.",
+          provider_specific_fields: { commentary: "Looking at your calendar first." },
+        },
+        { role: "user", content: "And tomorrow?" },
+      ],
+    };
+    const response = {
+      choices: [
+        {
+          message: {
+            role: "assistant",
+            content: '{"day":"tomorrow"}',
+            provider_specific_fields: { commentary: "Checking the forecast." },
+          },
+        },
+      ],
+    };
+
+    render(<PrettyMessagesView request={request} response={response} />);
+    expect(screen.getByText("Looking at your calendar first.")).toBeInTheDocument();
+    expect(screen.getByText("Checking the forecast.")).toBeInTheDocument();
+    expect(screen.getByText('{"day":"tomorrow"}')).toBeInTheDocument();
+  });
+
   it("renders input when request is a bare messages array (cold storage payload)", () => {
     const request = [{ role: "user", content: "Write me a poem" }];
     const response = {

@@ -81,6 +81,7 @@ const parseResponseMessage = (payload: ResponsePayload): ParsedMessage | null =>
       return {
         role: toRole(message.role, "assistant"),
         content: parseMessageContent(message.content),
+        commentary: parseChatMessageCommentary(message),
         toolCalls: parseChatMessageToolCalls(message),
       };
     }
@@ -104,6 +105,7 @@ const parseChatMessage = (message: unknown): ParsedMessage => {
   return {
     role: toRole(message.role, "user"),
     content: parseMessageContent(message.content),
+    commentary: parseChatMessageCommentary(message),
     toolCalls: parseChatMessageToolCalls(message),
     toolCallId: typeof message.tool_call_id === "string" ? message.tool_call_id : undefined,
   };
@@ -164,6 +166,12 @@ const parseContentPart = (part: unknown): string => {
     default:
       return JSON.stringify(part);
   }
+};
+
+const parseChatMessageCommentary = (message: UnknownRecord): string | undefined => {
+  const fields = message.provider_specific_fields;
+  const commentary = isRecord(fields) ? asString(fields.commentary) : "";
+  return commentary.length > 0 ? commentary : undefined;
 };
 
 /**

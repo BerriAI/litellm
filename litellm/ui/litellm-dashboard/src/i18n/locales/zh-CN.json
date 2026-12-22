@@ -15410,7 +15410,8 @@
       "prettyMessages": {
         "imagePlaceholder": "[图片]",
         "filePlaceholder": "[文件]",
-        "audioPlaceholder": "[音频]"
+        "audioPlaceholder": "[音频]",
+        "commentaryLabel": "过程说明"
       },
       "customer": {
         "title": "客户",

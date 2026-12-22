@@ -15716,7 +15716,8 @@
       "prettyMessages": {
         "imagePlaceholder": "[Image]",
         "filePlaceholder": "[File]",
-        "audioPlaceholder": "[Audio]"
+        "audioPlaceholder": "[Audio]",
+        "commentaryLabel": "Commentary"
       },
       "customer": {
         "title": "Customer",

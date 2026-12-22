@@ -20,6 +20,13 @@ describe("SimpleMessageBlock", () => {
     expect(container).toBeEmptyDOMElement();
   });
 
+  it("renders the commentary under its own label even when the message has no content", () => {
+    render(<SimpleMessageBlock label="ASSISTANT" commentary="Checking the forecast." />);
+    expect(screen.getByText("ASSISTANT")).toBeInTheDocument();
+    expect(screen.getByText("Commentary")).toBeInTheDocument();
+    expect(screen.getByText("Checking the forecast.")).toBeInTheDocument();
+  });
+
   it("should render tool calls when present", () => {
     render(
       <SimpleMessageBlock

@@ -2365,6 +2365,51 @@ async def test_sends_a_structured_rewrite_that_reshapes_the_noted_rows_as_the_gu
     assert data["messages"] == list(replacement)
 
 
+class _PassThroughHistoryReshaper(CustomGuardrail):
+    def __init__(self, reshape: Callable[[list[object]], list[object]]) -> None:
+        super().__init__(guardrail_name="history-reshaper")
+        self.reshape: Final = reshape
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {"structured_messages": self.reshape(list(inputs.get("structured_messages") or []))}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reshape",
+    [lambda rows: [{"role": "system", "content": "Policy"}, *rows], lambda rows: rows[1:]],
+    ids=["row-added", "first-turn-dropped"],
+)
+async def test_a_replayed_note_reshaped_out_of_its_answer_still_reaches_openai_as_commentary(
+    reshape: Callable[[list[object]], list[object]],
+) -> None:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler,
+    )
+
+    noted: Final = {"role": "assistant", "content": "Answer", "provider_specific_fields": {"commentary": "Note"}}
+    data: Final = {
+        "messages": [{"role": "user", "content": "Hi"}, noted, {"role": "user", "content": "And now?"}],
+    }
+
+    await OpenAIChatCompletionsHandler().process_input_messages(data, _PassThroughHistoryReshaper(reshape))
+    items, _ = LiteLLMResponsesTransformationHandler().convert_chat_completion_messages_to_responses_api(
+        data["messages"], replay_openai_history=True
+    )
+
+    assert [
+        (item.get("role"), item.get("phase"))
+        for item in items
+        if isinstance(item, dict) and item.get("role") == "assistant"
+    ] == [("assistant", "commentary"), ("assistant", None)]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [True, False])
 async def test_returned_commentary_masked_without_changing_final_answer(streaming: bool) -> None:

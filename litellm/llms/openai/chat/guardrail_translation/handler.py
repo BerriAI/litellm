@@ -1641,7 +1641,7 @@ def _guardrail_rows(message: Mapping[str, object]) -> Iterator[tuple[Mapping[str
         return
     plain: Final = plain_message(message)
     fields: Final = as_str_mapping(plain.get("provider_specific_fields")) or {}
-    yield {"role": "assistant", "content": commentary}, True
+    yield {"role": "assistant", "content": commentary, "provider_specific_fields": {"phase": "commentary"}}, True
     yield {**plain, "provider_specific_fields": {k: v for k, v in fields.items() if k != "commentary"}}, False
 
 

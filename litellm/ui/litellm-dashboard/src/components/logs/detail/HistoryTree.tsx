@@ -41,6 +41,7 @@ export function HistoryTree({ messages }: HistoryTreeProps) {
             key={index}
             label={msg.role.toUpperCase()}
             content={msg.content}
+            commentary={msg.commentary}
             toolCalls={msg.toolCalls}
             isCompact={true}
           />
