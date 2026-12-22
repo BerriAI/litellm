@@ -195,8 +195,7 @@ class DualCache(BaseCache):
                         {**kwargs, "preserve_newer_response": True} if callable(accept_entry) else kwargs
                     )
                     self.in_memory_cache.set_cache(key, _BACKFILL_VALUE.validate_python(redis_result), **backfill)
-
-                result = redis_result
+                    result = redis_result
 
             print_verbose("get cache: cache result: %s", result)
             return result
@@ -279,8 +278,7 @@ class DualCache(BaseCache):
                     await self.in_memory_cache.async_set_cache(
                         key, _BACKFILL_VALUE.validate_python(redis_result), **backfill
                     )
-
-                result = redis_result
+                    result = redis_result
 
             print_verbose("get cache: cache result: %s", result)
             return result

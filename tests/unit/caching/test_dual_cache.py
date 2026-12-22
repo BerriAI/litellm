@@ -976,3 +976,37 @@ async def test_dual_cache_debug_output_still_includes_cached_values_when_verbose
     assert "async get cache: cache key: k; local_only: False" in out
     assert "in_memory_result: formatted-cached-value" in out
     assert out.count("get cache: cache result: formatted-cached-value") == 2
+
+
+class _FakeRedisGetCache:
+    def __init__(self, value: object) -> None:
+        self._value = value
+
+    def get_cache(self, key: object, parent_otel_span: object = None) -> object:
+        return self._value
+
+    async def async_get_cache(self, key: object, parent_otel_span: object = None) -> object:
+        return self._value
+
+
+def test_dual_cache_get_cache_drops_redis_entry_rejected_by_accept_entry() -> None:
+    memory: Final = InMemoryCache()
+    redis: Final = _FakeRedisGetCache({"timestamp": 100.0, "response": {"id": "stale"}})
+    cache: Final = DualCache(in_memory_cache=memory, redis_cache=redis)  # pyright: ignore[reportArgumentType]
+
+    result: Final = cache.get_cache("k", _accept_entry=lambda entry: False)
+
+    assert result is None
+    assert memory.get_cache("k") is None
+
+
+@pytest.mark.asyncio
+async def test_dual_cache_async_get_cache_drops_redis_entry_rejected_by_accept_entry() -> None:
+    memory: Final = InMemoryCache()
+    redis: Final = _FakeRedisGetCache({"timestamp": 100.0, "response": {"id": "stale"}})
+    cache: Final = DualCache(in_memory_cache=memory, redis_cache=redis)  # pyright: ignore[reportArgumentType]
+
+    result: Final = await cache.async_get_cache("k", _accept_entry=lambda entry: False)
+
+    assert result is None
+    assert memory.get_cache("k") is None
