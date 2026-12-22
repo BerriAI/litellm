@@ -77,7 +77,7 @@ class OAuthScopeResponse:
 
     def deny(self, error: MCPUpstreamAuthError) -> None:
         if error.client_reauth and error.status_code == 401:
-            self._challenge_as_listing(self._forwarded_token_server)
+            self._note_rejected_forwarded_token()
         elif self._is_gateway_challenge(error):
             self._refuse(error)
 
@@ -92,7 +92,7 @@ class OAuthScopeResponse:
     def deny_reauth(self) -> None:
         self._challenge_as_listing(self._reauthorize_as)
 
-    def deny_forwarded_token_when_finished(self) -> None:
+    def _note_rejected_forwarded_token(self) -> None:
         """Challenge once the request's handler is done: answering sooner cancels it before it logs the failure."""
         if self.pending and self._forwarded_token_server is not None:
             self._challenge = self._listing_challenge(self._forwarded_token_server)

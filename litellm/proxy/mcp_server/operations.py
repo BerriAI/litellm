@@ -2298,7 +2298,7 @@ def _challenge_rejected_forwarded_token(server: MCPServer | None, outcome: Serve
         return
     response: Final = get_scope_response()
     if response is not None and isinstance(outcome, ServerListFault) and outcome.tag == "auth_required":
-        response.deny_forwarded_token_when_finished()
+        response.deny(MCPUpstreamAuthError(401, None, server.name, client_reauth=True))
 
 
 async def execute_mcp_tool(

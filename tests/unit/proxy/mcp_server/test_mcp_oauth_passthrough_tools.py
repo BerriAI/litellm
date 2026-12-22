@@ -1020,6 +1020,9 @@ async def test_a_rejected_forwarded_token_challenges_the_tool_call_with_the_gate
     started: Final = await _pending_listing_response(gate, send)
 
     gate.deny(MCPUpstreamAuthError(401, 'Bearer error="invalid_token"', "docs_server_name", client_reauth=True))
+    await asyncio.sleep(0)
+    send.assert_not_awaited()
+    gate.allow()
     await asyncio.wait_for(started, 1)
 
     start, _ = [call.args[0] for call in send.await_args_list]
@@ -1054,21 +1057,6 @@ async def test_a_slow_tool_call_is_answered_200_once_the_hold_runs_out() -> None
     gate.deny(MCPUpstreamAuthError(401, None, "docs", client_reauth=True))
 
     assert [call.args[0]["status"] for call in send.await_args_list] == [200]
-
-
-@pytest.mark.asyncio
-async def test_a_rejection_noted_before_the_call_is_challenged_when_the_handler_finishes() -> None:
-    send: Final = AsyncMock()
-    gate: Final = OAuthScopeResponse(send, "https://gateway.example", "/docs/mcp", forwarded_token_server="docs")
-    started: Final = await _pending_listing_response(gate, send)
-
-    gate.deny_forwarded_token_when_finished()
-    await asyncio.sleep(0)
-    send.assert_not_awaited()
-    gate.allow()
-    await asyncio.wait_for(started, 1)
-
-    assert send.await_args_list[0].args[0]["status"] == 401
 
 
 @pytest.mark.asyncio
