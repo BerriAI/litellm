@@ -604,6 +604,7 @@ _FINISH_REASON_MAP: Final[Mapping[str, OpenAIChatCompletionFinishReason]] = {
     "compaction": "length",
     "pause_turn": "length",
     "model_context_window_exceeded": "length",
+    "schema_enforcement_failed": "length",
     # Cohere
     "COMPLETE": "stop",
     "STOP_SEQUENCE": "stop",

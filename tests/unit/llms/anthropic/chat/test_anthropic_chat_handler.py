@@ -4642,6 +4642,13 @@ def test_streamed_pause_turn_is_an_unfinished_turn_listing_the_query_it_will_run
     assert (pending.status, pending.action.query) == ("in_progress", "next city")
 
 
+def test_streamed_output_that_never_matched_its_schema_is_an_unfinished_turn_that_keeps_its_native_stop_reason():
+    assembled: Final = _assemble_stream(_message_stream_events("schema_enforcement_failed", None))
+
+    assert assembled.choices[0].finish_reason == "length"
+    assert assembled.choices[0].message.provider_specific_fields["stop_reason"] == "schema_enforcement_failed"
+
+
 def test_streamed_end_turn_carries_no_stop_details():
     assembled: Final = _assemble_stream(_message_stream_events("end_turn", None))
 

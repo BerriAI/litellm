@@ -3760,7 +3760,7 @@ STOP_REASON_FIELDS: Final[TypeAdapter[StopReasonFields]] = TypeAdapter(
     Annotated[StopReasonFields, BeforeValidator(_dict_or_empty)]
 )
 
-_STOP_REASONS_KEPT_RAW: Final = frozenset({"refusal", "pause_turn"})
+_STOP_REASONS_KEPT_RAW: Final = frozenset({"refusal", "pause_turn", "schema_enforcement_failed"})
 
 
 def stop_reason_provider_specific_fields(message: Mapping[str, object]) -> Mapping[str, object]:

@@ -2385,6 +2385,49 @@ _PAUSED_OR_CUT: Final = pytest.mark.parametrize(
 )
 
 
+def _schema_enforcement_failed_stream() -> httpx.Response:
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content=_anthropic_sse(
+            {"type": "message_start", "message": {**_anthropic_message().json(), "stop_reason": None}},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "schema_enforcement_failed", "stop_sequence": None, "stop_details": None},
+                "usage": {"output_tokens": 1},
+            },
+            {"type": "message_stop"},
+        ),
+    )
+
+
+def test_responses_over_anthropic_report_output_that_never_matched_its_schema_as_incomplete(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=httpx.Response(
+            200, json={**_anthropic_message().json(), "stop_reason": "schema_enforcement_failed"}
+        )
+    )
+
+    response: Final = litellm.responses(model=_MODEL, input="Extract the name.", api_key="mock_api_key")
+
+    assert _status_and_incomplete_details(response) == ("incomplete", {"reason": "max_output_tokens"})
+
+
+def test_streamed_responses_over_anthropic_end_output_that_never_matched_its_schema_as_incomplete(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(return_value=_schema_enforcement_failed_stream())
+
+    events: Final = list(
+        litellm.responses(model=_MODEL, input="Extract the name.", api_key="mock_api_key", stream=True)
+    )
+
+    assert events[-1].type == "response.incomplete"
+    assert _status_and_incomplete_details(events[-1].response) == ("incomplete", {"reason": "max_output_tokens"})
+
+
 @_PAUSED_OR_CUT
 def test_responses_over_anthropic_report_a_paused_turn_as_completed_with_its_pending_search(
     respx_mock: respx.MockRouter,

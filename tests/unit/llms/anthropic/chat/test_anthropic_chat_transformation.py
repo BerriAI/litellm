@@ -11325,6 +11325,13 @@ def test_pause_turn_is_an_unfinished_turn_that_keeps_its_native_stop_reason():
     assert result.choices[0].message.provider_specific_fields["stop_reason"] == "pause_turn"
 
 
+def test_output_that_never_matched_its_schema_is_an_unfinished_turn_that_keeps_its_native_stop_reason():
+    result: Final = _transform_message_body({**_refusal_message_body("schema_enforcement_failed", None), "content": []})
+
+    assert result.choices[0].finish_reason == "length"
+    assert result.choices[0].message.provider_specific_fields["stop_reason"] == "schema_enforcement_failed"
+
+
 @pytest.mark.parametrize(
     ("content", "expected_calls"),
     [
