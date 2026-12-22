@@ -115,6 +115,11 @@ pub trait MessagesAuth {
         &[]
     }
 
+    /// Whether Python's config passes over a key of this value for the next one it reads.
+    fn is_unset_key(&self, key: &str) -> bool {
+        key.is_empty()
+    }
+
     fn skips_module_api_key(&self, _litellm_params: &LitellmParams) -> bool {
         false
     }

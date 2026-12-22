@@ -27,6 +27,8 @@ pub enum LlmProviders {
     Coralbricks,
     #[strum(serialize = "cortecs")]
     Cortecs,
+    #[strum(serialize = "dashscope")]
+    Dashscope,
     #[strum(serialize = "deepseek")]
     Deepseek,
     #[strum(serialize = "edenai")]
@@ -47,6 +49,8 @@ pub enum LlmProviders {
     Openai,
     #[strum(serialize = "openai_like")]
     OpenaiLike,
+    #[strum(serialize = "opencode_go")]
+    OpencodeGo,
     #[strum(serialize = "openinfer")]
     Openinfer,
     #[strum(serialize = "openrouter")]

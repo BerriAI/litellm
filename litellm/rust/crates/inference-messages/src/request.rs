@@ -228,12 +228,14 @@ pub(super) async fn provider_call(
                 provider_specific_header.as_ref(),
             )?,
             configured_key: configured_key(
+                config,
                 api_key.as_deref(),
                 if config.skips_module_api_key(&connection_params)
-                    || config
-                        .api_key_names()
-                        .iter()
-                        .any(|name| secrets.get(name).is_some_and(|key| !key.is_empty()))
+                    || config.api_key_names().iter().any(|name| {
+                        secrets
+                            .get(name)
+                            .is_some_and(|key| !config.is_unset_key(&key))
+                    })
                 {
                     None
                 } else {
@@ -747,12 +749,13 @@ fn forwarded_headers(
 }
 
 fn configured_key<'a>(
+    config: &dyn BaseMessagesConfig,
     api_key: Option<&'a str>,
     module_api_key: Option<&'a SecretValue>,
 ) -> Option<&'a str> {
     match module_api_key {
         Some(module_key) => api_key
-            .filter(|key| !key.is_empty())
+            .filter(|key| !config.is_unset_key(key))
             .or(Some(module_key.expose())),
         None => api_key,
     }
