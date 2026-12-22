@@ -68,6 +68,7 @@ from litellm.proxy.management_helpers.object_permission_utils import (
     reject_clearing_app_grants,
 )
 from litellm.proxy.management_helpers.ptu_share_guard import raise_if_teams_hold_ptu_shares
+from litellm.proxy.management_helpers.team_secret_manager_settings import organization_without_team_secrets
 from litellm.proxy.management_helpers.utils import (
     get_new_internal_user_defaults,
     management_endpoint_wrapper,
@@ -890,7 +891,7 @@ async def update_organization(
 
         await drop_committed_spend(spend_counter_store, (org_counter(data.organization_id),))
 
-    return response
+    return organization_without_team_secrets(response)
 
 
 async def handle_update_object_permission(
@@ -1090,7 +1091,7 @@ async def update_organization_v2(
             include={"members": True, "teams": True, "litellm_budget_table": True},
         )
 
-    return response
+    return None if response is None else organization_without_team_secrets(response)
 
 
 @router.delete(
@@ -1154,7 +1155,7 @@ async def delete_organization(
                 status_code=404,
                 detail={"error": f"Organization={organization_id} not found"},
             )
-        deleted_orgs.append(deleted_org)
+        deleted_orgs.append(organization_without_team_secrets(deleted_org))
 
     from litellm.proxy.proxy_server import spend_counter_store
 
@@ -1282,7 +1283,7 @@ async def list_organization(
                 # If org_id is provided, ensure user is a member of that org
                 if org_id not in membership_org_ids:
                     # User is not a member of the requested org, return empty list
-                    response = []
+                    response = ()
                 else:
                     where_conditions["organization_id"] = org_id
                     response = await _table(OrganizationRepository(prisma_client)).find_many(
@@ -1306,9 +1307,9 @@ async def list_organization(
                 )
         else:
             # User is not a member of any orgs
-            response = []
+            response = ()
 
-    return response
+    return [organization_without_team_secrets(organization) for organization in response]
 
 
 @router.get(
@@ -1355,7 +1356,7 @@ async def info_organization(
 
     response_pydantic_obj: Final = LiteLLM_OrganizationTableWithMembers.model_validate(response.model_dump())
 
-    return response_pydantic_obj
+    return organization_without_team_secrets(response_pydantic_obj)
 
 
 @router.post(

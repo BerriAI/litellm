@@ -20727,3 +20727,76 @@ async def test_check_org_team_limits_expands_org_access_groups(
         assert exc_info.value.status_code == 400
         assert team_models[0] in str(exc_info.value.detail)
 
+
+
+@pytest.mark.asyncio
+async def test_team_filter_ui_hides_secret_manager_credentials(monkeypatch):
+    from litellm.proxy.management_endpoints.team_endpoints import ui_view_teams
+
+    prisma = AsyncMock()
+    prisma.db.litellm_teamtable.find_many = AsyncMock(
+        return_value=[
+            LiteLLM_TeamTable(
+                team_id="team-1",
+                metadata={
+                    "secret_manager_settings": {
+                        "aws_secret_access_key": "stored-secret",
+                        "aws_region_name": "us-gov-west-1",
+                    }
+                },
+            )
+        ]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+
+    teams = await ui_view_teams(
+        team_id="team",
+        team_alias=None,
+        page=1,
+        page_size=10,
+        user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"),
+    )
+
+    assert [team.metadata for team in teams] == [
+        {"secret_manager_settings": {"aws_secret_access_key": "***REDACTED***", "aws_region_name": "us-gov-west-1"}}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_update_team_refuses_changed_secret_manager_settings_that_keep_masked_credentials(
+    mock_db_client, mock_admin_auth
+):
+    from fastapi import Request
+
+    from litellm.proxy._types import UpdateTeamRequest
+    from litellm.proxy.management_endpoints.team_endpoints import update_team
+
+    stored_row = MagicMock()
+    stored_row.model_dump.return_value = {
+        "team_id": "team-1",
+        "metadata": {
+            "secret_manager_settings": {"aws_secret_access_key": "stored-secret", "aws_region_name": "us-gov-west-1"}
+        },
+    }
+    mock_db_client.db = MagicMock()
+    mock_db_client.db.litellm_teamtable.find_unique = AsyncMock(return_value=stored_row)
+    mock_db_client.db.litellm_teamtable.update = AsyncMock()
+
+    with pytest.raises(ProxyException) as exc_info:
+        await update_team(
+            data=UpdateTeamRequest(
+                team_id="team-1",
+                metadata={
+                    "secret_manager_settings": {
+                        "aws_secret_access_key": "***REDACTED***",
+                        "aws_region_name": "us-gov-west-1",
+                        "aws_sts_endpoint": "https://sts.example.test",
+                    }
+                },
+            ),
+            http_request=MagicMock(spec=Request),
+            user_api_key_dict=mock_admin_auth,
+        )
+
+    assert str(exc_info.value.code) == "400"
+    mock_db_client.db.litellm_teamtable.update.assert_not_awaited()

@@ -244,6 +244,11 @@ from litellm.proxy.management_helpers.team_metadata_validation import (
     TEAM_METADATA_SCHEMA_REGISTRY,
     validate_team_metadata_if_configured,
 )
+from litellm.proxy.management_helpers.team_secret_manager_settings import (
+    MaskedSecretsInChangedSettings,
+    team_update_with_stored_secrets,
+    team_without_secrets,
+)
 from litellm.proxy.management_helpers.utils import (
     MemberWriteTx,
     add_new_member,
@@ -2345,10 +2350,7 @@ async def new_team(
                 )
             )
 
-        try:
-            return team_row.model_dump()
-        except Exception:
-            return team_row.dict()
+        return team_without_secrets(team_row).model_dump()
     except Exception as e:
         raise handle_exception_on_proxy(e)
 
@@ -2834,6 +2836,10 @@ async def update_team(
         access_role: Final = await get_team_access().strongest_role(user_api_key_dict, existing_team)
         if access_role is None:
             team_access_denied()
+        with_stored_secrets: Final = team_update_with_stored_secrets(data, existing_team)
+        if isinstance(with_stored_secrets, MaskedSecretsInChangedSettings):
+            raise HTTPException(status_code=400, detail={"error": with_stored_secrets.detail})
+        data = with_stored_secrets  # rebind-ok: masked secrets a client echoes back must read as the stored ones everywhere below
         if access_role == "team_admin":
             permitted: Final = resolve_team_admin_editable_fields(
                 _general_settings(), SUPPORTED_TEAM_ADMIN_EDITABLE_TEAM_FIELDS
@@ -3287,7 +3293,7 @@ async def update_team(
                 litellm_proxy_admin_name=litellm_proxy_admin_name,
             )
 
-        return {"team_id": team_row.team_id, "data": team_row}
+        return {"team_id": team_row.team_id, "data": team_without_secrets(team_row)}
     except Exception as e:
         raise handle_exception_on_proxy(e)
 
@@ -4243,7 +4249,7 @@ async def team_member_add(
 
     return TeamAddMemberResponse.model_validate(
         {
-            **updated_team.model_dump(),
+            **team_without_secrets(updated_team).model_dump(),
             "updated_users": updated_users,
             "updated_team_memberships": updated_team_memberships,
         }
@@ -4325,7 +4331,7 @@ async def team_member_delete(
         litellm_proxy_admin_name=litellm_proxy_admin_name,
     )
 
-    return existing_team_row
+    return team_without_secrets(existing_team_row)
 
 
 async def _team_member_delete(
@@ -5938,7 +5944,7 @@ async def team_info(
 
         response_object: Final = TeamInfoResponseObject(
             team_id=team_id,
-            team_info=hydrated_team_info,
+            team_info=team_without_secrets(hydrated_team_info),
             keys=keys,
             team_memberships=tuple(
                 TeamInfoMembership.model_validate(
@@ -6126,7 +6132,7 @@ async def _set_team_blocked(
         proxy_logging_obj=proxy_logging_obj,
     )
 
-    return record.model_copy(update=dict.fromkeys(_TEAM_UPDATE_INCLUDE))
+    return team_without_secrets(record.model_copy(update=dict.fromkeys(_TEAM_UPDATE_INCLUDE)))
 
 
 @router.post("/team/block", tags=["team management"], dependencies=[Depends(user_api_key_auth)])
@@ -6243,7 +6249,9 @@ async def list_available_teams(
 
     available_teams_db: Final = await _team_db(prisma_client).find_many(where={"team_id": {"in": available_teams}})
 
-    available_teams_correct_type = [LiteLLM_TeamTable.model_validate(team.model_dump()) for team in available_teams_db]
+    available_teams_correct_type = [
+        team_without_secrets(LiteLLM_TeamTable.model_validate(team.model_dump())) for team in available_teams_db
+    ]
 
     return available_teams_correct_type
 
@@ -6941,7 +6949,7 @@ async def list_team_v2(
         else team_list
     )
     return TeamListResponse(
-        teams=list(team_list_with_caller_membership),
+        teams=[team_without_secrets(team) for team in team_list_with_caller_membership],
         total=total_count,
         page=page,
         page_size=page_size,
@@ -7097,7 +7105,7 @@ async def list_team(
         else:
             returned_responses = [team for team in returned_responses if team.organization_id == organization_id]
 
-    return returned_responses
+    return [team_without_secrets(team) for team in returned_responses]
 
 
 async def get_paginated_teams(
@@ -7198,7 +7206,7 @@ async def ui_view_teams(
         if not teams:
             return []
 
-        return teams
+        return [team_without_secrets(team) for team in teams]
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error searching teams: {e}")
@@ -7330,7 +7338,7 @@ async def append_team_models(
         proxy_logging_obj=proxy_logging_obj,
     )
 
-    return updated_team
+    return team_without_secrets(updated_team)
 
 
 @router.post(
@@ -7413,7 +7421,7 @@ async def team_model_delete(
         proxy_logging_obj=proxy_logging_obj,
     )
 
-    return updated_team
+    return team_without_secrets(updated_team)
 
 
 @router.get(
@@ -7540,7 +7548,7 @@ async def update_team_member_permissions(
             detail={"error": f"Team not found, passed team_id={data.team_id}"},
         )
 
-    return updated_team  # pyright: ignore[reportReturnType]  # prisma row, coerced by this route's response_model
+    return team_without_secrets(updated_team)  # pyright: ignore[reportReturnType]  # prisma row, coerced by this route's response_model
 
 
 @router.post(
