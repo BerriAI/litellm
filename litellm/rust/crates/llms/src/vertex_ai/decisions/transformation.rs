@@ -93,6 +93,14 @@ impl BaseDecisionsConfig for VertexAiDecisionsConfig {
         self.wire.transform_decisions_request(model, request)
     }
 
+    fn logged_request(
+        &self,
+        model: &str,
+        request: &DecisionsIRRequest,
+    ) -> Result<Value, UnsupportedDecisionsRequest> {
+        self.wire.logged_request(model, request)
+    }
+
     fn transform_decisions_response(
         &self,
         sent: &SentRequest<'_>,

@@ -2,6 +2,8 @@ use std::time::Duration;
 
 use litellm_env::Lookup;
 
+pub const DEFAULT_MAX_DOWNLOAD_BYTES: u64 = 50 * 1024 * 1024;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct OcrSettings {
     pub request_timeout: Duration,
@@ -16,7 +18,7 @@ impl Default for OcrSettings {
     fn default() -> Self {
         Self {
             request_timeout: Duration::from_secs(6000),
-            max_download_bytes: megabytes(50.0),
+            max_download_bytes: DEFAULT_MAX_DOWNLOAD_BYTES,
             poll_timeout: Duration::from_secs(120),
             document_intelligence_api_version: "2024-11-30".into(),
             document_intelligence_dpi: 96,
@@ -33,10 +35,7 @@ impl OcrSettings {
                 .get_parsed::<f64>("REQUEST_TIMEOUT")
                 .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
                 .unwrap_or(defaults.request_timeout),
-            max_download_bytes: env
-                .get_parsed::<f64>("MAX_IMAGE_URL_DOWNLOAD_SIZE_MB")
-                .filter(|size| size.is_finite())
-                .map_or(defaults.max_download_bytes, megabytes),
+            max_download_bytes: max_download_bytes(env),
             poll_timeout: env
                 .get_parsed::<i64>("AZURE_OPERATION_POLLING_TIMEOUT")
                 .map_or(defaults.poll_timeout, |seconds| {
@@ -51,6 +50,13 @@ impl OcrSettings {
             ..defaults
         }
     }
+}
+
+/// The most bytes one image or document download may take. Zero turns downloads off
+pub fn max_download_bytes(env: &impl Lookup) -> u64 {
+    env.get_parsed::<f64>("MAX_IMAGE_URL_DOWNLOAD_SIZE_MB")
+        .filter(|size| size.is_finite())
+        .map_or(DEFAULT_MAX_DOWNLOAD_BYTES, megabytes)
 }
 
 fn megabytes(size: f64) -> u64 {

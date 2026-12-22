@@ -290,6 +290,16 @@ pub trait BaseDecisionsConfig: Send + Sync {
         Ok(systemone_body(self.request_model(model), request))
     }
 
+    /// The body a host logs for a call whose remote images are about to be fetched, before their
+    /// bytes are in it
+    fn logged_request(
+        &self,
+        model: &str,
+        request: &DecisionsIRRequest,
+    ) -> Result<Value, UnsupportedDecisionsRequest> {
+        self.transform_decisions_request(model, request)
+    }
+
     fn unwrap_response(&self, payload: Value) -> Value {
         payload
     }

@@ -3,13 +3,14 @@
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use serde_with::{DisplayFromStr, PickFirst, serde_as};
+use serde_with::serde_as;
 
 use litellm_env::Lookup;
 use litellm_llms_types::formats::decisions::{
     DecisionsIRRequest, DecisionsIRResponse, DecisionsIRUsage, OpenAIDecisionInputTokensDetails,
     OpenAIDecisionResponse,
 };
+use litellm_llms_types::serde_compat::FiniteF64;
 use litellm_python_compat::pydantic::ValidatedU64;
 
 use crate::base_llm::decisions::transformation::{
@@ -121,9 +122,9 @@ struct GatewayRouting {
 #[serde_as]
 #[derive(Deserialize)]
 struct GatewayCharge {
-    #[serde_as(as = "PickFirst<(_, DisplayFromStr)>")]
+    #[serde_as(deserialize_as = "FiniteF64")]
     cost: f64,
-    #[serde_as(as = "Option<PickFirst<(_, DisplayFromStr)>>")]
+    #[serde_as(deserialize_as = "Option<FiniteF64>")]
     #[serde(default, rename = "marketCost")]
     market_cost: Option<f64>,
 }
@@ -225,6 +226,7 @@ mod tests {
     #[rstest]
     #[case::system_credentials("system", json!(0.5), json!(2.0), 0.5)]
     #[case::own_key("byok", json!(0.5), json!(2.0), 2.5)]
+    #[case::padded_text("byok", json!(" 0.5 "), json!("1"), 1.5)]
     #[case::amounts_as_text("byok", json!("0.000021"), json!("0.5"), 0.500021)]
     #[case::no_market_cost("byok", json!("0.5"), json!(null), 0.5)]
     fn the_gateway_charge_is_the_reported_cost(

@@ -1,6 +1,6 @@
 //! What a request carries in its body, read by the API it is written in.
 
-use litellm_gateway_inference::decisions;
+use litellm_gateway_inference::decisions::{self, CallerFormat};
 use serde_json::{Map, Value};
 
 use super::{Admit, Api, Reason, Refused};
@@ -21,8 +21,8 @@ pub(in crate::admit) fn fields(_: &Admit, api: Api, fields: &Map<String, Value>)
     .into_iter()
     .chain(match api {
         Api::Messages => messages(fields),
-        Api::Decisions => decisions(fields, false),
-        Api::SystemOne => decisions(fields, true),
+        Api::Decisions => decisions(fields, CallerFormat::OpenAi),
+        Api::SystemOne => decisions(fields, CallerFormat::SystemOne),
     })
     .find(|(_, found)| *found)
     .map(|(over, _)| Reason::new(Refused::Body, over))
@@ -51,7 +51,7 @@ fn messages(fields: &Map<String, Value>) -> Vec<(&'static str, bool)> {
 /// send whole. A body the route cannot read as its request type is Python's too, since Python
 /// drops a value of the wrong type from a field it checks after routing when params are dropped,
 /// where the route refuses the body.
-fn decisions(fields: &Map<String, Value>, systemone: bool) -> Vec<(&'static str, bool)> {
+fn decisions(fields: &Map<String, Value>, format: CallerFormat) -> Vec<(&'static str, bool)> {
     vec![
         (
             "safety_identifier",
@@ -65,7 +65,7 @@ fn decisions(fields: &Map<String, Value>, systemone: bool) -> Vec<(&'static str,
                 .get("extra_headers")
                 .is_some_and(|headers| !decisions::sends_headers_as_python(headers)),
         ),
-        ("unreadable", !decisions::reads_body(systemone, fields)),
+        ("unreadable", !decisions::reads_body(format, fields)),
     ]
 }
 
