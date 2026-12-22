@@ -1669,9 +1669,18 @@ def _generic_silent_snapshot(
             "silent_model",
         ),
         **({"extra_headers": safe_headers} if safe_headers else {}),
+        **_redacted_no_log_marker(kwargs),
         "litellm_metadata": metadata,
         "stream": False,
     }
+
+
+def _redacted_no_log_marker(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    """The client's ``no-log`` for the shadow of a request that ``no_log_mode: redact`` logs, which the shadow
+    otherwise loses with the primary's ``proxy_server_request``."""
+    from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call
+
+    return {"proxy_server_request": {"body": {"no-log": True}}} if is_redacted_no_log_call(kwargs) else {}
 
 
 async def _shadow_admitted(core: EndpointCore, plan: Plan, target: str, kwargs: Mapping[str, object]) -> bool:
