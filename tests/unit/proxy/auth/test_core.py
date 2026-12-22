@@ -2,7 +2,7 @@ import dataclasses
 import threading
 import uuid
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Final, cast
 
 import pytest
@@ -21,10 +21,12 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth import core, master_key_boot_check
+from litellm.proxy.auth.auth_checks import LITELLM_SESSION_TOKEN_PREFIX
 from litellm.proxy.auth.auth_utils import is_authentication_failure
 from litellm.proxy.auth.host.facts import EndUserRow
 from litellm.proxy.auth.host.python import PythonAuthHost
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_bearer_token
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 from litellm.rust_bridge._rust import RustAuth, RustAuthSettings, RustDenial, RustPlan
@@ -189,9 +191,9 @@ def test_a_config_change_while_serving_decides_the_next_request(
     assert _planned(route, token) == expected
 
 
-async def _authenticate(api_key: str) -> UserAPIKeyAuth:
-    request: Final = Request(scope={"type": "http", "headers": [], "method": "POST", "path": "/chat/completions"})
-    request._url = URL(url="/chat/completions")
+async def _authenticate(api_key: str, route: str = "/chat/completions") -> UserAPIKeyAuth:
+    request: Final = Request(scope={"type": "http", "headers": [], "method": "POST", "path": route})
+    request._url = URL(url=route)
     return await user_api_key_auth(
         request=request,
         api_key=api_key,
@@ -235,6 +237,43 @@ async def test_with_the_master_key_disabled_an_unknown_key_is_refused(
     with pytest.raises(ProxyException) as denied:
         _ = await _authenticate(f"Bearer {token}")
     assert (denied.value.code, denied.value.type) == ("401", ProxyErrorTypes.auth_error), denied.value.message
+
+
+def _login_token_for_an_unknown_admin() -> str:
+    expires: Final = (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3]
+    claims: Final = UserAPIKeyAuth(
+        token="ui-token",
+        expires=expires + "+00:00",
+        user_id=f"unknown-{uuid.uuid4().hex}",
+        team_id="litellm-dashboard",
+        user_role=LitellmUserRoles.PROXY_ADMIN,
+    )
+    return encrypt_bearer_token(claims.model_dump_json(exclude_none=True), prefix=LITELLM_SESSION_TOKEN_PREFIX)
+
+
+@pytest.mark.parametrize("disabled", [False, True], ids=["master-key-set", "master-key-disabled-after-startup"])
+@pytest.mark.asyncio
+async def test_a_login_token_authenticates_only_while_the_master_key_is_on(
+    monkeypatch: pytest.MonkeyPatch, disabled: bool
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "<SALT_KEY>")
+    monkeypatch.setattr(master_key_boot_check, "_master_key_disabled_at_load", threading.Event())
+    if disabled:
+        master_key_boot_check.disable_master_key_until_restart()
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "database_url_configured", False)
+    monkeypatch.setattr(proxy_server, "user_custom_auth", None)
+    monkeypatch.setattr(proxy_server, "master_key", None if disabled else f"sk-{uuid.uuid4().hex}")
+    monkeypatch.setattr(proxy_server, "ui_login_enabled", True)
+    token: Final = _login_token_for_an_unknown_admin()
+
+    if disabled:
+        with pytest.raises(ProxyException) as denied:
+            _ = await _authenticate(f"Bearer {token}", "/key/generate")
+        assert (denied.value.code, denied.value.type) == ("401", ProxyErrorTypes.auth_error), denied.value.message
+    else:
+        assert (await _authenticate(f"Bearer {token}", "/key/generate")).user_role == LitellmUserRoles.PROXY_ADMIN
 
 
 @pytest.mark.parametrize(

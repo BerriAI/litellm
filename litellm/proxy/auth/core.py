@@ -146,7 +146,7 @@ def proxy_settings() -> RustAuthSettings:
             premium=proxy_server.premium_user,
             has_db=proxy_server.prisma_client is not None,
             db_configured=proxy_server.prisma_client is not None or proxy_server.database_url_configured,
-            ui_login=proxy_server.ui_login_enabled,
+            ui_login=proxy_server.ui_login_enabled and not master_key_is_disabled(general_settings),
             proxy_budget=litellm.max_budget > 0,
             metrics_require_auth=litellm.require_auth_for_metrics_endpoint is not False,
         ),
