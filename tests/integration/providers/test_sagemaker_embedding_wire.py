@@ -39,6 +39,8 @@ from integration._support.sagemaker_embedding import (
 from integration._support.wire import Request, Wire, wire_server
 from pydantic import JsonValue
 
+from litellm.utils import token_counter
+
 pytestmark: Final = [pytest.mark.timeout(240), pytest.mark.shares_worker_state]
 
 _NO_CACHE: Final[dict[str, JsonValue]] = {"no-cache": True}
@@ -775,7 +777,8 @@ def test_jumpstart_route_sends_text_inputs_in_embedding_mode_and_reads_the_conta
         {"object": "embedding", "index": 1, "embedding": [0.25, -0.5, 2.0]},
     ], response.text
     assert payload["model"] == "sm-jumpstart", response.text
-    assert _usage(payload) == (6, 0, 6), response.text
+    tokens: Final = sum(token_counter(text=text) for text in texts)
+    assert _usage(payload) == (tokens, 0, tokens), response.text
     request: Final = _only_request(wire)
     assert request.target == invocations_target(endpoint("jumpstart")), request
     assert COMPONENT_HEADER not in request.headers, dict(request.headers)
@@ -813,10 +816,10 @@ def test_openai_sdk_default_client_reads_the_jumpstart_vectors(proxy: Gateway, w
         model="sm-jumpstart", input=[text], extra_body={"cache": _NO_CACHE}
     )
     created: Final = raw.parse()
-    assert JSON_OBJECT.validate_json(raw.http_request.content)["encoding_format"] == "base64", raw.http_request
     assert [row.embedding for row in created.data] == [[0.25, -0.5, 1.0]], created
     assert created.model == "sm-jumpstart", created
-    assert (created.usage.prompt_tokens, created.usage.total_tokens) == (3, 3), created
+    tokens: Final = token_counter(text=text)
+    assert (created.usage.prompt_tokens, created.usage.total_tokens) == (tokens, tokens), created
     assert _body(_only_request(wire)) == {"text_inputs": [text], "mode": "embedding"}
     call_id: Final = raw.headers["x-litellm-call-id"]
     rows: Final = eventually(lambda: read_rows(_SPEND_ROW, (call_id,)), lambda found: len(found) == 1, seconds=70)

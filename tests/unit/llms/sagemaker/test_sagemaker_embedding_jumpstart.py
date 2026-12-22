@@ -14,6 +14,7 @@ from litellm.exceptions import UnsupportedParamsError
 from litellm.llms.sagemaker.common_utils import SagemakerError
 from litellm.llms.sagemaker.embedding.transformation import SagemakerEmbeddingConfig
 from litellm.types.utils import EmbeddingResponse
+from litellm.utils import token_counter
 
 ENDPOINT: Final = "my-jumpstart-endpoint"
 MODEL: Final = f"sagemaker/jumpstart/{ENDPOINT}"
@@ -35,14 +36,14 @@ def fake_sagemaker_session(response_body: object) -> tuple[MagicMock, MagicMock]
     return session, client
 
 
+def run_embedding(call: str, **kwargs: object) -> EmbeddingResponse:
+    return asyncio.run(litellm.aembedding(**kwargs)) if call == "async" else litellm.embedding(**kwargs)
+
+
 def embed(call: str, response_body: object, **kwargs: object) -> tuple[EmbeddingResponse, MagicMock]:
     session, client = fake_sagemaker_session(response_body)
     with patch("boto3.Session", return_value=session):
-        result: Final = (
-            asyncio.run(litellm.aembedding(**{"model": MODEL, **AWS_PARAMS, **kwargs}))
-            if call == "async"
-            else litellm.embedding(**{"model": MODEL, **AWS_PARAMS, **kwargs})
-        )
+        result: Final = run_embedding(call, **{"model": MODEL, **AWS_PARAMS, **kwargs})
     return result, client
 
 
@@ -62,16 +63,18 @@ def float32s(encoded: str) -> list[float]:
 
 @pytest.mark.parametrize("call", ["sync", "async"])
 @pytest.mark.parametrize(
-    ("input", "text_inputs", "words"),
+    ("input", "text_inputs"),
     [
-        ("hello big world", ["hello big world"], 3),
-        (["hello big world", "good morning"], ["hello big world", "good morning"], 5),
+        ("hello big world", ["hello big world"]),
+        (["hello big world", "good morning"], ["hello big world", "good morning"]),
+        (["这是一个用于测试的中文句子，它包含了很多个汉字和标点符号。"], ["这是一个用于测试的中文句子，它包含了很多个汉字和标点符号。"]),
     ],
 )
 def test_input_goes_out_as_a_text_inputs_list_in_embedding_mode_to_the_bare_endpoint(
-    call: str, input: str | list[str], text_inputs: list[str], words: int
+    call: str, input: str | list[str], text_inputs: list[str]
 ) -> None:
     result, client = embed(call, {"embedding": VECTORS[: len(text_inputs)]}, input=input)
+    tokens: Final = sum(token_counter(text=text) for text in text_inputs)
 
     assert sent(client)["EndpointName"] == ENDPOINT
     assert sent_body(client) == {"text_inputs": text_inputs, "mode": "embedding"}
@@ -81,7 +84,19 @@ def test_input_goes_out_as_a_text_inputs_list_in_embedding_mode_to_the_bare_endp
         ("embedding", index, vector) for index, vector in enumerate(VECTORS[: len(text_inputs)])
     ]
     assert result.usage is not None
-    assert (result.usage.prompt_tokens, result.usage.completion_tokens, result.usage.total_tokens) == (words, 0, words)
+    assert (result.usage.prompt_tokens, result.usage.completion_tokens, result.usage.total_tokens) == (tokens, 0, tokens)
+
+
+@pytest.mark.parametrize("call", ["sync", "async"])
+@pytest.mark.parametrize("input", [[1985, 505, 13], [[1985, 505, 13, 1137]], ["hello", 505]])
+def test_token_id_input_answers_400_without_calling_the_endpoint(call: str, input: list[object]) -> None:
+    session, client = fake_sagemaker_session({"embedding": VECTORS[:1]})
+    with patch("boto3.Session", return_value=session), pytest.raises(litellm.BadRequestError) as rejected:
+        run_embedding(call, model=MODEL, input=input, **AWS_PARAMS)
+
+    client.invoke_endpoint.assert_not_called()
+    assert rejected.value.status_code == 400
+    assert "only take text input" in rejected.value.message
 
 
 @pytest.mark.parametrize(

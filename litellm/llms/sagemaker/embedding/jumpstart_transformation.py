@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
+from litellm.litellm_core_utils.token_counter import token_counter
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.embedding.transformation import BaseEmbeddingConfig, with_base64_embeddings
 from litellm.types.llms.openai import AllMessageValues
@@ -20,7 +21,7 @@ from ..common_utils import SagemakerError
 SUPPORTED_OPENAI_PARAMS: Final = ("encoding_format",)
 SERVED_ENCODING_FORMATS: Final = ("float", "base64")
 EMBEDDING_MODE: Final = "embedding"
-_TEXT_INPUTS: Final = TypeAdapter(tuple[object, ...])
+_TEXTS: Final = TypeAdapter(list[str])
 
 
 class JumpStartEmbeddingsPayload(BaseModel):
@@ -28,10 +29,24 @@ class JumpStartEmbeddingsPayload(BaseModel):
     embedding: tuple[tuple[float, ...], ...]
 
 
-def _word_count(request_data: Mapping[str, object] | None) -> int:
-    text_inputs: Final = (request_data or {}).get("text_inputs")
-    items: Final = _TEXT_INPUTS.validate_python(text_inputs) if isinstance(text_inputs, list) else ()
-    return sum(len(item.split()) for item in items if isinstance(item, str))
+def _text_inputs(input: "AllEmbeddingInputValues") -> list[str]:  # mutable-ok: the request body is JSON
+    if isinstance(input, str):
+        return [input]
+    try:
+        return _TEXTS.validate_python(input)
+    except ValidationError as e:
+        raise SagemakerError(
+            status_code=400,
+            message="JumpStart sentence-similarity endpoints only take text input, not token ids.",
+        ) from e
+
+
+def _prompt_tokens(request_data: Mapping[str, object] | None) -> int:
+    try:
+        texts: Final = _TEXTS.validate_python((request_data or {}).get("text_inputs"))
+    except ValidationError:
+        return 0
+    return sum(token_counter(text=text) for text in texts)
 
 
 class SagemakerJumpStartEmbeddingConfig(BaseEmbeddingConfig):
@@ -76,7 +91,7 @@ class SagemakerJumpStartEmbeddingConfig(BaseEmbeddingConfig):
         caller_fields: Final = {k: v for k, v in optional_params.items() if k not in SUPPORTED_OPENAI_PARAMS}
         return {
             **caller_fields,
-            "text_inputs": [input] if isinstance(input, str) else input,
+            "text_inputs": _text_inputs(input),
             "mode": EMBEDDING_MODE,
         }
 
@@ -99,7 +114,7 @@ class SagemakerJumpStartEmbeddingConfig(BaseEmbeddingConfig):
                 message=f"Unexpected JumpStart response. Expected {{'embedding': [[...]]}}: {e}",
             )
 
-        prompt_tokens: Final = _word_count(request_data)
+        prompt_tokens: Final = _prompt_tokens(request_data)
         response: Final = model_response.model_copy(
             update={
                 "object": "list",
