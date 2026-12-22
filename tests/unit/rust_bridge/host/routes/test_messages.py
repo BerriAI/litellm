@@ -728,6 +728,23 @@ def test_an_upstream_status_maps_through_the_provider_error_class() -> None:
     assert mapped.__context__ is upstream
 
 
+@pytest.mark.parametrize("provider", ["anthropic", "azure_ai", "bedrock_mantle"])
+@pytest.mark.parametrize("status", [400, 408, 413, 429, 500, 529])
+def test_an_upstream_failure_keeps_the_provider_reply_on_the_exception(status: int, provider: str) -> None:
+    body: Final = {"type": "error", "error": {"type": "api_error", "message": "caf\u00e9"}}
+    upstream: Final = ValueError(status, json.dumps(body, ensure_ascii=False))
+    upstream.headers = [  # pyright: ignore[reportAttributeAccessIssue]  # set by the native host
+        ("content-type", "application/json"),
+        ("content-encoding", "gzip"),
+    ]
+
+    mapped: Final = messages_host.map_failure(upstream, {"model": _ADAPTIVE_OPUS}, provider)
+
+    reply: Final = getattr(mapped, "response", None)
+    assert isinstance(reply, httpx.Response)
+    assert (reply.status_code, reply.json()) == (getattr(mapped, "status_code", None), body)
+
+
 @pytest.mark.parametrize(
     ("body", "expected"),
     [
