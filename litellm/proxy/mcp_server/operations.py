@@ -56,6 +56,7 @@ from typing_extensions import ReadOnly, TypedDict, Unpack, assert_never
 from litellm._logging import verbose_logger
 from litellm.constants import (
     MAXIMUM_TRACEBACK_LINES_TO_LOG,
+    MCP_SPEND_LOG_MODEL_PREFIX,
     MCP_TOOL_LISTING_TIMEOUT,
 )
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
@@ -2340,7 +2341,10 @@ async def execute_mcp_tool(
         request_state=request_state,
         flatten_url_elicitation=flatten_url_elicitation,
     )
-    return await GatewayOperations().execute(operation, context)
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    async with proxy_logging_obj.alert_if_hanging(f"{MCP_SPEND_LOG_MODEL_PREFIX}{name}", user_api_key_auth):
+        return await GatewayOperations().execute(operation, context)
 
 
 async def _execute_mcp_tool(
@@ -3983,6 +3987,7 @@ async def _execute_handle_list_tools(
         from mcp.types import Tool
 
         from litellm.proxy.mcp_server.artifact_tools import artifact_tool_definitions
+        from litellm.proxy.mcp_server.memory_tools import memory_definitions
         from litellm.proxy.mcp_server.tool_search import (
             get_mcp_proxy_tool_definitions,
             get_virtual_tool_definitions,
@@ -4002,6 +4007,7 @@ async def _execute_handle_list_tools(
             return ListToolsResult(
                 tools=[
                     *(await artifact_tool_definitions(user_api_key_auth, mcp_servers)),
+                    *(await memory_definitions(user_api_key_auth, mcp_servers)),
                     *(Tool.model_validate(d) for d in get_virtual_tool_definitions()),
                 ]
             )
@@ -4077,17 +4083,19 @@ async def _execute_mcp_server_tool_call(
         # CallToolResult instead of raising out of the protocol handler.
         if not context.mcp_proxy_mode:
             from litellm.proxy.mcp_server.artifact_tools import dispatch_artifact_tool
+            from litellm.proxy.mcp_server.memory_tools import dispatch_memory_tool
 
-            artifact_tool_result: Final = await dispatch_artifact_tool(
-                params.name,
-                params.arguments,
-                user_api_key_auth,
-                scoped_to=mcp_servers,
-                raw_headers=raw_headers,
-                client_ip=_client_ip,
-            )
-            if artifact_tool_result is not None:
-                return artifact_tool_result
+            for dispatch in (dispatch_artifact_tool, dispatch_memory_tool):
+                native_result = await dispatch(
+                    params.name,
+                    params.arguments,
+                    user_api_key_auth,
+                    scoped_to=mcp_servers,
+                    raw_headers=raw_headers,
+                    client_ip=_client_ip,
+                )
+                if native_result is not None:
+                    return native_result
 
         virtual_tool_result: Final = await _dispatch_virtual_mcp_tool(
             name=params.name,

@@ -31,6 +31,7 @@ from litellm.router_strategy.complexity_router.context_compaction import (
 )
 from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES
 from litellm.types.router import Deployment
+from tests.unit.conftest import write_cost_map_field
 
 pytestmark: Final = [pytest.mark.asyncio, pytest.mark.usefixtures("local_model_cost_map")]
 SCHEMA: Final = {"type": "object", "properties": {"code": {"type": "string"}}}
@@ -341,11 +342,28 @@ async def test_uncompactable_overflow_uses_explicit_context_fallback(
     assert "compaction" not in json.loads(compactor.calls[0].request.content)
 
 
+async def test_claude_on_google_cloud_compacts_natively_where_its_cost_row_says_so() -> None:
+    rows: Final = {
+        key: row for key, row in litellm.model_cost.items() if row.get("litellm_provider") == "anthropic_google_cloud"
+    }
+    flagged: Final = {key: row.get("supports_anthropic_compaction") is True for key, row in rows.items()}
+
+    assert any(flagged.values())
+    assert {key: native.get_native_compaction_provider({"model": key}) is not None for key in rows} == flagged
+    assert {
+        key: native.get_native_compaction_provider(
+            {"model": key.split("/", 1)[1], "custom_llm_provider": "anthropic_google_cloud"}
+        )
+        is not None
+        for key in rows
+    } == flagged
+
+
 @pytest.mark.parametrize("escalate", [False, True])
 async def test_no_native_compactor_respects_explicit_escalation(
     wire: tuple[respx.Route, respx.Route], monkeypatch: pytest.MonkeyPatch, escalate: bool,
 ) -> None:
-    monkeypatch.setitem(litellm.model_cost["summary-fixture"], "supports_anthropic_compaction", False)
+    write_cost_map_field(monkeypatch, "summary-fixture", "supports_anthropic_compaction", False)
     router: Final = make_router(settings={"enable_context_window_escalation": escalate})
     compactor, answer = wire
     compactor.mock(return_value=httpx.Response(200, json={**native_reply().json(),
