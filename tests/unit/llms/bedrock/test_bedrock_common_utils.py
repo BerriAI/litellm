@@ -16,6 +16,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_capability_model,
     bedrock_refuses_logit_bias,
     bedrock_strict_tools_fallback,
+    bedrock_batch_record_takes_native_output,
     bedrock_chat_uses_native_structured_output,
     bedrock_model_name_without_provider,
     deployment_model_info,
@@ -2829,6 +2830,42 @@ def test_bare_bedrock_claude_rows_default_to_native_output_when_their_profiles_d
         and not _bare_row_defaults_to_native_output(model_map, bare_key)
     )
     assert disagreeing == ()
+
+
+def _native_output_default_only_in_the_bedrock_config(provider: str) -> dict[str, object]:
+    return {
+        "litellm_provider": provider,
+        "mode": "chat",
+        "supports_native_structured_output": False,
+        "bedrock_provider_config": {"supports_native_structured_output_by_default": True},
+    }
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_bedrock_batch_takes_native_output_when_the_row_sets_it_only_in_its_bedrock_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model: Final = "us.anthropic.claude-native-default-in-config"
+    monkeypatch.setitem(litellm.model_cost, model, _native_output_default_only_in_the_bedrock_config("bedrock_converse"))
+    response_format: Final = {
+        "type": "json_schema",
+        "json_schema": {"name": "out", "schema": {"type": "object", "properties": {"city": {"type": "string"}}}},
+    }
+
+    assert bedrock_batch_record_takes_native_output(model, response_format) is True
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_mantle_chat_takes_native_output_when_the_row_sets_it_only_in_its_bedrock_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "bedrock_mantle/anthropic.claude-native-default-in-config",
+        _native_output_default_only_in_the_bedrock_config("bedrock_mantle"),
+    )
+
+    assert _bedrock_native_output_flag("anthropic.claude-native-default-in-config", "bedrock_mantle", None) is True
 
 
 def test_bedrock_response_stream_shape_is_unavailable_when_botocore_describes_the_service_as_a_list():

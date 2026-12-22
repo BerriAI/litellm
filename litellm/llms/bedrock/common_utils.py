@@ -37,6 +37,7 @@ from pydantic import ConfigDict, TypeAdapter, ValidationError
 import litellm
 from litellm import verbose_logger
 from litellm.constants import DROP_UNSUPPORTED_PARAMS_HINT
+from litellm.cost.row_configs import with_row_configs
 from litellm.litellm_core_utils.aws_partition import (
     get_aws_dns_suffix,
     get_bedrock_arn_region,
@@ -54,6 +55,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_values
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     schema_property_count,
@@ -388,7 +390,7 @@ def _bedrock_native_output_flag(
 def _map_native_output_flag(map_keys: tuple[str, ...]) -> bool | None:
     from litellm.utils import bedrock_native_output_flag
 
-    entries: Final = (_model_cost_entry(key) for key in map_keys)
+    entries: Final = (_model_cost_row_as_read(key) for key in map_keys)
     flags: Final = (bedrock_native_output_flag(entry) for entry in entries if entry is not None)
     return next((flag for flag in flags if flag is not None), None)
 
@@ -398,9 +400,9 @@ def _bedrock_map_flag(model: str, key: str) -> bool | None:
     flags: Final = (
         (entry or {}).get(key)
         for entry in (
-            _model_cost_entry(f"bedrock/{routed}"),
-            _model_cost_entry(routed),
-            _model_cost_entry(split_bedrock_region_path(model)[1]),
+            _model_cost_row_as_read(f"bedrock/{routed}"),
+            _model_cost_row_as_read(routed),
+            _model_cost_row_as_read(split_bedrock_region_path(model)[1]),
         )
     )
     return next((flag for flag in flags if isinstance(flag, bool)), None)
@@ -1339,9 +1341,23 @@ def bedrock_price_region(
 _MODEL_COST_ENTRY_ADAPTER: Final = TypeAdapter(dict[str, object])
 
 
+def _model_cost_row(key: str) -> object:
+    return litellm.model_cost.get(key)
+
+
 def _model_cost_entry(key: str) -> Mapping[str, object] | None:
-    raw: Final = litellm.model_cost.get(key)
+    raw: Final = _model_cost_row(key)
     return None if raw is None else _MODEL_COST_ENTRY_ADAPTER.validate_python(raw)
+
+
+def _model_cost_row_as_read(key: str) -> Mapping[str, object] | None:
+    raw: Final = _model_cost_row(key)
+    if raw is None:
+        return None
+    return with_row_configs(
+        _MODEL_COST_ENTRY_ADAPTER.validate_python(raw),
+        registered=raw.registered_fields if isinstance(raw, AliasedCostEntry) else frozenset(),
+    )
 
 
 def _cost_map_row_names_a_provider(key: str) -> bool:
