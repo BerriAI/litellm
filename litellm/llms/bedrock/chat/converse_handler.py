@@ -40,6 +40,114 @@ if TYPE_CHECKING:
 _REQUEST_IDENTITY: Final = TypeAdapter(Mapping[str, object])
 
 
+def _cache_control_from_bedrock_cache_point(cache_point: object) -> dict[str, object]:
+    marker: dict[str, object] = {"type": "ephemeral"}
+    if isinstance(cache_point, Mapping):
+        ttl = cache_point.get("ttl")
+        if ttl in ("5m", "1h"):
+            marker["ttl"] = ttl
+    return marker
+
+
+def _bedrock_tool_block_name(block: Mapping[str, object]) -> str | None:
+    for key in ("toolSpec", "systemTool"):
+        inner = block.get(key)
+        if isinstance(inner, Mapping):
+            name = inner.get("name")
+            if isinstance(name, str) and name:
+                return name
+    return None
+
+
+def _logged_tool_name(tool: Mapping[str, object]) -> str | None:
+    function = tool.get("function")
+    if isinstance(function, Mapping):
+        name = function.get("name")
+        if isinstance(name, str) and name:
+            return name
+    name = tool.get("name")
+    if isinstance(name, str) and name:
+        return name
+    return _bedrock_tool_block_name(tool)
+
+
+def _record_applied_tool_cache_points(
+    logging_obj: LiteLLMLoggingObject,
+    request_data: Mapping[str, object],
+) -> None:
+    """Mirror Bedrock Converse ``toolConfig.tools`` ``cachePoint`` markers onto logged tools.
+
+    Bedrock Converse appends ``cachePoint`` blocks (including from
+    ``cache_control_injection_points`` with ``location: "tool_config"``) only
+    during request transformation, after callers have assembled
+    ``optional_params["tools"]``. Copying those markers onto the logging
+    snapshot makes them visible to observability callbacks without mutating
+    the wire request or affecting gateway spend attribution (#34758).
+    """
+    tool_config = request_data.get("toolConfig")
+    if not isinstance(tool_config, Mapping):
+        return
+    wire_tools = tool_config.get("tools")
+    if not isinstance(wire_tools, (list, tuple)):
+        return
+
+    model_call_details = getattr(logging_obj, "model_call_details", None)
+    if not isinstance(model_call_details, dict):
+        return
+    raw_optional_params = model_call_details.get("optional_params")
+    if not isinstance(raw_optional_params, Mapping):
+        raw_optional_params = getattr(logging_obj, "optional_params", None)
+    if not isinstance(raw_optional_params, Mapping):
+        return
+    logged_tools = raw_optional_params.get("tools")
+    if not isinstance(logged_tools, (list, tuple)) or not logged_tools:
+        return
+
+    non_cache_wire_tools: list[Mapping[str, object]] = []
+    markers_by_name: dict[str, dict[str, object]] = {}
+    markers_by_index: dict[int, dict[str, object]] = {}
+    for block in wire_tools:
+        if not isinstance(block, Mapping):
+            continue
+        if "cachePoint" in block:
+            if not non_cache_wire_tools:
+                continue
+            marker = _cache_control_from_bedrock_cache_point(block.get("cachePoint"))
+            preceding_idx = len(non_cache_wire_tools) - 1
+            preceding_name = _bedrock_tool_block_name(non_cache_wire_tools[-1])
+            markers_by_index[preceding_idx] = marker
+            if preceding_name is not None:
+                markers_by_name[preceding_name] = marker
+        else:
+            non_cache_wire_tools.append(block)
+
+    if not markers_by_index:
+        return
+
+    same_tool_count = len(non_cache_wire_tools) == len(logged_tools)
+    updated_tools: list[object] = list(logged_tools)
+    changed = False
+    for idx, tool in enumerate(logged_tools):
+        if not isinstance(tool, Mapping) or tool.get("cache_control") is not None:
+            continue
+        tool_name = _logged_tool_name(tool)
+        marker = markers_by_name.get(tool_name) if tool_name is not None else None
+        if marker is None and same_tool_count:
+            marker = markers_by_index.get(idx)
+        if marker is not None:
+            updated_tools[idx] = {**tool, "cache_control": marker}
+            changed = True
+
+    if not changed:
+        return
+
+    updated_optional_params = {**raw_optional_params, "tools": updated_tools}
+    logging_obj.optional_params = updated_optional_params
+    model_call_details["optional_params"] = updated_optional_params
+    if "tools" in model_call_details:
+        model_call_details["tools"] = updated_tools
+
+
 def make_sync_call(
     client: HTTPHandler | None,
     api_base: str,
@@ -162,6 +270,7 @@ class BedrockConverseLLM(BaseAWSLLM):
         )
 
         ## LOGGING
+        _record_applied_tool_cache_points(logging_obj, request_data)
         logging_obj.pre_call(
             input=messages,
             api_key="",
@@ -235,6 +344,7 @@ class BedrockConverseLLM(BaseAWSLLM):
         )
 
         ## LOGGING
+        _record_applied_tool_cache_points(logging_obj, request_data)
         # The Rust path already logged this request's pre_call before handing
         # it here, and it only declines before the provider is called, so this
         # is the same attempt continuing rather than a second one.
@@ -466,6 +576,7 @@ class BedrockConverseLLM(BaseAWSLLM):
         )
 
         ## LOGGING
+        _record_applied_tool_cache_points(logging_obj, _data)
         logging_obj.pre_call(
             input=messages,
             api_key="",
