@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use crate::base_llm::messages::context::MessagesModelCapabilities;
@@ -1066,11 +1067,19 @@ fn is_surfaced_gateway_call(block: &ContentBlock) -> bool {
             .is_some_and(|id| id.starts_with(SURFACED_GATEWAY_CALL_ID_PREFIX))
 }
 
+fn round_and_model_id(surfaced: &str) -> (u64, &str) {
+    let tagged = surfaced
+        .strip_prefix(SURFACED_GATEWAY_CALL_ID_PREFIX)
+        .unwrap_or(surfaced);
+    tagged
+        .split_once('_')
+        .filter(|(round, _)| !round.is_empty() && round.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|(round, id)| Some((round.parse().ok()?, id)))
+        .unwrap_or((0, tagged))
+}
+
 fn model_tool_use_id(surfaced: Option<String>) -> Option<String> {
-    surfaced.map(|id| {
-        id.strip_prefix(SURFACED_GATEWAY_CALL_ID_PREFIX)
-            .map_or_else(|| id.clone(), str::to_owned)
-    })
+    surfaced.map(|id| round_and_model_id(&id).1.to_owned())
 }
 
 fn replayed_gateway_call(block: ContentBlock) -> ContentBlock {
@@ -1111,7 +1120,10 @@ fn surfaced_gateway_call_ids(message: &Message) -> HashSet<String> {
     }
 }
 
-fn gateway_rounds(blocks: Vec<ContentBlock>, call_ids: &HashSet<String>) -> Vec<GatewayRound> {
+fn gateway_rounds(
+    blocks: Vec<ContentBlock>,
+    call_ids: &HashSet<String>,
+) -> BTreeMap<Reverse<u64>, GatewayRound> {
     let answered: HashSet<String> = blocks
         .iter()
         .filter(|block| is_other_block(block, MCP_TOOL_RESULT))
@@ -1125,28 +1137,31 @@ fn gateway_rounds(blocks: Vec<ContentBlock>, call_ids: &HashSet<String>) -> Vec<
                 .as_ref()
                 .is_some_and(|id| answered.contains(id))
     };
-    let kept = blocks.into_iter().filter(|block| {
-        !is_surfaced_gateway_call(block)
-            || block.id.as_ref().is_some_and(|id| answered.contains(id))
-    });
-    let (rounds, _) = kept.fold(
-        (Vec::<GatewayRound>::new(), false),
-        |(mut rounds, after_answer), block| {
-            let answer = is_answer(&block);
-            if rounds.is_empty() || (after_answer && !answer) {
-                rounds.push(GatewayRound::default());
+    let round_of = |block: &ContentBlock| {
+        let surfaced_id = if is_surfaced_gateway_call(block) {
+            block.id.as_deref()
+        } else if is_answer(block) {
+            block.tool_use_id.as_deref()
+        } else {
+            None
+        };
+        surfaced_id.map_or(0, |id| round_and_model_id(id).0)
+    };
+    blocks
+        .into_iter()
+        .filter(|block| {
+            !is_surfaced_gateway_call(block)
+                || block.id.as_ref().is_some_and(|id| answered.contains(id))
+        })
+        .fold(BTreeMap::new(), |mut rounds, block| {
+            let round: &mut GatewayRound = rounds.entry(Reverse(round_of(&block))).or_default();
+            match (is_answer(&block), is_surfaced_gateway_call(&block)) {
+                (true, _) => round.results.push(replayed_gateway_result(block)),
+                (false, true) => round.calls.push(replayed_gateway_call(block)),
+                (false, false) => round.calls.push(block),
             }
-            if let Some(round) = rounds.last_mut() {
-                match (answer, is_surfaced_gateway_call(&block)) {
-                    (true, _) => round.results.push(replayed_gateway_result(block)),
-                    (false, true) => round.calls.push(replayed_gateway_call(block)),
-                    (false, false) => round.calls.push(block),
-                }
-            }
-            (rounds, answer)
-        },
-    );
-    rounds
+            rounds
+        })
 }
 
 fn results_message(results: Vec<ContentBlock>) -> Message {
@@ -1181,11 +1196,11 @@ fn with_gateway_calls_replayed(message: Message) -> (Vec<Message>, Vec<ContentBl
         MessageContent::Blocks(blocks) if !call_ids.is_empty() => {
             let mut rounds = gateway_rounds(blocks, &call_ids);
             let trailing_results = rounds
-                .last_mut()
+                .get_mut(&Reverse(0))
                 .map(|round| std::mem::take(&mut round.results))
                 .unwrap_or_default();
             let messages = rounds
-                .into_iter()
+                .into_values()
                 .flat_map(|round| round_messages(&message.role, &message.extra, round))
                 .collect();
             (messages, trailing_results)

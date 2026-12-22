@@ -291,9 +291,9 @@ mod tests {
             {"role": "user", "content": "add 2 and 3, and read /etc/hostname"},
             {"role": "assistant", "content": [
                 {"type": "text", "text": "Adding and reading."},
-                {"type": "mcp_tool_use", "id": "litellm_mcp_toolu_add", "name": "add", "server_name": "math", "input": {"a": 2, "b": 3}},
-                {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": "/etc/hostname"}},
-                {"type": "mcp_tool_result", "tool_use_id": "litellm_mcp_toolu_add", "is_error": false, "content": [{"type": "text", "text": "5"}]}
+                {"type": "mcp_tool_use", "id": "litellm_mcp_0_toolu_add", "name": "add", "server_name": "math", "input": {"a": 2, "b": 3}},
+                {"type": "mcp_tool_result", "tool_use_id": "litellm_mcp_0_toolu_add", "is_error": false, "content": [{"type": "text", "text": "5"}]},
+                {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": "/etc/hostname"}}
             ]},
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_read", "content": "laptop"}]}
         ]),
@@ -310,20 +310,22 @@ mod tests {
             ]}
         ]),
     )]
-    #[case::mcp_gateway_calls_from_an_earlier_round(
+    #[case::mcp_gateway_calls_from_earlier_rounds(
         json!([
-            {"role": "user", "content": "add 2 and 3 and 4 and 5, then read /etc/hostname"},
+            {"role": "user", "content": "add 2 and 3 and 4 and 5, add 1 and 1, then read /etc/hostname"},
             {"role": "assistant", "content": [
-                {"type": "mcp_tool_use", "id": "litellm_mcp_toolu_add", "name": "add", "server_name": "math", "input": {"a": 2, "b": 3}},
-                {"type": "mcp_tool_use", "id": "litellm_mcp_toolu_add_more", "name": "add", "server_name": "math", "input": {"a": 4, "b": 5}},
-                {"type": "mcp_tool_result", "tool_use_id": "litellm_mcp_toolu_add", "is_error": false, "content": [{"type": "text", "text": "5"}]},
-                {"type": "mcp_tool_result", "tool_use_id": "litellm_mcp_toolu_add_more", "is_error": false, "content": [{"type": "text", "text": "9"}]},
+                {"type": "mcp_tool_use", "id": "litellm_mcp_2_toolu_add", "name": "add", "server_name": "math", "input": {"a": 2, "b": 3}},
+                {"type": "mcp_tool_result", "tool_use_id": "litellm_mcp_2_toolu_add", "is_error": false, "content": [{"type": "text", "text": "5"}]},
+                {"type": "mcp_tool_use", "id": "litellm_mcp_2_toolu_add_more", "name": "add", "server_name": "math", "input": {"a": 4, "b": 5}},
+                {"type": "mcp_tool_result", "tool_use_id": "litellm_mcp_2_toolu_add_more", "is_error": false, "content": [{"type": "text", "text": "9"}]},
+                {"type": "mcp_tool_use", "id": "litellm_mcp_1_toolu_add_ones", "name": "add", "server_name": "math", "input": {"a": 1, "b": 1}},
+                {"type": "mcp_tool_result", "tool_use_id": "litellm_mcp_1_toolu_add_ones", "is_error": false, "content": [{"type": "text", "text": "2"}]},
                 {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": "/etc/hostname"}}
             ]},
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_read", "content": "laptop"}]}
         ]),
         json!([
-            {"role": "user", "content": "add 2 and 3 and 4 and 5, then read /etc/hostname"},
+            {"role": "user", "content": "add 2 and 3 and 4 and 5, add 1 and 1, then read /etc/hostname"},
             {"role": "assistant", "content": [
                 {"type": "tool_use", "id": "toolu_add", "name": "add", "input": {"a": 2, "b": 3}},
                 {"type": "tool_use", "id": "toolu_add_more", "name": "add", "input": {"a": 4, "b": 5}}
@@ -331,6 +333,12 @@ mod tests {
             {"role": "user", "content": [
                 {"type": "tool_result", "tool_use_id": "toolu_add", "content": [{"type": "text", "text": "5"}], "is_error": false},
                 {"type": "tool_result", "tool_use_id": "toolu_add_more", "content": [{"type": "text", "text": "9"}], "is_error": false}
+            ]},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_add_ones", "name": "add", "input": {"a": 1, "b": 1}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_add_ones", "content": [{"type": "text", "text": "2"}], "is_error": false}
             ]},
             {"role": "assistant", "content": [
                 {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": "/etc/hostname"}}
@@ -341,7 +349,7 @@ mod tests {
     #[case::mcp_gateway_call_that_lost_its_result(
         json!([
             {"role": "assistant", "content": [
-                {"type": "mcp_tool_use", "id": "litellm_mcp_toolu_add", "name": "add", "server_name": "math", "input": {}},
+                {"type": "mcp_tool_use", "id": "litellm_mcp_0_toolu_add", "name": "add", "server_name": "math", "input": {}},
                 {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {}}
             ]},
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_read", "content": "laptop"}]}

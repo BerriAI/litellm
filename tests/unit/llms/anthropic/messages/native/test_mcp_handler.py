@@ -1,4 +1,6 @@
+from collections.abc import Callable, Sequence
 from importlib import import_module
+from itertools import chain
 from typing import Final
 from unittest.mock import AsyncMock, patch
 
@@ -495,17 +497,19 @@ GATEWAY_ADD_MORE_CALL: Final = {"type": "tool_use", "id": "toolu_add_more", "nam
 CLIENT_READ_CALL: Final = {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": "/etc/hostname"}}
 SURFACED_ADD_CALL: Final = {
     "type": "mcp_tool_use",
-    "id": "litellm_mcp_toolu_add",
+    "id": "litellm_mcp_0_toolu_add",
     "name": "add",
     "server_name": "math",
     "input": {"a": 2, "b": 3},
 }
 SURFACED_ADD_RESULT: Final = {
     "type": "mcp_tool_result",
-    "tool_use_id": "litellm_mcp_toolu_add",
+    "tool_use_id": "litellm_mcp_0_toolu_add",
     "is_error": False,
     "content": [{"type": "text", "text": "5"}],
 }
+SURFACED_ADD_CALL_FROM_AN_EARLIER_ROUND: Final = {**SURFACED_ADD_CALL, "id": "litellm_mcp_1_toolu_add"}
+SURFACED_ADD_RESULT_FROM_AN_EARLIER_ROUND: Final = {**SURFACED_ADD_RESULT, "tool_use_id": "litellm_mcp_1_toolu_add"}
 CLIENT_READ_RESULT: Final = {"type": "tool_result", "tool_use_id": "toolu_read", "content": "laptop"}
 ADD_RAN: Final = {"tool_call_id": "toolu_add", "result": "5", "name": "add"}
 ADD_MORE_RAN: Final = {"tool_call_id": "toolu_add_more", "result": "9", "name": "add"}
@@ -600,7 +604,11 @@ async def test_anthropic_messages_with_mcp_shows_the_client_the_calls_it_ran_bef
 
     assert execute.await_count == 1
     assert backend.await_count == 2
-    assert result["content"] == [SURFACED_ADD_CALL, SURFACED_ADD_RESULT, CLIENT_READ_CALL]
+    assert result["content"] == [
+        SURFACED_ADD_CALL_FROM_AN_EARLIER_ROUND,
+        SURFACED_ADD_RESULT_FROM_AN_EARLIER_ROUND,
+        CLIENT_READ_CALL,
+    ]
 
 
 async def _history_the_model_gets(
@@ -639,11 +647,33 @@ def _result_for_the_model(tool_use_id: str, text: str) -> dict[str, object]:
     return {"type": "tool_result", "tool_use_id": tool_use_id, "content": [{"type": "text", "text": text}], "is_error": False}
 
 
+def _as_returned(content: Sequence[dict[str, object]]) -> list[dict[str, object]]:
+    return list(content)
+
+
+def _with_its_result(
+    block: dict[str, object], results: dict[object, dict[str, object]]
+) -> tuple[dict[str, object], ...]:
+    return (block, results[block["id"]]) if block["type"] == "mcp_tool_use" else (block,)
+
+
+def _as_claude_code_stores_it(content: Sequence[dict[str, object]]) -> list[dict[str, object]]:
+    results: Final = {block["tool_use_id"]: block for block in content if block["type"] == "mcp_tool_result"}
+    return list(
+        chain.from_iterable(
+            _with_its_result(block, results) for block in content if block["type"] != "mcp_tool_result"
+        )
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "tools",
     [[MCP_REFERENCE, READ_TOOL], [READ_TOOL]],
     ids=["model-with-the-mcp-server", "model-without-the-mcp-server"],
+)
+@pytest.mark.parametrize(
+    "stored", [_as_returned, _as_claude_code_stores_it], ids=["kept-as-returned", "reordered-by-claude-code"]
 )
 @pytest.mark.parametrize(
     ("turns", "executed", "turns_the_model_gets"),
@@ -688,12 +718,29 @@ def _result_for_the_model(tool_use_id: str, text: str) -> dict[str, object]:
             ),
             id="call-made-beside-the-clients-call",
         ),
+        pytest.param(
+            ({"stop_reason": "tool_use", "content": [CLIENT_READ_CALL, GATEWAY_ADD_CALL, GATEWAY_ADD_MORE_CALL]},),
+            (ADD_RAN, ADD_MORE_RAN),
+            (
+                {"role": "assistant", "content": [CLIENT_READ_CALL, GATEWAY_ADD_CALL, GATEWAY_ADD_MORE_CALL]},
+                {
+                    "role": "user",
+                    "content": [
+                        _result_for_the_model("toolu_add", "5"),
+                        _result_for_the_model("toolu_add_more", "9"),
+                        CLIENT_READ_RESULT,
+                    ],
+                },
+            ),
+            id="calls-made-together-beside-the-clients-call",
+        ),
     ],
 )
 async def test_a_replayed_turn_gives_the_model_back_every_call_the_gateway_ran_as_the_model_made_it(
     turns: tuple[dict[str, object], ...],
     executed: tuple[dict[str, object], ...],
     turns_the_model_gets: tuple[dict[str, object], ...],
+    stored: Callable[[Sequence[dict[str, object]]], list[dict[str, object]]],
     tools: list[dict[str, object]],  # mutable-ok: mirrors the request body's tools list
 ) -> None:
     prompt: Final = {"role": "user", "content": "add 2 and 3, then read /etc/hostname"}
@@ -702,7 +749,7 @@ async def test_a_replayed_turn_gives_the_model_back_every_call_the_gateway_ran_a
     )
     replayed: Final = (
         prompt,
-        {"role": "assistant", "content": first["content"]},
+        {"role": "assistant", "content": stored(first["content"])},
         {"role": "user", "content": [CLIENT_READ_RESULT]},
     )
 

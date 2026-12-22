@@ -1,5 +1,6 @@
+import re
 from collections.abc import Iterator, Mapping, Sequence
-from itertools import accumulate, chain, groupby
+from itertools import chain
 from typing import Final, NamedTuple
 
 from pydantic import TypeAdapter, ValidationError
@@ -11,6 +12,7 @@ from litellm.types.llms.anthropic_messages.anthropic_response import (
 )
 
 _SURFACED_ID_PREFIX: Final = "litellm_mcp_"
+_ROUND_TAGGED_ID: Final = re.compile(r"([0-9]+)_(.*)", re.DOTALL)
 _CONTENT_BLOCKS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _USER_CONTENT: Final = TypeAdapter(tuple[object, ...])
 
@@ -25,20 +27,22 @@ class _Replay(NamedTuple):
     trailing_results: Sequence[Mapping[str, object]]
 
 
-def surfaced_call(tool_use: Mapping[str, object], server_name: str) -> AnthropicResponseMCPToolUseBlock:
+def surfaced_call(
+    tool_use: Mapping[str, object], server_name: str, rounds_before_turn: int
+) -> AnthropicResponseMCPToolUseBlock:
     return AnthropicResponseMCPToolUseBlock(
         type="mcp_tool_use",
-        id=f"{_SURFACED_ID_PREFIX}{tool_use.get('id') or ''}",
+        id=f"{_SURFACED_ID_PREFIX}{rounds_before_turn}_{tool_use.get('id') or ''}",
         name=str(tool_use.get("name") or ""),
         server_name=server_name,
         input=tool_use.get("input", {}),
     )
 
 
-def surfaced_result(tool_result: Mapping[str, object]) -> AnthropicResponseMCPToolResultBlock:
+def surfaced_result(tool_result: Mapping[str, object], rounds_before_turn: int) -> AnthropicResponseMCPToolResultBlock:
     return AnthropicResponseMCPToolResultBlock(
         type="mcp_tool_result",
-        tool_use_id=f"{_SURFACED_ID_PREFIX}{tool_result.get('tool_use_id') or ''}",
+        tool_use_id=f"{_SURFACED_ID_PREFIX}{rounds_before_turn}_{tool_result.get('tool_use_id') or ''}",
         is_error=False,
         content=[{"type": "text", "text": str(tool_result.get("content") or "")}],
     )
@@ -52,8 +56,28 @@ def _is_answer(block: Mapping[str, object], answered: frozenset[object]) -> bool
     return block.get("type") == "mcp_tool_result" and block.get("tool_use_id") in answered
 
 
+def _round_and_model_id(surfaced_id: object) -> tuple[int, str]:
+    tagged: Final = str(surfaced_id).removeprefix(_SURFACED_ID_PREFIX)
+    match: Final = _ROUND_TAGGED_ID.fullmatch(tagged)
+    return (0, tagged) if match is None else (int(match.group(1)), match.group(2))
+
+
 def _model_id(surfaced_id: object) -> str:
-    return str(surfaced_id).removeprefix(_SURFACED_ID_PREFIX)
+    return _round_and_model_id(surfaced_id)[1]
+
+
+def _round_of(block: Mapping[str, object], answered: frozenset[object]) -> int:
+    if _is_surfaced_call(block):
+        return _round_and_model_id(block.get("id"))[0]
+    if _is_answer(block, answered):
+        return _round_and_model_id(block.get("tool_use_id"))[0]
+    return 0
+
+
+def _blocks_of_round(
+    blocks: Sequence[Mapping[str, object]], round_: int, answered: frozenset[object]
+) -> Sequence[Mapping[str, object]]:
+    return tuple(block for block in blocks if _round_of(block, answered) == round_)
 
 
 def _round(blocks: Sequence[Mapping[str, object]], answered: frozenset[object]) -> _Round:
@@ -117,24 +141,19 @@ def _replayed(message: object) -> _Replay:
         block.get("tool_use_id") for block in blocks if block.get("type") == "mcp_tool_result"
     )
     kept: Final = tuple(block for block in blocks if not (_is_surfaced_call(block) and block.get("id") not in answered))
-    after_answers: Final = tuple(_is_answer(block, answered) for block in kept)
-    round_of_block: Final = accumulate(
-        int(previous and not current) for previous, current in zip((False, *after_answers), after_answers)
+    earlier_rounds: Final = tuple(
+        _round(_blocks_of_round(kept, round_, answered), answered)
+        for round_ in sorted({_round_of(block, answered) for block in kept}.difference({0}), reverse=True)
     )
-    rounds: Final = tuple(
-        _round(tuple(block for _, block in round_blocks), answered)
-        for _, round_blocks in groupby(zip(round_of_block, kept), key=lambda numbered: numbered[0])
-    )
-    if not rounds:
-        return _Replay(messages=(), trailing_results=())
+    turn: Final = _round(_blocks_of_round(kept, 0, answered), answered)
     return _Replay(
         messages=tuple(
             chain(
-                chain.from_iterable(_round_messages(mapping, round_) for round_ in rounds[:-1]),
-                _round_messages(mapping, rounds[-1]._replace(results=())),
+                chain.from_iterable(_round_messages(mapping, round_) for round_ in earlier_rounds),
+                _round_messages(mapping, turn._replace(results=())),
             )
         ),
-        trailing_results=rounds[-1].results,
+        trailing_results=turn.results,
     )
 
 

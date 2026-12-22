@@ -71,6 +71,7 @@ def _surfaced_gateway_calls(
     tool_uses: Sequence[Mapping[str, object]],
     tool_result_message: Mapping[str, object],
     tool_server_map: Mapping[str, str],
+    rounds_before_turn: int,
 ) -> Iterator[AnthropicResponseMCPToolUseBlock | AnthropicResponseMCPToolResultBlock]:
     results_by_id: Final = MappingProxyType(
         {result.get("tool_use_id"): result for result in content_blocks(tool_result_message)}
@@ -78,16 +79,20 @@ def _surfaced_gateway_calls(
     ran: Final = tuple(
         (tool_use, result) for tool_use in tool_uses if (result := results_by_id.get(tool_use.get("id"))) is not None
     )
-    yield from (surfaced_call(tool_use, tool_server_map.get(str(tool_use.get("name")), "")) for tool_use, _ in ran)
-    yield from (surfaced_result(result) for _, result in ran)
+    yield from (
+        surfaced_call(tool_use, tool_server_map.get(str(tool_use.get("name")), ""), rounds_before_turn)
+        for tool_use, _ in ran
+    )
+    yield from (surfaced_result(result, rounds_before_turn) for _, result in ran)
 
 
 def _gateway_calls_from_earlier_rounds(
     loop_messages: Sequence[Mapping[str, object]], tool_server_map: Mapping[str, str]
 ) -> Iterator[AnthropicResponseMCPToolUseBlock | AnthropicResponseMCPToolResultBlock]:
-    for assistant, tool_results in zip(loop_messages[::2], loop_messages[1::2]):
+    rounds: Final = tuple(zip(loop_messages[::2], loop_messages[1::2]))
+    for index, (assistant, tool_results) in enumerate(rounds):
         tool_uses = tuple(block for block in content_blocks(assistant) if block.get("type") == "tool_use")
-        yield from _surfaced_gateway_calls(tool_uses, tool_results, tool_server_map)
+        yield from _surfaced_gateway_calls(tool_uses, tool_results, tool_server_map, len(rounds) - index)
 
 
 def _turn_for_the_client(
@@ -101,7 +106,7 @@ def _turn_for_the_client(
         return response
     turn: Final = chain.from_iterable(
         (
-            _surfaced_gateway_calls((block,), turn_tool_results, tool_server_map)
+            _surfaced_gateway_calls((block,), turn_tool_results, tool_server_map, 0)
             if isinstance(block, dict) and _is_gateway_tool_use(block, gateway_tool_names)
             else (block,)
         )
