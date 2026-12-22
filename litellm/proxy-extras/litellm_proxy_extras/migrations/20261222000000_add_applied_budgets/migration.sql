@@ -47,3 +47,5 @@ CREATE TABLE IF NOT EXISTS "LiteLLM_AppliedBudgetMigration" (
 
     CONSTRAINT "LiteLLM_AppliedBudgetMigration_pkey" PRIMARY KEY ("id")
 );
+
+ALTER TABLE "LiteLLM_ProxyWorkerHeartbeat" ADD COLUMN IF NOT EXISTS "applied_budgets_state" TEXT;

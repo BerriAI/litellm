@@ -1520,6 +1520,7 @@ model LiteLLM_ProxyWorkerHeartbeat {
   last_heartbeat_at DateTime @default(now())
   newest_migration              String?
   newest_migration_stable_since DateTime?
+  applied_budgets_state         String?
 }
 
 // Destructive migrations that have run on this database. A destructive migration is a SQL file
