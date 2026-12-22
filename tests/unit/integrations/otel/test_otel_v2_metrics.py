@@ -33,6 +33,7 @@ pytest.importorskip("opentelemetry")
 
 from opentelemetry.sdk.metrics import MeterProvider  # noqa: E402
 from opentelemetry.sdk.metrics.export import DataPointT, InMemoryMetricReader  # noqa: E402
+from opentelemetry.sdk.metrics.view import ExplicitBucketHistogramAggregation, View  # noqa: E402
 
 import litellm  # noqa: E402
 from litellm.constants import (  # noqa: E402
@@ -45,7 +46,9 @@ from litellm.integrations.otel.model.config import (  # noqa: E402
 from litellm.integrations.otel.model.semconv import (  # noqa: E402
     PASSTHROUGH_OPERATION_KEY,
     GenAIOperation,
+    MetricBuckets,
 )
+from litellm.integrations.otel.plumbing.histograms import create_histogram  # noqa: E402
 from litellm.integrations.otel.plumbing.metrics import (  # noqa: E402
     METRIC_METADATA_COMBINATION_LIMIT,
     METRIC_METADATA_VALUE_MAX_LENGTH,
@@ -190,6 +193,65 @@ def test_all_six_metrics_emitted_when_enabled():
     cost_points = metrics[TOKEN_COST]
     assert len(cost_points) == 1
     assert cost_points[0].sum == pytest.approx(RESPONSE_COST)
+
+
+@pytest.mark.parametrize(
+    ("metric", "boundaries"),
+    [
+        (OPERATION_DURATION, MetricBuckets.OPERATION_DURATION),
+        (TOKEN_USAGE, MetricBuckets.TOKEN_USAGE),
+        (TOKEN_COST, MetricBuckets.TOKEN_COST),
+        (TIME_TO_FIRST_TOKEN, MetricBuckets.TIME_TO_FIRST_TOKEN),
+        (TIME_PER_OUTPUT_TOKEN, MetricBuckets.TIME_PER_OUTPUT_TOKEN),
+        (RESPONSE_DURATION, MetricBuckets.RESPONSE_DURATION),
+    ],
+)
+def test_histogram_buckets_resolve_sub_second_values(metric: str, boundaries: tuple[float, ...]):
+    points = _drive_success(InMemoryMetricReader())[metric]
+
+    assert {tuple(dp.explicit_bounds) for dp in points} == {boundaries}
+    assert min(boundaries) < 5, "the SDK default puts every value under 5 into one bucket"
+
+
+def test_operator_view_overrides_the_default_histogram_buckets():
+    operator_boundaries = (1.0, 2.0)
+    reader = InMemoryMetricReader()
+    logger = OpenTelemetryV2(
+        config=OpenTelemetryV2Config(exporter="in_memory", enable_metrics=True),
+        meter_provider=MeterProvider(
+            metric_readers=[reader],
+            views=[
+                View(
+                    instrument_name=OPERATION_DURATION,
+                    aggregation=ExplicitBucketHistogramAggregation(operator_boundaries),
+                )
+            ],
+        ),
+    )
+    kwargs, response_obj, start, end = _build_call()
+    asyncio.run(logger.async_log_success_event(kwargs, response_obj, start, end))
+
+    (point,) = _metrics_by_name(reader)[OPERATION_DURATION]
+    assert tuple(point.explicit_bounds) == operator_boundaries
+
+
+class _MeterWithoutBucketAdvisory:
+    """``Meter.create_histogram`` as opentelemetry-api shipped it before 1.30.0."""
+
+    def create_histogram(self, name: str, unit: str = "", description: str = "") -> tuple[str, str, str]:
+        return (name, unit, description)
+
+
+def test_histogram_is_still_created_on_an_api_without_the_bucket_advisory():
+    histogram = create_histogram(
+        _MeterWithoutBucketAdvisory(),  # pyright: ignore[reportArgumentType]  # stands in for a pre-1.30.0 Meter
+        name=OPERATION_DURATION,
+        unit="s",
+        description="GenAI operation duration",
+        boundaries=MetricBuckets.OPERATION_DURATION,
+    )
+
+    assert histogram == (OPERATION_DURATION, "s", "GenAI operation duration")
 
 
 @pytest.mark.parametrize("response_cost", [0, 0.0, 0.0123])

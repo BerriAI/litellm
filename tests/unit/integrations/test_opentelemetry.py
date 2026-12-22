@@ -60,7 +60,7 @@ from litellm.integrations.opentelemetry import (
     RAW_REQUEST_SPAN_NAME,
     _normalize_team_metadata_keys,
 )
-from litellm.integrations.otel.model.semconv import PASSTHROUGH_OPERATION_KEY, GenAIOperation
+from litellm.integrations.otel.model.semconv import PASSTHROUGH_OPERATION_KEY, GenAIOperation, MetricBuckets
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy import proxy_server
 from litellm.proxy._types import ManagementEndpointLoggingPayload, ProxyException, SpanAttributes
@@ -2228,6 +2228,16 @@ class TestOpenTelemetry(unittest.TestCase):
             )
         self.assertTrue(
             found_dp, "expected gen_ai.request.model attribute on a data point"
+        )
+        self.assertEqual(
+            {tuple(dp.explicit_bounds) for dp in duration_metric.data.data_points},
+            {MetricBuckets.OPERATION_DURATION},
+            "a one second call must not share the SDK default (0, 5] bucket with every faster call",
+        )
+        token_metric = self.wait_for_metric(metric_reader, "gen_ai.client.token.usage")
+        self.assertEqual(
+            {tuple(dp.explicit_bounds) for dp in token_metric.data.data_points},
+            {MetricBuckets.TOKEN_USAGE},
         )
 
         # ─── no events when only metrics enabled ─────────────────────────────────
