@@ -42,6 +42,7 @@ from litellm.proxy.management_endpoints.model_management_endpoints import (
     model_info_as_mapping,
     reload_serving_verdict,
 )
+from litellm.proxy.management_helpers.shared_budgets import access_group_budget_holder
 from litellm.proxy.management_helpers.utils import handle_budget_for_entity
 from litellm.proxy.utils import PrismaClient
 from litellm.redis.stores.auth_cache import AuthObject
@@ -1392,12 +1393,14 @@ async def set_access_group_budget(
     await _raise_404_if_model_access_group_missing(access_group=access_group, prisma_client=prisma_client)
 
     existing_row: Final = await _model_access_group_budget_row(access_group, prisma_client)
+    existing_budget_id: Final = existing_row.budget_id if existing_row is not None else None
     budget_id: Final = await handle_budget_for_entity(
         data=data,
-        existing_budget_id=existing_row.budget_id if existing_row is not None else None,
+        existing_budget_id=existing_budget_id,
         user_api_key_dict=user_api_key_dict,
         prisma_client=prisma_client,
         litellm_proxy_admin_name=litellm_proxy_admin_name,
+        holder=access_group_budget_holder(access_group, existing_budget_id),
     )
     actor: Final = user_api_key_dict.user_id or litellm_proxy_admin_name
     upsert_data: Final[_ModelAccessGroupBudgetUpsert] = {

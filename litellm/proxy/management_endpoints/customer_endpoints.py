@@ -13,7 +13,16 @@ All /customer management endpoints
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, Final, NamedTuple, Protocol, TypeVar, overload
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Final,
+    NamedTuple,
+    Protocol,
+    TypeVar,
+    cast,  # noqa: TID251  # generated Prisma transactions need a structural protocol boundary
+    overload,
+)
 
 import fastapi
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -39,6 +48,7 @@ from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: 
     handle_update_object_permission_common,
     set_object_permission,
 )
+from litellm.proxy.management_helpers.shared_budgets import SharedBudgetTx, budget_id_to_edit, customer_budget_holder
 from litellm.proxy.management_helpers.utils import validate_scalar_budget_attachment
 from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
 from litellm.proxy.utils import handle_exception_on_proxy
@@ -745,7 +755,7 @@ async def update_end_user(
 
         ## Check if we need to create a new budget (only if budget fields are provided, not just budget_id) ##
         if budget_table_data:
-            if end_user_budget_table is None:
+            if end_user_budget_table is None or end_user_budget_table.budget_id is None:
                 ## Create new budget ##
                 budget_table_data_record = await _typed_table(BudgetRepository(prisma_client)).create(
                     data={
@@ -758,11 +768,17 @@ async def update_end_user(
 
                 update_end_user_table_data["budget_id"] = budget_table_data_record.budget_id
             else:
-                ## Update existing budget ##
-                budget_table_data_record = await _typed_table(BudgetRepository(prisma_client)).update(
-                    where={"budget_id": end_user_budget_table.budget_id},
-                    data=budget_table_data,
-                )
+                async with prisma_client.tx() as tx_ctx:
+                    tx: Final = cast("SharedBudgetTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
+                    own_budget_id: Final = await budget_id_to_edit(
+                        tx,
+                        customer_budget_holder(data.user_id, end_user_budget_table.budget_id),
+                        data.budget_id or end_user_budget_table.budget_id,
+                        changes=budget_table_data,
+                        actor=user_api_key_dict.user_id or litellm_proxy_admin_name,
+                    )
+                    await tx.litellm_budgettable.update(where={"budget_id": own_budget_id}, data=budget_table_data)
+                update_end_user_table_data["budget_id"] = own_budget_id
 
         ## Update user table, with update params + new budget id (if set) ##
         verbose_proxy_logger.debug("/customer/update: Received data = %s", data)

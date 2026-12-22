@@ -63,6 +63,7 @@ from litellm.proxy.management_helpers.customer_hierarchy import (
     budget_row_values,
     delete_unattached_customer_budget,
 )
+from litellm.proxy.management_helpers.shared_budgets import BudgetHolder, SharedBudgetTx, budget_id_to_edit
 from litellm.proxy.management_helpers.utils import validate_budget_windows_update
 from litellm.proxy.utils import PrismaClient, jsonify_object
 from litellm.redis.stores.auth_cache import AuthObject
@@ -320,6 +321,58 @@ async def new_budget(
     return response
 
 
+def _validate_budget_update(budget_obj: BudgetNewRequest) -> None:
+    # Validate budget values are not negative
+    if budget_obj.max_budget is not None and (not math.isfinite(budget_obj.max_budget) or budget_obj.max_budget < 0):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": f"max_budget must be a non-negative finite number. Received: {budget_obj.max_budget}"},
+        )
+    if budget_obj.soft_budget is not None and (not math.isfinite(budget_obj.soft_budget) or budget_obj.soft_budget < 0):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": f"soft_budget must be a non-negative finite number. Received: {budget_obj.soft_budget}"},
+        )
+
+    validate_budget_duration(budget_obj.budget_duration)
+
+    # Validate model_max_budget if present in update
+    if budget_obj.model_max_budget is not None and len(budget_obj.model_max_budget) > 0:
+        from litellm.proxy.management_endpoints.key_management_endpoints import (
+            validate_model_max_budget,
+        )
+
+        try:
+            validate_model_max_budget(budget_obj.model_max_budget)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail={"error": str(e)})
+
+
+async def update_held_budget(
+    budget_obj: BudgetNewRequest, budget_id: str, holder: BudgetHolder, user_api_key_dict: UserAPIKeyAuth
+) -> str:
+    """Edit the budget of one entity without changing the limits of others on the same row. Returns the edited row's id."""
+    from litellm.proxy.proxy_server import litellm_proxy_admin_name, prisma_client
+
+    if prisma_client is None:
+        raise HTTPException(
+            status_code=500,
+            detail={"error": CommonProxyErrors.db_not_connected_error.value},
+        )
+    _validate_budget_update(budget_obj)
+    async with prisma_client.tx() as tx_ctx:
+        tx: Final = cast("SharedBudgetTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
+        own_budget_id: Final = await budget_id_to_edit(
+            tx,
+            holder,
+            budget_id,
+            changes=_WRITE_VALUES.validate_python(budget_obj.model_dump(exclude_unset=True, exclude={"budget_id"})),
+            actor=user_api_key_dict.user_id or litellm_proxy_admin_name,
+        )
+    await update_budget(budget_obj.model_copy(update={"budget_id": own_budget_id}), user_api_key_dict)
+    return own_budget_id
+
+
 async def update_budget(
     budget_obj: BudgetNewRequest,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
@@ -352,31 +405,7 @@ async def update_budget(
     if budget_obj.budget_id is None:
         raise HTTPException(status_code=400, detail={"error": "budget_id is required"})
 
-    # Validate budget values are not negative
-    if budget_obj.max_budget is not None and (not math.isfinite(budget_obj.max_budget) or budget_obj.max_budget < 0):
-        raise HTTPException(
-            status_code=400,
-            detail={"error": f"max_budget must be a non-negative finite number. Received: {budget_obj.max_budget}"},
-        )
-    if budget_obj.soft_budget is not None and (not math.isfinite(budget_obj.soft_budget) or budget_obj.soft_budget < 0):
-        raise HTTPException(
-            status_code=400,
-            detail={"error": f"soft_budget must be a non-negative finite number. Received: {budget_obj.soft_budget}"},
-        )
-
-    validate_budget_duration(budget_obj.budget_duration)
-
-    # Validate model_max_budget if present in update
-    if budget_obj.model_max_budget is not None and len(budget_obj.model_max_budget) > 0:
-        from litellm.proxy.management_endpoints.key_management_endpoints import (
-            validate_model_max_budget,
-        )
-
-        try:
-            validate_model_max_budget(budget_obj.model_max_budget)
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail={"error": str(e)})
-
+    _validate_budget_update(budget_obj)
     budget_obj_jsonified: Final = _with_json_nulls(
         _WRITE_VALUES.validate_python(
             jsonify_object(

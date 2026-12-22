@@ -1,11 +1,13 @@
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Final
+from uuid import uuid4
 
 import pytest
 from pydantic import JsonValue, TypeAdapter
 
-from tests.integration._support.client import Gateway, object_value, string_value
+from tests.integration._support.client import Gateway, Scenario, object_value, string_value
 from tests.integration._support.database import read_rows, write_rows
 from tests.integration._support.process import owned_proxy
 
@@ -284,3 +286,96 @@ def test_team_whose_metadata_names_a_missing_member_budget_takes_a_new_one(gatew
         assert gateway.rows('SELECT max_budget FROM "LiteLLM_BudgetTable" WHERE budget_id = %s', (new_budget_id,)) == [
             {"max_budget": 20.0}
         ]
+
+
+def _customer_on_budget(scenario: Scenario, budget_id: str) -> str:
+    customer: Final = f"integration-customer-{uuid4().hex}"
+    scenario.gateway.post("/customer/new", {"user_id": customer, "budget_id": budget_id})
+    scenario.cleanups.callback(scenario.gateway.post, "/customer/delete", {"user_ids": [customer]})
+    return customer
+
+
+def _tag_on_budget(scenario: Scenario, budget_id: str) -> str:
+    tag: Final = f"integration-tag-{uuid4().hex}"
+    scenario.gateway.post("/tag/new", {"name": tag, "budget_id": budget_id})
+    scenario.cleanups.callback(scenario.gateway.post, "/tag/delete", {"name": tag})
+    return tag
+
+
+def _organization_on_budget(scenario: Scenario, budget_id: str) -> str:
+    created: Final = scenario.gateway.post(
+        "/organization/new", {"organization_alias": f"integration-{uuid4().hex}", "budget_id": budget_id}
+    )
+    organization_id: Final = string_value(created["organization_id"])
+    scenario.cleanups.callback(
+        scenario.gateway.request, "DELETE", "/organization/delete", {"organization_ids": [organization_id]}
+    )
+    return organization_id
+
+
+_CUSTOMER_LIMITS: Final = (
+    'SELECT b.budget_id, b.max_budget, b.rpm_limit FROM "LiteLLM_EndUserTable" e '
+    'JOIN "LiteLLM_BudgetTable" b USING (budget_id) WHERE e.user_id = %s'
+)
+_TAG_LIMITS: Final = (
+    'SELECT b.budget_id, b.max_budget, b.rpm_limit FROM "LiteLLM_TagTable" t '
+    'JOIN "LiteLLM_BudgetTable" b USING (budget_id) WHERE t.tag_name = %s'
+)
+_ORGANIZATION_LIMITS: Final = (
+    'SELECT b.budget_id, b.max_budget, b.rpm_limit FROM "LiteLLM_OrganizationTable" o '
+    'JOIN "LiteLLM_BudgetTable" b USING (budget_id) WHERE o.organization_id = %s'
+)
+
+
+@pytest.mark.parametrize(
+    ("attach", "method", "path", "id_field", "limits_sql"),
+    [
+        (_customer_on_budget, "POST", "/customer/update", "user_id", _CUSTOMER_LIMITS),
+        (_tag_on_budget, "POST", "/tag/update", "name", _TAG_LIMITS),
+        (_organization_on_budget, "PATCH", "/organization/update", "organization_id", _ORGANIZATION_LIMITS),
+    ],
+    ids=["customer", "tag", "organization"],
+)
+def test_raising_one_holders_max_budget_leaves_others_on_the_same_budget_alone(
+    gateway: Gateway,
+    attach: Callable[[Scenario, str], str],
+    method: str,
+    path: str,
+    id_field: str,
+    limits_sql: str,
+) -> None:
+    with gateway.scenario() as scenario:
+        tier: Final = scenario.budget(max_budget=0.03, rpm_limit=7)
+        raised: Final = attach(scenario, tier)
+        neighbor: Final = attach(scenario, tier)
+        on_tier: Final = {"budget_id": tier, "max_budget": 0.03, "rpm_limit": 7}
+
+        unchanged: Final = gateway.request(method, path, {id_field: raised, "max_budget": 0.03})
+        assert unchanged.status_code == 200, unchanged.text
+        assert read_rows(limits_sql, (raised,)) == [on_tier]
+
+        updated: Final = gateway.request(method, path, {id_field: raised, "max_budget": 100})
+        assert updated.status_code == 200, updated.text
+        own: Final = read_rows(limits_sql, (raised,))
+        assert [(row["max_budget"], row["rpm_limit"]) for row in own] == [(100, 7)]
+        assert read_rows(limits_sql, (neighbor,)) == [on_tier]
+
+        again: Final = gateway.request(method, path, {id_field: raised, "max_budget": 200})
+        assert again.status_code == 200, again.text
+        assert read_rows(limits_sql, (raised,)) == [{**own[0], "max_budget": 200}]
+
+
+def test_changing_one_keys_soft_budget_leaves_other_keys_on_the_same_budget_alone(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        tier: Final = scenario.budget(max_budget=10, soft_budget=5)
+        changed: Final = scenario.key(budget_id=tier)
+        neighbor: Final = scenario.key(budget_id=tier)
+        gateway.post("/key/update", {"key": changed, "soft_budget": 1})
+
+        def limits(key: str) -> tuple[JsonValue, JsonValue]:
+            info: Final = object_value(gateway.get("/key/info", {"key": key})["info"])
+            budget: Final = object_value(info["litellm_budget_table"])
+            return budget["max_budget"], budget["soft_budget"]
+
+        assert limits(changed) == (10, 1)
+        assert limits(neighbor) == (10, 5)
