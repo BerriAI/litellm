@@ -583,6 +583,28 @@ SECOND_NOTE: Final = {**_with_text(COMMENTARY, "Looking up the weather now."), "
 LYON_CALL: Final = {**WEATHER_CALL, "id": "fc_lyon", "call_id": "call_weather_lyon", "arguments": '{"city":"Lyon"}'}
 
 
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
+@pytest.mark.parametrize(
+    ("output", "replayed"),
+    [
+        (OUTPUT, REPLAYED),
+        (
+            (COMMENTARY, SECOND_NOTE, WEATHER_CALL, FINAL_ANSWER),
+            (_note_item("Checking the weather."), _note_item("Looking up the weather now."), *REPLAYED[3:]),
+        ),
+    ],
+    ids=["one-note", "two-notes"],
+)
+def test_notes_before_a_tool_call_and_an_answer_replay_as_their_own_items_on_the_next_turn(
+    stream: bool, output: Sequence[Mapping[str, object]], replayed: Sequence[Mapping[str, object]]
+) -> None:
+    assistant: Final = _assistant_turn(output, stream=stream)
+
+    sent: Final = _next_turn_input(assistant)
+
+    assert sent[1:-1] == list(replayed)
+
+
 @pytest.mark.parametrize(
     "output, expected",
     [

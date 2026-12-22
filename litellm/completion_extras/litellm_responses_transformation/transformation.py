@@ -1001,9 +1001,10 @@ def completed_stream_history(
     *,
     completed: bool,
     structured_output: bool,
+    notes_in_content: bool,
 ) -> dict[str, object] | None:  # mutable-ok: Delta.provider_specific_fields is typed as a dict
     items: Final = _STREAMED_OUTPUT_ITEMS.validate_python(output_payload)
-    commentary: Final = output_commentary(items)
+    commentary: Final = "" if notes_in_content else output_commentary(items)
     annotations: Final = output_commentary_annotations(items) if commentary else ()
     provider_fields: Final = {
         **(tool_search_fields or {}),
@@ -1014,7 +1015,7 @@ def completed_stream_history(
     calls: Final = tuple(item for item in items if item.get("type") in ("function_call", "custom_tool_call"))
     streamed_message: Final = {
         "role": "assistant",
-        "content": output_message_text(items, first_message_only=structured_output),
+        "content": output_message_text(items, first_message_only=structured_output, notes_in_content=notes_in_content),
         "tool_calls": [tool_call_dict_from_output_item(call, index) for index, call in enumerate(calls)],
         "reasoning_items": list(_reasoning_items_from_output_items(items)),
         "provider_specific_fields": provider_fields,
@@ -2768,6 +2769,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         reasoning_summary_streamed: bool = False,
         keeps_raw_reasoning_text: bool = False,
         annotation_offset: int = 0,
+        notes_in_content: bool = False,
     ) -> "ModelResponseStream":
         """
         Translate a Responses API streaming chunk to OpenAI chat completion streaming format.
@@ -2781,6 +2783,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             item_phase: Phase of the message item this chunk belongs to
             reasoning_summary_streamed: Whether earlier chunks already streamed reasoning summary text
             annotation_offset: Length of the content streamed before the annotated content part
+            notes_in_content: Commentary notes already streamed as content, ahead of a tool call
 
         Returns:
             ModelResponseStream: OpenAI-formatted streaming chunk
@@ -3050,6 +3053,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                                     tool_search_fields,
                                     completed=event_type == "response.completed",
                                     structured_output=structured_output,
+                                    notes_in_content=notes_in_content,
                                 )
                                 if replays_openai_history
                                 else tool_search_fields
@@ -3124,6 +3128,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                 reasoning_summary_streamed=self._reasoning_summary_streamed,
                 keeps_raw_reasoning_text=self._streams_reasoning_signatures,
                 annotation_offset=self._content_part_offset(event),
+                notes_in_content=self._notes_released_as_content,
             )
         )
         if translated.choices[0].delta.content:

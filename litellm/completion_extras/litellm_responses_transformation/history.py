@@ -242,14 +242,18 @@ def _answers(messages: Sequence[_OutputItem | None]) -> tuple[_OutputMessage, ..
     )
 
 
-def output_message_text(output_items: Sequence[object], *, first_message_only: bool) -> str:
+def output_message_text(
+    output_items: Sequence[object], *, first_message_only: bool, notes_in_content: bool = False
+) -> str:
     parsed: Final = map(_parsed_output_item, output_items)
     messages: Final = tuple(item for item in parsed if isinstance(item, _OutputMessage))
     answers: Final = _answers(messages)
     if first_message_only and answers:
         return "".join(_texts(answers[:1]))
     visible: Final = tuple(item for item in messages if any(part.text for part in item.content))
-    kept: Final = tuple(item for item in visible if not answers or item.phase != "commentary")
+    kept: Final = (
+        visible if notes_in_content else tuple(item for item in visible if not answers or item.phase != "commentary")
+    )
     return "".join(
         ("\n\n" if index and item.phase == "commentary" else "") + "".join(part.text for part in item.content)
         for index, item in enumerate(kept)
@@ -358,10 +362,13 @@ def _matches(items: Sequence[_OutputItem], message: _ChatMessage) -> bool:
     tool_calls: Final = message.tool_calls or ()
     searches: Final = sum(1 for item in items if isinstance(item, _OutputToolSearch))
     persistent: Final = sum(1 for item in items if isinstance(item, _OutputPersistentReasoning))
+    commentary: Final = (message.provider_specific_fields.commentary or "") if message.provider_specific_fields else ""
+    texts: Final = (
+        (output_message_text(items, first_message_only=False), output_commentary(items)),
+        (output_message_text(items, first_message_only=False, notes_in_content=True), ""),
+    )
     return (
-        output_message_text(items, first_message_only=False) == (message.content or "")
-        and output_commentary(items)
-        == ((message.provider_specific_fields.commentary or "") if message.provider_specific_fields else "")
+        (message.content or "", commentary) in texts
         and reasoning_ids == tuple(item.id for item in message.reasoning_items or ())
         and len(calls) == len(tool_calls)
         and all(chat.id in (call.call_id, call.id) for call, chat in zip(calls, tool_calls))
