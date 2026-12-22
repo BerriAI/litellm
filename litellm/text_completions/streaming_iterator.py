@@ -3,6 +3,7 @@ from contextlib import suppress
 from typing import Final, Protocol
 
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, VLLM_CHOICE_FIELDS
+from litellm.exceptions import MidStreamFallbackError
 from litellm.litellm_core_utils.core_helpers import (
     decoded_json_object,
     json_contains,
@@ -11,6 +12,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.hidden_params import recorded_model_prefix, set_hidden_param
 from litellm.litellm_core_utils.stream_usage_chunks import is_injected_stream_usage_artifact
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.custom_httpx.stream_close import (
     AsyncStreamCloser,
     SupportsAclose,
@@ -43,6 +45,12 @@ def _text_choice(chat_choice: object) -> TextChoices:
     text_choices["index"] = subscript(chat_choice, "index")
     text_choices["finish_reason"] = subscript(chat_choice, "finish_reason")
     return text_choices
+
+
+def text_stream_error(error: Exception) -> Exception:
+    if not isinstance(error, MidStreamFallbackError):
+        return error
+    return BaseLLMException(status_code=error.status_code, message=str(error))
 
 
 class TextCompletionStreamWrapper:
@@ -166,7 +174,7 @@ class TextCompletionStreamWrapper:
             raise exception_type(
                 model=self.model,
                 custom_llm_provider=self.custom_llm_provider or "",
-                original_exception=e,
+                original_exception=text_stream_error(e),
                 completion_kwargs={},
                 extra_kwargs={},
             )
