@@ -1233,6 +1233,48 @@ class TestMCPRequestHandler:
         ):
             assert await MCPRequestHandler.refused_by_key_toolsets(key) is refused
 
+    @pytest.mark.parametrize(
+        ("resolved", "read_error", "server_id", "expected_tools"),
+        [
+            pytest.param({}, None, "server-open", [], id="dead-toolsets-get-no-tool-where-the-team-sets-no-limit"),
+            pytest.param({"server-a": ["add"]}, None, "server-a", ["add"], id="live-toolsets-keep-the-key-limit"),
+            pytest.param(
+                {},
+                RuntimeError("database unavailable"),
+                "server-a",
+                ["add", "sub"],
+                id="row-that-cannot-be-read-keeps-the-team-limit",
+            ),
+        ],
+    )
+    async def test_a_key_gets_its_own_tool_limit_even_when_its_permission_row_was_not_loaded(
+        self, resolved, read_error, server_id, expected_tools
+    ):
+        key = UserAPIKeyAuth(api_key="test-key", team_id="team-1", object_permission_id="op-1")
+        row = LiteLLM_ObjectPermissionTable(object_permission_id="op-1", mcp_toolsets=["ts-1"])
+        team = LiteLLM_TeamTable(
+            team_id="team-1",
+            object_permission=LiteLLM_ObjectPermissionTable(
+                object_permission_id="op-team", mcp_tool_permissions={"server-a": ["add", "sub"]}
+            ),
+        )
+
+        with (
+            patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+            patch("litellm.proxy.auth.auth_checks.get_team_object", AsyncMock(return_value=team)),
+            patch(
+                "litellm.proxy.auth.auth_checks.get_object_permission",
+                AsyncMock(return_value=row, side_effect=read_error),
+            ),
+            patch(
+                "litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager",
+                self._real_manager_with_toolsets(resolved),
+            ),
+        ):
+            tools = await MCPRequestHandler.get_allowed_tools_for_server(server_id, key)
+
+        assert tools is not None and sorted(tools) == expected_tools
+
     async def test_org_toolset_restricts_tools_on_granted_server(self):
         """An org's toolset must act as the org tool ceiling, unioned with the
         org's direct tool permissions"""

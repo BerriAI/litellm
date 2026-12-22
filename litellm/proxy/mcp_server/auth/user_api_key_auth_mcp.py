@@ -3285,11 +3285,17 @@ class MCPRequestHandler:
             raise UnloadableEntitlementError(f"key mcp_toolsets unreadable: {e}") from e
 
     @staticmethod
-    async def refused_by_key_toolsets(user_api_key_auth: UserAPIKeyAuth) -> bool:
+    async def _readable_key_object_permission(
+        user_api_key_auth: UserAPIKeyAuth,
+    ) -> LiteLLM_ObjectPermissionTable | None:
         try:
-            row: Final = await MCPRequestHandler._key_object_permission_hydrated(user_api_key_auth)
-        except Exception:  # noqa: BLE001  # an unreadable key row is indeterminate and keeps the toolset scope
-            return False
+            return await MCPRequestHandler._key_object_permission_hydrated(user_api_key_auth)
+        except Exception:  # noqa: BLE001  # an unreadable key row is indeterminate and keeps its unloaded scope
+            return None
+
+    @staticmethod
+    async def refused_by_key_toolsets(user_api_key_auth: UserAPIKeyAuth) -> bool:
+        row: Final = await MCPRequestHandler._readable_key_object_permission(user_api_key_auth)
         try:
             await MCPRequestHandler._key_toolset_tool_permissions(
                 row, requires_fresh_policy=bool(user_api_key_auth.requires_fresh_policy)
@@ -3598,7 +3604,7 @@ class MCPRequestHandler:
     ) -> list[str] | None:  # mutable-ok: resolver returns a list
         """Tool allowlist on ``server_id`` for one credential pinned to at most one team: the key's own
         and its team's tool rules under the end-user, user, agent-caller, agent and org ceilings."""
-        key_obj_perm: Final = MCPRequestHandler._get_key_object_permission(user_api_key_auth)
+        key_obj_perm: Final = await MCPRequestHandler._readable_key_object_permission(user_api_key_auth)
         team_obj_perm, team_group_tools = await MCPRequestHandler._team_tool_policy(
             user_api_key_auth, server_id, keyless_source=keyless_source
         )

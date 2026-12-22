@@ -560,12 +560,12 @@ def test_a_key_with_a_direct_grant_and_a_dead_toolset_gets_no_tools_where_a_team
 
 
 @contextmanager
-def _toolset_table_offline(database: str) -> Iterator[None]:
-    write_rows('ALTER TABLE "LiteLLM_MCPToolsetTable" RENAME TO "lit12218_offline"', (), database_url=database)
+def _table_offline(database: str, table: str) -> Iterator[None]:
+    write_rows(f'ALTER TABLE "{table}" RENAME TO "lit12218_offline"', (), database_url=database)
     try:
         yield
     finally:
-        write_rows('ALTER TABLE "lit12218_offline" RENAME TO "LiteLLM_MCPToolsetTable"', (), database_url=database)
+        write_rows(f'ALTER TABLE "lit12218_offline" RENAME TO "{table}"', (), database_url=database)
 
 
 def test_a_key_that_declares_toolsets_is_denied_while_the_toolset_table_is_unreadable(
@@ -580,8 +580,32 @@ def test_a_key_that_declares_toolsets_is_denied_while_the_toolset_table_is_unrea
         team_id, first, second = _team_of_two_servers(scenario, peer)
         toolset_id, _ = _toolset(scenario, first, "add")
         key: Final = _bearer(scenario.key(team_id=team_id, object_permission={"mcp_toolsets": [toolset_id]}))
-        with _toolset_table_offline(private.database_url):
+        with _table_offline(private.database_url, "LiteLLM_MCPToolsetTable"):
             _assert_denied_like_a_team(private, peer, key, first, second)
+
+
+def test_a_dead_toolset_key_first_seen_while_its_permission_row_was_unreadable_gets_no_tool_once_it_is_back(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    with (
+        owned_proxy(gateway, tmp_path, {}, state=OwnedState.PRIVATE) as private,
+        mcp_peer() as peer,
+        private.scenario() as scenario,
+    ):
+        assert private.database_url is not None
+        team_id, first, second = _team_of_two_servers(scenario, peer)
+        open_to_all: Final = register_mcp(scenario, peer, "lit12218o" + uuid.uuid4().hex[:6], allow_all_keys=True)
+        key: Final = _bearer(scenario.key(team_id=team_id, object_permission={"mcp_toolsets": [str(uuid.uuid4())]}))
+        with _table_offline(private.database_url, "LiteLLM_ObjectPermissionTable"):
+            private.client.get("/v1/models", headers=key)
+
+        _assert_denied_like_a_team(private, peer, key, first, second)
+        reachable: Final = _server_tools(private, key, open_to_all)
+        assert reachable.tools == (), reachable.raw
+        peer.drain()
+        refused: Final = _rest_call(private, key, "multiply", open_to_all)
+        assert not refused.ok and refused.text != "20", refused.raw
+        assert tool_calls(peer.drain()) == ()
 
 
 @pytest.mark.parametrize("entry", ("mcp", "server_mcp", "root", "sse"))
