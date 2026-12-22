@@ -7,7 +7,7 @@ from pydantic import ConfigDict, TypeAdapter
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
-from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, REPLICATE_MODEL_NAME_WITH_ID_LENGTH
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
@@ -158,6 +158,8 @@ class ReplicateConfig(BaseConfig):
         litellm_params: dict[str, object],
         stream: bool | None = None,
     ) -> str:
+        if ":" in model:
+            return "https://api.replicate.com/v1/predictions"
         version_id = self.model_to_version_id(model)
         base_url = api_base
         if "deployments" in version_id:
@@ -230,14 +232,10 @@ class ReplicateConfig(BaseConfig):
         else:
             input_data = {"prompt": prompt, **optional_params}
 
-        version_id: Final = self.model_to_version_id(model)
         request_data: Final[dict[str, object]] = {"input": input_data}
-        if ":" in version_id and len(version_id) > REPLICATE_MODEL_NAME_WITH_ID_LENGTH:
-            model_parts: Final = version_id.split(":")
-            if (
-                len(model_parts) > 1 and len(model_parts[1]) == REPLICATE_MODEL_NAME_WITH_ID_LENGTH
-            ):  ## checks if model name has a 64 digit code - e.g. "meta/llama-2-70b-chat:02e509c789964a7ea8736978a43525956ef40397be9033abf9fd2badfe68c9e3"
-                request_data["version"] = model_parts[1]
+        version: Final = model.partition(":")[2]
+        if version:
+            request_data["version"] = version
 
         return request_data
 

@@ -1,3 +1,5 @@
+import json
+
 import httpx
 import pytest
 import respx
@@ -204,3 +206,31 @@ def test_streaming_completion_maps_a_non_object_poll_body_to_an_api_error_whatev
 
     assert type(exc_info.value.original_exception) is litellm.APIError
     assert exc_info.value.original_exception.status_code == 500
+
+
+@pytest.mark.parametrize(
+    ("model", "url", "version"),
+    [
+        ("meta/llama-2-70b-chat:" + "a1" * 32, "https://api.replicate.com/v1/predictions", "a1" * 32),
+        ("meta/meta-llama-3-8b-instruct", CREATE_URL, None),
+        ("deployments/acme/chat", "https://api.replicate.com/v1/deployments/acme/chat/predictions", None),
+    ],
+)
+def test_completion_creates_the_prediction_for_the_model_and_version_the_caller_named(
+    model: str, url: str, version: str | None
+):
+    with respx.mock:
+        respx.get(url__startswith="https://huggingface.co/").respond(404)
+        create = respx.route(method="POST").respond(201, json={"urls": {"get": POLL_URL}})
+        respx.get(POLL_URL).respond(200, json={"status": "succeeded", "output": ["ok"]})
+        stream = litellm.completion(
+            model=f"replicate/{model}",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            api_key="replicate-test-key",
+        )
+        assert "".join(chunk.choices[0].delta.content or "" for chunk in stream) == "ok"
+
+    request = create.calls.last.request
+    assert str(request.url) == url
+    assert json.loads(request.content).get("version") == version
