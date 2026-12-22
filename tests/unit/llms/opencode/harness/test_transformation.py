@@ -1057,6 +1057,12 @@ async def test_opencode_2_restricted_modes_keep_disabled_tools_off_and_configure
     assert is_allowed(rules, "my_docs_search")
 
 
+@pytest.mark.parametrize("permissions", ["read-only", "edit", "full"])
+async def test_opencode_2_disabling_every_tool_beats_what_the_mode_allows(permissions: str) -> None:
+    rules: Final = first_permission(await first_turn(OPENCODE_2, permissions=permissions, disable_tools=["*"]))
+    assert not any(is_allowed(rules, tool, "a.py") for tool in ("read", "edit", "glob", "webfetch", "execute"))
+
+
 async def test_opencode_2_full_mode_allows_everything() -> None:
     assert first_permission(await first_turn(OPENCODE_2, permissions="full")) == {"*": "allow"}
 

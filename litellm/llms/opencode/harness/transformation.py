@@ -671,17 +671,19 @@ class OpenCode2HarnessConfig(OpenCodeHarnessConfig):
         return (f"{workdir.rstrip('/')}/{PROJECT_INSTRUCTIONS_FILENAME}",)
 
     def get_permission_rules(self, ctx: SessionContext, private_dir: str) -> Mapping[str, object]:
-        mode_rules: Final = permission_rules(ctx.permissions, ctx.disable_tools)
         if ctx.permissions == "full":
-            return mode_rules
+            return super().get_permission_rules(ctx, private_dir)
+        mode_rules: Final = permission_rules(ctx.permissions, ())
+        denied: Final = dict.fromkeys(native_tool_names(ctx.disable_tools, NORMALIZED_TO_NATIVE), "deny")
         readable: Final = (f"{private_dir}/skills/*", f"{private_dir}/{XDG_DIRNAME}/data/opencode/tool-output/*")
-        return {
+        rules: Final = {
             **OPENCODE_2_RESTRICTED_RULES,
             **{f"{server}_*": "allow" for server in mcp_server_names(self.get_options(ctx).config)},
             **mode_rules,
             "edit": {"*": mode_rules["edit"], "/*": "deny"},
             "external_directory": dict.fromkeys(readable, "allow"),
         }
+        return {**{action: rule for action, rule in rules.items() if action not in denied}, **denied}
 
     def transform_session_setup(self, ctx: SessionContext, private_dir: str) -> HarnessSessionSetup:
         setup: Final = super().transform_session_setup(ctx, private_dir)
