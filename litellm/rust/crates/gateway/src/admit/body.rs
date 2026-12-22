@@ -8,6 +8,8 @@ use futures_util::{Stream, StreamExt, future, stream};
 use http_body_util::BodyExt;
 use serde_json::{Map, Value};
 
+use crate::middleware::decompression::Decoder;
+
 /// `read` followed by `rest`, as one body.
 fn replay_body(
     read: Vec<Bytes>,
@@ -54,16 +56,28 @@ pub(super) async fn read(request: &Parts, mut body: Body, limit: usize) -> (Body
     (Body::from(whole.clone()), Some(whole))
 }
 
-/// [`read`], with the bytes parsed as the JSON object a Rust route takes. A body that is not
-/// one is sent on as the client sent it.
+/// [`read`], with the bytes parsed as the JSON object a Rust route takes, decoded first when they
+/// are compressed. The body is sent on as the client sent it, and the route's own middleware decodes
+/// it there under the proxy's caps. What decoding it here holds of the decoder's budget is left on
+/// the request, whose parsed body it covers.
 pub(super) async fn read_json_fields(
-    request: &Parts,
+    request: &mut Parts,
     body: Body,
     limit: usize,
+    decoder: &Decoder,
 ) -> (Body, Option<Map<String, Value>>) {
     let (body, whole) = read(request, body, limit).await;
-    let fields = whole.and_then(|sent| serde_json::from_slice(&sent).ok());
-    (body, fields)
+    let decoded = match whole {
+        Some(sent) => decoder.decoded(&request.headers, sent, limit).await,
+        None => None,
+    };
+    let Some((sent, held)) = decoded else {
+        return (body, None);
+    };
+    if let Some(held) = held {
+        request.extensions.insert(held);
+    }
+    (body, serde_json::from_slice(&sent).ok())
 }
 
 #[cfg(test)]
