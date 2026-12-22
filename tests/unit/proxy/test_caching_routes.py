@@ -1,16 +1,21 @@
 import json
+from collections.abc import Iterator
+from typing import Final
 
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-
-
 import litellm
-from litellm.caching import RedisCache
+from litellm.caching import InMemoryCache, RedisCache
 from litellm.caching.caching import Cache
+from litellm.caching.caching_handler import in_memory_cache_obj
+from litellm.proxy import proxy_server
 from litellm.proxy.caching_routes import _extract_cache_params
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.proxy_server import app
+from litellm.redis.stores.cache_invalidation import PythonCaches
+from tests.unit.redis.stores.cache_invalidation_double import Worker, channel
 
 client = TestClient(app)
 
@@ -406,6 +411,45 @@ def mock_redis_delete(mocker):
     mock_cache.delete_cache_keys = mocker.AsyncMock()
     mocker.patch.object(litellm, "cache", mock_cache)
     return mock_cache
+
+
+@pytest.fixture
+def answers_in_worker_memory() -> Iterator[InMemoryCache]:
+    in_memory_cache_obj.flush_cache()
+    for key in ("k1", "k2", "k3"):
+        in_memory_cache_obj.set_cache(key, f"answer {key}")
+    yield in_memory_cache_obj
+    in_memory_cache_obj.flush_cache()
+
+
+def test_cache_delete_drops_the_answers_held_in_every_workers_memory(
+    mock_redis_delete, answers_in_worker_memory: InMemoryCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    peer: Final = InMemoryCache()
+    for key in ("k1", "k2", "k3"):
+        peer.set_cache(key, f"answer {key}")
+    invalidation, _ = channel(Worker(UserApiKeyCache(), PythonCaches(evicted=(peer,))))
+    monkeypatch.setattr(proxy_server.proxy_config, "cache_invalidation", invalidation)
+
+    response: Final = client.post(
+        "/cache/delete", headers={"Authorization": "Bearer sk-9876"}, json={"keys": ["k1", "k2"]}
+    )
+
+    assert response.json() == {"status": "success"}
+    for memory in (answers_in_worker_memory, peer):
+        assert [memory.get_cache(key) for key in ("k1", "k2", "k3")] == [None, None, "answer k3"]
+
+
+def test_cache_flushall_drops_the_answers_held_in_worker_memory(
+    mocker, answers_in_worker_memory: InMemoryCache
+) -> None:
+    redis_backed: Final = mocker.MagicMock(type="redis", cache=mocker.MagicMock(spec=RedisCache))
+    mocker.patch.object(litellm, "cache", redis_backed)
+
+    response: Final = client.post("/cache/flushall", headers={"Authorization": "Bearer sk-9876"})
+
+    assert response.json() == {"status": "success"}
+    assert [answers_in_worker_memory.get_cache(key) for key in ("k1", "k2", "k3")] == [None, None, None]
 
 
 def test_cache_delete_removes_the_requested_keys(mock_redis_delete):
