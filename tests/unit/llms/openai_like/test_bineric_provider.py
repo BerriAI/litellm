@@ -201,3 +201,32 @@ def test_bineric_per_request_model_without_a_cost_row_or_reported_cost_still_rou
     assert route.call_count == 1
     assert json.loads(route.calls.last.request.content)["model"] == "unpriced-transcriber"
     assert response._hidden_params["response_cost"] is None
+
+
+def test_bineric_forwards_tools_for_a_model_without_a_cost_row():
+    weather_tool: Final = {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+        },
+    }
+    with respx.mock() as upstream:
+        route: Final = upstream.post(_CHAT_COMPLETIONS_URL).respond(
+            200, json={**_CHAT_COMPLETION, "model": "model-without-a-cost-row"}
+        )
+        litellm.completion(
+            model="bineric/model-without-a-cost-row",
+            messages=[{"role": "user", "content": "Weather in Oslo?"}],
+            tools=[weather_tool],
+            api_key="bineric-test-key",
+        )
+
+    assert json.loads(route.calls.last.request.content)["tools"] == [weather_tool]
+
+
+@pytest.mark.parametrize(
+    "model", tuple(name for name in BINERIC_MODELS if litellm.model_cost[name]["mode"] == "decisions")
+)
+def test_bineric_decision_models_do_not_take_tools(model: str):
+    assert litellm.supports_function_calling(model) is False

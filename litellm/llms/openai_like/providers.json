@@ -57,7 +57,10 @@
     "api_base_env": "BINERIC_API_BASE",
     "supported_endpoints": [
       "/v1/chat/completions"
-    ]
+    ],
+    "provider_info": {
+      "supports_function_calling": true
+    }
   },
   "poe": {
     "base_url": "https://api.poe.com/v1",

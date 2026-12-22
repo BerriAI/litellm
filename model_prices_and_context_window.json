@@ -19323,7 +19323,8 @@
         "source": "https://api.bineric.com/v1/models",
         "supported_endpoints": [
             "/v1/systemone"
-        ]
+        ],
+        "supports_function_calling": false
     },
     "bineric/zuse-9b": {
         "input_cost_per_token": 1.2e-07,
@@ -19334,7 +19335,8 @@
         "source": "https://api.bineric.com/v1/models",
         "supported_endpoints": [
             "/v1/systemone"
-        ]
+        ],
+        "supports_function_calling": false
     },
     "black_forest_labs/flux-kontext-pro": {
         "litellm_provider": "black_forest_labs",
