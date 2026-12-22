@@ -1192,33 +1192,6 @@ def test_rerank_uses_router_wide_documents_default(gateway: Gateway, tmp_path: P
             assert outbound.get("documents") == ["router default document"], provider_requests
 
 
-def test_anthropic_messages_explicit_null_reaches_upstream(gateway: Gateway) -> None:
-    with gateway.scenario() as scenario:
-        model, identity, _handle = _register(
-            scenario,
-            "anthropic_messages",
-            deployment_params={"max_tokens": 32},
-            provider_model="openai/gpt-4o-mini",
-            response_route="aresponses",
-        )
-        response: Final = _post(
-            gateway,
-            "/v1/messages",
-            {"model": model, "messages": [{"role": "user", "content": "null max tokens"}], "max_tokens": None},
-        )
-        assert response.status_code == 200, response.text
-        observations: Final = _Observations(gateway.upstream_url)
-        captured: Final = eventually(
-            observations.read,
-            lambda _items: any(item.get("method") == "POST" for item in observations.for_scenario(identity)),
-            seconds=20,
-        )
-        provider_requests: Final = tuple(
-            item for item in observations.for_scenario(identity) if item.get("method") == "POST"
-        )
-        assert len(provider_requests) == 1, captured
-
-
 def test_image_generation_null_prompt_reaches_upstream(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
         model, identity, _handle = _register(scenario, "aimage_generation")

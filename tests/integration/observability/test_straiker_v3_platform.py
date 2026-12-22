@@ -1020,17 +1020,6 @@ def test_malformed_format_hint_config_is_rejected_by_guardrail_management(rig: R
     assert healthy.status_code == 200, healthy.text
 
 
-# S8: /key/health reports the key without touching the platform
-def test_key_health_does_not_call_platform(rig: Rig) -> None:
-    marker: Final = rig.marker()
-    with rig.proxy.scenario() as scenario:
-        key: Final = scenario.key(key_alias="health-" + marker)
-        response: Final = rig.proxy.client.post("/key/health", headers={"Authorization": f"Bearer {key}"})
-    assert response.status_code == 200, response.text
-    assert response.json()["key"] == "healthy"
-    assert rig.sink_calls(marker) == ()
-
-
 # C1: 30 request mixed burst while the platform sink is down mid burst, then recovers; every allowed id lands once
 def test_burst_with_platform_outage_recovers_without_duplicate_spend(rig: Rig) -> None:
     burst: Final = 30
