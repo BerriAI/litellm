@@ -2495,6 +2495,25 @@ class TestEnableAnthropicPromptCaching:
 
         assert [point["index"] for point in points] == expected_indexes, points
 
+    @pytest.mark.parametrize("provider", ["anthropic", "vertex_ai", "azure_ai"])
+    def test_base_model_does_not_turn_on_auto_caching_outside_bedrock(self, monkeypatch, local_model_cost_map, provider):
+        monkeypatch.setitem(
+            litellm.model_cost,
+            "claude-qa-cached",
+            {"litellm_provider": provider, "mode": "chat", "supports_prompt_caching": True},
+        )
+        monkeypatch.setattr(litellm, "enable_anthropic_prompt_caching", True)
+
+        points = AnthropicCacheControlHook.get_default_injection_points(
+            messages=copy.deepcopy(self.MESSAGES),
+            system=None,
+            model="opaque-deployment",
+            custom_llm_provider=provider,
+            model_info={"base_model": "claude-qa-cached"},
+        )
+
+        assert points == []
+
     @pytest.mark.parametrize("provider", ["vertex_ai", "azure_ai"])
     @pytest.mark.parametrize("client_control", ["none", "message", "system", "tool", "function", "top_level"])
     @pytest.mark.parametrize("envelope", ["request", "extra_body"])
