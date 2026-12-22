@@ -1,0 +1,11 @@
+00:53:24 stopping r-base-2 and r-head-2
+stopped r-base-2 pid (pgid 89065)
+stopped r-head-2 pid (pgid 89067)
+00:53:32 booting them again
+r-base-2: ready on 29312 pid 28652
+r-head-2: ready on 29313 pid 28651
+00:54:20 both restarted instances ready; 1 rps per leg for 20 s, half no-log
+base/nolog {"sent": 10, "ok": 10, "errors": {}, "p50": 0.77, "p99": 1.07, "prom_requests": 0.0, "prom_spend": 0.0, "spend_rows": 10, "spend_rows_success": 10, "spend_rows_failure": 0, "spend_rows_with_prompt": 0, "failure_row_prompt_tokens": [], "key_spend": 0.000498, "cb_success": 0, "cb_failure": 0, "cb_with_prompt": 0}
+base/plain {"sent": 10, "ok": 10, "errors": {}, "p50": 0.82, "p99": 2.77, "prom_requests": 10.0, "prom_spend": 0.000486, "spend_rows": 10, "spend_rows_success": 10, "spend_rows_failure": 0, "spend_rows_with_prompt": 10, "failure_row_prompt_tokens": [], "key_spend": 0.000486, "cb_success": 10, "cb_failure": 0, "cb_with_prompt": 10}
+head/nolog {"sent": 10, "ok": 10, "errors": {}, "p50": 0.91, "p99": 2.57, "prom_requests": 10.0, "prom_spend": 0.000493, "spend_rows": 10, "spend_rows_success": 10, "spend_rows_failure": 0, "spend_rows_with_prompt": 0, "failure_row_prompt_tokens": [], "key_spend": 0.000493, "cb_success": 10, "cb_failure": 0, "cb_with_prompt": 0}
+head/plain {"sent": 10, "ok": 10, "errors": {}, "p50": 0.78, "p99": 2.55, "prom_requests": 10.0, "prom_spend": 0.000478, "spend_rows": 10, "spend_rows_success": 10, "spend_rows_failure": 0, "spend_rows_with_prompt": 10, "failure_row_prompt_tokens": [], "key_spend": 0.000478, "cb_success": 10, "cb_failure": 0, "cb_with_prompt": 10}
