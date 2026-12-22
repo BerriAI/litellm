@@ -169,7 +169,7 @@ def test_a_proxy_ignoring_propagation_starts_its_own_trace_for_a_request_with_a_
     assert (server["trace_id"] == caller_trace_id) is not rig.ignores, server
     assert any(_is_model_call(span) for span in request_spans), names
     assert (spans_for_trace(spans, caller_trace_id) == ()) is rig.ignores, names
-    assert sessions[0]["session_id"] == caller_trace_id, sessions
+    assert sessions[0]["session_id"] == (server["trace_id"] if rig.ignores else caller_trace_id), sessions
 
 
 def test_a_proxy_ignoring_propagation_takes_neither_span_attributes_nor_the_session_id_from_the_callers_baggage(
