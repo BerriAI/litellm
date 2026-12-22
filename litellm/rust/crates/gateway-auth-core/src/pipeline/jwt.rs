@@ -592,7 +592,7 @@ mod tests {
             AliasRead, ManagedAgent, Org, RegisteredAgent, TeamRead, TeamSync, User, team_sync,
         },
         routes::passthrough::{ForwardedRoutes, PassthroughGrants},
-        test_support::route_groups,
+        test_support::{many, one, route_groups},
         testing::{Labels, ScriptedHost},
     };
 
@@ -981,7 +981,7 @@ mod tests {
     async fn email_domain_is_checked_before_the_org() {
         let host = host(json!({"email": "a@evil.com", "org": "o1"}));
         let settings = settings(JwtAuthSettings {
-            user_allowed_email_domain: Some("corp.com".to_owned()),
+            user_allowed_email_domain: one("corp.com"),
             org_id_jwt_field: Some("org".into()),
             ..config()
         });
@@ -1000,6 +1000,47 @@ mod tests {
             })
         );
         assert_eq!(calls(&host), ["managed_agent"]);
+    }
+
+    #[rstest]
+    #[case::first_listed_domain("a@example.com")]
+    #[case::second_listed_domain("a@example.com.br")]
+    #[tokio::test]
+    async fn email_domain_list_admits_each_listed_domain(#[case] email: &str) {
+        let host = ScriptedHost {
+            users: HashMap::from([("u1", user("u1", "internal_user", &[]))]),
+            ..host(json!({"sub": "u1", "email": email}))
+        };
+        let settings = settings(JwtAuthSettings {
+            user_allowed_email_domain: many(&["example.com", "example.com.br"]),
+            ..config()
+        });
+        let identity = authorize_with(&host, request(CHAT), &settings, None)
+            .await
+            .unwrap();
+        assert_eq!(identity.user_email.as_deref(), Some(email));
+    }
+
+    #[tokio::test]
+    async fn email_domain_list_rejection_names_all_allowed_domains() {
+        let host = host(json!({"sub": "u1", "email": "a@other.example"}));
+        let settings = settings(JwtAuthSettings {
+            user_allowed_email_domain: many(&["example.com", "example.com.br"]),
+            ..config()
+        });
+        let denial = authorize_with(&host, request(CHAT), &settings, PROVISIONED)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            denial.public(),
+            Some(PublicDenial::Proxy {
+                status: 403,
+                message: "Email domain not allowed. User email: a@other.example. Allowed domain: [\"example.com\",\"example.com.br\"]"
+                    .to_owned(),
+                error_type: ErrorType::Auth,
+                param: Some("user_email".to_owned()),
+            })
+        );
     }
 
     #[rstest]
@@ -1347,7 +1388,7 @@ mod tests {
         };
         let settings = settings(JwtAuthSettings {
             team_ids_jwt_field: Some("groups".into()),
-            user_allowed_email_domain: Some("corp.com".to_owned()),
+            user_allowed_email_domain: one("corp.com"),
             ..config()
         });
         let provisioning = Some(Provisioning {
@@ -1371,7 +1412,7 @@ mod tests {
         };
         let settings = settings(JwtAuthSettings {
             admin_allowed_routes: Box::new(["openai_routes".to_owned()]),
-            user_allowed_email_domain: Some("corp.com".to_owned()),
+            user_allowed_email_domain: one("corp.com"),
             ..config()
         });
         let identity = authorize_with(&host, request(CHAT), &settings, PROVISIONED).await;
@@ -1456,7 +1497,7 @@ mod tests {
         settings(JwtAuthSettings {
             virtual_key_claim_field: Some("client_id".into()),
             unregistered_jwt_client_behavior: behavior,
-            user_allowed_email_domain: Some("corp.com".to_owned()),
+            user_allowed_email_domain: one("corp.com"),
             ..config()
         })
     }
