@@ -979,7 +979,7 @@ async def first_turn(version: CompletedRun | SandboxError, **kwargs) -> dict:
     return sandbox.execs[0]
 
 
-@pytest.mark.parametrize("printed", ["opencode v2.4.3\n", "2.1.0\n", "10.1.0\n"])
+@pytest.mark.parametrize("printed", ["opencode v2.4.3\n", "2.3.0\n", "10.1.0\n"])
 async def test_opencode_2_turn_blocks_plugins_without_the_removed_pure_flag(printed: str) -> None:
     turn: Final = await first_turn(CompletedRun(printed, "", 0))
     assert "--pure" not in turn["cmd"]
@@ -1067,9 +1067,9 @@ async def test_opencode_2_full_mode_allows_everything() -> None:
     assert first_permission(await first_turn(OPENCODE_2, permissions="full")) == {"*": "allow"}
 
 
-@pytest.mark.parametrize("printed", ["opencode v2.0.0\n", "2.0.32\n"])
-async def test_opencode_2_0_is_refused_with_the_version_to_upgrade_to(printed: str) -> None:
-    with pytest.raises(HarnessInstallFailed, match=r"Upgrade to opencode 2\.1\.0"):
+@pytest.mark.parametrize("printed", ["opencode v2.0.0\n", "2.2.7\n"])
+async def test_early_opencode_2_is_refused_with_the_version_to_upgrade_to(printed: str) -> None:
+    with pytest.raises(HarnessInstallFailed, match=r"Upgrade to opencode 2\.3\.0"):
         await started(FakeSandbox(version=CompletedRun(printed, "", 0)))
 
 

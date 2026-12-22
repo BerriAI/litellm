@@ -25,8 +25,8 @@ the sandbox folder is passed as an instructions file. Export and import moved un
 with a new JSON shape. It lets tools leave the sandbox folder by default and adds tools that start sessions
 in other folders, so read-only and edit allow a fixed list of tools instead. OpenCode names a file inside
 the sandbox folder by its relative path, so the deny on absolute paths only stops edits outside it.
-Verified against opencode 2.1.0, 2.2.0, 2.3.0, 2.4.3 and 2.6.7. 2.0.x is refused, because it sends a
-`store` parameter that LiteLLM rejects for providers without one.
+Verified against opencode 2.3.0, 2.4.3 and 2.6.7. Older 2.x is refused, because code run by its `execute`
+tool can fetch URLs when webfetch is denied.
 """
 
 from __future__ import annotations
@@ -81,7 +81,7 @@ if TYPE_CHECKING:
 
 OPENCODE_BINARY: Final = "opencode"
 OPENCODE_VERSION: Final = re.compile(r"\bv?(\d+)\.(\d+)\.\d+")
-OPENCODE_2_MIN_VERSION: Final = (2, 1)
+OPENCODE_2_MIN_VERSION: Final = (2, 3)
 OPENCODE_PROVIDER_ID: Final = "litellm"
 OPENCODE_PROVIDER_NPM: Final = "@ai-sdk/openai-compatible"
 # A fixed title skips opencode's extra title-generation model call on the first turn.
@@ -519,7 +519,7 @@ class OpenCodeHarnessConfig(BaseCLIHarnessConfig[OpenCodeOptions, OpenCodeStream
         if found is None or int(found[1]) < 2:
             return OpenCodeHarnessConfig()
         if (int(found[1]), int(found[2])) < OPENCODE_2_MIN_VERSION:
-            raise HarnessInstallFailed(f"opencode {found[0]} is not supported. Upgrade to opencode 2.1.0 or later")
+            raise HarnessInstallFailed(f"opencode {found[0]} is not supported. Upgrade to opencode 2.3.0 or later")
         return OpenCode2HarnessConfig()
 
     def get_install_hint(self) -> str:
