@@ -62,7 +62,7 @@ pub use model_access_group::{ModelAccessGroupBudget, ModelAccessGroupRepository}
 pub use object_permission::{ObjectPermission, ObjectPermissionRepository};
 pub use organization::{Organization, OrganizationRepository};
 pub use project::{Project, ProjectRepository};
-pub use proxy_model::{ProxyModel, ProxyModelRepository};
+pub use proxy_model::{NewProxyModel, ProxyModel, ProxyModelRepository};
 pub use raw_json::RawJson;
 pub use spend_log::{
     JsonText, SpendLogDelivery, SpendLogOwner, SpendLogRecord, SpendLogRepository, SpendLogWrite,

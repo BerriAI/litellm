@@ -6,6 +6,7 @@ logs every lookup, and raises a row that is an exception. Threads porting more a
 another field of ``RustAuthStores``.
 """
 
+import inspect
 import json
 from collections.abc import Awaitable, Callable, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
@@ -361,7 +362,10 @@ _END_USER_RESTRICTIONS: Sequence[str] = (
 @dataclass
 class FakeProxyModelStore:
     """``LiteLLM_ProxyModelTable`` rows. A read that does not prefer the writer sees ``replica`` when it is set.
-    ``error`` is raised by the next read."""
+    ``error`` is raised by the next read.
+
+    A test that hands the proxy a Prisma double with a model table also sees each write there, as a ``create`` or an
+    ``update`` with the same columns, so that double's side effects still decide how the write ends."""
 
     rows: list[Mapping[str, object]] = field(default_factory=list)
     replica: list[Mapping[str, object]] | None = None
@@ -375,6 +379,61 @@ class FakeProxyModelStore:
             to_json(row).decode()
             for row in (self.replica if self.replica is not None and not prefer_writer else self.rows)
         ]
+
+    @staticmethod
+    async def _write_to_prisma_double(action: str, **arguments: object) -> None:
+        from litellm.proxy import proxy_server
+
+        table: Final = getattr(getattr(proxy_server.prisma_client, "db", None), "litellm_proxymodeltable", None)
+        outcome: Final = getattr(table, action, lambda **_: None)(**arguments)
+        if inspect.isawaitable(outcome):
+            await outcome
+
+    async def insert(
+        self,
+        *,
+        model_id: str,
+        model_name: str,
+        litellm_params: str,
+        model_info: str,
+        blocked: bool,
+        written_by: str,
+    ) -> str | None:
+        columns: Final = {"model_id": model_id, "model_name": model_name, "blocked": blocked}
+        await self._write_to_prisma_double(
+            "create",
+            data={
+                **columns,
+                "litellm_params": litellm_params,
+                "model_info": model_info,
+                "created_by": written_by,
+                "updated_by": written_by,
+            },
+        )
+        if any(row["model_id"] == model_id for row in self.rows):
+            return None
+        row: Final = {
+            **proxy_model_row(model_id, created_by=written_by),
+            **columns,
+            "litellm_params": json.loads(litellm_params),
+            "model_info": json.loads(model_info),
+        }
+        self.rows.append(row)
+        return to_json(row).decode()
+
+    async def _update(self, model_id: str, data: Mapping[str, object]) -> str | None:
+        await self._write_to_prisma_double("update", where={"model_id": model_id}, data=data)
+        stored: Final = next((index for index, row in enumerate(self.rows) if row["model_id"] == model_id), None)
+        if stored is None:
+            return None
+        self.rows[stored] = {**self.rows[stored], **data}
+        return to_json(self.rows[stored]).decode()
+
+    async def set_blocked(self, model_id: str, *, blocked: bool, written_by: str) -> str | None:
+        return await self._update(model_id, {"blocked": blocked, "updated_by": written_by})
+
+    async def set_model_info(self, model_id: str, model_info: str) -> bool:
+        return await self._update(model_id, {"model_info": json.loads(model_info)}) is not None
 
 
 @dataclass

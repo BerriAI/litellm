@@ -6,7 +6,7 @@ from typing import Final
 
 import pytest
 
-from litellm.repositories.proxy_model_repository import ProxyModelRepository
+from litellm.repositories.proxy_model_repository import ModelIdTaken, ProxyModelRepository
 from tests.unit.proxy.rust_auth_stores import RustAuthStores, install_rust_auth_stores, proxy_model_row
 
 
@@ -60,3 +60,43 @@ async def test_only_a_caller_that_prefers_the_writer_skips_the_replica(
     rows: Final = await ProxyModelRepository().find_all(prefer_writer=prefer_writer)
 
     assert [row.model_id for row in rows] == expected
+
+
+@pytest.mark.asyncio
+async def test_each_write_tells_other_pods_which_model_changed_and_a_write_to_no_row_tells_them_nothing(
+    stores: RustAuthStores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    published: Final = []
+
+    async def publish(redis_cache: object, object_type: str, model_ids: tuple[str, ...] = ()) -> None:
+        published.append((object_type, model_ids))
+
+    monkeypatch.setattr("litellm.proxy.common_utils.config_sync_pubsub.publish_config_change", publish)
+    repository: Final = ProxyModelRepository()
+    columns: Final = {
+        "model_id": "m-1",
+        "model_name": "gpt",
+        "litellm_params": '{"model": "ciphertext"}',
+        "model_info": '{"id": "m-1"}',
+        "blocked": False,
+        "written_by": "admin",
+    }
+
+    created: Final = await repository.create(**columns)
+    blocked: Final = await repository.set_blocked("m-1", blocked=True, written_by="editor")
+    informed: Final = await repository.set_model_info("m-1", {"access_groups": ["prod"]})
+    after_writes: Final = tuple(published)
+    with pytest.raises(ModelIdTaken):
+        await repository.create(**columns)
+    missing: Final = (
+        await repository.set_blocked("absent", blocked=True, written_by="editor"),
+        await repository.set_model_info("absent", {}),
+    )
+
+    assert (created.litellm_params, created.blocked, created.updated_by) == ({"model": "ciphertext"}, False, "admin")
+    assert blocked is not None
+    assert (blocked.blocked, blocked.created_by, blocked.updated_by) == (True, "admin", "editor")
+    assert (informed, missing) == (True, (None, False))
+    assert stores.proxy_model.rows[0]["model_info"] == {"access_groups": ["prod"]}
+    assert after_writes == (("litellm_proxymodeltable", ("m-1",)),) * 3
+    assert tuple(published) == after_writes
