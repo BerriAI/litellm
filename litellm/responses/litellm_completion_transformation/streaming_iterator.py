@@ -1315,8 +1315,9 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         )
 
     def _streamed_encrypted_reasoning(self) -> str | None:
+        segment_chunks: Final = islice(self.collected_chat_completion_chunks, self._segment_first_chunk, None)
         chunks: Final = cast(  # cast-ok: the collected chunks are model_dump snapshots of ModelResponseStream
-            "list[_ThinkingChunk]", [chunk for chunk in self.collected_chat_completion_chunks if chunk.get("choices")]
+            "list[_ThinkingChunk]", [chunk for chunk in segment_chunks if chunk.get("choices")]
         )
         thinking_blocks: Final = (ChunkProcessor(chunks).get_combined_thinking_content(chunks) or ()) if chunks else ()
         return encode_thinking_blocks(thinking_blocks, self._late_hosted_tool_results())

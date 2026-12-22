@@ -2872,6 +2872,35 @@ async def test_streamed_interleaved_thinking_gets_a_reasoning_item_per_run_only_
     assert [item.type for item in events[-1].response.output] == output_types
 
 
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_each_streamed_reasoning_item_done_carries_only_its_own_run_of_thinking(sync_mode: bool) -> None:
+    from litellm.llms.anthropic.chat.handler import ModelResponseIterator
+
+    parser: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=sync_mode, json_mode=False)
+    iterator: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-sonnet-5-5",
+        litellm_custom_stream_wrapper=_FakeStreamWrapper(map(parser.chunk_parser, _STREAMED_INTERLEAVED_THINKING)),
+        request_input="Write a paragraph, think about a twist, then write the twist.",
+        responses_api_request={"tools": [_GET_WEATHER]},
+        custom_llm_provider="anthropic",
+    )
+
+    events: Final = await _collect_events(iterator, sync_mode)
+
+    done_items: Final = [
+        event.item.model_dump()["encrypted_content"]
+        for event in events
+        if event.type == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE and event.item.type == "reasoning"
+    ]
+    completed_items: Final = [item.encrypted_content for item in events[-1].response.output if item.type == "reasoning"]
+    assert [[block["thinking"] for block in json.loads(item)] for item in done_items] == [
+        ["I'm planning a three-paragraph short story."],
+        ["I'm weighing a few twist options for the watch."],
+    ]
+    assert done_items == completed_items
+
+
 def _streamed_search(index: int, call_id: str, query: str) -> tuple[dict[str, object], ...]:
     return (
         {
