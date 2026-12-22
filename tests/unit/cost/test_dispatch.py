@@ -13505,11 +13505,12 @@ async def test_stream_wrapper_charges_the_fixed_margin_with_the_final_cost_not_a
         (_CUSTOM_PRICING_MODEL, {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}),
         ("gpt-4o-mini", {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}),
         (_CUSTOM_PRICING_MODEL, {"input_cost_per_token": 0.0}),
+        (_CUSTOM_PRICING_MODEL, {"input_cost_per_character": 0.001, "output_cost_per_character": 0.001}),
     ],
 )
 @pytest.mark.asyncio
 @respx.mock
-async def test_stream_wrapper_keeps_the_fixed_margin_at_stream_start_when_the_model_tokens_cost_nothing(
+async def test_stream_wrapper_keeps_the_fixed_margin_at_stream_start_when_text_tokens_have_no_price(
     monkeypatch: pytest.MonkeyPatch, model: str, free_rates: dict[str, float]
 ) -> None:
     fixed_margin: Final = 0.001
