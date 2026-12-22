@@ -1052,6 +1052,7 @@ fn request_from_kwargs(route: &str, kwargs: &Value, base: &str) -> DecisionsRequ
         .remove("provider_specific_header")
         .map(|headers| serde_json::from_value(headers).unwrap());
     let model = body["model"].as_str().unwrap().to_owned();
+    let supports_pdf_input = model.starts_with("gemini/");
     DecisionsRequest {
         body: match route {
             "adecisions" => openai(Value::Object(body)),
@@ -1067,6 +1068,7 @@ fn request_from_kwargs(route: &str, kwargs: &Value, base: &str) -> DecisionsRequ
         catalog: CatalogFacts {
             supports_box_questions: true,
             supports_audio_input: true,
+            supports_pdf_input,
             supported_regions: vertex_regions(),
             ..CatalogFacts::default()
         },
@@ -1151,6 +1153,15 @@ fn without_nulls(value: Value) -> Value {
 #[case::nulls_for_dropped_images_through_a_system_one_hop("proxy_systemone_dropped_images")]
 #[case::parts_for_dropped_images_through_an_openai_hop("proxy_openai_dropped_images")]
 #[case::null_boxes_through_an_openai_hop("proxy_openai_boxes")]
+#[case::gemini_pdfs_in_messages_and_beside_them("gemini_openai_pdfs")]
+#[case::gemini_pdfs_beside_a_state("gemini_systemone_pdfs")]
+#[case::gemini_pdf_left_by_dropped_json("gemini_pdf_survives_dropped_json")]
+#[case::gemini_pdf_left_by_a_dropped_image("gemini_pdf_survives_dropped_image")]
+#[case::typesafe_dropped_pdfs("typesafe_dropped_pdfs")]
+#[case::bivia_pdf_documents("bivia_pdf_documents")]
+#[case::bivia_documents_of_its_own_shape("bivia_own_documents")]
+#[case::pdfs_through_an_openai_hop("proxy_openai_pdfs")]
+#[case::pdfs_through_a_system_one_hop("proxy_systemone_pdfs")]
 #[tokio::test]
 async fn a_provider_call_is_sent_and_answered_as_python_does(#[case] name: &str) {
     let python = python_call(name);

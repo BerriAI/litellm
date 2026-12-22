@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-/// An image, audio clip or video, given by URL or data URL, or as a media type and base64 bytes
+/// An image, audio clip, video or PDF, given by URL or data URL, or as a media type and base64 bytes
 #[macro_rules_attribute::apply(crate::wire_type)]
 #[serde(untagged)]
 pub enum DecisionsMedia {
@@ -9,7 +9,7 @@ pub enum DecisionsMedia {
     Base64(DecisionsBase64Media),
 }
 
-/// Embedded bytes and their `image/*`, `audio/*` or `video/*` media type
+/// Embedded bytes and their `image/*`, `audio/*`, `video/*` or `application/pdf` media type
 #[macro_rules_attribute::apply(crate::wire_type)]
 #[serde(deny_unknown_fields)]
 pub struct DecisionsBase64Media {

@@ -82,6 +82,8 @@ pub struct SystemOneRequest {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub videos: Vec<DecisionsMedia>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub documents: Option<Value>,
     pub questions: IndexMap<String, SystemOneQuestion>,
     #[serde(
         default,

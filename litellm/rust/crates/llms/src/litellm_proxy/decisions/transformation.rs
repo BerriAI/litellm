@@ -2,7 +2,7 @@
 //! for `/v1/systemone`, each passing on `drop_params`, the media and the proxy's reported cost
 
 use reqwest::header::HeaderMap;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use litellm_llms_types::formats::decisions::{
     DecisionsIRInput, DecisionsIRRequest, DecisionsIRResponse, OpenAIDecisionContent,
@@ -108,6 +108,10 @@ impl BaseDecisionsConfig for LiteLlmProxyDecisionsConfig {
         allowed_unless_turned_off(deployment_flag)
     }
 
+    fn supports_pdf_input(&self, deployment_flag: Option<bool>, _in_catalog: bool) -> bool {
+        allowed_unless_turned_off(deployment_flag)
+    }
+
     fn systemone_config(&self) -> Option<&'static dyn BaseDecisionsConfig> {
         Some(&LITELLM_PROXY_SYSTEMONE_CONFIG)
     }
@@ -121,11 +125,13 @@ impl BaseDecisionsConfig for LiteLlmProxyDecisionsConfig {
             input: with_dropped_image_parts(request),
             audio: Vec::new(),
             videos: Vec::new(),
+            documents: Vec::new(),
             ..request.clone()
         };
         Ok(openai_request_json(OpenAIDecisionRequest {
             audio: request.audio.clone(),
             videos: request.videos.clone(),
+            documents: (!request.documents.is_empty()).then(|| json!(request.documents)),
             extra: hop_fields(request),
             ..ir_to_openai_request(self.request_model(model), &without_media)?
         }))
@@ -210,6 +216,10 @@ impl BaseDecisionsConfig for LiteLlmProxySystemOneConfig {
     }
 
     fn supports_video_input(&self, deployment_flag: Option<bool>, _in_catalog: bool) -> bool {
+        allowed_unless_turned_off(deployment_flag)
+    }
+
+    fn supports_pdf_input(&self, deployment_flag: Option<bool>, _in_catalog: bool) -> bool {
         allowed_unless_turned_off(deployment_flag)
     }
 

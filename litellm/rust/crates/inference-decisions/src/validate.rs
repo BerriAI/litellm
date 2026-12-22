@@ -6,10 +6,12 @@ use std::collections::HashSet;
 use litellm_llms::base_llm::decisions::error::RequestFault;
 use litellm_llms_types::formats::decisions::{
     DecisionsAsset, DecisionsBase64Media, DecisionsMedia, OpenAIDecisionContent,
-    OpenAIDecisionContentPart, OpenAIDecisionInput, OpenAIDecisionPromptCacheOptions,
-    OpenAIDecisionQuestion, OpenAIDecisionRequest, SystemOneQuestion, SystemOneRequest,
+    OpenAIDecisionContentPart, OpenAIDecisionInput, OpenAIDecisionInputFile,
+    OpenAIDecisionInputMessage, OpenAIDecisionPromptCacheOptions, OpenAIDecisionQuestion,
+    OpenAIDecisionRequest, SystemOneQuestion, SystemOneRequest,
 };
-use serde_json::Map;
+use serde::Deserialize;
+use serde_json::{Map, Value};
 
 use crate::types::DecisionsBody;
 
@@ -19,6 +21,8 @@ const MAX_AUDIO: usize = 4;
 const MAX_VIDEOS: usize = 2;
 const MAX_PROMPT_CACHE_KEY_CHARS: usize = 64;
 const IMAGE_DATA_URL_PREFIX: &str = "data:image/";
+const PDF_DATA_URL_PREFIX: &str = "data:application/pdf";
+const PDF_MEDIA_TYPE: &str = "application/pdf";
 pub(crate) const BASE64_MARKER: &str = ";base64,";
 
 /// A value that breaks a rule is left out under `drop_params` and refused otherwise
@@ -62,17 +66,21 @@ pub(crate) fn openai_request(request: &OpenAIDecisionRequest) -> Result<(), Requ
     for (index, question) in request.questions.iter().enumerate() {
         openai_question(index, question)?;
     }
-    if let OpenAIDecisionInput::Messages(messages) = &request.input
-        && let Some(message) = messages
-            .iter()
-            .find(|message| !message.has_only_text_where_required())
-    {
-        return Err(RequestFault::TextOnlyRole {
-            role: message.role.into(),
-        });
+    if let OpenAIDecisionInput::Messages(messages) = &request.input {
+        for message in messages {
+            openai_message(message)?;
+        }
     }
     clips(&request.audio, "audio", "audio", MAX_AUDIO)?;
     clips(&request.videos, "videos", "video", MAX_VIDEOS)
+}
+
+/// The PDFs `documents` names, unless one of them breaks a rule
+pub(crate) fn documents(documents: &Value) -> Result<Vec<DecisionsMedia>, RequestFault> {
+    Vec::<DecisionsMedia>::deserialize(documents)
+        .ok()
+        .filter(|documents| documents.iter().all(is_well_formed_document))
+        .ok_or(RequestFault::Document)
 }
 
 /// A data URL of an image, an `http(s)` URL, or a media type with base64 bytes
@@ -114,7 +122,8 @@ pub(crate) fn with_known_prompt_cache_settings(
                     OpenAIDecisionContentPart::InputImage(image) => {
                         &mut image.prompt_cache_breakpoint
                     }
-                    OpenAIDecisionContentPart::InputJson(_) => continue,
+                    OpenAIDecisionContentPart::InputFile(_)
+                    | OpenAIDecisionContentPart::InputJson(_) => continue,
                 };
                 if let Some(breakpoint) = breakpoint {
                     breakpoint.ttl = breakpoint.ttl.take().filter(is_listed_ttl);
@@ -202,6 +211,43 @@ fn openai_question(index: usize, question: &OpenAIDecisionQuestion) -> Result<()
     }
 }
 
+fn openai_message(message: &OpenAIDecisionInputMessage) -> Result<(), RequestFault> {
+    if !message.has_only_text_where_required() {
+        return Err(RequestFault::TextOnlyRole {
+            role: message.role.into(),
+        });
+    }
+    let OpenAIDecisionContent::Parts(parts) = &message.content else {
+        return Ok(());
+    };
+    let well_formed = parts.iter().all(|part| match part {
+        OpenAIDecisionContentPart::InputFile(file) => is_well_formed_file(file),
+        _ => true,
+    });
+    if well_formed {
+        Ok(())
+    } else {
+        Err(RequestFault::InputFile)
+    }
+}
+
+fn is_well_formed_file(file: &OpenAIDecisionInputFile) -> bool {
+    match (&file.file_data, &file.file_url) {
+        (Some(data), None) => is_pdf_data_url(data),
+        (None, Some(url)) => is_http_url(url),
+        _ => false,
+    }
+}
+
+fn is_well_formed_document(document: &DecisionsMedia) -> bool {
+    match document {
+        DecisionsMedia::Url(url) => is_pdf_data_url(url) || is_http_url(url),
+        DecisionsMedia::Base64(media) => {
+            media.content_type == PDF_MEDIA_TYPE && !media.base64.is_empty()
+        }
+    }
+}
+
 fn option_count(
     name: &str,
     field: &'static str,
@@ -265,18 +311,28 @@ fn is_http_url(url: &str) -> bool {
 }
 
 fn is_image_data_url(url: &str) -> bool {
-    let Some(rest) = strip_prefix_ignore_case(url, IMAGE_DATA_URL_PREFIX) else {
-        return false;
-    };
-    let Some(marker) = rest.to_ascii_lowercase().find(BASE64_MARKER) else {
-        return false;
-    };
-    let (media, data) = (&rest[..marker], &rest[marker + BASE64_MARKER.len()..]);
-    let mut parts = media.split(';');
-    let is_param = |part: &str| {
-        !part.is_empty() && !part.contains(|char: char| char == ',' || char.is_whitespace())
-    };
-    parts.next().is_some_and(is_param) && parts.all(is_param) && is_padded_base64(data, true)
+    base64_data_url_params(url, IMAGE_DATA_URL_PREFIX)
+        .is_some_and(|params| params.split(';').all(is_data_url_param))
+}
+
+fn is_pdf_data_url(url: &str) -> bool {
+    base64_data_url_params(url, PDF_DATA_URL_PREFIX).is_some_and(|params| {
+        params.is_empty()
+            || params
+                .strip_prefix(';')
+                .is_some_and(|params| params.split(';').all(is_data_url_param))
+    })
+}
+
+/// What a data URL whose data is base64 has between `prefix` and that data
+fn base64_data_url_params<'a>(url: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = strip_prefix_ignore_case(url, prefix)?;
+    let marker = rest.to_ascii_lowercase().find(BASE64_MARKER)?;
+    is_padded_base64(&rest[marker + BASE64_MARKER.len()..], true).then(|| &rest[..marker])
+}
+
+fn is_data_url_param(param: &str) -> bool {
+    !param.is_empty() && !param.contains(|char: char| char == ',' || char.is_whitespace())
 }
 
 fn is_clip_data_url(url: &str, kind: &str) -> bool {
@@ -327,6 +383,47 @@ mod tests {
             is_well_formed_image(&DecisionsMedia::Url(url.to_owned())),
             well_formed
         );
+    }
+
+    #[rstest]
+    #[case::data_url(json!("data:application/pdf;base64,JVBERi0="), true)]
+    #[case::data_url_any_case(json!("DATA:Application/PDF;name=a;BASE64,JV-_"), true)]
+    #[case::http_upper(json!("HTTPS://example.com/a.pdf"), true)]
+    #[case::object(json!({"content_type": "application/pdf", "base64": "?"}), true)]
+    #[case::another_type(json!("data:text/plain;base64,YQ=="), false)]
+    #[case::longer_type(json!("data:application/pdfx;base64,YQ=="), false)]
+    #[case::empty_param(json!("data:application/pdf;;base64,YQ=="), false)]
+    #[case::no_data(json!("data:application/pdf;base64,"), false)]
+    #[case::not_base64(json!("data:application/pdf,abc"), false)]
+    #[case::object_with_a_parameter(json!({"content_type": "application/pdf;a=b", "base64": "YQ=="}), false)]
+    #[case::object_without_data(json!({"content_type": "application/pdf", "base64": ""}), false)]
+    #[case::object_with_another_key(json!({"content_type": "application/pdf", "base64": "YQ==", "name": "a"}), false)]
+    fn a_document_is_a_pdf(#[case] document: Value, #[case] well_formed: bool) {
+        assert_eq!(documents(&json!([document])).is_ok(), well_formed);
+    }
+
+    #[rstest]
+    #[case::data(json!({"file_data": "data:application/pdf;base64,JVBERi0=", "filename": "a.pdf"}), Ok(()))]
+    #[case::url(json!({"file_url": "https://example.com/a.pdf", "file_data": null}), Ok(()))]
+    #[case::neither(json!({"filename": "a.pdf"}), Err(RequestFault::InputFile))]
+    #[case::both(
+        json!({"file_url": "https://example.com/a.pdf", "file_data": "data:application/pdf;base64,JVBERi0="}),
+        Err(RequestFault::InputFile)
+    )]
+    #[case::text(json!({"file_data": "data:text/plain;base64,YQ=="}), Err(RequestFault::InputFile))]
+    #[case::url_as_data(json!({"file_data": "https://example.com/a.pdf"}), Err(RequestFault::InputFile))]
+    #[case::data_as_url(json!({"file_url": "data:application/pdf;base64,JVBERi0="}), Err(RequestFault::InputFile))]
+    fn an_input_file_names_one_pdf(
+        #[case] mut file: Value,
+        #[case] expected: Result<(), RequestFault>,
+    ) {
+        file["type"] = json!("input_file");
+        let request = openai(
+            json!([{"type": "predicate", "instructions": "?"}]),
+            json!([{"content": [file]}]),
+        );
+
+        assert_eq!(openai_request(&request), expected);
     }
 
     fn systemone(body: Value) -> SystemOneRequest {

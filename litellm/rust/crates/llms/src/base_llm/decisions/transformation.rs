@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use indexmap::IndexMap;
 use reqwest::header::HeaderMap;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use litellm_env::Lookup;
 use litellm_llms_types::formats::decisions::{
@@ -264,6 +264,10 @@ pub trait BaseDecisionsConfig: Send + Sync {
         deployment_flag.unwrap_or(in_catalog)
     }
 
+    fn supports_pdf_input(&self, deployment_flag: Option<bool>, in_catalog: bool) -> bool {
+        deployment_flag.unwrap_or(in_catalog)
+    }
+
     /// The config a System One request to this provider uses, when it is not this one
     fn systemone_config(&self) -> Option<&'static dyn BaseDecisionsConfig> {
         None
@@ -421,6 +425,7 @@ pub fn systemone_request_to_ir(request: SystemOneRequest) -> DecisionsIRRequest 
         assets: request.assets,
         audio: request.audio,
         videos: request.videos,
+        documents: Vec::new(),
         drop_params: false,
         dropped_image_positions: BTreeSet::new(),
         provider_fields: request.extra,
@@ -511,6 +516,20 @@ pub fn without_json_input(input: &DecisionsIRInput) -> DecisionsIRInput {
     }
 }
 
+pub fn has_file_input(input: &DecisionsIRInput) -> bool {
+    matches!(input, DecisionsIRInput::Messages(messages)
+        if messages.iter().flat_map(message_parts).any(is_file_part))
+}
+
+pub fn without_file_input(input: &DecisionsIRInput) -> DecisionsIRInput {
+    match input {
+        DecisionsIRInput::State { .. } => input.clone(),
+        DecisionsIRInput::Messages(messages) => {
+            messages_with_parts_where(messages, |part| !is_file_part(part))
+        }
+    }
+}
+
 /// The distinct `http(s)` image URLs, in the order the input first gives them
 pub fn remote_image_urls(input: &DecisionsIRInput) -> Vec<String> {
     let mut seen = HashSet::new();
@@ -565,7 +584,9 @@ pub fn without_prompt_cache_breakpoints(input: &DecisionsIRInput) -> DecisionsIR
                 image.prompt_cache_breakpoint = None;
                 OpenAIDecisionContentPart::InputImage(image)
             }
-            OpenAIDecisionContentPart::InputJson(_) => part.clone(),
+            OpenAIDecisionContentPart::InputFile(_) | OpenAIDecisionContentPart::InputJson(_) => {
+                part.clone()
+            }
         }),
     }
 }
@@ -589,6 +610,7 @@ pub fn ir_to_systemone_request(model: &str, request: &DecisionsIRRequest) -> Sys
         state: systemone_state(&request.input),
         audio: request.audio.clone(),
         videos: request.videos.clone(),
+        documents: (!request.documents.is_empty()).then(|| json!(request.documents)),
         questions: systemone_keys(&request.questions)
             .into_iter()
             .zip(request.questions.iter().map(systemone_question))
@@ -755,7 +777,11 @@ fn is_json_part(part: &OpenAIDecisionContentPart) -> bool {
     matches!(part, OpenAIDecisionContentPart::InputJson(_))
 }
 
-fn is_remote(url: &str) -> bool {
+fn is_file_part(part: &OpenAIDecisionContentPart) -> bool {
+    matches!(part, OpenAIDecisionContentPart::InputFile(_))
+}
+
+pub fn is_remote(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     lower.starts_with("http://") || lower.starts_with("https://")
 }
