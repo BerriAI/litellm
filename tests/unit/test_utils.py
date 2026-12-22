@@ -131,6 +131,7 @@ from litellm.utils import (
     get_valid_models,
     is_cached_message,
     is_prompt_caching_valid_prompt,
+    remove_strict_from_schema,
     trim_messages,
     validate_and_fix_openai_messages,
     validate_chat_completion_tool_choice,
@@ -14024,3 +14025,19 @@ def test_best_effort_and_drop_params_share_one_setting(monkeypatch: pytest.Monke
     assert litellm.drop_params is True
     monkeypatch.setattr(litellm, "drop_params", False)
     assert litellm.best_effort is False
+
+
+@pytest.mark.parametrize("name_map", ["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"])
+def test_remove_strict_from_schema_keeps_a_schema_named_strict_and_drops_the_keyword(name_map: str):
+    schema = {
+        "type": "object",
+        "strict": True,
+        name_map: {"strict": {"type": "object", "strict": True}, "query": {"type": "string"}},
+        "required": ["strict", "query"],
+    }
+
+    assert remove_strict_from_schema(schema) == {
+        "type": "object",
+        name_map: {"strict": {"type": "object"}, "query": {"type": "string"}},
+        "required": ["strict", "query"],
+    }
