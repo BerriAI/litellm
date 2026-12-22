@@ -16,9 +16,8 @@ fails the turn with an error frame, and otherwise the held frames replay.
 
 import asyncio
 import contextlib
-import contextvars
 import json
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Mapping, Sequence
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
@@ -122,7 +121,7 @@ def _starts_thinking_block(event: Mapping[str, object]) -> bool:
 
 
 async def _continuing_message(
-    follow_up: AsyncIterator[bytes], block_offset: int, drop_thinking: bool, on_dropped_output: Callable[[], None]
+    follow_up: AsyncIterator[bytes], block_offset: int, drop_thinking: bool
 ) -> AsyncGenerator[bytes, None]:
     """
     Continue the message the client is reading with the follow-up's frames.
@@ -130,7 +129,7 @@ async def _continuing_message(
     With drop_thinking, the follow-up's own thinking blocks are dropped. Their signatures cover the follow-up's
     conversation, which the client never holds, so Claude rejects them in the client's next request ("cannot be
     modified" beside live thinking, "bound to a different conversation" on newer models). A dropped thinking block
-    is still the model's output, so each of its frames is reported through on_dropped_output.
+    still counts as the model's first output, so the router's first-output deadline sees the model answer in time.
     """
     dropped_indices: Final[list[int]] = []  # mutable-ok: grows as the follow-up streams its thinking blocks
     async with contextlib.aclosing(sse_frames(follow_up)) as frames:
@@ -148,7 +147,7 @@ async def _continuing_message(
             if drop_thinking and _starts_thinking_block(event):
                 dropped_indices.append(index)
             if index in dropped_indices:
-                on_dropped_output()
+                first_output_arrived()
                 continue
             yield _block_shifted(frame, event, block_offset - sum(1 for dropped in dropped_indices if dropped < index))
 
@@ -339,8 +338,6 @@ class AgenticAnthropicStreamingIterator:
         self._hook_task: asyncio.Task[None] | None = None
         self._frames_after_hooks: AsyncIterator[bytes] | None = None
         self._loop_limit_reached = False
-        self._read_context = contextvars.Context()
-        self._follow_up_output_dropped = False
 
     @property
     def has_buffered_provider_output(self) -> bool:
@@ -407,9 +404,6 @@ class AgenticAnthropicStreamingIterator:
 
         if self._frames_after_hooks is None:
             self._frames_after_hooks = self._ending_frames()
-        self._read_context = contextvars.copy_context()
-        if self._follow_up_output_dropped:
-            first_output_arrived()
         frame_after_hooks: Final = await self._next_frame(self._frames_after_hooks, deadline)
         if frame_after_hooks is _KeepAlive.PING_DUE:
             return STREAM_SSE_KEEPALIVE_PING_BYTES
@@ -420,10 +414,7 @@ class AgenticAnthropicStreamingIterator:
     def _ending_frames(self) -> AsyncIterator[bytes]:
         if self._follow_up_iterator is not None:
             return _continuing_message(
-                self._follow_up_iterator,
-                self._live_block_count(),
-                self._target_verifies_thinking_signatures(),
-                self._note_dropped_follow_up_output,
+                self._follow_up_iterator, self._live_block_count(), self._target_verifies_thinking_signatures()
             )
         if self._buffer_holds_server_fulfilled_tool_use():
             verbose_logger.error(
@@ -435,11 +426,6 @@ class AgenticAnthropicStreamingIterator:
                 return _replayed((AGENTIC_LOOP_LIMIT_ERROR_SSE_BYTES,))
             return _replayed((SERVER_FULFILLED_TOOL_LEAK_ERROR_SSE_BYTES,))
         return _replayed(tuple(self._collected_bytes[self._live_frame_count :]))
-
-    def _note_dropped_follow_up_output(self) -> None:
-        """A frame read can outlive the __anext__ that started it, so this disarms the current read's deadline."""
-        self._follow_up_output_dropped = True
-        self._read_context.run(first_output_arrived)
 
     def _live_block_count(self) -> int:
         return sum(1 for frame in self._collected_bytes[: self._live_frame_count] if _is_content_block_start(frame))
