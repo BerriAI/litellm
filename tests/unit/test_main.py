@@ -17552,3 +17552,16 @@ def test_inception_fim_with_only_a_caller_authorization_header_never_receives_th
         )
 
     assert route.call_count == 0
+
+
+def test_xinference_chat_honors_the_global_api_base(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("XINFERENCE_API_BASE", "https://xinference.internal/v1")
+    monkeypatch.setattr(litellm, "api_base", "https://global.internal/v1")
+    route: Final = respx_mock.post("https://global.internal/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    litellm.completion(model="xinference/some-model", messages=[{"role": "user", "content": "ping"}])
+
+    assert route.calls.last.request.headers["authorization"] == "Bearer stub-xinference-key"
