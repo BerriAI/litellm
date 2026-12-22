@@ -1,0 +1,1454 @@
+[
+ {
+  "case": "resp-nolog",
+  "label": "/v1/responses, no-log, shadow on resp-shadow",
+  "alias": "Sa-resp-nolog",
+  "marks": {
+   "prompt": "pmb453518170fd4e37",
+   "ins": "pm1e8bb40e628743bf",
+   "tool": "qa_tool_f5e58651"
+  },
+  "status": 200,
+  "call_id": "95fe7b7e-1a38-4aba-806d-d3b61a9abcbc",
+  "answer": "The lighthouse glows softly at night, guiding ships through the darkness.",
+  "err": null,
+  "secs": 1.43,
+  "spend_rows": {
+   "shadow": [
+    {
+     "request_id": "resp_bGl0ZWxsbTpjdXN0b21fbGxtX3Byb3ZpZGVyOm9wZW5haTttb2RlbF9pZDo1NDQ2MDYxODVkZmJlMDJjNjgxOWVjYWE1Y2UxNjRlMDI3ZmQwNzc5MjNhODQ3Yzc2N2M2NGY4NGM4ZDI5OTRhO3Jlc3BvbnNlX2lkOnJlc3BfMDhhNDAyNTMyYTVhNDI4NzAwNmIyYTRlYmY5MDIwODdkMTkwMTNlMDdhOTI5YzFmNTA=",
+     "model_group": "resp-shadow",
+     "is_silent_experiment": true,
+     "status": "success",
+     "spend": 0.00012975,
+     "prompt_tokens": 89,
+     "completion_tokens": 14,
+     "messages": "{}",
+     "response": "{}",
+     "proxy_server_request": "{}",
+     "needles": {
+      "prompt": false,
+      "ins": false,
+      "tool": false,
+      "answer": false
+     },
+     "redacted_marker_in_row": false
+    }
+   ],
+   "primary": [
+    {
+     "request_id": "resp_Xl0L_GICbFHShU21tDLLt2Le0cLRTCDcmkHjwd6SFT7wrsoYTnpZqphNm6yNn4-xjT9ctOJEzqZrOEMNT4CBSBTqHKAVTuumwzDeFm1aZ7xUuJi7n_BebwFsypcd0j1yax8WyUovYZeHhduBhRoT3TAsvzAPBynZbbDyf7HpUpT4A44NxwH88hEz1NXUpotdhqtezGTRpM4vmewwIcCSFoBaRUxYD8fw9nW0A9aUu84azDjFpWrEcA6ib0OXIYdZ1V9h8HPf4A8TGbwcbHD7S8EwSqvKtKjTkFVQl7XbDaCbJNbKBtPQxBMZ_C_b7HrmCR1eX2W5eVAmVu1rlfxN_6GJph4U3Y1yOh8a9yocUfiWrBsvaaBpVfdnM9izDXvfcsCfeYX_74hxaUhsK8Bs2G_TOeLSjN6Mx-fpLGrEhPfZMYseIUs-wt8gMgV__m03PA4W9uSz72TN8Z6tq4hxrtos9vcR5_brvdHcvI_AoZZ68qbLjhi2u0ZcZLHDZnmhwd5nvPdnkMOsTlFMB3YtuAmoAXUWmLo=",
+     "model_group": "resp-primary",
+     "is_silent_experiment": null,
+     "status": "success",
+     "spend": 0.00014775,
+     "prompt_tokens": 89,
+     "completion_tokens": 18,
+     "messages": "{}",
+     "response": "{}",
+     "proxy_server_request": "{}",
+     "needles": {
+      "prompt": false,
+      "ins": false,
+      "tool": false,
+      "answer": false
+     },
+     "redacted_marker_in_row": false
+    }
+   ]
+  },
+  "call_ids": [
+   "95fe7b7e-1a38-4aba-806d-d3b61a9abcbc",
+   "resp_Xl0L_GICbFHShU21tDLLt2Le0cLRTCDcmkHjwd6SFT7wrsoYTnpZqphNm6yNn4-xjT9ctOJEzqZrOEMNT4CBSBTqHKAVTuumwzDeFm1aZ7xUuJi7n_BebwFsypcd0j1yax8WyUovYZeHhduBhRoT3TAsvzAPBynZbbDyf7HpUpT4A44NxwH88hEz1NXUpotdhqtezGTRpM4vmewwIcCSFoBaRUxYD8fw9nW0A9aUu84azDjFpWrEcA6ib0OXIYdZ1V9h8HPf4A8TGbwcbHD7S8EwSqvKtKjTkFVQl7XbDaCbJNbKBtPQxBMZ_C_b7HrmCR1eX2W5eVAmVu1rlfxN_6GJph4U3Y1yOh8a9yocUfiWrBsvaaBpVfdnM9izDXvfcsCfeYX_74hxaUhsK8Bs2G_TOeLSjN6Mx-fpLGrEhPfZMYseIUs-wt8gMgV__m03PA4W9uSz72TN8Z6tq4hxrtos9vcR5_brvdHcvI_AoZZ68qbLjhi2u0ZcZLHDZnmhwd5nvPdnkMOsTlFMB3YtuAmoAXUWmLo=",
+   "resp_bGl0ZWxsbTpjdXN0b21fbGxtX3Byb3ZpZGVyOm9wZW5haTttb2RlbF9pZDo1NDQ2MDYxODVkZmJlMDJjNjgxOWVjYWE1Y2UxNjRlMDI3ZmQwNzc5MjNhODQ3Yzc2N2M2NGY4NGM4ZDI5OTRhO3Jlc3BvbnNlX2lkOnJlc3BfMDhhNDAyNTMyYTVhNDI4NzAwNmIyYTRlYmY5MDIwODdkMTkwMTNlMDdhOTI5YzFmNTA="
+  ],
+  "jaeger": [
+   {
+    "span_names": [
+     "POST /v1/responses",
+     "auth /v1/responses",
+     "postgres.select LiteLLM_Config",
+     "postgres.select LiteLLM_ModelAccessGroupBudgetTable",
+     "postgres.select LiteLLM_VerificationToken",
+     "redis.mget router_cooldowns",
+     "redis.pipeline router_cooldowns",
+     "route resp-primary",
+     "route resp-shadow"
+    ],
+    "usage": [],
+    "model_groups": [
+     "resp-primary"
+    ],
+    "needles": {
+     "prompt": false,
+     "ins": false,
+     "tool": false,
+     "answer": false
+    }
+   }
+  ],
+  "jaeger_service_needles": {
+   "prompt": false,
+   "ins": false,
+   "tool": false,
+   "answer": false
+  },
+  "langfuse": [],
+  "langfuse_project_needles": {
+   "prompt": false,
+   "ins": false,
+   "tool": false,
+   "answer": null
+  },
+  "prometheus": {},
+  "callback": {
+   "events": [],
+   "needles": {
+    "prompt": false,
+    "ins": false,
+    "tool": false,
+    "answer": false
+   }
+  },
+  "key_spend": 0.0002775,
+  "answer_needle": "The lighthouse glows softly at"
+ },
+ {
+  "case": "resp-plain",
+  "label": "/v1/responses, plain",
+  "alias": "Sa-resp-plain",
+  "marks": {
+   "prompt": "pmb6e3ca6054174aa2",
+   "ins": "pm21ae28835bf94a5f",
+   "tool": "qa_tool_8db54526"
+  },
+  "status": 200,
+  "call_id": "5dbba9dd-d9a7-47e8-bc5e-15eb48a3cf6a",
+  "answer": "A lighthouse glows steadily through the dark night, guiding ships safely home.",
+  "err": null,
+  "secs": 0.99,
+  "spend_rows": {
+   "shadow": [
+    {
+     "request_id": "resp_bGl0ZWxsbTpjdXN0b21fbGxtX3Byb3ZpZGVyOm9wZW5haTttb2RlbF9pZDo1NDQ2MDYxODVkZmJlMDJjNjgxOWVjYWE1Y2UxNjRlMDI3ZmQwNzc5MjNhODQ3Yzc2N2M2NGY4NGM4ZDI5OTRhO3Jlc3BvbnNlX2lkOnJlc3BfMDYzYzE3NGJhMTViYjczNjAwNmIyYTRlYzBlNmQ4ODdkMDgyZTUzZTA4YThhYzA2MDE=",
+     "model_group": "resp-shadow",
+     "is_silent_experiment": true,
+     "status": "success",
+     "spend": 0.00015375,
+     "prompt_tokens": 91,
+     "completion_tokens": 19,
+     "messages": "{}",
+     "response": "{'id': 'resp_bGl0ZWxsbTpjdXN0b21fbGxtX3Byb3ZpZGVyOm9wZW5haTttb2RlbF9pZDo1NDQ2MDYxODVkZmJlM",
+     "proxy_server_request": "{}",
+     "needles": {
+      "prompt": false,
+      "ins": true,
+      "tool": true,
+      "answer": false
+     },
+     "redacted_marker_in_row": false
+    }
+   ],
+   "primary": [
+    {
+     "request_id": "resp_Z3-xvmuUPUITXMbYHXAvrIlTzbbJM5kw6qT30FrTtoifY1qd7RJRo5y00Qz-3y3xvkkKCcHGF0XMOsE4YqGnHzlN58OFylTm7u92Q8hhQFwNivevX8d5M6FJhKaSm1DB2444SnWSq1yyt9pDvQGUMsKG5ib2jdYlBgSLZMBrEro30vC8S3n8X2AX_B4aDZwgYqEEpzQeqcdY-FfpU5_Vr1Wu5Q7-S0vZwTWVdkAIFqg5tIA-cLzJAtEqSYFyUp1POusLGWTWXYNCh76W8-jnezOPVoke-DYGxcjdrQcaHtM-MojSA0JLUmeE2C9lqAhOOoKjHDz4iBA2q7GBPpl-1IOiM-KnvpFuVlsoDM5giCMnaXuNWb4OYUdoADzlycH1lWUYhJiUtOQ07WjWY9ppP0Q3jcRz3k8FMqUD3yOiwv8H38_S43jGvwqceIB_EdlL1atUVCxmoPEuE5xmgBG1Z-YqBs812S4qy--O0EtDx5ud49OygbmpQpQpqn_mt2_o0FK3hKDiXL5YK1gVLbhJUCoj28JkA8M=",
+     "model_group": "resp-primary",
+     "is_silent_experiment": null,
+     "status": "success",
+     "spend": 0.00015375,
+     "prompt_tokens": 91,
+     "completion_tokens": 19,
+     "messages": "{}",
+     "response": "{'id': 'resp_Z3-xvmuUPUITXMbYHXAvrIlTzbbJM5kw6qT30FrTtoifY1qd7RJRo5y00Qz-3y3xvkkKCcHGF0XMO",
+     "proxy_server_request": "{'input': 'Write one short sentence about a lighthouse at night. ref pmb6e3ca6054174aa2', ",
+     "needles": {
+      "prompt": true,
+      "ins": true,
+      "tool": true,
+      "answer": true
+     },
+     "redacted_marker_in_row": false
+    }
+   ]
+  },
+  "call_ids": [
+   "319be6ba-38cd-4d7a-ac4e-685dcd3acb5b",
+   "5dbba9dd-d9a7-47e8-bc5e-15eb48a3cf6a",
+   "resp_Z3-xvmuUPUITXMbYHXAvrIlTzbbJM5kw6qT30FrTtoifY1qd7RJRo5y00Qz-3y3xvkkKCcHGF0XMOsE4YqGnHzlN58OFylTm7u92Q8hhQFwNivevX8d5M6FJhKaSm1DB2444SnWSq1yyt9pDvQGUMsKG5ib2jdYlBgSLZMBrEro30vC8S3n8X2AX_B4aDZwgYqEEpzQeqcdY-FfpU5_Vr1Wu5Q7-S0vZwTWVdkAIFqg5tIA-cLzJAtEqSYFyUp1POusLGWTWXYNCh76W8-jnezOPVoke-DYGxcjdrQcaHtM-MojSA0JLUmeE2C9lqAhOOoKjHDz4iBA2q7GBPpl-1IOiM-KnvpFuVlsoDM5giCMnaXuNWb4OYUdoADzlycH1lWUYhJiUtOQ07WjWY9ppP0Q3jcRz3k8FMqUD3yOiwv8H38_S43jGvwqceIB_EdlL1atUVCxmoPEuE5xmgBG1Z-YqBs812S4qy--O0EtDx5ud49OygbmpQpQpqn_mt2_o0FK3hKDiXL5YK1gVLbhJUCoj28JkA8M=",
+   "resp_bGl0ZWxsbTpjdXN0b21fbGxtX3Byb3ZpZGVyOm9wZW5haTttb2RlbF9pZDo1NDQ2MDYxODVkZmJlMDJjNjgxOWVjYWE1Y2UxNjRlMDI3ZmQwNzc5MjNhODQ3Yzc2N2M2NGY4NGM4ZDI5OTRhO3Jlc3BvbnNlX2lkOnJlc3BfMDYzYzE3NGJhMTViYjczNjAwNmIyYTRlYzBlNmQ4ODdkMDgyZTUzZTA4YThhYzA2MDE="
+  ],
+  "jaeger": [
+   {
+    "span_names": [
+     "POST /v1/responses",
+     "auth /v1/responses",
+     "chat resp-primary",
+     "chat resp-shadow",
+     "postgres.select LiteLLM_VerificationToken",
+     "redis.mget router_cooldowns",
+     "redis.pipeline router_cooldowns",
+     "route resp-primary",
+     "route resp-shadow"
+    ],
+    "usage": [
+     "gen_ai.usage.input_tokens=91",
+     "gen_ai.usage.output_tokens=19"
+    ],
+    "model_groups": [
+     "resp-primary",
+     "resp-shadow"
+    ],
+    "needles": {
+     "prompt": false,
+     "ins": false,
+     "tool": true,
+     "answer": false
+    }
+   }
+  ],
+  "jaeger_service_needles": {
+   "prompt": false,
+   "ins": false,
+   "tool": true,
+   "answer": false
+  },
+  "langfuse": [
+   {
+    "name": "litellm:Sa-resp-plain",
+    "call_id": "319be6ba-38cd-4d7a-ac4e-685dcd3acb5b",
+    "model": "openai/gpt-5.4-mini",
+    "input": "{'messages': [{'role': 'user', 'content': 'Write one short sentence about a lighthouse at night. ref",
+    "output": "[{'id': 'msg_063c174ba15bb736006b2a4ec121c487d0a37e8a2d63afd343', 'content': [{'annotations': [], 't",
+    "usage": {
+     "input": 91,
+     "output": 19,
+     "total": 110,
+     "cache_creation_input_tokens": 0,
+     "cache_read_input_tokens": 0
+    },
+    "cost": 0.00015375,
+    "level": "DEFAULT",
+    "needles": {
+     "prompt": true,
+     "ins": true,
+     "tool": true,
+     "answer": false
+    }
+   },
+   {
+    "name": "litellm:Sa-resp-plain",
+    "call_id": "5dbba9dd-d9a7-47e8-bc5e-15eb48a3cf6a",
+    "model": "openai/gpt-5.4-mini",
+    "input": "{'messages': [{'role': 'user', 'content': 'Write one short sentence about a lighthouse at night. ref",
+    "output": "[{'id': 'msg_0d2dd3817f939b0b006b2a4ec121c087d1ae566bacfdc15769', 'content': [{'annotations': [], 't",
+    "usage": {
+     "input": 91,
+     "output": 19,
+     "total": 110,
+     "cache_creation_input_tokens": 0,
+     "cache_read_input_tokens": 0
+    },
+    "cost": 0.00015375,
+    "level": "DEFAULT",
+    "needles": {
+     "prompt": true,
+     "ins": true,
+     "tool": true,
+     "answer": true
+    }
+   }
+  ],
+  "langfuse_project_needles": {
+   "prompt": true,
+   "ins": true,
+   "tool": true,
+   "answer": null
+  },
+  "prometheus": {
+   "resp-shadow|litellm_requests_metric_total": 1.0,
+   "resp-primary|litellm_requests_metric_total": 1.0,
+   "resp-shadow|litellm_spend_metric_total": 0.00015375000000000002,
+   "resp-primary|litellm_spend_metric_total": 0.00015375000000000002,
+   "resp-shadow|litellm_total_tokens_metric_total": 110.0,
+   "resp-primary|litellm_total_tokens_metric_total": 110.0,
+   "resp-shadow|litellm_proxy_total_requests_metric_total": 1.0,
+   "resp-primary|litellm_proxy_total_requests_metric_total": 1.0
+  },
+  "callback": {
+   "events": [
+    {
+     "event": "success",
+     "model_group": "resp-shadow",
+     "is_silent": true,
+     "prompt_tokens": 91,
+     "cost": 0.00015375000000000002,
+     "slo_messages": "[{'role': 'user', 'content': 'Write one short sentence about a lightho",
+     "slo_response": "{'id': 'resp_bGl0ZWxsbTpjdXN0b21fbGxtX3Byb3ZpZGVyOm9wZW5haTttb2RlbF9pZ",
+     "prompt_marks": [
+      "pm21ae28835bf94a5f",
+      "pmb6e3ca6054174aa2"
+     ]
+    },
+    {
+     "event": "success",
+     "model_group": "resp-primary",
+     "is_silent": null,
+     "prompt_tokens": 91,
+     "cost": 0.00015375000000000002,
+     "slo_messages": "[{'role': 'user', 'content': 'Write one short sentence about a lightho",
+     "slo_response": "{'id': 'resp_Z3-xvmuUPUITXMbYHXAvrIlTzbbJM5kw6qT30FrTtoifY1qd7RJRo5y00",
+     "prompt_marks": [
+      "pm21ae28835bf94a5f",
+      "pmb6e3ca6054174aa2"
+     ]
+    }
+   ],
+   "needles": {
+    "prompt": true,
+    "ins": true,
+    "tool": true,
+    "answer": true
+   }
+  },
+  "key_spend": 0.0003075,
+  "answer_needle": "A lighthouse glows steadily th"
+ },
+ {
+  "case": "resp-header",
+  "label": "/v1/responses, x-litellm-enable-message-redaction: true",
+  "alias": "Sa-resp-header",
+  "marks": {
+   "prompt": "pm5c31cd92f038408f",
+   "ins": "pm86e6b23250de4d90",
+   "tool": "qa_tool_a3f1b90b"
+  },
+  "status": 200,
+  "call_id": "7c6c3a32-0bd2-41b9-a8b9-48aa037b7d19",
+  "answer": "The lighthouse glowed steadily through the dark night, guiding ships safely home.",
+  "err": null,
+  "secs": 1.52,
+  "spend_rows": {
+   "shadow": [
+    {
+     "request_id": "resp_bGl0ZWxsbTpjdXN0b21fbGxtX3Byb3ZpZGVyOm9wZW5haTttb2RlbF9pZDo1NDQ2MDYxODVkZmJlMDJjNjgxOWVjYWE1Y2UxNjRlMDI3ZmQwNzc5MjNhODQ3Yzc2N2M2NGY4NGM4ZDI5OTRhO3Jlc3BvbnNlX2lkOnJlc3BfMDgwOGY1MTcxNTM0NGU2YzAwNmIyYTRlYzI0MjJjODdkMThiZDM2MzljMWYzN2Q2YWI=",
+     "model_group": "resp-shadow",
+     "is_silent_experiment": true,
+     "status": "success",
+     "spend": 0.00015075,
+     "prompt_tokens": 93,
+     "completion_tokens": 18,
+     "messages": "{}",
+     "response": "{'id': 'resp_bGl0ZWxsbTpjdXN0b21fbGxtX3Byb3ZpZGVyOm9wZW5haTttb2RlbF9pZDo1NDQ2MDYxODVkZmJlM",
+     "proxy_server_request": "{}",
+     "needles": {
+      "prompt": false,
+      "ins": false,
+      "tool": true,
+      "answer": false
+     },
+     "redacted_marker_in_row": true
+    }
+   ],
+   "primary": [
+    {
+     "request_id": "resp_yIWuDE3OhpfWsqjY22MvPuJ8B3VxGpLkwdbR_p7hVd1GinfJpNvCVsls6r8qEGuPypeBMGzJV2bIoCNJjZdcOQLdPfoLjIV23ddvD31_1DQJwEK5s3PqbEMxEc2sNZZeS7xoA0tkWvf-wdVm1G1AY5tjwY396EKt8zvEejfzmIew-x8mHIMQ83uof8c2EXzhcSLc0Po-hvfASbyahPYI49i239Wd3KjjannS1U6klMdpbil0ivZ6e7qRs9NPQvf3RHgXitNLx9CbH3hD3NucO0GspOmuS2NqID5RMxUc_SXsqgFTtDL9C3GAdCdR7M7ezfSNEp0QrYz9LAYrd9xu6hDBuq7H2wxYRDSu3dc4qXVJK9GuJ4LgxCm3jDup2pBcVFogefgyfV6fNt6phWnZUvhRXgG4R7TvjeMjK6XbD_FnT8eaFmN_gA8nlv9xkBx-5XdKEdy0Vrb4aHV3qcbvnVZ1H62FsnG90e683Gzmc-9V90JFybZl1_C_12cU_wiyWDsB_-DHWqDUgjz3GcVjck-3IhCiFtk=",
+     "model_group": "resp-primary",
+     "is_silent_experiment": null,
+     "status": "success",
+     "spend": 0.00015525,
+     "prompt_tokens": 93,
+     "completion_tokens": 19,
+     "messages": "{}",
+     "response": "{'id': 'resp_yIWuDE3OhpfWsqjY22MvPuJ8B3VxGpLkwdbR_p7hVd1GinfJpNvCVsls6r8qEGuPypeBMGzJV2bIo",
+     "proxy_server_request": "{'input': '', 'model': 'resp-primary', 'tools': [{'name': 'qa_tool_a3f1b90b', 'type': 'fun",
+     "needles": {
+      "prompt": false,
+      "ins": false,
+      "tool": true,
+      "answer": false
+     },
+     "redacted_marker_in_row": true
+    }
+   ]
+  },
+  "call_ids": [
+   "20f0e3c4-4727-459a-9561-e2f978346584",
+   "7c6c3a32-0bd2-41b9-a8b9-48aa037b7d19",
+   "resp_bGl0ZWxsbTpjdXN0b21fbGxtX3Byb3ZpZGVyOm9wZW5haTttb2RlbF9pZDo1NDQ2MDYxODVkZmJlMDJjNjgxOWVjYWE1Y2UxNjRlMDI3ZmQwNzc5MjNhODQ3Yzc2N2M2NGY4NGM4ZDI5OTRhO3Jlc3BvbnNlX2lkOnJlc3BfMDgwOGY1MTcxNTM0NGU2YzAwNmIyYTRlYzI0MjJjODdkMThiZDM2MzljMWYzN2Q2YWI=",
+   "resp_yIWuDE3OhpfWsqjY22MvPuJ8B3VxGpLkwdbR_p7hVd1GinfJpNvCVsls6r8qEGuPypeBMGzJV2bIoCNJjZdcOQLdPfoLjIV23ddvD31_1DQJwEK5s3PqbEMxEc2sNZZeS7xoA0tkWvf-wdVm1G1AY5tjwY396EKt8zvEejfzmIew-x8mHIMQ83uof8c2EXzhcSLc0Po-hvfASbyahPYI49i239Wd3KjjannS1U6klMdpbil0ivZ6e7qRs9NPQvf3RHgXitNLx9CbH3hD3NucO0GspOmuS2NqID5RMxUc_SXsqgFTtDL9C3GAdCdR7M7ezfSNEp0QrYz9LAYrd9xu6hDBuq7H2wxYRDSu3dc4qXVJK9GuJ4LgxCm3jDup2pBcVFogefgyfV6fNt6phWnZUvhRXgG4R7TvjeMjK6XbD_FnT8eaFmN_gA8nlv9xkBx-5XdKEdy0Vrb4aHV3qcbvnVZ1H62FsnG90e683Gzmc-9V90JFybZl1_C_12cU_wiyWDsB_-DHWqDUgjz3GcVjck-3IhCiFtk="
+  ],
+  "jaeger": [
+   {
+    "span_names": [
+     "POST /v1/responses",
+     "auth /v1/responses",
+     "chat resp-primary",
+     "chat resp-shadow",
+     "postgres.select LiteLLM_Config",
+     "postgres.select LiteLLM_ModelAccessGroupBudgetTable",
+     "postgres.select LiteLLM_VerificationToken",
+     "redis.mget router_cooldowns",
+     "redis.pipeline router_cooldowns",
+     "route resp-primary",
+     "route resp-shadow"
+    ],
+    "usage": [
+     "gen_ai.usage.input_tokens=93",
+     "gen_ai.usage.output_tokens=18",
+     "gen_ai.usage.output_tokens=19"
+    ],
+    "model_groups": [
+     "resp-primary",
+     "resp-shadow"
+    ],
+    "needles": {
+     "prompt": false,
+     "ins": false,
+     "tool": true,
+     "answer": false
+    }
+   }
+  ],
+  "jaeger_service_needles": {
+   "prompt": false,
+   "ins": false,
+   "tool": true,
+   "answer": false
+  },
+  "langfuse": [
+   {
+    "name": "litellm:Sa-resp-header",
+    "call_id": "20f0e3c4-4727-459a-9561-e2f978346584",
+    "model": "openai/gpt-5.4-mini",
+    "input": "{'messages': [{'role': 'user', 'content': 'redacted-by-litellm'}], 'tools': [{'type': 'function', 'n",
+    "output": "[{'id': 'msg_0808f51715344e6c006b2a4ec29d8087d19d4be11fb0459af1', 'content': [{'annotations': [], 't",
+    "usage": {
+     "input": 93,
+     "output": 18,
+     "total": 111,
+     "cache_creation_input_tokens": 0,
+     "cache_read_input_tokens": 0
+    },
+    "cost": 0.00015075,
+    "level": "DEFAULT",
+    "needles": {
+     "prompt": false,
+     "ins": false,
+     "tool": true,
+     "answer": false
+    }
+   },
+   {
+    "name": "litellm:Sa-resp-header",
+    "call_id": "7c6c3a32-0bd2-41b9-a8b9-48aa037b7d19",
+    "model": "openai/gpt-5.4-mini",
+    "input": "{'messages': [{'role': 'user', 'content': 'redacted-by-litellm'}], 'tools': [{'type': 'function', 'n",
+    "output": "[{'id': 'msg_0f424834762d06c8006b2a4ec2a88887d1b20560ace3beeecc', 'content': [{'annotations': [], 't",
+    "usage": {
+     "input": 93,
+     "output": 19,
+     "total": 112,
+     "cache_creation_input_tokens": 0,
+     "cache_read_input_tokens": 0
+    },
+    "cost": 0.00015525,
+    "level": "DEFAULT",
+    "needles": {
+     "prompt": false,
+     "ins": false,
+     "tool": true,
+     "answer": false
+    }
+   }
+  ],
+  "langfuse_project_needles": {
+   "prompt": false,
+   "ins": false,
+   "tool": true,
+   "answer": null
+  },
+  "prometheus": {
+   "resp-shadow|litellm_requests_metric_total": 1.0,
+   "resp-primary|litellm_requests_metric_total": 1.0,
+   "resp-shadow|litellm_spend_metric_total": 0.00015075,
+   "resp-primary|litellm_spend_metric_total": 0.00015525,
+   "resp-shadow|litellm_total_tokens_metric_total": 111.0,
+   "resp-primary|litellm_total_tokens_metric_total": 112.0,
+   "resp-shadow|litellm_proxy_total_requests_metric_total": 1.0,
+   "resp-primary|litellm_proxy_total_requests_metric_total": 1.0
+  },
+  "callback": {
+   "events": [
+    {
+     "event": "success",
+     "model_group": "resp-shadow",
+     "is_silent": true,
+     "prompt_tokens": 93,
+     "cost": 0.00015075,
+     "slo_messages": "[{'role': 'user', 'content': 'redacted-by-litellm'}]",
+     "slo_response": "{'id': 'resp_bGl0ZWxsbTpjdXN0b21fbGxtX3Byb3ZpZGVyOm9wZW5haTttb2RlbF9pZ",
+     "prompt_marks": [
+      "pm86e6b23250de4d90"
+     ]
+    },
+    {
+     "event": "success",
+     "model_group": "resp-primary",
+     "is_silent": null,
+     "prompt_tokens": 93,
+     "cost": 0.00015525,
+     "slo_messages": "[{'role': 'user', 'content': 'redacted-by-litellm'}]",
+     "slo_response": "{'id': 'resp_yIWuDE3OhpfWsqjY22MvPuJ8B3VxGpLkwdbR_p7hVd1GinfJpNvCVsls6",
+     "prompt_marks": [
+      "pm86e6b23250de4d90"
+     ]
+    }
+   ],
+   "needles": {
+    "prompt": false,
+    "ins": true,
+    "tool": true,
+    "answer": true
+   }
+  },
+  "key_spend": 0.000306,
+  "answer_needle": "The lighthouse glowed steadily"
+ },
+ {
+  "case": "resp-stream-nolog",
+  "label": "/v1/responses streamed, no-log",
+  "alias": "Sa-resp-stream-nolog",
+  "marks": {
+   "prompt": "pm41d2d674ddc34413",
+   "ins": "pm4e644c8c6b6e4a13",
+   "tool": "qa_tool_bbb06043"
+  },
+  "status": 200,
+  "call_id": "01706ac0-36ff-4446-9967-a91e91618bfb",
+  "answer": "A lighthouse beams steadily through the dark night, guiding ships safely home.",
+  "err": null,
+  "secs": 0.97,
+  "spend_rows": {
+   "shadow": [
+    {
+     "request_id": "resp_bGl0ZWxsbTpjdXN0b21fbGxtX3Byb3ZpZGVyOm9wZW5haTttb2RlbF9pZDo1NDQ2MDYxODVkZmJlMDJjNjgxOWVjYWE1Y2UxNjRlMDI3ZmQwNzc5MjNhODQ3Yzc2N2M2NGY4NGM4ZDI5OTRhO3Jlc3BvbnNlX2lkOnJlc3BfMGU4MmM3YjEwNjhmNWFjYTAwNmIyYTRlYzNiMWYwODdkMmJjZDZhMzViNDFlNmNjZTc=",
+     "model_group": "resp-shadow",
+     "is_silent_experiment": true,
+     "status": "success",
+     "spend": 0.00013725,
+     "prompt_tokens": 93,
+     "completion_tokens": 15,
+     "messages": "{}",
+     "response": "{}",
+     "proxy_server_request": "{}",
+     "needles": {
+      "prompt": false,
+      "ins": false,
+      "tool": false,
+      "answer": false
+     },
+     "redacted_marker_in_row": false
+    }
+   ],
+   "primary": [
+    {
+     "request_id": "resp_ZWKSsCEqWkD3K4vqlKuBR0w_KFNywtPgnH_QmMVsAag2Zvhn85VweSh8iZ4zPex4A5-kwOKKxNVFHNpghFqEnBmVXU6mot1S6vTXKIQl42lgN-lB17qD3ASeRuEfF_xBYDmX3G9IZvMfi55jqxcd-jpt0tF06frVB3ZhPUwGVsXD_yBr-Cs9Qm5PvKtRprERblusun5jaPfImHIo02QRAPrSkoGLq2uW2UP-EFcP5sAFVE_k6IcdTu3DMDgq-LXS6hrt_XfwRwKaxByFYnDL8ETP4VnmN3Q7mnBEa5Zk19IVngmsY7JZs95bqaxK5KN-jy5CO-NJkMg8MKGrOgILC_ZzhO0iZilufBS3E6L0rgFf2FzH0HiK3mSD2_VRKWHOsJ9gQl60KVmSYg8opULNZxAlX9zB_ImPsnjF8cG6rJHtxFQZL3gkhBsATtcBviy0Tm6lU_6QTB_PtG0_AeAXYRs0dWYRhncfYrn1Vpo3QcLhDY3dpwHpkZYctnEOQK2a-hJ2GthJmEWKMzDH9MNDVS1gPWa1wmQ=",
+     "model_group": "resp-primary",
+     "is_silent_experiment": null,
+     "status": "success",
+     "spend": 0.00015075,
+     "prompt_tokens": 93,
+     "completion_tokens": 18,
+     "messages": "{}",
+     "response": "{}",
+     "proxy_server_request": "{}",
+     "needles": {
+      "prompt": false,
+      "ins": false,
+      "tool": false,
+      "answer": false
+     },
+     "redacted_marker_in_row": false
+    }
+   ]
+  },
+  "call_ids": [
+   "01706ac0-36ff-4446-9967-a91e91618bfb",
+   "resp_ZWKSsCEqWkD3K4vqlKuBR0w_KFNywtPgnH_QmMVsAag2Zvhn85VweSh8iZ4zPex4A5-kwOKKxNVFHNpghFqEnBmVXU6mot1S6vTXKIQl42lgN-lB17qD3ASeRuEfF_xBYDmX3G9IZvMfi55jqxcd-jpt0tF06frVB3ZhPUwGVsXD_yBr-Cs9Qm5PvKtRprERblusun5jaPfImHIo02QRAPrSkoGLq2uW2UP-EFcP5sAFVE_k6IcdTu3DMDgq-LXS6hrt_XfwRwKaxByFYnDL8ETP4VnmN3Q7mnBEa5Zk19IVngmsY7JZs95bqaxK5KN-jy5CO-NJkMg8MKGrOgILC_ZzhO0iZilufBS3E6L0rgFf2FzH0HiK3mSD2_VRKWHOsJ9gQl60KVmSYg8opULNZxAlX9zB_ImPsnjF8cG6rJHtxFQZL3gkhBsATtcBviy0Tm6lU_6QTB_PtG0_AeAXYRs0dWYRhncfYrn1Vpo3QcLhDY3dpwHpkZYctnEOQK2a-hJ2GthJmEWKMzDH9MNDVS1gPWa1wmQ=",
+   "resp_bGl0ZWxsbTpjdXN0b21fbGxtX3Byb3ZpZGVyOm9wZW5haTttb2RlbF9pZDo1NDQ2MDYxODVkZmJlMDJjNjgxOWVjYWE1Y2UxNjRlMDI3ZmQwNzc5MjNhODQ3Yzc2N2M2NGY4NGM4ZDI5OTRhO3Jlc3BvbnNlX2lkOnJlc3BfMGU4MmM3YjEwNjhmNWFjYTAwNmIyYTRlYzNiMWYwODdkMmJjZDZhMzViNDFlNmNjZTc="
+  ],
+  "jaeger": [
+   {
+    "span_names": [
+     "POST /v1/responses",
+     "auth /v1/responses",
+     "postgres.select LiteLLM_VerificationToken",
+     "redis.mget router_cooldowns",
+     "redis.pipeline router_cooldowns",
+     "route resp-primary",
+     "route resp-shadow"
+    ],
+    "usage": [],
+    "model_groups": [
+     "resp-primary"
+    ],
+    "needles": {
+     "prompt": false,
+     "ins": false,
+     "tool": false,
+     "answer": false
+    }
+   }
+  ],
+  "jaeger_service_needles": {
+   "prompt": false,
+   "ins": false,
+   "tool": false,
+   "answer": false
+  },
+  "langfuse": [],
+  "langfuse_project_needles": {
+   "prompt": false,
+   "ins": false,
+   "tool": false,
+   "answer": null
+  },
+  "prometheus": {},
+  "callback": {
+   "events": [],
+   "needles": {
+    "prompt": false,
+    "ins": false,
+    "tool": false,
+    "answer": false
+   }
+  },
+  "key_spend": 0.000288,
+  "answer_needle": "A lighthouse beams steadily th"
+ },
+ {
+  "case": "msg-nolog",
+  "label": "/v1/messages, no-log, shadow on msg-shadow",
+  "alias": "Sa-msg-nolog",
+  "marks": {
+   "prompt": "pm9fe54b7b697d4c0a",
+   "ins": "pm6f73fcadc22848de",
+   "tool": "qa_tool_628e5886"
+  },
+  "status": 200,
+  "call_id": "28afd0f3-4424-4668-b69a-fc3e93735165",
+  "answer": "The lighthouse beam swept across the dark, restless sea, guiding ships safely home through the night.",
+  "err": null,
+  "secs": 1.33,
+  "spend_rows": {
+   "shadow": [
+    {
+     "request_id": "msg_011CiGbUaaQ9cEQBdAEna29u",
+     "model_group": "msg-shadow",
+     "is_silent_experiment": true,
+     "status": "success",
+     "spend": 9.57e-05,
+     "prompt_tokens": 427,
+     "completion_tokens": 106,
+     "messages": "{}",
+     "response": "{}",
+     "proxy_server_request": "{}",
+     "needles": {
+      "prompt": false,
+      "ins": false,
+      "tool": false,
+      "answer": false
+     },
+     "redacted_marker_in_row": false
+    }
+   ],
+   "primary": [
+    {
+     "request_id": "msg_011CiGbUaaeFrrjBWKVGN95e",
+     "model_group": "msg-primary",
+     "is_silent_experiment": null,
+     "status": "success",
+     "spend": 5.97e-05,
+     "prompt_tokens": 427,
+     "completion_tokens": 34,
+     "messages": "{}",
+     "response": "{}",
+     "proxy_server_request": "{}",
+     "needles": {
+      "prompt": false,
+      "ins": false,
+      "tool": false,
+      "answer": false
+     },
+     "redacted_marker_in_row": false
+    }
+   ]
+  },
+  "call_ids": [
+   "28afd0f3-4424-4668-b69a-fc3e93735165",
+   "msg_011CiGbUaaQ9cEQBdAEna29u",
+   "msg_011CiGbUaaeFrrjBWKVGN95e"
+  ],
+  "jaeger": [
+   {
+    "span_names": [
+     "POST",
+     "auth /v1/messages",
+     "postgres.select LiteLLM_VerificationToken",
+     "redis.mget router_cooldowns",
+     "redis.pipeline router_cooldowns",
+     "route msg-primary",
+     "route msg-shadow"
+    ],
+    "usage": [],
+    "model_groups": [
+     "msg-primary"
+    ],
+    "needles": {
+     "prompt": false,
+     "ins": false,
+     "tool": false,
+     "answer": false
+    }
+   }
+  ],
+  "jaeger_service_needles": {
+   "prompt": false,
+   "ins": false,
+   "tool": false,
+   "answer": false
+  },
+  "langfuse": [],
+  "langfuse_project_needles": {
+   "prompt": false,
+   "ins": false,
+   "tool": false,
+   "answer": null
+  },
+  "prometheus": {},
+  "callback": {
+   "events": [],
+   "needles": {
+    "prompt": false,
+    "ins": false,
+    "tool": false,
+    "answer": false
+   }
+  },
+  "key_spend": 0.0001554,
+  "answer_needle": "guiding ships safely home thro"
+ },
+ {
+  "case": "msg-plain",
+  "label": "/v1/messages, plain",
+  "alias": "Sa-msg-plain",
+  "marks": {
+   "prompt": "pm88d630cabdf34448",
+   "ins": "pme50ec215452843e5",
+   "tool": "qa_tool_46d3148a"
+  },
+  "status": 200,
+  "call_id": "bb142836-b8d8-409f-8361-59169f3a4ffa",
+  "answer": "The lighthouse's beam swept across the dark, restless sea, guiding ships safely home through the night.",
+  "err": null,
+  "secs": 0.87,
+  "spend_rows": {
+   "shadow": [
+    {
+     "request_id": "msg_011CiGbUfQcDMJNuEHDe3kDu",
+     "model_group": "msg-shadow",
+     "is_silent_experiment": true,
+     "status": "success",
+     "spend": 5.969999999999999e-05,
+     "prompt_tokens": 422,
+     "completion_tokens": 35,
+     "messages": "{}",
+     "response": "{'id': 'msg_011CiGbUfQcDMJNuEHDe3kDu', 'model': 'claude-haiku-5-5', 'usage': {'speed': 'st",
+     "proxy_server_request": "{}",
+     "needles": {
+      "prompt": false,
+      "ins": false,
+      "tool": false,
+      "answer": true
+     },
+     "redacted_marker_in_row": false
+    }
+   ],
+   "primary": [
+    {
+     "request_id": "msg_011CiGbUf6G11R9DxuBiGNSr",
+     "model_group": "msg-primary",
+     "is_silent_experiment": null,
+     "status": "success",
+     "spend": 5.969999999999999e-05,
+     "prompt_tokens": 422,
+     "completion_tokens": 35,
+     "messages": "{}",
+     "response": "{'id': 'msg_011CiGbUf6G11R9DxuBiGNSr', 'model': 'claude-haiku-5-5', 'usage': {'speed': 'st",
+     "proxy_server_request": "{'model': 'msg-primary', 'tools': [{'name': 'qa_tool_46d3148a', 'description': 'Look up a ",
+     "needles": {
+      "prompt": true,
+      "ins": true,
+      "tool": true,
+      "answer": true
+     },
+     "redacted_marker_in_row": false
+    }
+   ]
+  },
+  "call_ids": [
+   "4ba9efd9-1aec-4a4f-b5b9-87e02f2d756b",
+   "bb142836-b8d8-409f-8361-59169f3a4ffa",
+   "msg_011CiGbUf6G11R9DxuBiGNSr",
+   "msg_011CiGbUfQcDMJNuEHDe3kDu"
+  ],
+  "jaeger": [
+   {
+    "span_names": [
+     "POST /v1/messages",
+     "auth /v1/messages",
+     "chat msg-primary",
+     "chat msg-shadow",
+     "postgres.select LiteLLM_VerificationToken",
+     "redis.mget router_cooldowns",
+     "redis.pipeline router_cooldowns",
+     "route msg-primary",
+     "route msg-shadow"
+    ],
+    "usage": [
+     "gen_ai.usage.input_tokens=422",
+     "gen_ai.usage.output_tokens=35"
+    ],
+    "model_groups": [
+     "msg-primary",
+     "msg-shadow"
+    ],
+    "needles": {
+     "prompt": false,
+     "ins": false,
+     "tool": true,
+     "answer": false
+    }
+   }
+  ],
+  "jaeger_service_needles": {
+   "prompt": false,
+   "ins": false,
+   "tool": true,
+   "answer": false
+  },
+  "langfuse": [
+   {
+    "name": "litellm:Sa-msg-plain",
+    "call_id": "4ba9efd9-1aec-4a4f-b5b9-87e02f2d756b",
+    "model": "anthropic/claude-haiku-5-5",
+    "input": "{'messages': [{'role': 'user', 'content': 'Write one short sentence about a lighthouse at night. ref",
+    "output": "{'content': \"The lighthouse's beam swept across the dark, restless sea, guiding ships safely home th",
+    "usage": {
+     "input": 422,
+     "output": 35,
+     "total": 457,
+     "cache_creation_input_tokens": 0,
+     "cache_read_input_tokens": 0
+    },
+    "cost": 5.9699999e-05,
+    "level": "DEFAULT",
+    "needles": {
+     "prompt": true,
+     "ins": true,
+     "tool": true,
+     "answer": true
+    }
+   },
+   {
+    "name": "litellm:Sa-msg-plain",
+    "call_id": "bb142836-b8d8-409f-8361-59169f3a4ffa",
+    "model": "anthropic/claude-haiku-5-5",
+    "input": "{'messages': [{'role': 'user', 'content': 'Write one short sentence about a lighthouse at night. ref",
+    "output": "{'content': \"The lighthouse's beam swept across the dark, restless sea, guiding ships safely home th",
+    "usage": {
+     "input": 422,
+     "output": 35,
+     "total": 457,
+     "cache_creation_input_tokens": 0,
+     "cache_read_input_tokens": 0
+    },
+    "cost": 5.9699999e-05,
+    "level": "DEFAULT",
+    "needles": {
+     "prompt": true,
+     "ins": true,
+     "tool": true,
+     "answer": true
+    }
+   }
+  ],
+  "langfuse_project_needles": {
+   "prompt": true,
+   "ins": true,
+   "tool": true,
+   "answer": null
+  },
+  "prometheus": {
+   "msg-primary|litellm_requests_metric_total": 1.0,
+   "msg-shadow|litellm_requests_metric_total": 1.0,
+   "msg-primary|litellm_spend_metric_total": 5.9699999999999994e-05,
+   "msg-shadow|litellm_spend_metric_total": 5.9699999999999994e-05,
+   "msg-primary|litellm_total_tokens_metric_total": 457.0,
+   "msg-shadow|litellm_total_tokens_metric_total": 457.0,
+   "msg-primary|litellm_proxy_total_requests_metric_total": 1.0,
+   "msg-shadow|litellm_proxy_total_requests_metric_total": 1.0
+  },
+  "callback": {
+   "events": [
+    {
+     "event": "success",
+     "model_group": "msg-primary",
+     "is_silent": null,
+     "prompt_tokens": 422,
+     "cost": 5.9699999999999994e-05,
+     "slo_messages": "[{'role': 'system', 'content': 'Answer plainly in one sentence. sys pm",
+     "slo_response": "{'id': 'msg_011CiGbUf6G11R9DxuBiGNSr', 'created': 1797934790, 'model':",
+     "prompt_marks": [
+      "pm88d630cabdf34448",
+      "pme50ec215452843e5"
+     ]
+    },
+    {
+     "event": "success",
+     "model_group": "msg-shadow",
+     "is_silent": true,
+     "prompt_tokens": 422,
+     "cost": 5.9699999999999994e-05,
+     "slo_messages": "[{'role': 'system', 'content': 'Answer plainly in one sentence. sys pm",
+     "slo_response": "{'id': 'msg_011CiGbUfQcDMJNuEHDe3kDu', 'created': 1797934790, 'model':",
+     "prompt_marks": [
+      "pm88d630cabdf34448",
+      "pme50ec215452843e5"
+     ]
+    }
+   ],
+   "needles": {
+    "prompt": true,
+    "ins": true,
+    "tool": true,
+    "answer": true
+   }
+  },
+  "key_spend": 0.0001194,
+  "answer_needle": "guiding ships safely home thro"
+ },
+ {
+  "case": "msg-header",
+  "label": "/v1/messages, x-litellm-enable-message-redaction: true",
+  "alias": "Sa-msg-header",
+  "marks": {
+   "prompt": "pma4aa031967aa467d",
+   "ins": "pm43fd057b00b2448a",
+   "tool": "qa_tool_4fca91a2"
+  },
+  "status": 200,
+  "call_id": "67619720-ed12-4989-90c5-0323b0a5a11c",
+  "answer": "The lighthouse's beam swept across the dark, restless sea, guiding ships safely home through the night.",
+  "err": null,
+  "secs": 0.7,
+  "spend_rows": {
+   "shadow": [
+    {
+     "request_id": "msg_011CiGbUjB5KKtp6WpU2Rs1S",
+     "model_group": "msg-shadow",
+     "is_silent_experiment": true,
+     "status": "success",
+     "spend": 6.049999999999999e-05,
+     "prompt_tokens": 425,
+     "completion_tokens": 36,
+     "messages": "{}",
+     "response": "{'id': 'msg_011CiGbUjB5KKtp6WpU2Rs1S', 'model': 'claude-haiku-5-5', 'usage': {'speed': 'st",
+     "proxy_server_request": "{}",
+     "needles": {
+      "prompt": false,
+      "ins": false,
+      "tool": false,
+      "answer": false
+     },
+     "redacted_marker_in_row": true
+    }
+   ],
+   "primary": [
+    {
+     "request_id": "msg_011CiGbUjEJPbKUFTY4j97QP",
+     "model_group": "msg-primary",
+     "is_silent_experiment": null,
+     "status": "success",
+     "spend": 5.999999999999999e-05,
+     "prompt_tokens": 425,
+     "completion_tokens": 35,
+     "messages": "{}",
+     "response": "{'id': 'msg_011CiGbUjEJPbKUFTY4j97QP', 'model': 'claude-haiku-5-5', 'usage': {'speed': 'st",
+     "proxy_server_request": "{'input': '', 'model': 'msg-primary', 'tools': [{'name': 'qa_tool_4fca91a2', 'description'",
+     "needles": {
+      "prompt": false,
+      "ins": true,
+      "tool": true,
+      "answer": false
+     },
+     "redacted_marker_in_row": true
+    }
+   ]
+  },
+  "call_ids": [
+   "67619720-ed12-4989-90c5-0323b0a5a11c",
+   "e771fda2-cea5-4114-92d7-d9c585047591",
+   "msg_011CiGbUjB5KKtp6WpU2Rs1S",
+   "msg_011CiGbUjEJPbKUFTY4j97QP"
+  ],
+  "jaeger": [
+   {
+    "span_names": [
+     "POST /v1/messages",
+     "auth /v1/messages",
+     "chat msg-primary",
+     "chat msg-shadow",
+     "postgres.select LiteLLM_VerificationToken",
+     "route msg-primary",
+     "route msg-shadow"
+    ],
+    "usage": [
+     "gen_ai.usage.input_tokens=425",
+     "gen_ai.usage.output_tokens=35",
+     "gen_ai.usage.output_tokens=36"
+    ],
+    "model_groups": [
+     "msg-primary",
+     "msg-shadow"
+    ],
+    "needles": {
+     "prompt": false,
+     "ins": false,
+     "tool": true,
+     "answer": false
+    }
+   }
+  ],
+  "jaeger_service_needles": {
+   "prompt": false,
+   "ins": false,
+   "tool": true,
+   "answer": false
+  },
+  "langfuse": [
+   {
+    "name": "litellm:Sa-msg-header",
+    "call_id": "e771fda2-cea5-4114-92d7-d9c585047591",
+    "model": "anthropic/claude-haiku-5-5",
+    "input": "{'messages': [{'role': 'user', 'content': 'redacted-by-litellm'}], 'tools': [{'name': 'qa_tool_4fca9",
+    "output": "{'content': 'redacted-by-litellm', 'role': 'assistant', 'tool_calls': None, 'function_call': None, '",
+    "usage": {
+     "input": 425,
+     "output": 36,
+     "total": 461,
+     "cache_creation_input_tokens": 0,
+     "cache_read_input_tokens": 0
+    },
+    "cost": 6.0499999e-05,
+    "level": "DEFAULT",
+    "needles": {
+     "prompt": false,
+     "ins": true,
+     "tool": true,
+     "answer": false
+    }
+   },
+   {
+    "name": "litellm:Sa-msg-header",
+    "call_id": "67619720-ed12-4989-90c5-0323b0a5a11c",
+    "model": "anthropic/claude-haiku-5-5",
+    "input": "{'messages': [{'role': 'user', 'content': 'redacted-by-litellm'}], 'tools': [{'name': 'qa_tool_4fca9",
+    "output": "{'content': 'redacted-by-litellm', 'role': 'assistant', 'tool_calls': None, 'function_call': None, '",
+    "usage": {
+     "input": 425,
+     "output": 35,
+     "total": 460,
+     "cache_creation_input_tokens": 0,
+     "cache_read_input_tokens": 0
+    },
+    "cost": 5.9999999e-05,
+    "level": "DEFAULT",
+    "needles": {
+     "prompt": false,
+     "ins": true,
+     "tool": true,
+     "answer": false
+    }
+   }
+  ],
+  "langfuse_project_needles": {
+   "prompt": false,
+   "ins": true,
+   "tool": true,
+   "answer": null
+  },
+  "prometheus": {
+   "msg-shadow|litellm_requests_metric_total": 1.0,
+   "msg-primary|litellm_requests_metric_total": 1.0,
+   "msg-shadow|litellm_spend_metric_total": 6.049999999999999e-05,
+   "msg-primary|litellm_spend_metric_total": 5.9999999999999995e-05,
+   "msg-shadow|litellm_total_tokens_metric_total": 461.0,
+   "msg-primary|litellm_total_tokens_metric_total": 460.0,
+   "msg-shadow|litellm_proxy_total_requests_metric_total": 1.0,
+   "msg-primary|litellm_proxy_total_requests_metric_total": 1.0
+  },
+  "callback": {
+   "events": [
+    {
+     "event": "success",
+     "model_group": "msg-shadow",
+     "is_silent": true,
+     "prompt_tokens": 425,
+     "cost": 6.049999999999999e-05,
+     "slo_messages": "[{'role': 'user', 'content': 'redacted-by-litellm'}]",
+     "slo_response": "{'id': 'msg_011CiGbUjB5KKtp6WpU2Rs1S', 'created': 1797934791, 'model':",
+     "prompt_marks": [
+      "pm43fd057b00b2448a"
+     ]
+    },
+    {
+     "event": "success",
+     "model_group": "msg-primary",
+     "is_silent": null,
+     "prompt_tokens": 425,
+     "cost": 5.9999999999999995e-05,
+     "slo_messages": "[{'role': 'user', 'content': 'redacted-by-litellm'}]",
+     "slo_response": "{'id': 'msg_011CiGbUjEJPbKUFTY4j97QP', 'created': 1797934791, 'model':",
+     "prompt_marks": [
+      "pm43fd057b00b2448a"
+     ]
+    }
+   ],
+   "needles": {
+    "prompt": false,
+    "ins": true,
+    "tool": true,
+    "answer": true
+   }
+  },
+  "key_spend": 0.0001205,
+  "answer_needle": "guiding ships safely home thro"
+ },
+ {
+  "case": "msg-stream-nolog",
+  "label": "/v1/messages streamed (Anthropic SDK), no-log",
+  "alias": "Sa-msg-stream-nolog",
+  "marks": {
+   "prompt": "pmcda6b64418f84b1a",
+   "ins": "pm43409ec7f50745ba",
+   "tool": "qa_tool_b56792a3"
+  },
+  "status": 200,
+  "call_id": "149dd621-427f-4030-b67a-400a87b740fd",
+  "answer": "The lighthouse's beam swept across the dark, restless sea, guiding ships safely home through the night.",
+  "err": null,
+  "secs": 0.94,
+  "spend_rows": {
+   "shadow": [
+    {
+     "request_id": "msg_011CiGbUoM6nEzdBmqHQ1Qi1",
+     "model_group": "msg-shadow",
+     "is_silent_experiment": true,
+     "status": "success",
+     "spend": 6.06e-05,
+     "prompt_tokens": 426,
+     "completion_tokens": 36,
+     "messages": "{}",
+     "response": "{}",
+     "proxy_server_request": "{}",
+     "needles": {
+      "prompt": false,
+      "ins": false,
+      "tool": false,
+      "answer": false
+     },
+     "redacted_marker_in_row": false
+    }
+   ],
+   "primary": [
+    {
+     "request_id": "msg_011CiGbUoG944Uuh9ExRQ9v7",
+     "model_group": "msg-primary",
+     "is_silent_experiment": null,
+     "status": "success",
+     "spend": 6.01e-05,
+     "prompt_tokens": 426,
+     "completion_tokens": 35,
+     "messages": "{}",
+     "response": "{}",
+     "proxy_server_request": "{}",
+     "needles": {
+      "prompt": false,
+      "ins": false,
+      "tool": false,
+      "answer": false
+     },
+     "redacted_marker_in_row": false
+    }
+   ]
+  },
+  "call_ids": [
+   "149dd621-427f-4030-b67a-400a87b740fd",
+   "msg_011CiGbUoG944Uuh9ExRQ9v7",
+   "msg_011CiGbUoM6nEzdBmqHQ1Qi1"
+  ],
+  "jaeger": [
+   {
+    "span_names": [
+     "POST",
+     "auth /v1/messages",
+     "postgres.select LiteLLM_VerificationToken",
+     "redis.mget router_cooldowns",
+     "redis.pipeline router_cooldowns",
+     "route msg-primary",
+     "route msg-shadow"
+    ],
+    "usage": [],
+    "model_groups": [
+     "msg-primary"
+    ],
+    "needles": {
+     "prompt": false,
+     "ins": false,
+     "tool": false,
+     "answer": false
+    }
+   }
+  ],
+  "jaeger_service_needles": {
+   "prompt": false,
+   "ins": false,
+   "tool": false,
+   "answer": false
+  },
+  "langfuse": [],
+  "langfuse_project_needles": {
+   "prompt": false,
+   "ins": false,
+   "tool": false,
+   "answer": null
+  },
+  "prometheus": {},
+  "callback": {
+   "events": [],
+   "needles": {
+    "prompt": false,
+    "ins": false,
+    "tool": false,
+    "answer": false
+   }
+  },
+  "key_spend": 0.0001207,
+  "answer_needle": "guiding ships safely home thro"
+ },
+ {
+  "case": "msg-xshadow-nolog",
+  "label": "/v1/messages on Anthropic, no-log, shadow on an OpenAI model",
+  "alias": "Sa-msg-xshadow-nolog",
+  "marks": {
+   "prompt": "pm2a3024396c62407c",
+   "ins": "pmfc27df96d5744248",
+   "tool": "qa_tool_e97a63ff"
+  },
+  "status": 200,
+  "call_id": "b9d63324-a587-4c21-9647-7cc2adcb43ec",
+  "answer": "The lighthouse's beam swept across the dark, restless sea, guiding ships safely toward the shore.",
+  "err": null,
+  "secs": 0.75,
+  "spend_rows": {
+   "shadow": [
+    {
+     "request_id": "resp_bGl0ZWxsbTpjdXN0b21fbGxtX3Byb3ZpZGVyOm9wZW5haTttb2RlbF9pZDphNjM3MDg1NGExMjkzMTQzZWViMTYyYzkyYWRkMGM2NTYxZGJmNWQ2MDRkYjIxNzJiY2Q4NzI4ZDhhODFhZTcxO3Jlc3BvbnNlX2lkOnJlc3BfMGM5ODZmNDE5ZDA1ZmU0ODAwNmIyYTRlYzkzMTE4ODdkMjg0YTZjMmU5OGMxNTE4YmY=",
+     "model_group": "xshadow-gpt",
+     "is_silent_experiment": true,
+     "status": "success",
+     "spend": 0.00013425,
+     "prompt_tokens": 89,
+     "completion_tokens": 15,
+     "messages": "{}",
+     "response": "{}",
+     "proxy_server_request": "{}",
+     "needles": {
+      "prompt": false,
+      "ins": false,
+      "tool": false,
+      "answer": false
+     },
+     "redacted_marker_in_row": false
+    }
+   ],
+   "primary": [
+    {
+     "request_id": "msg_011CiGbUrdnrj72zfbzJosdQ",
+     "model_group": "msg-xprimary",
+     "is_silent_experiment": null,
+     "status": "success",
+     "spend": 6.04e-05,
+     "prompt_tokens": 424,
+     "completion_tokens": 36,
+     "messages": "{}",
+     "response": "{}",
+     "proxy_server_request": "{}",
+     "needles": {
+      "prompt": false,
+      "ins": false,
+      "tool": false,
+      "answer": false
+     },
+     "redacted_marker_in_row": false
+    }
+   ]
+  },
+  "call_ids": [
+   "b9d63324-a587-4c21-9647-7cc2adcb43ec",
+   "msg_011CiGbUrdnrj72zfbzJosdQ",
+   "resp_bGl0ZWxsbTpjdXN0b21fbGxtX3Byb3ZpZGVyOm9wZW5haTttb2RlbF9pZDphNjM3MDg1NGExMjkzMTQzZWViMTYyYzkyYWRkMGM2NTYxZGJmNWQ2MDRkYjIxNzJiY2Q4NzI4ZDhhODFhZTcxO3Jlc3BvbnNlX2lkOnJlc3BfMGM5ODZmNDE5ZDA1ZmU0ODAwNmIyYTRlYzkzMTE4ODdkMjg0YTZjMmU5OGMxNTE4YmY="
+  ],
+  "jaeger": [
+   {
+    "span_names": [
+     "POST /v1/messages",
+     "auth /v1/messages",
+     "postgres.select LiteLLM_VerificationToken",
+     "redis.mget router_cooldowns",
+     "redis.pipeline router_cooldowns",
+     "route msg-xprimary",
+     "route xshadow-gpt"
+    ],
+    "usage": [],
+    "model_groups": [
+     "msg-xprimary"
+    ],
+    "needles": {
+     "prompt": false,
+     "ins": false,
+     "tool": false,
+     "answer": false
+    }
+   }
+  ],
+  "jaeger_service_needles": {
+   "prompt": false,
+   "ins": false,
+   "tool": false,
+   "answer": false
+  },
+  "langfuse": [],
+  "langfuse_project_needles": {
+   "prompt": false,
+   "ins": false,
+   "tool": false,
+   "answer": null
+  },
+  "prometheus": {},
+  "callback": {
+   "events": [],
+   "needles": {
+    "prompt": false,
+    "ins": false,
+    "tool": false,
+    "answer": false
+   }
+  },
+  "key_spend": 0.00019465,
+  "answer_needle": "guiding ships safely toward th"
+ },
+ {
+  "case": "resp-badshadow-nolog",
+  "label": "/v1/responses, no-log, the shadow's provider rejects its key (401)",
+  "alias": "Sa-resp-badshadow-nolog",
+  "marks": {
+   "prompt": "pm6c2d0ae53fb643ef",
+   "ins": "pme077070763634161",
+   "tool": "qa_tool_a365ba0b"
+  },
+  "status": 200,
+  "call_id": "51fade1b-5704-4045-ab57-84513a10be8e",
+  "answer": "A lighthouse beams steadily through the dark night, guiding ships safely home.",
+  "err": null,
+  "secs": 0.99,
+  "spend_rows": {
+   "primary": [
+    {
+     "request_id": "resp_L29elomtHD7g7JW2Z3d8RUjrOs5WVoXhLYQIXUtkYnkVTrLTCWn_ioFM-5d6r9ux5a9ADayy02RNrIdpdjNNek7BWeesJC8x-4-eojr1Hf8ZvqOzg-uGkRjgvUb5ypB7-vKGrWNFPF2MQky50gGbwaTC07YhKQZ1wRyWkx5iiEoR4EObB82V8Cj7ktEbTjGHeBCpk3ZdEfI-_DQToElYx7YnRrM6iIHyveOkIwK-MuIgsXjRVyDoLwd4n3t-3bzKbjG8NwufVeXb0ydKXGka5F-XrOSpNE75FEb-flPxc0KORH-SqG3dUB1wY26j57uEcPbB9SzPQmLPV-rl70CXMd-4PWqaFRnwn4g_zSHiI2A0bY4_qlbYHR8P3mZnxRVDeoSR7_SbMWAQUTc95nsAv1k7kYziKd1Asx_zoQt6GJxwkFq2WE8NFd2KyXXpKALLH3NZZv7GfNBEkKeRbCa96Xc3RGRY0arYoqgtD9TBhdL352Zb-CzEjFtttyU8n4WC_7yO_UXiPY_kDiVG2EBvfDc_Gxzxg28=",
+     "model_group": "resp-badshadow",
+     "is_silent_experiment": null,
+     "status": "success",
+     "spend": 0.000147,
+     "prompt_tokens": 88,
+     "completion_tokens": 18,
+     "messages": "{}",
+     "response": "{}",
+     "proxy_server_request": "{}",
+     "needles": {
+      "prompt": false,
+      "ins": false,
+      "tool": false,
+      "answer": false
+     },
+     "redacted_marker_in_row": false
+    }
+   ]
+  },
+  "call_ids": [
+   "51fade1b-5704-4045-ab57-84513a10be8e",
+   "resp_L29elomtHD7g7JW2Z3d8RUjrOs5WVoXhLYQIXUtkYnkVTrLTCWn_ioFM-5d6r9ux5a9ADayy02RNrIdpdjNNek7BWeesJC8x-4-eojr1Hf8ZvqOzg-uGkRjgvUb5ypB7-vKGrWNFPF2MQky50gGbwaTC07YhKQZ1wRyWkx5iiEoR4EObB82V8Cj7ktEbTjGHeBCpk3ZdEfI-_DQToElYx7YnRrM6iIHyveOkIwK-MuIgsXjRVyDoLwd4n3t-3bzKbjG8NwufVeXb0ydKXGka5F-XrOSpNE75FEb-flPxc0KORH-SqG3dUB1wY26j57uEcPbB9SzPQmLPV-rl70CXMd-4PWqaFRnwn4g_zSHiI2A0bY4_qlbYHR8P3mZnxRVDeoSR7_SbMWAQUTc95nsAv1k7kYziKd1Asx_zoQt6GJxwkFq2WE8NFd2KyXXpKALLH3NZZv7GfNBEkKeRbCa96Xc3RGRY0arYoqgtD9TBhdL352Zb-CzEjFtttyU8n4WC_7yO_UXiPY_kDiVG2EBvfDc_Gxzxg28="
+  ],
+  "jaeger": [
+   {
+    "span_names": [
+     "POST /v1/responses",
+     "auth /v1/responses",
+     "postgres.select LiteLLM_VerificationToken",
+     "redis.incr router_usage",
+     "redis.mget router_cooldowns",
+     "redis.pipeline router_cooldowns",
+     "redis.set router_cooldowns",
+     "route resp-badshadow",
+     "route shadow-badkey"
+    ],
+    "usage": [],
+    "model_groups": [
+     "resp-badshadow"
+    ],
+    "needles": {
+     "prompt": false,
+     "ins": false,
+     "tool": false,
+     "answer": false
+    }
+   }
+  ],
+  "jaeger_service_needles": {
+   "prompt": false,
+   "ins": false,
+   "tool": false,
+   "answer": false
+  },
+  "langfuse": [],
+  "langfuse_project_needles": {
+   "prompt": false,
+   "ins": false,
+   "tool": false,
+   "answer": null
+  },
+  "prometheus": {},
+  "callback": {
+   "events": [],
+   "needles": {
+    "prompt": false,
+    "ins": false,
+    "tool": false,
+    "answer": false
+   }
+  },
+  "key_spend": 0.000147,
+  "answer_needle": "A lighthouse beams steadily th"
+ }
+]
