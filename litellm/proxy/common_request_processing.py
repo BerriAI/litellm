@@ -3658,6 +3658,10 @@ class ProxyBaseLLMRequestProcessing:
     def litellm_call_id(self) -> str | None:
         return request_litellm_call_id(self.data)
 
+    @property
+    def request_fields(self) -> Mapping[str, object]:
+        return _REQUEST_FIELDS.validate_python(self.data)
+
     @staticmethod
     def _merge_passthrough_streaming_headers(
         response_headers: httpx.Headers | Mapping[str, str] | None,
@@ -6147,7 +6151,7 @@ class ProxyBaseLLMRequestProcessing:
         """Raises ProxyException (OpenAI API compatible) if an exception is raised"""
         answered: Final = with_openai_overload_status(e) if self.route_type in _OPENAI_OVERLOAD_ROUTE_TYPES else e
         log_llm_api_exception(answered, self.litellm_call_id)
-        billing_logging_obj: Final = _REQUEST_FIELDS.validate_python(self.data).get("litellm_logging_obj")
+        billing_logging_obj: Final = self.request_fields.get("litellm_logging_obj")
         failed_in_agentic_follow_up: Final = is_agentic_followup_failure(e)
         # Allow callbacks to transform the error response
         transformed_exception: Final = await proxy_logging_obj.post_call_failure_hook(
@@ -6184,7 +6188,7 @@ class ProxyBaseLLMRequestProcessing:
             model_id=model_id,
             version=version,
             response_cost=_failed_request_response_cost(
-                _REQUEST_FIELDS.validate_python(self.data), _litellm_logging_obj, failed_in_agentic_follow_up
+                self.request_fields, _litellm_logging_obj, failed_in_agentic_follow_up
             ),
             model_region=getattr(user_api_key_dict, "allowed_model_region", ""),
             request_data=self.data,

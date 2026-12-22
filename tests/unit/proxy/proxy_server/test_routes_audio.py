@@ -1787,3 +1787,16 @@ def test_a_provider_rejection_logs_the_audio_endpoint_call_type(
         response: Final = send(client)
     assert response.status_code == 400, response.text
     assert failed_spend_row() == ("failure", call_type)
+
+
+def test_audio_speech_provider_failure_names_the_deployment_that_failed(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    provider_rejecting_router: None,
+) -> None:
+    with auth_as():
+        response: Final = client.post("/v1/audio/speech", json={"model": "tts-1", "input": "Hi", "voice": "alloy"})
+
+    assert response.status_code == 401, response.text
+    assert response.headers["x-litellm-call-id"]
+    assert response.headers["x-litellm-model-id"] == "tts-1-deployment"

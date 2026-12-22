@@ -273,3 +273,12 @@ def test_completion_failure_body_types_the_status_it_answers_with(
     assert response.status_code == expected_status
     error = response.json()["error"]
     assert (error["type"], error["param"], error["code"]) == (expected_type, None, str(expected_status))
+
+
+def test_a_provider_failure_names_the_completion_deployment_that_failed(client, auth_as, provider_rejecting_router):
+    with auth_as():
+        response = client.post("/v1/completions", json={"model": "gpt-3.5-turbo-instruct", "prompt": "hi"})
+
+    assert response.status_code == 401, response.text
+    assert response.headers["x-litellm-call-id"]
+    assert response.headers["x-litellm-model-id"] == "gpt-3.5-turbo-instruct-deployment"
