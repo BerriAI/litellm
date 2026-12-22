@@ -207,7 +207,9 @@ async def test_a_hit_on_an_entry_a_bridged_provider_wrote_serves_the_message_wit
 
 
 def _answer(text: str) -> tuple[bytes, ...]:
-    delta: Final = json.dumps({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}})
+    delta: Final = json.dumps(
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}
+    )
     return (f"event: content_block_delta\ndata: {delta}\n\n".encode(), b"event: message_stop\ndata: {}\n\n")
 
 
@@ -244,3 +246,23 @@ async def test_a_streamed_no_cache_answer_replaces_the_entry_later_requests_read
     replay: Final = stream_hit(logging_obj)
     assert isinstance(replay, CachedAnthropicMessagesStreamIterator)
     assert [chunk async for chunk in replay] == list(fresh)
+
+
+@pytest.mark.asyncio
+async def test_a_no_cache_answer_is_never_replaced_by_the_one_saved_before_cache_keys_were_sorted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL, supported_call_types=["anthropic_messages"])
+    monkeypatch.setattr(litellm, "cache", cache)
+    sorted_key: Final = cache.get_cache_key(**_REQUEST, **_MESSAGES_ENDPOINT)
+    saved_before_upgrade: Final = {"id": "msg_old", "content": [{"type": "text", "text": "old"}]}
+    cache.add_cache(saved_before_upgrade, cache_key=cache.pre_sort_cache_key(sorted_key, _REQUEST))
+    assert await lookup(cache, anthropic_messages, **_REQUEST, litellm_logging_obj=_logging()) == saved_before_upgrade
+    refresh: Final = {**_REQUEST, "cache": {"no-cache": True}, "litellm_logging_obj": _logging()}
+
+    assert await lookup(cache, anthropic_messages, **refresh) is None
+    store_response(cache, {"id": "msg_fresh", "content": [{"type": "text", "text": "fresh"}]}, **refresh)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    cache.cache.delete_cache(sorted_key)
+
+    assert await lookup(cache, anthropic_messages, **_REQUEST, litellm_logging_obj=_logging()) is None

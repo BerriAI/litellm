@@ -592,7 +592,7 @@ class LLMCachingHandler:
             None
         """
         if not self.reads_cache(model=model, kwargs=kwargs):
-            self._remember_skipped_read_cache_key(original_function=original_function, kwargs=kwargs, args=args or ())
+            self.remember_skipped_read_cache_key(original_function=original_function, kwargs=kwargs, args=args or ())
             return None
         args = args or ()
         final_embedding_cached_response: EmbeddingResponse | None = None
@@ -829,7 +829,7 @@ class LLMCachingHandler:
             if new_kwargs.get("metadata") is None:
                 new_kwargs.pop("metadata", None)
             if _cache_reads_disabled(new_kwargs):
-                self._remember_skipped_read_cache_key(original_function=original_function, kwargs=new_kwargs, args=())
+                self.remember_skipped_read_cache_key(original_function=original_function, kwargs=new_kwargs, args=())
                 return CachingHandlerResponse(cached_result=None)
             self._remember_lookup_cache_key(new_kwargs)
             pre_sort_key: Final = self._pre_sort_read_kwargs(new_kwargs)
@@ -930,7 +930,7 @@ class LLMCachingHandler:
         except Exception as key_error:  # noqa: BLE001  # like Cache.get_cache, an unkeyable request is just not cached
             verbose_logger.debug("LiteLLM Cache: could not compute the cache key: %s", key_error)
 
-    def _remember_skipped_read_cache_key(
+    def remember_skipped_read_cache_key(
         self, original_function: Callable[..., object], kwargs: Mapping[str, object], args: tuple[object, ...]
     ) -> None:
         if litellm.cache is None or not _caching_requested(kwargs) or not _cache_reads_disabled(kwargs):

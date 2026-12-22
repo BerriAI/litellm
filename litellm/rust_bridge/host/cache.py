@@ -203,6 +203,7 @@ async def _read(
     model: Final = kwargs.get("model")
     model_name: Final = model if isinstance(model, str) else ""
     if not handler.reads_cache(model=model_name, kwargs=kwargs):
+        handler.remember_skipped_read_cache_key(original_function=original_function, kwargs=kwargs, args=())
         return None
     read: Final = await handler.async_read_cache(
         model=model_name,
