@@ -9,7 +9,7 @@ use std::{
 };
 
 use litellm_circuit_breaker::{Breaker, Config, Failure};
-use sqlx::{PgPool, Postgres, pool::PoolConnection, postgres::PgConnectOptions};
+use sqlx::{Connection as _, PgPool, Postgres, pool::PoolConnection, postgres::PgConnectOptions};
 use tokio::{net::TcpStream, sync::Mutex as AsyncMutex};
 
 use crate::{ConnectOptions, Error};
@@ -23,6 +23,9 @@ const RECOVERY: Duration = Duration::from_secs(30);
 // by the acquire deadline, so this dial sees an unanswered TCP handshake but not a stalled TLS or startup.
 const DIAL_AFTER: Duration = Duration::from_millis(100);
 const DIAL_REUSE: Duration = Duration::from_secs(1);
+/// How long a connection sits idle before it is pinged on its way out of the pool. sqlx pings every connection it
+/// takes back, so one that went idle a moment ago has just answered.
+const PING_AFTER: Duration = Duration::from_secs(1);
 
 type Connection = PoolConnection<Postgres>;
 
@@ -171,11 +174,15 @@ impl Side {
         let recycled = Arc::new(Recycled::default());
         let pool = endpoint
             .pool_options()?
+            .test_before_acquire(false)
             .before_acquire({
                 let recycled = Arc::clone(&recycled);
-                move |_, metadata| {
+                move |connection, metadata| {
                     let fresh = !recycled.predates(Instant::now(), metadata.age);
-                    Box::pin(async move { Ok(fresh) })
+                    Box::pin(async move {
+                        Ok(fresh
+                            && (metadata.idle_for < PING_AFTER || connection.ping().await.is_ok()))
+                    })
                 }
             })
             .connect_lazy_with(PgConnectOptions::from(endpoint));
@@ -356,7 +363,7 @@ mod tests {
     use rstest::rstest;
     use sqlx::{Connection as _, PgConnection, postgres::PgConnectOptions};
 
-    use super::{ConnectWatch, Dial, FailFastPool, Pools, Recycled};
+    use super::{ConnectWatch, Dial, FailFastPool, PING_AFTER, Pools, Recycled};
     use crate::{
         ConnectOptions, Error, ErrorKind, PoolLimits,
         test_support::{database_connect_options, local_connect_options},
@@ -471,6 +478,26 @@ mod tests {
             .await?;
 
         assert_eq!(outcome?, (ErrorKind::StalePlan, true, true));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn a_connection_the_server_closed_while_it_sat_idle_is_replaced()
+    -> Result<(), Box<dyn StdError>> {
+        let endpoint = database_connect_options()?;
+        let pools = Pools::new(&endpoint, None)?;
+        let before = backend_pid(&pools).await?;
+        let mut admin = PgConnection::connect_with(&PgConnectOptions::from(&endpoint)).await?;
+        #[expect(clippy::disallowed_methods, reason = "A probe query needs no schema")]
+        sqlx::query("SELECT pg_terminate_backend($1)")
+            .bind(before)
+            .execute(&mut admin)
+            .await?;
+
+        tokio::time::sleep(PING_AFTER).await;
+
+        assert_ne!(backend_pid(&pools).await?, before);
         Ok(())
     }
 
