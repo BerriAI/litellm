@@ -14,7 +14,6 @@ import pytest
 
 from litellm.proxy.db import rollup_lock_timeout, spend_log_tool_index
 from litellm.proxy.db.log_db_metrics import record_db_io
-from litellm.proxy.db.rollup_lock_timeout import ROLLUP_LOCK_TIMEOUT_SQL
 from litellm.proxy.db.spend_log_tool_index import (
     ToolUsageTransaction,
     build_tool_usage_transaction,
@@ -406,7 +405,7 @@ async def test_rollup_transaction_sets_the_lock_timeout_before_its_first_upsert(
     """Every DailyToolSpend rollup transaction opens by bounding how long its upserts
     may wait on a row another pod holds, so a waiter costs one cancelled statement
     rather than a pooled connection pinned until the holder commits. The budget is the
-    SPEND_ROLLUP_LOCK_TIMEOUT_MS knob, bound as a parameter, not baked into the SQL."""
+    SPEND_ROLLUP_LOCK_TIMEOUT_MS knob, set with SET LOCAL so RDS Proxy does not pin the connection."""
     monkeypatch.setattr(rollup_lock_timeout, "SPEND_ROLLUP_LOCK_TIMEOUT_MS", 250)
     prisma, batcher = _prisma_with_batcher()
     order: list[str] = []
@@ -418,6 +417,5 @@ async def test_rollup_transaction_sets_the_lock_timeout_before_its_first_upsert(
         transactions=[_transaction("r1", tool_names=("tool_a", "tool_b"))],
     )
 
-    assert batcher.execute_raw.call_args_list == [((ROLLUP_LOCK_TIMEOUT_SQL, "250ms"),)]
+    assert batcher.execute_raw.call_args_list == [(("SET LOCAL lock_timeout = 250",),)]
     assert order == ["lock_timeout", "upsert", "upsert"]
-    assert "set_config('lock_timeout'" in ROLLUP_LOCK_TIMEOUT_SQL and ", true)" in ROLLUP_LOCK_TIMEOUT_SQL
