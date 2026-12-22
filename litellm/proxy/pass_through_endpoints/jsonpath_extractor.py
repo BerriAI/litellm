@@ -5,11 +5,14 @@ Extracts field values from data using simple JSONPath-like expressions.
 """
 
 from collections.abc import Mapping, Sequence
+from functools import reduce
 from itertools import chain
 from typing import Final
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+
+_WILDCARD: Final = "[*]"
 
 
 def _json_object(value: object) -> Mapping[str, object] | None:
@@ -22,21 +25,12 @@ def _matched_values(match: object) -> Sequence[object]:
     return listed if listed is not None else (match,)
 
 
-def _walk(current: object, parts: Sequence[str]) -> object:
-    if not parts:
-        return current
+def _step(matches: Sequence[object], part: str) -> Sequence[object]:
+    if part == _WILDCARD:
+        return tuple(chain.from_iterable(as_object_list(match) or () for match in matches))
 
-    head, rest = parts[0], parts[1:]
-    if head != "[*]":
-        mapping: Final = _json_object(current)
-        return None if mapping is None else _walk(mapping.get(head), rest)
-
-    items: Final = as_object_list(current)
-    if items is None or not rest:
-        return items
-
-    matches: Final = (_walk(item, rest) for item in items)
-    return list(chain.from_iterable(_matched_values(match) for match in matches if match)) or None
+    mappings: Final = (_json_object(match) for match in matches)
+    return tuple(mapping[part] for mapping in mappings if mapping is not None and part in mapping)
 
 
 class JsonPathExtractor:
@@ -87,4 +81,11 @@ class JsonPathExtractor:
         if not expr or not data:
             return None
 
-        return _walk(data, expr.replace("[*]", ".[*]").split("."))
+        parts: Final = expr.replace(_WILDCARD, f".{_WILDCARD}").split(".")
+        matches: Final = reduce(_step, parts, (data,))
+        if _WILDCARD not in parts:
+            return next(iter(matches), None)
+        if parts[-1] == _WILDCARD:
+            return list(matches) or None
+
+        return list(chain.from_iterable(_matched_values(match) for match in matches if match)) or None
