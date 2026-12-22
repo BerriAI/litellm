@@ -99,7 +99,7 @@ function TeamTable({
   onSelectRow: (row: RowSelection) => void;
 }) {
   const { t } = useTranslation();
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsedTeam, setCollapsedTeam] = useState<string | null>(null);
   const maxSpend = Math.max(...teams.map(({ spend }) => spend));
   const maxPrs = Math.max(0, ...teams.map(({ mergedPrs }) => (mergedPrs.kind === "value" ? mergedPrs.value : 0)));
   const splitByModel = teams.some(
@@ -108,7 +108,8 @@ function TeamTable({
   const liveFootnote = isDemo ? "demo" : "live";
   const footnote = splitByModel ? "byModel" : liveFootnote;
   const selectTeam = (team: TeamRow) => {
-    setCollapsed(!collapsed && team.id === row.team.id && row.person === null);
+    const closes = team.id === row.team.id && row.person === null && collapsedTeam !== team.id;
+    setCollapsedTeam(closes ? team.id : null);
     onSelectRow({ teamId: team.id, personId: null });
   };
   const cells = (spendRow: SpendRow) => <RowCells row={spendRow} maxSpend={maxSpend} maxPrs={maxPrs} />;
@@ -144,7 +145,7 @@ function TeamTable({
           </thead>
           <tbody>
             {teams.map((team) => {
-              const isOpen = team.id === row.team.id && !collapsed;
+              const isOpen = team.id === row.team.id && collapsedTeam !== team.id;
               const { status, rows } = team.people;
               const showsPeopleNote = isOpen && rows.length === 0;
               return (

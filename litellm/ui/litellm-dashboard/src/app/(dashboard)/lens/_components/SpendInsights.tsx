@@ -18,7 +18,7 @@ const findRow = (teams: readonly TeamRow[], selection: RowSelection | null): Res
   const team = teams.find(({ id }) => id === selection?.teamId);
   if (!team) return null;
   const person = team.people.rows.find(({ id }) => id === selection?.personId) ?? null;
-  return selection?.personId && !person && team.people.status === "ready" ? null : { team, person };
+  return { team, person };
 };
 
 const resolveRow = (

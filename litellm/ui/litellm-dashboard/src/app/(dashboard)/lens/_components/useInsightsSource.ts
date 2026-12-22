@@ -25,7 +25,7 @@ export const useInsightsSource = (
   const [today] = useState(() => new Date().toISOString().slice(0, 10));
   const probePeriod = useMemo(() => trailingMonths(today, WINDOW_MONTHS), [today]);
   const probe = useApiInsights(probePeriod, true);
-  const isDemo = probe.isError || (probe.data !== undefined && !(probe.data.total_spend > 0));
+  const isDemo = probe.data ? !(probe.data.total_spend > 0) : probe.isError;
   const connected = probe.data !== undefined && !isDemo;
   const selectedPeriod = period ?? probePeriod;
   const live = useApiInsights(selectedPeriod, connected);

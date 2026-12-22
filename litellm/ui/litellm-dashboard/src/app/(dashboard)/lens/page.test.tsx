@@ -1,5 +1,6 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useQueryState } from "nuqs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderWithProviders } from "../../../../tests/test-utils";
 import { getGlobalLitellmHeaderName, setGlobalLitellmHeaderName } from "@/components/networking";
@@ -49,6 +50,11 @@ const live = (data: Partial<typeof DATA> = {}) =>
   insights.mockReturnValue({ data: { ...DATA, ...data }, isError: false, refetch: vi.fn() });
 
 const kpi = (name: string) => screen.getAllByRole("group", { name })[0];
+
+function SelectTeamThroughUrl({ team: next }: { team: string }) {
+  const [, setTeam] = useQueryState("selected_team");
+  return <button onClick={() => void setTeam(next)}>Change URL</button>;
+}
 
 const TRACES = { searchParams: "?section=traces" };
 
@@ -186,6 +192,35 @@ describe("Lens route", () => {
     expect(screen.getByRole("button", { name: "dev@example.com" })).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Engineering" }));
     expect(screen.queryByRole("button", { name: "dev@example.com" })).not.toBeInTheDocument();
+  });
+
+  it("keeps the team in the URL when the person in it is gone", () => {
+    live({ by_team: [team("team-eng", "Engineering", 800), team("team-ops", "Operations", 200)] });
+    renderWithProviders(<LensPage />, { searchParams: "?selected_team=team-ops&selected_user=left" });
+    expect(screen.getByRole("region", { name: "Operations" })).toHaveTextContent("$200.00 spent");
+  });
+
+  it("opens a newly selected team even if the previous one was collapsed", async () => {
+    live({ by_team: [team("team-eng", "Engineering", 800), team("team-ops", "Operations", 200)] });
+    renderWithProviders(
+      <>
+        <LensPage />
+        <SelectTeamThroughUrl team="team-ops" />
+      </>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Engineering" }));
+    expect(screen.getByRole("button", { name: "Engineering" })).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(screen.getByRole("button", { name: "Change URL" }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Operations" })).toHaveAttribute("aria-expanded", "true"),
+    );
+  });
+
+  it("asks to retry, never showing demo numbers, when a refresh of real spend fails", () => {
+    insights.mockReturnValue({ data: DATA, isError: true, refetch: vi.fn() });
+    renderWithProviders(<LensPage />);
+    expect(screen.getByText("Could not load spend insights")).toBeVisible();
+    expect(screen.queryByText("Demo data")).not.toBeInTheDocument();
   });
 
   it("says a team has no PR data instead of showing zero PRs", () => {

@@ -16,7 +16,7 @@ import {
 } from "./CardParts";
 import { exactUsd, formatCount, formatPercent, formatTokens, wholeUsd } from "./insightsFormat";
 import type { InsightsReport, Measure, OutcomesReport, Period } from "./insightsTypes";
-import { monthLabel, periodLabel } from "./periods";
+import { monthLabels, periodLabel } from "./periods";
 
 const sourcesOf = ({ cycleHours, subscriptionSpend }: OutcomesReport) => {
   if (cycleHours.kind === "unavailable") return "gateway";
@@ -116,7 +116,11 @@ function OutcomeKpis({ outcomes }: { outcomes: OutcomesReport }) {
 function UsageAndDelivery({ outcomes, period }: { outcomes: OutcomesReport; period: Period }) {
   const { t, i18n } = useTranslation();
   const { mergedPrs, usageUnit } = outcomes;
-  const months = outcomes.months.map((row) => ({ ...row, label: monthLabel(row.month, i18n.language) }));
+  const labels = monthLabels(
+    outcomes.months.map(({ month }) => month),
+    i18n.language,
+  );
+  const months = outcomes.months.map((row, i) => ({ ...row, label: labels[i] }));
   const usageLabel = t(usageUnit === "tokens" ? "lensSpendInsights.kpis.aiTokens" : "lensSpendInsights.kpis.aiSpend");
   const formatUsage = usageUnit === "tokens" ? formatTokens : wholeUsd;
   const prsLabel = t("lensSpendInsights.kpis.mergedPrs");

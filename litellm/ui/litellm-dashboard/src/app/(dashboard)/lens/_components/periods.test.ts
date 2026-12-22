@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { chartPeriods, previousPeriod, trailingMonths } from "./periods";
+import { chartPeriods, monthLabels, previousPeriod, trailingMonths } from "./periods";
 
 describe("previousPeriod", () => {
   it.each([
@@ -37,4 +37,10 @@ describe("chartPeriods", () => {
 
 it("counts the current month as one of the trailing months", () => {
   expect(trailingMonths("2026-02-10", 6)).toEqual({ start: "2025-09-01", end: "2026-02-10" });
+});
+
+it("tells apart the same month of two years once the chart spans more than twelve months", () => {
+  const months = chartPeriods({ start: "2025-11-10", end: "2026-12-16" }).map(({ month }) => month);
+  expect(new Set(monthLabels(months, "en")).size).toBe(14);
+  expect(monthLabels(["2026-11", "2026-12"], "en")).toEqual(["Nov", "Dec"]);
 });

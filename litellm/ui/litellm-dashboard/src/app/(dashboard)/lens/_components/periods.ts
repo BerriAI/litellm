@@ -80,5 +80,9 @@ export const periodLabel = ({ start, end }: Period, language: string, withYear =
     .formatRange(toDate(start), toDate(end))
     .replaceAll(" ", "");
 
-export const monthLabel = (month: string, language: string): string =>
-  toDate(`${month}-01`).toLocaleDateString(language, { month: "short", timeZone: "UTC" });
+export const monthLabels = (months: readonly string[], language: string): string[] => {
+  const year = months.length > 12 ? "2-digit" : undefined;
+  return months.map((month) =>
+    toDate(`${month}-01`).toLocaleDateString(language, { month: "short", year, timeZone: "UTC" }),
+  );
+};
