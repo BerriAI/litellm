@@ -33,6 +33,7 @@ import copy
 import json
 import time
 import uuid
+from bisect import bisect_left
 from collections.abc import (
     AsyncIterable,
     Awaitable,
@@ -1075,8 +1076,22 @@ def scannable_instructions(data: Mapping[str, object], *, skip_system: bool = Fa
     return instructions if isinstance(instructions, str) and instructions and not skip_system else None
 
 
+def _is_code_run(item: object) -> bool:
+    return stream_item_field(item, "type") == "code_interpreter_call"
+
+
+def _code_run_texts(item: object) -> tuple[tuple[int | None, str], ...]:
+    code: Final = stream_item_field(item, "code")
+    logs: Final = tuple(
+        (index, text)
+        for index, output in enumerate(stream_item_items(item, "outputs"))
+        if isinstance(text := stream_item_field(output, "logs"), str) and text
+    )
+    return (*(((None, code),) if isinstance(code, str) and code else ()), *logs)
+
+
 def _input_item_role(item: object) -> str:
-    if stream_item_field(item, "type") in TOOL_CALL_OUTPUT_ITEM_TYPES:
+    if _is_code_run(item) or stream_item_field(item, "type") in TOOL_CALL_OUTPUT_ITEM_TYPES:
         return "tool"
     role: Final = item.get("role") if isinstance(item, Mapping) else None
     return role.lower() if isinstance(role, str) else ""
@@ -1188,6 +1203,78 @@ def _assignable(item: object) -> _SupportsSetItem:
     if isinstance(item, _SupportsSetItem):
         return item
     raise TypeError(f"'{type(item).__name__}' object does not support item assignment")
+
+
+def _write_code_run_text(item: object, output_index: int | None, text: str) -> None:
+    if output_index is None:
+        _assignable(item)["code"] = text
+        return
+    _assignable(stream_item_items(item, "outputs")[output_index])["logs"] = text
+
+
+def _code_run_row(item: object) -> AllMessageValues:
+    return cast(  # cast-ok: a code run as the tool row holding the texts scanned for it
+        "AllMessageValues",
+        {
+            "role": "tool",
+            "tool_call_id": str(stream_item_field(item, "id") or ""),
+            "content": [{"type": "text", "text": text} for _, text in _code_run_texts(item)],
+        },
+    )
+
+
+def _with_rows_inserted(
+    rows: Sequence[AllMessageValues], inserted: Sequence[tuple[int, AllMessageValues]]
+) -> tuple[AllMessageValues, ...]:
+    return tuple(
+        chain.from_iterable(
+            (*(row for at, row in inserted if at == position), *rows[position : position + 1])
+            for position in range(len(rows) + 1)
+        )
+    )
+
+
+def _is_code_run_row(row: object, code_run_ids: Collection[object]) -> bool:
+    return stream_item_field(row, "role") == "tool" and stream_item_field(row, "tool_call_id") in code_run_ids
+
+
+def _row_texts(row: object) -> tuple[str, ...] | None:
+    parts: Final = as_object_list(stream_item_field(row, "content"))
+    if parts is None:
+        return None
+    texts: Final = tuple(text for part in parts if isinstance(text := stream_item_field(part, "text"), str))
+    return texts if len(texts) == len(parts) else None
+
+
+def _write_back_code_run_row(
+    item: object, sent: AllMessageValues, rewritten: AllMessageValues, guardrail_name: str | None
+) -> None:
+    if rewritten == sent:
+        return
+    texts: Final = _row_texts(rewritten)
+    output_indexes: Final = tuple(output_index for output_index, _ in _code_run_texts(item))
+    if texts is None or len(texts) != len(output_indexes):
+        raise unappliable_request_rewrite(guardrail_name)
+    for output_index, text in zip(output_indexes, texts):
+        _write_code_run_text(item, output_index, text)
+
+
+def _without_code_run_rows(
+    returned: Sequence[AllMessageValues],
+    code_run_rows: Sequence[tuple[object, AllMessageValues]],
+    guardrail_name: str | None,
+) -> Sequence[AllMessageValues]:
+    if not code_run_rows or not isinstance(returned, list):
+        return returned
+    code_run_ids: Final = frozenset(stream_item_field(row, "tool_call_id") for _, row in code_run_rows)
+    returned_runs: Final = tuple(row for row in returned if _is_code_run_row(row, code_run_ids))
+    if [stream_item_field(row, "tool_call_id") for row in returned_runs] != [
+        stream_item_field(row, "tool_call_id") for _, row in code_run_rows
+    ]:
+        raise unappliable_request_rewrite(guardrail_name)
+    for (item, sent), rewritten in zip(code_run_rows, returned_runs):
+        _write_back_code_run_row(item, sent, rewritten, guardrail_name)
+    return [row for row in returned if not _is_code_run_row(row, code_run_ids)]
 
 
 def _summarized_encrypted_content(item: Mapping[str, object]) -> str | None:
@@ -1378,6 +1465,19 @@ class OpenAIResponsesHandler(BaseTranslation):
         )
         return cast(list[AllMessageValues], messages) if messages else None
 
+    def _code_run_rows(
+        self, data: Mapping[str, object], input_items: Sequence[object]
+    ) -> tuple[tuple[int, object, AllMessageValues], ...]:
+        return tuple(
+            (
+                len(self.get_structured_messages({**data, "input": list(input_items[:index])}) or ()),
+                item,
+                _code_run_row(item),
+            )
+            for index, item in enumerate(input_items)
+            if _is_code_run(item) and _code_run_texts(item)
+        )
+
     async def process_input_messages(
         self,
         data: dict[str, object],
@@ -1410,7 +1510,26 @@ class OpenAIResponsesHandler(BaseTranslation):
             (_split_into_text_parts(all_messages[index], texts_by_tool_row.get(index, ())), all_messages[index])
             for index in scoped_indices
         )
-        scoped_structured_messages: Final = [split for split, _ in split_rows] if structured_messages else None
+        code_run_rows: Final = (
+            self._code_run_rows(data, input_data)
+            if structured_messages
+            and not isinstance(input_data, str)
+            and not guardrail_to_apply.supports_structured_messages()
+            and not role_out_of_guardrail_scope(
+                "tool", skip_system_message=skip_system, skip_tool_message=skip_tool, scan_only_tool_results=scan_only
+            )
+            else ()
+        )
+        scoped_structured_messages: Final = (
+            list(
+                _with_rows_inserted(
+                    tuple(split for split, _ in split_rows),
+                    tuple((bisect_left(scoped_indices, position), row) for position, _, row in code_run_rows),
+                )
+            )
+            if structured_messages
+            else None
+        )
         raw_tools: Final = data.get("tools")
         original_tools: Final[tuple[Mapping[str, object], ...]] = (
             tuple(raw_tools) if isinstance(raw_tools, list) else ()
@@ -1464,6 +1583,7 @@ class OpenAIResponsesHandler(BaseTranslation):
             scoped_indices,
             scoped_structured_messages,
             tuple((split, original) for split, original in split_rows if split is not original),
+            tuple((item, row) for _, item, row in code_run_rows),
             guardrail_to_apply,
             guardrailed_inputs,
         )
@@ -1571,13 +1691,16 @@ class OpenAIResponsesHandler(BaseTranslation):
         scoped_indices: Sequence[int],
         scoped_structured_messages: Sequence[AllMessageValues] | None,
         split_rows: Sequence[tuple[AllMessageValues, AllMessageValues]],
+        code_run_rows: Sequence[tuple[object, AllMessageValues]],
         guardrail_to_apply: "CustomGuardrail",
         guardrailed_inputs: GenericGuardrailAPIInputs,
     ) -> _RequestFields | None:
         returned: Final = guardrailed_inputs.get("structured_messages")
         if returned is None or returned is scoped_structured_messages:
             return None
-        guardrailed: Final = _with_split_rows_restored(returned, split_rows)
+        guardrailed: Final = _with_split_rows_restored(
+            _without_code_run_rows(returned, code_run_rows, guardrail_to_apply.guardrail_name), split_rows
+        )
         covers_full_request: Final = len(scoped_indices) == len(structured_messages) or (
             guardrail_to_apply.structured_messages_cover_full_request() and len(guardrailed) == len(structured_messages)
         )
@@ -1646,8 +1769,8 @@ class OpenAIResponsesHandler(BaseTranslation):
             texts_to_check.append(summary)
             task_mappings.append((msg_idx, None))
             return
-        if message.get("type") in TOOL_CALL_OUTPUT_ITEM_TYPES:
-            for content_idx, text in tool_output_texts(message):
+        if _is_code_run(message) or message.get("type") in TOOL_CALL_OUTPUT_ITEM_TYPES:
+            for content_idx, text in _code_run_texts(message) if _is_code_run(message) else tool_output_texts(message):
                 texts_to_check.append(text)
                 task_mappings.append((msg_idx, content_idx))
             return
@@ -1696,6 +1819,10 @@ class OpenAIResponsesHandler(BaseTranslation):
             msg_idx = cast(int, mapping[0])
             content_idx_optional = cast(int | None, mapping[1])
             item = messages[msg_idx]
+
+            if _is_code_run(item):
+                _write_code_run_text(item, content_idx_optional, guardrail_response)
+                continue
 
             encrypted_content = _summarized_encrypted_content(item)
             if encrypted_content is not None:

@@ -250,7 +250,7 @@ def _replayed_item(item: ResponseInputItemParam, replayed_ids: frozenset[str]) -
     return None if output is not None and output.call_id in replayed_ids else item
 
 
-def _with_tool_search_results(message: _MessageT, results: Mapping[str, Mapping[str, object]]) -> _MessageT:
+def with_server_tool_results(message: _MessageT, results: Mapping[str, Mapping[str, object]]) -> _MessageT:
     tool_call_ids: Final = (
         message_field(tool_call, "id") for tool_call in parts_of(message_field(message, "tool_calls"))
     )
@@ -297,4 +297,4 @@ def converted_with_tool_searches_replayed(
     results: Final = MappingProxyType(
         {call_id: _anthropic_tool_search_result(outputs[call_id]) for call_id in replayed_ids}
     )
-    return tuple(_with_tool_search_results(message, results) for message in convert(replayed_input))
+    return tuple(with_server_tool_results(message, results) for message in convert(replayed_input))

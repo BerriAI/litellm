@@ -241,6 +241,29 @@ class ArgumentsRedactingGuardrail(CustomGuardrail):
         return {**inputs, "tool_calls": tool_calls}
 
 
+def _masked_row(row: dict[str, object]) -> dict[str, object]:
+    content: Final = row.get("content")
+    if isinstance(content, str):
+        return {**row, "content": content.replace("SECRET", "[MASKED]")}
+    if isinstance(content, list):
+        return {**row, "content": [{**part, "text": part["text"].replace("SECRET", "[MASKED]")} for part in content]}
+    return row
+
+
+class RowMaskingGuardrail(CustomGuardrail):
+    def supports_structured_messages(self) -> bool:
+        return False
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {**inputs, "structured_messages": [_masked_row(row) for row in inputs.get("structured_messages", [])]}
+
+
 class FlatShapeGuardrail(CustomGuardrail):
     async def apply_guardrail(
         self,
@@ -1382,6 +1405,129 @@ class TestToolResultItemsReachTextsGuardrails:
 
         assert guardrail.seen_texts == []
         assert result == request
+
+    @pytest.mark.asyncio
+    async def test_resent_code_run_command_and_logs_are_scanned_and_rewritten_in_place(self) -> None:
+        guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
+        plot: Final = {"type": "image", "url": "https://example.com/plot.png"}
+        code_run: Final = {
+            "type": "code_interpreter_call",
+            "id": "srvtoolu_run",
+            "code": "print(SECRET)",
+            "status": "completed",
+            "container_id": "container_1",
+            "outputs": [{"type": "logs", "logs": "SECRET printed"}, plot],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(
+            {"model": "claude-opus-5-5", "input": [{"role": "user", "content": "Run it"}, copy.deepcopy(code_run)]},
+            guardrail,
+        )
+
+        assert guardrail.seen_texts == [["Run it", "print(SECRET)", "SECRET printed"]]
+        assert result["input"][1] == {
+            **code_run,
+            "code": "print(SECRET) [GUARDRAILED]",
+            "outputs": [{"type": "logs", "logs": "SECRET printed [GUARDRAILED]"}, plot],
+        }
+
+    @pytest.mark.asyncio
+    async def test_skip_tool_message_keeps_a_resent_code_run_out_of_texts(self) -> None:
+        guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
+        guardrail.skip_tool_message_in_guardrail = True
+        code_run: Final = {
+            "type": "code_interpreter_call",
+            "id": "srvtoolu_run",
+            "code": "print(SECRET)",
+            "status": "completed",
+            "container_id": "container_1",
+            "outputs": [{"type": "logs", "logs": "SECRET printed"}],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(
+            {"model": "claude-opus-5-5", "input": [{"role": "user", "content": "Run it"}, copy.deepcopy(code_run)]},
+            guardrail,
+        )
+
+        assert guardrail.seen_texts == [["Run it"]]
+        assert result["input"][1] == code_run
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("latest_user_only", [False, True])
+    @pytest.mark.parametrize("logs", [[], [{"type": "logs", "logs": "42"}]], ids=["code_only", "with_logs"])
+    async def test_bedrock_masks_the_latest_user_message_after_a_resent_code_run(
+        self, latest_user_only: bool, logs: list[dict[str, str]]
+    ) -> None:
+        sent_texts: Final[list[list[str]]] = []
+
+        def bedrock_masking_emails(request: httpx.Request) -> httpx.Response:
+            texts: Final = _bedrock_block_texts(request)
+            sent_texts.append(texts)
+            outputs: Final = [{"text": text.replace("jane@example.com", "{EMAIL}")} for text in texts]
+            return httpx.Response(200, json={"action": "GUARDRAIL_INTERVENED", "outputs": outputs})
+
+        guardrail: Final = _bedrock_guardrail(
+            "bedrock-pre", bedrock_masking_emails, experimental_use_latest_role_message_only=latest_user_only
+        )
+        code_run: Final = {
+            "type": "code_interpreter_call",
+            "id": "srvtoolu_run",
+            "code": "print(6 * 7)",
+            "status": "completed",
+            "container_id": "container_1",
+            "outputs": logs,
+        }
+        request: Final = {
+            "model": "claude-opus-5-5",
+            "instructions": "Answer briefly.",
+            "input": [
+                {"role": "user", "content": "Compute 6 times 7."},
+                copy.deepcopy(code_run),
+                {"role": "assistant", "content": "It is 42."},
+                {"role": "user", "content": "Email jane@example.com the result."},
+            ],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(request, guardrail)
+
+        latest_user_text: Final = ["Email jane@example.com the result."]
+        history_texts: Final = ["Answer briefly.", "Compute 6 times 7.", "print(6 * 7)", *(log["logs"] for log in logs)]
+        assert sent_texts == [latest_user_text if latest_user_only else [*history_texts, "It is 42.", *latest_user_text]]
+        assert result["input"][3]["content"] == "Email {EMAIL} the result."
+        assert result["input"][1] == code_run
+
+    @pytest.mark.asyncio
+    async def test_a_resent_code_run_rewritten_in_its_row_is_written_back_to_the_code_run(self) -> None:
+        guardrail: Final = RowMaskingGuardrail(guardrail_name="rows")
+        code_run: Final = {
+            "type": "code_interpreter_call",
+            "id": "srvtoolu_run",
+            "code": "print(SECRET)",
+            "status": "completed",
+            "container_id": "container_1",
+            "outputs": [{"type": "logs", "logs": "SECRET printed"}],
+        }
+        answer: Final = {"role": "assistant", "content": "Done."}
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(
+            {
+                "model": "claude-opus-5-5",
+                "input": [
+                    {"role": "user", "content": "Run SECRET"},
+                    copy.deepcopy(code_run),
+                    copy.deepcopy(answer),
+                    {"role": "user", "content": "Thanks"},
+                ],
+            },
+            guardrail,
+        )
+
+        assert result["input"] == [
+            {"role": "user", "content": "Run [MASKED]"},
+            {**code_run, "code": "print([MASKED])", "outputs": [{"type": "logs", "logs": "[MASKED] printed"}]},
+            answer,
+            {"role": "user", "content": "Thanks"},
+        ]
 
 
 class TestOpenAIResponsesHandlerOutputProcessing:

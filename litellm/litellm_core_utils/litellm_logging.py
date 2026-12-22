@@ -234,6 +234,7 @@ from litellm.litellm_core_utils.served_output_texts import (
 )
 from litellm.litellm_core_utils.service_tier_utils import get_served_service_tier, usage_with_service_tier
 from litellm.litellm_core_utils.socket_logging import settles_socket_turn, socket_turn_settled
+from litellm.litellm_core_utils.thinking_text_layout import logged_with_layout
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.litellm_core_utils.tool_fields import (
     BRIDGED_TOOL_NAMES_KWARG,
@@ -923,6 +924,7 @@ class UsageObservation(Enum):
 
 
 _CHAT_CALL_TYPES: Final = frozenset({CallTypes.completion.value, CallTypes.acompletion.value})
+_RESPONSES_CALL_TYPES: Final = frozenset({CallTypes.responses.value, CallTypes.aresponses.value})
 
 
 class _UsageFields(TypedDict, total=False, extra_items=object):
@@ -9494,7 +9496,10 @@ class StandardLoggingPayloadSetup:
         modified_final_response_obj: Final = _REDACTED_RESULT.validate_python(
             redact_message_input_output_from_logging(
                 model_call_details=kwargs,
-                result=overlay_served_output_texts(final_response_obj, kwargs.get(SERVED_OUTPUT_TEXTS_KEY)),
+                result=logged_with_layout(
+                    overlay_served_output_texts(final_response_obj, kwargs.get(SERVED_OUTPUT_TEXTS_KEY)),
+                    get_hidden_params(init_response_obj) if kwargs.get("call_type") in _RESPONSES_CALL_TYPES else None,
+                ),
             )
         )
 
