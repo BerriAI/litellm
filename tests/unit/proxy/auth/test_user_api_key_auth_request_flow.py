@@ -603,12 +603,13 @@ def _proxy_server_attrs_for_custom_auth(*, user_custom_auth):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ("/v1/models", "/key/info", "/v1/traces"))
 async def test_authenticating_a_custom_owner_does_not_read_lens_privacy(
-    monkeypatch: pytest.MonkeyPatch, path: str
+    monkeypatch: pytest.MonkeyPatch, path: str, rust_auth_stores: RustAuthStores
 ) -> None:
     owner: Final = UserAPIKeyAuth(user_id="custom-owner", user_role=LitellmUserRoles.INTERNAL_USER)
     database: Final = prisma_with_empty_config()
     query: Final = AsyncMock(side_effect=AssertionError("Unexpected writer read during authentication"))
     database.writer_db.query_raw = query
+    rust_auth_stores.user.blocked_lens_owners_answer = query
     server: Final = litellm.proxy.proxy_server
     monkeypatch.setattr(server, "general_settings", {})
     monkeypatch.setattr(server, "user_custom_auth", AsyncMock(return_value=owner))

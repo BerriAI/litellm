@@ -1,11 +1,10 @@
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import Mock
 
 import pytest
-from pydantic import TypeAdapter
 
 from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
 from litellm.integrations.lens.collection import CollectionSettings, CollectionState
@@ -23,6 +22,7 @@ from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broad
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
+from tests.unit.proxy.rust_auth_stores import RustAuthStores
 from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 
 
@@ -110,16 +110,18 @@ def test_non_boolean_lens_settings_are_rejected_without_coercion(value: object) 
 
 
 @pytest.mark.asyncio
-async def test_export_batch_queries_only_unknown_privacy_decisions(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_export_batch_queries_only_unknown_privacy_decisions(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
+) -> None:
     queries: Final = asyncio.Queue[frozenset[str]]()
 
-    async def query(_sql: str, encoded: str) -> tuple[dict[str, str], ...]:
-        owners: Final = frozenset(TypeAdapter(tuple[str, ...]).validate_json(encoded))
+    async def query(owners: frozenset[str]) -> Sequence[str]:
         queries.put_nowait(owners)
-        return tuple({"user_id": owner} for owner in owners & {"excluded", "opted-out"})
+        return tuple(owners & {"excluded", "opted-out"})
 
     cache: Final = UserApiKeyCache()
-    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=query)))
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
+    rust_auth_stores.user.blocked_lens_owners_answer = query
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
     known: Final = frozenset(("allowed", "excluded"))
     assert await blocked_lens_owners(known) == {"excluded"}
@@ -132,19 +134,22 @@ async def test_export_batch_queries_only_unknown_privacy_decisions(monkeypatch: 
 
 
 @pytest.mark.asyncio
-async def test_invalidation_during_a_writer_read_cannot_restore_an_old_allow(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_invalidation_during_a_writer_read_cannot_restore_an_old_allow(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
+) -> None:
     reading: Final = asyncio.Event()
     release: Final = asyncio.Event()
 
-    async def read(_sql: str, _owners: str) -> tuple[dict[str, str], ...]:
+    async def read(_owners: frozenset[str]) -> Sequence[str]:
         if reading.is_set():
-            return ({"user_id": "owner"},)
+            return ("owner",)
         reading.set()
         await release.wait()
         return ()
 
     cache: Final = UserApiKeyCache()
-    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=read)))
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
+    rust_auth_stores.user.blocked_lens_owners_answer = read
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
     owners: Final = frozenset(("owner",))
     first: Final = asyncio.create_task(blocked_lens_owners(owners))

@@ -48,6 +48,7 @@ from litellm.proxy.auth.authorization import OwnedRows, ReadScope
 from litellm.proxy.auth.authorization_dependencies import get_log_team_lookup
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.redis.stores.auth_cache import AuthObject
+from tests.unit.proxy.rust_auth_stores import RustAuthStores
 from tests.unit.redis.stores.auth_cache_double import DeclaredOp, FakeAuthCache, shared_cache
 
 SQL_ROWS: Final[tuple[Mapping[str, JsonValue], ...]] = (
@@ -392,7 +393,7 @@ def test_agent_exports_are_discarded_when_the_owner_policy_is_unavailable(
 
 
 def test_agent_export_uses_postgres_after_the_redis_privacy_read_times_out(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
 ) -> None:
     class StalledRead(DeclaredOp):
         async def resolve(self) -> object:
@@ -407,10 +408,10 @@ def test_agent_export_uses_postgres_after_the_redis_privacy_read_times_out(
         ) -> DeclaredOp:
             return StalledRead(send, lambda: None)
 
-    queried: Final = Queue[str]()
+    queried: Final = Queue[frozenset[str]]()
     received: Final = Queue[bytes]()
 
-    async def query(_sql: str, owners: str) -> tuple[Mapping[str, object], ...]:
+    async def query(owners: frozenset[str]) -> tuple[()]:
         queried.put_nowait(owners)
         return ()
 
@@ -419,16 +420,15 @@ def test_agent_export_uses_postgres_after_the_redis_privacy_read_times_out(
         return httpx.Response(200, content=b"stored")
 
     cache, _ = shared_cache(StalledRedis())
-    monkeypatch.setattr(
-        "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=query))
-    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", SimpleNamespace())
+    rust_auth_stores.user.blocked_lens_owners_answer = query
     monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", cache)
     client.app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_id="owner")
 
     response: Final = _forward_agent_spans(client, httpx.MockTransport(accept), {"content-type": "application/json"})
 
     assert (response.status_code, response.content) == (200, b"stored")
-    assert json.loads(queried.get_nowait()) == ["owner"]
+    assert queried.get_nowait() == {"owner"}
     assert received.get_nowait() == AGENT_SPANS
 
 

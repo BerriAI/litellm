@@ -79,5 +79,6 @@ pub use team_membership::{
 };
 pub use ui_settings::UiSettingsRepository;
 pub use user::{
-    NewUserDefaults, OrganizationMembership, Resolution, SignIn, SsoLink, User, UserRepository,
+    LensPrivacy, NewUserDefaults, OrganizationMembership, Resolution, SignIn, SsoLink, User,
+    UserRepository,
 };

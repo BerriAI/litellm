@@ -28,6 +28,7 @@ from litellm.proxy._types import LiteLLMPromptInjectionParams
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.hooks.prompt_injection_detection import OPTIONAL_PromptInjectionDetection
 from litellm.proxy.utils import ProxyLogging
+from tests.unit.proxy.rust_auth_stores import RustAuthStores
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 
@@ -170,7 +171,10 @@ async def test_lens_callback_respects_authenticated_export_policy(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("allowed", (False, True))
 async def test_threaded_sdk_export_waits_for_the_proxy_owners_preference(
-    allowed: bool, requests_mock: requests_mock.Mocker, monkeypatch: pytest.MonkeyPatch
+    allowed: bool,
+    requests_mock: requests_mock.Mocker,
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
 ) -> None:
     from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
     from litellm.proxy import proxy_server
@@ -178,13 +182,14 @@ async def test_threaded_sdk_export_waits_for_the_proxy_owners_preference(
     reading: Final = asyncio.Event()
     release: Final = asyncio.Event()
 
-    async def read(_sql: str, _owners: str) -> tuple[dict[str, str], ...]:
+    async def read(_owners: frozenset[str]) -> tuple[str, ...]:
         reading.set()
         await release.wait()
-        return () if allowed else ({"user_id": "owner"},)
+        return () if allowed else ("owner",)
 
     monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
-    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=read)))
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
+    rust_auth_stores.user.blocked_lens_owners_answer = read
     monkeypatch.setattr(proxy_server.app.state, "lens_callback_loop", asyncio.get_running_loop(), raising=False)
     endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
     callback: Final = LensLogger("https://lens.example", "<API_KEY>")
@@ -205,7 +210,7 @@ async def test_threaded_sdk_export_waits_for_the_proxy_owners_preference(
 
 @pytest.mark.asyncio
 async def test_slow_owner_lookup_preserves_preprocessing_on_the_finished_proxy_span(
-    requests_mock: requests_mock.Mocker, monkeypatch: pytest.MonkeyPatch
+    requests_mock: requests_mock.Mocker, monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
 ) -> None:
     from litellm.integrations.opentelemetry import LITELLM_PROXY_REQUEST_SPAN_NAME, PREPROCESSING_DURATION_MS_ATTRIBUTE
     from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -215,7 +220,7 @@ async def test_slow_owner_lookup_preserves_preprocessing_on_the_finished_proxy_s
     release: Final = asyncio.Event()
     scheduled: Final = asyncio.Event()
 
-    async def read(_sql: str, _owners: str) -> tuple[()]:
+    async def read(_owners: frozenset[str]) -> tuple[()]:
         if not first_read.is_set():
             first_read.set()
             await release.wait()
@@ -225,7 +230,8 @@ async def test_slow_owner_lookup_preserves_preprocessing_on_the_finished_proxy_s
         scheduled.set()
 
     monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
-    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=read)))
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
+    rust_auth_stores.user.blocked_lens_owners_answer = read
     requests_mock.post("https://lens.example/v1/traces", content=b"")
     callback: Final = LensLogger("https://lens.example", "<API_KEY>")
     provider: Final = TracerProvider()
