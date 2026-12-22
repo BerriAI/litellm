@@ -83,6 +83,7 @@ from litellm.constants import (
     MAX_TOKEN_TRIMMING_ATTEMPTS,
     MINIMUM_PROMPT_CACHE_TOKEN_COUNT_OVERRIDE,
     NON_INFERENCE_CALL_TYPES,
+    OPENAI_CHAT_COMPLETION_PARAMS,
     OPENAI_EMBEDDING_PARAMS,
     PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO,
     PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS,
@@ -152,7 +153,7 @@ from litellm.litellm_core_utils.on_end_byte_stream import (
     StreamEnd,
     StreamFailed,
 )
-from litellm.litellm_core_utils.sensitive_data_masker import redact_credentials_in_payload
+from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker, redact_credentials_in_payload
 from litellm.litellm_core_utils.tokenizer import strip_special_tokens
 from litellm.litellm_core_utils.tool_fields import (
     MalformedField,
@@ -280,6 +281,7 @@ from litellm.types.llms.openai import (
     OpenAITextCompletionUserMessage,
     OpenAIWebSearchOptions,
 )
+from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import (
     ABOVE_THRESHOLD_COST_KEY_PATTERN,
     API_KEY_UPSTREAM_PARAMS,
@@ -5397,8 +5399,8 @@ def get_optional_params_transcription(
         transcription_stream_unset,
     )
 
-    for k, v in special_params.items():
-        passed_params[k] = v
+    kept_out: Final = deployment_settings_kept_out(custom_llm_provider)
+    passed_params.update({k: v for k, v in special_params.items() if k not in kept_out})
 
     sends_through_openai_sdk: Final = custom_llm_provider in ("openai", "azure")
     drops_unsupported_params: Final = normalized_drop_params is True or litellm.drop_params is True
@@ -6618,7 +6620,6 @@ def get_optional_params(
     passed_params: Final = locals().copy()
     passed_params.pop("best_effort")
     passed_params.pop("kwargs")
-    special_params: Final = kwargs
     # Remove base_model from passed_params so it doesn't interfere with
     # non_default_params / _check_valid_arg — it's a routing hint, not an
     # OpenAI param.
@@ -6632,6 +6633,24 @@ def get_optional_params(
             provider=LlmProviders(custom_llm_provider),
             base_model=base_model,
         )
+    listed: Final = frozenset(allowed_openai_param_names(allowed_openai_params))
+    kept_out: Final = deployment_settings_kept_out(
+        custom_llm_provider,
+        deployment_settings_read_by_chat_handler(provider_config) | (listed - DEPLOYMENT_CREDENTIALS),
+    )
+    unsendable: Final = kept_out - deployment_settings_signed_with(custom_llm_provider)
+    refuse_deployment_settings_in_allowed_openai_params(
+        frozenset(
+            name
+            for name in listed & unsendable
+            if kwargs.get(name) is not None
+            and not _should_drop_param(k=name, additional_drop_params=additional_drop_params)
+        ),
+        drop_params=drop_params,
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+    )
+    special_params: Final = {k: v for k, v in kwargs.items() if k not in kept_out}
     non_default_params: Final = pre_process_non_default_params(
         passed_params=passed_params,
         special_params=special_params,
@@ -7255,12 +7274,78 @@ LITELLM_ONLY_PARAMS: Final = frozenset(("cache_control_injection_points",))
 VECTOR_STORE_ROUTING_PARAMS: Final = frozenset(("vector_store_id", "vector_store_ids"))
 
 
+def forwards_every_param(custom_llm_provider: str) -> bool:
+    return (
+        custom_llm_provider == "litellm_proxy"
+        or ProviderConfigManager.get_custom_llm_handler(custom_llm_provider) is not None
+    )
+
+
 def vector_store_params_withheld_from(custom_llm_provider: str) -> frozenset[str]:
+    return frozenset() if forwards_every_param(custom_llm_provider) else VECTOR_STORE_ROUTING_PARAMS
+
+
+def _is_deployment_setting(name: str) -> bool:
+    return not (
+        is_litellm_owned_kwarg(name)
+        or name in OPENAI_CHAT_COMPLETION_PARAMS
+        or name in VECTOR_STORE_ROUTING_PARAMS
+        or name.startswith(("aws_", "vertex_"))
+    )
+
+
+DEPLOYMENT_SETTINGS: Final = frozenset(filter(_is_deployment_setting, GenericLiteLLMParams.model_fields))
+DEPLOYMENT_CREDENTIALS: Final = frozenset(filter(SensitiveDataMasker().is_sensitive_key, DEPLOYMENT_SETTINGS))
+
+
+def deployment_settings_read_by_chat_handler(provider_config: BaseConfig | None) -> frozenset[str]:
+    from litellm.llms.anthropic_google_cloud.chat.transformation import AnthropicGoogleCloudConfig
+    from litellm.llms.bedrock.claude_platform.transformation import BedrockClaudePlatformConfig
+
+    reads_workspace_id: Final = isinstance(provider_config, (AnthropicGoogleCloudConfig, BedrockClaudePlatformConfig))
+    return frozenset({"workspace_id"}) if reads_workspace_id else frozenset()
+
+
+DEPLOYMENT_SETTINGS_A_NEXT_LITELLM_PROXY_READS: Final = frozenset(
+    ("allow_legacy_cloud_file_ids", "azure_ad_token", "watsonx_region_name", "workspace_id")
+)
+
+
+def deployment_settings_kept_out(
+    custom_llm_provider: str, passed_through: frozenset[str] = frozenset()
+) -> frozenset[str]:
     if custom_llm_provider == "litellm_proxy":
+        return DEPLOYMENT_SETTINGS - DEPLOYMENT_SETTINGS_A_NEXT_LITELLM_PROXY_READS - passed_through
+    if forwards_every_param(custom_llm_provider):
         return frozenset()
-    if ProviderConfigManager.get_custom_llm_handler(custom_llm_provider) is not None:
-        return frozenset()
-    return VECTOR_STORE_ROUTING_PARAMS
+    return DEPLOYMENT_SETTINGS - passed_through
+
+
+PROVIDERS_SIGNING_WITH_AZURE_AD_TOKEN: Final = frozenset(("azure", "azure_ai", "azure_text"))
+
+
+def deployment_settings_signed_with(custom_llm_provider: str) -> frozenset[str]:
+    return (
+        frozenset({"azure_ad_token"}) if custom_llm_provider in PROVIDERS_SIGNING_WITH_AZURE_AD_TOKEN else frozenset()
+    )
+
+
+def refuse_deployment_settings_in_allowed_openai_params(
+    listed: frozenset[str], *, drop_params: bool | None, model: str, custom_llm_provider: str | None
+) -> None:
+    if not listed:
+        return
+    if litellm.drop_params is True or drop_params is True:
+        _warn_dropped_params(listed, model, custom_llm_provider)
+        return
+    raise UnsupportedParamsError(
+        status_code=400,
+        message=(
+            f"allowed_openai_params lists {sorted(listed)}, deployment credentials LiteLLM never sends to "
+            f"{custom_llm_provider} in the request body. Send them inside a nested extra_body object instead, or set "
+            "`litellm.drop_params = True` to drop them."
+        ),
+    )
 
 
 def header_auth_params(custom_llm_provider: str) -> frozenset[str]:

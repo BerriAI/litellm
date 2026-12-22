@@ -1912,7 +1912,11 @@ def _complete_azure(ctx: CompletionDispatchContext) -> _CompletionDispatchResult
         )
 
     request_azure_ad_token: Final = str_param(extra_body, "azure_ad_token") if extra_body is not None else None
-    azure_ad_token: Final = None if ctx.api_key else request_azure_ad_token or get_secret_str("AZURE_AD_TOKEN")
+    azure_ad_token: Final = (
+        None
+        if ctx.api_key
+        else str_param(litellm_params, "azure_ad_token") or request_azure_ad_token or get_secret_str("AZURE_AD_TOKEN")
+    )
 
     azure_ad_token_provider_value: Final = litellm_params.get("azure_ad_token_provider", None)
     azure_ad_token_provider: Final = azure_ad_token_provider_value if callable(azure_ad_token_provider_value) else None
@@ -2032,7 +2036,9 @@ def _complete_azure_text(ctx: CompletionDispatchContext) -> _CompletionDispatchR
     request_azure_ad_token: Final = OPTIONAL_STR.validate_python(
         optional_params.get("extra_body", {}).pop("azure_ad_token", None)
     )
-    azure_ad_token: Final = request_azure_ad_token or get_secret_str("AZURE_AD_TOKEN")
+    azure_ad_token: Final = (
+        request_azure_ad_token or get_secret_str("AZURE_AD_TOKEN") or str_param(litellm_params, "azure_ad_token")
+    )
 
     if not api_key and not (request_azure_ad_token or has_explicit_azure_entra_credentials(litellm_params)):
         api_key = resolve_azure_api_key(api_key)
