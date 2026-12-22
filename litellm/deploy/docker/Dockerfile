@@ -197,7 +197,10 @@ RUN uv pip install --python /app/.venv/bin/python --no-deps /wheels/litellm_prox
 FROM builder-source AS builder-app-fips
 ENV AWS_LC_FIPS_SYS_CC=clang
 ARG MATURIN_PEP517_ARGS="--features fips"
-RUN uv sync --frozen --no-install-package litellm-proxy --no-default-groups --no-editable \
+# On arm64, clang cannot assemble the AWS-LC FIPS module (out-of-range adr fixups), so it builds with gcc there
+ARG TARGETARCH
+RUN if [ "$TARGETARCH" = arm64 ]; then export AWS_LC_FIPS_SYS_CC=gcc; fi; \
+    uv sync --frozen --no-install-package litellm-proxy --no-default-groups --no-editable \
     --no-install-package cryptography --no-install-package grpcio --no-install-package psycopg-binary \
     --extra proxy \
     --extra proxy-runtime \

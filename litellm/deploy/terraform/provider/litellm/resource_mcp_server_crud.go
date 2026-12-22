@@ -58,6 +58,14 @@ func buildMCPServerRequest(d *schema.ResourceData) *MCPServerRequest {
 		}
 	}
 
+	if allowedTools, ok := d.GetOk("allowed_tools"); ok {
+		allowedToolsList := allowedTools.([]interface{})
+		req.AllowedTools = make([]string, len(allowedToolsList))
+		for i, tool := range allowedToolsList {
+			req.AllowedTools[i] = tool.(string)
+		}
+	}
+
 	// Handle args
 	if args, ok := d.GetOk("args"); ok {
 		argsList := args.([]interface{})
@@ -138,6 +146,13 @@ func mcpCredentialsFromResource(d *schema.ResourceData) *MCPCredentials {
 		AuthValue:                  writeOnlyString(d, "auth_value_wo"),
 		ClientID:                   d.Get("client_id").(string),
 		ClientSecret:               writeOnlyString(d, "client_secret_wo"),
+		AWSAccessKeyID:             d.Get("aws_access_key_id").(string),
+		AWSSecretAccessKey:         writeOnlyString(d, "aws_secret_access_key_wo"),
+		AWSSessionToken:            writeOnlyString(d, "aws_session_token_wo"),
+		AWSRegionName:              d.Get("aws_region_name").(string),
+		AWSServiceName:             d.Get("aws_service_name").(string),
+		AWSRoleName:                d.Get("aws_role_name").(string),
+		AWSSessionName:             d.Get("aws_session_name").(string),
 	}
 	for _, v := range d.Get("scopes").([]interface{}) {
 		creds.Scopes = append(creds.Scopes, v.(string))
@@ -190,6 +205,8 @@ func updateSchemaFromResponse(d *schema.ResourceData, resp *MCPServerResponse) e
 	if resp.MCPAccessGroups != nil {
 		d.Set("mcp_access_groups", resp.MCPAccessGroups)
 	}
+
+	d.Set("allowed_tools", resp.AllowedTools)
 
 	// Set args
 	if resp.Args != nil {
@@ -327,6 +344,16 @@ func resourceLiteLLMMCPServerUpdate(d *schema.ResourceData, m interface{}) error
 	setMCPStringUpdates(d, body, resendOAuthSettings, "issuer", "authorization_url", "token_url", "registration_url",
 		"oauth2_flow", "token_exchange_endpoint", "audience", "subject_token_type", "token_exchange_profile")
 
+	delete(body, "allowed_tools")
+	if d.HasChange("allowed_tools") {
+		allowedTools := d.Get("allowed_tools").([]interface{})
+		tools := make([]string, len(allowedTools))
+		for i, tool := range allowedTools {
+			tools[i] = tool.(string)
+		}
+		body["allowed_tools"] = tools
+	}
+
 	credentials, ok := body["credentials"].(map[string]interface{})
 	if !ok {
 		credentials = make(map[string]interface{})
@@ -348,6 +375,29 @@ func resourceLiteLLMMCPServerUpdate(d *schema.ResourceData, m interface{}) error
 			}
 		} else if !resendOAuthCredentials {
 			delete(credentials, field)
+		}
+	}
+
+	awsStringFields := []string{"aws_access_key_id", "aws_region_name", "aws_service_name", "aws_role_name", "aws_session_name"}
+	awsWriteOnlyFields := []string{"aws_secret_access_key", "aws_session_token"}
+	if authChanged && req.AuthType != "aws_sigv4" {
+		for _, field := range awsStringFields {
+			delete(credentials, field)
+		}
+		for _, field := range awsWriteOnlyFields {
+			delete(credentials, field)
+		}
+	} else {
+		resendAWSCredentials := authChanged && req.AuthType == "aws_sigv4"
+		setMCPStringUpdates(d, credentials, resendAWSCredentials, awsStringFields...)
+		for _, field := range awsWriteOnlyFields {
+			if d.HasChange(field + "_wo_version") {
+				if _, ok := credentials[field]; !ok {
+					credentials[field] = nil
+				}
+			} else if !resendAWSCredentials {
+				delete(credentials, field)
+			}
 		}
 	}
 	// An issuer or URL change can invalidate a client. Resend credentials only on an

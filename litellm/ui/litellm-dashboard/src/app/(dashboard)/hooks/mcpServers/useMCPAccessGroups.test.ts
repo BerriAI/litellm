@@ -5,6 +5,9 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useMCPAccessGroups } from "./useMCPAccessGroups";
 import * as networking from "@/components/networking";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
+
+vi.mock("@/contexts/ControlPlaneContext", () => ({ useControlPlane: vi.fn(() => null) }));
 
 vi.mock("@/components/networking", () => ({
   fetchMCPAccessGroups: vi.fn(),
@@ -80,6 +83,15 @@ describe("useMCPAccessGroups", () => {
     expect(result.current.isLoading).toBe(false);
     expect(result.current.data).toBeUndefined();
     expect(networking.fetchMCPAccessGroups).not.toHaveBeenCalled();
+  });
+
+  it("loads the selected dataplane's access groups with a control-plane session", async () => {
+    vi.mocked(useControlPlane).mockReturnValueOnce({} as NonNullable<ReturnType<typeof useControlPlane>>);
+    vi.mocked(networking.fetchMCPAccessGroups).mockResolvedValue(["qa-group"]);
+    const { result } = renderHook(() => useMCPAccessGroups(), { wrapper });
+
+    await waitFor(() => expect(result.current.data).toEqual(["qa-group"]));
+    expect(networking.fetchMCPAccessGroups).toHaveBeenCalledWith(mockAccessToken);
   });
 
   it("should not fetch when access token is empty string", async () => {

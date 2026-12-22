@@ -117,6 +117,8 @@ var attributeSentAsLiteLLMParam = map[string]string{
 	"rpm":                                "rpm",
 	"input_cost_per_token":               "input_cost_per_million_tokens",
 	"output_cost_per_token":              "output_cost_per_million_tokens",
+	"cache_read_input_token_cost":        "cache_read_input_cost_per_million_tokens",
+	"cache_creation_input_token_cost":    "cache_creation_input_cost_per_million_tokens",
 	"api_key":                            "model_api_key",
 	"api_base":                           "model_api_base",
 	"api_version":                        "api_version",
@@ -184,6 +186,90 @@ func coerceAdditionalParamValue(strValue string) interface{} {
 	return strValue
 }
 
+type tokenCostField struct {
+	schemaAttr string
+	paramKey   string
+	readValue  func(LiteLLMParams) *float64
+}
+
+var tokenCostFields = []tokenCostField{
+	{
+		schemaAttr: "input_cost_per_million_tokens",
+		paramKey:   "input_cost_per_token",
+		readValue:  func(p LiteLLMParams) *float64 { return p.InputCostPerToken },
+	},
+	{
+		schemaAttr: "output_cost_per_million_tokens",
+		paramKey:   "output_cost_per_token",
+		readValue:  func(p LiteLLMParams) *float64 { return p.OutputCostPerToken },
+	},
+	{
+		schemaAttr: "cache_read_input_cost_per_million_tokens",
+		paramKey:   "cache_read_input_token_cost",
+		readValue:  func(p LiteLLMParams) *float64 { return p.CacheReadInputTokenCost },
+	},
+	{
+		schemaAttr: "cache_creation_input_cost_per_million_tokens",
+		paramKey:   "cache_creation_input_token_cost",
+		readValue:  func(p LiteLLMParams) *float64 { return p.CacheCreationInputTokenCost },
+	},
+}
+
+func modelConfigAttrSet(d *schema.ResourceData, key string) bool {
+	rawCfg := d.GetRawConfig()
+	if !rawCfg.IsNull() && rawCfg.IsKnown() && rawCfg.Type().IsObjectType() && rawCfg.Type().HasAttribute(key) {
+		val := rawCfg.GetAttr(key)
+		return !val.IsNull() && val.IsKnown()
+	}
+	_, ok := d.GetOkExists(key)
+	return ok
+}
+
+func modelStateAttrSet(d *schema.ResourceData, key string) bool {
+	rawState := d.GetRawState()
+	if !rawState.IsNull() && rawState.IsKnown() && rawState.Type().IsObjectType() && rawState.Type().HasAttribute(key) {
+		val := rawState.GetAttr(key)
+		return !val.IsNull() && val.IsKnown()
+	}
+	oldVal, _ := d.GetChange(key)
+	if f, ok := oldVal.(float64); ok && f > 0 {
+		return true
+	}
+	return false
+}
+
+func perTokenToPerMillion(perToken float64) float64 {
+	if perToken == 0 {
+		return 0
+	}
+	formatted := strconv.FormatFloat(perToken, 'e', -1, 64)
+	mantissa, expStr, ok := strings.Cut(formatted, "e")
+	if !ok {
+		return perToken * 1e6
+	}
+	exp, err := strconv.Atoi(expStr)
+	if err != nil {
+		return perToken * 1e6
+	}
+	v, err := strconv.ParseFloat(fmt.Sprintf("%se%d", mantissa, exp+6), 64)
+	if err != nil {
+		return perToken * 1e6
+	}
+	return v
+}
+
+func tokenCostDiffSuppress(_, oldVal, newVal string, _ *schema.ResourceData) bool {
+	if oldVal == "" || newVal == "" {
+		return false
+	}
+	oldFloat, err1 := strconv.ParseFloat(oldVal, 64)
+	newFloat, err2 := strconv.ParseFloat(newVal, 64)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return oldFloat/1e6 == newFloat/1e6
+}
+
 func removedLiteLLMParams(d *schema.ResourceData) []string {
 	removed := []string{}
 	if !d.Get("thinking_enabled").(bool) {
@@ -246,12 +332,10 @@ func createOrUpdateModel(d *schema.ResourceData, m interface{}, isUpdate bool) e
 	if rpm := d.Get("rpm").(int); rpm > 0 {
 		litellmParams["rpm"] = rpm
 	}
-	// Only include cost fields if explicitly set (non-zero)
-	if inputCostPerMillion := d.Get("input_cost_per_million_tokens").(float64); inputCostPerMillion > 0 {
-		litellmParams["input_cost_per_token"] = inputCostPerMillion / 1000000.0
-	}
-	if outputCostPerMillion := d.Get("output_cost_per_million_tokens").(float64); outputCostPerMillion > 0 {
-		litellmParams["output_cost_per_token"] = outputCostPerMillion / 1000000.0
+	for _, f := range tokenCostFields {
+		if modelConfigAttrSet(d, f.schemaAttr) {
+			litellmParams[f.paramKey] = d.Get(f.schemaAttr).(float64) / 1000000.0
+		}
 	}
 	if apiKey := secretFromResource(d, "model_api_key"); apiKey != "" {
 		litellmParams["api_key"] = apiKey
@@ -318,7 +402,23 @@ func createOrUpdateModel(d *schema.ResourceData, m interface{}, isUpdate bool) e
 			litellmParams[key] = dropParams
 		}
 	}
+	var clearedTokenCostParams []string
 	if isUpdate {
+		removedAdditional := make(map[string]bool)
+		previous, current := d.GetChange("additional_litellm_params")
+		for key := range previous.(map[string]interface{}) {
+			if _, kept := current.(map[string]interface{})[key]; !kept {
+				removedAdditional[key] = true
+			}
+		}
+		for _, f := range tokenCostFields {
+			if _, sent := litellmParams[f.paramKey]; sent {
+				continue
+			}
+			if modelStateAttrSet(d, f.schemaAttr) || removedAdditional[f.paramKey] {
+				clearedTokenCostParams = append(clearedTokenCostParams, f.paramKey)
+			}
+		}
 		for _, key := range removedLiteLLMParams(d) {
 			if _, sent := litellmParams[key]; !sent {
 				litellmParams[key] = nil
@@ -352,6 +452,10 @@ func createOrUpdateModel(d *schema.ResourceData, m interface{}, isUpdate bool) e
 		},
 		Additional: make(map[string]interface{}),
 	}
+	// On update, access_groups goes only through the PATCH below so an omitted attribute never resends stale state.
+	if !isUpdate {
+		modelReq.ModelInfo.AccessGroups = expandStringList(d.Get("access_groups").(*schema.Set).List())
+	}
 
 	endpoint := endpointModelNew
 	if isUpdate {
@@ -372,9 +476,21 @@ func createOrUpdateModel(d *schema.ResourceData, m interface{}, isUpdate bool) e
 		return fmt.Errorf("failed to %s model: %w", map[bool]string{true: "update", false: "create"}[isUpdate], err)
 	}
 
+	if isUpdate && len(clearedTokenCostParams) > 0 {
+		if err := patchModelClearedLiteLLMParams(client, modelID, clearedTokenCostParams); err != nil {
+			return fmt.Errorf("failed to clear removed model pricing params: %w", err)
+		}
+	}
+
 	if isUpdate && d.HasChange("display_name") {
 		if err := patchModelDisplayName(client, modelID, d.Get("display_name").(string)); err != nil {
 			return fmt.Errorf("failed to update model display_name: %w", err)
+		}
+	}
+
+	if isUpdate && d.HasChange("access_groups") {
+		if err := patchModelAccessGroups(client, modelID, expandStringList(d.Get("access_groups").(*schema.Set).List())); err != nil {
+			return fmt.Errorf("failed to update model access_groups: %w", err)
 		}
 	}
 
@@ -385,10 +501,41 @@ func createOrUpdateModel(d *schema.ResourceData, m interface{}, isUpdate bool) e
 	return retryModelRead(d, m, 5)
 }
 
+func patchModelClearedLiteLLMParams(client *Client, modelID string, keys []string) error {
+	cleared := make(map[string]interface{}, len(keys))
+	for _, k := range keys {
+		cleared[k] = nil
+	}
+	resp, err := MakeRequest(client, "PATCH", fmt.Sprintf(endpointModelPatch, url.PathEscape(modelID)), map[string]interface{}{
+		"litellm_params": cleared,
+	})
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, err = handleAPIResponse(resp, nil, client)
+	return err
+}
+
 // Older proxies drop the model_info sent to /model/update, so display_name also goes through the PATCH endpoint.
 func patchModelDisplayName(client *Client, modelID, displayName string) error {
 	resp, err := MakeRequest(client, "PATCH", fmt.Sprintf(endpointModelPatch, url.PathEscape(modelID)), ModelInfoPatch{
 		ModelInfo: ModelInfoPatchFields{ID: modelID, DisplayName: displayName},
+	})
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, err = handleAPIResponse(resp, nil, client)
+	return err
+}
+
+func patchModelAccessGroups(client *Client, modelID string, groups []string) error {
+	if groups == nil {
+		groups = []string{}
+	}
+	resp, err := MakeRequest(client, "PATCH", fmt.Sprintf(endpointModelPatch, url.PathEscape(modelID)), ModelAccessGroupsPatch{
+		ModelInfo: ModelAccessGroupsPatchFields{ID: modelID, AccessGroups: groups},
 	})
 	if err != nil {
 		return err
@@ -451,6 +598,7 @@ func resourceLiteLLMModelRead(d *schema.ResourceData, m interface{}) error {
 	d.Set("mode", GetStringValue(modelResp.ModelInfo.Mode, d.Get("mode").(string)))
 	d.Set("team_id", GetStringValue(modelResp.ModelInfo.TeamID, d.Get("team_id").(string)))
 	d.Set("display_name", modelResp.ModelInfo.DisplayName)
+	d.Set("access_groups", modelResp.ModelInfo.AccessGroups)
 
 	// Preserve credential name from state since it might not be returned by API
 	d.Set("litellm_credential_name", d.Get("litellm_credential_name").(string))
@@ -463,9 +611,16 @@ func resourceLiteLLMModelRead(d *schema.ResourceData, m interface{}) error {
 	d.Set("aws_session_name", d.Get("aws_session_name"))
 	d.Set("aws_role_name", d.Get("aws_role_name"))
 
-	// Store cost information
-	d.Set("input_cost_per_million_tokens", d.Get("input_cost_per_million_tokens"))
-	d.Set("output_cost_per_million_tokens", d.Get("output_cost_per_million_tokens"))
+	for _, f := range tokenCostFields {
+		if _, overridden := additionalParams[f.paramKey]; overridden {
+			continue
+		}
+		if v := f.readValue(modelResp.LiteLLMParams); v != nil {
+			d.Set(f.schemaAttr, perTokenToPerMillion(*v))
+		} else {
+			d.Set(f.schemaAttr, nil)
+		}
+	}
 
 	// Handle thinking configuration
 	if _, ok := d.GetOk("thinking_enabled"); ok {
