@@ -81,7 +81,7 @@ class JsonPathExtractor:
         if not expr or not data:
             return None
 
-        parts: Final = expr.replace(_WILDCARD, f".{_WILDCARD}").split(".")
+        parts: Final = expr.removesuffix(".").replace(_WILDCARD, f".{_WILDCARD}").split(".")
         matches: Final = reduce(_step, parts, (data,))
         if _WILDCARD not in parts:
             return next(iter(matches), None)

@@ -205,6 +205,7 @@ class TestJsonPathExtractorEvaluate:
             pytest.param(
                 {"messages": [{"content": "plain string"}]}, "messages[*].content[*].text", None, id="no-match"
             ),
+            pytest.param({"documents": ["a", "b"]}, "documents[*].", ["a", "b"], id="stray-trailing-dot"),
         ],
     )
     def test_nested_wildcards_collect_every_match(
