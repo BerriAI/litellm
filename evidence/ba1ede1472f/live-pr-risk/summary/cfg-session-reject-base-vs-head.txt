@@ -1,0 +1,31 @@
+== base-cfg-session-reject vs head-cfg-session-reject: 5 cells, 1 identical, 0 differ only in span count/names, 4 differ
+-- sess_bag_only
+   body_kind: base-cfg-session-reject="ok"  head-cfg-session-reject="error"
+   spend.session_id: base-cfg-session-reject="caller-baggage-session"  head-cfg-session-reject="proxy-trace"
+   spend.tenant_tag: base-cfg-session-reject=true  head-cfg-session-reject=false
+   status: base-cfg-session-reject=200  head-cfg-session-reject=400
+   wire.oai:model/v1/chat/completions.baggage: base-cfg-session-reject="none"  head-cfg-session-reject=<absent>
+   wire.oai:model/v1/chat/completions.traceparent: base-cfg-session-reject="none"  head-cfg-session-reject=<absent>
+   wire.oai:model/v1/chat/completions.tracestate: base-cfg-session-reject="none"  head-cfg-session-reject=<absent>
+-- sess_bag_tp
+   body_kind: base-cfg-session-reject="ok"  head-cfg-session-reject="error"
+   langfuse_trace: base-cfg-session-reject=["caller"]  head-cfg-session-reject=["proxy"]
+   proxy_trace: base-cfg-session-reject="caller"  head-cfg-session-reject="new"
+   spend.session_id: base-cfg-session-reject="caller-baggage-session"  head-cfg-session-reject="proxy-trace"
+   spend.tenant_tag: base-cfg-session-reject=true  head-cfg-session-reject=false
+   status: base-cfg-session-reject=200  head-cfg-session-reject=400
+   traceresponse: base-cfg-session-reject="caller"  head-cfg-session-reject="proxy"
+   wire.oai:model/v1/chat/completions.baggage: base-cfg-session-reject="none"  head-cfg-session-reject=<absent>
+   wire.oai:model/v1/chat/completions.traceparent: base-cfg-session-reject="none"  head-cfg-session-reject=<absent>
+   wire.oai:model/v1/chat/completions.tracestate: base-cfg-session-reject="none"  head-cfg-session-reject=<absent>
+-- sess_hdr
+   proxy_trace: base-cfg-session-reject="caller"  head-cfg-session-reject="new"
+   traceresponse: base-cfg-session-reject="caller"  head-cfg-session-reject="proxy"
+-- sess_tp_only
+   langfuse_trace: base-cfg-session-reject=["caller"]  head-cfg-session-reject=["proxy"]
+   proxy_trace: base-cfg-session-reject="caller"  head-cfg-session-reject="new"
+   spend.session_id: base-cfg-session-reject="caller-trace"  head-cfg-session-reject="proxy-trace"
+   traceresponse: base-cfg-session-reject="caller"  head-cfg-session-reject="proxy"
+== capture gaps (group, side that had it): mixpanel_user_id/base-only x3, spans/base-only x5
+== burst value counts that differ (capture groups shown as counts among caught requests):
+== burst: 0 differing keys

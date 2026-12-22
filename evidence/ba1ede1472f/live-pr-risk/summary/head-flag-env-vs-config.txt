@@ -1,0 +1,30 @@
+== head-env vs head-cfg: 82 cells, 72 identical, 7 differ only in span count/names, 3 differ
+-- chat_tp_only
+   body_kind: head-env=null  head-cfg="ok"
+   proxy_trace: head-env="none"  head-cfg="new"
+   spend.end_user: head-env=<absent>  head-cfg=null
+   spend.session_id: head-env=<absent>  head-cfg="proxy-trace"
+   spend.tenant_tag: head-env=<absent>  head-cfg=false
+   status: head-env="EXC"  head-cfg=200
+   traceresponse: head-env="absent"  head-cfg="proxy"
+-- mcp_sse
+   events: head-env=[{"post": "initialize", "status": 404}]  head-cfg=[{"post": "initialize", "status": 202}, {"data": "result", "event": "message"}, {"post": "notifications/initialized", "status": 202}, {"post": "tools/call", "status": 202}, {"data": "result", "event": "message"}]
+   wire.mcp:lprplain/mcp#tools/call.baggage: head-env=<absent>  head-cfg="none"
+   wire.mcp:lprplain/mcp#tools/call.traceparent: head-env=<absent>  head-cfg="other:f03"
+   wire.mcp:lprplain/mcp#tools/call.tracestate: head-env=<absent>  head-cfg="none"
+-- realtime_handshake
+   proxy_trace: head-env="none"  head-cfg="new"
+span-count/name-only cells: chat_bag_only, chat_hdr_session, chat_meta_user, chat_tp_zero, mcp_stateless_lprplain, messages_claude_stream, relay_forward_notp
+== capture gaps (group, side that had it): langfuse_trace/head-only x1, mixpanel_user_id/head-only x9, spans/head-only x13
+== burst value counts that differ (capture groups shown as counts among caught requests):
+   chat body_kind: head-env={'"ok"': 23, 'null': 1} head-cfg={'"ok"': 24}
+   chat proxy_trace: head-env={'"new"': 23, '"none"': 1} head-cfg={'"new"': 24}
+   chat spend: head-env={'"no-row"': 4} head-cfg={}
+   chat spend.session_id: head-env={'"proxy-trace"': 19} head-cfg={'"proxy-trace"': 24}
+   chat spend.tenant_tag: head-env={'true': 19} head-cfg={'true': 24}
+   chat status: head-env={'200': 23, '"EXC"': 1} head-cfg={'200': 24}
+   chat traceresponse: head-env={'"proxy"': 23, '"absent"': 1} head-cfg={'"proxy"': 24}
+   relay spend: head-env={'"no-row"': 2} head-cfg={}
+   relay spend.session_id: head-env={'"uuid-like"': 14} head-cfg={'"uuid-like"': 16}
+   relay spend.tenant_tag: head-env={'true': 14} head-cfg={'true': 16}
+== burst: 10 differing keys

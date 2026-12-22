@@ -1,0 +1,98 @@
+== base-env-retry vs head-env-retry: 17 cells, 1 identical, 0 differ only in span count/names, 16 differ
+-- chat_meta_session_r0
+   body_kind: base-env-retry=null  head-env-retry="ok"
+   proxy_trace: base-env-retry="none"  head-env-retry="new"
+   spend.end_user: base-env-retry=<absent>  head-env-retry=null
+   spend.session_id: base-env-retry=<absent>  head-env-retry="meta-value"
+   spend.tenant_tag: base-env-retry=<absent>  head-env-retry=true
+   status: base-env-retry="EXC"  head-env-retry=200
+   traceresponse: base-env-retry="absent"  head-env-retry="proxy"
+-- chat_meta_session_r1
+   langfuse_trace: base-env-retry=["caller"]  head-env-retry=["proxy"]
+   mixpanel_user_id: base-env-retry=["user-from-caller"]  head-env-retry=["absent"]
+   proxy_trace: base-env-retry="caller"  head-env-retry="new"
+   spans.attrs.litellm.metadata.user_api_key_alias: base-env-retry=["alias-from-caller", "own-key"]  head-env-retry=["own-key"]
+   spans.attrs.litellm.team.id: base-env-retry=["team-from-caller", "uuid-like"]  head-env-retry=["uuid-like"]
+   spans.server_parent: base-env-retry="caller-span"  head-env-retry="root"
+   spans_in_caller_trace: base-env-retry=null  head-env-retry=false
+   traceresponse: base-env-retry="caller"  head-env-retry="proxy"
+-- chat_meta_session_r2
+   body_kind: base-env-retry="ok"  head-env-retry=null
+   proxy_trace: base-env-retry="caller"  head-env-retry="none"
+   spend.end_user: base-env-retry=null  head-env-retry=<absent>
+   spend.session_id: base-env-retry="meta-value"  head-env-retry=<absent>
+   spend.tenant_tag: base-env-retry=true  head-env-retry=<absent>
+   status: base-env-retry=200  head-env-retry="EXC"
+   traceresponse: base-env-retry="caller"  head-env-retry="absent"
+-- chat_meta_session_r3
+   langfuse_trace: base-env-retry=["caller"]  head-env-retry=["proxy"]
+   proxy_trace: base-env-retry="caller"  head-env-retry="new"
+   traceresponse: base-env-retry="caller"  head-env-retry="proxy"
+-- chat_stream_r0
+   langfuse_trace: base-env-retry=["caller"]  head-env-retry=["proxy"]
+   proxy_trace: base-env-retry="caller"  head-env-retry="new"
+   spend.session_id: base-env-retry="caller-baggage-session"  head-env-retry="proxy-trace"
+   traceresponse: base-env-retry="caller"  head-env-retry="proxy"
+-- chat_stream_r1
+   langfuse_trace: base-env-retry=["caller"]  head-env-retry=["proxy"]
+   proxy_trace: base-env-retry="caller"  head-env-retry="new"
+   spend.session_id: base-env-retry="caller-baggage-session"  head-env-retry="proxy-trace"
+   traceresponse: base-env-retry="caller"  head-env-retry="proxy"
+-- chat_stream_r2
+   langfuse_trace: base-env-retry=["caller"]  head-env-retry=["proxy"]
+   proxy_trace: base-env-retry="caller"  head-env-retry="new"
+   spend.session_id: base-env-retry="caller-baggage-session"  head-env-retry="proxy-trace"
+   traceresponse: base-env-retry="caller"  head-env-retry="proxy"
+-- chat_stream_r3
+   langfuse_trace: base-env-retry=["caller"]  head-env-retry=["proxy"]
+   proxy_trace: base-env-retry="caller"  head-env-retry="new"
+   spend.session_id: base-env-retry="caller-baggage-session"  head-env-retry="proxy-trace"
+   traceresponse: base-env-retry="caller"  head-env-retry="proxy"
+-- chat_tp_only_r0
+   langfuse_trace: base-env-retry=["caller"]  head-env-retry=["proxy"]
+   proxy_trace: base-env-retry="caller"  head-env-retry="new"
+   spend.session_id: base-env-retry="caller-trace"  head-env-retry="proxy-trace"
+   traceresponse: base-env-retry="caller"  head-env-retry="proxy"
+-- chat_tp_only_r1
+   langfuse_trace: base-env-retry=["caller"]  head-env-retry=["proxy"]
+   proxy_trace: base-env-retry="caller"  head-env-retry="new"
+   spans.server_parent: base-env-retry="caller-span"  head-env-retry="root"
+   spans_in_caller_trace: base-env-retry=null  head-env-retry=false
+   spend.session_id: base-env-retry="caller-trace"  head-env-retry="proxy-trace"
+   traceresponse: base-env-retry="caller"  head-env-retry="proxy"
+-- chat_tp_only_r3
+   langfuse_trace: base-env-retry=["caller"]  head-env-retry=["proxy"]
+   proxy_trace: base-env-retry="caller"  head-env-retry="new"
+   spend.session_id: base-env-retry="caller-trace"  head-env-retry="proxy-trace"
+   traceresponse: base-env-retry="caller"  head-env-retry="proxy"
+-- realtime_handshake
+   proxy_trace: base-env-retry="caller"  head-env-retry="new"
+-- relay_preserve_eqcfg_r0
+   body_kind: base-env-retry="ok"  head-env-retry=null
+   proxy_trace: base-env-retry="new"  head-env-retry="none"
+   spend.end_user: base-env-retry=null  head-env-retry=<absent>
+   spend.session_id: base-env-retry="uuid-like"  head-env-retry=<absent>
+   spend.tenant_tag: base-env-retry=true  head-env-retry=<absent>
+   status: base-env-retry=200  head-env-retry="EXC"
+   traceresponse: base-env-retry="proxy"  head-env-retry="absent"
+   wire.oai:rhdrtpts/v1/chat/completions.baggage: base-env-retry="caller"  head-env-retry="none"
+   wire.oai:rhdrtpts/v1/chat/completions.traceparent: base-env-retry="proxy:f01"  head-env-retry="configured:exact:f01"
+   wire.oai:rhdrtpts/v1/chat/completions.tracestate: base-env-retry="caller"  head-env-retry="configured"
+-- relay_preserve_eqcfg_r1
+   spans.attrs.litellm.metadata.user_api_key_alias: base-env-retry=["alias-from-caller", "own-key"]  head-env-retry=["own-key"]
+   spans.attrs.litellm.team.id: base-env-retry=["team-from-caller", "uuid-like"]  head-env-retry=["uuid-like"]
+   spans.server_parent: base-env-retry="proxy-span"  head-env-retry="root"
+   wire.oai:rhdrtpts/v1/chat/completions.baggage: base-env-retry="caller"  head-env-retry="none"
+   wire.oai:rhdrtpts/v1/chat/completions.traceparent: base-env-retry="proxy:f01"  head-env-retry="configured:exact:f01"
+   wire.oai:rhdrtpts/v1/chat/completions.tracestate: base-env-retry="caller"  head-env-retry="configured"
+-- relay_preserve_eqcfg_r2
+   wire.oai:rhdrtpts/v1/chat/completions.baggage: base-env-retry="caller"  head-env-retry="none"
+   wire.oai:rhdrtpts/v1/chat/completions.traceparent: base-env-retry="proxy:f01"  head-env-retry="configured:exact:f01"
+   wire.oai:rhdrtpts/v1/chat/completions.tracestate: base-env-retry="caller"  head-env-retry="configured"
+-- relay_preserve_eqcfg_r3
+   wire.oai:rhdrtpts/v1/chat/completions.baggage: base-env-retry="caller"  head-env-retry="none"
+   wire.oai:rhdrtpts/v1/chat/completions.traceparent: base-env-retry="proxy:f01"  head-env-retry="configured:exact:f01"
+   wire.oai:rhdrtpts/v1/chat/completions.tracestate: base-env-retry="caller"  head-env-retry="configured"
+== capture gaps (group, side that had it): langfuse_trace/base-only x2, langfuse_trace/head-only x1, mixpanel_user_id/base-only x1, mixpanel_user_id/head-only x4, spans/base-only x4, spans/head-only x2
+== burst value counts that differ (capture groups shown as counts among caught requests):
+== burst: 0 differing keys

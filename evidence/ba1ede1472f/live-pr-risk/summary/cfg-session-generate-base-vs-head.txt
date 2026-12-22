@@ -1,0 +1,23 @@
+== base-cfg-session-generate vs head-cfg-session-generate: 5 cells, 1 identical, 0 differ only in span count/names, 4 differ
+-- sess_bag_only
+   mixpanel_user_id: base-cfg-session-generate=["user-from-caller"]  head-cfg-session-generate=["absent"]
+   spans.attrs.gen_ai.conversation.id: base-cfg-session-generate=["caller-baggage-session"]  head-cfg-session-generate=<absent>
+   spans.attrs.litellm.metadata.user_api_key_alias: base-cfg-session-generate=["alias-from-caller", "own-key"]  head-cfg-session-generate=["own-key"]
+   spans.attrs.litellm.team.id: base-cfg-session-generate=["team-from-caller", "uuid-like"]  head-cfg-session-generate=["uuid-like"]
+   spend.session_id: base-cfg-session-generate="caller-baggage-session"  head-cfg-session-generate="proxy-trace"
+-- sess_bag_tp
+   langfuse_trace: base-cfg-session-generate=["caller"]  head-cfg-session-generate=["proxy"]
+   proxy_trace: base-cfg-session-generate="caller"  head-cfg-session-generate="new"
+   spend.session_id: base-cfg-session-generate="caller-baggage-session"  head-cfg-session-generate="proxy-trace"
+   traceresponse: base-cfg-session-generate="caller"  head-cfg-session-generate="proxy"
+-- sess_hdr
+   proxy_trace: base-cfg-session-generate="caller"  head-cfg-session-generate="new"
+   traceresponse: base-cfg-session-generate="caller"  head-cfg-session-generate="proxy"
+-- sess_tp_only
+   langfuse_trace: base-cfg-session-generate=["caller"]  head-cfg-session-generate=["proxy"]
+   proxy_trace: base-cfg-session-generate="caller"  head-cfg-session-generate="new"
+   spend.session_id: base-cfg-session-generate="caller-trace"  head-cfg-session-generate="proxy-trace"
+   traceresponse: base-cfg-session-generate="caller"  head-cfg-session-generate="proxy"
+== capture gaps (group, side that had it): mixpanel_user_id/base-only x1, mixpanel_user_id/head-only x2, spans/base-only x1, spans/head-only x2
+== burst value counts that differ (capture groups shown as counts among caught requests):
+== burst: 0 differing keys

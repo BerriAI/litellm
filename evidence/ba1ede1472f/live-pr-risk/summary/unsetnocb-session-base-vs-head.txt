@@ -1,0 +1,4 @@
+== base-unsetnocb-session vs head-unsetnocb-session: 5 cells, 5 identical, 0 differ only in span count/names, 0 differ
+== capture gaps (group, side that had it): 
+== burst value counts that differ (capture groups shown as counts among caught requests):
+== burst: 0 differing keys

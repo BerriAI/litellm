@@ -1,0 +1,21 @@
+== base-unset-retry vs head-unset-retry: 17 cells, 9 identical, 6 differ only in span count/names, 2 differ
+-- chat_stream_r1
+   body_kind: base-unset-retry="ok"  head-unset-retry=null
+   proxy_trace: base-unset-retry="caller"  head-unset-retry="none"
+   spend.end_user: base-unset-retry=null  head-unset-retry=<absent>
+   spend.session_id: base-unset-retry="caller-baggage-session"  head-unset-retry=<absent>
+   spend.tenant_tag: base-unset-retry=true  head-unset-retry=<absent>
+   status: base-unset-retry=200  head-unset-retry="EXC"
+   traceresponse: base-unset-retry="caller"  head-unset-retry="absent"
+-- chat_tp_only_r1
+   body_kind: base-unset-retry=null  head-unset-retry="ok"
+   proxy_trace: base-unset-retry="none"  head-unset-retry="caller"
+   spend.end_user: base-unset-retry=<absent>  head-unset-retry=null
+   spend.session_id: base-unset-retry=<absent>  head-unset-retry="caller-trace"
+   spend.tenant_tag: base-unset-retry=<absent>  head-unset-retry=false
+   status: base-unset-retry="EXC"  head-unset-retry=200
+   traceresponse: base-unset-retry="absent"  head-unset-retry="caller"
+span-count/name-only cells: chat_meta_session_r1, chat_tp_only_r2, relay_preserve_eqcfg_r0, relay_preserve_eqcfg_r1, relay_preserve_eqcfg_r2, relay_preserve_eqcfg_r3
+== capture gaps (group, side that had it): langfuse_trace/head-only x1, mixpanel_user_id/head-only x4, spans/base-only x1, spans/head-only x2
+== burst value counts that differ (capture groups shown as counts among caught requests):
+== burst: 0 differing keys

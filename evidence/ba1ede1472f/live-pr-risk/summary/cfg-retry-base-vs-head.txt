@@ -1,0 +1,151 @@
+== base-cfg-retry vs head-cfg-retry: 17 cells, 0 identical, 0 differ only in span count/names, 17 differ
+-- chat_meta_session_r0
+   langfuse_trace: base-cfg-retry=["caller"]  head-cfg-retry=["proxy"]
+   mixpanel_user_id: base-cfg-retry=["user-from-caller"]  head-cfg-retry=["absent"]
+   proxy_trace: base-cfg-retry="caller"  head-cfg-retry="new"
+   spans.attrs.litellm.metadata.user_api_key_alias: base-cfg-retry=["alias-from-caller", "own-key"]  head-cfg-retry=["own-key"]
+   spans.attrs.litellm.team.id: base-cfg-retry=["team-from-caller", "uuid-like"]  head-cfg-retry=["uuid-like"]
+   spans.server_parent: base-cfg-retry="caller-span"  head-cfg-retry="root"
+   spans_in_caller_trace: base-cfg-retry=null  head-cfg-retry=false
+   traceresponse: base-cfg-retry="caller"  head-cfg-retry="proxy"
+-- chat_meta_session_r1
+   langfuse_trace: base-cfg-retry=["caller"]  head-cfg-retry=["proxy"]
+   mixpanel_user_id: base-cfg-retry=["user-from-caller"]  head-cfg-retry=["absent"]
+   proxy_trace: base-cfg-retry="caller"  head-cfg-retry="new"
+   spans.attrs.litellm.metadata.user_api_key_alias: base-cfg-retry=["alias-from-caller", "own-key"]  head-cfg-retry=["own-key"]
+   spans.attrs.litellm.team.id: base-cfg-retry=["team-from-caller", "uuid-like"]  head-cfg-retry=["uuid-like"]
+   spans.server_parent: base-cfg-retry="caller-span"  head-cfg-retry="root"
+   spans_in_caller_trace: base-cfg-retry=null  head-cfg-retry=false
+   traceresponse: base-cfg-retry="caller"  head-cfg-retry="proxy"
+-- chat_meta_session_r2
+   langfuse_trace: base-cfg-retry=["caller"]  head-cfg-retry=["proxy"]
+   mixpanel_user_id: base-cfg-retry=["user-from-caller"]  head-cfg-retry=["absent"]
+   proxy_trace: base-cfg-retry="caller"  head-cfg-retry="new"
+   spans.attrs.litellm.metadata.user_api_key_alias: base-cfg-retry=["alias-from-caller", "own-key"]  head-cfg-retry=["own-key"]
+   spans.attrs.litellm.team.id: base-cfg-retry=["team-from-caller", "uuid-like"]  head-cfg-retry=["uuid-like"]
+   spans.server_parent: base-cfg-retry="caller-span"  head-cfg-retry="root"
+   spans_in_caller_trace: base-cfg-retry=null  head-cfg-retry=false
+   traceresponse: base-cfg-retry="caller"  head-cfg-retry="proxy"
+-- chat_meta_session_r3
+   langfuse_trace: base-cfg-retry=["caller"]  head-cfg-retry=["proxy"]
+   mixpanel_user_id: base-cfg-retry=["user-from-caller"]  head-cfg-retry=["absent"]
+   proxy_trace: base-cfg-retry="caller"  head-cfg-retry="new"
+   spans.attrs.litellm.metadata.user_api_key_alias: base-cfg-retry=["alias-from-caller", "own-key"]  head-cfg-retry=["own-key"]
+   spans.attrs.litellm.team.id: base-cfg-retry=["team-from-caller", "uuid-like"]  head-cfg-retry=["uuid-like"]
+   spans.server_parent: base-cfg-retry="caller-span"  head-cfg-retry="root"
+   spans_in_caller_trace: base-cfg-retry=null  head-cfg-retry=false
+   traceresponse: base-cfg-retry="caller"  head-cfg-retry="proxy"
+-- chat_stream_r0
+   langfuse_trace: base-cfg-retry=["caller"]  head-cfg-retry=["proxy"]
+   mixpanel_user_id: base-cfg-retry=["user-from-caller"]  head-cfg-retry=["absent"]
+   proxy_trace: base-cfg-retry="caller"  head-cfg-retry="new"
+   spans.attrs.gen_ai.conversation.id: base-cfg-retry=["caller-baggage-session"]  head-cfg-retry=<absent>
+   spans.attrs.litellm.metadata.user_api_key_alias: base-cfg-retry=["alias-from-caller", "own-key"]  head-cfg-retry=["own-key"]
+   spans.attrs.litellm.team.id: base-cfg-retry=["team-from-caller", "uuid-like"]  head-cfg-retry=["uuid-like"]
+   spans.server_parent: base-cfg-retry="caller-span"  head-cfg-retry="root"
+   spans_in_caller_trace: base-cfg-retry=null  head-cfg-retry=false
+   spend.session_id: base-cfg-retry="caller-baggage-session"  head-cfg-retry="proxy-trace"
+   traceresponse: base-cfg-retry="caller"  head-cfg-retry="proxy"
+-- chat_stream_r1
+   langfuse_trace: base-cfg-retry=["caller"]  head-cfg-retry=["proxy"]
+   mixpanel_user_id: base-cfg-retry=["user-from-caller"]  head-cfg-retry=["absent"]
+   proxy_trace: base-cfg-retry="caller"  head-cfg-retry="new"
+   spans.attrs.gen_ai.conversation.id: base-cfg-retry=["caller-baggage-session"]  head-cfg-retry=<absent>
+   spans.attrs.litellm.metadata.user_api_key_alias: base-cfg-retry=["alias-from-caller", "own-key"]  head-cfg-retry=["own-key"]
+   spans.attrs.litellm.team.id: base-cfg-retry=["team-from-caller", "uuid-like"]  head-cfg-retry=["uuid-like"]
+   spans.server_parent: base-cfg-retry="caller-span"  head-cfg-retry="root"
+   spans_in_caller_trace: base-cfg-retry=null  head-cfg-retry=false
+   spend.session_id: base-cfg-retry="caller-baggage-session"  head-cfg-retry="proxy-trace"
+   traceresponse: base-cfg-retry="caller"  head-cfg-retry="proxy"
+-- chat_stream_r2
+   langfuse_trace: base-cfg-retry=["caller"]  head-cfg-retry=["proxy"]
+   mixpanel_user_id: base-cfg-retry=["user-from-caller"]  head-cfg-retry=["absent"]
+   proxy_trace: base-cfg-retry="caller"  head-cfg-retry="new"
+   spans.attrs.gen_ai.conversation.id: base-cfg-retry=["caller-baggage-session"]  head-cfg-retry=<absent>
+   spans.attrs.litellm.metadata.user_api_key_alias: base-cfg-retry=["alias-from-caller", "own-key"]  head-cfg-retry=["own-key"]
+   spans.attrs.litellm.team.id: base-cfg-retry=["team-from-caller", "uuid-like"]  head-cfg-retry=["uuid-like"]
+   spans.server_parent: base-cfg-retry="caller-span"  head-cfg-retry="root"
+   spans_in_caller_trace: base-cfg-retry=null  head-cfg-retry=false
+   spend.session_id: base-cfg-retry="caller-baggage-session"  head-cfg-retry="proxy-trace"
+   traceresponse: base-cfg-retry="caller"  head-cfg-retry="proxy"
+-- chat_stream_r3
+   langfuse_trace: base-cfg-retry=["caller"]  head-cfg-retry=["proxy"]
+   mixpanel_user_id: base-cfg-retry=["user-from-caller"]  head-cfg-retry=["absent"]
+   proxy_trace: base-cfg-retry="caller"  head-cfg-retry="new"
+   spans.attrs.gen_ai.conversation.id: base-cfg-retry=["caller-baggage-session"]  head-cfg-retry=<absent>
+   spans.attrs.litellm.metadata.user_api_key_alias: base-cfg-retry=["alias-from-caller", "own-key"]  head-cfg-retry=["own-key"]
+   spans.attrs.litellm.team.id: base-cfg-retry=["team-from-caller", "uuid-like"]  head-cfg-retry=["uuid-like"]
+   spans.server_parent: base-cfg-retry="caller-span"  head-cfg-retry="root"
+   spans_in_caller_trace: base-cfg-retry=null  head-cfg-retry=false
+   spend.session_id: base-cfg-retry="caller-baggage-session"  head-cfg-retry="proxy-trace"
+   traceresponse: base-cfg-retry="caller"  head-cfg-retry="proxy"
+-- chat_tp_only_r0
+   langfuse_trace: base-cfg-retry=["caller"]  head-cfg-retry=["proxy"]
+   proxy_trace: base-cfg-retry="caller"  head-cfg-retry="new"
+   spans.server_parent: base-cfg-retry="caller-span"  head-cfg-retry="root"
+   spans_in_caller_trace: base-cfg-retry=null  head-cfg-retry=false
+   spend.session_id: base-cfg-retry="caller-trace"  head-cfg-retry="proxy-trace"
+   traceresponse: base-cfg-retry="caller"  head-cfg-retry="proxy"
+-- chat_tp_only_r1
+   langfuse_trace: base-cfg-retry=["caller"]  head-cfg-retry=["proxy"]
+   proxy_trace: base-cfg-retry="caller"  head-cfg-retry="new"
+   spans.server_parent: base-cfg-retry="caller-span"  head-cfg-retry="root"
+   spans_in_caller_trace: base-cfg-retry=null  head-cfg-retry=false
+   spend.session_id: base-cfg-retry="caller-trace"  head-cfg-retry="proxy-trace"
+   traceresponse: base-cfg-retry="caller"  head-cfg-retry="proxy"
+-- chat_tp_only_r2
+   langfuse_trace: base-cfg-retry=["caller"]  head-cfg-retry=["proxy"]
+   proxy_trace: base-cfg-retry="caller"  head-cfg-retry="new"
+   spans.server_parent: base-cfg-retry="caller-span"  head-cfg-retry="root"
+   spans_in_caller_trace: base-cfg-retry=null  head-cfg-retry=false
+   spend.session_id: base-cfg-retry="caller-trace"  head-cfg-retry="proxy-trace"
+   traceresponse: base-cfg-retry="caller"  head-cfg-retry="proxy"
+-- chat_tp_only_r3
+   langfuse_trace: base-cfg-retry=["caller"]  head-cfg-retry=["proxy"]
+   proxy_trace: base-cfg-retry="caller"  head-cfg-retry="new"
+   spans.server_parent: base-cfg-retry="caller-span"  head-cfg-retry="root"
+   spans_in_caller_trace: base-cfg-retry=null  head-cfg-retry=false
+   spend.session_id: base-cfg-retry="caller-trace"  head-cfg-retry="proxy-trace"
+   traceresponse: base-cfg-retry="caller"  head-cfg-retry="proxy"
+-- realtime_handshake
+   proxy_trace: base-cfg-retry="caller"  head-cfg-retry="new"
+   spans.attrs.gen_ai.conversation.id: base-cfg-retry=["caller-baggage-session"]  head-cfg-retry=<absent>
+   spans.attrs.litellm.metadata.user_api_key_alias: base-cfg-retry=["alias-from-caller", "own-key"]  head-cfg-retry=["own-key"]
+   spans.attrs.litellm.team.id: base-cfg-retry=["team-from-caller", "uuid-like"]  head-cfg-retry=["uuid-like"]
+   spans.server_parent: base-cfg-retry="caller-span"  head-cfg-retry="root"
+   spans_in_caller_trace: base-cfg-retry=null  head-cfg-retry=false
+-- relay_preserve_eqcfg_r0
+   mixpanel_user_id: base-cfg-retry=["user-from-caller"]  head-cfg-retry=["absent"]
+   spans.attrs.litellm.metadata.user_api_key_alias: base-cfg-retry=["alias-from-caller", "own-key"]  head-cfg-retry=["own-key"]
+   spans.attrs.litellm.team.id: base-cfg-retry=["team-from-caller", "uuid-like"]  head-cfg-retry=["uuid-like"]
+   spans.server_parent: base-cfg-retry="proxy-span"  head-cfg-retry="root"
+   wire.oai:rhdrtpts/v1/chat/completions.baggage: base-cfg-retry="caller"  head-cfg-retry="none"
+   wire.oai:rhdrtpts/v1/chat/completions.traceparent: base-cfg-retry="proxy:f01"  head-cfg-retry="configured:exact:f01"
+   wire.oai:rhdrtpts/v1/chat/completions.tracestate: base-cfg-retry="caller"  head-cfg-retry="configured"
+-- relay_preserve_eqcfg_r1
+   mixpanel_user_id: base-cfg-retry=["user-from-caller"]  head-cfg-retry=["absent"]
+   spans.attrs.litellm.metadata.user_api_key_alias: base-cfg-retry=["alias-from-caller", "own-key"]  head-cfg-retry=["own-key"]
+   spans.attrs.litellm.team.id: base-cfg-retry=["team-from-caller", "uuid-like"]  head-cfg-retry=["uuid-like"]
+   spans.server_parent: base-cfg-retry="proxy-span"  head-cfg-retry="root"
+   wire.oai:rhdrtpts/v1/chat/completions.baggage: base-cfg-retry="caller"  head-cfg-retry="none"
+   wire.oai:rhdrtpts/v1/chat/completions.traceparent: base-cfg-retry="proxy:f01"  head-cfg-retry="configured:exact:f01"
+   wire.oai:rhdrtpts/v1/chat/completions.tracestate: base-cfg-retry="caller"  head-cfg-retry="configured"
+-- relay_preserve_eqcfg_r2
+   mixpanel_user_id: base-cfg-retry=["user-from-caller"]  head-cfg-retry=["absent"]
+   spans.attrs.litellm.metadata.user_api_key_alias: base-cfg-retry=["alias-from-caller", "own-key"]  head-cfg-retry=["own-key"]
+   spans.attrs.litellm.team.id: base-cfg-retry=["team-from-caller", "uuid-like"]  head-cfg-retry=["uuid-like"]
+   spans.server_parent: base-cfg-retry="proxy-span"  head-cfg-retry="root"
+   wire.oai:rhdrtpts/v1/chat/completions.baggage: base-cfg-retry="caller"  head-cfg-retry="none"
+   wire.oai:rhdrtpts/v1/chat/completions.traceparent: base-cfg-retry="proxy:f01"  head-cfg-retry="configured:exact:f01"
+   wire.oai:rhdrtpts/v1/chat/completions.tracestate: base-cfg-retry="caller"  head-cfg-retry="configured"
+-- relay_preserve_eqcfg_r3
+   mixpanel_user_id: base-cfg-retry=["user-from-caller"]  head-cfg-retry=["absent"]
+   spans.attrs.litellm.metadata.user_api_key_alias: base-cfg-retry=["alias-from-caller", "own-key"]  head-cfg-retry=["own-key"]
+   spans.attrs.litellm.team.id: base-cfg-retry=["team-from-caller", "uuid-like"]  head-cfg-retry=["uuid-like"]
+   spans.server_parent: base-cfg-retry="proxy-span"  head-cfg-retry="root"
+   wire.oai:rhdrtpts/v1/chat/completions.baggage: base-cfg-retry="caller"  head-cfg-retry="none"
+   wire.oai:rhdrtpts/v1/chat/completions.traceparent: base-cfg-retry="proxy:f01"  head-cfg-retry="configured:exact:f01"
+   wire.oai:rhdrtpts/v1/chat/completions.tracestate: base-cfg-retry="caller"  head-cfg-retry="configured"
+== capture gaps (group, side that had it): 
+== burst value counts that differ (capture groups shown as counts among caught requests):
+== burst: 0 differing keys

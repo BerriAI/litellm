@@ -1,0 +1,99 @@
+== base-env-mcp vs head-env-mcp: 14 cells, 2 identical, 0 differ only in span count/names, 12 differ
+-- mcp_bad_params
+   proxy_trace: base-env-mcp="caller"  head-env-mcp="new"
+   spans.attrs.litellm.metadata.user_api_key_alias: base-env-mcp=["alias-from-caller", "own-key"]  head-env-mcp=["own-key"]
+   spans.attrs.litellm.team.id: base-env-mcp=["team-from-caller", "uuid-like"]  head-env-mcp=["uuid-like"]
+   spans.server_parent: base-env-mcp="caller-span"  head-env-mcp="root"
+   spans_in_caller_trace: base-env-mcp=null  head-env-mcp=false
+   traceresponse: base-env-mcp="caller"  head-env-mcp="proxy"
+   wire.mcp:lprplain/mcp#tools/call.traceparent: base-env-mcp="caller:f01"  head-env-mcp="proxy:f03"
+   wire.mcp:lprplain/mcp#tools/call.tracestate: base-env-mcp="caller"  head-env-mcp="none"
+-- mcp_scoped_route
+   proxy_trace: base-env-mcp="caller"  head-env-mcp="new"
+   spans.attrs.litellm.metadata.user_api_key_alias: base-env-mcp=["alias-from-caller", "own-key"]  head-env-mcp=["own-key"]
+   spans.attrs.litellm.team.id: base-env-mcp=["team-from-caller", "uuid-like"]  head-env-mcp=["uuid-like"]
+   spans.server_parent: base-env-mcp="caller-span"  head-env-mcp="root"
+   spans_in_caller_trace: base-env-mcp=null  head-env-mcp=false
+   spans_in_meta_trace: base-env-mcp=true  head-env-mcp=false
+   traceresponse: base-env-mcp="caller"  head-env-mcp="proxy"
+   wire.mcp:lprplain/mcp#tools/call.traceparent: base-env-mcp="caller:f01"  head-env-mcp="proxy:f03"
+   wire.mcp:lprplain/mcp#tools/call.tracestate: base-env-mcp="caller"  head-env-mcp="none"
+-- mcp_sse
+   events: base-env-mcp=[{"post": "initialize", "status": 404}]  head-env-mcp=[{"post": "initialize", "status": 202}, {"data": "result", "event": "message"}, {"post": "notifications/initialized", "status": 202}, {"post": "tools/call", "status": 202}, {"data": "result", "event": "message"}]
+   wire.mcp:lprplain/mcp#tools/call.baggage: base-env-mcp=<absent>  head-env-mcp="none"
+   wire.mcp:lprplain/mcp#tools/call.traceparent: base-env-mcp=<absent>  head-env-mcp="other:f03"
+   wire.mcp:lprplain/mcp#tools/call.tracestate: base-env-mcp=<absent>  head-env-mcp="none"
+-- mcp_stateful_call
+   proxy_trace: base-env-mcp="caller"  head-env-mcp="new"
+   spans.attrs.litellm.metadata.user_api_key_alias: base-env-mcp=["alias-from-caller", "own-key"]  head-env-mcp=["own-key"]
+   spans.attrs.litellm.team.id: base-env-mcp=["team-from-caller", "uuid-like"]  head-env-mcp=["uuid-like"]
+   spans.server_parent: base-env-mcp="caller-span"  head-env-mcp="root"
+   spans_in_caller_trace: base-env-mcp=null  head-env-mcp=false
+   spans_in_meta_trace: base-env-mcp=true  head-env-mcp=false
+   traceresponse: base-env-mcp="caller"  head-env-mcp="proxy"
+   wire.mcp:lprtpx/mcp#tools/call.traceparent: base-env-mcp="caller:f01"  head-env-mcp="caller:exact:f01"
+-- mcp_stateful_init
+   proxy_trace: base-env-mcp="caller"  head-env-mcp="new"
+   spans.attrs.litellm.metadata.user_api_key_alias: base-env-mcp=["alias-from-caller", "own-key"]  head-env-mcp=["own-key"]
+   spans.attrs.litellm.team.id: base-env-mcp=["team-from-caller", "uuid-like"]  head-env-mcp=["uuid-like"]
+   spans.server_parent: base-env-mcp="caller-span"  head-env-mcp="root"
+   spans_in_caller_trace: base-env-mcp=null  head-env-mcp=false
+   traceresponse: base-env-mcp="caller"  head-env-mcp="proxy"
+-- mcp_stateful_initialized
+   spans.attrs.litellm.metadata.user_api_key_alias: base-env-mcp=["alias-from-caller", "own-key"]  head-env-mcp=["own-key"]
+   spans.attrs.litellm.team.id: base-env-mcp=["team-from-caller", "uuid-like"]  head-env-mcp=["uuid-like"]
+   spans.server_parent: base-env-mcp="proxy-span"  head-env-mcp="root"
+-- mcp_stateless_lprbagx
+   proxy_trace: base-env-mcp="caller"  head-env-mcp="new"
+   spans.attrs.litellm.metadata.user_api_key_alias: base-env-mcp=["alias-from-caller", "own-key"]  head-env-mcp=["own-key"]
+   spans.attrs.litellm.team.id: base-env-mcp=["team-from-caller", "uuid-like"]  head-env-mcp=["uuid-like"]
+   spans.server_parent: base-env-mcp="caller-span"  head-env-mcp="root"
+   spans_in_caller_trace: base-env-mcp=null  head-env-mcp=false
+   spans_in_meta_trace: base-env-mcp=true  head-env-mcp=false
+   traceresponse: base-env-mcp="caller"  head-env-mcp="proxy"
+   wire.mcp:lprbagx/mcp#tools/call.traceparent: base-env-mcp="caller:f01"  head-env-mcp="proxy:f03"
+   wire.mcp:lprbagx/mcp#tools/call.tracestate: base-env-mcp="caller"  head-env-mcp="none"
+-- mcp_stateless_lprplain
+   proxy_trace: base-env-mcp="caller"  head-env-mcp="new"
+   spans.attrs.litellm.metadata.user_api_key_alias: base-env-mcp=["alias-from-caller", "own-key"]  head-env-mcp=["own-key"]
+   spans.attrs.litellm.team.id: base-env-mcp=["team-from-caller", "uuid-like"]  head-env-mcp=["uuid-like"]
+   spans.server_parent: base-env-mcp="caller-span"  head-env-mcp="root"
+   spans_in_caller_trace: base-env-mcp=null  head-env-mcp=false
+   spans_in_meta_trace: base-env-mcp=true  head-env-mcp=false
+   traceresponse: base-env-mcp="caller"  head-env-mcp="proxy"
+   wire.mcp:lprplain/mcp#tools/call.traceparent: base-env-mcp="caller:f01"  head-env-mcp="proxy:f03"
+   wire.mcp:lprplain/mcp#tools/call.tracestate: base-env-mcp="caller"  head-env-mcp="none"
+-- mcp_stateless_lprstat
+   proxy_trace: base-env-mcp="caller"  head-env-mcp="new"
+   spans.attrs.litellm.metadata.user_api_key_alias: base-env-mcp=["alias-from-caller", "own-key"]  head-env-mcp=["own-key"]
+   spans.attrs.litellm.team.id: base-env-mcp=["team-from-caller", "uuid-like"]  head-env-mcp=["uuid-like"]
+   spans.server_parent: base-env-mcp="caller-span"  head-env-mcp="root"
+   spans_in_caller_trace: base-env-mcp=null  head-env-mcp=false
+   spans_in_meta_trace: base-env-mcp=true  head-env-mcp=false
+   traceresponse: base-env-mcp="caller"  head-env-mcp="proxy"
+-- mcp_stateless_lprtpx
+   proxy_trace: base-env-mcp="caller"  head-env-mcp="new"
+   spans.attrs.litellm.metadata.user_api_key_alias: base-env-mcp=["alias-from-caller", "own-key"]  head-env-mcp=["own-key"]
+   spans.attrs.litellm.team.id: base-env-mcp=["team-from-caller", "uuid-like"]  head-env-mcp=["uuid-like"]
+   spans.server_parent: base-env-mcp="caller-span"  head-env-mcp="root"
+   spans_in_caller_trace: base-env-mcp=null  head-env-mcp=false
+   spans_in_meta_trace: base-env-mcp=true  head-env-mcp=false
+   traceresponse: base-env-mcp="caller"  head-env-mcp="proxy"
+   wire.mcp:lprtpx/mcp#tools/call.traceparent: base-env-mcp="caller:f01"  head-env-mcp="caller:exact:f01"
+-- mcp_tools_list
+   proxy_trace: base-env-mcp="caller"  head-env-mcp="new"
+   spans.attrs.litellm.metadata.user_api_key_alias: base-env-mcp=["alias-from-caller", "own-key"]  head-env-mcp=["own-key"]
+   spans.attrs.litellm.team.id: base-env-mcp=["team-from-caller", "uuid-like"]  head-env-mcp=["uuid-like"]
+   spans.server_parent: base-env-mcp="caller-span"  head-env-mcp="root"
+   spans_in_caller_trace: base-env-mcp=null  head-env-mcp=false
+   traceresponse: base-env-mcp="caller"  head-env-mcp="proxy"
+-- mcp_unknown_method
+   proxy_trace: base-env-mcp="caller"  head-env-mcp="new"
+   spans.attrs.litellm.metadata.user_api_key_alias: base-env-mcp=["alias-from-caller", "own-key"]  head-env-mcp=["own-key"]
+   spans.attrs.litellm.team.id: base-env-mcp=["team-from-caller", "uuid-like"]  head-env-mcp=["uuid-like"]
+   spans.server_parent: base-env-mcp="caller-span"  head-env-mcp="root"
+   spans_in_caller_trace: base-env-mcp=null  head-env-mcp=false
+   traceresponse: base-env-mcp="caller"  head-env-mcp="proxy"
+== capture gaps (group, side that had it): 
+== burst value counts that differ (capture groups shown as counts among caught requests):
+== burst: 0 differing keys

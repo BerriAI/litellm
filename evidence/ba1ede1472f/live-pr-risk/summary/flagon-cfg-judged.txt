@@ -1,0 +1,29 @@
+== cfg-flag-on declared differences by rule:
+     66  D1 new root trace
+     65  D1 new root trace (traceresponse)
+     62  D1 no spans in caller trace
+     64  D1 server span is a root
+      6  D10 MCP SDK span leaves _meta trace
+      2  D12 MCP extra_headers traceparent sends the caller's header unchanged
+      2  D13 route-configured traceparent/tracestate sent as configured when equal to the caller's
+      8  D3 baggage session.id no longer on spans
+    144  D3 caller baggage/trace no longer on spans
+      1  D4 baggage session.id ignored, session falls back to the metadata-named trace id
+      8  D4 baggage session.id ignored, spend session follows proxy trace
+     27  D4 spend session follows proxy trace
+     41  D5 Mixpanel user.id not from baggage
+      2  D6 langfuse trace follows proxy trace
+     30  D6 langfuse trace follows proxy trace / named
+     19  D7 copied caller tracestate dropped
+      2  D7 plugin sends proxy trace in place of any caller traceparent
+     16  D7 relay sends proxy trace in place of copied caller traceparent
+     15  D8 copied caller baggage dropped
+      2  D9 A2A X-LiteLLM-Trace-Id follows proxy trace
+== undeclared differences: 2
+== capture gaps (group, side that had it): mixpanel_user_id/head-only x3, spans/head-only x4
+   builtin_anthropic | wire.ant:builtin-anthropic/v1/messages.traceparent: base="caller:f01" head="other:f03"
+   mcp_sse | wire.mcp:lprplain/mcp#tools/call.traceparent: base="meta:f01" head="other:f03"
+== burst chat base: proxy_trace={'"caller"': 24}; status={'200': 24}; traceresponse={'"caller"': 24}; wire.oai:model/v1/chat/completions.baggage={'"none"': 24}; wire.oai:model/v1/chat/completions.traceparent={'"none"': 24}; wire.oai:model/v1/chat/completions.tracestate={'"none"': 24}
+== burst chat head: proxy_trace={'"new"': 24}; status={'200': 24}; traceresponse={'"proxy"': 24}; wire.oai:model/v1/chat/completions.baggage={'"none"': 24}; wire.oai:model/v1/chat/completions.traceparent={'"none"': 24}; wire.oai:model/v1/chat/completions.tracestate={'"none"': 24}
+== burst relay base: proxy_trace={'"caller"': 16}; status={'200': 14, '503': 2}; traceresponse={'"caller"': 16}; wire.oai:rforward/v1/chat/completions.baggage={'"caller"': 14}; wire.oai:rforward/v1/chat/completions.traceparent={'"caller:f01"': 14}; wire.oai:rforward/v1/chat/completions.tracestate={'"caller"': 14}
+== burst relay head: proxy_trace={'"new"': 16}; status={'200': 16}; traceresponse={'"proxy"': 16}; wire.oai:rforward/v1/chat/completions.baggage={'"none"': 16}; wire.oai:rforward/v1/chat/completions.traceparent={'"proxy:f03"': 16}; wire.oai:rforward/v1/chat/completions.tracestate={'"none"': 16}

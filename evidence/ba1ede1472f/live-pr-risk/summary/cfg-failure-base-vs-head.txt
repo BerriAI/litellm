@@ -1,0 +1,141 @@
+== base-cfg-failure vs head-cfg-failure: 13 cells, 0 identical, 0 differ only in span count/names, 13 differ
+-- f_dead_upstream
+   langfuse_trace: base-cfg-failure=["caller"]  head-cfg-failure=["proxy"]
+   mixpanel_user_id: base-cfg-failure=["user-from-caller"]  head-cfg-failure=["absent"]
+   proxy_trace: base-cfg-failure="caller"  head-cfg-failure="new"
+   spans.attrs.gen_ai.conversation.id: base-cfg-failure=["caller-baggage-session"]  head-cfg-failure=<absent>
+   spans.attrs.litellm.metadata.user_api_key_alias: base-cfg-failure=["alias-from-caller", "own-key"]  head-cfg-failure=["own-key"]
+   spans.attrs.litellm.team.id: base-cfg-failure=["team-from-caller", "uuid-like"]  head-cfg-failure=["uuid-like"]
+   spans.server_parent: base-cfg-failure="caller-span"  head-cfg-failure="root"
+   spans_in_caller_trace: base-cfg-failure=null  head-cfg-failure=false
+   spend.session_id: base-cfg-failure="caller-baggage-session"  head-cfg-failure="proxy-trace"
+   traceresponse: base-cfg-failure="caller"  head-cfg-failure="proxy"
+-- f_jaeger_back_chat
+   langfuse_trace: base-cfg-failure=["caller"]  head-cfg-failure=["proxy"]
+   mixpanel_user_id: base-cfg-failure=["user-from-caller"]  head-cfg-failure=["absent"]
+   proxy_trace: base-cfg-failure="caller"  head-cfg-failure="new"
+   spans.attrs.gen_ai.conversation.id: base-cfg-failure=["caller-baggage-session"]  head-cfg-failure=<absent>
+   spans.attrs.litellm.metadata.user_api_key_alias: base-cfg-failure=["alias-from-caller", "own-key"]  head-cfg-failure=["own-key"]
+   spans.attrs.litellm.team.id: base-cfg-failure=["team-from-caller", "uuid-like"]  head-cfg-failure=["uuid-like"]
+   spans.server_parent: base-cfg-failure="caller-span"  head-cfg-failure="root"
+   spans_in_caller_trace: base-cfg-failure=null  head-cfg-failure=false
+   spend.session_id: base-cfg-failure="caller-baggage-session"  head-cfg-failure="proxy-trace"
+   traceresponse: base-cfg-failure="caller"  head-cfg-failure="proxy"
+-- f_jaeger_down_chat0
+   langfuse_trace: base-cfg-failure=["caller"]  head-cfg-failure=["proxy"]
+   mixpanel_user_id: base-cfg-failure=["user-from-caller"]  head-cfg-failure=["absent"]
+   proxy_trace: base-cfg-failure="caller"  head-cfg-failure="new"
+   spans.attrs.gen_ai.conversation.id: base-cfg-failure=["caller-baggage-session"]  head-cfg-failure=<absent>
+   spans.attrs.litellm.metadata.user_api_key_alias: base-cfg-failure=["alias-from-caller", "own-key"]  head-cfg-failure=["own-key"]
+   spans.attrs.litellm.team.id: base-cfg-failure=["team-from-caller", "uuid-like"]  head-cfg-failure=["uuid-like"]
+   spans.server_parent: base-cfg-failure="caller-span"  head-cfg-failure="root"
+   spans_in_caller_trace: base-cfg-failure=null  head-cfg-failure=false
+   spend.session_id: base-cfg-failure="caller-baggage-session"  head-cfg-failure="proxy-trace"
+   traceresponse: base-cfg-failure="caller"  head-cfg-failure="proxy"
+-- f_jaeger_down_chat1
+   langfuse_trace: base-cfg-failure=["caller"]  head-cfg-failure=["proxy"]
+   mixpanel_user_id: base-cfg-failure=["user-from-caller"]  head-cfg-failure=["absent"]
+   proxy_trace: base-cfg-failure="caller"  head-cfg-failure="new"
+   spans.attrs.gen_ai.conversation.id: base-cfg-failure=["caller-baggage-session"]  head-cfg-failure=<absent>
+   spans.attrs.litellm.metadata.user_api_key_alias: base-cfg-failure=["alias-from-caller", "own-key"]  head-cfg-failure=["own-key"]
+   spans.attrs.litellm.team.id: base-cfg-failure=["team-from-caller", "uuid-like"]  head-cfg-failure=["uuid-like"]
+   spans.server_parent: base-cfg-failure="caller-span"  head-cfg-failure="root"
+   spans_in_caller_trace: base-cfg-failure=null  head-cfg-failure=false
+   spend.session_id: base-cfg-failure="caller-baggage-session"  head-cfg-failure="proxy-trace"
+   traceresponse: base-cfg-failure="caller"  head-cfg-failure="proxy"
+-- f_jaeger_down_chat2
+   langfuse_trace: base-cfg-failure=["caller"]  head-cfg-failure=["proxy"]
+   mixpanel_user_id: base-cfg-failure=["user-from-caller"]  head-cfg-failure=["absent"]
+   proxy_trace: base-cfg-failure="caller"  head-cfg-failure="new"
+   spans.attrs.gen_ai.conversation.id: base-cfg-failure=["caller-baggage-session"]  head-cfg-failure=<absent>
+   spans.attrs.litellm.metadata.user_api_key_alias: base-cfg-failure=["alias-from-caller", "own-key"]  head-cfg-failure=["own-key"]
+   spans.attrs.litellm.team.id: base-cfg-failure=["team-from-caller", "uuid-like"]  head-cfg-failure=["uuid-like"]
+   spans.server_parent: base-cfg-failure="caller-span"  head-cfg-failure="root"
+   spans_in_caller_trace: base-cfg-failure=null  head-cfg-failure=false
+   spend.session_id: base-cfg-failure="caller-baggage-session"  head-cfg-failure="proxy-trace"
+   traceresponse: base-cfg-failure="caller"  head-cfg-failure="proxy"
+-- f_jaeger_down_preserve
+   mixpanel_user_id: base-cfg-failure=["user-from-caller"]  head-cfg-failure=["absent"]
+   proxy_trace: base-cfg-failure="caller"  head-cfg-failure="new"
+   spans.attrs.litellm.metadata.user_api_key_alias: base-cfg-failure=["alias-from-caller", "own-key"]  head-cfg-failure=["own-key"]
+   spans.attrs.litellm.team.id: base-cfg-failure=["team-from-caller", "uuid-like"]  head-cfg-failure=["uuid-like"]
+   spans.server_parent: base-cfg-failure="caller-span"  head-cfg-failure="root"
+   spans_in_caller_trace: base-cfg-failure=null  head-cfg-failure=false
+   traceresponse: base-cfg-failure="caller"  head-cfg-failure="proxy"
+   wire.oai:rpreserve/v1/chat/completions.baggage: base-cfg-failure="caller"  head-cfg-failure="none"
+-- f_jaeger_down_relay
+   mixpanel_user_id: base-cfg-failure=["user-from-caller"]  head-cfg-failure=["absent"]
+   proxy_trace: base-cfg-failure="caller"  head-cfg-failure="new"
+   spans.attrs.litellm.metadata.user_api_key_alias: base-cfg-failure=["alias-from-caller", "own-key"]  head-cfg-failure=["own-key"]
+   spans.attrs.litellm.team.id: base-cfg-failure=["team-from-caller", "uuid-like"]  head-cfg-failure=["uuid-like"]
+   spans.server_parent: base-cfg-failure="caller-span"  head-cfg-failure="root"
+   spans_in_caller_trace: base-cfg-failure=null  head-cfg-failure=false
+   traceresponse: base-cfg-failure="caller"  head-cfg-failure="proxy"
+   wire.oai:rforward/v1/chat/completions.baggage: base-cfg-failure="caller"  head-cfg-failure="none"
+   wire.oai:rforward/v1/chat/completions.traceparent: base-cfg-failure="caller:f01"  head-cfg-failure="proxy:f03"
+   wire.oai:rforward/v1/chat/completions.tracestate: base-cfg-failure="caller"  head-cfg-failure="none"
+-- f_pg_back_chat
+   langfuse_trace: base-cfg-failure=["caller"]  head-cfg-failure=["proxy"]
+   mixpanel_user_id: base-cfg-failure=["user-from-caller"]  head-cfg-failure=["absent"]
+   proxy_trace: base-cfg-failure="caller"  head-cfg-failure="new"
+   spans.attrs.gen_ai.conversation.id: base-cfg-failure=["caller-baggage-session"]  head-cfg-failure=<absent>
+   spans.attrs.litellm.metadata.user_api_key_alias: base-cfg-failure=["alias-from-caller", "own-key"]  head-cfg-failure=["own-key"]
+   spans.attrs.litellm.team.id: base-cfg-failure=["team-from-caller", "uuid-like"]  head-cfg-failure=["uuid-like"]
+   spans.server_parent: base-cfg-failure="caller-span"  head-cfg-failure="root"
+   spans_in_caller_trace: base-cfg-failure=null  head-cfg-failure=false
+   spend.session_id: base-cfg-failure="caller-baggage-session"  head-cfg-failure="proxy-trace"
+   traceresponse: base-cfg-failure="caller"  head-cfg-failure="proxy"
+-- f_pg_down_chat
+   langfuse_trace: base-cfg-failure=["caller"]  head-cfg-failure=["proxy"]
+   mixpanel_user_id: base-cfg-failure=["user-from-caller"]  head-cfg-failure=["absent"]
+   proxy_trace: base-cfg-failure="caller"  head-cfg-failure="new"
+   spans.attrs.gen_ai.conversation.id: base-cfg-failure=["caller-baggage-session"]  head-cfg-failure=<absent>
+   spans.attrs.litellm.metadata.user_api_key_alias: base-cfg-failure=["alias-from-caller", "own-key"]  head-cfg-failure=["own-key"]
+   spans.attrs.litellm.team.id: base-cfg-failure=["team-from-caller", "uuid-like"]  head-cfg-failure=["uuid-like"]
+   spans.server_parent: base-cfg-failure="caller-span"  head-cfg-failure="root"
+   spans_in_caller_trace: base-cfg-failure=null  head-cfg-failure=false
+   spend.session_id: base-cfg-failure="caller-baggage-session"  head-cfg-failure="proxy-trace"
+   traceresponse: base-cfg-failure="caller"  head-cfg-failure="proxy"
+-- f_pg_down_relay
+   mixpanel_user_id: base-cfg-failure=["user-from-caller"]  head-cfg-failure=["absent"]
+   proxy_trace: base-cfg-failure="caller"  head-cfg-failure="new"
+   spans.attrs.litellm.metadata.user_api_key_alias: base-cfg-failure=["alias-from-caller", "own-key"]  head-cfg-failure=["own-key"]
+   spans.attrs.litellm.team.id: base-cfg-failure=["team-from-caller", "uuid-like"]  head-cfg-failure=["uuid-like"]
+   spans.server_parent: base-cfg-failure="caller-span"  head-cfg-failure="root"
+   spans_in_caller_trace: base-cfg-failure=null  head-cfg-failure=false
+   traceresponse: base-cfg-failure="caller"  head-cfg-failure="proxy"
+   wire.oai:rforward/v1/chat/completions.baggage: base-cfg-failure="caller"  head-cfg-failure="none"
+   wire.oai:rforward/v1/chat/completions.traceparent: base-cfg-failure="caller:f01"  head-cfg-failure="proxy:f03"
+   wire.oai:rforward/v1/chat/completions.tracestate: base-cfg-failure="caller"  head-cfg-failure="none"
+-- f_post_chat
+   langfuse_trace: base-cfg-failure=["caller"]  head-cfg-failure=["proxy"]
+   mixpanel_user_id: base-cfg-failure=["user-from-caller"]  head-cfg-failure=["absent"]
+   proxy_trace: base-cfg-failure="caller"  head-cfg-failure="new"
+   spans.attrs.gen_ai.conversation.id: base-cfg-failure=["caller-baggage-session"]  head-cfg-failure=<absent>
+   spans.attrs.litellm.metadata.user_api_key_alias: base-cfg-failure=["alias-from-caller", "own-key"]  head-cfg-failure=["own-key"]
+   spans.attrs.litellm.team.id: base-cfg-failure=["team-from-caller", "uuid-like"]  head-cfg-failure=["uuid-like"]
+   spans.server_parent: base-cfg-failure="caller-span"  head-cfg-failure="root"
+   spans_in_caller_trace: base-cfg-failure=null  head-cfg-failure=false
+   spend.session_id: base-cfg-failure="caller-baggage-session"  head-cfg-failure="proxy-trace"
+   traceresponse: base-cfg-failure="caller"  head-cfg-failure="proxy"
+-- f_pre_chat
+   langfuse_trace: base-cfg-failure=["caller"]  head-cfg-failure=["proxy"]
+   mixpanel_user_id: base-cfg-failure=["user-from-caller"]  head-cfg-failure=["absent"]
+   proxy_trace: base-cfg-failure="caller"  head-cfg-failure="new"
+   spans.attrs.gen_ai.conversation.id: base-cfg-failure=["caller-baggage-session"]  head-cfg-failure=<absent>
+   spans.attrs.litellm.metadata.user_api_key_alias: base-cfg-failure=["alias-from-caller", "own-key"]  head-cfg-failure=["own-key"]
+   spans.attrs.litellm.team.id: base-cfg-failure=["team-from-caller", "uuid-like"]  head-cfg-failure=["uuid-like"]
+   spans.server_parent: base-cfg-failure="caller-span"  head-cfg-failure="root"
+   spans_in_caller_trace: base-cfg-failure=null  head-cfg-failure=false
+   spend.session_id: base-cfg-failure="caller-baggage-session"  head-cfg-failure="proxy-trace"
+   traceresponse: base-cfg-failure="caller"  head-cfg-failure="proxy"
+-- f_slow_relay
+   proxy_trace: base-cfg-failure="caller"  head-cfg-failure="new"
+   spans.attrs.litellm.metadata.user_api_key_alias: base-cfg-failure=["alias-from-caller", "own-key"]  head-cfg-failure=["own-key"]
+   spans.attrs.litellm.team.id: base-cfg-failure=["team-from-caller", "uuid-like"]  head-cfg-failure=["uuid-like"]
+   spans.server_parent: base-cfg-failure="caller-span"  head-cfg-failure="root"
+   spans_in_caller_trace: base-cfg-failure=null  head-cfg-failure=false
+   traceresponse: base-cfg-failure="caller"  head-cfg-failure="proxy"
+== capture gaps (group, side that had it): 
+== burst value counts that differ (capture groups shown as counts among caught requests):
+== burst: 0 differing keys

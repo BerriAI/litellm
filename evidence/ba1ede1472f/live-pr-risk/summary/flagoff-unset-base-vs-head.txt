@@ -1,0 +1,10 @@
+== base-unset vs head-unset: 82 cells, 74 identical, 7 differ only in span count/names, 1 differ
+-- mcp_sse
+   events: base-unset=[{"post": "initialize", "status": 202}, {"data": "result", "event": "message"}, {"post": "notifications/initialized", "status": 202}, {"post": "tools/call", "status": 202}, {"data": "result", "event": "message"}]  head-unset=[{"post": "initialize", "status": 404}]
+   wire.mcp:lprplain/mcp#tools/call.baggage: base-unset="none"  head-unset=<absent>
+   wire.mcp:lprplain/mcp#tools/call.traceparent: base-unset="meta:f01"  head-unset=<absent>
+   wire.mcp:lprplain/mcp#tools/call.tracestate: base-unset="none"  head-unset=<absent>
+span-count/name-only cells: chat_rep1, chat_rep4, chat_rep7, chat_tp_ff, mcp_stateless_lprstat, realtime_handshake, relay_forward
+== capture gaps (group, side that had it): mixpanel_user_id/base-only x10, mixpanel_user_id/head-only x9, spans/base-only x9, spans/head-only x15
+== burst value counts that differ (capture groups shown as counts among caught requests):
+== burst: 0 differing keys

@@ -1,0 +1,95 @@
+== cfg-failure side=a lines=325 tracebacks=5 worker_exit_reaps=0 detach_errors=0 loaded=st87-base-5cf6def3/litellm/__init__.py mcp=mcp 2.3.0
+      1 prisma.engine.errors.EngineRequestError: 504: {"is_panic":false,"message":"Transaction API error: Unable to start a transaction in the given
+      1 litellm.exceptions.InternalServerError: litellm.InternalServerError: InternalServerError: OpenAIException - Connection error.
+      1 aiohttp.client_exceptions.SocketTimeoutError: Timeout on reading data from socket
+      1 ConnectionRefusedError: [Errno 111] Connect call failed ('127.0.0.1', 24299)
+== cfg-failure side=b lines=275 tracebacks=4 worker_exit_reaps=0 detach_errors=0 loaded=st87-471710ae/litellm/__init__.py mcp=mcp 2.3.0
+      1 litellm.exceptions.InternalServerError: litellm.InternalServerError: InternalServerError: OpenAIException - Connection error.
+      1 aiohttp.client_exceptions.SocketTimeoutError: Timeout on reading data from socket
+      1 ConnectionRefusedError: [Errno 111] Connect call failed ('127.0.0.1', 24299)
+== cfg-main side=a lines=480 tracebacks=8 worker_exit_reaps=0 detach_errors=0 loaded=st87-base-5cf6def3/litellm/__init__.py mcp=mcp 2.3.0
+      4 AttributeError: 'LiteLLMSendMessageResponse' object has no attribute 'get'
+      2 prisma.errors.DataError: Error in connector: Error querying the database: FATAL: sorry, too many clients already
+      1 litellm.exceptions.InternalServerError: litellm.InternalServerError: InternalServerError: OpenAIException - Connection error.
+      1 ConnectionRefusedError: [Errno 111] Connect call failed ('127.0.0.1', 24299)
+== cfg-main side=b lines=418 tracebacks=5 worker_exit_reaps=0 detach_errors=0 loaded=st87-471710ae/litellm/__init__.py mcp=mcp 2.3.0
+      2 AttributeError: 'LiteLLMSendMessageResponse' object has no attribute 'get'
+      1 prisma.errors.DataError: Error in connector: Error querying the database: FATAL: sorry, too many clients already
+      1 litellm.exceptions.InternalServerError: litellm.InternalServerError: InternalServerError: OpenAIException - Connection error.
+      1 ConnectionRefusedError: [Errno 111] Connect call failed ('127.0.0.1', 24299)
+== cfg-retry side=a lines=163 tracebacks=0 worker_exit_reaps=0 detach_errors=0 loaded=st87-base-5cf6def3/litellm/__init__.py mcp=mcp 2.3.0
+== cfg-retry side=b lines=162 tracebacks=0 worker_exit_reaps=0 detach_errors=0 loaded=st87-471710ae/litellm/__init__.py mcp=mcp 2.3.0
+== cfg-session-generate side=a lines=163 tracebacks=0 worker_exit_reaps=0 detach_errors=0 loaded=st87-base-5cf6def3/litellm/__init__.py mcp=mcp 2.3.0
+== cfg-session-generate side=b lines=164 tracebacks=0 worker_exit_reaps=0 detach_errors=0 loaded=st87-471710ae/litellm/__init__.py mcp=mcp 2.3.0
+== cfg-session-reject side=a lines=282 tracebacks=0 worker_exit_reaps=0 detach_errors=0 loaded=st87-base-5cf6def3/litellm/__init__.py mcp=mcp 2.3.0
+== cfg-session-reject side=b lines=327 tracebacks=0 worker_exit_reaps=0 detach_errors=0 loaded=st87-471710ae/litellm/__init__.py mcp=mcp 2.3.0
+== cfg-sse side=a lines=359 tracebacks=0 worker_exit_reaps=0 detach_errors=0 loaded=st87-base-5cf6def3/litellm/__init__.py mcp=mcp 2.3.0
+== cfg-sse side=b lines=338 tracebacks=0 worker_exit_reaps=0 detach_errors=0 loaded=st87-471710ae/litellm/__init__.py mcp=mcp 2.3.0
+== env-main side=a lines=976 tracebacks=5 worker_exit_reaps=1 detach_errors=0 loaded=st87-base-5cf6def3/litellm/__init__.py mcp=mcp 2.3.0
+      2 AttributeError: 'LiteLLMSendMessageResponse' object has no attribute 'get'
+      1 litellm.exceptions.InternalServerError: litellm.InternalServerError: InternalServerError: OpenAIException - Connection error.
+      1 asyncio.exceptions.CancelledError: Task cancelled, timeout graceful shutdown exceeded
+      1 ConnectionRefusedError: [Errno 111] Connect call failed ('127.0.0.1', 24299)
+== env-main side=b lines=965 tracebacks=4 worker_exit_reaps=2 detach_errors=0 loaded=st87-471710ae/litellm/__init__.py mcp=mcp 2.3.0
+      2 AttributeError: 'LiteLLMSendMessageResponse' object has no attribute 'get'
+      1 litellm.exceptions.InternalServerError: litellm.InternalServerError: InternalServerError: OpenAIException - Connection error.
+      1 ConnectionRefusedError: [Errno 111] Connect call failed ('127.0.0.1', 24299)
+== env-mcp side=a lines=183 tracebacks=0 worker_exit_reaps=0 detach_errors=0 loaded=st87-base-5cf6def3/litellm/__init__.py mcp=mcp 2.4.0
+== env-mcp side=b lines=207 tracebacks=0 worker_exit_reaps=0 detach_errors=0 loaded=st87-471710ae/litellm/__init__.py mcp=mcp 2.4.0
+== env-retry side=a lines=882 tracebacks=0 worker_exit_reaps=2 detach_errors=0 loaded=st87-base-5cf6def3/litellm/__init__.py mcp=mcp 2.3.0
+== env-retry side=b lines=880 tracebacks=0 worker_exit_reaps=4 detach_errors=0 loaded=st87-471710ae/litellm/__init__.py mcp=mcp 2.3.0
+== envnocb-session side=a lines=83 tracebacks=0 worker_exit_reaps=0 detach_errors=0 loaded=st87-base-5cf6def3/litellm/__init__.py mcp=mcp 2.3.0
+== envnocb-session side=b lines=83 tracebacks=0 worker_exit_reaps=0 detach_errors=0 loaded=st87-471710ae/litellm/__init__.py mcp=mcp 2.3.0
+== envnootel-session side=a lines=124 tracebacks=0 worker_exit_reaps=0 detach_errors=0 loaded=st87-base-5cf6def3/litellm/__init__.py mcp=mcp 2.3.0
+== envnootel-session side=b lines=124 tracebacks=0 worker_exit_reaps=0 detach_errors=0 loaded=st87-471710ae/litellm/__init__.py mcp=mcp 2.3.0
+== false-main side=a lines=1391 tracebacks=4 worker_exit_reaps=7 detach_errors=0 loaded=st87-base-5cf6def3/litellm/__init__.py mcp=mcp 2.3.0
+      2 AttributeError: 'LiteLLMSendMessageResponse' object has no attribute 'get'
+      1 litellm.exceptions.InternalServerError: litellm.InternalServerError: InternalServerError: OpenAIException - Connection error.
+      1 ConnectionRefusedError: [Errno 111] Connect call failed ('127.0.0.1', 24299)
+== false-main side=b lines=1048 tracebacks=4 worker_exit_reaps=5 detach_errors=0 loaded=st87-471710ae/litellm/__init__.py mcp=mcp 2.3.0
+      2 AttributeError: 'LiteLLMSendMessageResponse' object has no attribute 'get'
+      1 litellm.exceptions.InternalServerError: litellm.InternalServerError: InternalServerError: OpenAIException - Connection error.
+      1 ConnectionRefusedError: [Errno 111] Connect call failed ('127.0.0.1', 24299)
+== false-mcp side=a lines=280 tracebacks=0 worker_exit_reaps=0 detach_errors=0 loaded=st87-base-5cf6def3/litellm/__init__.py mcp=mcp 2.3.0
+== false-mcp side=b lines=218 tracebacks=0 worker_exit_reaps=0 detach_errors=0 loaded=st87-471710ae/litellm/__init__.py mcp=mcp 2.3.0
+== unset-failure side=a lines=276 tracebacks=4 worker_exit_reaps=0 detach_errors=0 loaded=st87-base-5cf6def3/litellm/__init__.py mcp=mcp 2.3.0
+      1 litellm.exceptions.InternalServerError: litellm.InternalServerError: InternalServerError: OpenAIException - Connection error.
+      1 aiohttp.client_exceptions.SocketTimeoutError: Timeout on reading data from socket
+      1 ConnectionRefusedError: [Errno 111] Connect call failed ('127.0.0.1', 24299)
+== unset-failure side=b lines=276 tracebacks=4 worker_exit_reaps=0 detach_errors=0 loaded=st87-471710ae/litellm/__init__.py mcp=mcp 2.3.0
+      1 litellm.exceptions.InternalServerError: litellm.InternalServerError: InternalServerError: OpenAIException - Connection error.
+      1 aiohttp.client_exceptions.SocketTimeoutError: Timeout on reading data from socket
+      1 ConnectionRefusedError: [Errno 111] Connect call failed ('127.0.0.1', 24299)
+== unset-main side=a lines=1654 tracebacks=4 worker_exit_reaps=0 detach_errors=0 loaded=st87-base-5cf6def3/litellm/__init__.py mcp=mcp 2.3.0
+      2 AttributeError: 'LiteLLMSendMessageResponse' object has no attribute 'get'
+      1 litellm.exceptions.InternalServerError: litellm.InternalServerError: InternalServerError: OpenAIException - Connection error.
+      1 ConnectionRefusedError: [Errno 111] Connect call failed ('127.0.0.1', 24299)
+== unset-main side=b lines=1580 tracebacks=4 worker_exit_reaps=0 detach_errors=0 loaded=st87-471710ae/litellm/__init__.py mcp=mcp 2.3.0
+      2 AttributeError: 'LiteLLMSendMessageResponse' object has no attribute 'get'
+      1 litellm.exceptions.InternalServerError: litellm.InternalServerError: InternalServerError: OpenAIException - Connection error.
+      1 ConnectionRefusedError: [Errno 111] Connect call failed ('127.0.0.1', 24299)
+== unset-mcp side=a lines=206 tracebacks=0 worker_exit_reaps=0 detach_errors=0 loaded=st87-base-5cf6def3/litellm/__init__.py mcp=mcp 2.4.0
+== unset-mcp side=b lines=184 tracebacks=0 worker_exit_reaps=0 detach_errors=0 loaded=st87-471710ae/litellm/__init__.py mcp=mcp 2.4.0
+== unset-retry side=a lines=365 tracebacks=0 worker_exit_reaps=1 detach_errors=0 loaded=st87-base-5cf6def3/litellm/__init__.py mcp=mcp 2.3.0
+== unset-retry side=b lines=249 tracebacks=0 worker_exit_reaps=0 detach_errors=0 loaded=st87-471710ae/litellm/__init__.py mcp=mcp 2.3.0
+== unset-session-generate side=a lines=84 tracebacks=0 worker_exit_reaps=0 detach_errors=0 loaded=st87-base-5cf6def3/litellm/__init__.py mcp=mcp 2.3.0
+== unset-session-generate side=b lines=83 tracebacks=0 worker_exit_reaps=0 detach_errors=0 loaded=st87-471710ae/litellm/__init__.py mcp=mcp 2.3.0
+== unset-session-reject side=a lines=165 tracebacks=0 worker_exit_reaps=0 detach_errors=0 loaded=st87-base-5cf6def3/litellm/__init__.py mcp=mcp 2.3.0
+== unset-session-reject side=b lines=166 tracebacks=0 worker_exit_reaps=0 detach_errors=0 loaded=st87-471710ae/litellm/__init__.py mcp=mcp 2.3.0
+== unset-sse-w4 side=a lines=741 tracebacks=2 worker_exit_reaps=2 detach_errors=0 loaded=st87-base-5cf6def3/litellm/__init__.py mcp=mcp 2.3.0
+      1 asyncio.exceptions.CancelledError: Task cancelled, timeout graceful shutdown exceeded
+== unset-sse-w4 side=b lines=595 tracebacks=0 worker_exit_reaps=1 detach_errors=0 loaded=st87-471710ae/litellm/__init__.py mcp=mcp 2.3.0
+== unset-sse side=a lines=282 tracebacks=0 worker_exit_reaps=0 detach_errors=0 loaded=st87-base-5cf6def3/litellm/__init__.py mcp=mcp 2.3.0
+== unset-sse side=b lines=282 tracebacks=0 worker_exit_reaps=0 detach_errors=0 loaded=st87-471710ae/litellm/__init__.py mcp=mcp 2.3.0
+== unsetnocb-session side=a lines=85 tracebacks=0 worker_exit_reaps=0 detach_errors=0 loaded=st87-base-5cf6def3/litellm/__init__.py mcp=mcp 2.3.0
+== unsetnocb-session side=b lines=85 tracebacks=0 worker_exit_reaps=0 detach_errors=0 loaded=st87-471710ae/litellm/__init__.py mcp=mcp 2.3.0
+== unsetnootel-session side=a lines=87 tracebacks=0 worker_exit_reaps=0 detach_errors=0 loaded=st87-base-5cf6def3/litellm/__init__.py mcp=mcp 2.3.0
+== unsetnootel-session side=b lines=125 tracebacks=0 worker_exit_reaps=0 detach_errors=0 loaded=st87-471710ae/litellm/__init__.py mcp=mcp 2.3.0
+== v1env-main side=a lines=280 tracebacks=4 worker_exit_reaps=0 detach_errors=0 loaded=st87-base-5cf6def3/litellm/__init__.py mcp=mcp 2.3.0
+      2 AttributeError: 'LiteLLMSendMessageResponse' object has no attribute 'get'
+      1 litellm.exceptions.InternalServerError: litellm.InternalServerError: InternalServerError: OpenAIException - Connection error.
+      1 ConnectionRefusedError: [Errno 111] Connect call failed ('127.0.0.1', 24299)
+== v1env-main side=b lines=298 tracebacks=6 worker_exit_reaps=0 detach_errors=0 loaded=st87-471710ae/litellm/__init__.py mcp=mcp 2.3.0
+      4 AttributeError: 'LiteLLMSendMessageResponse' object has no attribute 'get'
+      1 litellm.exceptions.InternalServerError: litellm.InternalServerError: InternalServerError: OpenAIException - Connection error.
+      1 ConnectionRefusedError: [Errno 111] Connect call failed ('127.0.0.1', 24299)

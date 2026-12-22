@@ -1,0 +1,21 @@
+== base-unset vs base-env: 82 cells, 69 identical, 11 differ only in span count/names, 2 differ
+-- chat_stream
+   proxy_trace: base-unset="caller"  base-env="none"
+   spend.end_user: base-unset=null  base-env=<absent>
+   spend.session_id: base-unset="caller-baggage-session"  base-env=<absent>
+   spend.tenant_tag: base-unset=true  base-env=<absent>
+   status: base-unset=200  base-env=500
+   traceresponse: base-unset="caller"  base-env="absent"
+-- relay_preserve_eqcfg
+   body_kind: base-unset="ok"  base-env=null
+   proxy_trace: base-unset="new"  base-env="none"
+   spend.end_user: base-unset=null  base-env=<absent>
+   spend.session_id: base-unset="uuid-like"  base-env=<absent>
+   spend.tenant_tag: base-unset=true  base-env=<absent>
+   status: base-unset=200  base-env="EXC"
+   traceresponse: base-unset="proxy"  base-env="absent"
+   wire.oai:rhdrtpts/v1/chat/completions.traceparent: base-unset="proxy:f01"  base-env="configured:f01"
+span-count/name-only cells: chat_badmodel, chat_bag_dup, chat_named_trace, chat_rep4, chat_tp_ff, mcp_stateless_lprplain, mcp_stateless_lprstat, messages_claude, relay_forward, relay_forward_xpass, relay_hdrtpts
+== capture gaps (group, side that had it): langfuse_trace/base-only x2, mixpanel_user_id/base-only x3, mixpanel_user_id/head-only x19, spans/base-only x3, spans/head-only x26
+== burst value counts that differ (capture groups shown as counts among caught requests):
+== burst: 0 differing keys

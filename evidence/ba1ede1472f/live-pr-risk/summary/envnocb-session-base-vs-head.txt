@@ -1,0 +1,31 @@
+== base-envnocb-session vs head-envnocb-session: 5 cells, 1 identical, 0 differ only in span count/names, 4 differ
+-- sess_bag_only
+   spans.attrs.gen_ai.conversation.id: base-envnocb-session=["caller-baggage-session"]  head-envnocb-session=<absent>
+   spans.attrs.litellm.metadata.user_api_key_alias: base-envnocb-session=["alias-from-caller", "own-key"]  head-envnocb-session=["own-key"]
+   spans.attrs.litellm.team.id: base-envnocb-session=["team-from-caller", "uuid-like"]  head-envnocb-session=["uuid-like"]
+   spend.session_id: base-envnocb-session="caller-baggage-session"  head-envnocb-session="proxy-trace"
+-- sess_bag_tp
+   proxy_trace: base-envnocb-session="caller"  head-envnocb-session="new"
+   spans.attrs.gen_ai.conversation.id: base-envnocb-session=["caller-baggage-session"]  head-envnocb-session=<absent>
+   spans.attrs.litellm.metadata.user_api_key_alias: base-envnocb-session=["alias-from-caller", "own-key"]  head-envnocb-session=["own-key"]
+   spans.attrs.litellm.team.id: base-envnocb-session=["team-from-caller", "uuid-like"]  head-envnocb-session=["uuid-like"]
+   spans.server_parent: base-envnocb-session="caller-span"  head-envnocb-session="root"
+   spans_in_caller_trace: base-envnocb-session=null  head-envnocb-session=false
+   spend.session_id: base-envnocb-session="caller-baggage-session"  head-envnocb-session="proxy-trace"
+   traceresponse: base-envnocb-session="caller"  head-envnocb-session="proxy"
+-- sess_hdr
+   proxy_trace: base-envnocb-session="caller"  head-envnocb-session="new"
+   spans.attrs.litellm.metadata.user_api_key_alias: base-envnocb-session=["alias-from-caller", "own-key"]  head-envnocb-session=["own-key"]
+   spans.attrs.litellm.team.id: base-envnocb-session=["team-from-caller", "uuid-like"]  head-envnocb-session=["uuid-like"]
+   spans.server_parent: base-envnocb-session="caller-span"  head-envnocb-session="root"
+   spans_in_caller_trace: base-envnocb-session=null  head-envnocb-session=false
+   traceresponse: base-envnocb-session="caller"  head-envnocb-session="proxy"
+-- sess_tp_only
+   proxy_trace: base-envnocb-session="caller"  head-envnocb-session="new"
+   spans.server_parent: base-envnocb-session="caller-span"  head-envnocb-session="root"
+   spans_in_caller_trace: base-envnocb-session=null  head-envnocb-session=false
+   spend.session_id: base-envnocb-session="caller-trace"  head-envnocb-session="proxy-trace"
+   traceresponse: base-envnocb-session="caller"  head-envnocb-session="proxy"
+== capture gaps (group, side that had it): 
+== burst value counts that differ (capture groups shown as counts among caught requests):
+== burst: 0 differing keys

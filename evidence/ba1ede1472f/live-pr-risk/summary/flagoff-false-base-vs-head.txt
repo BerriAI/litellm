@@ -1,0 +1,65 @@
+== base-false vs head-false: 82 cells, 62 identical, 11 differ only in span count/names, 9 differ
+-- admin_mcp_call
+   body_kind: base-false="ok"  head-false=null
+   status: base-false=200  head-false="EXC"
+-- admin_mcp_list
+   body_kind: base-false="ok"  head-false=null
+   status: base-false=200  head-false="EXC"
+-- chat_named_trace
+   body_kind: base-false="ok"  head-false=null
+   proxy_trace: base-false="caller"  head-false="none"
+   spend.end_user: base-false=null  head-false=<absent>
+   spend.session_id: base-false="caller-baggage-session"  head-false=<absent>
+   spend.tenant_tag: base-false=true  head-false=<absent>
+   status: base-false=200  head-false="EXC"
+   traceresponse: base-false="caller"  head-false="absent"
+-- chat_tp_zero
+   body_kind: base-false=null  head-false="ok"
+   proxy_trace: base-false="none"  head-false="new"
+   spend.end_user: base-false=<absent>  head-false=null
+   spend.session_id: base-false=<absent>  head-false="caller-baggage-session"
+   spend.tenant_tag: base-false=<absent>  head-false=true
+   status: base-false="EXC"  head-false=200
+   traceresponse: base-false="absent"  head-false="proxy"
+-- mcp_sse
+   events: base-false=[{"post": "initialize", "status": 202}, {"data": "result", "event": "message"}, {"post": "notifications/initialized", "status": 202}, {"post": "tools/call", "status": 202}, {"data": "result", "event": "message"}]  head-false=[{"post": "initialize", "status": 404}]
+   wire.mcp:lprplain/mcp#tools/call.baggage: base-false="none"  head-false=<absent>
+   wire.mcp:lprplain/mcp#tools/call.traceparent: base-false="meta:f01"  head-false=<absent>
+   wire.mcp:lprplain/mcp#tools/call.tracestate: base-false="none"  head-false=<absent>
+-- relay_forward_bag5k
+   body_kind: base-false=null  head-false="ok"
+   proxy_trace: base-false="none"  head-false="caller"
+   spend.end_user: base-false=<absent>  head-false=null
+   spend.session_id: base-false=<absent>  head-false="uuid-like"
+   spend.tenant_tag: base-false=<absent>  head-false=false
+   status: base-false="EXC"  head-false=200
+   traceresponse: base-false="absent"  head-false="caller"
+-- relay_preserve_eqcfg
+   body_kind: base-false=null  head-false="ok"
+   proxy_trace: base-false="none"  head-false="new"
+   spend.end_user: base-false=<absent>  head-false=null
+   spend.session_id: base-false=<absent>  head-false="uuid-like"
+   spend.tenant_tag: base-false=<absent>  head-false=true
+   status: base-false="EXC"  head-false=200
+   traceresponse: base-false="absent"  head-false="proxy"
+   wire.oai:rhdrtpts/v1/chat/completions.traceparent: base-false="configured:f01"  head-false="proxy:f01"
+-- relay_preservenf
+   body_kind: base-false=null  head-false="ok"
+   proxy_trace: base-false="none"  head-false="caller"
+   spend.end_user: base-false=<absent>  head-false=null
+   spend.session_id: base-false=<absent>  head-false="uuid-like"
+   spend.tenant_tag: base-false=<absent>  head-false=true
+   status: base-false="EXC"  head-false=200
+   traceresponse: base-false="absent"  head-false="caller"
+-- responses
+   body_kind: base-false=null  head-false="ok"
+   proxy_trace: base-false="none"  head-false="caller"
+   spend.end_user: base-false=<absent>  head-false=null
+   spend.session_id: base-false=<absent>  head-false="caller-baggage-session"
+   spend.tenant_tag: base-false=<absent>  head-false=true
+   status: base-false="EXC"  head-false=200
+   traceresponse: base-false="absent"  head-false="caller"
+span-count/name-only cells: aff5, chat_hdr_session, chat_rep2, chat_tp_ff, mcp_bad_params, mcp_stateful_init, mcp_stateful_initialized, relay_forward_noctx, relay_hdrtpts, relay_plain, relay_plainhdrtpts
+== capture gaps (group, side that had it): langfuse_trace/base-only x1, langfuse_trace/head-only x5, mixpanel_user_id/base-only x4, mixpanel_user_id/head-only x19, spans/base-only x11, spans/head-only x22
+== burst value counts that differ (capture groups shown as counts among caught requests):
+== burst: 0 differing keys

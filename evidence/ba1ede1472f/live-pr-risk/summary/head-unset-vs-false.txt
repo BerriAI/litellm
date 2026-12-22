@@ -1,0 +1,23 @@
+== head-unset vs head-false: 82 cells, 63 identical, 14 differ only in span count/names, 5 differ
+-- a2a_lpra-extra
+   a2a_patched: head-unset=1  head-false=<absent>
+-- a2a_lpra-static
+   a2a_patched: head-unset=1  head-false=<absent>
+-- admin_mcp_call
+   body_kind: head-unset="ok"  head-false=null
+   status: head-unset=200  head-false="EXC"
+-- admin_mcp_list
+   body_kind: head-unset="ok"  head-false=null
+   status: head-unset=200  head-false="EXC"
+-- chat_named_trace
+   body_kind: head-unset="ok"  head-false=null
+   proxy_trace: head-unset="caller"  head-false="none"
+   spend.end_user: head-unset=null  head-false=<absent>
+   spend.session_id: head-unset="caller-baggage-session"  head-false=<absent>
+   spend.tenant_tag: head-unset=true  head-false=<absent>
+   status: head-unset=200  head-false="EXC"
+   traceresponse: head-unset="caller"  head-false="absent"
+span-count/name-only cells: aff2, chat_bag_dup, chat_rep2, chat_tp_zero, embeddings, mcp_bad_params, mcp_stateful_init, mcp_stateful_initialized, messages_claude, models, relay_forward_notp, relay_forward_xpass, relay_hdrtpts, relay_preserve_eqcfg
+== capture gaps (group, side that had it): langfuse_trace/base-only x1, mixpanel_user_id/base-only x3, mixpanel_user_id/head-only x23, spans/base-only x8, spans/head-only x19
+== burst value counts that differ (capture groups shown as counts among caught requests):
+== burst: 0 differing keys

@@ -1,0 +1,181 @@
+model_list:
+- model_name: lpr-gpt
+  litellm_params:
+    model: openai/gpt-4.1-mini
+    api_base: http://127.0.0.1:24210/x/model/v1
+    api_key: os.environ/OPENAI_API_KEY
+- model_name: lpr-emb
+  litellm_params:
+    model: openai/text-embedding-3-small
+    api_base: http://127.0.0.1:24210/x/embed/v1
+    api_key: os.environ/OPENAI_API_KEY
+- model_name: lpr-claude
+  litellm_params:
+    model: anthropic/claude-haiku-4-5
+    api_base: http://127.0.0.1:24212/x/claude
+    api_key: os.environ/ANTHROPIC_API_KEY
+- model_name: lpr-aff
+  litellm_params:
+    model: openai/gpt-4.1-mini
+    api_base: http://127.0.0.1:24210/x/aff1/v1
+    api_key: os.environ/OPENAI_API_KEY
+- model_name: lpr-aff
+  litellm_params:
+    model: openai/gpt-4.1-mini
+    api_base: http://127.0.0.1:24210/x/aff2/v1
+    api_key: os.environ/OPENAI_API_KEY
+- model_name: lpr-dead
+  litellm_params:
+    model: openai/gpt-4.1-mini
+    api_key: os.environ/OPENAI_API_KEY
+    api_base: http://127.0.0.1:24299/v1
+- model_name: lpr-realtime
+  litellm_params:
+    model: openai/gpt-realtime-mini
+    api_key: os.environ/OPENAI_API_KEY
+    api_base: https://api.openai.com/v1
+mcp_servers:
+  lprplain:
+    url: http://127.0.0.1:24216/x/lprplain/mcp
+    transport: http
+    allow_all_keys: true
+  lprbagx:
+    url: http://127.0.0.1:24216/x/lprbagx/mcp
+    transport: http
+    allow_all_keys: true
+    extra_headers:
+    - baggage
+  lprtpx:
+    url: http://127.0.0.1:24216/x/lprtpx/mcp
+    transport: http
+    allow_all_keys: true
+    extra_headers:
+    - traceparent
+    - tracestate
+  lprstat:
+    url: http://127.0.0.1:24216/x/lprstat/mcp
+    transport: http
+    allow_all_keys: true
+    static_headers:
+      baggage: lpr.mcpstatic=op
+      traceparent: 00-6c707238377265636f6e666967757265-6c70723837726f75-01
+      tracestate: lprroute=r1
+agents:
+- agent_name: lpra-extra
+  agent_card_params:
+    protocolVersion: 0.3.0
+    name: lpra-extra
+    description: rig agent
+    url: http://127.0.0.1:24222/
+    version: 1.0.0
+    capabilities:
+      streaming: false
+    defaultInputModes:
+    - text
+    defaultOutputModes:
+    - text
+    skills: []
+  litellm_params: {}
+  extra_headers:
+  - traceparent
+  - tracestate
+  - baggage
+- agent_name: lpra-static
+  agent_card_params:
+    protocolVersion: 0.3.0
+    name: lpra-static
+    description: rig agent
+    url: http://127.0.0.1:24223/
+    version: 1.0.0
+    capabilities:
+      streaming: false
+    defaultInputModes:
+    - text
+    defaultOutputModes:
+    - text
+    skills: []
+  litellm_params: {}
+  static_headers:
+    baggage: lpr.a2astatic=op
+litellm_settings:
+  callbacks:
+  - otel
+  - langfuse
+  - mixpanel
+callback_settings:
+  otel:
+    exporter: otlp_http
+    endpoint: http://127.0.0.1:24202
+    use_simple_processor: true
+router_settings:
+  optional_pre_call_checks:
+  - session_affinity
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  proxy_batch_write_at: 2
+  plugins:
+  - name: lprplug
+    url: http://127.0.0.1:24218
+    display_name: LPR plugin
+    plugin_key: lpr-plugin-placeholder-value
+  request_tag_mappings:
+  - key: lpr.tenant
+    tag_prefix: 'tenant:'
+  pass_through_endpoints:
+  - path: /relay/forward
+    target: http://127.0.0.1:24210/x/rforward/v1/chat/completions
+    forward_headers: true
+    auth: true
+    headers:
+      Authorization: Bearer os.environ/OPENAI_API_KEY
+  - path: /relay/plain
+    target: http://127.0.0.1:24210/x/rplain/v1/chat/completions
+    forward_headers: false
+    auth: true
+    headers:
+      Authorization: Bearer os.environ/OPENAI_API_KEY
+  - path: /relay/preserve
+    target: http://127.0.0.1:24210/x/rpreserve/v1/chat/completions
+    forward_headers: true
+    auth: true
+    headers:
+      Authorization: Bearer os.environ/OPENAI_API_KEY
+    preserve_trace_context: true
+  - path: /relay/preservenf
+    target: http://127.0.0.1:24210/x/rpreservenf/v1/chat/completions
+    forward_headers: false
+    auth: true
+    headers:
+      Authorization: Bearer os.environ/OPENAI_API_KEY
+    preserve_trace_context: true
+  - path: /relay/hdrbag
+    target: http://127.0.0.1:24210/x/rhdrbag/v1/chat/completions
+    forward_headers: true
+    auth: true
+    headers:
+      Authorization: Bearer os.environ/OPENAI_API_KEY
+      baggage: lpr.op=route
+  - path: /relay/hdrtpts
+    target: http://127.0.0.1:24210/x/rhdrtpts/v1/chat/completions
+    forward_headers: true
+    auth: true
+    headers:
+      Authorization: Bearer os.environ/OPENAI_API_KEY
+      traceparent: 00-6c707238377265636f6e666967757265-6c70723837726f75-01
+      tracestate: lprroute=r1
+  - path: /relay/plainhdrtpts
+    target: http://127.0.0.1:24210/x/rplainhdrtpts/v1/chat/completions
+    forward_headers: false
+    auth: true
+    headers:
+      Authorization: Bearer os.environ/OPENAI_API_KEY
+      traceparent: 00-6c707238377265636f6e666967757265-6c70723837726f75-01
+      tracestate: lprroute=r1
+  - path: /relay/slow
+    target: http://127.0.0.1:24226/v1/chat/completions
+    forward_headers: true
+    auth: true
+    headers:
+      Authorization: Bearer os.environ/OPENAI_API_KEY
+    timeout: 5
+  missing_session_id: generate

@@ -1,0 +1,28 @@
+== base-envnootel-session vs head-envnootel-session: 5 cells, 1 identical, 0 differ only in span count/names, 4 differ
+-- sess_bag_only
+   spans.attrs.gen_ai.conversation.id: base-envnootel-session=["caller-baggage-session"]  head-envnootel-session=<absent>
+   spans.attrs.litellm.metadata.user_api_key_alias: base-envnootel-session=["alias-from-caller", "own-key"]  head-envnootel-session=["own-key"]
+   spans.attrs.litellm.team.id: base-envnootel-session=["team-from-caller", "uuid-like"]  head-envnootel-session=["uuid-like"]
+   spend.session_id: base-envnootel-session="caller-baggage-session"  head-envnootel-session="proxy-trace"
+-- sess_bag_tp
+   langfuse_trace: base-envnootel-session=["caller"]  head-envnootel-session=["proxy"]
+   proxy_trace: base-envnootel-session="caller"  head-envnootel-session="new"
+   spend.session_id: base-envnootel-session="caller-baggage-session"  head-envnootel-session="proxy-trace"
+   traceresponse: base-envnootel-session="caller"  head-envnootel-session="proxy"
+-- sess_hdr
+   proxy_trace: base-envnootel-session="caller"  head-envnootel-session="new"
+   spans.attrs.litellm.metadata.user_api_key_alias: base-envnootel-session=["alias-from-caller", "own-key"]  head-envnootel-session=["own-key"]
+   spans.attrs.litellm.team.id: base-envnootel-session=["team-from-caller", "uuid-like"]  head-envnootel-session=["uuid-like"]
+   spans.server_parent: base-envnootel-session="caller-span"  head-envnootel-session="root"
+   spans_in_caller_trace: base-envnootel-session=null  head-envnootel-session=false
+   traceresponse: base-envnootel-session="caller"  head-envnootel-session="proxy"
+-- sess_tp_only
+   langfuse_trace: base-envnootel-session=["caller"]  head-envnootel-session=["proxy"]
+   proxy_trace: base-envnootel-session="caller"  head-envnootel-session="new"
+   spans.server_parent: base-envnootel-session="caller-span"  head-envnootel-session="root"
+   spans_in_caller_trace: base-envnootel-session=null  head-envnootel-session=false
+   spend.session_id: base-envnootel-session="caller-trace"  head-envnootel-session="proxy-trace"
+   traceresponse: base-envnootel-session="caller"  head-envnootel-session="proxy"
+== capture gaps (group, side that had it): spans/base-only x1, spans/head-only x1
+== burst value counts that differ (capture groups shown as counts among caught requests):
+== burst: 0 differing keys
