@@ -1450,15 +1450,15 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
                     if continuation is not None:
                         _carry_partial_spend_to_fallback(fallback_response, continuation.partial)
                     prepared = _adopt_fallback_response_headers(wrapper_ref, fallback_response)  # rebind-ok: re-adopted
-                    settled = False  # rebind-ok: rebound as the stream advances
+                    followed: object = None  # rebind-ok: rebound as the stream advances
                     fallback_stream: Final = cast("AsyncIterable[object]", fallback_response)  # cast-ok: checked
                     fallback_items: Final = (
                         continuation.output.splice(fallback_stream) if continuation is not None else fallback_stream
                     )
                     async for fallback_item in fallback_items:
-                        if not settled:
-                            settled = True
-                            # a fallback that failed over again only repoints itself once it yields
+                        if (current := getattr(fallback_response, HIDDEN_PARAMS_ATTR, None)) is not followed:
+                            # a fallback that fails over again repoints itself mid-stream
+                            followed = current
                             prepared = _adopt_fallback_response_headers(wrapper_ref, fallback_response)
                         _apply_fallback_hidden_params_to_item(fallback_item, prepared)
                         if (
@@ -1542,10 +1542,10 @@ def wrap_chat_stream_sync(
                 fallback_response = attempt.fallback_sync(trigger)  # rebind-ok: rebound as the stream advances
                 if hasattr(fallback_response, "__iter__"):
                     prepared = _adopt_fallback_response_headers(wrapper_ref, fallback_response)  # rebind-ok: re-adopted
-                    settled = False  # rebind-ok: rebound as the stream advances
+                    followed: object = None  # rebind-ok: rebound as the stream advances
                     for fallback_item in cast("Iterable[object]", fallback_response):  # cast-ok: checked
-                        if not settled:
-                            settled = True
+                        if (current := getattr(fallback_response, HIDDEN_PARAMS_ATTR, None)) is not followed:
+                            followed = current
                             prepared = _adopt_fallback_response_headers(wrapper_ref, fallback_response)
                         _apply_fallback_hidden_params_to_item(fallback_item, prepared)
                         if (
@@ -2927,13 +2927,21 @@ async def _responses_fallback_attempt(
         hop: Final = getattr(fallback_response, "attempt", None)
         if output_started and isinstance(hop, StreamAttempt):
             hop.explain_failure = None
-        prepared: Final = _adopt_responses_fallback_headers(wrapper_ref, fallback_response)
+        prepared: _Prepared = _adopt_responses_fallback_headers(  # rebind-ok: re-adopted
+            wrapper_ref, fallback_response
+        )
+        followed: object = getattr(
+            fallback_response, HIDDEN_PARAMS_ATTR, None
+        )  # rebind-ok: rebound as the stream advances
         if hasattr(fallback_response, "__aiter__"):
             spliced: Final = cast(  # cast-ok: the fallback's events
                 "AsyncIterator[object]",
                 seam.splice(fallback_response),  # pyright: ignore[reportArgumentType]  # an async stream
             )
             async for fallback_item in spliced:
+                if (current := getattr(fallback_response, HIDDEN_PARAMS_ATTR, None)) is not followed:
+                    followed = current
+                    prepared = _adopt_responses_fallback_headers(wrapper_ref, fallback_response)
                 _apply_fallback_hidden_params_to_item(fallback_item, prepared)
                 if partial_usage is not None:
                     _combine_responses_fallback_usage(fallback_item, partial_usage)

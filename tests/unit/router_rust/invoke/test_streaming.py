@@ -1547,3 +1547,85 @@ async def test_a_guardrail_block_on_a_messages_stream_retry_reaches_the_caller_i
     litellm.in_memory_llm_clients_cache.flush_cache()
     assert raised.value is block
     assert (guardrail.primary_attempts, primary.call_count, backup.call_count) == (2, 1, 0)
+
+
+def _sse_body(frames: Sequence[Mapping[str, object]]) -> httpx.Response:
+    return httpx.Response(
+        200,
+        text="".join(f"data: {json.dumps(frame)}\n\n" for frame in frames) + "data: [DONE]\n\n",
+        headers={"content-type": "text/event-stream"},
+    )
+
+
+def _chat_frames(text: str, finish_reason: str | None) -> Sequence[Mapping[str, object]]:
+    chunk: Final = {"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1, "model": "m"}
+    return (
+        {**chunk, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]},
+        {**chunk, "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": finish_reason}]}
+        if finish_reason is not None
+        else {"error": {"message": "overloaded", "type": "server_error", "code": 500}},
+    )
+
+
+def _responses_frames(status: str) -> Sequence[Mapping[str, object]]:
+    response: Final = {
+        "id": "resp_1",
+        "object": "response",
+        "created_at": 1,
+        "status": "in_progress",
+        "model": "m",
+        "output": [],
+    }
+    error: Final = {"error": {"code": "server_error", "message": "overloaded"}} if status == "failed" else {}
+    return (
+        {"type": "response.created", "sequence_number": 0, "response": response},
+        {"type": f"response.{status}", "sequence_number": 1, "response": {**response, "status": status, **error}},
+    )
+
+
+@pytest.mark.parametrize("surface", ["chat", "chat_sync", "responses"])
+@pytest.mark.asyncio
+async def test_a_stream_that_falls_back_twice_names_the_deployment_that_served_it(
+    surface: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    path: Final = "responses" if surface == "responses" else "chat/completions"
+    broken: Final = _responses_frames("failed") if surface == "responses" else _chat_frames("", None)
+    whole: Final = _responses_frames("completed") if surface == "responses" else _chat_frames("ok", "stop")
+    for name, frames in (("first", broken), ("second", broken), ("third", whole)):
+        _ = respx_mock.post(f"https://{name}.example.com/v1/{path}").mock(return_value=_sse_body(frames))
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": f"openai/{name}",
+                    "api_key": "<API_KEY>",
+                    "api_base": f"https://{name}.example.com/v1",
+                },
+                "model_info": {"id": f"{name}-id"},
+            }
+            for name in ("first", "second", "third")
+        ],
+        fallbacks=[{"first": ["second", "third"]}],
+        num_retries=0,
+    )
+    messages: Final = [{"role": "user", "content": "hi"}]
+    try:
+        if surface == "chat_sync":
+            stream = router.completion(model="first", messages=messages, stream=True)
+            items = list(stream)
+        else:
+            stream = await (
+                router.aresponses(model="first", input="hi", stream=True)
+                if surface == "responses"
+                else router.acompletion(model="first", messages=messages, stream=True)
+            )
+            items = [item async for item in stream]
+    finally:
+        router.retire()
+
+    for named in (stream, items[-1]):
+        assert named._hidden_params["model_id"] == "third-id"
+        assert named._hidden_params["additional_headers"]["x-litellm-model-group"] == "third"
+        assert named._hidden_params["additional_headers"]["x-litellm-attempted-fallbacks"] == 2
