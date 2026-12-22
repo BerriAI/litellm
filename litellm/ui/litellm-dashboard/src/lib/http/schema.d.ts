@@ -1403,6 +1403,54 @@ export interface paths {
         patch: operations["share_artifact_artifact__artifact_id__patch"];
         trace?: never;
     };
+    "/artifact/{artifact_id}/comments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Artifact Comments
+         * @description List threads with their messages in posting order for a signed-in reader.
+         */
+        get: operations["list_artifact_comments_artifact__artifact_id__comments_get"];
+        put?: never;
+        /**
+         * Add Artifact Comment
+         * @description Comment on the document or a Markdown passage, or reply to an existing thread.
+         */
+        post: operations["add_artifact_comment_artifact__artifact_id__comments_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/artifact/{artifact_id}/comments/{comment_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete Artifact Comment
+         * @description Delete your comment while keeping replies. Artifact editors may also remove other readers' comments.
+         */
+        delete: operations["delete_artifact_comment_artifact__artifact_id__comments__comment_id__delete"];
+        options?: never;
+        head?: never;
+        /**
+         * Resolve Artifact Comment
+         * @description Resolve or reopen a thread as a signed-in reader.
+         */
+        patch: operations["resolve_artifact_comment_artifact__artifact_id__comments__comment_id__patch"];
+        trace?: never;
+    };
     "/assemblyai/{endpoint}": {
         parameters: {
             query?: never;
@@ -5199,7 +5247,8 @@ export interface paths {
          *
          *     Question types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with
          *     `probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the
-         *     `instructions` describe, with `confidence`). Requests that break these rules are rejected with a 400 before
+         *     `instructions` describe with its `confidence`, or null when the model finds no such object, plus a `found`
+         *     score when the provider sends one). Requests that break these rules are rejected with a 400 before
          *     any provider is called. `model` is any decision model in the proxy
          *     model list. System One decision models accept this format too, LiteLLM translates the request and the
          *     answers. Streaming is not supported.
@@ -11472,6 +11521,23 @@ export interface paths {
          *     4. internal_usage_cache
          */
         get: operations["memory_usage_in_mem_cache_items_memory_usage_in_mem_cache_items_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/memory/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Memory Settings */
+        get: operations["memory_settings_memory_settings_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -18574,11 +18640,13 @@ export interface paths {
          * @description Judge a `state` against one or more named `questions` and get one calibrated answer per question name.
          *
          *     Question types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with
-         *     `confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,
-         *     `legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).
-         *     TypeSafe models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`
-         *     body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part, and each asset names
-         *     the file part holding its image in `part`. Requests that break
+         *     `confidence` and `probabilities`, or with `multiple` set the `choices` at 0.5 or above and each one's
+         *     probability), `score` (an index into the `criteria` levels, with `confidence`, `legend` and `probabilities`)
+         *     and `box` (the image region the `instructions` describe with its `confidence`, or null when the model finds
+         *     no such object, plus a `found` score when the provider sends one).
+         *     TypeSafe, Eevo and Bivia models also take images in `assets`, each one referenced by its key in `state`. A
+         *     `multipart/form-data` body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part,
+         *     and each asset names the file part holding its image in `part`. Requests that break
          *     these rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format
          *     too, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.
          *
@@ -22428,7 +22496,8 @@ export interface paths {
          *
          *     Question types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with
          *     `probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the
-         *     `instructions` describe, with `confidence`). Requests that break these rules are rejected with a 400 before
+         *     `instructions` describe with its `confidence`, or null when the model finds no such object, plus a `found`
+         *     score when the provider sends one). Requests that break these rules are rejected with a 400 before
          *     any provider is called. `model` is any decision model in the proxy
          *     model list. System One decision models accept this format too, LiteLLM translates the request and the
          *     answers. Streaming is not supported.
@@ -23200,30 +23269,6 @@ export interface paths {
         get: operations["get_mcp_access_groups_v1_mcp_access_groups_get"];
         put?: never;
         post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/mcp/connectors": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Hosted Connector Catalog
-         * @description List the connectors, pending submissions and setup permissions for the signed-in hosted app user.
-         */
-        get: operations["hosted_connector_catalog_v1_mcp_connectors_get"];
-        put?: never;
-        /**
-         * Setup Hosted Connector
-         * @description Submit a new connector for approval or configure a personal or shared connector as an administrator.
-         */
-        post: operations["setup_hosted_connector_v1_mcp_connectors_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -25034,11 +25079,13 @@ export interface paths {
          * @description Judge a `state` against one or more named `questions` and get one calibrated answer per question name.
          *
          *     Question types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with
-         *     `confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,
-         *     `legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).
-         *     TypeSafe models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`
-         *     body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part, and each asset names
-         *     the file part holding its image in `part`. Requests that break
+         *     `confidence` and `probabilities`, or with `multiple` set the `choices` at 0.5 or above and each one's
+         *     probability), `score` (an index into the `criteria` levels, with `confidence`, `legend` and `probabilities`)
+         *     and `box` (the image region the `instructions` describe with its `confidence`, or null when the model finds
+         *     no such object, plus a `found` score when the provider sends one).
+         *     TypeSafe, Eevo and Bivia models also take images in `assets`, each one referenced by its key in `state`. A
+         *     `multipart/form-data` body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part,
+         *     and each asset names the file part holding its image in `part`. Requests that break
          *     these rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format
          *     too, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.
          *
@@ -27408,26 +27455,6 @@ export interface paths {
         patch: operations["watsonx_proxy_route_watsonx__endpoint__patch"];
         trace?: never;
     };
-    "/wrapped/summary": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Wrapped Summary
-         * @description Summarize one calendar year of usage across this gateway for a proxy admin.
-         */
-        get: operations["get_wrapped_summary_wrapped_summary_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/{mcp_server_name}/authorize": {
         parameters: {
             query?: never;
@@ -29092,6 +29119,12 @@ export interface components {
              */
             model_deprecations_enabled: boolean;
             /**
+             * Prompt Cache Alerts Enabled
+             * @description Whether prompt cache alerts are enabled. Defaults to general_settings.prompt_cache_alerts.
+             * @default false
+             */
+            prompt_cache_alerts_enabled: boolean;
+            /**
              * @description Effective built-in thresholds. Only Enterprise admins can edit them.
              * @default {
              *       "latency": {
@@ -29145,7 +29178,7 @@ export interface components {
          * @description Enum for alert types and management event types
          * @enum {string}
          */
-        AlertType: "llm_exceptions" | "llm_too_slow" | "llm_requests_hanging" | "budget_alerts" | "spend_reports" | "failed_tracking_spend" | "user_spend_thresholds" | "user_spend_anomalies" | "db_exceptions" | "daily_reports" | "cooldown_deployment" | "new_model_added" | "model_deprecation_warnings" | "performance_alerts" | "outage_alerts" | "region_outage_alerts" | "fallback_reports" | "new_virtual_key_created" | "virtual_key_updated" | "virtual_key_deleted" | "new_team_created" | "team_updated" | "team_deleted" | "new_internal_user_created" | "internal_user_updated" | "internal_user_deleted" | "mcp_tool_description_blocked" | "mcp_pinned_tools_changed";
+        AlertType: "llm_exceptions" | "llm_too_slow" | "llm_requests_hanging" | "budget_alerts" | "spend_reports" | "failed_tracking_spend" | "user_spend_thresholds" | "user_spend_anomalies" | "db_exceptions" | "daily_reports" | "cooldown_deployment" | "new_model_added" | "model_deprecation_warnings" | "performance_alerts" | "service_alerts" | "spend_alerts" | "outage_alerts" | "region_outage_alerts" | "fallback_reports" | "new_virtual_key_created" | "virtual_key_updated" | "virtual_key_deleted" | "new_team_created" | "team_updated" | "team_deleted" | "new_internal_user_created" | "internal_user_updated" | "internal_user_deleted" | "mcp_tool_description_blocked" | "mcp_pinned_tools_changed";
         /** AlertUpdate */
         AlertUpdate: {
             /**
@@ -29888,6 +29921,14 @@ export interface components {
             updated_at: string | null;
             visibility: components["schemas"]["ArtifactVisibility"];
         };
+        /** ArtifactCommentInput */
+        ArtifactCommentInput: {
+            anchor?: components["schemas"]["CommentAnchor"] | null;
+            /** Body */
+            body: string;
+            /** Parent Id */
+            parent_id?: string | null;
+        };
         /** ArtifactDomains */
         ArtifactDomains: {
             /**
@@ -29930,12 +29971,33 @@ export interface components {
             recommend_object_storage: boolean;
             viewer_policy?: components["schemas"]["ArtifactDomains"] | null;
         };
+        /** ArtifactMessage */
+        ArtifactMessage: {
+            /** Author */
+            author: string | null;
+            /** Body */
+            body: string | null;
+            /** Can Delete */
+            can_delete: boolean;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Message Id */
+            message_id: string;
+        };
         /** ArtifactRecipient */
         ArtifactRecipient: {
             /** User Email */
             user_email: string | null;
             /** User Id */
             user_id: string;
+        };
+        /** ArtifactResolution */
+        ArtifactResolution: {
+            /** Resolved */
+            resolved: boolean;
         };
         /** ArtifactSharingUpdate */
         ArtifactSharingUpdate: {
@@ -29957,6 +30019,21 @@ export interface components {
              * @enum {string}
              */
             format: "html" | "markdown";
+        };
+        /** ArtifactThread */
+        ArtifactThread: {
+            anchor: components["schemas"]["CommentAnchor"] | null;
+            /** Messages */
+            messages: components["schemas"]["ArtifactMessage"][];
+            /** Resolved */
+            resolved: boolean;
+            /** Thread Id */
+            thread_id: string;
+        };
+        /** ArtifactThreads */
+        ArtifactThreads: {
+            /** Threads */
+            threads: components["schemas"]["ArtifactThread"][];
         };
         /**
          * ArtifactVisibility
@@ -30711,6 +30788,11 @@ export interface components {
              */
             forward_messages_as_sent: boolean | null;
             /**
+             * Full Request Metadata
+             * @description Custom code guardrail: when true, apply_guardrail receives the request metadata as the proxy merged it, rather than a plain-data copy. Off by default
+             */
+            full_request_metadata?: boolean | null;
+            /**
              * Guard Name
              * @description Name of the guardrail in guardrails.ai
              */
@@ -31414,9 +31496,15 @@ export interface components {
         };
         /** BoxAnswer */
         BoxAnswer: {
-            box: components["schemas"]["DecisionsBox"];
+            /** @description Null when the model finds no such object in the image */
+            box: components["schemas"]["DecisionsBox"] | null;
             /** Confidence */
-            confidence: number | null;
+            confidence?: number | null;
+            /**
+             * Found
+             * @description How likely the object is in the image at all
+             */
+            found?: number | null;
             /**
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
@@ -32700,7 +32788,7 @@ export interface components {
              * Provider
              * @enum {string}
              */
-            provider: "openai" | "bedrock" | "azure" | "vertex_ai" | "anthropic";
+            provider: "openai" | "bedrock" | "anthropic";
             /** Provider Spend */
             provider_spend: number;
             /** Start Date */
@@ -33600,6 +33688,17 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** CommentAnchor */
+        CommentAnchor: {
+            /** Content Hash */
+            content_hash: string;
+            /** End */
+            end: number;
+            /** Quote */
+            quote: string;
+            /** Start */
+            start: number;
+        };
         /**
          * ComparisonFilter
          * @description A filter used to compare a specified attribute key to a given value using a defined comparison operation.
@@ -33969,6 +34068,12 @@ export interface components {
              */
             background_health_checks?: boolean | null;
             /**
+             * Bill All Guardrail Entries On Failure
+             * @description Include custom guardrail charges added after the proxy cleans request metadata on failed calls
+             * @default false
+             */
+            bill_all_guardrail_entries_on_failure: boolean;
+            /**
              * Blocked File Extensions
              * @description file extensions (e.g. ['.exe', '.sh']) rejected on /v1/files uploads, for any purpose, matched case-insensitively against the uploaded filename. Deprecated in favour of allowed_file_extensions; still enforced, after the allowlist, when set
              */
@@ -34153,6 +34258,12 @@ export interface components {
              * @description reject requests with a 503 while the rate limit counters in Redis are unreachable, instead of enforcing tpm/rpm/max_parallel_requests limits per pod from memory (which admits up to N times the limit across N pods)
              */
             fail_closed_rate_limit_enforcement?: boolean | null;
+            /**
+             * Fail Startup On Invalid Guardrail
+             * @description Refuse to start the proxy when a guardrail in the config file fails to initialize, for example because its mode or `stream_scope` is not supported or, for a guardrail that checks its API key at startup, the key is missing, instead of logging the error and serving traffic without that guardrail. A guardrail still loads when it reads its API key only on the first request, ignores an unknown setting, or replaces an invalid value of one of its own settings with the default. Guardrails stored in the database are not checked, so a guardrail saved from the Admin UI never stops a restart or a rollback.
+             * @default false
+             */
+            fail_startup_on_invalid_guardrail: boolean;
             /**
              * Failed Login Block Seconds
              * @description How long a blocked source address, or source address and username, stays blocked. Every attempt from a blocked key, right or wrong, is refused with 429 before the password is checked; the block is not extended by refused attempts. Set under `general_settings` in config.yaml. Defaults to 300
@@ -34399,6 +34510,12 @@ export interface components {
              */
             mcp_prefer_client_id_metadata_document?: boolean | null;
             /**
+             * Mcp Remove Single Server Prefix
+             * @description When true, single-server MCP gateway endpoints (/mcp/{server} and /{server}/mcp) omit the LiteLLM server prefix from listed tool, prompt, resource, and resource-template names. Aggregate /mcp, x-mcp-servers header-scoped requests, multi-server selections, access-group endpoints, and /mcp/proxy keep prefixes. Off by default.
+             * @default false
+             */
+            mcp_remove_single_server_prefix: boolean;
+            /**
              * Mcp Require Explicit Server Scope
              * @description Require aggregate MCP requests to include x-mcp-servers unless a toolset or gateway OAuth session already scopes the server. Off by default.
              * @default false
@@ -34440,6 +34557,12 @@ export interface components {
              * @description [BETA] OpenTelemetry support - this might change, use with caution.
              */
             otel?: boolean | null;
+            /**
+             * Parse Request Body Like Route
+             * @description Parse request bodies consistently during authorization and routing.
+             * @default true
+             */
+            parse_request_body_like_route: boolean;
             /**
              * Pass Through Endpoints
              * @description Set-up pass-through endpoints for provider-specific endpoints. Docs - https://docs.litellm.ai/docs/proxy/pass_through
@@ -36021,7 +36144,7 @@ export interface components {
         DecisionsResponse: {
             /** Answers */
             answers: {
-                [key: string]: components["schemas"]["NoulAnswer"] | components["schemas"]["ChoiceAnswer"] | components["schemas"]["ScoreAnswer"] | components["schemas"]["BoxAnswer"];
+                [key: string]: components["schemas"]["NoulAnswer"] | components["schemas"]["SingleOrMultiChoiceAnswer"] | components["schemas"]["ScoreAnswer"] | components["schemas"]["BoxAnswer"];
             };
             /** Model */
             model?: string | null;
@@ -36070,10 +36193,20 @@ export interface components {
              */
             models?: string[] | null;
             /**
+             * Rpm Limit
+             * @description Default requests per minute limit for new users
+             */
+            rpm_limit?: number | null;
+            /**
              * Teams
              * @description Default teams for new users created
              */
             teams?: string[] | components["schemas"]["NewUserRequestTeam"][] | null;
+            /**
+             * Tpm Limit
+             * @description Default tokens per minute limit for new users
+             */
+            tpm_limit?: number | null;
             /**
              * User Role
              * @description Default role assigned to new users created
@@ -36588,6 +36721,11 @@ export interface components {
              * @constant
              */
             type?: "message";
+        };
+        /** EditMemory */
+        EditMemory: {
+            /** Content */
+            content: string;
         };
         /** EffectiveCollection */
         EffectiveCollection: {
@@ -38139,97 +38277,6 @@ export interface components {
              */
             vault_token?: string | null;
         };
-        /** HostedConnector */
-        HostedConnector: {
-            /** Description */
-            description: string | null;
-            /** Id */
-            id: string;
-            /** Name */
-            name: string;
-            /**
-             * State
-             * @enum {string}
-             */
-            state: "connected" | "connect" | "external" | "unavailable";
-            /** Transport */
-            transport: string;
-        };
-        /** HostedConnectorCatalog */
-        HostedConnectorCatalog: {
-            /**
-             * Action
-             * @enum {string}
-             */
-            action: "configure" | "request" | "none";
-            /** Mcps */
-            mcps: components["schemas"]["HostedConnector"][];
-            /** Pending */
-            pending: string[];
-            /** Teams */
-            teams: components["schemas"]["HostedConnectorTeam"][];
-        };
-        /** HostedConnectorReceipt */
-        HostedConnectorReceipt: {
-            /** Id */
-            id: string;
-            /**
-             * Status
-             * @enum {string}
-             */
-            status: "created" | "pending" | "sharing_failed";
-        };
-        /** HostedConnectorSetup */
-        HostedConnectorSetup: {
-            /**
-             * Action
-             * @enum {string}
-             */
-            action: "configure" | "request";
-            /**
-             * Audience
-             * @default personal
-             * @enum {string}
-             */
-            audience: "personal" | "teams" | "organization";
-            /**
-             * Provider
-             * @enum {string}
-             */
-            provider: "pylon" | "linear";
-            /**
-             * Read Only
-             * @default true
-             */
-            read_only: boolean;
-            /**
-             * Region
-             * @default us
-             * @enum {string}
-             */
-            region: "us" | "eu";
-            /**
-             * Request Id
-             * @description Use a fresh UUID for each shared account and reuse it for retries.
-             */
-            request_id?: string;
-            /**
-             * Teams
-             * @default []
-             */
-            teams: string[];
-            /** Token */
-            token?: string | null;
-        };
-        /** HostedConnectorTeam */
-        HostedConnectorTeam: {
-            /** Id */
-            id: string;
-            /** In Organization */
-            in_organization: boolean;
-            /** Name */
-            name: string;
-        };
         /** Hyperparameters */
         Hyperparameters: {
             /** Batch Size */
@@ -38879,16 +38926,16 @@ export interface components {
              */
             group_search_base: string;
             /**
-             * Interval Minutes
-             * @default 30
-             */
-            interval_minutes: number;
-            /**
              * Litellm Match Field
              * @default user_email
              * @enum {string}
              */
             litellm_match_field: "user_email" | "user_id" | "sso_user_id";
+            /**
+             * Max Run Seconds
+             * @default 600
+             */
+            max_run_seconds: number;
             /**
              * Member Attribute
              * @default member
@@ -38899,6 +38946,11 @@ export interface components {
              * @default uid
              */
             member_lookup_attribute: string;
+            /**
+             * Schedule
+             * @default *\/30 * * * *
+             */
+            schedule: string;
             /**
              * Server Url
              * @default
@@ -40204,6 +40256,8 @@ export interface components {
             annotation_cost_per_page?: number | null;
             /** Annotation Cost Per Page Batches */
             annotation_cost_per_page_batches?: number | null;
+            /** Anthropic Auth Type */
+            anthropic_auth_type?: ("api_key" | "claude_subscription") | null;
             /** Anthropic Disable Workload Identity Federation */
             anthropic_disable_workload_identity_federation?: boolean | null;
             /** Anthropic Federation Rule Id */
@@ -41826,6 +41880,13 @@ export interface components {
              */
             client_secret?: string | null;
             /**
+             * Compression Mode
+             * @description How Headroom compresses the gateway turn. 'lossless' keeps messages and tool output as sent and only shrinks tool definitions by removing annotations such as examples, titles and deprecation flags, so it saves little and, unlike per-message compression, leaves tool output at full size. In either mode Headroom also cuts tool descriptions when its `HEADROOM_TOOL_DESC_MAX_CHARS` is set, and turn hooks installed on Headroom can defer tools or rewrite messages. 'lossy_inline' also summarizes tool output, saving far more but able to change answers, with no way for the model to get the original back. With 'lossy_inline' and several Headroom replicas, route each session to one replica by the `x-headroom-affinity` header LiteLLM sends.
+             * @default lossless
+             * @enum {string}
+             */
+            compression_mode: "lossless" | "lossy_inline";
+            /**
              * Confidence Threshold
              * @description Only block or mask when detection confidence >= this value; below threshold, allow or log_only.
              * @default 0.5
@@ -41978,10 +42039,21 @@ export interface components {
              */
             forward_messages_as_sent: boolean | null;
             /**
+             * Full Request Metadata
+             * @description Custom code guardrail: when true, apply_guardrail receives the request metadata as the proxy merged it, rather than a plain-data copy. Off by default
+             */
+            full_request_metadata?: boolean | null;
+            /**
              * Gateway Name
              * @description noma_v2 only: name of this gateway, used as the gateway_host label on Noma scans
              */
             gateway_name?: string | null;
+            /**
+             * Gateway Turn
+             * @description Off by default. Send Headroom the whole provider request and forward the request it returns, so the provider's prompt cache stays warm from turn to turn within a session. Headroom rewrites tool definitions, so a session's first request cannot reuse a prompt cache written without this option, which can make short sessions cost more. Requests with tools or history call Headroom, so a hung Headroom delays them by `timeout` until the call is paused. Needs headroom-ai 0.44.0 or later; an older Headroom is detected and served by per-message compression instead.
+             * @default false
+             */
+            gateway_turn: boolean;
             /**
              * Grounding Check
              * @description Enable grounding verification to ensure output is grounded in provided context.
@@ -43660,12 +43732,74 @@ export interface components {
             /** Key */
             key: string;
         };
+        /** MemoryFact */
+        MemoryFact: {
+            /** Can Edit */
+            can_edit: boolean;
+            /** Created At */
+            created_at?: string | null;
+            /** Created By */
+            created_by?: string | null;
+            /** Key */
+            key: string;
+            /** Memory Id */
+            memory_id: string;
+            /** Metadata */
+            metadata?: unknown | null;
+            /**
+             * Scope
+             * @enum {string}
+             */
+            scope: "personal" | "team" | "org" | "agent";
+            /** Scope Id */
+            scope_id: string;
+            /** Team Id */
+            team_id?: string | null;
+            /** Updated At */
+            updated_at?: string | null;
+            /** Updated By */
+            updated_by?: string | null;
+            /** User Id */
+            user_id?: string | null;
+            /** Value */
+            value: string;
+        };
         /** MemoryListResponse */
         MemoryListResponse: {
             /** Memories */
             memories: components["schemas"]["LiteLLM_MemoryRow"][];
             /** Total */
             total: number;
+        };
+        /** MemorySearchResponse */
+        MemorySearchResponse: {
+            /** Memories */
+            memories: components["schemas"]["MemoryFact"][];
+            /** Spaces */
+            spaces: components["schemas"]["MemorySpace"][];
+            /** Total */
+            total: number;
+        };
+        /** MemorySettings */
+        MemorySettings: {
+            /** Embedding Model */
+            embedding_model: string | null;
+            /** Enabled */
+            enabled: boolean;
+            /** S3 Vector Index */
+            s3_vector_index: string | null;
+        };
+        /** MemorySpace */
+        MemorySpace: {
+            /** Name */
+            name: string;
+            /**
+             * Scope
+             * @enum {string}
+             */
+            scope: "personal" | "team" | "org" | "agent";
+            /** Scope Id */
+            scope_id: string;
         };
         /** MemoryUpdateRequest */
         MemoryUpdateRequest: {
@@ -44202,6 +44336,33 @@ export interface components {
         MoyaiConnectStartResponse: {
             /** Connect Url */
             connect_url: string;
+        };
+        /** MultiChoiceAnswer */
+        MultiChoiceAnswer: {
+            /**
+             * Choices
+             * @description The choices at 0.5 or above, in the question's order
+             */
+            choices: string[];
+            /**
+             * Multiple
+             * @constant
+             */
+            multiple: true;
+            /**
+             * Probabilities
+             * @description Each choice's own probability, which need not add up to 1
+             */
+            probabilities: {
+                [key: string]: number;
+            };
+            /**
+             * Type
+             * @constant
+             */
+            type: "choice";
+        } & {
+            [key: string]: unknown;
         };
         /**
          * MutualTLSSecurityScheme
@@ -45333,9 +45494,15 @@ export interface components {
         };
         /** OpenAIBoxAnswer */
         OpenAIBoxAnswer: {
-            box: components["schemas"]["DecisionsBox"];
+            /** @description Null when the model finds no such object in the image */
+            box: components["schemas"]["DecisionsBox"] | null;
             /** Confidence */
             confidence: number | null;
+            /**
+             * Found
+             * @description How likely the object is in the image at all
+             */
+            found?: number | null;
             /** Name */
             name: string | null;
             /**
@@ -47638,6 +47805,14 @@ export interface components {
              * @constant
              */
             ttl_seconds: 300;
+        };
+        /** PromptCacheMonitoringUpdate */
+        PromptCacheMonitoringUpdate: {
+            /**
+             * Prompt Cache Alerts Enabled
+             * @description Enable or disable prompt cache alerts.
+             */
+            prompt_cache_alerts_enabled: boolean;
         };
         /** PromptCacheOptions */
         PromptCacheOptions: {
@@ -50311,6 +50486,25 @@ export interface components {
              */
             type: "tool_search_output";
         };
+        /** ResponsesAPIAllowedToolsToolChoice */
+        ResponsesAPIAllowedToolsToolChoice: {
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "auto" | "required";
+            /** Tools */
+            tools: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Type
+             * @constant
+             */
+            type: "allowed_tools";
+        } & {
+            [key: string]: unknown;
+        };
         /** ResponsesAPIBackgroundOptions */
         ResponsesAPIBackgroundOptions: {
             /**
@@ -50370,6 +50564,7 @@ export interface components {
             safety_identifier?: string | null;
             /** Service Tier */
             service_tier?: string | null;
+            storage_routing?: components["schemas"]["ResponsesAPIStorageRouting"] | null;
             /** Store */
             store?: boolean | null;
             /** Stream */
@@ -50535,7 +50730,7 @@ export interface components {
                 [key: string]: unknown;
             } | null;
             /** Tool Choice */
-            tool_choice?: ("none" | "auto" | "required") | components["schemas"]["ToolChoiceAllowedParam"] | components["schemas"]["ToolChoiceTypesParam"] | components["schemas"]["ToolChoiceFunctionParam"] | components["schemas"]["ToolChoiceMcpParam"] | components["schemas"]["ToolChoiceCustomParam"] | components["schemas"]["ToolChoiceApplyPatchParam"] | components["schemas"]["ToolChoiceShellParam"] | null;
+            tool_choice?: components["schemas"]["ResponsesAPIAllowedToolsToolChoice"] | ("none" | "auto" | "required") | components["schemas"]["ToolChoiceAllowedParam"] | components["schemas"]["ToolChoiceTypesParam"] | components["schemas"]["ToolChoiceFunctionParam"] | components["schemas"]["ToolChoiceMcpParam"] | components["schemas"]["ToolChoiceCustomParam"] | components["schemas"]["ToolChoiceApplyPatchParam"] | components["schemas"]["ToolChoiceShellParam"] | null;
             /** Tools */
             tools?: (components["schemas"]["FunctionTool"] | components["schemas"]["FileSearchTool"] | components["schemas"]["ComputerTool"] | components["schemas"]["ComputerUsePreviewTool"] | components["schemas"]["WebSearchTool"] | components["schemas"]["Mcp"] | components["schemas"]["CodeInterpreter"] | components["schemas"]["ImageGeneration"] | components["schemas"]["LocalShell"] | components["schemas"]["FunctionShellTool"] | components["schemas"]["CustomTool"] | components["schemas"]["NamespaceTool"] | components["schemas"]["ToolSearchTool"] | components["schemas"]["WebSearchPreviewTool"] | components["schemas"]["ApplyPatchTool"])[] | components["schemas"]["ResponseFunctionToolCall"][] | {
                 [key: string]: unknown;
@@ -50549,6 +50744,11 @@ export interface components {
             user?: string | null;
         } & {
             [key: string]: unknown;
+        };
+        /** ResponsesAPIStorageRouting */
+        ResponsesAPIStorageRouting: {
+            /** Routing Key */
+            routing_key?: string | null;
         };
         /** ResponsesAPIStreamOptions */
         ResponsesAPIStreamOptions: {
@@ -51221,6 +51421,15 @@ export interface components {
             values: {
                 [key: string]: unknown;
             };
+        };
+        /** SaveMemory */
+        SaveMemory: {
+            /** Content */
+            content: string;
+            /** Scope */
+            scope?: ("personal" | "team" | "org" | "agent") | null;
+            /** Scope Id */
+            scope_id?: string | null;
         };
         /**
          * ScheduledJobStaggerSettings
@@ -51963,6 +52172,7 @@ export interface components {
             /** Type */
             type: "shell" | string;
         };
+        SingleOrMultiChoiceAnswer: components["schemas"]["ChoiceAnswer"] | components["schemas"]["MultiChoiceAnswer"];
         /**
          * Skill
          * @description Represents a skill from the Anthropic Skills API
@@ -52754,23 +52964,9 @@ export interface components {
              */
             anthropic_workspace_ids: string[];
             /**
-             * Azure Cost Management Scopes
-             * @description Azure Cost Management scopes summed as the Azure bill, such as /subscriptions/<id> or /subscriptions/<id>/resourceGroups/<name>. Required for the azure provider
-             * @default []
-             */
-            azure_cost_management_scopes: string[];
-            /**
-             * Azure Cost Service Names
-             * @description Limit the Azure bill to these Cost Management ServiceName values; empty counts every charge in the scopes, which fits a subscription or resource group that holds only model deployments
-             * @default []
-             */
-            azure_cost_service_names: string[];
-            /**
              * Bedrock Cost Explorer Services
-             * @description AWS Cost Explorer SERVICE names summed as the Bedrock bill. Models sold through AWS Marketplace are billed under their own service name, so list each one LiteLLM calls
-             * @default [
-             *       "Amazon Bedrock"
-             *     ]
+             * @description Limit the Bedrock bill to these AWS Cost Explorer SERVICE names; empty sums every Bedrock service: Amazon Bedrock, Amazon Bedrock Service, and each '<model> (Amazon Bedrock Edition)' service that a third-party model is billed under
+             * @default []
              */
             bedrock_cost_explorer_services: string[];
             /**
@@ -52779,25 +52975,6 @@ export interface components {
              * @default []
              */
             bedrock_linked_account_ids: string[];
-            /**
-             * Gcp Billing Export Table
-             * @description The Cloud Billing standard usage cost export table in BigQuery, as <project>.<dataset>.<table>. Required for the vertex_ai provider
-             */
-            gcp_billing_export_table?: string | null;
-            /**
-             * Gcp Billing Project Ids
-             * @description Scope the Google Cloud bill to these project ids; empty compares against every project in the export. Captured spend is never scoped, so list every project LiteLLM's Vertex AI traffic uses
-             * @default []
-             */
-            gcp_billing_project_ids: string[];
-            /**
-             * Gcp Billing Service Names
-             * @description service.description values in the export summed as the Vertex AI bill. Partner models are billed under their own service name, so list each one LiteLLM calls
-             * @default [
-             *       "Vertex AI"
-             *     ]
-             */
-            gcp_billing_service_names: string[];
             /**
              * Lookback Days
              * @default 7
@@ -52815,7 +52992,7 @@ export interface components {
              *       "openai"
              *     ]
              */
-            providers: ("openai" | "bedrock" | "azure" | "vertex_ai" | "anthropic")[];
+            providers: ("openai" | "bedrock" | "anthropic")[];
             /**
              * Settle Days
              * @description Most recent UTC days left out of the window, today included, so a bill that lags is not read early
@@ -54653,6 +54830,7 @@ export interface components {
             }[] | null;
             /** Drop Params */
             drop_params?: boolean | null;
+            extra_body?: components["schemas"]["JsonValue"];
             instructions?: components["schemas"]["JsonValue"];
             /** Messages */
             messages?: {
@@ -57987,101 +58165,6 @@ export interface components {
             /** Status */
             status?: ("pending" | "running" | "paused" | "completed" | "failed") | null;
         };
-        /** WrappedDay */
-        WrappedDay: {
-            /**
-             * Date
-             * Format: date
-             */
-            date: string;
-            /** Requests */
-            requests: number;
-        };
-        /** WrappedGrowth */
-        WrappedGrowth: {
-            /** First Month */
-            first_month: number;
-            /** Last Month */
-            last_month: number;
-            /** Multiple */
-            multiple: number;
-        };
-        /** WrappedInsights */
-        WrappedInsights: {
-            /** Breakout Multiple */
-            breakout_multiple: number | null;
-            growth: components["schemas"]["WrappedGrowth"] | null;
-            /** Longest Streak Days */
-            longest_streak_days: number;
-            top_ai_tool: components["schemas"]["WrappedRank"] | null;
-            /** Top Model Share */
-            top_model_share: number | null;
-        };
-        /** WrappedProvider */
-        WrappedProvider: {
-            /** Name */
-            name: string | null;
-            /** Percent */
-            percent: number;
-        };
-        /** WrappedRank */
-        WrappedRank: {
-            /** Name */
-            name: string;
-            /** Requests */
-            requests: number;
-        };
-        /** WrappedStatus */
-        WrappedStatus: {
-            /**
-             * Status
-             * @enum {string}
-             */
-            status: "preparing" | "partial";
-        };
-        /** WrappedSummary */
-        WrappedSummary: {
-            /** Busiest Weekday */
-            busiest_weekday: string;
-            /** Cache Savings */
-            cache_savings: number;
-            /** Daily Requests */
-            daily_requests: components["schemas"]["WrappedDay"][];
-            /**
-             * Gateway Level
-             * @enum {string}
-             */
-            gateway_level: "active" | "single_model" | "multi_model" | "multi_provider";
-            insights?: components["schemas"]["WrappedInsights"] | null;
-            /** Models Used */
-            models_used: number;
-            /** Monthly Requests */
-            monthly_requests: number[];
-            /** Partial */
-            partial: boolean;
-            peak_day: components["schemas"]["WrappedDay"];
-            /** Providers */
-            providers: components["schemas"]["WrappedProvider"][];
-            /** Top Agents */
-            top_agents: components["schemas"]["WrappedRank"][];
-            /** Top Clients */
-            top_clients: components["schemas"]["WrappedRank"][];
-            /** Top Model */
-            top_model: string | null;
-            /**
-             * Top Models
-             * @default []
-             */
-            top_models: components["schemas"]["WrappedRank"][];
-            /** Total Requests */
-            total_requests: number;
-            /** Total Spend */
-            total_spend: number;
-            /** Total Tokens */
-            total_tokens: number;
-            /** Year */
-            year: number;
-        };
         /** _A2AJsonRpcResponse */
         _A2AJsonRpcResponse: {
             /** Error */
@@ -58420,6 +58503,8 @@ export interface components {
             annotation_cost_per_page?: number | null;
             /** Annotation Cost Per Page Batches */
             annotation_cost_per_page_batches?: number | null;
+            /** Anthropic Auth Type */
+            anthropic_auth_type?: ("api_key" | "claude_subscription") | null;
             /** Anthropic Disable Workload Identity Federation */
             anthropic_disable_workload_identity_federation?: boolean | null;
             /** Anthropic Federation Rule Id */
@@ -60443,7 +60528,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["AlertMonitoringUpdate"] | components["schemas"]["ModelDeprecationMonitoringUpdate"] | components["schemas"]["AlertThresholdsUpdate"];
+                "application/json": components["schemas"]["AlertMonitoringUpdate"] | components["schemas"]["ModelDeprecationMonitoringUpdate"] | components["schemas"]["PromptCacheMonitoringUpdate"] | components["schemas"]["AlertThresholdsUpdate"];
             };
         };
         responses: {
@@ -61197,6 +61282,146 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Artifact"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_artifact_comments_artifact__artifact_id__comments_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                artifact_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ArtifactThreads"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    add_artifact_comment_artifact__artifact_id__comments_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                artifact_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ArtifactCommentInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_artifact_comment_artifact__artifact_id__comments__comment_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                artifact_id: string;
+                comment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    resolve_artifact_comment_artifact__artifact_id__comments__comment_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                artifact_id: string;
+                comment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ArtifactResolution"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: boolean;
+                    };
                 };
             };
             /** @description Validation Error */
@@ -67165,7 +67390,7 @@ export interface operations {
                     } | {
                         /**
                          * Instructions
-                         * @description What to find in the input's image
+                         * @description What to find, and in which image when there are several. On Eevo and TypeSafe, input_image parts are named litellm_image_1, litellm_image_2 and so on, in the order they appear, and a question can use those names. From 10 images the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position
                          */
                         instructions: string;
                         /**
@@ -70309,7 +70534,7 @@ export interface operations {
         parameters: {
             query?: {
                 /** @description Number of keys to get. Will return Top 'n' keys. */
-                limit?: number;
+                limit?: number | null;
             };
             header?: never;
             path?: never;
@@ -76617,6 +76842,26 @@ export interface operations {
             };
         };
     };
+    memory_settings_memory_settings_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemorySettings"];
+                };
+            };
+        };
+    };
     milvus_proxy_route_milvus__endpoint__get: {
         parameters: {
             query?: never;
@@ -78732,6 +78977,7 @@ export interface operations {
                     safety_identifier?: string | null;
                     /** Service Tier */
                     service_tier?: string | null;
+                    storage_routing?: components["schemas"]["ResponsesAPIStorageRouting"] | null;
                     /** Store */
                     store?: boolean | null;
                     /** Stream */
@@ -82703,6 +82949,7 @@ export interface operations {
                     safety_identifier?: string | null;
                     /** Service Tier */
                     service_tier?: string | null;
+                    storage_routing?: components["schemas"]["ResponsesAPIStorageRouting"] | null;
                     /** Store */
                     store?: boolean | null;
                     /** Stream */
@@ -85264,8 +85511,8 @@ export interface operations {
                 start_date: string;
                 /** @description Last UTC day of the range, YYYY-MM-DD, inclusive */
                 end_date: string;
-                /** @description Provider whose bill to compare against. openai needs OPENAI_ADMIN_KEY and anthropic needs ANTHROPIC_ADMIN_KEY set on the proxy, anthropic scoped by spend_capture_rate_check.anthropic_workspace_ids; bedrock reads AWS Cost Explorer with the proxy's AWS credentials and azure reads Azure Cost Management with the proxy's Azure identity and vertex_ai reads the Cloud Billing BigQuery export with the proxy's Google credentials, all three scoped by general_settings.spend_capture_rate_check */
-                provider?: "openai" | "bedrock" | "azure" | "vertex_ai" | "anthropic";
+                /** @description Provider whose bill to compare against. openai needs OPENAI_ADMIN_KEY and anthropic needs ANTHROPIC_ADMIN_KEY set on the proxy, anthropic scoped by spend_capture_rate_check.anthropic_workspace_ids; bedrock reads AWS Cost Explorer with the proxy's AWS credentials, scoped by general_settings.spend_capture_rate_check */
+                provider?: "openai" | "bedrock" | "anthropic";
                 /** @description Ratio under which the report flags below_threshold */
                 threshold?: number;
                 /** @description Ratio over which the report flags above_threshold */
@@ -86150,7 +86397,7 @@ export interface operations {
                 "application/json": {
                     /**
                      * Assets
-                     * @description TypeSafe only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
+                     * @description TypeSafe, Eevo and Bivia only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
                      */
                     assets?: {
                         [key: string]: {
@@ -86285,7 +86532,7 @@ export interface operations {
                         }) | ({
                             /**
                              * Instructions
-                             * @description What to find, and in which image, such as 'the coffee mug in `photo`'
+                             * @description What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position
                              */
                             instructions: string | {
                                 [key: string]: unknown;
@@ -86331,7 +86578,7 @@ export interface operations {
                     request: {
                         /**
                          * Assets
-                         * @description TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
+                         * @description TypeSafe, Eevo and Bivia only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
                          */
                         assets?: {
                             [key: string]: {
@@ -86479,7 +86726,7 @@ export interface operations {
                             }) | ({
                                 /**
                                  * Instructions
-                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'
+                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position
                                  */
                                 instructions: string | {
                                     [key: string]: unknown;
@@ -91887,7 +92134,7 @@ export interface operations {
                     } | {
                         /**
                          * Instructions
-                         * @description What to find in the input's image
+                         * @description What to find, and in which image when there are several. On Eevo and TypeSafe, input_image parts are named litellm_image_1, litellm_image_2 and so on, in the order they appear, and a question can use those names. From 10 images the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position
                          */
                         instructions: string;
                         /**
@@ -93308,59 +93555,6 @@ export interface operations {
             };
         };
     };
-    hosted_connector_catalog_v1_mcp_connectors_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HostedConnectorCatalog"];
-                };
-            };
-        };
-    };
-    setup_hosted_connector_v1_mcp_connectors_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["HostedConnectorSetup"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HostedConnectorReceipt"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     discover_mcp_servers_v1_mcp_discover_get: {
         parameters: {
             query?: {
@@ -94522,6 +94716,10 @@ export interface operations {
                 key_prefix?: string | null;
                 /** @description Match entries whose key starts with this value or whose memory_id equals it. Takes precedence over `key_prefix` and `key` when provided. */
                 search?: string | null;
+                /** @description Search memory content. An empty query lists recent memories. */
+                query?: string | null;
+                scope?: ("personal" | "team" | "org" | "agent") | null;
+                scope_id?: string | null;
                 page?: number;
                 page_size?: number;
             };
@@ -94537,7 +94735,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["MemoryListResponse"];
+                    "application/json": components["schemas"]["MemorySearchResponse"] | components["schemas"]["MemoryListResponse"];
                 };
             };
             /** @description Validation Error */
@@ -94560,7 +94758,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["MemoryCreateRequest"];
+                "application/json": components["schemas"]["SaveMemory"] | components["schemas"]["MemoryCreateRequest"];
             };
         };
         responses: {
@@ -94570,7 +94768,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["LiteLLM_MemoryRow"];
+                    "application/json": components["schemas"]["MemoryFact"] | components["schemas"]["LiteLLM_MemoryRow"];
                 };
             };
             /** @description Validation Error */
@@ -94601,7 +94799,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["LiteLLM_MemoryRow"];
+                    "application/json": components["schemas"]["MemoryFact"] | components["schemas"]["LiteLLM_MemoryRow"];
                 };
             };
             /** @description Validation Error */
@@ -94626,7 +94824,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["MemoryUpdateRequest"];
+                "application/json": components["schemas"]["EditMemory"] | components["schemas"]["MemoryUpdateRequest"];
             };
         };
         responses: {
@@ -94636,7 +94834,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["LiteLLM_MemoryRow"];
+                    "application/json": components["schemas"]["MemoryFact"] | components["schemas"]["LiteLLM_MemoryRow"];
                 };
             };
             /** @description Validation Error */
@@ -95273,6 +95471,7 @@ export interface operations {
                     safety_identifier?: string | null;
                     /** Service Tier */
                     service_tier?: string | null;
+                    storage_routing?: components["schemas"]["ResponsesAPIStorageRouting"] | null;
                     /** Store */
                     store?: boolean | null;
                     /** Stream */
@@ -95816,7 +96015,7 @@ export interface operations {
                 "application/json": {
                     /**
                      * Assets
-                     * @description TypeSafe only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
+                     * @description TypeSafe, Eevo and Bivia only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
                      */
                     assets?: {
                         [key: string]: {
@@ -95951,7 +96150,7 @@ export interface operations {
                         }) | ({
                             /**
                              * Instructions
-                             * @description What to find, and in which image, such as 'the coffee mug in `photo`'
+                             * @description What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position
                              */
                             instructions: string | {
                                 [key: string]: unknown;
@@ -95997,7 +96196,7 @@ export interface operations {
                     request: {
                         /**
                          * Assets
-                         * @description TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
+                         * @description TypeSafe, Eevo and Bivia only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
                          */
                         assets?: {
                             [key: string]: {
@@ -96145,7 +96344,7 @@ export interface operations {
                             }) | ({
                                 /**
                                  * Instructions
-                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'
+                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position
                                  */
                                 instructions: string | {
                                     [key: string]: unknown;
@@ -100042,38 +100241,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    get_wrapped_summary_wrapped_summary_get: {
-        parameters: {
-            query?: {
-                /** @description Calendar year, defaults to the current UTC year */
-                year?: number | null;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["WrappedSummary"] | components["schemas"]["WrappedStatus"] | null;
                 };
             };
             /** @description Validation Error */

@@ -27,7 +27,7 @@ import type { Team } from "../key_team_helpers/key_list";
 import { type CredentialItem, type ProviderCreateInfo, credentialCreateCall, modelAvailableCall } from "../networking";
 import CredentialModal from "../model_add/CredentialModal";
 import { federatedProviderOf } from "../model_add/credential_federation";
-import { buildCredential, type CredentialSubmission } from "../model_add/credential_form_helpers";
+import { buildNewCredential, type CredentialSubmission } from "../model_add/credential_form_helpers";
 import { ProviderLogo } from "../molecules/models/ProviderLogo";
 import AccessGroupTagsCombobox from "./AccessGroupTagsCombobox";
 import AdvancedSettings from "./advanced_settings";
@@ -116,7 +116,7 @@ const AddModelForm: React.FC<AddModelFormProps> = ({
   const selectedAuthType = authTypesFor(selectedProvider).find(({ id }) => id === selectedAuthTypeId);
 
   const handleCreateCredential = async (submission: CredentialSubmission) => {
-    const credential = buildCredential(submission, submission.credential_values);
+    const credential = buildNewCredential(submission);
     try {
       await credentialCreateCall(accessToken, credential);
     } catch (error) {

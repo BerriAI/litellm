@@ -45,6 +45,8 @@ from litellm.constants import (
     SESSION_ID_OMITTED_METADATA_KEY,
     TERMINAL_RESPONSE_STATUSES,
 )
+from litellm.cost.shared.guardrail_cost import guardrail_entries
+from litellm.cost.shared.response_usage import requested_background_options
 from litellm.exceptions import EndpointNotSupportedByModelError, RateLimitError
 from litellm.integrations.custom_guardrail import (
     ModifyResponseException,
@@ -68,6 +70,7 @@ from litellm.litellm_core_utils.litellm_logging import (
 from litellm.litellm_core_utils.socket_logging import collect_socket_logging
 from litellm.litellm_core_utils.token_counter import usage_tokenizer_model
 from litellm.litellm_core_utils.tool_fields import TOOL_FIELDS, first_validation_error
+from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.llms.openai.responses.guardrail_translation.handler import (
     OpenAIResponsesHandler,
     build_blocked_response,
@@ -90,6 +93,7 @@ from litellm.proxy.common_request_processing import (
     cost_headers,
     create_response,
     proxy_exception_from_route_error,
+    refuse_response_vector_stores_the_key_may_not_use,
     refuse_s3_media_the_key_may_not_read,
     resolve_counted_tool_fields,
     resolve_litellm_call_id,
@@ -607,14 +611,15 @@ async def responses_api(
                             response.id,
                         )
                         raise Exception("No model_id found in response hidden params")
+                    request_data: Final = _PROXY_SERVER_REQUEST_ADAPTER.validate_python(processor.data)
                     await managed_files_obj.store_unified_object_id(
                         unified_object_id=response.id,
-                        file_object=response,
+                        file_object=_with_requested_background_options(response, request_data),
                         litellm_parent_otel_span=None,
                         model_object_id=decrypted_response_id(response.id),
                         file_purpose="response",
                         user_api_key_dict=user_api_key_dict,
-                        request_tags=_background_response_spend_tags(processor.data),
+                        request_tags=_background_response_spend_tags(request_data),
                         persist_attribution=True,
                     )
 
@@ -1252,6 +1257,17 @@ def _without_managed_background_marker(request_data: Mapping[str, object]) -> Ma
     }
 
 
+def _with_requested_background_options(
+    response: ResponsesAPIResponse, data: Mapping[str, object]
+) -> ResponsesAPIResponse:
+    """The response as it is stored for billing. The provider does not report the completion window back, and it
+    picks the rate the finished response is billed at."""
+    background_options: Final = requested_background_options(data)
+    if background_options is None:
+        return response
+    return response.model_copy(update={"background_options": dict(background_options)})
+
+
 def _streamed_background_data_generator(
     select_data_generator: Callable[..., AsyncIterator[str | bytes]],
     proxy_logging_obj: "ProxyLogging",
@@ -1266,11 +1282,16 @@ def _streamed_background_data_generator(
     managed_files_hook: Final = _managed_files_hook(proxy_logging_obj)
     if managed_files_hook is None:
         return chunks
-    track_untracked: Final = partial(
-        managed_files_hook.track_untracked_background_response,
-        user_api_key_dict=user_api_key_dict,
-        request_tags=_background_response_spend_tags(request_data),
-    )
+    request_tags: Final = _background_response_spend_tags(request_data)
+
+    async def track_untracked(response_id: str, completed: ResponsesAPIResponse) -> bool:
+        return await managed_files_hook.track_untracked_background_response(
+            response_id,
+            _with_requested_background_options(completed, request_data),
+            user_api_key_dict=user_api_key_dict,
+            request_tags=request_tags,
+        )
+
     return _bill_streamed_background_response(
         response, chunks, partial(_bill_finished_stream, track_untracked=track_untracked)
     )
@@ -1994,6 +2015,14 @@ async def _responses_input_tokens(
             litellm_call_id,
             model_name,
         )
+    except litellm.BadRequestError as e:
+        return rejected_token_count(
+            _responses_invalid_request_response(
+                message=str(e.message), param=e.param, code=None, body_call_id=body_call_id
+            ),
+            litellm_call_id,
+            model_name,
+        )
     except Exception as e:
         return rejected_token_count(
             _responses_invalid_request_response(
@@ -2181,6 +2210,16 @@ def _resolve_responses_ws_session_limit_seconds() -> float:
         return default
 
 
+_RESPONSES_WS_FIRST_FRAME_TYPES: Final = frozenset(
+    {
+        "response.create",
+        "content_part_buffer.create",
+        "content_part_buffer.append",
+        "content_part_buffer.delete",
+    }
+)
+
+
 async def _read_ws_model_from_first_frame(
     websocket: WebSocket,
     query_model: str | None = None,
@@ -2208,10 +2247,13 @@ async def _read_ws_model_from_first_frame(
         await websocket.close(code=1008, reason="Invalid JSON in first message")
         return None
 
-    if first_event is None or first_event.get("type") != "response.create":
+    first_type: Final = first_event.get("type") if first_event is not None else None
+    if not isinstance(first_type, str) or first_type not in _RESPONSES_WS_FIRST_FRAME_TYPES:
         await websocket.send_text(
             responses_ws_error_frame(
-                400, "invalid_request_error", "First message must be a response.create JSON object."
+                400,
+                "invalid_request_error",
+                "First message must be a response.create or content_part_buffer JSON object.",
             )
         )
         await websocket.close(code=1008, reason="Invalid first message")
@@ -2327,7 +2369,6 @@ async def _enforce_responses_ws_first_frame_model_auth(
 
 
 _WS_FRAME: Final = TypeAdapter(dict[str, object])
-_GUARDRAIL_INFORMATION: Final = TypeAdapter(list[dict[str, object]])
 _PII_TOKENS: Final = TypeAdapter(dict[str, str])
 _GUARDRAIL_INFORMATION_KEY: Final = "standard_logging_guardrail_information"
 _GUARDED_FRAME_FIELDS: Final = ("input", "instructions", "tools", "tool_choice", "extra_body")
@@ -2404,6 +2445,16 @@ async def _refuse_s3_media_this_proxy_bars(data: Mapping[str, object], user_api_
     )
 
 
+async def _refuse_vector_stores_the_key_may_not_use(
+    data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth
+) -> None:
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    await refuse_response_vector_stores_the_key_may_not_use(
+        data, user_api_key_dict, proxy_logging_obj.get_proxy_hook("managed_files")
+    )
+
+
 async def _bill_rejected_frame(
     user_api_key_dict: UserAPIKeyAuth,
     exception: Exception,
@@ -2456,6 +2507,9 @@ def _responses_ws_frame_guard(
     team_object: Callable[[UserAPIKeyAuth], Awaitable[LiteLLM_TeamTable | None]] = _key_team_object,
     refuse_s3_media: Callable[[Mapping[str, object], UserAPIKeyAuth], Awaitable[None]] = (
         _refuse_s3_media_this_proxy_bars
+    ),
+    refuse_vector_stores: Callable[[Mapping[str, object], UserAPIKeyAuth], Awaitable[None]] = (
+        _refuse_vector_stores_the_key_may_not_use
     ),
 ) -> ResponsesWsFrameGuard:
     """Socket admission skips guardrails (the first frame's ``input`` is not part of the admitted request), so every
@@ -2529,6 +2583,7 @@ def _responses_ws_frame_guard(
         try:
             _reject_guarded_field_beside_nested_response(frame_obj, nested)
             await refuse_s3_media({**frame_obj, **body, "model": model}, user_api_key_dict)
+            await refuse_vector_stores({**frame_obj, **body, "model": model}, user_api_key_dict)
             await _check_frame_may_modify_guardrails(selection_sources, user_api_key_dict, team_object)
             frame_data: Final = {
                 **turn_data,
@@ -2938,7 +2993,7 @@ def _with_guardrail_information(
     bucket: Final = request_data.get(metadata_key)
     fields: Final = _WS_FRAME.validate_python(bucket) if isinstance(bucket, dict) else {}
     recorded: Final = (*_recorded_guardrail_information(fields), *records)
-    return {**request_data, metadata_key: {**fields, _GUARDRAIL_INFORMATION_KEY: [dict(record) for record in recorded]}}
+    return {**request_data, metadata_key: {**fields, _GUARDRAIL_INFORMATION_KEY: list(recorded)}}
 
 
 def _first_frame_request_recorder(failed_turns: _FailedTurns, failure: Exception) -> _RejectedFrameBiller:
@@ -2987,7 +3042,7 @@ def _recorded_guardrail_information(bucket: object) -> tuple[Mapping[str, object
     recorded: Final = (
         _WS_FRAME.validate_python(bucket).get(_GUARDRAIL_INFORMATION_KEY) if isinstance(bucket, dict) else None
     )
-    return tuple(_GUARDRAIL_INFORMATION.validate_python(recorded)) if recorded else ()
+    return tuple(entry for entry in guardrail_entries(recorded) if is_str_keyed_mapping(entry))
 
 
 async def _responses_websocket_session(

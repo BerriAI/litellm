@@ -8,12 +8,20 @@ import pytest
 from fastapi import HTTPException
 from mcp.types import CallToolResult, TextContent
 
+import litellm
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.artifacts import limits, service
-from litellm.proxy.mcp_server.artifact_tools import artifact_tool_definitions, dispatch_artifact_tool
+from litellm.proxy.mcp_server.artifact_tools import (
+    ARTIFACTS_MCP_ID,
+    artifact_tool_definitions,
+    dispatch_artifact_tool,
+)
+from litellm.responses.streaming_iterator import drain_logging_tasks
 from tests.unit.proxy.artifacts.fakes import fake_prisma, published_minutes_apart, stored_pages
+from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
 OWNER_KEY = UserAPIKeyAuth(user_id="owner", team_id="team-a")
 OTHER_KEY = UserAPIKeyAuth(user_id="out")
@@ -22,7 +30,8 @@ ADMIN_KEY = UserAPIKeyAuth(user_id="root", user_role=LitellmUserRoles.PROXY_ADMI
 
 
 @pytest.fixture
-def prisma(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+def prisma(monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores) -> SimpleNamespace:
+    rust_auth_stores.team.rows["team-a"] = {"team_id": "team-a"}
     database = fake_prisma()
     monkeypatch.setattr(proxy_server, "prisma_client", database)
     monkeypatch.setattr(proxy_server, "general_settings", {"artifacts_enabled": True})
@@ -123,6 +132,8 @@ async def test_tools_keep_the_same_schemas_and_require_activation_to_access_arti
         "litellm_delete_artifact",
         "litellm_find_artifacts",
         "litellm_share_artifact",
+        "litellm_list_artifact_comments",
+        "litellm_resolve_artifact_comments",
     ]
 
     published = await _publish()
@@ -200,7 +211,7 @@ async def test_a_request_pinned_to_servers_or_a_toolset_gets_no_artifact_tools_a
     assert await artifact_tool_definitions(pinned_to_a_toolset) == ()
     assert (await _call_gateway_tool("litellm_publish_artifact", publish, pinned_to_a_toolset)).is_error
     assert prisma.db.litellm_artifacttable.rows == {}
-    assert len(await artifact_tool_definitions(OWNER_KEY, ())) == 5
+    assert len(await artifact_tool_definitions(OWNER_KEY, ())) == 7
 
 
 @pytest.mark.asyncio
@@ -553,6 +564,8 @@ async def test_a_call_that_cannot_succeed_is_refused_before_any_guardrail_is_giv
         "litellm_delete_artifact",
         "litellm_find_artifacts",
         "litellm_share_artifact",
+        "litellm_list_artifact_comments",
+        "litellm_resolve_artifact_comments",
         "some_upstream_tool",
     ],
 )
@@ -1129,6 +1142,8 @@ async def test_builtin_artifacts_server_allows_scoped_artifacts_only_access(pris
         "litellm_delete_artifact",
         "litellm_find_artifacts",
         "litellm_share_artifact",
+        "litellm_list_artifact_comments",
+        "litellm_resolve_artifact_comments",
     ]
     assert await artifact_tool_definitions(OWNER_KEY, scoped_to=["github"]) == ()
 
@@ -1136,7 +1151,7 @@ async def test_builtin_artifacts_server_allows_scoped_artifacts_only_access(pris
         user_id="owner",
         mcp_session_resource_server_ids=(ARTIFACTS_MCP_ID,),
     )
-    assert len(await artifact_tool_definitions(session_scoped_to_artifacts)) == 5
+    assert len(await artifact_tool_definitions(session_scoped_to_artifacts)) == 7
 
 
 @pytest.mark.asyncio
@@ -1154,6 +1169,8 @@ async def test_builtin_artifacts_server_in_process_listing_and_health(prisma):
         "litellm_delete_artifact",
         "litellm_find_artifacts",
         "litellm_share_artifact",
+        "litellm_list_artifact_comments",
+        "litellm_resolve_artifact_comments",
     ]
 
     no_user_page = await global_mcp_server_manager.get_tools_page(
@@ -1370,7 +1387,7 @@ async def test_builtin_artifacts_guardrails_lookup_and_optional_catalog_pages(pr
 
     caller = UserAPIKeyAuth(user_id="owner", api_key="k-owner")
     page = await global_mcp_server_manager.get_tools_page(server, user_api_key_auth=caller)
-    assert len(page.tools) == 5
+    assert len(page.tools) == 7
     resolved = global_mcp_server_manager.get_mcp_server_from_tool_name(
         f"{ARTIFACTS_MCP_NAME}-{LIST_ARTIFACTS_TOOL_NAME}"
     )
@@ -1701,3 +1718,56 @@ async def test_file_publish_accepts_null_optional_fields_and_rejects_unknown_key
         OWNER_KEY,
     )
     assert unknown.is_error and "bogus" in _text(unknown)
+
+
+@pytest.mark.asyncio
+async def test_comment_tools_follow_access_and_keep_feedback_across_republishing(prisma: SimpleNamespace):
+    published: Final = await _publish(format="markdown", content="Review this")
+    artifact_id: Final = str(published["artifact_id"])
+    target: Final = {"artifact_id": artifact_id}
+    feedback: Final = await service.discussion_for(
+        prisma, service.ArtifactSettings(), service.Viewer("owner"), artifact_id
+    )
+    assert feedback is not None
+    anchor: Final = service.CommentAnchor(content_hash="a" * 64, start=0, end=6, quote="Review")
+    thread: Final = await feedback.add("Reword this", None, anchor)
+    assert isinstance(thread, str)
+    reply: Final = await feedback.add("Please", thread, None)
+    assert isinstance(reply, str)
+    read: Final = "litellm_list_artifact_comments"
+    resolve: Final = "litellm_resolve_artifact_comments"
+    request: Final = {**target, "comment_ids": [thread]}
+    assert (await _call_gateway_tool(read, target, OTHER_KEY)).is_error
+    assert (await _call_gateway_tool(resolve, request, OTHER_KEY)).is_error
+    mixed: Final = {**target, "comment_ids": [thread, reply]}
+    assert (await _call_gateway_tool(resolve, mixed, OWNER_KEY)).is_error
+    listed: Final = json.loads(_text(await _call_gateway_tool(read, target, OWNER_KEY)))["threads"]
+    assert listed == (await feedback.comments()).model_dump(mode="json")["threads"]
+    assert listed[0]["thread_id"] == thread and listed[0]["anchor"]["quote"] == "Review"
+    assert [m["body"] for m in listed[0]["messages"]] == ["Reword this", "Please"]
+    await _publish(artifact_id=artifact_id, format="markdown", content="Check this")
+    assert not (await _call_gateway_tool(resolve, request, OWNER_KEY)).is_error
+    assert json.loads(_text(await _call_gateway_tool(read, target, OWNER_KEY)))["threads"] == []
+    history: Final = await _call_gateway_tool(read, {**target, "include_resolved": True}, OWNER_KEY)
+    assert json.loads(_text(history))["threads"][0]["resolved"] is True
+
+
+class _LoggedServerIds(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: tuple[str | None, ...] = ()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        record: Final = kwargs["standard_logging_object"]["metadata"]["mcp_tool_call_metadata"]
+        self.seen = (*self.seen, record["mcp_server_id"])
+
+
+@pytest.mark.asyncio
+async def test_an_artifact_tool_call_is_logged_with_the_artifacts_server_id(prisma, monkeypatch) -> None:
+    logged: Final = _LoggedServerIds()
+    monkeypatch.setattr(litellm, "callbacks", [logged])
+
+    await _call_gateway_tool("litellm_list_artifacts", {}, OWNER_KEY)
+    await drain_logging_tasks()
+
+    assert logged.seen == (ARTIFACTS_MCP_ID,)

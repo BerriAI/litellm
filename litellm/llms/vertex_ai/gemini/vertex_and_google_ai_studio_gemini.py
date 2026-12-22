@@ -131,6 +131,7 @@ from ..common_utils import (
     build_vertex_schema_within,
     enums_fit,
     gemini_media_capability,
+    gemini_row_flag,
     has_bare_root_union,
     has_const,
     parameters_json_schema_for,
@@ -1236,21 +1237,22 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         return cls._is_gemini_3_or_newer(model)
 
     @staticmethod
-    def _forward_gemini_function_call_id(model: str) -> bool:
+    def _forward_gemini_function_call_id(model: str, custom_llm_provider: str | None = None) -> bool:
         """
         Whether to include `id` on function_call / function_response parts.
 
         Gemini 3+ accepts (and returns) `id` for strict tool-call matching, on Vertex AI and
         Google AI Studio alike. Older Gemini models reject the field with HTTP 400.
         """
-        return VertexGeminiConfig._is_gemini_3_or_newer(model)
+        return gemini_row_flag(model, "gemini_supports_function_call_id", custom_llm_provider=custom_llm_provider)
 
     @classmethod
     def forward_gemini_function_call_id(
         cls,
         model: str,
+        custom_llm_provider: str | None = None,
     ) -> bool:
-        return cls._forward_gemini_function_call_id(model)
+        return cls._forward_gemini_function_call_id(model, custom_llm_provider)
 
     @classmethod
     def supports_multimodal_function_responses(cls, model: str, custom_llm_provider: str | None = None) -> bool:
@@ -1259,8 +1261,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         )
 
     def _supports_penalty_parameters(self, model: str) -> bool:
-        # Gemini 3 models do not support penalty parameters
-        if VertexGeminiConfig._is_gemini_3_or_newer(model):
+        if not gemini_row_flag(model, "gemini_supports_penalty_parameters", custom_llm_provider=self._route):
             return False
         unsupported_models: Final = ["gemini-2.5-pro-preview-06-05"]
         if model in unsupported_models:
@@ -1349,7 +1350,9 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         if self._supports_penalty_parameters(model):
             supported_params.extend(["frequency_penalty", "presence_penalty"])
 
-        if supports_reasoning(model) or self._is_gemini_3_or_newer(model):
+        if supports_reasoning(model) or gemini_row_flag(
+            model, "gemini_uses_thinking_level", custom_llm_provider=self._route
+        ):
             supported_params.append("reasoning_effort")
             supported_params.append("thinking")
 
@@ -1968,7 +1971,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         # Automatically use responseJsonSchema for Gemini 2.0+ models
         # responseJsonSchema uses standard JSON Schema format and supports additionalProperties
         # For older models (Gemini 1.5), fall back to responseSchema (OpenAPI format)
-        use_json_schema: Final = supports_response_json_schema(model)
+        use_json_schema: Final = supports_response_json_schema(model, self._route)
 
         if not use_json_schema:
             # For responseSchema, remove 'additionalProperties' (not supported)
@@ -2008,7 +2011,8 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 # - Requires propertyOrdering
                 optional_params["response_schema"] = with_enums_that_fit(
                     partial(self._map_response_schema, schema),
-                    allow_integer_enums and self._is_gemini_3_or_newer(model),
+                    allow_integer_enums
+                    and gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=self._route),
                     pin_consts and has_const(cast(JsonValue, schema)),  # cast-ok: response schemas are JSON
                 )
 
@@ -2033,9 +2037,11 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 return None
 
     @staticmethod
-    def _map_reasoning_effort(effort: str, model: str, reasoning_effort: object) -> GeminiThinkingConfig:
+    def _map_reasoning_effort(
+        effort: str, model: str, reasoning_effort: object, custom_llm_provider: str | None = None
+    ) -> GeminiThinkingConfig:
         include_thoughts: Final = VertexGeminiConfig._include_thoughts_requested_by_reasoning_effort(reasoning_effort)
-        if VertexGeminiConfig._is_gemini_3_or_newer(model):
+        if gemini_row_flag(model, "gemini_uses_thinking_level", custom_llm_provider=custom_llm_provider):
             return VertexGeminiConfig._map_reasoning_effort_to_thinking_level(effort, model, include_thoughts)
         return VertexGeminiConfig._map_reasoning_effort_to_thinking_budget(effort, model, include_thoughts)
 
@@ -2202,6 +2208,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
     def _map_thinking_param(
         thinking_param: AnthropicThinkingParam,
         model: str | None = None,
+        custom_llm_provider: str | None = None,
     ) -> GeminiThinkingConfig:
         thinking_enabled: Final = thinking_param.get("type") == "enabled"
         thinking_budget: Final = thinking_param.get("budget_tokens")
@@ -2211,7 +2218,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         params: Final[GeminiThinkingConfig] = {}
 
         # For Gemini 3+ models, use thinkingLevel instead of thinkingBudget
-        if model and VertexGeminiConfig._is_gemini_3_or_newer(model):
+        if model and gemini_row_flag(model, "gemini_uses_thinking_level", custom_llm_provider=custom_llm_provider):
             if thinking_enabled:
                 if thinking_budget == 0:
                     params["includeThoughts"] = False
@@ -2464,7 +2471,8 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     allow_parameters_json_schema,
                     keep_search_tools_with_functions=keep_search_tools_with_functions,
                 ),
-                allow_integer_enums and self._is_gemini_3_or_newer(model),
+                allow_integer_enums
+                and gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=self._route),
                 has_const(cast(JsonValue, request_params[param])),  # cast-ok: tools are JSON request data
             )
             for param in tool_params
@@ -2588,7 +2596,8 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                         allow_parameters_json_schema,
                         keep_search_tools_with_functions=keeps_search_tools_with_functions,
                     ),
-                    allow_integer_enums and self._is_gemini_3_or_newer(model),
+                    allow_integer_enums
+                    and gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=self._route),
                     pins_fit and has_const(cast(JsonValue, value)),  # cast-ok: tools are JSON request data
                 )
                 optional_params = self._add_tools_to_optional_params(optional_params, list(mapped_tools))
@@ -2629,7 +2638,10 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     )
                     optional_params["thinkingConfig"] = self._without_undeclared_thinking_level(
                         VertexGeminiConfig._map_reasoning_effort(
-                            effort=effort_value, model=model, reasoning_effort=value
+                            effort=effort_value,
+                            model=model,
+                            reasoning_effort=value,
+                            custom_llm_provider=self._route,
                         ),
                         model=model,
                         drop_params=drop_params,
@@ -2645,6 +2657,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 optional_params["thinkingConfig"] = VertexGeminiConfig._map_thinking_param(
                     cast(AnthropicThinkingParam, value),
                     model=model,
+                    custom_llm_provider=self._route,
                 )
             elif param == "modalities" and isinstance(value, list):
                 response_modalities = self.map_response_modalities(value)
@@ -5254,6 +5267,18 @@ class ModelResponseIterator:
         if "usageMetadata" not in processed_chunk:
             return None
 
+        usage_metadata: Final = processed_chunk["usageMetadata"]
+        traffic_type: Final = usage_metadata.get("trafficType")
+        if traffic_type:
+            model_response.hidden_params.setdefault("provider_specific_fields", {})["traffic_type"] = traffic_type
+
+        service_tier: Final = _response_service_tier(self.response_headers.get("x-gemini-service-tier"), traffic_type)
+        if service_tier:
+            setattr(model_response, "service_tier", service_tier)
+
+        if usage_metadata.keys().isdisjoint(UsageMetadata.__optional_keys__):
+            return None
+
         usage: Final = VertexGeminiConfig.calculate_usage(
             completion_response=processed_chunk,
             cache_creation_tokens=_cache_creation_tokens(self.logging_obj),
@@ -5262,14 +5287,6 @@ class ModelResponseIterator:
         VertexGeminiConfig.set_grounding_usage_counters(
             usage, self._grounding_through_this_hop(grounding_metadata), self._search_tool_call_queries
         )
-
-        traffic_type: Final = processed_chunk.get("usageMetadata", {}).get("trafficType")
-        if traffic_type:
-            model_response.hidden_params.setdefault("provider_specific_fields", {})["traffic_type"] = traffic_type
-
-        service_tier: Final = _response_service_tier(self.response_headers.get("x-gemini-service-tier"), traffic_type)
-        if service_tier:
-            setattr(model_response, "service_tier", service_tier)
 
         return usage
 
@@ -5632,6 +5649,8 @@ class ModelResponseIterator:
                 return self.chunk_parser(chunk=decoded)
 
     def _common_chunk_parsing_logic(self, chunk: str) -> Optional["ModelResponseStream"]:
+        if chunk.startswith(":") and not self._json_buffer:
+            return None
         try:
             chunk = litellm.CustomStreamWrapper.strip_sse_data_from_chunk(chunk) or ""
             if len(chunk) > 0:

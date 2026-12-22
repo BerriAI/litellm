@@ -24,6 +24,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "apply_user_budget_to_team_keys",
     "background_health_check_model_groups",
     "background_health_checks",
+    "bill_all_guardrail_entries_on_failure",
     "blocked_file_extensions",
     "cancel_on_disconnect",
     "claude_code_gateway_managed_settings",
@@ -61,6 +62,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "enable_public_model_hub",
     "enforce_fallback_model_access",
     "fail_closed_rate_limit_enforcement",
+    "fail_startup_on_invalid_guardrail",
     "failed_login_block_seconds",
     "failed_login_window_seconds",
     "forward_client_headers_to_llm_api",
@@ -112,6 +114,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "mcp_events_public_base_url",
     "mcp_internal_ip_ranges",
     "mcp_prefer_client_id_metadata_document",
+    "mcp_remove_single_server_prefix",
     "mcp_require_explicit_server_scope",
     "mcp_required_fields",
     "mcp_trusted_proxy_ranges",
@@ -120,6 +123,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "missing_session_id",
     "model_list_healthy_only",
     "otel",
+    "parse_request_body_like_route",
     "pass_through_endpoints",
     "pass_through_request_timeout",
     "password_policy_min_length",
@@ -150,6 +154,8 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "store_model_in_db",
     "store_prompts_in_spend_logs",
     "supported_db_objects",
+    "team_guardrails_apply_to_all_teams",
+    "team_guardrails_resolve_os_environ",
     "transcribe_media_buckets",
     "trusted_proxy_ranges",
     "ui_access_mode",
@@ -184,8 +190,6 @@ pub(super) const UI_SETTINGS: &[&str] = &[
     "forward_client_headers_to_llm_api",
     "forward_llm_provider_auth_headers",
     "team_admin_editable_team_fields",
-    "team_guardrails_apply_to_all_teams",
-    "team_guardrails_resolve_os_environ",
 ];
 
 /// The `litellm_settings` keys a stored row changes: `LITELLM_SETTINGS_SAFE_DB_OVERRIDES` in
@@ -220,6 +224,7 @@ pub(super) const STORED_LITELLM_SETTINGS: &[&str] = &[
     "public_model_groups",
     "public_model_groups_links",
     "responses",
+    "strip_base64_files_from_logs",
     "success_callback",
     "turn_off_message_logging",
 ];

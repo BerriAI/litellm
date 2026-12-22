@@ -39,17 +39,19 @@ from litellm.proxy._types import (
     UpdateMCPServerRequest,
     UserAPIKeyAuth,
 )
-from litellm.repositories import rust_database
 from litellm.proxy.management_endpoints import (
     mcp_management_endpoints as mgmt_endpoints,
 )
 from litellm.proxy.mcp_server.mcp_server_manager import MCPServerConfig, MCPServerManager
 from litellm.proxy.utils import ProxyLogging
+from litellm.repositories import rust_database
 from litellm.rust_bridge._rust import RustOrganizationRepository, RustTeamRepository, RustUserRepository
 from litellm.types.mcp import MCPAuth, MCPCredentials
 from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
 from litellm.types.mcp_server.mcp_server_manager import MCPOAuthIdentityBinding, MCPServer, PinnedMCPTool
-from tests.unit.proxy.rust_auth_stores import FakeUserStore, RustAuthStores
+from tests.unit.proxy.rust_auth_stores import FakeAuditLogStore, FakeUserStore, RustAuthStores
+
+OAUTH_TEST_ORIGIN: Final = "https://93.184.216.34"
 
 
 def generate_mock_mcp_server_db_record(
@@ -3575,13 +3577,15 @@ class TestTemporaryMCPSessionEndpoints:
                 "client_id": "shared-gateway-client",
                 "client_secret": "shared-secret",
                 "token_endpoint_auth_method": "client_secret_basic",
-                "token_url": "https://provider.example/oauth/token",
+                "token_url": f"{OAUTH_TEST_ORIGIN}/oauth/token",
             }
         )
         admin_auth: Final = generate_mock_user_api_key_auth(user_role=LitellmUserRoles.PROXY_ADMIN)
-        fake_http_response: Final = MagicMock()
-        fake_http_response.json.return_value = {"access_token": "tok", "token_type": "Bearer"}
-        fake_http_response.raise_for_status = MagicMock()
+        fake_http_response: Final = httpx.Response(
+            200,
+            json={"access_token": "tok", "token_type": "Bearer"},
+            request=httpx.Request("POST", f"{OAUTH_TEST_ORIGIN}/oauth/token"),
+        )
         fake_http_client: Final = MagicMock()
         fake_http_client.post = AsyncMock(return_value=fake_http_response)
         prisma_client: Final = MagicMock()
@@ -3589,7 +3593,7 @@ class TestTemporaryMCPSessionEndpoints:
         mock_update_server: Final = AsyncMock()
 
         with (
-            patch("litellm.proxy.proxy_server.master_key", "sk-lit4581-test-master-key"),
+            patch("litellm.proxy.proxy_server.master_key", "fake-master-key"),
             patch(
                 "litellm.proxy.management_endpoints.mcp_management_endpoints._oauth_server_operation",
                 return_value=nullcontext(server),
@@ -8115,6 +8119,110 @@ async def test_edit_mcp_server_snapshot_failure_skips_purge_but_edit_succeeds():
     mock_purge.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_edit_mcp_server_credential_rotation_does_not_overwrite_mcp_info():
+    """Rotating non-URL credentials without sending mcp_info must not add mcp_info to
+    fields_set, otherwise a stale pre-lock snapshot overwrites concurrent metadata edits."""
+    from litellm.proxy.management_endpoints.mcp_management_endpoints import edit_mcp_server
+
+    server_id = str(uuid.uuid4())
+    old = generate_mock_mcp_server_db_record(server_id=server_id, url="https://mcp.example/mcp")
+    old.mcp_info = {"server_name": "stale-title", "logo_url": "https://old.example/logo.png"}
+    updated = generate_mock_mcp_server_db_record(server_id=server_id, url="https://mcp.example/mcp")
+    updated.mcp_info = {"server_name": "concurrent-title", "logo_url": "https://new.example/logo.png"}
+    mock_update = AsyncMock(return_value=updated)
+
+    with (
+        patch("litellm.proxy.management_endpoints.mcp_management_endpoints.MCP_AVAILABLE", True),
+        patch(
+            "litellm.proxy.management_endpoints.mcp_management_endpoints.get_prisma_client_or_throw",
+            return_value=MagicMock(),
+        ),
+        patch(
+            "litellm.proxy.management_endpoints.mcp_management_endpoints.get_mcp_server",
+            AsyncMock(return_value=old),
+        ),
+        patch(
+            "litellm.proxy.management_endpoints.mcp_management_endpoints.update_mcp_server",
+            mock_update,
+        ),
+        patch(
+            "litellm.proxy.management_endpoints.mcp_management_endpoints.validate_and_normalize_mcp_server_payload",
+            autospec=True,
+        ),
+        patch("litellm.proxy.management_endpoints.mcp_management_endpoints.global_mcp_server_manager") as mock_manager,
+        patch(
+            "litellm.proxy.management_endpoints.mcp_management_endpoints.purge_user_oauth_credentials_for_server",
+            AsyncMock(return_value=0),
+        ),
+    ):
+        mock_manager.update_server = AsyncMock()
+        mock_manager.reload_servers_from_database = AsyncMock()
+        payload = UpdateMCPServerRequest(
+            server_id=server_id,
+            credentials={"client_secret": "rotated-secret-placeholder"},
+        )
+        user_auth = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        await edit_mcp_server(payload=payload, user_api_key_dict=user_auth)
+
+    mock_update.assert_awaited_once()
+    passed_fields_set = mock_update.await_args.kwargs["fields_set"]
+    assert "mcp_info" not in passed_fields_set, f"unexpected mcp_info write on credential rotation: {passed_fields_set}"
+    assert "credentials" in passed_fields_set
+
+
+@pytest.mark.asyncio
+async def test_edit_mcp_server_explicit_oauth_url_defers_marker_to_locked_update():
+    from litellm.proxy.management_endpoints.mcp_management_endpoints import edit_mcp_server
+    from litellm.proxy.mcp_server.oauth_utils import ADMIN_CONFIGURED_OAUTH_URLS_KEY
+
+    server_id = str(uuid.uuid4())
+    old = generate_mock_mcp_server_db_record(server_id=server_id, url="https://mcp.example/mcp")
+    old.token_url = "https://idp.internal/token"
+    old.mcp_info = {ADMIN_CONFIGURED_OAUTH_URLS_KEY: {"token_url": "https://idp.internal/token"}}
+    updated = generate_mock_mcp_server_db_record(server_id=server_id, url="https://mcp.example/mcp")
+    mock_update = AsyncMock(return_value=updated)
+
+    with (
+        patch("litellm.proxy.management_endpoints.mcp_management_endpoints.MCP_AVAILABLE", True),
+        patch(
+            "litellm.proxy.management_endpoints.mcp_management_endpoints.get_prisma_client_or_throw",
+            return_value=MagicMock(),
+        ),
+        patch(
+            "litellm.proxy.management_endpoints.mcp_management_endpoints.get_mcp_server",
+            AsyncMock(return_value=old),
+        ),
+        patch(
+            "litellm.proxy.management_endpoints.mcp_management_endpoints.update_mcp_server",
+            mock_update,
+        ),
+        patch(
+            "litellm.proxy.management_endpoints.mcp_management_endpoints.validate_and_normalize_mcp_server_payload",
+            autospec=True,
+        ),
+        patch("litellm.proxy.management_endpoints.mcp_management_endpoints.global_mcp_server_manager") as mock_manager,
+        patch(
+            "litellm.proxy.management_endpoints.mcp_management_endpoints.purge_user_oauth_credentials_for_server",
+            AsyncMock(return_value=0),
+        ),
+    ):
+        mock_manager.update_server = AsyncMock()
+        mock_manager.reload_servers_from_database = AsyncMock()
+        payload = UpdateMCPServerRequest(
+            server_id=server_id,
+            token_url="https://idp.internal/token",
+        )
+        user_auth = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        await edit_mcp_server(payload=payload, user_api_key_dict=user_auth)
+
+    mock_update.assert_awaited_once()
+    passed_fields_set = mock_update.await_args.kwargs["fields_set"]
+    assert passed_fields_set == {"server_id", "token_url"}
+    assert mock_update.await_args.kwargs["stamp_oauth_urls"] is True
+    assert payload.mcp_info is None
+
+
 def test_bundled_openapi_registry_parses_and_entries_are_well_formed():
     """The OpenAPI quick-picker registry ships as a bundled JSON file; a malformed file or entry
     silently degrades the picker to empty (the endpoint swallows load errors), so pin the file's
@@ -9148,6 +9256,7 @@ class TestPinMCPServerTools:
                         general_settings={},
                         current_general_settings=dict,
                         llm_router=None,
+                        premium_user=False,
                     )
                 },
             ),
@@ -9223,7 +9332,7 @@ class TestPinMCPServerTools:
         assert listing["raw_headers"] == request.headers
         assert listing["client_ip"] == "10.1.2.3"
         assert store_mock.await_args.args[1:] == ("srv-1", expected)
-        assert store_mock.await_args.kwargs == {"touched_by": "admin"}
+        assert store_mock.await_args.kwargs == {"touched_by": "admin", "audit": None}
         manager.update_server.assert_awaited_once_with(stored)
         manager.reload_servers_from_database.assert_awaited_once()
 
@@ -9243,7 +9352,7 @@ class TestPinMCPServerTools:
 
         assert result == {"server_id": "srv-1", "status": "unpinned"}
         assert store_mock.await_args.args[1:] == ("srv-1", None)
-        assert store_mock.await_args.kwargs == {"touched_by": "admin"}
+        assert store_mock.await_args.kwargs == {"touched_by": "admin", "audit": None}
         manager.get_tools_from_server.assert_not_awaited()
         manager.reload_servers_from_database.assert_awaited_once()
 
@@ -12108,9 +12217,9 @@ async def test_mcp_register_application_type_reaches_upstream_or_is_rejected(
         transport=MCPTransport.http,
         auth_type=MCPAuth.true_passthrough,
         dcr_bridge=True,
-        authorization_url="https://provider.example/authorize",
-        token_url="https://provider.example/token",
-        registration_url="https://provider.example/register",
+        authorization_url=f"{OAUTH_TEST_ORIGIN}/authorize",
+        token_url=f"{OAUTH_TEST_ORIGIN}/token",
+        registration_url=f"{OAUTH_TEST_ORIGIN}/register",
     )
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
     mgmt_endpoints._cache_temporary_mcp_server(server, ttl_seconds=60)
@@ -12184,3 +12293,116 @@ def test_deleted_server_names_shared_with_another_server_stay_in_access_groups(m
 
     assert only_answered_by(server("deleted-id", "deleted-alias", "shared-name")) == ("deleted-id", "deleted-alias")
     assert only_answered_by(server("shadowing-id", "shadowing-alias", "config-name")) == ("shadowing-alias",)
+
+
+@pytest.mark.asyncio
+async def test_a_toolset_audit_attributes_only_the_current_writers_changes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.management_helpers import audit_logs
+    from litellm.types.mcp_server.mcp_toolset import UpdateMCPToolsetRequest
+
+    client: Final = MagicMock()
+    old: Final = {"toolset_id": "old", "toolset_name": "search", "tools": [], "description": "original"}
+    current: Final = {**old, "description": "another administrator's change"}
+    replica: Final = client.db.litellm_mcptoolsettable
+    replica.find_unique = AsyncMock(return_value=SimpleNamespace(model_dump=lambda: old))
+    tx: Final = client.tx.return_value.__aenter__.return_value
+    tx.execute_raw = AsyncMock()
+    writer: Final = tx.litellm_mcptoolsettable
+    writer.find_unique = AsyncMock(return_value=SimpleNamespace(model_dump=lambda: current))
+    for table in (replica, writer):
+        table.update = AsyncMock(
+            side_effect=lambda where, data: SimpleNamespace(model_dump=lambda: {**current, **data})
+        )
+    logs: Final = AsyncMock()
+    monkeypatch.setattr(audit_logs, "create_audit_log_for_update", logs)
+    monkeypatch.setattr(proxy_server, "prisma_client", client)
+    monkeypatch.setattr(litellm, "store_audit_logs", True)
+
+    await mgmt_endpoints.edit_mcp_toolset(
+        payload=UpdateMCPToolsetRequest(toolset_id="old", toolset_name="lookup"),
+        user_api_key_dict=generate_mock_user_api_key_auth(),
+        litellm_changed_by=None,
+    )
+    await audit_logs.drain_audit_tasks()
+
+    row: Final = logs.await_args.kwargs["request_data"]
+    assert json.loads(row.before_value) == current
+    assert json.loads(row.updated_values)["changed_fields"] == ["toolset_name"]
+
+
+@pytest.mark.asyncio
+async def test_a_toolset_write_failure_is_not_retried_as_a_snapshot_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.types.mcp_server.mcp_toolset import UpdateMCPToolsetRequest
+
+    client: Final = MagicMock()
+    tx: Final = client.tx.return_value.__aenter__.return_value
+    tx.execute_raw = AsyncMock()
+    row: Final = {"toolset_id": "old", "toolset_name": "search", "tools": []}
+    table: Final = tx.litellm_mcptoolsettable
+    table.find_unique = AsyncMock(return_value=SimpleNamespace(model_dump=lambda: row))
+    table.update = AsyncMock(side_effect=RuntimeError("write failed"))
+    client.db.litellm_mcptoolsettable.update = AsyncMock()
+    monkeypatch.setattr(proxy_server, "prisma_client", client)
+    monkeypatch.setattr(litellm, "store_audit_logs", True)
+
+    with pytest.raises(RuntimeError, match="write failed"):
+        await mgmt_endpoints.edit_mcp_toolset(
+            payload=UpdateMCPToolsetRequest(toolset_id="old", tools=[]),
+            user_api_key_dict=generate_mock_user_api_key_auth(),
+            litellm_changed_by=None,
+        )
+
+    assert table.update.await_count == 1
+    client.db.litellm_mcptoolsettable.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_toolset_changes_answer_while_their_audit_writes_are_blocked(
+    monkeypatch: pytest.MonkeyPatch, audit_log_store: FakeAuditLogStore
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.management_helpers.audit_logs import drain_audit_tasks
+    from litellm.types.mcp_server.mcp_toolset import NewMCPToolsetRequest, UpdateMCPToolsetRequest
+
+    row: Final = SimpleNamespace(model_dump=lambda: {"toolset_id": "set", "toolset_name": "search", "tools": []})
+    client: Final = MagicMock()
+    client.db.litellm_auditlog.create = AsyncMock()
+    table: Final = client.db.litellm_mcptoolsettable
+    table.create = AsyncMock(return_value=row)
+    table.delete = AsyncMock(return_value=row)
+    tx: Final = client.tx.return_value.__aenter__.return_value
+    tx.execute_raw = AsyncMock()
+    tx.litellm_mcptoolsettable.find_unique = AsyncMock(return_value=row)
+    tx.litellm_mcptoolsettable.update = AsyncMock(return_value=row)
+    monkeypatch.setattr(proxy_server, "prisma_client", client)
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    monkeypatch.setattr(litellm, "store_audit_logs", True)
+    unblocked: Final = asyncio.Event()
+
+    async def blocked() -> None:
+        await unblocked.wait()
+
+    audit_log_store.during_attempt = blocked
+    admin: Final = generate_mock_user_api_key_auth()
+
+    async def create_edit_and_delete() -> None:
+        await mgmt_endpoints.add_mcp_toolset(
+            payload=NewMCPToolsetRequest(toolset_name="search"), user_api_key_dict=admin, litellm_changed_by=None
+        )
+        await mgmt_endpoints.edit_mcp_toolset(
+            payload=UpdateMCPToolsetRequest(toolset_id="set", description="new"),
+            user_api_key_dict=admin,
+            litellm_changed_by=None,
+        )
+        await mgmt_endpoints.remove_mcp_toolset(toolset_id="set", user_api_key_dict=admin, litellm_changed_by=None)
+
+    # The limit only turns a hang into a failure. Passing does not depend on how fast the calls run.
+    await asyncio.wait_for(create_edit_and_delete(), timeout=5)
+    assert audit_log_store.rows == []
+
+    unblocked.set()
+    await drain_audit_tasks()
+
+    assert sorted(entry["action"] for entry in audit_log_store.rows) == ["created", "deleted", "updated"]

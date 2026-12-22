@@ -314,7 +314,11 @@ impl SpendLogRowBuilder {
             }
         };
         let selected = if should_redact(&self.config, input) {
-            redacted_request_body(&selected)
+            let call_type = input
+                .call_type
+                .as_ref()
+                .map_or(Value::None, |kind| Value::Str(kind.clone()));
+            redacted_request_body(&selected, &call_type)
         } else {
             selected
         };

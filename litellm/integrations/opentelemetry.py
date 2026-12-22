@@ -15,6 +15,7 @@ from pydantic import ConfigDict, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
+from litellm._internal_context import nested_failure_spares_request_span
 from litellm._logging import verbose_logger
 from litellm.constants import FAILED_PROMPT_TOKEN_ESTIMATE_KEY, KUBERNETES_POD_ROUTING_KEY
 from litellm.integrations._types.open_inference import (
@@ -40,6 +41,7 @@ from litellm.integrations.otel.model.semconv import LiteLLM, Metric
 from litellm.integrations.otel.model.utils import as_str
 from litellm.integrations.otel.plumbing.otlp_tls import resolve_otlp_http_tls
 from litellm.integrations.otel.routing import routed_model_name, routing_decision_attributes
+from litellm.litellm_core_utils.batch_utils import defers_batch_cost
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     has_attributes,
@@ -52,6 +54,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.dot_notation_indexing import get_nested_value
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
+from litellm.litellm_core_utils.logging_utils import logged_request_messages, logs_provider_request
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.secret_redaction import redact_string
 from litellm.litellm_core_utils.service_tier_utils import (
@@ -1132,7 +1135,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         from opentelemetry.trace import Status, StatusCode
 
         parent_otel_span: Final = user_api_key_dict.parent_otel_span
-        if parent_otel_span is not None:
+        if parent_otel_span is not None and not nested_failure_spares_request_span():
             # Stamp team attributes onto the SERVER (root) span too, so the
             # trace root is team-filterable on the failure path like the
             # child exception span below.
@@ -1963,12 +1966,16 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
         common_attrs = self._filter_metric_attributes(common_attrs)
 
+        usage_is_replayed: Final = is_unbilled_non_inference_call_from_params(
+            kwargs.get("call_type"), params, response_obj
+        )
+
         if self._operation_duration_histogram:
             self._operation_duration_histogram.record(duration_s, attributes=common_attrs)
             if (
                 self._token_usage_histogram
                 and response_obj
-                and not is_unbilled_non_inference_call_from_params(kwargs.get("call_type"), params, response_obj)
+                and not usage_is_replayed
                 and (usage := _response_field(response_obj, "usage"))
             ):
                 in_attrs: Final = {**common_attrs, TOKEN_TYPE_ATTRIBUTE: "input"}
@@ -1981,7 +1988,12 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 )
 
         cost: Final = kwargs.get("response_cost")
-        if self._cost_histogram and cost:
+        cost_is_not_this_calls: Final = (
+            usage_is_replayed
+            or defers_batch_cost(kwargs, response_obj)  # pyright: ignore[reportUnknownArgumentType]  # _record_metrics takes the untyped callback kwargs
+            or kwargs.get("response_price_is_known") is False  # pyright: ignore[reportUnknownMemberType]  # the untyped callback kwargs again
+        )
+        if self._cost_histogram and cost is not None and not cost_is_not_this_calls:
             self._cost_histogram.record(cost, attributes=common_attrs)
 
         # Record latency metrics (TTFT, TPOT, and Total Generation Time)
@@ -2195,7 +2207,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             return
 
         # per-message events
-        for msg in kwargs.get("messages", []):
+        for msg in logged_request_messages(kwargs.get("messages", [])):  # pyright: ignore[reportUnknownArgumentType]  # kwargs is an untyped dict
             role = msg.get("role", "user")
             attrs = {
                 "event_name": "gen_ai.content.prompt",
@@ -2490,15 +2502,18 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             # Note: parent_otel_span is guaranteed to be not None here
             if parent_otel_span is not None and parent_otel_span.is_recording():
                 self.set_attributes(parent_otel_span, kwargs, response_obj)
-                self._set_failure_usage_attributes(parent_otel_span, failure_kwargs)
-                parent_error_message: Final = self._record_exception_on_span(span=parent_otel_span, kwargs=kwargs)
-                parent_otel_span.set_status(Status(StatusCode.ERROR, parent_error_message))
+                if not nested_failure_spares_request_span():
+                    self._set_failure_usage_attributes(parent_otel_span, failure_kwargs)
+                    parent_error_message: Final = self._record_exception_on_span(span=parent_otel_span, kwargs=kwargs)
+                    parent_otel_span.set_status(Status(StatusCode.ERROR, parent_error_message))
 
         # Create span for guardrail information — ensure proper parenting (Issue #5)
         guardrail_ctx: Final = self._resolve_guardrail_context(
             span=span, parent_span=parent_otel_span, fallback_ctx=_parent_context
         )
         self._create_guardrail_span(kwargs=kwargs, context=guardrail_ctx)
+        if nested_failure_spares_request_span():
+            return
 
         # Do NOT end parent span - it should be managed by its creator
         # External spans (from Langfuse, user code, HTTP headers, global context) must not be closed by LiteLLM
@@ -2951,7 +2966,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 self.set_tools_attributes(span, tools)
 
             if kwargs.get("messages") and standard_logging_payload["call_type"] not in _A2A_MESSAGE_CALL_TYPES:
-                transformed_messages = self._transform_messages_to_otel_semantic_conventions(kwargs.get("messages"))
+                transformed_messages = self._transform_messages_to_otel_semantic_conventions(
+                    logged_request_messages(kwargs.get("messages"))  # pyright: ignore[reportUnknownArgumentType]  # kwargs is an untyped dict
+                )
                 self.safe_set_attribute(
                     span=span,
                     key=SpanAttributes.GEN_AI_INPUT_MESSAGES.value,
@@ -3298,7 +3315,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             #############################################
 
             # OTEL Attributes for the RAW Request to https://docs.anthropic.com/en/api/messages
-            if complete_input_dict and isinstance(complete_input_dict, dict):
+            if complete_input_dict and isinstance(complete_input_dict, dict) and logs_provider_request():
                 for param, val in complete_input_dict.items():
                     self.safe_set_attribute(
                         span=span,

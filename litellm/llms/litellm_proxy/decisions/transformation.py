@@ -1,12 +1,19 @@
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
+from itertools import chain, pairwise, repeat
 from types import MappingProxyType
-from typing import Final
+from typing import Final, TypeVar
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
 
-from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig
+from litellm.llms.base_llm.decisions.transformation import (
+    BaseDecisionsConfig,
+    input_images,
+    kept_image_positions,
+    systemone_image,
+)
+from litellm.llms.bivia.decisions.transformation import BiviaDecisionsConfig
 from litellm.llms.openai.decisions.transformation import (
     OpenAIDecisionsConfig,
     ir_to_openai_request,
@@ -15,9 +22,12 @@ from litellm.llms.openai.decisions.transformation import (
 from litellm.llms.parallel_ai.decisions.transformation import ParallelAIDecisionsConfig
 from litellm.types.decisions import (
     DecisionsAudio,
+    DecisionsIRMessages,
     DecisionsIRRequest,
     DecisionsIRResponse,
     DecisionsVideo,
+    OpenAIDecisionContentPart,
+    OpenAIDecisionInputImage,
     OpenAIDecisionResponse,
     UnsupportedDecisionsRequest,
 )
@@ -25,6 +35,8 @@ from litellm.types.decisions import (
 _RESPONSE_ADAPTER: Final[TypeAdapter[OpenAIDecisionResponse]] = TypeAdapter(OpenAIDecisionResponse)
 _COST_ADAPTER: Final[TypeAdapter[float]] = TypeAdapter(float)
 _COST_HEADER: Final = "x-litellm-response-cost"
+_DROPPED_IMAGE_PART: Final = OpenAIDecisionInputImage(type="input_image", image_url="")
+_Slotted = TypeVar("_Slotted")
 
 
 def _wire_clip(clip: DecisionsAudio | DecisionsVideo) -> str | Mapping[str, str]:
@@ -42,6 +54,59 @@ def _drop_params_field(request: DecisionsIRRequest) -> Mapping[str, bool]:
     return {"drop_params": True} if request.drop_params else {}
 
 
+def _keeps_dropped_image_positions(request: DecisionsIRRequest) -> bool:
+    return request.drop_params and bool(request.dropped_image_positions) and bool(input_images(request.input))
+
+
+def _dropped_images_around_each_kept_image(request: DecisionsIRRequest) -> tuple[tuple[int, int], ...]:
+    kept: Final = kept_image_positions(request)
+    total: Final = len(kept) + len(request.dropped_image_positions)
+    before: Final = (later - earlier - 1 for earlier, later in pairwise((0, *kept)))
+    after: Final = (*repeat(0, len(kept) - 1), total - kept[-1])
+    return tuple(zip(before, after, strict=True))
+
+
+def _with_dropped_slots(item: _Slotted, dropped_around: tuple[int, int], slot: _Slotted) -> tuple[_Slotted, ...]:
+    before, after = dropped_around
+    return (*repeat(slot, before), item, *repeat(slot, after))
+
+
+def _images_keeping_dropped_positions(request: DecisionsIRRequest) -> Mapping[str, object]:
+    if not _keeps_dropped_image_positions(request):
+        return {}
+    images: Final = zip(input_images(request.input), _dropped_images_around_each_kept_image(request), strict=True)
+    slotted: Final[Iterator[str | Mapping[str, object] | None]] = chain.from_iterable(
+        _with_dropped_slots(systemone_image(image), dropped_around, None) for image, dropped_around in images
+    )
+    return {"images": tuple(slotted)}
+
+
+def _parts_keeping_dropped_positions(
+    parts: Sequence[OpenAIDecisionContentPart], dropped_around: Iterator[tuple[int, int]]
+) -> tuple[OpenAIDecisionContentPart, ...]:
+    return tuple(
+        chain.from_iterable(
+            _with_dropped_slots(part, next(dropped_around), _DROPPED_IMAGE_PART)
+            if isinstance(part, OpenAIDecisionInputImage)
+            else (part,)
+            for part in parts
+        )
+    )
+
+
+def _messages_keeping_dropped_positions(request: DecisionsIRRequest) -> DecisionsIRRequest:
+    if not isinstance(request.input, DecisionsIRMessages) or not _keeps_dropped_image_positions(request):
+        return request
+    dropped_around: Final = iter(_dropped_images_around_each_kept_image(request))
+    messages: Final = tuple(
+        message
+        if isinstance(message.content, str)
+        else message.model_copy(update={"content": _parts_keeping_dropped_positions(message.content, dropped_around)})
+        for message in request.input.messages
+    )
+    return replace(request, input=DecisionsIRMessages(messages=messages))
+
+
 def _response_cost(raw_response: httpx.Response) -> float | None:
     if _COST_HEADER not in raw_response.headers:
         return None
@@ -56,6 +121,7 @@ class _LiteLLMProxyHop(BaseDecisionsConfig):
     api_base_env = ("LITELLM_PROXY_API_BASE",)
     api_key_env = ("LITELLM_PROXY_API_KEY",)
     api_key_required = False
+    provider_request_fields = BiviaDecisionsConfig.provider_request_fields
 
     def get_default_api_base(self) -> str | None:
         return None
@@ -117,7 +183,9 @@ class LiteLLMProxySystemOneConfig(_LiteLLMProxyHop):
             return body
         return {
             **body,
+            **_images_keeping_dropped_positions(request),
             **({"safety_identifier": request.safety_identifier} if request.safety_identifier is not None else {}),
+            **request.provider_fields,
             **_drop_params_field(request),
         }
 
@@ -134,10 +202,12 @@ class LiteLLMProxyDecisionsConfig(_LiteLLMProxyHop, OpenAIDecisionsConfig):
         request: DecisionsIRRequest,
         custom_llm_provider: str,
     ) -> Mapping[str, object] | UnsupportedDecisionsRequest:
-        body: Final = ir_to_openai_request(self.request_model(model), replace(request, audio=(), videos=()))
+        body: Final = ir_to_openai_request(
+            self.request_model(model), _messages_keeping_dropped_positions(replace(request, audio=(), videos=()))
+        )
         if isinstance(body, UnsupportedDecisionsRequest):
             return body
-        return {**body, **_media_fields(request), **_drop_params_field(request)}
+        return {**body, **_media_fields(request), **request.provider_fields, **_drop_params_field(request)}
 
     def parse_response(self, payload: object, request: DecisionsIRRequest) -> DecisionsIRResponse:
         response: Final = _RESPONSE_ADAPTER.validate_python(payload)
