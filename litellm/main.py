@@ -4423,13 +4423,6 @@ def _responses_bridge_optional_params(
     return {**optional_params, "reasoning_effort": {"effort": kept_effort, "summary": summary_alias}}
 
 
-def _is_router_deployment_call(kwargs: Mapping[str, object]) -> bool:
-    return any(
-        isinstance(metadata := kwargs.get(key), Mapping) and "model_group" in metadata and "deployment" in metadata
-        for key in ("metadata", "litellm_metadata")
-    )
-
-
 _CompletionRoute = Callable[[CompletionDispatchContext], _CompletionDispatchResult | AsyncIterator[ModelResponseStream]]
 _CompletionRouteStage = Callable[[str, str | None, bool], _CompletionRoute | None]
 
@@ -7751,9 +7744,6 @@ def transcription(
         litellm_logging_obj.model_call_details["client"] = str(client)
 
     resolved_max_retries: Final = openai.DEFAULT_MAX_RETRIES if max_retries is None else max_retries
-    is_router_call: Final = _is_router_deployment_call(
-        cast("Mapping[str, object]", kwargs)  # cast-ok: transcription takes untyped kwargs
-    )
 
     model_response: Final = litellm.utils.TranscriptionResponse()
 
@@ -7861,7 +7851,7 @@ def transcription(
             api_key=api_key,
             api_version=azure_api_version,
             azure_ad_token=azure_ad_token,
-            max_retries=0 if is_router_call else max_retries if type(max_retries) is int else None,
+            max_retries=max_retries if type(max_retries) is int else None,
             litellm_params=litellm_params_dict,
             custom_llm_provider=custom_llm_provider,
         )

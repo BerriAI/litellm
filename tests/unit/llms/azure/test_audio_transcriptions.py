@@ -327,10 +327,15 @@ def _rate_limited() -> httpx.Response:
     return httpx.Response(429, headers={"retry-after": "0"}, json={"error": {"code": "429", "message": "Rate limit"}})
 
 
-@pytest.mark.parametrize("call_params", [{}, {"max_retries": 6}, {"max_retries": "abc"}], ids=["unset", "6", "abc"])
+@pytest.mark.parametrize(
+    ("call_params", "expected_requests"),
+    [({}, 1), ({"max_retries": 0}, 1), ({"max_retries": 1}, 2)],
+    ids=["unset", "0", "1"],
+)
 @pytest.mark.asyncio
-async def test_azure_router_transcription_sends_one_request_when_num_retries_is_zero(
-    call_params: dict[str, int | str],
+async def test_azure_router_transcription_with_num_retries_zero_retries_only_when_the_caller_sets_max_retries(
+    call_params: dict[str, int],
+    expected_requests: int,
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -354,7 +359,7 @@ async def test_azure_router_transcription_sends_one_request_when_num_retries_is_
     with pytest.raises(litellm.RateLimitError):
         await router.atranscription(model="transcriber", file=_audio_file(), **call_params)
 
-    assert route.call_count == 1
+    assert route.call_count == expected_requests
 
 
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
@@ -389,7 +394,7 @@ async def test_azure_transcription_retries_max_retries_times_on_new_and_cached_c
 
 
 @pytest.mark.asyncio
-async def test_azure_direct_transcription_tagged_with_a_model_group_keeps_its_max_retries(
+async def test_azure_direct_transcription_with_router_style_metadata_keeps_its_max_retries(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -404,7 +409,7 @@ async def test_azure_direct_transcription_tagged_with_a_model_group_keeps_its_ma
             api_key="test-key",
             api_base=f"https://{host}",
             api_version="2024-06-01",
-            metadata={"model_group": "my-logging-tag"},
+            metadata={"model_group": "my-logging-tag", "deployment": "azure/whisper"},
             max_retries=1,
         )
 
