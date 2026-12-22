@@ -4600,7 +4600,9 @@ class PrometheusLogger(CustomLogger):
             metadata=_metadata
         )
         _new_model: Final = _KWARG_VALUE.validate_python(kwargs.get("model"))
-        _tags: Final = cast(list[str], kwargs.get("tags") or [])
+        _tags: Final = cast(list[str], kwargs.get("tags")) or StandardLoggingPayloadSetup.get_request_tags(
+            litellm_params=kwargs, proxy_server_request=kwargs.get("proxy_server_request") or {}
+        )
         request_auth: Final = REQUEST_AUTH.get()
 
         enum_values: Final = UserAPIKeyLabelValues(
@@ -4644,7 +4646,9 @@ class PrometheusLogger(CustomLogger):
         _new_model: Final = _KWARG_VALUE.validate_python(kwargs.get("model"))
         _metadata_key: Final = get_metadata_variable_name_from_kwargs(kwargs)
         _metadata: Final = kwargs.get(_metadata_key) or {}
-        _tags: Final = cast(list[str], kwargs.get("tags") or [])
+        _tags: Final = cast(list[str], kwargs.get("tags")) or StandardLoggingPayloadSetup.get_request_tags(
+            litellm_params=kwargs, proxy_server_request=kwargs.get("proxy_server_request") or {}
+        )
         standard_metadata: Final[StandardLoggingMetadata] = StandardLoggingPayloadSetup.get_standard_logging_metadata(
             metadata=_metadata
         )

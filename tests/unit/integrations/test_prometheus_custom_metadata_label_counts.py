@@ -310,6 +310,23 @@ async def test_fallback_metrics_keep_builtin_labels_and_tags_next_to_custom_meta
 
 
 @pytest.mark.parametrize(("event", "metric_name"), _FALLBACK_EVENTS)
+@pytest.mark.parametrize("metadata_key", ["metadata", "litellm_metadata"])
+@pytest.mark.parametrize(("tags", "expected"), [(["prod"], "true"), (["dev"], "false")])
+@pytest.mark.asyncio
+async def test_fallback_metrics_read_the_tags_the_proxy_keeps_in_metadata(
+    fallback_logger: PrometheusLogger,
+    event: _FallbackEvent,
+    metric_name: str,
+    metadata_key: str,
+    tags: list[str],
+    expected: str,
+):
+    await _log_fallback(fallback_logger, event, {"model": "model-b", metadata_key: {"tags": tags}})
+
+    assert _only_sample_labels(metric_name)["tag_prod"] == expected
+
+
+@pytest.mark.parametrize(("event", "metric_name"), _FALLBACK_EVENTS)
 @pytest.mark.asyncio
 async def test_fallback_metrics_read_litellm_metadata_when_present(
     fallback_logger: PrometheusLogger, event: _FallbackEvent, metric_name: str
