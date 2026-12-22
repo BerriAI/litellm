@@ -1,0 +1,20 @@
+   2s traffic started (3 rps per leg for 150 s, plus 1 rps no-log through the provider front)
+  20s r-base: SIGKILL worker pid 34874 (parent 33031)
+  20s r-head: SIGKILL worker pid 34875 (parent 33030)
+  45s provider front stopped (gpt-mini-fwd cut)
+  65s provider front started again
+  86s both legs' Redis stopped
+ 102s both legs' Redis started
+ 115s Postgres paused (both legs)
+ 130s Postgres unpaused
+ 199s traffic done, accounting read
+base/nolog {"sent": 225, "ok": 225, "errors": {}, "p50": 0.82, "p99": 2.72, "prom_requests": 0.0, "prom_spend": 0.0, "spend_rows": 225, "spend_rows_success": 225, "spend_rows_failure": 0, "spend_rows_with_prompt": 0, "failure_row_prompt_tokens": [], "key_spend": 0.010486, "cb_success": 0, "cb_failure": 0, "cb_with_prompt": 0}
+base/plain {"sent": 225, "ok": 225, "errors": {}, "p50": 0.81, "p99": 2.7, "prom_requests": 225.0, "prom_spend": 0.010927, "spend_rows": 225, "spend_rows_success": 225, "spend_rows_failure": 0, "spend_rows_with_prompt": 225, "failure_row_prompt_tokens": [], "key_spend": 0.010682, "cb_success": 225, "cb_failure": 0, "cb_with_prompt": 225}
+base/fwd-nolog {"sent": 150, "ok": 131, "errors": {"500": 19}, "p50": 0.86, "p99": 3.31, "prom_requests": 0.0, "prom_spend": 0.0, "spend_rows": 150, "spend_rows_success": 131, "spend_rows_failure": 19, "spend_rows_with_prompt": 19, "failure_row_prompt_tokens": [26, 27, 28, 29, 30, 31, 32], "key_spend": 0.006097, "cb_success": 0, "cb_failure": 0, "cb_with_prompt": 0}
+head/nolog {"sent": 225, "ok": 225, "errors": {}, "p50": 0.8, "p99": 2.84, "prom_requests": 225.0, "prom_spend": 0.010995, "spend_rows": 225, "spend_rows_success": 225, "spend_rows_failure": 0, "spend_rows_with_prompt": 0, "failure_row_prompt_tokens": [], "key_spend": 0.010037, "cb_success": 225, "cb_failure": 0, "cb_with_prompt": 0}
+head/plain {"sent": 225, "ok": 225, "errors": {}, "p50": 0.8, "p99": 2.54, "prom_requests": 225.0, "prom_spend": 0.010969, "spend_rows": 225, "spend_rows_success": 225, "spend_rows_failure": 0, "spend_rows_with_prompt": 225, "failure_row_prompt_tokens": [], "key_spend": 0.009976, "cb_success": 225, "cb_failure": 0, "cb_with_prompt": 225}
+head/fwd-nolog {"sent": 150, "ok": 131, "errors": {"500": 19}, "p50": 0.83, "p99": 2.81, "prom_requests": 131.0, "prom_spend": 0.006401, "spend_rows": 150, "spend_rows_success": 131, "spend_rows_failure": 19, "spend_rows_with_prompt": 0, "failure_row_prompt_tokens": [25, 26, 27, 28, 29, 30], "key_spend": 0.005734, "cb_success": 131, "cb_failure": 21, "cb_with_prompt": 0}
+base 10s windows sent/ok: 0s:28/28 10s:40/40 20s:40/40 30s:40/40 40s:40/32 50s:40/30 60s:40/39 70s:40/40 80s:40/40 90s:40/40 100s:40/40 110s:40/40 120s:40/40 130s:40/40 140s:40/40 150s:12/12
+head 10s windows sent/ok: 0s:28/28 10s:40/40 20s:40/40 30s:40/40 40s:40/32 50s:40/30 60s:40/39 70s:40/40 80s:40/40 90s:40/40 100s:40/40 110s:40/40 120s:40/40 130s:40/40 140s:40/40 150s:12/12
+ 199s r-base workers after the run: 34876 34878 
+ 199s r-head workers after the run: 34877 34879 
