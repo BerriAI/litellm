@@ -55,6 +55,7 @@ import EnvVarsSection from "./EnvVarsSection";
 import { validateMCPServerUrl, validateMCPServerName, normalizeToolOverrideMap } from "./utils";
 import { AUTH_TYPES_REQUIRING_AUTH_VALUE } from "./createServerPayload";
 import { EditServerFormValues, buildEditServerPayload, editPayloadErrorMessage } from "./editServerPayload";
+import { buildPartialViewPayload } from "./editServerChanges";
 import { DUPLICATE_IDENTIFIER_MESSAGE_KEY, findDuplicateMcpServer, mcpSubmitErrorReason } from "./duplicateServerCheck";
 import { toast } from "@/lib/toast";
 import { captureProxySession } from "@/lib/http/controlPlaneProxy";
@@ -72,8 +73,10 @@ import { useMcpFormSchema } from "./schema";
 import { requiredRule, validatorRules } from "@/components/common_components/formRules";
 import {
   allFieldsValue,
+  editedPaths,
   mountedPaths,
   resetFields,
+  savedMountedValues,
   setFieldsValue,
   singleBranchChange,
   useMountedValues,
@@ -92,6 +95,8 @@ import { codeSamples } from "@/i18n/untranslated/codeSamples";
 
 interface MCPServerEditProps {
   mcpServer: MCPServer;
+  /** Some settings in `mcpServer` are hidden, shortened or missing, so a save sends only the edited fields. */
+  showsPartialView?: boolean;
   accessToken: string | null;
   userID?: string | null;
   onCancel: () => void;
@@ -103,8 +108,19 @@ interface MCPServerEditProps {
 
 export const EDIT_OAUTH_UI_STATE_KEY = "litellm-mcp-oauth-edit-state";
 
+// After the OAuth redirect, a draft is a set of edits to the server it was opened from, not to today's.
+const openedFrom = (latest: MCPServer): MCPServer => {
+  try {
+    const draft = JSON.parse(getSecureItem(EDIT_OAUTH_UI_STATE_KEY) || "null");
+    return (draft?.serverId === latest.server_id && draft.opened) || latest;
+  } catch {
+    return latest;
+  }
+};
+
 const MCPServerEdit: React.FC<MCPServerEditProps> = ({
-  mcpServer,
+  mcpServer: latest,
+  showsPartialView = false,
   accessToken,
   userID,
   onCancel,
@@ -114,6 +130,9 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
   stdioEnabled = true,
 }) => {
   const { t } = useTranslation();
+  // A refetch behind an open form must not turn someone else's change into one of ours.
+  const [opened] = useState(() => (showsPartialView ? openedFrom(latest) : latest));
+  const mcpServer = showsPartialView ? opened : latest;
   const controlPlane = useControlPlane();
   const authTypeItems = mcpAuthTypeItems(t);
   const initialValues = React.useMemo(() => mapMcpEditDefaults(mcpServer), [mcpServer]);
@@ -188,6 +207,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
           allowedTools,
           hasToolAllowlistInteraction,
           aliasManuallyEdited,
+          ...(showsPartialView && { opened }),
         }),
       );
     } catch (err) {
@@ -696,7 +716,9 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
   const submitForm = async () => {
     if (isOAuthPending || logoPending) return;
     const isSameSession = captureProxySession();
-    const isValid = await form.trigger(mountedPaths(registry) as string[]);
+    // A hidden or shortened value would fail a check the saved one passed.
+    const paths = showsPartialView ? editedPaths(registry, form, initialValues) : mountedPaths(registry);
+    const isValid = await form.trigger(paths as string[]);
     if (!isValid) {
       return;
     }
@@ -734,14 +756,20 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
         toolNameToDescription,
         removeStoredApp,
       };
-      const built = buildEditServerPayload(values, uiState);
-      if (built.kind !== "ok") {
+      const built = showsPartialView
+        ? buildPartialViewPayload(values, savedMountedValues(registry, initialValues), uiState, latest)
+        : buildEditServerPayload(values, uiState);
+      if (built.kind === "conflict") {
+        toast.error(t("mcpServers.serverEdit.toasts.conflict"));
+        return;
+      }
+      const nothingToSave = built.kind === "unchanged";
+      if (!nothingToSave && built.kind !== "ok") {
         toast.fromError(editPayloadErrorMessage(built, t));
         return;
       }
-      const payload = built.payload;
 
-      const updated = await updateMCPServer(accessToken, payload);
+      const updated = nothingToSave ? mcpServer : await updateMCPServer(accessToken, built.payload);
 
       // Persist the token staged via "Authorize & Fetch" (mirrors the create flow's
       // commit-on-submit): OBO writes the per-user token to the DB; legacy passthrough and the
@@ -783,7 +811,8 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
         }
       }
 
-      toast.success(t("mcpServers.serverEdit.toasts.updated"));
+      if (nothingToSave && !oauthTokenResponse) toast.info(t("mcpServers.serverEdit.toasts.noChanges"));
+      else toast.success(t("mcpServers.serverEdit.toasts.updated"));
       setAppMayNotMatchUpstream(false);
       onSuccess(updated);
     } catch (error: any) {
