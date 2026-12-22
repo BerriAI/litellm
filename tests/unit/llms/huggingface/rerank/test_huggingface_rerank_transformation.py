@@ -1,3 +1,5 @@
+import contextlib
+
 """
 Tests for HuggingFace rerank functionality.
 Based on the test patterns from other rerank providers and the current HuggingFace implementation.
@@ -483,3 +485,35 @@ def test_huggingface_rerank_without_api_base_applies_top_n(monkeypatch: pytest.M
         )
 
     assert response.results == [{"index": 1, "relevance_score": 0.9, "document": {"text": "hello"}}]
+
+
+@pytest.mark.parametrize(
+    ("model", "expected_paths"),
+    [
+        ("BAAI/../other-org/other-model", []),
+        ("BAAI//model", []),
+        ("BAAI/model?x=1", ["/hf-inference/models/BAAI/model%3Fx%3D1"]),
+        ("BAAI/model#frag", ["/hf-inference/models/BAAI/model%23frag"]),
+    ],
+)
+def test_huggingface_rerank_without_api_base_keeps_the_model_inside_its_path(
+    monkeypatch: pytest.MonkeyPatch, model: str, expected_paths: list[str]
+) -> None:
+    monkeypatch.delenv("HF_API_BASE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_API_BASE", raising=False)
+    requested_paths: Final[list[str]] = []  # mutable-ok: records what the transport saw
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requested_paths.append(request.url.raw_path.decode())
+        return httpx.Response(200, json=[{"index": 0, "score": 0.9}])
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http_client, contextlib.suppress(Exception):
+        litellm.rerank(
+            model=f"huggingface/{model}",
+            query="hello",
+            documents=["hello"],
+            api_key="test_api_key",
+            client=HTTPHandler(client=http_client),
+        )
+
+    assert requested_paths == expected_paths

@@ -8,7 +8,7 @@ from typing_extensions import TypedDict
 
 import litellm
 from litellm._uuid import uuid
-from litellm.litellm_core_utils.url_utils import ensure_api_route
+from litellm.litellm_core_utils.url_utils import encode_url_path_segments, ensure_api_route
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.rerank.transformation import BaseRerankConfig
 from litellm.secret_managers.main import get_secret_str
@@ -44,15 +44,30 @@ def _configured_api_base(api_base: object) -> str | None:
 
 
 class _HFInferenceRerankBody(BaseModel, frozen=True):
-    inputs: Mapping[str, Any]
-    parameters: Mapping[str, Any]
+    inputs: Mapping[str, object]
+    parameters: Mapping[str, object]
 
 
-def _sent_rerank_params(request_data: Mapping[str, Any]) -> Mapping[str, Any]:
+class _SentRerankRequest(BaseModel, frozen=True):
+    query: str = ""
+    texts: tuple[str | Mapping[str, object], ...] = ()
+    return_text: bool | None = None
+    return_documents: bool | None = None
+    top_n: int | None = None
+
+
+def _sent_rerank_request(request_data: Mapping[str, object]) -> _SentRerankRequest:
     if "inputs" not in request_data:
-        return request_data
+        return _SentRerankRequest.model_validate(request_data)
     body: Final = _HFInferenceRerankBody.model_validate(request_data)
-    return {**body.inputs, **body.parameters}
+    return _SentRerankRequest.model_validate({**body.inputs, **body.parameters})
+
+
+def _document_text(document: str | Mapping[str, object]) -> str | None:
+    if isinstance(document, str):
+        return document
+    text: Final = document.get("text")
+    return text if isinstance(text, str) else None
 
 
 class HuggingFaceRerankResponseItem(TypedDict):
@@ -86,7 +101,7 @@ class HuggingFaceRerankConfig(BaseRerankConfig):
         """
         configured_api_base: Final = _configured_api_base(api_base)
         if configured_api_base is None:
-            return f"{HF_INFERENCE_MODELS_URL}/{model}"
+            return f"{HF_INFERENCE_MODELS_URL}/{encode_url_path_segments(model, field_name='model')}"
         return ensure_api_route(configured_api_base, "rerank")
 
     def get_supported_cohere_rerank_params(self, model: str) -> list[str]:
@@ -202,43 +217,24 @@ class HuggingFaceRerankConfig(BaseRerankConfig):
                 status_code=getattr(raw_response, "status_code", 500),
             )
 
-        sent: Final = _sent_rerank_params(request_data)
+        sent: Final = _sent_rerank_request(request_data)
         is_hf_inference_request: Final = "inputs" in request_data
+        document_texts: Final = tuple(_document_text(document) for document in sent.texts)
 
-        # Use standard litellm token counter for proper token estimation
-        input_text = sent.get("query", "")
+        input_text: Final = sent.query + " " + "".join(f"{text} " for text in document_texts if text is not None)
         try:
-            # Calculate tokens for the raw response JSON string
-            response_text: Final = str(raw_response_json)
-            estimated_output_tokens = token_counter(model=model, text=response_text)
-
-            # Calculate input tokens from query and documents
-            query: Final = sent.get("query", "")
-            documents: Final = sent.get("texts", [])
-
-            # Convert documents to string if they're not already
-            documents_text = ""
-            for doc in documents:
-                if isinstance(doc, str):
-                    documents_text += doc + " "
-                elif isinstance(doc, dict) and "text" in doc:
-                    documents_text += doc["text"] + " "
-
-            # Calculate input tokens using the same model
-            input_text = query + " " + documents_text
+            estimated_output_tokens = token_counter(model=model, text=str(raw_response_json))
             estimated_input_tokens = token_counter(model=model, text=input_text)
         except Exception:
             # Fallback to reasonable estimates if token counting fails
             estimated_output_tokens = len(raw_response_json) * 10 if raw_response_json else 10
-            estimated_input_tokens = len(input_text) * 4 if "input_text" in locals() else 0
+            estimated_input_tokens = len(input_text) * 4
 
         _billed_units: Final = RerankBilledUnits(search_units=1)
         _tokens: Final = RerankTokens(input_tokens=estimated_input_tokens, output_tokens=estimated_output_tokens)
         rerank_meta = RerankResponseMeta(api_version={"version": "1.0"}, billed_units=_billed_units, tokens=_tokens)
 
-        # Check if documents should be returned based on request parameters
-        should_return_documents = sent.get("return_text", False) or sent.get("return_documents", False)
-        original_documents: Final = sent.get("texts", [])
+        should_return_documents: Final = bool(sent.return_text or sent.return_documents)
 
         results: Final[list[RerankResponseResult]] = []
         for item in raw_response_json:
@@ -261,19 +257,17 @@ class HuggingFaceRerankConfig(BaseRerankConfig):
                 if text_content:
                     result["document"] = RerankResponseDocument(text=text_content)
                 # 2. If no text in API response but original documents are available, use those
-                elif original_documents and 0 <= item.get("index", -1) < len(original_documents):
-                    doc = original_documents[item.get("index")]
-                    if isinstance(doc, str):
-                        result["document"] = RerankResponseDocument(text=doc)
-                    elif isinstance(doc, dict) and "text" in doc:
-                        result["document"] = RerankResponseDocument(text=doc["text"])
+                elif 0 <= index < len(document_texts):
+                    original_text = document_texts[index]
+                    if original_text is not None:
+                        result["document"] = RerankResponseDocument(text=original_text)
 
             results.append(result)
 
-        top_n: Final = sent.get("top_n") if is_hf_inference_request else None
+        top_n: Final = sent.top_n if is_hf_inference_request else None
         return RerankResponse(
             id=str(uuid.uuid4()),
-            results=results[:top_n] if isinstance(top_n, int) else results,
+            results=results if top_n is None else results[:top_n],
             meta=rerank_meta,
         )
 
