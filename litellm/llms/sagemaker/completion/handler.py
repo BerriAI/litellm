@@ -39,6 +39,7 @@ from ..common_utils import (
     with_inference_component_hint,
 )
 from ..embedding.cohere_transformation import cohere_extra_body_params
+from ..embedding.jumpstart_transformation import jumpstart_extra_body_params, with_jumpstart_route_hint
 from ..embedding.transformation import SagemakerEmbeddingConfig
 from .transformation import SagemakerConfig
 
@@ -609,6 +610,7 @@ class SagemakerLLM(BaseAWSLLM):
         extra_body: Final = extra_body_fields(embedding_params)
         body_params: Final = {
             **cohere_extra_body_params(provider_config, input, extra_body),
+            **jumpstart_extra_body_params(provider_config, extra_body),
             **{k: v for k, v in embedding_params.items() if k not in ("model_id", "extra_body")},
         }
         request_data: Final = {
@@ -646,7 +648,12 @@ class SagemakerLLM(BaseAWSLLM):
             )
         except Exception as e:
             status_code, error_message = client_error_details(e)
-            raise SagemakerError(status_code=status_code, message=with_inference_component_hint(error_message))
+            raise SagemakerError(
+                status_code=status_code,
+                message=with_jumpstart_route_hint(
+                    provider_config, endpoint_name, with_inference_component_hint(error_message)
+                ),
+            )
 
         response = _DECODED_JSON.validate_python(json.loads(response["Body"].read().decode("utf8")))
         ## LOGGING

@@ -826,11 +826,28 @@ def test_openai_sdk_default_client_reads_the_jumpstart_vectors(proxy: Gateway, w
     assert rows[0]["status"] == "success", rows
 
 
-def test_jumpstart_route_forwards_caller_extras_but_keeps_embedding_mode(proxy: Gateway, wire: Wire) -> None:
+def test_jumpstart_route_forwards_caller_extras_in_embedding_mode(proxy: Gateway, wire: Wire) -> None:
     text: Final = _text()
-    response: Final = _embed(proxy, "sm-jumpstart", [text], top_k=3, mode="nn_corpus")
+    response: Final = _embed(proxy, "sm-jumpstart", [text], top_k=3, mode="embedding")
     assert response.status_code == 200, response.text
     assert _body(_only_request(wire)) == {"top_k": 3, "text_inputs": [text], "mode": "embedding"}
+
+
+@pytest.mark.parametrize(
+    ("text", "fields", "reason"),
+    [
+        ([], {}, "input cannot be an empty list"),
+        (["hello"], {"mode": "nn_corpus"}, "only serves mode 'embedding'"),
+        (["hello"], {"extra_body": {"mode": "nn_corpus"}}, "only serves mode 'embedding'"),
+    ],
+)
+def test_jumpstart_route_rejects_a_request_the_container_cannot_embed_before_calling_it(
+    proxy: Gateway, wire: Wire, text: JsonValue, fields: dict[str, JsonValue], reason: str
+) -> None:
+    response: Final = _embed(proxy, "sm-jumpstart", text, **fields)
+    assert response.status_code == 400, response.text
+    assert reason in response.text, response.text
+    assert wire.drain() == (), response.text
 
 
 def test_jumpstart_route_wins_over_a_provider_name_in_the_endpoint(proxy: Gateway, wire: Wire) -> None:
@@ -854,6 +871,7 @@ def test_plain_route_body_is_rejected_by_a_jumpstart_container(proxy: Gateway, w
     response: Final = _embed(proxy, "sm-plain-jumpstart", [text])
     assert response.status_code == 424, response.text
     assert jumpstart_invalid_key("inputs") in response.text, response.text
+    assert f"sagemaker/jumpstart/{endpoint('jumpstart')}" in response.text, response.text
     assert _body(_only_request(wire)) == {"inputs": [text]}
     assert _spend_row(response)["status"] == "failure"
 

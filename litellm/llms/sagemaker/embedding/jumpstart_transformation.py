@@ -33,12 +33,15 @@ def _text_inputs(input: "AllEmbeddingInputValues") -> list[str]:  # mutable-ok: 
     if isinstance(input, str):
         return [input]
     try:
-        return _TEXTS.validate_python(input)
+        texts: Final = _TEXTS.validate_python(input)
     except ValidationError as e:
         raise SagemakerError(
             status_code=400,
             message="JumpStart sentence-similarity endpoints only take text input, not token ids.",
         ) from e
+    if not texts:
+        raise SagemakerError(status_code=400, message="input cannot be an empty list.")
+    return texts
 
 
 def _prompt_tokens(request_data: Mapping[str, object] | None) -> int:
@@ -47,6 +50,23 @@ def _prompt_tokens(request_data: Mapping[str, object] | None) -> int:
     except ValidationError:
         return 0
     return sum(token_counter(text=text) for text in texts)
+
+
+def jumpstart_extra_body_params(config: BaseEmbeddingConfig, extra_body: Mapping[str, object]) -> Mapping[str, object]:
+    if not isinstance(config, SagemakerJumpStartEmbeddingConfig) or "mode" not in extra_body:
+        return {}
+    return {"mode": extra_body["mode"]}
+
+
+def with_jumpstart_route_hint(config: BaseEmbeddingConfig, endpoint_name: str, error_message: str) -> str:
+    if isinstance(config, SagemakerJumpStartEmbeddingConfig):
+        return error_message
+    if "invalid key" not in error_message or "text_inputs" not in error_message:
+        return error_message
+    return (
+        f"{error_message}\n JumpStart sentence-similarity endpoints take `text_inputs`, "
+        f'use `model="sagemaker/jumpstart/{endpoint_name}"`'
+    )
 
 
 class SagemakerJumpStartEmbeddingConfig(BaseEmbeddingConfig):
@@ -88,6 +108,13 @@ class SagemakerJumpStartEmbeddingConfig(BaseEmbeddingConfig):
         optional_params: Mapping[str, object],
         headers: Mapping[str, str],
     ) -> dict[str, object]:  # mutable-ok: BaseEmbeddingConfig returns the request body as a dict
+        requested_mode: Final = optional_params.get("mode", EMBEDDING_MODE)
+        if requested_mode != EMBEDDING_MODE:
+            raise SagemakerError(
+                status_code=400,
+                message=f"The jumpstart/ route only serves mode {EMBEDDING_MODE!r}, not {requested_mode!r}. "
+                "Remove `mode` from the request.",
+            )
         caller_fields: Final = {k: v for k, v in optional_params.items() if k not in SUPPORTED_OPENAI_PARAMS}
         return {
             **caller_fields,
