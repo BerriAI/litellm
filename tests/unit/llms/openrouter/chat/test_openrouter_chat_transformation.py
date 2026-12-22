@@ -609,6 +609,8 @@ def test_openrouter_non_reasoning_models_support_reasoning_params():
         ("elorian/glimpse", "max", "xhigh"),
         ("elorian/glimpse:nitro", "max", "xhigh"),
         ("elorian/glimpse-20261016", "max", "xhigh"),
+        ("Elorian/Glimpse", "max", "xhigh"),
+        ("ELORIAN/GLIMPSE:nitro", "max", "xhigh"),
         ("elorian/glimpse", "medium", "medium"),
     ],
 )
