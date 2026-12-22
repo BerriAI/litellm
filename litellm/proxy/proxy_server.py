@@ -27,6 +27,7 @@ from collections.abc import (
     Container,
     Coroutine,
     Iterable,
+    Iterator,
     Mapping,
     MutableMapping,
     Sequence,
@@ -1176,7 +1177,7 @@ from litellm.router import (
     LiteLLM_Params,
     ModelGroupInfo,
 )
-from litellm.router_api import ChangeSet, RoutingContext, deployment_id, router_init_args
+from litellm.router_api import ApplyResult, ChangeSet, RoutingContext, deployment_id, router_init_args
 from litellm.router_strategy.tag_based_routing import (
     get_deployments_for_tag,
     get_tag_metadata_variable_name_from_kwargs,
@@ -5623,6 +5624,9 @@ class _ConfigWithBaseline(dict[str, object]):
     ) -> None:
         self.custom_guardrail_classes: Final = custom_guardrail_classes
         self._raw_model_list: Final = raw_model_list
+        self.explicit_config_model_fingerprints: Final = tuple(
+            map(_explicit_config_model_fingerprint, _config_model_entries(config.get("model_list")))
+        )
         super().__init__(config)
         self._baseline: Mapping[str, object] = MappingProxyType(
             {key: copy.deepcopy(value) for key, value in config.items()}
@@ -5667,6 +5671,22 @@ def _config_model_key(model: object) -> str | None:
     if entry is None or _explicit_config_model_id(entry) is not None:
         return None
     return _config_model_id(entry)
+
+
+def _explicit_config_model_fingerprint(model: object) -> tuple[str, str] | None:
+    entry: Final = _str_keyed(model)
+    if entry is None:
+        return None
+    explicit_id: Final = _explicit_config_model_id(entry)
+    model_name: Final = entry.get("model_name")
+    litellm_params: Final = _str_keyed(entry.get("litellm_params"))
+    if explicit_id is None or not isinstance(model_name, str) or litellm_params is None:
+        return None
+    return str(explicit_id), deployment_id(model_group=model_name, litellm_params=litellm_params)
+
+
+def _fingerprints_by_id(fingerprints: Iterable[tuple[str, str] | None]) -> Mapping[str, str]:
+    return MappingProxyType(dict(pair for pair in fingerprints if pair is not None))
 
 
 _CONFIG_DEPLOYMENT_FIELDS: Final = frozenset(("model_name", "litellm_params", "model_info"))
@@ -6002,6 +6022,7 @@ class ProxyConfig:
         self.claude_code_gateway: ClaudeCodeGatewaySettings = ClaudeCodeGatewaySettings()
         self.config: Mapping[str, object] = MappingProxyType({})
         self._loaded_config_model_ids: Mapping[str, str] = MappingProxyType({})
+        self._explicit_config_model_fingerprints: Mapping[str, str] = MappingProxyType({})
         self.exact_cache_scope: ExactCacheScope = ExactCacheScope.KEY
         self.auto_router_db_catalog: tuple[AutoRouterCatalogEntry, ...] | None = None
         self._last_semantic_filter_config: object = None
@@ -7774,6 +7795,9 @@ class ProxyConfig:
         self._loaded_config_model_ids = (
             _loaded_config_model_ids(config) if isinstance(config, _ConfigWithBaseline) else MappingProxyType({})
         )
+        self._explicit_config_model_fingerprints = _fingerprints_by_id(
+            config.explicit_config_model_fingerprints if isinstance(config, _ConfigWithBaseline) else ()
+        )
         _bind_general_settings_store(self.settings)
         return router, router.registry().deployments(), self.settings
 
@@ -8113,9 +8137,13 @@ class ProxyConfig:
     def _serve_current_config_models(
         self, config: _ConfigWithBaseline, loaded_ids: Sequence[str | None]
     ) -> tuple[str | None, ...]:
+        entries: Final = _config_model_entries(config.get("model_list"))
+        self._explicit_config_model_fingerprints = _fingerprints_by_id(
+            self._served_explicit_id_fingerprints(entries, config.explicit_config_model_fingerprints)
+        )
         served_ids: Final = tuple(
             None if loaded_id is None else self._served_config_model_id(entry, loaded_id)
-            for entry, loaded_id in zip(_config_model_entries(config.get("model_list")), loaded_ids)
+            for entry, loaded_id in zip(entries, loaded_ids)
         )
         self._loaded_config_model_ids = MappingProxyType(
             {
@@ -8126,25 +8154,52 @@ class ProxyConfig:
         )
         return served_ids
 
+    def _served_explicit_id_fingerprints(
+        self, entries: Sequence[object], fingerprints: Sequence[tuple[str, str] | None]
+    ) -> Iterator[tuple[str, str]]:
+        for entry, fingerprinted in zip(entries, fingerprints):
+            if fingerprinted is None:
+                continue
+            model_id, fingerprint = fingerprinted
+            if (loaded_fingerprint := self._explicit_config_model_fingerprints.get(model_id)) is not None:
+                yield model_id, self._served_explicit_id_fingerprint(entry, model_id, fingerprint, loaded_fingerprint)
+
+    def _served_explicit_id_fingerprint(
+        self, entry: object, model_id: str, fingerprint: str, loaded_fingerprint: str
+    ) -> str:
+        if fingerprint == loaded_fingerprint:
+            return fingerprint
+        rebuilt: Final = self._rebuild_config_model(entry, model_id)
+        return fingerprint if rebuilt is not None and any(rebuilt.upserted) else loaded_fingerprint
+
     def _served_config_model_id(self, entry: object, loaded_id: str) -> str:
         current_id: Final = _config_model_id(entry)
-        if current_id is None or current_id == loaded_id or not isinstance(entry, dict):
+        if current_id is None or current_id == loaded_id or llm_router is None:
             return loaded_id
+        rebuilt: Final = self._rebuild_config_model(entry, current_id)
+        if rebuilt is None or llm_router.registry().deployment(current_id) is None:
+            return loaded_id
+        return current_id
+
+    def _rebuild_config_model(self, entry: object, model_id: str) -> ApplyResult | None:
+        if llm_router is None or not isinstance(entry, dict):
+            return None
         model: Final[dict[str, object]] = entry  # mutable-ok: the re-read entry is resolved in place
         model_name: Final = model.get("model_name")
-        if llm_router is None or not isinstance(model_name, str):
-            return loaded_id
+        if not isinstance(model_name, str):
+            return None
         try:
             prepare_config_deployment(model, config_file_path=user_config_file_path)
-            llm_router.apply(ChangeSet(upsert=[_config_deployment(model, model_name=model_name, model_id=current_id)]))
+            return llm_router.apply(
+                ChangeSet(upsert=[_config_deployment(model, model_name=model_name, model_id=model_id)])
+            )
         except Exception as e:  # noqa: BLE001  # any secret manager or plugin error must not stop the whole sync
             verbose_proxy_logger.warning(
                 "Config model %s keeps its previous values, since rebuilding it with the current ones failed: %s",
                 model_name,
                 e,
             )
-            return loaded_id
-        return current_id if llm_router.registry().deployment(current_id) is not None else loaded_id
+            return None
 
     def _resolve_db_litellm_param(self, key: str, value: object) -> object:
         if not isinstance(value, str):
@@ -10271,6 +10326,8 @@ async def initialize(
                 verbose_router_logger.setLevel(level=logging.DEBUG)  # set router logs to debug
                 verbose_proxy_logger.setLevel(level=logging.DEBUG)  # set proxy logs to debug
     dynamic_config: Final = {"general": {}, user_model: {}}
+    if api_version:
+        os.environ["AZURE_API_VERSION"] = api_version
     if config:
         (
             llm_router,

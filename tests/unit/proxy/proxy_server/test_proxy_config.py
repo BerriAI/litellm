@@ -330,6 +330,26 @@ async def test_a_config_model_follows_an_env_var_that_changes_back_across_db_syn
 
 
 @pytest.mark.asyncio
+async def test_a_config_model_with_its_own_id_follows_an_env_var_it_reads_across_db_syncs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text("model_list:\n" + _AZURE_CONFIG_MODEL + "    model_info: {id: azure-pinned}\n")
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    registry: Final = router.registry()
+
+    for api_version in ("2025-02-01-preview", "2025-04-01-preview"):
+        monkeypatch.setenv("AZURE_API_VERSION", api_version)
+        await proxy_config._delete_deployment(db_models=[])
+
+        assert tuple(registry.names(kind="ids")) == ("azure-pinned",)
+        served = registry.deployment("azure-pinned")
+        assert served is not None
+        assert served.litellm_params.api_version == api_version
+
+
+@pytest.mark.asyncio
 async def test_a_config_model_gets_a_key_set_under_the_config_environment_variables_after_the_db_sync(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -374,21 +394,31 @@ async def test_a_config_model_gets_a_key_set_under_the_config_environment_variab
         ),
     ],
 )
+@pytest.mark.parametrize("model_info", ["", "    model_info: {id: luna-pinned}\n"], ids=["hashed-id", "own-id"])
 async def test_a_config_model_keeps_its_values_when_its_changed_ones_are_rejected(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, litellm_params: str, loaded_value: str, rejected_value: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    litellm_params: str,
+    loaded_value: str,
+    rejected_value: str,
+    model_info: str,
 ) -> None:
     config_file: Final = tmp_path / "config.yaml"
-    config_file.write_text("model_list:\n  - model_name: luna\n    litellm_params:\n" + litellm_params)
+    config_file.write_text("model_list:\n  - model_name: luna\n    litellm_params:\n" + litellm_params + model_info)
     monkeypatch.setenv("QA_CHANGED_PARAM", loaded_value)
     proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
-    served: Final = tuple(router.registry().names(kind="ids"))
-    assert len(served) == 1
+    (served_id,) = router.registry().names(kind="ids")
+    loaded: Final = router.registry().deployment(served_id)
+    assert loaded is not None
 
     monkeypatch.setenv("QA_CHANGED_PARAM", rejected_value)
     desired: Final = await proxy_config._delete_deployment(db_models=[])
 
-    assert tuple(router.registry().names(kind="ids")) == served
-    assert desired == frozenset(served)
+    assert tuple(router.registry().names(kind="ids")) == (served_id,)
+    assert desired == frozenset({served_id})
+    kept: Final = router.registry().deployment(served_id)
+    assert kept is not None
+    assert kept.litellm_params == loaded.litellm_params
 
 
 @pytest.mark.asyncio

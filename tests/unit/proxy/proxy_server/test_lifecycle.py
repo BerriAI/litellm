@@ -698,6 +698,39 @@ async def test_initialize_from_worker_config_keeps_azure_api_version_from_config
     config_file: Final = tmp_path / "config.yaml"
     config_file.write_text("environment_variables:\n  AZURE_API_VERSION: 2025-04-01-preview\nmodel_list: []\n")
     monkeypatch.setenv("AZURE_API_VERSION", "2024-06-01")
+
+    await _initialize_without_a_database(monkeypatch, config_file=str(config_file), api_version=flag_version)
+
+    assert os.environ["AZURE_API_VERSION"] == expected_version
+
+
+@pytest.mark.asyncio
+async def test_initialize_from_worker_config_gives_config_models_the_api_version_flag_over_the_exported_one(
+    tmp_path, monkeypatch
+):
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n"
+        "  - model_name: azure-chat\n"
+        "    litellm_params:\n"
+        "      model: azure/gpt-chat\n"
+        "      api_base: https://azure.invalid\n"
+        "      api_version: os.environ/AZURE_API_VERSION\n"
+    )
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+
+    await _initialize_without_a_database(monkeypatch, config_file=str(config_file), api_version="2024-10-21")
+
+    assert ps.llm_router is not None
+    (served_id,) = ps.llm_router.registry().names("azure-chat", kind="ids")
+    served: Final = ps.llm_router.registry().deployment(served_id)
+    assert served is not None
+    assert served.litellm_params.api_version == "2024-10-21"
+
+
+async def _initialize_without_a_database(
+    monkeypatch: pytest.MonkeyPatch, *, config_file: str, api_version: str | None
+) -> None:
     monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
     for name, value in (
         ("prisma_client", None),
@@ -711,15 +744,13 @@ async def test_initialize_from_worker_config_keeps_azure_api_version_from_config
 
     await initialize_from_worker_config(
         {
-            "config": str(config_file),
-            "api_version": flag_version,
+            "config": config_file,
+            "api_version": api_version,
             "request_timeout": None,
             "drop_params": False,
             "add_function_to_prompt": False,
         }
     )
-
-    assert os.environ["AZURE_API_VERSION"] == expected_version
 
 
 @pytest.mark.asyncio
