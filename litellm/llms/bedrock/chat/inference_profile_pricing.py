@@ -1,6 +1,7 @@
 import asyncio
 import concurrent.futures
 import contextvars
+import hashlib
 import math
 import re
 import threading
@@ -17,13 +18,21 @@ from cachetools import LRUCache, TLRUCache
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from litellm._logging import verbose_logger
-from litellm.cost.shared.model_resolution import bedrock_pricing_info, raw_cost_map_entry
+from litellm.cost.shared.model_resolution import (
+    cached_cost_map_key,
+    cost_map_key_prices_anything,
+    raw_cost_map_entry,
+)
 from litellm.litellm_core_utils.aws_partition import get_bedrock_host_region
 from litellm.litellm_core_utils.call_kwargs import optional_str
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, bedrock_bearer_token, sign_aws_request
-from litellm.llms.bedrock.common_utils import BedrockModelInfo, bedrock_control_plane_base_url
+from litellm.llms.bedrock.common_utils import (
+    BedrockModelInfo,
+    bedrock_control_plane_base_url,
+    strip_bedrock_routing_prefix,
+)
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
-from litellm.types.llms.bedrock import AwsAuthParams
+from litellm.types.llms.bedrock import AWS_AUTH_PARAM_KEYS, AwsAuthParams
 from litellm.types.utils import LlmProviders
 
 INFERENCE_PROFILE_LOOKUP_TIMEOUT: Final = 5.0
@@ -61,6 +70,12 @@ class _InferenceProfile(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
     models: tuple[_ProfileModelArn, ...] = Field(min_length=1)
+
+
+@dataclass(frozen=True, slots=True)
+class _ProfileKey:
+    arn: str
+    identity: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,80 +157,82 @@ class InferenceProfileModels:
         self._retry_seconds: Final = retry_seconds
         self._pending_seconds: Final = pending_seconds
         self._wait_seconds: Final = wait_seconds
-        self._lookups: Final[TLRUCache[str, concurrent.futures.Future[ProfileLookup], float]] = TLRUCache(
+        self._lookups: Final[TLRUCache[_ProfileKey, concurrent.futures.Future[ProfileLookup], float]] = TLRUCache(
             max_profiles, self._expires_at, clock
         )
-        self._warned: Final[LRUCache[str, bool]] = LRUCache(max_profiles)
+        self._warned: Final[LRUCache[_ProfileKey, bool]] = LRUCache(max_profiles)
         self._lock: Final = threading.Lock()
 
-    def _expires_at(self, _arn: str, lookup: concurrent.futures.Future[ProfileLookup], now: float) -> float:
+    def _expires_at(self, _key: _ProfileKey, lookup: concurrent.futures.Future[ProfileLookup], now: float) -> float:
         if not lookup.done():
             return now + self._pending_seconds
         return math.inf if isinstance(lookup.result(), PricedModel) else now + self._retry_seconds
 
-    def _claim(self, arn: str) -> tuple[concurrent.futures.Future[ProfileLookup], bool]:
+    def _claim(self, key: _ProfileKey) -> tuple[concurrent.futures.Future[ProfileLookup], bool]:
         with self._lock:
-            known: Final = self._lookups.get(arn)
+            known: Final = self._lookups.get(key)
             if known is not None:
                 return known, False
             pending: Final[concurrent.futures.Future[ProfileLookup]] = concurrent.futures.Future()
             pending.set_running_or_notify_cancel()
-            self._lookups[arn] = pending
+            self._lookups[key] = pending
             return pending, True
 
-    def _settle(self, arn: str, pending: concurrent.futures.Future[ProfileLookup], outcome: ProfileLookup) -> None:
-        with self._lock:
-            pending.set_result(outcome)
-            if self._lookups.get(arn) in (None, pending):
-                self._lookups[arn] = pending
-            first_failure: Final = isinstance(outcome, ProfileLookupFailure) and arn not in self._warned
-            if first_failure:
-                self._warned[arn] = True
-        if isinstance(outcome, ProfileLookupFailure) and first_failure:
-            verbose_logger.warning(_LOOKUP_FAILED_WARNING, arn, outcome.reason)
-
-    def _abandon(
-        self, arn: str, pending: concurrent.futures.Future[ProfileLookup], outcome: ProfileLookupFailure
+    def _settle(
+        self, key: _ProfileKey, pending: concurrent.futures.Future[ProfileLookup], outcome: ProfileLookup
     ) -> None:
         with self._lock:
-            if self._lookups.get(arn) is pending:
-                self._lookups.pop(arn, None)
+            pending.set_result(outcome)
+            if self._lookups.get(key) in (None, pending):
+                self._lookups[key] = pending
+            first_failure: Final = isinstance(outcome, ProfileLookupFailure) and key not in self._warned
+            if first_failure:
+                self._warned[key] = True
+        if isinstance(outcome, ProfileLookupFailure) and first_failure:
+            verbose_logger.warning(_LOOKUP_FAILED_WARNING, key.arn, outcome.reason)
+
+    def _abandon(
+        self, key: _ProfileKey, pending: concurrent.futures.Future[ProfileLookup], outcome: ProfileLookupFailure
+    ) -> None:
+        with self._lock:
+            if self._lookups.get(key) is pending:
+                self._lookups.pop(key, None)
         pending.set_result(outcome)
 
     def _run(
-        self, arn: str, pending: concurrent.futures.Future[ProfileLookup], lookup: Callable[[], ProfileLookup]
+        self, key: _ProfileKey, pending: concurrent.futures.Future[ProfileLookup], lookup: Callable[[], ProfileLookup]
     ) -> None:
         try:
             outcome: Final = lookup()
         except BaseException:
-            self._abandon(arn, pending, ProfileLookupFailure("the lookup was interrupted"))
+            self._abandon(key, pending, ProfileLookupFailure("the lookup was interrupted"))
             raise
-        self._settle(arn, pending, outcome)
+        self._settle(key, pending, outcome)
 
-    def _start(self, arn: str, lookup: Callable[[], ProfileLookup]) -> concurrent.futures.Future[ProfileLookup]:
-        pending, owner = self._claim(arn)
+    def _start(self, key: _ProfileKey, lookup: Callable[[], ProfileLookup]) -> concurrent.futures.Future[ProfileLookup]:
+        pending, owner = self._claim(key)
         if not owner:
             return pending
         try:
-            self._spawn(partial(self._run, arn, pending, lookup))
+            self._spawn(partial(self._run, key, pending, lookup))
         except RuntimeError as error:
-            self._abandon(arn, pending, ProfileLookupFailure(repr(error)))
+            self._abandon(key, pending, ProfileLookupFailure(repr(error)))
         return pending
 
-    def model_id(self, arn: str, lookup: Callable[[], ProfileLookup]) -> str | None:
-        pending: Final = self._start(arn, lookup)
+    def model_id(self, arn: str, lookup: Callable[[], ProfileLookup], identity: str = "") -> str | None:
+        pending: Final = self._start(_ProfileKey(arn, identity), lookup)
         try:
             return _model_id_of(pending.result(timeout=self._wait_seconds))
         except concurrent.futures.TimeoutError:
             return None
 
-    def settled_model_id(self, arn: str) -> str | None:
+    def settled_model_id(self, arn: str, identity: str = "") -> str | None:
         with self._lock:
-            known: Final = self._lookups.get(arn)
+            known: Final = self._lookups.get(_ProfileKey(arn, identity))
         return _model_id_of(known.result()) if known is not None and known.done() else None
 
-    async def amodel_id(self, arn: str, lookup: Callable[[], ProfileLookup]) -> str | None:
-        pending: Final = self._start(arn, lookup)
+    async def amodel_id(self, arn: str, lookup: Callable[[], ProfileLookup], identity: str = "") -> str | None:
+        pending: Final = self._start(_ProfileKey(arn, identity), lookup)
         try:
             return _model_id_of(await asyncio.wait_for(asyncio.wrap_future(pending), self._wait_seconds))
         except asyncio.TimeoutError:
@@ -247,6 +264,7 @@ class ApplicationProfilePricing:
     api_key: str | None
     client: HTTPHandler | None
     models: InferenceProfileModels
+    identity: str
 
     def _control_plane_endpoint(self) -> object:
         return self.request_params.get("aws_bedrock_control_plane_endpoint") or self.litellm_params.get(
@@ -297,17 +315,23 @@ class ApplicationProfilePricing:
         return profile_lookup_from_response(response)
 
     async def amodel_id(self) -> str | None:
-        return await self.models.amodel_id(self.arn, self._lookup)
+        return await self.models.amodel_id(self.arn, self._lookup, self.identity)
 
     def settled_model_id(self) -> str | None:
-        return self.models.settled_model_id(self.arn)
+        return self.models.settled_model_id(self.arn, self.identity)
 
     def price(self, logging: PricedLogging) -> None:
-        model_id: Final = self.models.model_id(self.arn, self._lookup)
+        model_id: Final = self.models.model_id(self.arn, self._lookup, self.identity)
         if model_id is not None:
             logging.price_as_base_model(model_id)
 
-    async def price_before(
+    def price_if_settled(self, logging: PricedLogging, response: _Dispatched) -> _Dispatched:
+        model_id: Final = self.settled_model_id()
+        if model_id is not None:
+            logging.price_as_base_model(model_id)
+        return response
+
+    async def price_around(
         self, logging: PricedLogging, dispatched: Coroutine[object, object, _Dispatched]
     ) -> _Dispatched:
         try:
@@ -317,7 +341,12 @@ class ApplicationProfilePricing:
             raise
         if model_id is not None:
             logging.price_as_base_model(model_id)
-        return await dispatched
+        return self.price_if_settled(logging, await dispatched)
+
+
+def _credential_identity(request_params: Mapping[str, object], api_key: str | None) -> str:
+    credentials: Final = (api_key, tuple(request_params.get(key) for key in AWS_AUTH_PARAM_KEYS))
+    return hashlib.sha256(repr(credentials).encode()).hexdigest()
 
 
 def application_profile_pricing(
@@ -340,14 +369,19 @@ def application_profile_pricing(
         api_key=api_key,
         client=client if isinstance(client, HTTPHandler) else None,
         models=models,
+        identity=_credential_identity(request_params, api_key),
     )
 
 
 def _priced_without_a_lookup(model: str, invoked_model_id: object) -> bool:
-    return (
-        invoked_model_id is not None
-        or bedrock_pricing_info(model, None, LlmProviders.BEDROCK.value, explicit_pricing=False) is not None
+    return invoked_model_id is not None or any(
+        _has_a_rate(name) for name in dict.fromkeys((model, strip_bedrock_routing_prefix(model)))
     )
+
+
+def _has_a_rate(model: str) -> bool:
+    key: Final = cached_cost_map_key(model, LlmProviders.BEDROCK.value)
+    return key is not None and cost_map_key_prices_anything(key)
 
 
 def priced_by_profile_lookup(model: str, invoked_model_id: object) -> bool:

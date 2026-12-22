@@ -3759,7 +3759,6 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
     model = ctx.model
     model_response: Final = ctx.model_response
     optional_params: Final = ctx.unnarrowed_optional_params
-    provider_config = ctx.provider_config
     shared_session: Final = ctx.shared_session
     stream: Final = ctx.stream
     timeout: Final = ctx.timeout
@@ -3807,7 +3806,7 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
         profile_pricing.price(logging)
 
     if bedrock_route == "claude_platform":
-        provider_config = ProviderConfigManager.get_provider_chat_config(
+        provider_config: Final = ProviderConfigManager.get_provider_chat_config(
             model=model,
             provider=LlmProviders.BEDROCK,
         )
@@ -3943,8 +3942,8 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
 
         invoke_params: Final = _OPTIONAL_PARAMS_ADAPTER.validate_python(optional_params)
         invoke_uses_native_output: Final = isinstance(
-            provider_config, AmazonAnthropicClaudeConfig
-        ) and provider_config.uses_native_output(invoke_model, invoke_params, invoke_litellm_params)
+            invoke_config, AmazonAnthropicClaudeConfig
+        ) and invoke_config.uses_native_output(invoke_model, invoke_params, invoke_litellm_params)
         response = call_with_native_output_fallback(
             invoke_attempt,
             partial(_native_output_fallback, ctx, invoke_params, dict(invoke_litellm_params))
@@ -3959,9 +3958,13 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
             logging_obj=logging,
         )
 
-    if profile_pricing is not None and isinstance(response, Coroutine):
-        return profile_pricing.price_before(logging, response)
-    return response
+    if profile_pricing is None:
+        return response
+    return (
+        profile_pricing.price_around(logging, response)
+        if isinstance(response, Coroutine)
+        else profile_pricing.price_if_settled(logging, response)
+    )
 
 
 def _complete_watsonx(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:

@@ -4493,6 +4493,28 @@ def test_a_bedrock_model_id_call_python_prices_is_priced_for_the_aws_host_that_s
     ) == pytest.approx(1000 * (price["input_cost_per_token"] + price["output_cost_per_token"]))
 
 
+@pytest.mark.parametrize(
+    "model",
+    [
+        "bedrock/invoke/anthropic/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123",
+        "bedrock/invoke/us.anthropic.claude-haiku-5-5",
+    ],
+)
+def test_a_bedrock_call_is_priced_as_the_model_id_it_invokes(model: str) -> None:
+    logger: Final = _priced_logger({})
+    request: Final = {**_CALL, "model": model, "model_id": "us.anthropic.claude-sonnet-5-5", "litellm_logging_obj": logger}
+
+    assert messages_host.settings({"litellm_logging_obj": logger}, request)["pricing"] is None
+    messages_host.log_resolved_call(request, "bedrock")
+    price: Final = litellm.model_cost["us.anthropic.claude-sonnet-5-5"]
+
+    assert logger.response_cost_calculator(
+        result=ModelResponse(
+            model="claude-sonnet-5-5", usage=Usage(prompt_tokens=1000, completion_tokens=1000, total_tokens=2000)
+        )
+    ) == pytest.approx(1000 * (price["input_cost_per_token"] + price["output_cost_per_token"]))
+
+
 def test_settings_leave_pricing_to_python_for_an_invoked_bedrock_model_id() -> None:
     logger: Final = _priced_logger(_ROUTED)
 

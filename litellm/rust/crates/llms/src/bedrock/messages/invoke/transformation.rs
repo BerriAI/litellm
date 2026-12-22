@@ -409,9 +409,10 @@ impl MessagesReply for BedrockInvokeMessagesConfig {
     fn transform_unchecked_response(
         &self,
         body: Map<String, Value>,
+        headers: &[(String, String)],
     ) -> Result<Map<String, Value>, Error> {
         match bedrock_service_error_type(&body) {
-            Some(error_type) => Err(bedrock_service_error(error_type, &[])),
+            Some(error_type) => Err(bedrock_service_error(error_type, headers)),
             None => Ok(body),
         }
     }

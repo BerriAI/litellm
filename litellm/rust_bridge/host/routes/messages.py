@@ -1303,10 +1303,16 @@ def log_resolved_call(request: Mapping[str, object], request_provider: str, mode
         logger,
         kwargs={name: value for name, value in request.items() if name != "metadata"},
         model=model if model is not None else str(request["model"]).removeprefix(f"{request_provider}/"),
-        optional_params=dict(_body_fields(request)),
+        optional_params=dict(_logged_optional_params(request)),
         litellm_params={"model_info": request.get("model_info"), **_body_fields(request)},
         custom_llm_provider=request_provider,
     )
+
+
+def _logged_optional_params(request: Mapping[str, object]) -> Mapping[str, object]:
+    model_id: Final = optional_str(request.get("model_id"))
+    fields: Final = _body_fields(request)
+    return fields if model_id is None else {**fields, "model_id": model_id}
 
 
 def _with_deployment_debug_info(error: Exception, request: Mapping[str, object], request_provider: str) -> Exception:

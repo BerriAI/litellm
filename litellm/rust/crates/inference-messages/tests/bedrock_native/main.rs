@@ -336,13 +336,14 @@ async fn failure(call: MessagesCall) -> Error {
 
 #[rstest]
 #[tokio::test]
-async fn bedrock_invoke_answering_200_with_a_service_error_fails_as_a_502_naming_it(
+async fn bedrock_invoke_answering_200_with_a_service_error_fails_as_a_502_naming_it_with_its_request_id(
     call: MessagesCall,
     #[values(false, true)] stream: bool,
 ) {
     let upstream = upstream([json_response(
         json!({"Output": {"__type": UNKNOWN_OPERATION}, "Version": "1.0"}),
-    )])
+    )
+    .insert_header("x-amzn-RequestId", "bedrock-request-1")])
     .await;
     let model = "bedrock/invoke/us.anthropic.claude-sonnet-4-5-20250929-v1:0";
     let error = failure(MessagesCall {
@@ -368,6 +369,13 @@ async fn bedrock_invoke_answering_200_with_a_service_error_fails_as_a_502_naming
             )
             .as_str()
         ))
+    );
+    assert_eq!(
+        error.upstream_headers(),
+        [(
+            "x-amzn-requestid".to_string(),
+            "bedrock-request-1".to_string()
+        )]
     );
 }
 
