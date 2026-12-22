@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use axum::{Json, body::Bytes, http::HeaderMap, response::Response};
-use futures_util::{FutureExt, StreamExt};
+use futures_util::StreamExt;
 use litellm_cache_response::CachePolicy;
 use litellm_config::Spelled;
 use litellm_framer::sse;
@@ -31,7 +31,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::{
-    CallType, Checked, Error, Gateway, JsonObject,
+    CallType, Checked, Error, Gateway, JsonObject, client_left,
     error::ErrorFormat,
     model_restamp::{ReportedModel, Stamp},
     observed_stream::ObservedStream,
@@ -68,19 +68,13 @@ pub async fn create<H: Host>(Checked { call, body }: Checked<H, JsonObject>) -> 
                 .record_request_body(body, max_base64_length)
         });
     }
-    let streamed = matches!(&body, Ok(JsonObject(body)) if routing::is_stream_requested(body));
-    let answer = async move {
+    client_left::to_its_end(ErrorFormat::Anthropic, async move {
         serve::run(&call, body.map(|JsonObject(body)| body), |body| {
             MessagesAttempt::new(&call, body)
         })
         .await
-    }
-    .boxed();
-    if streamed {
-        answer.await
-    } else {
-        serve::to_its_end(ErrorFormat::Anthropic, answer).await
-    }
+    })
+    .await
 }
 
 /// Where a Messages stream names its model: the `message_start` event, the first one that is

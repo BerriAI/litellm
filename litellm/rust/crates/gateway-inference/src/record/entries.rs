@@ -5,13 +5,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use litellm_gateway_auth_core::record::Label;
 use serde_json::{Map, Value};
+use tokio_util::sync::CancellationToken;
 
 use super::{AttemptRecord, CallFailure, RequestFacts, ServedDeployment, ServedMessage};
-use crate::{
-    CallType, ServedCall,
-    headers::Routing,
-    hooks::{Charge, HeldStream},
-};
+use crate::{CallType, ServedCall, headers::Routing, hooks::Charge};
 
 const MODEL: &str = "model";
 const SERVICE_TIER: &str = "service_tier";
@@ -167,8 +164,8 @@ pub struct CallState {
     pub stream_response: bool,
     /// The time the callbacks spent on the call's hooks so far.
     pub callback_time: Duration,
-    /// The stream `routing::call` holds, until `hooks::post_call` watches it.
-    pub(crate) held: Option<HeldStream>,
+    /// Cancelled once nobody waits for the call's response any more.
+    pub(crate) client_left: CancellationToken,
     /// What the request told of its caller as it came in, which [`super::scoped`] writes.
     pub request_facts: RequestFacts,
     /// What the standard logging payload logs of the request.
@@ -215,7 +212,7 @@ impl CallState {
             stream_timeout: false,
             stream_response: false,
             callback_time: Duration::ZERO,
-            held: None,
+            client_left: CancellationToken::new(),
             request_facts: RequestFacts::default(),
             logged_request: super::LoggedRequest::default(),
             served_message: None,

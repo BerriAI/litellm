@@ -9,7 +9,7 @@
 //! attempt's own timeout, which bounds the whole upstream response, is what ends a stream that
 //! sends nothing.
 
-use std::time::SystemTime;
+use std::{future::Future, time::SystemTime};
 
 use futures_util::{
     StreamExt,
@@ -85,21 +85,32 @@ pub(crate) enum Held<E> {
 }
 
 /// Hold `chunks` until the stream settles: until it sends content, fails, ends, or has sent all
-/// that `budget` holds. `read` reads the events of the stream's format, and `seen` hears each
-/// block that arrives while it is held.
+/// that `budget` holds. `read` reads the events of the stream's format. Once `client_left` is
+/// ready nobody waits for the content, so the stream settles with what arrived by then, and with
+/// its first block when nothing did.
 pub(crate) async fn hold<E: Send + 'static>(
     chunks: Chunks<E>,
     read: Read,
     budget: Budget,
-    seen: &mut (impl FnMut(&SseBlock) + Send),
+    client_left: impl Future<Output = ()> + Send,
 ) -> Held<E> {
     // A stream read to its end is handed back too, and may not be polled past it.
     let mut rest = chunks.fuse();
     let mut before = Vec::new();
     let mut bytes = 0;
     let mut first_event = None;
+    let mut client_left = std::pin::pin!(client_left);
     while before.len() < budget.blocks && bytes < budget.bytes {
-        let block = match rest.next().await {
+        let next = if before.is_empty() {
+            rest.next().await
+        } else {
+            tokio::select! {
+                biased;
+                next = rest.next() => next,
+                () = &mut client_left => break,
+            }
+        };
+        let block = match next {
             None => break,
             Some(Ok(block)) => block,
             Some(Err(error)) => {
@@ -111,7 +122,6 @@ pub(crate) async fn hold<E: Send + 'static>(
                 });
             }
         };
-        seen(&block);
         if block.event.is_some() {
             first_event.get_or_insert_with(SystemTime::now);
         }
@@ -190,7 +200,7 @@ mod tests {
             left.next().map(|chunk| (chunk, left))
         });
         let chunks = sse::blocks(chunks).boxed();
-        let (failure, sent) = match hold(chunks, read_event, budget, &mut |_| {}).await {
+        let (failure, sent) = match hold(chunks, read_event, budget, std::future::pending()).await {
             Held::Committed(sent, _) => (None, sent),
             Held::Failed(failed) => {
                 let failure = match &failed.cause {
@@ -273,7 +283,8 @@ mod tests {
     ) {
         let before = SystemTime::now();
         let blocks = sse::blocks(stream::iter(bytes(&chunks))).boxed();
-        let Held::Committed(_, first_event) = hold(blocks, read_event, HELD, &mut |_| {}).await
+        let Held::Committed(_, first_event) =
+            hold(blocks, read_event, HELD, std::future::pending()).await
         else {
             panic!("the stream failed");
         };
