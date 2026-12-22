@@ -86522,7 +86522,7 @@ export interface operations {
                 model_group?: string | null;
                 /** @description Filter logs by exact key alias match */
                 key_alias?: string | null;
-                /** @description Filter logs by the project of the key that made the request */
+                /** @description Filter logs by the project the request's key belongs to now, or belonged to when it was deleted */
                 project_id?: string | null;
                 /** @description Filter logs by end user */
                 end_user?: string | null;
@@ -86646,7 +86646,7 @@ export interface operations {
                 model_group?: string | null;
                 /** @description Filter logs by exact key alias match */
                 key_alias?: string | null;
-                /** @description Filter logs by the project of the key that made the request */
+                /** @description Filter logs by the project the request's key belongs to now, or belonged to when it was deleted */
                 project_id?: string | null;
                 /** @description Filter logs by end user */
                 end_user?: string | null;

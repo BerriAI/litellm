@@ -2656,7 +2656,8 @@ async def ui_view_spend_logs(
     model_group: str | None = fastapi.Query(default=None, description="Filter logs by model group"),
     key_alias: str | None = fastapi.Query(default=None, description="Filter logs by exact key alias match"),
     project_id: str | None = fastapi.Query(
-        default=None, description="Filter logs by the project of the key that made the request"
+        default=None,
+        description="Filter logs by the project the request's key belongs to now, or belonged to when it was deleted",
     ),
     end_user: str | None = fastapi.Query(default=None, description="Filter logs by end user"),
     error_code: str | None = fastapi.Query(default=None, description="Filter logs by error code (e.g., '404', '500')"),
