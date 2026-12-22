@@ -2090,11 +2090,11 @@ def _assembled_message_fields(processor: ChunkProcessor, chunks: Sequence) -> It
         for fields in (
             provider_annotation_fields,
             citation_fields,
+            reasoning_detail_fields,
             *provider_field_dicts,
             _joined_gemini_replay_fields(
                 provider_field_dicts  # pyright: ignore[reportUnknownArgumentType]  # chunks is an untyped Sequence
             ),
-            reasoning_detail_fields,
         )
         for key, value in fields.items()
         if key != "citation"
