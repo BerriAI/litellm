@@ -88,6 +88,7 @@ if TYPE_CHECKING:
     from litellm.llms.base_llm.anthropic_messages.transformation import BaseAnthropicMessagesConfig
     from litellm.types.guardrails import LitellmParams
     from litellm.types.proxy.guardrails.guardrail_hooks.base import GuardrailConfigModel
+    from litellm.types.proxy.policy_engine import PolicyMatchContext
 
 BYPASS_HEADER: Final = "x-headroom-bypass"
 _STREAM_CONVERTIBLE_CALL_TYPES: Final = frozenset(
@@ -459,7 +460,7 @@ async def _caller_may_use(request_data: Mapping[str, object], model: str) -> boo
         return False
     try:
         if _model_adds_policies(request_data, model, auth):
-            verbose_proxy_logger.debug("Headroom: keeping the requested model; %s matches policies it does not", model)
+            verbose_proxy_logger.debug("Headroom: keeping the requested model; %s adds policy guardrails", model)
             return False
         limiter: Final = proxy_logging_obj.get_proxy_hook("parallel_request_limiter")
         if await caller_has_model_rate_limits(limiter, auth, model):
@@ -510,14 +511,32 @@ def _without_proxy_owned_keys(metadata: object) -> object:
 
 def _model_adds_policies(request_data: Mapping[str, object], model: str, auth: UserAPIKeyAuth) -> bool:
     from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
-    from litellm.proxy.litellm_pre_call_utils import matched_policies, policy_match_context
+    from litellm.proxy.litellm_pre_call_utils import policy_match_context
     from litellm.proxy.policy_engine.policy_registry import get_policy_registry
 
     if not get_policy_registry().is_initialized():
         return False
     requested: Final = policy_match_context(request_data, get_metadata_variable_name_from_kwargs(request_data), auth)
     returned: Final = requested.model_copy(update={"model": model})
-    return not set(matched_policies(returned)[0]) <= set(matched_policies(requested)[0])
+    return not _policy_controls(returned) <= _policy_controls(requested)
+
+
+def _policy_controls(context: PolicyMatchContext) -> frozenset[tuple[str, str]]:
+    """The policies a request matches with the guardrails and pipelines they resolve to, since one policy matched
+    on two models can add a guardrail on only one of them."""
+    from litellm.proxy.litellm_pre_call_utils import matched_policies
+    from litellm.proxy.policy_engine.policy_resolver import PolicyResolver
+
+    names: Final = list(matched_policies(context)[0])
+    guardrails: Final = PolicyResolver.resolve_guardrails_for_context(context=context, policy_names=names)
+    pipelines: Final = PolicyResolver.resolve_pipelines_for_context(context=context, policy_names=names)
+    return frozenset(
+        (
+            *(("policy", name) for name in names),
+            *(("guardrail", guardrail) for guardrail in guardrails),
+            *(("pipeline", f"{policy}:{pipeline.model_dump_json()}") for policy, pipeline in pipelines),
+        )
+    )
 
 
 def _model_guardrails_change(request_data: Mapping[str, object], model: str, llm_router: Router) -> bool:

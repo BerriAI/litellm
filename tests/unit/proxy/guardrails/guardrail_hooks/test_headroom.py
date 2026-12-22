@@ -4306,6 +4306,56 @@ async def test_gateway_turn_moves_the_request_only_to_a_model_whose_policies_alr
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("masked_models", "masks_in_a_pipeline", "sent_model"),
+    [
+        pytest.param("gpt-5-mini", False, "gpt-5", id="policy_masks_only_on_the_returned_model"),
+        pytest.param("gpt-5-mini", True, "gpt-5", id="policy_pipeline_masks_only_on_the_returned_model"),
+        pytest.param(["gpt-5", "gpt-5-mini"], False, "gpt-5-mini", id="policy_masks_on_both_models"),
+    ],
+)
+async def test_gateway_turn_keeps_the_model_when_a_policy_on_both_models_adds_a_guardrail_only_on_the_returned_one(
+    monkeypatch: pytest.MonkeyPatch, masked_models: str | list[str], masks_in_a_pipeline: bool, sent_model: str
+) -> None:
+    from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
+    from litellm.proxy.policy_engine.policy_registry import get_policy_registry
+    from litellm.types.proxy.policy_engine import Policy, PolicyAttachment, PolicyCondition, PolicyGuardrails
+    from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline, PipelineStep
+
+    policies: Final = get_policy_registry()
+    attachments: Final = get_attachment_registry()
+    monkeypatch.setattr(
+        policies,
+        "_policies",
+        {
+            "baseline": Policy(guardrails=PolicyGuardrails(add=["logger"])),
+            "masking": Policy(
+                inherit="baseline",
+                guardrails=PolicyGuardrails(add=[] if masks_in_a_pipeline else ["pii-mask"]),
+                condition=PolicyCondition(model=masked_models),
+                pipeline=(
+                    GuardrailPipeline(mode="pre_call", steps=[PipelineStep(guardrail="pii-mask")])
+                    if masks_in_a_pipeline
+                    else None
+                ),
+            ),
+        },
+    )
+    monkeypatch.setattr(policies, "_initialized", True)
+    monkeypatch.setattr(
+        attachments, "_attachments", [PolicyAttachment(policy="masking", models=["gpt-5", "gpt-5-mini"])]
+    )
+    monkeypatch.setattr(attachments, "_initialized", True)
+    data: Final = _routed_request(["gpt-5", "gpt-5-mini"])
+
+    await _gateway_turn_on_proxy(
+        monkeypatch, data, {"model": "gpt-5-mini"}, gateway_turn_request_fields=frozenset({"model"})
+    )
+
+    assert data["model"] == sent_model
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("model_rpm_limit", "sent_model"),
     [
         pytest.param({"gpt-5-mini": 1}, "gpt-5", id="limit_on_the_returned_model"),
