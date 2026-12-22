@@ -12199,11 +12199,11 @@ class TestUserEnvVarsCacheEviction:
 
     @staticmethod
     def _patch_cache(monkeypatch, max_size):
+        from litellm.caching.in_memory_cache import InMemoryCache
         from litellm.proxy.mcp_server import mcp_server_manager as m
 
-        cache: Dict[Any, Any] = {}
-        monkeypatch.setattr(m, "_user_env_vars_cache", cache)
-        monkeypatch.setattr(m, "_USER_ENV_VARS_CACHE_MAX_SIZE", max_size)
+        cache = InMemoryCache(max_size_in_memory=max_size, default_ttl=60)
+        monkeypatch.setattr(m, "user_env_vars_cache", cache)
         return m, cache
 
     def test_eviction_drops_single_oldest_entry_not_whole_cache(self, monkeypatch):
@@ -12211,14 +12211,18 @@ class TestUserEnvVarsCacheEviction:
 
         for i in range(3):
             m._write_user_env_vars_cache(f"user{i}", "srv", {"V": str(i)})
-        assert set(cache) == {("user0", "srv"), ("user1", "srv"), ("user2", "srv")}
+        assert [cache.get_cache(m.user_env_vars_cache_key(f"user{i}", "srv")) for i in range(3)] == [
+            {"V": "0"},
+            {"V": "1"},
+            {"V": "2"},
+        ]
 
         m._write_user_env_vars_cache("user3", "srv", {"V": "3"})
 
-        assert len(cache) == 3
-        assert ("user0", "srv") not in cache
-        assert ("user3", "srv") in cache
-        assert cache[("user1", "srv")][0] == {"V": "1"}
+        assert len(cache.cache_dict) == 3
+        assert cache.get_cache(m.user_env_vars_cache_key("user0", "srv")) is None
+        assert cache.get_cache(m.user_env_vars_cache_key("user3", "srv")) == {"V": "3"}
+        assert cache.get_cache(m.user_env_vars_cache_key("user1", "srv")) == {"V": "1"}
 
     def test_refreshing_existing_key_does_not_evict(self, monkeypatch):
         m, cache = self._patch_cache(monkeypatch, max_size=2)
@@ -12227,13 +12231,14 @@ class TestUserEnvVarsCacheEviction:
         m._write_user_env_vars_cache("b", "srv", {"V": "2"})
         m._write_user_env_vars_cache("a", "srv", {"V": "1-new"})
 
-        assert set(cache) == {("a", "srv"), ("b", "srv")}
-        assert cache[("a", "srv")][0] == {"V": "1-new"}
+        assert len(cache.cache_dict) == 2
+        assert cache.get_cache(m.user_env_vars_cache_key("a", "srv")) == {"V": "1-new"}
+        assert cache.get_cache(m.user_env_vars_cache_key("b", "srv")) == {"V": "2"}
         # The just-refreshed key must now sit at the tail so the next insert
         # evicts the genuinely older entry instead.
         m._write_user_env_vars_cache("c", "srv", {"V": "3"})
-        assert ("b", "srv") not in cache
-        assert ("a", "srv") in cache
+        assert cache.get_cache(m.user_env_vars_cache_key("b", "srv")) is None
+        assert cache.get_cache(m.user_env_vars_cache_key("a", "srv")) == {"V": "1-new"}
 
 
 class TestGetPublicMCPServers:

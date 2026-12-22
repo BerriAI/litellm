@@ -12431,7 +12431,14 @@ def _native_client_app(monkeypatch):
     monkeypatch.setattr("litellm.proxy.proxy_server.master_key", _NATIVE_CLIENT_MASTER_KEY, raising=False)
     minted = []
 
-    async def fake_mint(user_id, team_id, allowed_routes=None):
+    async def fake_mint(
+        user_id,
+        team_id,
+        allowed_routes=None,
+        *,
+        token_iat=None,
+        token_user_created_at=None,
+    ):
         minted.append((user_id, team_id))
         return MintedProxyCredential(key=f"sk-cli-{len(minted)}", expires_in=3600, user_id=user_id, team_id=team_id)
 
@@ -13021,7 +13028,7 @@ def test_introspect_route_answers_for_authenticated_caller(monkeypatch):
     async def fake_reload(user_id: str):
         return None
 
-    monkeypatch.setattr("litellm.proxy.mcp_server.discoverable_endpoints.reload_active_user_by_id", fake_reload)
+    monkeypatch.setattr("litellm.proxy.mcp_server.discoverable_endpoints.reload_active_user_created_at", fake_reload)
     app = FastAPI()
     app.include_router(router)
     app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth()

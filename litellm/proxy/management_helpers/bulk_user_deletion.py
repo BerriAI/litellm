@@ -653,11 +653,11 @@ async def _after_users_deleted(
     await evict_and_broadcast(cache_keys=sorted(user_ids), user_api_key_cache=user_api_key_cache)
     if deletion.mcp_user_env_var_cache_keys:
         from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # avoid import cycle on startup
-            user_env_vars_cache,
+            invalidate_user_env_vars_cache_key,
         )
 
         for cache_key in deletion.mcp_user_env_var_cache_keys:
-            user_env_vars_cache.delete_cache(cache_key)
+            invalidate_user_env_vars_cache_key(cache_key)
             await publish_cache_invalidation(cache_key=cache_key)
     from litellm.proxy.proxy_server import spend_counter_store
 

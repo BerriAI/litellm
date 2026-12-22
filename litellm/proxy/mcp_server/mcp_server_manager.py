@@ -1324,15 +1324,21 @@ def _warn_oauth_endpoints_unresolved(
     )
 
 
+def invalidate_user_env_vars_cache_key(cache_key: str) -> None:
+    user_env_vars_cache.delete_cache(cache_key)
+
+
 def invalidate_user_env_vars_cache(user_id: str, server_id: str) -> None:
     """Drop a cached entry after the user stores or clears their env var values
     so the next request reads the fresh value instead of a stale one."""
-    user_env_vars_cache.delete_cache(user_env_vars_cache_key(user_id, server_id))
+    invalidate_user_env_vars_cache_key(user_env_vars_cache_key(user_id, server_id))
 
 
 def _write_user_env_vars_cache(user_id: str, server_id: str, values: dict[str, str]) -> None:
+    cache_key: Final = user_env_vars_cache_key(user_id, server_id)
+    user_env_vars_cache.delete_cache(cache_key)
     user_env_vars_cache.set_cache(  # pyright: ignore[reportUnknownMemberType]  # InMemoryCache is untyped
-        user_env_vars_cache_key(user_id, server_id),
+        cache_key,
         values,
     )
 
