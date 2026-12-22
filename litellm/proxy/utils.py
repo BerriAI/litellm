@@ -1560,7 +1560,7 @@ def _estimated_prompt_usage(
     (e.g. /v1/messages on a chat-completions provider) without filling optional_params."""
     if str(model_call_details.get("call_type")) not in _INPUT_ESTIMABLE_CALL_TYPES:
         return None
-    dispatched_input: Final = model_call_details.get("messages")
+    dispatched_input: Final = _unredacted_request_input(model_call_details, request_body)
     optional_params: Final = model_call_details.get("optional_params")
     dispatched_params: Final = object_mapping(optional_params) or {}
     dispatched_system: Final = dispatched_params.get("system") or dispatched_params.get("instructions")
@@ -1581,6 +1581,18 @@ def _estimated_prompt_usage(
         tools=_dispatched_tool_param("tools", model_call_details, dispatched_call_type),
         tool_choice=_dispatched_tool_param("tool_choice", model_call_details, dispatched_call_type),
     )
+
+
+_CLIENT_INPUT_FIELDS: Final = ("messages", "input", "prompt", "contents")
+
+
+def _unredacted_request_input(model_call_details: Mapping[str, object], request_body: Mapping[str, object]) -> object:
+    """The prompt to estimate. A ``no-log`` request that ``no_log_mode: redact`` logs has its logged messages
+    replaced by the failure handler, so its prompt is read from the request the proxy dispatched."""
+    logged_input: Final = model_call_details.get("messages")
+    if not is_redacted_no_log_call(request_body):
+        return logged_input
+    return next((request_body[field] for field in _CLIENT_INPUT_FIELDS if request_body.get(field)), logged_input)
 
 
 def _dispatched_tool_param(

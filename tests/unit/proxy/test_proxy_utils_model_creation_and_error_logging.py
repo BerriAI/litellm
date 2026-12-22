@@ -3433,6 +3433,34 @@ def test_a_failed_request_counts_its_instructions_even_after_logging_redacted_th
     assert estimated_prompt_tokens(REDACTED_BY_LITELLM) == estimated_prompt_tokens(instructions)
 
 
+@pytest.mark.parametrize(
+    ("call_type", "request_field"),
+    [("acompletion", "messages"), ("aanthropic_messages", "messages"), ("aresponses", "input")],
+)
+def test_a_failed_no_log_request_that_redact_mode_logs_counts_the_prompt_it_sent(
+    monkeypatch: pytest.MonkeyPatch, call_type: str, request_field: str
+):
+    from litellm.constants import REDACTED_BY_LITELLM
+    from litellm.proxy.utils import _failure_usage_to_lift
+
+    monkeypatch.setattr(litellm, "no_log_mode", "redact")
+    sent_prompt: Final = [{"role": "user", "content": "Summarize every open incident and who owns it. " * 40}]
+
+    def estimated_prompt_tokens(logged_prompt: object, client_body: Mapping[str, object]) -> int:
+        lifted: Final = _failure_usage_to_lift(
+            model_call_details={"call_type": call_type, "model": FAILURE_USAGE_MODEL, "messages": logged_prompt},
+            request_body={request_field: sent_prompt, "proxy_server_request": {"body": client_body}},
+            dispatched=True,
+        )
+        assert lifted is not None
+        usage: Final = lifted[0]
+        assert isinstance(usage, Usage)
+        return usage.prompt_tokens
+
+    redacted_prompt: Final = [{"role": "user", "content": REDACTED_BY_LITELLM}]
+    assert estimated_prompt_tokens(redacted_prompt, {"no-log": True}) == estimated_prompt_tokens(sent_prompt, {})
+
+
 TOOL_PARAMETERS: Final = {
     "type": "object",
     "properties": {"record": {"type": "string", "description": "The inventory record to look up, by its full name."}},
