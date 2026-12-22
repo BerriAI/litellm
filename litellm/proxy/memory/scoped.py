@@ -1,7 +1,7 @@
 """/v1/memory content operations shared by REST and the native MCP tools."""
 
 import json
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
 
@@ -10,8 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapte
 
 import litellm
 from litellm._uuid import uuid
-from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.common_utils.semantic_text_index import Embedder, Vector, router_embedder
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.common_utils.semantic_text_index import Embedder, router_embedder
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.memory.search import embed, pg_vector, s3, space_tag
 from litellm.types.memory_management import LiteLLM_MemoryRow, MemoryDeleteResponse
@@ -154,7 +154,14 @@ _INSERT: Final = (
     + """
 INSERT INTO "LiteLLM_MemoryTable" (memory_id, key, value, scope, scope_id, created_by, updated_by, updated_at, embedding_model, embedding, vector_key)
 SELECT $6, 'fact/' || $6, $7, scope, scope_id, coalesce($1,$2), coalesce($1,$2), NOW() AT TIME ZONE 'UTC', $10, $11::text::float8[], $12
-FROM spaces WHERE scope=$8 AND scope_id=$9 RETURNING NULL::text AS old_vector
+FROM spaces WHERE scope=$8 AND scope_id=$9
+  AND CASE scope
+    WHEN 'personal' THEN EXISTS (SELECT 1 FROM "LiteLLM_UserTable" WHERE user_id=$9 FOR KEY SHARE)
+    WHEN 'team' THEN EXISTS (SELECT 1 FROM "LiteLLM_TeamTable" WHERE team_id=$9 FOR KEY SHARE)
+    WHEN 'org' THEN EXISTS (SELECT 1 FROM "LiteLLM_OrganizationTable" WHERE organization_id=$9 FOR KEY SHARE)
+    ELSE true
+  END
+RETURNING NULL::text AS old_vector
 """
 )
 _UPDATE: Final = (
@@ -188,6 +195,7 @@ async def _agent_grants(auth: UserAPIKeyAuth) -> frozenset[str]:
     from litellm.proxy.agent_endpoints.auth.agent_permission_handler import (
         AgentRequestHandler,
         RestrictedAgentAccess,
+        agent_access_default_deny,
         verified_human_agent_grants,
     )
 
@@ -203,6 +211,12 @@ async def _agent_grants(auth: UserAPIKeyAuth) -> frozenset[str]:
             return frozenset()
         # A key can narrow its owner's grants, never create them.
         access: Final = await AgentRequestHandler.resolve_key_team_agent_access(fresh, strict=True)
+        if (
+            not isinstance(access, RestrictedAgentAccess)
+            and agent_access_default_deny()
+            and fresh.user_role != LitellmUserRoles.PROXY_ADMIN
+        ):
+            return frozenset()
         grants: Final = await verified_human_agent_grants(fresh.user_id, fresh.team_id)
         return grants & access.agent_ids if isinstance(access, RestrictedAgentAccess) else grants
     if auth.jwt_claims and auth.token is None:
@@ -241,25 +255,44 @@ async def store_for(auth: UserAPIKeyAuth) -> "MemoryStore":
         db=proxy_server.prisma_client.writer_db,
         auth=caller,
         config_agent=configured,
-        encode=_admitted(router_embedder(router, model, caller, proxy_server.proxy_logging_obj), model, caller, router)
+        encode=router_embedder(
+            router, model, caller, proxy_server.proxy_logging_obj, check_model=_embedding_check(caller, router, model)
+        )
         if model and router
         else None,
     )
 
 
-def _admitted(encode: Embedder, model: str, auth: UserAPIKeyAuth, router: "Router") -> Embedder:
+def _embedding_check(auth: UserAPIKeyAuth, router: "Router", configured: str) -> Callable[[str], Awaitable[None]]:
     """Memory routes skip the inference checks, so run them for the paid embedding call they make."""
-    from litellm.llms.anthropic.messages.caller_model_checks import caller_model_verdict
+    from litellm.llms.anthropic.messages.caller_model_checks import (
+        caller_can_call_model,
+        caller_within_model_budget,
+        caller_within_model_rate_limit,
+    )
+    from litellm.proxy import proxy_server
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import ParallelRequestLimiterHook, replacement_model_allowed
 
     embedding_caller: Final = auth.model_copy(update={"request_route": "/v1/embeddings"})
 
-    async def checked(texts: Sequence[str]) -> Sequence[Vector]:
+    async def allowed(model: str) -> bool:
         # Memory routes are not held to a team's trace requirement, so the embedding they make gets its own trace.
-        if await caller_model_verdict(embedding_caller, model, router, parent_trace_id=str(uuid.uuid4())) != "allowed":
-            raise HTTPException(403, "The memory embedding model is unavailable to this caller.")
-        return await encode(texts)
+        if await caller_can_call_model(embedding_caller, model, router, parent_trace_id=str(uuid.uuid4())) != "allowed":
+            return False
+        if await caller_within_model_budget(embedding_caller, model) != "allowed":
+            return False
+        if model == configured:
+            return await caller_within_model_rate_limit(embedding_caller, model) == "allowed"
+        limiter: Final = proxy_server.proxy_logging_obj.get_proxy_hook("parallel_request_limiter")
+        return not isinstance(limiter, ParallelRequestLimiterHook) or await replacement_model_allowed(
+            limiter, embedding_caller, model
+        )
 
-    return checked
+    async def check(model: str) -> None:
+        if not await allowed(model):
+            raise HTTPException(403, "The memory embedding model is unavailable to this caller.")
+
+    return check
 
 
 @dataclass(frozen=True, slots=True)
@@ -269,7 +302,7 @@ class MemoryStore:
     config_agent: bool
     encode: Embedder | None
 
-    async def _caller(self, *, include_agents: bool = True) -> tuple[str | bool | None, ...]:
+    async def _caller(self, *, include_agents: bool) -> tuple[str | bool | None, ...]:
         from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
 
         # Resolve grants at each query, including after embedding calls and MCP output checks.
@@ -295,17 +328,34 @@ class MemoryStore:
         )
         return tuple(MemorySpace.model_validate(row) for row in rows)
 
+    @property
+    def _view_only(self) -> bool:
+        return self.auth.user_role in (LitellmUserRoles.INTERNAL_USER_VIEW_ONLY, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
+
+    def _fact(self, row: object) -> MemoryFact:
+        fact: Final = MemoryFact.model_validate(row)
+        return fact.model_copy(update={"can_edit": False}) if self._view_only else fact
+
+    async def _caller_for_key(self, key: str) -> tuple[str | bool | None, ...]:
+        async with db_span("find_unique", "LiteLLM_MemoryTable"):
+            agent: Final = await self.db.query_first(
+                """SELECT 1 FROM "LiteLLM_MemoryTable" WHERE key=$1 AND scope='agent'""", key
+            )
+        return await self._caller(include_agents=agent is not None)
+
     async def get(self, key: str) -> MemoryFact | None:
         if not key.startswith("fact/"):
             return None
         async with db_span("find_unique", "LiteLLM_MemoryTable"):
             row: Final = await self.db.query_first(
-                _VISIBLE + "SELECT " + _FIELDS + " FROM visible WHERE key=$6", *await self._caller(), key
+                _VISIBLE + "SELECT " + _FIELDS + " FROM visible WHERE key=$6", *await self._caller_for_key(key), key
             )
-        return MemoryFact.model_validate(row) if row else None
+        return self._fact(row) if row else None
 
     # Reciprocal rank fusion gives keyword and cosine rankings equal weight without comparing their raw scores.
     async def search(self, request: SearchMemory) -> MemorySearchResponse:
+        if "\x00" in request.query:
+            raise HTTPException(400, "Memory queries cannot contain a null character.")
         query: Final = request.query.strip()
         vector: Final = await embed(query, self.encode)
         remote: Final = bool(vector and litellm.memory_s3_vector_index)
@@ -342,7 +392,7 @@ class MemoryStore:
                 (request.page - 1) * request.page_size,
             )
         return MemorySearchResponse(
-            memories=tuple(MemoryFact.model_validate(r) for r in rows if r["memory_id"]),
+            memories=tuple(self._fact(r) for r in rows if r["memory_id"]),
             total=int(str(rows[0]["total"])),
             spaces=_SPACE_LIST.validate_python(rows[0]["spaces"] or ()),
         )
@@ -363,7 +413,14 @@ class MemoryStore:
             raise HTTPException(404, "Memory not found or not editable.")
         return previous
 
+    def _require_writer(self) -> None:
+        if self._view_only:
+            raise HTTPException(403, "View-only users cannot change memory.")
+
     async def save(self, request: EditMemory, memory_id: str) -> MemoryFact:
+        self._require_writer()
+        if "\x00" in request.content:
+            raise HTTPException(400, "Memory content cannot contain a null character.")
         destination: Final = await self._destination(request, memory_id)
         scope, scope_id = destination.scope, destination.scope_id
         vector: Final = await embed(request.content, self.encode)
@@ -414,8 +471,9 @@ class MemoryStore:
         )
 
     async def delete(self, key: str) -> MemoryDeleteResponse:
+        self._require_writer()
         async with db_span("delete", "LiteLLM_MemoryTable"):
-            row: Final = await self.db.query_first(_DELETE, *await self._caller(), key)
+            row: Final = await self.db.query_first(_DELETE, *await self._caller_for_key(key), key)
         if not row:
             raise HTTPException(404, "Memory not found or not editable.")
         if row.get("vector_key"):
