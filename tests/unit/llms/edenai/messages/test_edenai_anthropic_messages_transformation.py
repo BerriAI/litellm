@@ -14,6 +14,7 @@ import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.edenai.messages.transformation import EdenAIAnthropicMessagesConfig
 from litellm.types.utils import LlmProviders
 from litellm.utils import ProviderConfigManager
@@ -182,6 +183,7 @@ class TestMessages:
         respx_mock.post(EDEN_MESSAGES_URL).mock(return_value=httpx.Response(200, json=_eden_message()))
 
         response = await litellm.anthropic.messages.acreate(
+            client=AsyncHTTPHandler(),
             model=MODEL,
             max_tokens=16,
             messages=MESSAGES,
@@ -206,7 +208,11 @@ class TestMessages:
         respx_mock.post(EDEN_MESSAGES_URL).mock(return_value=httpx.Response(200, json=_eden_message()))
 
         await litellm.anthropic.messages.acreate(
-            model=MODEL, max_tokens=16, messages=MESSAGES, system=[BILLING_BLOCK, SYSTEM_BLOCK]
+            client=AsyncHTTPHandler(),
+            model=MODEL,
+            max_tokens=16,
+            messages=MESSAGES,
+            system=[BILLING_BLOCK, SYSTEM_BLOCK],
         )
 
         assert _request_body(respx_mock)["system"] == [SYSTEM_BLOCK]
@@ -217,7 +223,11 @@ class TestMessages:
     ):
         respx_mock.post(EDEN_MESSAGES_URL).mock(return_value=httpx.Response(200, json=_eden_message()))
         await litellm.anthropic.messages.acreate(
-            model=MODEL, max_tokens=16, messages=MESSAGES, litellm_call_id=spend_capture.call_id
+            client=AsyncHTTPHandler(),
+            model=MODEL,
+            max_tokens=16,
+            messages=MESSAGES,
+            litellm_call_id=spend_capture.call_id,
         )
         await spend_capture.settle()
 
@@ -229,7 +239,9 @@ class TestStreaming:
     async def test_stream_forwards_eden_events_verbatim(self, eden_key, httpx_transport, respx_mock):
         respx_mock.post(EDEN_MESSAGES_URL).mock(return_value=_eden_stream())
 
-        stream = await litellm.anthropic.messages.acreate(model=MODEL, max_tokens=16, messages=MESSAGES, stream=True)
+        stream = await litellm.anthropic.messages.acreate(
+            client=AsyncHTTPHandler(), model=MODEL, max_tokens=16, messages=MESSAGES, stream=True
+        )
         body = b"".join([chunk async for chunk in stream]).decode()
 
         assert _request_body(respx_mock)["stream"] is True
@@ -244,4 +256,6 @@ class TestErrors:
         respx_mock.post(EDEN_MESSAGES_URL).mock(return_value=httpx.Response(401, json={"detail": "Invalid token"}))
 
         with pytest.raises(litellm.AuthenticationError, match="Invalid token"):
-            await litellm.anthropic.messages.acreate(model=MODEL, max_tokens=16, messages=MESSAGES)
+            await litellm.anthropic.messages.acreate(
+                client=AsyncHTTPHandler(), model=MODEL, max_tokens=16, messages=MESSAGES
+            )

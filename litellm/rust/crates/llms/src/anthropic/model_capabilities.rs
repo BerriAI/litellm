@@ -23,6 +23,8 @@ const SAMPLING_RESTRICTED_NAMES: [&str; 9] = [
 ];
 const SAMPLING_TOLERANT_PROVIDERS: [&str; 1] = ["openrouter"];
 const BEDROCK: &str = "bedrock";
+/// Providers with no rows of their own, whose models are found under the vendor's name.
+const RESELLERS: [&str; 1] = ["edenai"];
 const NATIVE_OUTPUT: &str = "supports_native_structured_output";
 const BEDROCK_NATIVE_OUTPUT: &str = "supports_bedrock_native_structured_output";
 const NATIVE_OUTPUT_BY_DEFAULT: &str = "supports_bedrock_native_structured_output_by_default";
@@ -69,6 +71,7 @@ pub fn anthropic_model_capabilities(
         {
             (base, base)
         }
+        _ if RESELLERS.contains(&provider) => (resolved, resolved),
         _ => (model, resolved),
     };
     let probe = Probe::new(catalog, model, name, provider, declared);
@@ -547,6 +550,7 @@ mod tests {
     #[case::fill_skips_other_modes("anthropic/claude-embed-5", None, (false, false, false, true))]
     #[case::bare_row_under_prefixed_row("anthropic/claude-split-5", None, (true, true, false, true))]
     #[case::other_provider_row("azure_ai/claude-test-5", None, (false, false, false, true))]
+    #[case::resold_model("edenai/claude-test-5", None, (true, false, false, true))]
     #[case::unknown_family("anthropic/claude-newfamily-6", None, (true, true, false, true))]
     #[case::unknown_model_skips_routing_and_extends_rules("anthropic/claude-other-7", None, (false, true, false, true))]
     #[case::cross_region_bedrock("bedrock/us.anthropic.claude-test-5-v1:0", None, (true, false, false, true))]
