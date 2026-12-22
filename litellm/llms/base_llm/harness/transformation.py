@@ -131,7 +131,7 @@ class BaseCLIHarnessConfig(BaseHarnessConfig[OptionsT], Generic[OptionsT, Stream
     def get_install_hint(self) -> str:
         """How to install the binary; shown in HarnessInstallFailed."""
 
-    def get_version_request(self, ctx: SessionContext) -> HarnessVersionRequest | None:
+    def get_version_request(self, ctx: SessionContext, private_dir: str) -> HarnessVersionRequest | None:
         """How to print the installed runtime's version, or None when every version is driven the same way."""
         return None
 

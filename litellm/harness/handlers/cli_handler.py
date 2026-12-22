@@ -139,9 +139,9 @@ async def resumable_session_id(
 
 
 async def config_for_installed_version(
-    config: BaseCLIHarnessConfig[object, object], ctx: SessionContext
+    config: BaseCLIHarnessConfig[object, object], ctx: SessionContext, private_dir: str
 ) -> BaseCLIHarnessConfig[object, object]:
-    request: Final = config.get_version_request(ctx)
+    request: Final = config.get_version_request(ctx, private_dir)
     if request is None:
         return config
     try:
@@ -179,8 +179,8 @@ class CLIHarnessHandler(BaseHarnessHandler):
             raise HarnessInstallFailed(
                 f"`{binary}` was not found on PATH in the sandbox. Install it with: {self.config.get_install_hint()}"
             )
-        self.config = await config_for_installed_version(self.config, ctx)
         private_dir = await private_dir_for(ctx.sandbox)
+        self.config = await config_for_installed_version(self.config, ctx, private_dir)
         setup = self.config.transform_session_setup(ctx, private_dir)
         for link, cache_subpath in setup.persisted_dirs:
             await persist_dir(ctx.sandbox, sandbox_path(private_dir, link), cache_subpath)

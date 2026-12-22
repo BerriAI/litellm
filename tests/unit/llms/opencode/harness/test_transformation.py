@@ -121,6 +121,7 @@ class FakeSandbox:
     run_stdout: str = ""
     version: CompletedRun | SandboxError = field(default_factory=lambda: CompletedRun("1.19.3\n", "", 0))
     version_by_path: dict[str, CompletedRun] = field(default_factory=dict)
+    version_env: dict[str, str] = field(default_factory=dict)
     runs: list[Sequence[str]] = field(default_factory=list)
     run_envs: list[dict[str, str]] = field(default_factory=list)
     tempdirs: int = 0
@@ -131,6 +132,7 @@ class FakeSandbox:
 
     async def run(self, cmd, *, env=None, cwd=None, timeout=None):
         if tuple(cmd) == ("opencode", "--version"):
+            self.version_env = dict(env or {})
             if (env or {}).get("PATH") in self.version_by_path:
                 return self.version_by_path[env["PATH"]]
             if isinstance(self.version, SandboxError):
@@ -1095,6 +1097,13 @@ async def test_version_is_read_from_the_opencode_that_options_env_puts_on_the_pa
     await collect(handler, ctx, "hi")
     assert sandbox.execs[0]["env"]["PATH"] == "/opt/opencode2/bin"
     assert "--pure" not in sandbox.execs[0]["cmd"]
+
+
+async def test_version_check_leaves_no_folders_in_the_users_home_or_the_session() -> None:
+    _, _, sandbox = await started()
+    folders: Final = [sandbox.version_env[f"XDG_{name}_HOME"] for name in ("CONFIG", "DATA", "STATE", "CACHE")]
+    assert all(folder.startswith("/tmp/oc-1/") for folder in folders)
+    assert not any(folder.startswith(f"/tmp/oc-1/{XDG_DIRNAME}/") for folder in folders)
 
 
 async def test_restart_follows_an_opencode_downgrade() -> None:

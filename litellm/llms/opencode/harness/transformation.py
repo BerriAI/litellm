@@ -94,6 +94,7 @@ ID_RANDOM_ALPHABET: Final = string.ascii_letters + string.digits
 INSTRUCTIONS_FILENAME: Final = "instructions.md"
 PROJECT_INSTRUCTIONS_FILENAME: Final = "AGENTS.md"
 XDG_DIRNAME: Final = "xdg"
+VERSION_CHECK_DIRNAME: Final = "version-check"
 XDG_SUBDIRS: Final = ("config", "data", "state", "cache")
 
 # Env that keeps opencode off the network (except the endpoint) and away from ~/.claude.
@@ -431,6 +432,10 @@ def mcp_server_names(config: Mapping[str, object]) -> Iterator[str]:
         yield re.sub(r"[^a-zA-Z0-9_-]", "_", str(name))
 
 
+def xdg_env(root: str) -> Mapping[str, str]:
+    return MappingProxyType({f"XDG_{sub.upper()}_HOME": f"{root}/{sub}" for sub in XDG_SUBDIRS})
+
+
 def takes_images(model: str, through_gateway: bool) -> bool:
     """Whether opencode is told the model takes images. It swaps every image for a note that the model cannot read
     it otherwise, so only a model LiteLLM's model map lists without vision is left that way. The map is read without
@@ -511,8 +516,12 @@ class OpenCodeHarnessConfig(BaseCLIHarnessConfig[OpenCodeOptions, OpenCodeStream
     def get_binary(self) -> str:
         return OPENCODE_BINARY
 
-    def get_version_request(self, ctx: SessionContext) -> HarnessVersionRequest:
-        return HarnessVersionRequest(argv=(OPENCODE_BINARY, "--version"), env=self.get_options(ctx).env)
+    def get_version_request(self, ctx: SessionContext, private_dir: str) -> HarnessVersionRequest:
+        # Even --version creates opencode's folders, so keep them out of the user's home and the session's own.
+        env: Final = MappingProxyType(
+            {**self.get_options(ctx).env, **xdg_env(f"{private_dir}/{VERSION_CHECK_DIRNAME}")}
+        )
+        return HarnessVersionRequest(argv=(OPENCODE_BINARY, "--version"), env=env)
 
     def for_version(self, version_output: str) -> BaseCLIHarnessConfig[OpenCodeOptions, OpenCodeStreamState]:
         found: Final = OPENCODE_VERSION.search(version_output)
@@ -563,15 +572,17 @@ class OpenCodeHarnessConfig(BaseCLIHarnessConfig[OpenCodeOptions, OpenCodeStream
             ),
             skills_path=f"{private_dir}/skills" if ctx.skills else None,
         )
-        xdg: Final = MappingProxyType(
-            {f"XDG_{sub.upper()}_HOME": f"{private_dir}/{XDG_DIRNAME}/{sub}" for sub in XDG_SUBDIRS}
-        )
         return HarnessSessionSetup(
             files=files,
             persisted_dirs=((XDG_DIRNAME, "opencode"),),
             skills_dir="skills",
             env=MappingProxyType(
-                {**OPENCODE_ISOLATION_ENV, **options.env, **xdg, "OPENCODE_CONFIG_CONTENT": json.dumps(config)}
+                {
+                    **OPENCODE_ISOLATION_ENV,
+                    **options.env,
+                    **xdg_env(f"{private_dir}/{XDG_DIRNAME}"),
+                    "OPENCODE_CONFIG_CONTENT": json.dumps(config),
+                }
             ),
         )
 
