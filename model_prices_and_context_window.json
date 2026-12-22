@@ -93709,7 +93709,7 @@
         "supports_reasoning": true,
         "supports_response_schema": false,
         "supports_tool_choice": true,
-        "supports_vision": false,
+        "supports_vision": true,
         "reasoning_effort_levels": [
             "low",
             "high",
@@ -93730,7 +93730,7 @@
         "supports_reasoning": true,
         "supports_response_schema": false,
         "supports_tool_choice": true,
-        "supports_vision": false,
+        "supports_vision": true,
         "reasoning_effort_levels": [
             "low",
             "high",
@@ -93751,7 +93751,7 @@
         "supports_reasoning": true,
         "supports_response_schema": false,
         "supports_tool_choice": true,
-        "supports_vision": false,
+        "supports_vision": true,
         "reasoning_effort_levels": [
             "low",
             "high",
@@ -93772,7 +93772,7 @@
         "supports_reasoning": true,
         "supports_response_schema": false,
         "supports_tool_choice": true,
-        "supports_vision": false,
+        "supports_vision": true,
         "reasoning_effort_levels": [
             "low",
             "high",
@@ -93793,7 +93793,7 @@
         "supports_reasoning": true,
         "supports_response_schema": false,
         "supports_tool_choice": true,
-        "supports_vision": false,
+        "supports_vision": true,
         "reasoning_effort_levels": [
             "low",
             "high",
@@ -93814,7 +93814,7 @@
         "supports_reasoning": true,
         "supports_response_schema": false,
         "supports_tool_choice": true,
-        "supports_vision": false,
+        "supports_vision": true,
         "reasoning_effort_levels": [
             "low",
             "high",
