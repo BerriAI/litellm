@@ -5,10 +5,12 @@ Tests for the Content Filter Guardrail
 import json
 import os
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from pathlib import Path
 from typing import Final
 from unittest.mock import MagicMock
 
 import pytest
+import yaml
 
 
 from fastapi import HTTPException
@@ -1233,6 +1235,36 @@ class TestContentFilterGuardrail:
 
         assert streamed == chunk * 200
         assert max(scanned_lengths) <= 2 * CONTENT_FILTER_STREAMING_SCAN_CONTEXT_CHARS + len(chunk) + 1
+
+    @pytest.mark.asyncio
+    async def test_streaming_hook_never_cuts_an_unfinished_long_exception_out_of_a_word(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setenv("LITELLM_CONTENT_FILTER_ALLOW_EXTERNAL_PATHS", "true")
+        context: Final = CONTENT_FILTER_STREAMING_SCAN_CONTEXT_CHARS
+        category_file: Final = tmp_path / "long_exception.yaml"
+        category_file.write_text(
+            yaml.safe_dump(
+                {
+                    "category_name": "long_exception",
+                    "description": "an exception longer than the stream scan context",
+                    "default_action": "BLOCK",
+                    "keywords": [{"keyword": "bomb", "severity": "high"}],
+                    "exceptions": ["a" * context + " safe"],
+                }
+            )
+        )
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-streaming-long-exception",
+            categories=[
+                {"category": "long_exception", "enabled": True, "action": "BLOCK", "category_file": str(category_file)}
+            ],
+            event_hook=GuardrailEventHooks.post_call,
+        )
+        chunks: Final = ["x" * (context + 1) + "a" * context, " safe. bomb"]
+
+        with pytest.raises(HTTPException):
+            await self._collect_streamed_text(guardrail, chunks, {})
 
     @pytest.mark.asyncio
     async def test_streaming_hook_retries_refused_cut_once_per_context_length(self):

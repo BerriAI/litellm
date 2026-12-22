@@ -342,8 +342,8 @@ def _contains_exception_phrase(phrase: str, text: str) -> bool:
     return phrase in text and re.search(_exception_pattern(phrase), text) is not None
 
 
-def _exception_starts_text(phrase: str, text: str) -> bool:
-    return text.startswith(phrase) and re.match(_exception_pattern(phrase), text) is not None
+def _exception_may_start_text(phrase: str, text: str) -> bool:
+    return phrase.startswith(text[: len(phrase)])
 
 
 def _exception_ends_text(phrase: str, text: str) -> bool:
@@ -2250,7 +2250,7 @@ class ContentFilterGuardrail(CustomGuardrail):
     def _cut_breaks_wider_context(head: str, tail: str, plan: _StreamedScanPlan) -> bool:
         tail_lower: Final = tail.lower()
         if re.match(r"\w", head[-1:]) and any(
-            _exception_starts_text(phrase, tail_lower) for phrase in plan.exception_phrases
+            _exception_may_start_text(phrase, tail_lower) for phrase in plan.exception_phrases
         ):
             return True
         cut_sentence: Final = (
@@ -2266,7 +2266,7 @@ class ContentFilterGuardrail(CustomGuardrail):
 
         Once the buffer exceeds twice the scan context, drop everything but the last
         context-sized tail, provided no unfinished conditional sentence would leave the buffer,
-        the tail does not open with an exception phrase cut out of a longer word, the two halves
+        the tail does not open with a whole or unfinished exception phrase cut out of a longer word, the two halves
         mask to the same output as the whole (so no match or phrase straddles the cut), and the
         dropped prefix has already been yielded. A category an exception
         phrase in the dropped prefix excuses stays excused for the rest of the stream.
