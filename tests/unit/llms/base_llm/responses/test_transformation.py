@@ -1529,3 +1529,42 @@ async def test_responses_fallback_takes_over_a_stream_that_failed_before_any_out
     ]
     assert getattr(getattr(events[0], "response"), "model") == "fallback-model"
     assert _requested_models(route) == ["primary-model", "fallback-model"]
+
+
+@pytest.mark.asyncio
+async def test_responses_continuation_keeps_one_response_lifecycle(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        model: Final = json.loads(request.content)["model"]
+        if model == "primary-model":
+            return _sse(
+                _openai_created(model),
+                {"type": "response.output_text.delta", "sequence_number": 1, "delta": "first "},
+                {
+                    "type": "response.failed",
+                    "sequence_number": 2,
+                    "response": {**_openai_response(model, "failed"), "error": _INTERRUPTED},
+                },
+            )
+        return _sse(
+            _openai_created(model),
+            {"type": "response.output_text.delta", "sequence_number": 1, "delta": "second"},
+            _openai_completed(model),
+        )
+
+    route: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(side_effect=upstream)
+    router: Final = _openai_primary_with_fallback()
+    try:
+        stream: Final = await router.aresponses(model="primary", input="hi", stream=True)
+        events: Final = tuple([event async for event in stream])
+    finally:
+        router.discard()
+    created: Final = [event for event in events if event.type == ResponsesAPIStreamEvents.RESPONSE_CREATED]
+    assert len(created) == 1
+    assert events[-1].type == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
+    assert getattr(getattr(events[-1], "response"), "id") == getattr(getattr(created[0], "response"), "id")
+    assert _streamed_text(events) == "first second"
+    assert _requested_models(route) == ["primary-model", "fallback-model"]
