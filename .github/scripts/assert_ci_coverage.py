@@ -39,6 +39,7 @@ GLOB_CHARS = frozenset("*?[")
 DEDICATED_INTEGRATION_WORKFLOWS: Final = MappingProxyType(
     {
         "image-scan.yml": "tests/integration/database/image/",
+        "test-rust.yml": "tests/integration/packaging/",
     }
 )
 
