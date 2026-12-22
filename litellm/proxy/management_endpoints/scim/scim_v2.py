@@ -68,6 +68,7 @@ from litellm.proxy.management_endpoints.internal_user_endpoints import new_user
 from litellm.proxy.management_endpoints.scim.scim_errors import ScimError, ScimRoute, scim_detail_of
 from litellm.proxy.management_endpoints.scim.scim_transformations import (
     ScimTransformations,
+    uses_user_id_as_username,
 )
 from litellm.proxy.management_endpoints.team_endpoints import (
     delete_validated_team_rows,
@@ -242,6 +243,8 @@ class UserProvisionerHelpers:
         )
 
         if new_user_request.user_id != existing_user.user_id:
+            if uses_user_id_as_username():
+                raise HTTPException(status_code=409, detail="Email already belongs to a different user ID.")
             verbose_proxy_logger.info(
                 "SCIM: email %s already provisioned as user_id=%s, keeping that id instead of re-keying to %s",
                 new_user_request.user_email,
@@ -1432,7 +1435,7 @@ def _get_schemas() -> Sequence[SCIMSchema]:
                     multiValued=False,
                     description="Unique identifier for the User.",
                     required=True,
-                    mutability="readWrite",
+                    mutability="immutable" if uses_user_id_as_username() else "readWrite",
                     returned="default",
                     uniqueness="server",
                 ),
@@ -1792,6 +1795,8 @@ def _user_filter_conditions(scim_filter: str | None) -> tuple[Mapping[str, objec
         return {}, None
     match _parse_scim_eq_filter(scim_filter):
         case ("username", value):
+            if uses_user_id_as_username():
+                return {"user_id": value}, None
             return {"OR": [{"user_email": value}, {"user_id": value}]}, value
         case ("emails.value", value):
             return {"user_email": value}, None
@@ -1903,6 +1908,9 @@ async def create_user(
         # Extract data from SCIM user
         user_data: Final = _extract_scim_user_data(user)
 
+        if uses_user_id_as_username() and not (user.userName and user.userName.strip()):
+            raise HTTPException(status_code=400, detail="userName is required when mapped to user_id.")
+
         # Check if user already exists
         if user.userName:
             existing_user = await _table(UserRepository(prisma_client)).find_unique(where={"user_id": user.userName})
@@ -1984,6 +1992,8 @@ async def update_user(
 
         prev_active: Final = _user_scim_active(existing_user)
 
+        if uses_user_id_as_username() and "userName" in user.model_fields_set:
+            _validate_mapped_username(user_id, user.userName)
         user_data: Final = _extract_scim_user_data(user)
 
         # SCIM PUT may legally omit `active` (full-replace with the field absent).
@@ -2048,6 +2058,8 @@ async def update_user(
 
         return scim_user
 
+    except ScimError:
+        raise
     except Exception as e:
         raise handle_exception_on_proxy(e)
 
@@ -2597,6 +2609,14 @@ def _handle_generic_metadata(path: str, op_type: str, value: object, metadata: d
         metadata[path] = value
 
 
+_USERNAME_PATHS: Final = frozenset({"username", "urn:ietf:params:scim:schemas:core:2.0:user:username"})
+
+
+def _validate_mapped_username(user_id: str, value: object) -> None:
+    if value != user_id:
+        raise ScimError(status_code=400, detail="userName must match the immutable user ID.", scim_type="mutability")
+
+
 def _apply_patch_ops(
     existing_user: LiteLLM_UserTable,
     patch_ops: SCIMPatchOp,
@@ -2621,6 +2641,7 @@ def _apply_patch_ops(
     if isinstance(enterprise, _InvalidEnterpriseValue):
         _raise_invalid_enterprise_value(enterprise)
 
+    mapped: Final = uses_user_id_as_username()
     for op in patch_ops.Operations:
         path = op.path.lower() if isinstance(op.path, str) else ""
         value = op.value
@@ -2632,7 +2653,9 @@ def _apply_patch_ops(
                 if _enterprise_extension_sub_path(key) is not None:
                     continue
                 key_lower = key.lower()
-                if key_lower == "active":
+                if mapped and key_lower in _USERNAME_PATHS:
+                    _validate_mapped_username(existing_user.user_id, None if op_type == "remove" else val)
+                elif key_lower == "active":
                     _handle_active_update(op_type, val, metadata)
                 elif key_lower == "displayname":
                     _handle_displayname_update(op_type, val, update_data)
@@ -2652,7 +2675,9 @@ def _apply_patch_ops(
                             )
             continue
 
-        if path == "displayname":
+        if mapped and path in _USERNAME_PATHS:
+            _validate_mapped_username(existing_user.user_id, None if op_type == "remove" else value)
+        elif path == "displayname":
             _handle_displayname_update(op_type, value, update_data)
         elif path == "externalid":
             _handle_externalid_update(op_type, value, update_data)
@@ -2897,6 +2922,8 @@ async def patch_user(
 
         return scim_user
 
+    except ScimError:
+        raise
     except Exception as e:
         raise handle_exception_on_proxy(e)
 

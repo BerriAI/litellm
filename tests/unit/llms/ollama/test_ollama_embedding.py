@@ -235,6 +235,32 @@ async def test_ollama_embeddings_ignore_a_trailing_slash_on_api_base(
     assert [item["embedding"] for item in response.data] == [[0.1, 0.2], [0.3, 0.4]]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_sdk_embedding_reports_a_non_json_upstream_body_as_a_bad_gateway(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, asynchronous: bool
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    sign_in_page: Final = "\n\n<html><title>Sign in</title>Read timed out</html>"
+    respx_mock.post("http://ollama.test/api/embed").respond(
+        200, text=sign_in_page, headers={"Set-Cookie": "gateway_session=refreshed"}
+    )
+
+    async def embed() -> EmbeddingResponse:
+        if asynchronous:
+            return await litellm.aembedding(
+                model="ollama/nomic-embed-text", input=["hello"], api_base="http://ollama.test"
+            )
+        return litellm.embedding(model="ollama/nomic-embed-text", input=["hello"], api_base="http://ollama.test")
+
+    with pytest.raises(litellm.BadGatewayError) as raised:
+        await embed()
+
+    assert raised.value.status_code == 502
+    assert "answered HTTP 200 with a body that is not JSON" in raised.value.message, raised.value.message
+    assert "set-cookie" not in httpx.Headers(raised.value.litellm_response_headers)
+
+
 @pytest.fixture
 def embedding_route(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> respx.Route:
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")

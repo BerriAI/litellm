@@ -2,7 +2,11 @@
 Test /prompts/test endpoint for testing prompts before saving
 """
 
+from collections.abc import Iterator
+from typing import Final
+
 import pytest
+from fastapi.testclient import TestClient
 
 
 class TestPromptTestEndpoint:
@@ -182,3 +186,28 @@ User: Hello"""
                 llm_router=None,
                 model=data.get("model", ""),
             )
+
+
+@pytest.fixture
+def prompt_client() -> Iterator[TestClient]:
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.proxy_server import app, user_api_key_auth
+
+    original: Final = app.dependency_overrides.copy()
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_id="internal", user_role=LitellmUserRoles.INTERNAL_USER
+    )
+    try:
+        yield TestClient(app)
+    finally:
+        app.dependency_overrides = original
+
+
+def test_a_service_key_document_in_prompt_frontmatter_is_rejected(prompt_client: TestClient) -> None:
+    document: Final = '{"url": "http://auth.invalid", "clientid": "c", "clientsecret": "s"}'
+    dotprompt: Final = f"---\nmodel: sap/gpt-4o\napi_key: '{document}'\n---\n\nUser: Hello"
+
+    response: Final = prompt_client.post("/prompts/test", json={"dotprompt_content": dotprompt})
+
+    assert response.status_code == 400, response.text
+    assert "api_key is not allowed in request body" in response.json()["detail"]
