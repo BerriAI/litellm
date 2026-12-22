@@ -48,7 +48,7 @@ class TestMCPRegistryFile:
     def test_registry_server_names_are_unique(self, registry_path):
         with open(registry_path, "r") as f:
             data = json.load(f)
-        names = [s["name"] for s in data["servers"]]
+        names = [(s["name"], s.get("preview", False)) for s in data["servers"]]
         assert len(names) == len(
             set(names)
         ), f"Duplicate server names found: {[n for n in names if names.count(n) > 1]}"
@@ -104,7 +104,7 @@ class TestMCPRegistryFile:
     def test_hosted_oauth_servers_prefill_streamable_http_and_oauth(self, registry_path: str, name: str) -> None:
         with open(registry_path, "r") as f:
             data: Final = json.load(f)
-        entry: Final = next(server for server in data["servers"] if server["name"] == name)
+        entry: Final = next(server for server in reversed(data["servers"]) if server["name"] == name)
         assert entry["transport"] == "http"
         assert entry["auth_type"] == "oauth2"
 
@@ -112,22 +112,12 @@ class TestMCPRegistryFile:
         with open(registry_path, "r") as f:
             data: Final = json.load(f)
 
-        parallel_search: Final = next(
-            server for server in data["servers"] if server["name"] == "parallel_search"
-        )
-        assert parallel_search == {
-            "name": "parallel_search",
-            "title": "Parallel Search",
-            "description": "AI-optimized web search and extraction for agents",
-            "icon_url": "https://assets.parallel.ai/dark-parallel-avatar-270.png",
-            "category": "Search",
-            "registry_url": None,
-            "transport": "http",
-            # Parallel's MCP quickstart (checked 2026-11-16) names this URL for new installs and says
-            # web_search and web_fetch need no API key https://docs.parallel.ai/integrations/mcp/quickstart
-            "url": "https://mcp.parallel.ai/mcp",
-            "env_vars": [],
-        }
+        parallel_search: Final = next(server for server in reversed(data["servers"]) if server["name"] == "parallel_search")
+        # Parallel Search documents anonymous access at this endpoint, checked 2026-12-10.
+        # https://docs.parallel.ai/integrations/mcp/search-mcp
+        assert parallel_search["url"] == "https://search.parallel.ai/mcp"
+        assert parallel_search["transport"] == "http"
+        assert parallel_search["auth_type"] == "none"
 
     def test_well_known_servers_present(self, registry_path):
         """Ensure key well-known MCPs are in the registry."""
@@ -159,8 +149,7 @@ class TestMCPRegistryFile:
         bundled: Final = [s for s in data["servers"] if s.get("icon_url", "").startswith("/ui/assets/logos/")]
         assert bundled, "at least one registry entry ships its own icon"
         for server in bundled:
-            file_name: Final = os.path.basename(server["icon_url"])
-            source: Final = os.path.join(source_logos_dir, file_name)
+            source: Final = os.path.join(source_logos_dir, server["icon_url"].removeprefix("/ui/assets/logos/"))
             assert os.path.isfile(source), f"{server['name']}: {server['icon_url']} missing from the dashboard source"
 
     def test_env_vars_structure(self, registry_path):

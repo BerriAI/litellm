@@ -19,6 +19,7 @@ import {
   CLEARED_ON_INVALIDATION,
   isHeldOAuthTokenStale,
   preservedAdminCredentials,
+  preservedFormCredentials,
   preservedDeclaredAppCredentials,
   withoutMintedTokenCredentials,
   OAUTH_FLOW,
@@ -275,7 +276,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
       dcrClientRef.current = registeredClient?.dcr_server_url ? registeredClient : null;
       const current = (allFieldsValue(form).credentials as Record<string, unknown> | undefined) ?? {};
       const nextCredentials = {
-        ...(preservedAdminCredentials(current) ?? {}),
+        ...(preservedFormCredentials(current) ?? {}),
         ...(current.scopes !== undefined && { scopes: current.scopes }),
         access_token: token.access_token,
         ...(token.refresh_token && { refresh_token: token.refresh_token }),
@@ -464,7 +465,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
     resetOAuthFlow();
     // The admin-typed app is upstream-scoped config, not minted material, so it survives every
     // invalidation; only the held token is discarded. Token-shaped keys are excluded by the filter.
-    const keptAdminCredentials = preservedAdminCredentials(allFieldsValue(form).credentials);
+    const keptAdminCredentials = preservedFormCredentials(allFieldsValue(form).credentials);
     resetFields(form, [...CLEARED_ON_INVALIDATION], initialValues as MountedFormValues);
     if (keptAdminCredentials) {
       setFieldsValue(form, { credentials: keptAdminCredentials });

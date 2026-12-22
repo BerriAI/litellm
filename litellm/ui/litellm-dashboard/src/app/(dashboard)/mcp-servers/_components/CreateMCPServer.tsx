@@ -31,6 +31,7 @@ import {
   CLEARED_ON_INVALIDATION,
   isHeldOAuthTokenStale,
   preservedAdminCredentials,
+  preservedFormCredentials,
   preservedDeclaredAppCredentials,
 } from "@/components/mcp_tools/types";
 import {
@@ -271,7 +272,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
 
       const current = (allFieldsValue(form).credentials as Record<string, unknown> | undefined) ?? {};
       const nextCredentials = {
-        ...(preservedAdminCredentials(current) ?? {}),
+        ...(preservedFormCredentials(current) ?? {}),
         ...(current.scopes !== undefined && { scopes: current.scopes }),
         access_token: token.access_token,
         ...(token.refresh_token && { refresh_token: token.refresh_token }),
@@ -306,7 +307,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     // Capture the admin-typed app before resetFields destroys it, then re-apply it: the app is
     // upstream-scoped config, not minted material, so it survives every invalidation (the token is
     // what gets discarded). Token-shaped keys are excluded by the helper's key filter.
-    const keptAdminCredentials = preservedAdminCredentials(allFieldsValue(form).credentials);
+    const keptAdminCredentials = preservedFormCredentials(allFieldsValue(form).credentials);
     resetFields(form, [...CLEARED_ON_INVALIDATION]);
     if (keptAdminCredentials) {
       setFieldsValue(form, { credentials: keptAdminCredentials });
@@ -409,6 +410,8 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     } else {
       if (prefillData.url) prefillValues.url = prefillData.url;
       prefillValues.auth_type = prefillData.auth_type || null;
+      const method = prefillData.oauth_client?.token_endpoint_auth_method;
+      if (method) prefillValues.credentials = { token_endpoint_auth_method: method };
     }
 
     setFieldsValue(form, prefillValues);

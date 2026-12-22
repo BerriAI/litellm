@@ -261,6 +261,7 @@ if MCP_AVAILABLE:
         register_client_with_server,
         resolve_ephemeral_dcr_client,
     )
+    from litellm.proxy.mcp_server.mcp_catalog import CatalogPreset, load_mcp_catalog
     from litellm.proxy.mcp_server.mcp_server_manager import (
         global_mcp_server_manager,
     )
@@ -3539,27 +3540,6 @@ if MCP_AVAILABLE:
 
     # --- MCP Discovery ---
 
-    _MCP_REGISTRY_PATH: Final = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-        "mcp_registry.json",
-    )
-
-    _mcp_registry_cache: Mapping[str, Sequence[Mapping[str, str]]] | None = None
-
-    def _load_mcp_registry() -> Mapping[str, Sequence[Mapping[str, str]]]:
-        """Load the curated MCP registry from disk. Cached after first read."""
-        global _mcp_registry_cache
-        if _mcp_registry_cache is not None:
-            return _mcp_registry_cache
-        try:
-            with open(_MCP_REGISTRY_PATH, "r") as f:
-                data: Mapping[str, Sequence[Mapping[str, str]]] = json.load(f)
-        except Exception as e:
-            verbose_proxy_logger.warning("Failed to load MCP registry from %s: %s", _MCP_REGISTRY_PATH, e)
-            data = {"servers": []}
-        _mcp_registry_cache = data
-        return data
-
     @router.get(
         "/discover",
         description="Returns a curated list of well-known MCP servers for discovery UI",
@@ -3584,31 +3564,17 @@ if MCP_AVAILABLE:
                 },
             )
 
-        registry: Final = _load_mcp_registry()
-        servers = registry.get("servers", [])
+        registry: Final = load_mcp_catalog()
+        search: Final = (query or "").casefold()
 
-        # Apply query filter
-        if query:
-            query_lower: Final = query.lower()
-            servers = [
-                s
-                for s in servers
-                if query_lower in s.get("name", "").lower()
-                or query_lower in s.get("title", "").lower()
-                or query_lower in s.get("description", "").lower()
-            ]
-
-        # Apply category filter
-        if category:
-            servers = [s for s in servers if s.get("category", "") == category]
-
-        # Extract unique categories from the full list (before filtering)
-        all_servers: Final = registry.get("servers", [])
-        categories: Final = sorted(set(s.get("category", "Other") for s in all_servers))
+        def matches(server: CatalogPreset) -> bool:
+            if category and server["category"] != category:
+                return False
+            return any(search in value.casefold() for value in (server["name"], server["title"], server["description"]))
 
         return {
-            "servers": servers,
-            "categories": categories,
+            "servers": [server for server in registry["servers"] if matches(server)],
+            "categories": sorted({server["category"] for server in registry["servers"]}),
         }
 
     # --- OpenAPI Registry ---
