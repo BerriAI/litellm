@@ -105,7 +105,8 @@ class _FallbackAttempt:
 class _FallbackPlan:
     original_model: str
     base_kwargs: Mapping[str, object]
-    fallbacks: FallbackChain
+    nested_fallbacks: FallbackChain | None
+    top_level_fallbacks: object
     logging_obj: object
 
 
@@ -182,15 +183,19 @@ def _fallback_plan(runner_kwargs: Mapping[str, object]) -> _FallbackPlan:
             **{key: value for key, value in merged.items() if key not in _RUNNER_PARAMS},
             "litellm_call_id": merged.get("litellm_call_id") or str(uuid.uuid4()),
         },
-        fallbacks=_FALLBACK_CHAIN.validate_python(
-            (runner_kwargs.get("fallbacks") if nested_fallbacks is None else nested_fallbacks) or ()
-        ),
+        nested_fallbacks=None if nested_fallbacks is None else _FALLBACK_CHAIN.validate_python(nested_fallbacks or ()),
+        top_level_fallbacks=runner_kwargs.get("fallbacks"),
         logging_obj=merged.get("litellm_logging_obj"),
     )
 
 
 def _fallback_attempts(plan: _FallbackPlan) -> Iterator[_FallbackAttempt]:
-    return (_fallback_attempt(plan, fallback) for fallback in plan.fallbacks)
+    fallbacks: Final = (
+        _FALLBACK_CHAIN.validate_python(plan.top_level_fallbacks or ())
+        if plan.nested_fallbacks is None
+        else plan.nested_fallbacks
+    )
+    return (_fallback_attempt(plan, fallback) for fallback in fallbacks)
 
 
 def _all_attempts_failed(last_error: Exception) -> Exception:

@@ -211,6 +211,29 @@ async def test_async_completion_with_fallbacks_uses_top_level_fallbacks_when_the
     assert _answer_and_attempted_fallbacks(response) == ("backup-resp", 1)
 
 
+@pytest.mark.asyncio
+async def test_async_completion_with_fallbacks_ignores_a_malformed_top_level_fallbacks_value_when_the_primary_answers():
+    response: Final = await async_completion_with_fallbacks(
+        model="openai/primary-llm",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response="primary-resp",
+        fallbacks="openai/backup-llm",
+    )
+
+    assert _answer_and_attempted_fallbacks(response) == ("primary-resp", 0)
+
+
+def test_completion_with_fallbacks_ignores_a_malformed_top_level_fallbacks_value_when_the_primary_answers():
+    response: Final = completion_with_fallbacks(
+        model="openai/primary-llm",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response="primary-resp",
+        fallbacks="openai/backup-llm",
+    )
+
+    assert _answer_and_attempted_fallbacks(response) == ("primary-resp", 0)
+
+
 def test_process_response_headers_preserves_x_litellm_headers_when_internal():
     """
     `process_response_headers` must not add the `llm_provider-` prefix to
