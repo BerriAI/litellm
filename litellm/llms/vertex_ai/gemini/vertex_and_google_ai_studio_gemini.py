@@ -4263,6 +4263,7 @@ async def make_call(
         response_headers=response.headers,
         response=response,
         resume=AsyncStreamResume(request_body=request_body, open_hop=open_hop),
+        fails_malformed_without_output=True,
     )
     # LOGGING
     logging_obj.post_call(
@@ -4335,6 +4336,7 @@ def make_sync_call(
         response_headers=response.headers,
         response=response,
         resume=SyncStreamResume(request_body=request_body, open_hop=open_hop),
+        fails_malformed_without_output=True,
     )
 
     # LOGGING
@@ -5081,6 +5083,7 @@ class ModelResponseIterator:
         response: httpx.Response | None = None,
         resume: StreamResume | None = None,
         returns_provider_audio: bool = False,
+        fails_malformed_without_output: bool = False,
     ):
         from litellm.litellm_core_utils.prompt_templates.common_utils import (
             check_is_function_call,
@@ -5121,6 +5124,7 @@ class ModelResponseIterator:
         self._hop_answer_bytes: int = 0
         self._held_thought_images: Mapping[int, tuple[ImageURLListItem, ...]] = MappingProxyType({})
         self._image_settled_indexes: frozenset[int] = frozenset()
+        self._fails_malformed_without_output: Final = fails_malformed_without_output
         self._indexes_with_output: frozenset[int] = frozenset()
         self._candidate_endings: Mapping[int, str | None] = MappingProxyType({})
 
@@ -5387,6 +5391,8 @@ class ModelResponseIterator:
     def _raise_if_malformed_without_output(
         self, candidates: Sequence[Candidates], chunk: "ModelResponseStream"
     ) -> None:
+        if not self._fails_malformed_without_output:
+            return
         self._indexes_with_output = self._indexes_with_output | frozenset(
             choice.index
             for choice in chunk.choices
