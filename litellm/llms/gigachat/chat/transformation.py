@@ -177,7 +177,6 @@ class GigaChatConfig(BaseConfig):
             "top_p",
             "max_tokens",
             "max_completion_tokens",
-            "stop",
             "tools",
             "tool_choice",
             "functions",
@@ -216,9 +215,6 @@ class GigaChatConfig(BaseConfig):
                 optional_params["top_p"] = value
             elif param in ("max_tokens", "max_completion_tokens"):
                 optional_params["max_tokens"] = value
-            elif param == "stop":
-                # GigaChat doesn't support stop sequences
-                pass
             elif param == "tools":
                 # Convert tools to functions format
                 if isinstance(value, Sequence):
@@ -257,6 +253,17 @@ class GigaChatConfig(BaseConfig):
                     ]
                     optional_params["function_call"] = {"name": schema_name}
                     optional_params["_structured_output"] = True
+                elif not (litellm.drop_params is True or drop_params is True):
+                    unmapped_format = as_str_mapping(request_params.get("response_format"))
+                    if unmapped_format is not None and unmapped_format.get("type") != "text":
+                        raise litellm.UnsupportedParamsError(
+                            status_code=400,
+                            message=(
+                                f"gigachat does not support response_format={dict(unmapped_format)}, for model={model}. "
+                                "Use response_format type `json_schema`, or to drop it, set "
+                                "`litellm.drop_params=True` or for proxy:\n\n`litellm_settings:\n drop_params: true`\n"
+                            ),
+                        )
 
         return optional_params
 

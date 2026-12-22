@@ -14,12 +14,14 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 
+import litellm
 from litellm.llms.gigachat.chat.transformation import (
     GigaChatConfig,
     GigaChatError,
     is_valid_json,
 )
 from litellm.types.utils import ModelResponse, Usage
+from litellm.utils import get_optional_params
 
 TRANSFORM_MODULE = "litellm.llms.gigachat.chat.transformation"
 
@@ -174,7 +176,6 @@ class TestGetSupportedOpenAiParams:
             "top_p",
             "max_tokens",
             "max_completion_tokens",
-            "stop",
             "tools",
             "tool_choice",
             "functions",
@@ -243,14 +244,34 @@ class TestMapOpenAiParams:
         )
         assert result["max_tokens"] == 200
 
-    def test_stop_is_dropped(self):
-        result = self.config.map_openai_params(
-            non_default_params={"stop": ["\n\n"]},
-            optional_params={},
-            model="GigaChat",
-            drop_params=False,
+    @pytest.mark.parametrize(
+        "unsupported",
+        [{"stop": ["\n\n"]}, {"response_format": {"type": "json_object"}}],
+        ids=["stop", "response_format_json_object"],
+    )
+    def test_param_gigachat_cannot_send_raises_unless_dropped(self, unsupported, monkeypatch):
+        monkeypatch.setattr(litellm, "drop_params", False)
+        with pytest.raises(litellm.UnsupportedParamsError) as exc_info:
+            get_optional_params(model="GigaChat-Pro", custom_llm_provider="gigachat", **unsupported)
+        assert next(iter(unsupported)) in exc_info.value.message
+
+        dropped = get_optional_params(
+            model="GigaChat-Pro", custom_llm_provider="gigachat", drop_params=True, max_tokens=50, **unsupported
         )
-        assert "stop" not in result
+        assert dropped == {"stream": False, "max_tokens": 50}
+
+        monkeypatch.setattr(litellm, "drop_params", True)
+        globally_dropped = get_optional_params(
+            model="GigaChat-Pro", custom_llm_provider="gigachat", max_tokens=50, **unsupported
+        )
+        assert globally_dropped == {"stream": False, "max_tokens": 50}
+
+    def test_response_format_text_is_accepted(self, monkeypatch):
+        monkeypatch.setattr(litellm, "drop_params", False)
+        result = get_optional_params(
+            model="GigaChat-Pro", custom_llm_provider="gigachat", response_format={"type": "text"}
+        )
+        assert result == {"stream": False}
 
     def test_tools_converted_to_functions(self):
         tools = [
