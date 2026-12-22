@@ -29,7 +29,7 @@ use crate::{
     precall::{PreCallFacts, named_model},
     prerouting::{PreRoute, PreRouted},
     registry::{Deployment, ResolveKind, ResolveScope},
-    retry::{RetryContext, RetryState, RetryStep, resolve_retry_policy, retry_step},
+    retry::{RetryContext, RetryState, RetryStep, policy_group, resolve_retry_policy, retry_step},
     select::{Candidates, SelectInputs, skips_batch_only},
 };
 
@@ -2077,7 +2077,11 @@ fn unary_retry_budget(level: &Level<'_>, failure: &AttemptError) -> (u32, bool) 
         .then(|| {
             resolve_retry_policy(
                 settings.retry_policy.as_ref(),
-                &level.target.group,
+                policy_group(
+                    &level.target.group,
+                    level.snapshot.registry.alias_of(&level.target.group),
+                    group_policies,
+                ),
                 Some(group_policies),
             )?
             .retries_for(failure)

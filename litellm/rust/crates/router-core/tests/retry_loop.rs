@@ -278,6 +278,49 @@ async fn a_retry_policy_retries_a_stream_nothing_else_would(
     assert_eq!(outcome.ok(), retried);
 }
 
+/// A group's own retry policy holds under every name the group answers to, and a policy keyed by the
+/// alias itself is the one its callers get.
+#[rstest]
+#[case::by_its_own_name("solo", json!({"solo": {"InternalServerErrorRetries": 2}}), 2)]
+#[case::by_an_alias("nickname", json!({"solo": {"InternalServerErrorRetries": 2}}), 2)]
+#[case::by_an_alias_with_a_policy_of_its_own(
+    "nickname",
+    json!({"solo": {"InternalServerErrorRetries": 2}, "nickname": {"InternalServerErrorRetries": 1}}),
+    1
+)]
+#[case::by_an_alias_of_a_group_without_one("nickname", json!({"backup": {"InternalServerErrorRetries": 2}}), 0)]
+#[tokio::test]
+async fn a_groups_retry_policy_holds_for_a_call_by_its_alias(
+    #[case] called: &str,
+    #[case] policies: Value,
+    #[case] retries: usize,
+    #[values(false, true)] streams: bool,
+) {
+    let host = SleepingHost::failing("solo", vec![server_error(); 5]);
+    let config = RouterConfig {
+        model_group_retry_policy: serde_json::from_value(policies).unwrap(),
+        ..lone_groups()
+    };
+    let router = router(
+        config,
+        json!({"num_retries": 0, "model_group_alias": {"nickname": "solo"}}),
+        Arc::default(),
+    );
+    let op = Op::from("acompletion");
+    let failed = if streams {
+        let origin = serde_json::from_value(json!({"group": called})).unwrap();
+        router
+            .retry_stream(&host, op, request_for(called), origin, server_error())
+            .await
+            .is_err()
+    } else {
+        router.call(&host, op, request_for(called)).await.is_err()
+    };
+    let attempts = 5 - host.script.lock()[0].1.len();
+    assert!(failed);
+    assert_eq!(attempts, retries + usize::from(!streams));
+}
+
 /// A hook reroutes `context` to `solo`, whose chain names itself first: the level skips the group
 /// that just failed and goes on to the next target.
 #[tokio::test]

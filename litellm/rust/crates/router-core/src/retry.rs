@@ -23,6 +23,17 @@ pub fn resolve_retry_policy<'a>(
         .or(retry_policy)
 }
 
+pub(crate) fn policy_group<'a>(
+    model_group: &'a str,
+    alias_target: Option<&'a str>,
+    model_group_retry_policy: &BTreeMap<String, RetryPolicy>,
+) -> &'a str {
+    if model_group_retry_policy.contains_key(model_group) {
+        return model_group;
+    }
+    alias_target.unwrap_or(model_group)
+}
+
 impl RetryPolicy {
     /// `get_num_retries_from_retry_policy`: `DefaultRetries` for an `UnsupportedEndpointError` or a
     /// `DocumentFetchError`; else `NotFoundErrorRetries` for any 404 answer, then the most specific

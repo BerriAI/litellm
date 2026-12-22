@@ -603,15 +603,15 @@ fn retry_policy<'a>(
         return None;
     }
     let settings = &snapshot.settings;
+    let group = &origin.target.group;
+    let group_policies = request
+        .model_group_retry_policy
+        .as_ref()
+        .unwrap_or(&settings.model_group_retry_policy);
     crate::retry::resolve_retry_policy(
         settings.retry_policy.as_ref(),
-        &origin.target.group,
-        Some(
-            request
-                .model_group_retry_policy
-                .as_ref()
-                .unwrap_or(&settings.model_group_retry_policy),
-        ),
+        crate::retry::policy_group(group, snapshot.registry.alias_of(group), group_policies),
+        Some(group_policies),
     )
 }
 
