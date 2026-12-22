@@ -485,7 +485,9 @@ class _BudgetIdRow(Protocol):
 
 
 class _BudgetWriteCall(Protocol):
-    async def __call__(self, budget_obj: BudgetNewRequest, user_api_key_dict: UserAPIKeyAuth) -> _BudgetIdRow: ...
+    async def __call__(
+        self, budget_obj: BudgetNewRequest, user_api_key_dict: UserAPIKeyAuth
+    ) -> _BudgetIdRow | None: ...
 
 
 def _as_budget_write(fn: "_BudgetWriteCall") -> "_BudgetWriteCall":
@@ -924,21 +926,24 @@ class TeamMemberBudgetHandler:
             team_table.metadata = {}
 
         team_member_budget_id: Final = team_table.metadata.get("team_member_budget_id")
-        if team_member_budget_id is not None and isinstance(team_member_budget_id, str):
-            budget_request: Final = TeamMemberBudgetHandler._member_budget_patch(
-                team_member_budget_id,
-                explicitly_set_fields,
-                max_budget=team_member_budget,
-                rollover_max_budget=team_member_rollover_max_budget,
-                rpm_limit=team_member_rpm_limit,
-                tpm_limit=team_member_tpm_limit,
-                budget_duration=team_member_budget_duration,
-                model_max_budget=team_member_model_max_budget,
-            )
-            budget_row: Final = await _as_budget_write(update_budget)(
-                budget_obj=budget_request,
+        budget_row: Final = (
+            await _as_budget_write(update_budget)(
+                budget_obj=TeamMemberBudgetHandler._member_budget_patch(
+                    team_member_budget_id,
+                    explicitly_set_fields,
+                    max_budget=team_member_budget,
+                    rollover_max_budget=team_member_rollover_max_budget,
+                    rpm_limit=team_member_rpm_limit,
+                    tpm_limit=team_member_tpm_limit,
+                    budget_duration=team_member_budget_duration,
+                    model_max_budget=team_member_model_max_budget,
+                ),
                 user_api_key_dict=user_api_key_dict,
             )
+            if isinstance(team_member_budget_id, str)
+            else None
+        )
+        if budget_row is not None and isinstance(team_member_budget_id, str):
             await TeamMemberBudgetHandler._evict_default_budget_cache(
                 budget_id=team_member_budget_id,
                 user_api_key_cache=user_api_key_cache,
@@ -1471,10 +1476,10 @@ async def _check_org_team_limits(
         where={"organization_id": org_table.organization_id},
     )
 
-    # Convert teams to LiteLLM_TeamTable objects
-    team_objs: Final[list[LiteLLM_TeamTable]] = []
-    for team in teams:
-        team_objs.append(LiteLLM_TeamTable.model_validate(team.model_dump()))
+    updated_team_id: Final = data.team_id if isinstance(data, UpdateTeamRequest) else None
+    team_objs: Final = [
+        LiteLLM_TeamTable.model_validate(team.model_dump()) for team in teams if team.team_id != updated_team_id
+    ]
 
     check_org_team_model_specific_limits(
         teams=team_objs,
@@ -3266,6 +3271,11 @@ async def update_team(
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
         )
+        if existing_team.team_alias and existing_team.team_alias != team_row.team_alias:
+            await evict_and_broadcast(
+                cache_keys=(AuthObject.team_alias(existing_team.team_alias).key,),
+                user_api_key_cache=user_api_key_cache,
+            )
 
         if is_audit_logging_enabled():
             await _create_team_update_audit_log(

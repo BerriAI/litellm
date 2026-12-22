@@ -443,7 +443,8 @@ def _output_line_cost(
         ),
         *(
             batch_cost_calculator(usage=advisor_usage, model=advisor, custom_llm_provider=custom_llm_provider)
-            if model_info is None and is_priced(advisor, custom_llm_provider)
+            if (model_info is None or model_info.get("batch_pricing_from_base_model"))
+            and is_priced(advisor, custom_llm_provider)
             else batch_cost_calculator(
                 usage=advisor_usage, model=cost_model, custom_llm_provider=custom_llm_provider, model_info=model_info
             )

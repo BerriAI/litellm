@@ -386,6 +386,7 @@ class TestMapFinishReasonAnthropic:
             ("tool_use", "tool_calls"),
             ("compaction", "length"),
             ("pause_turn", "length"),
+            ("schema_enforcement_failed", "length"),
             ("model_context_window_exceeded", "length"),
             ("content_filtered", "content_filter"),
         ],
@@ -582,6 +583,8 @@ def test_normalize_drop_params(value, expected):
         ({"LITELLM_DROP_PARAMS": "true"}, True),
         ({"LITELLM_DROP_PARAMS": " False "}, False),
         ({"LITELLM_DROP_PARAMS": "0"}, False),
+        ({"LITELLM_BEST_EFFORT": "yes"}, True),
+        ({"LITELLM_DROP_PARAMS": "false", "LITELLM_BEST_EFFORT": "true"}, False),
     ],
 )
 def test_drop_params_env_flag_reads_a_flag_without_a_warning(environ, expected, caplog):

@@ -216,6 +216,7 @@ mod tests {
         json!({
             "capabilities": {
                 "supports_reasoning": true,
+                "known_non_reasoning": true,
                 "supports_adaptive_thinking": true,
                 "thinking_always_on": false,
                 "thinking_on_by_default": true,
@@ -245,6 +246,7 @@ mod tests {
             },
             capabilities: MessagesModelCapabilities {
                 supports_reasoning: true,
+                known_non_reasoning: true,
                 supports_adaptive_thinking: true,
                 thinking_always_on: false,
                 supports_between_tools_thinking: false,
