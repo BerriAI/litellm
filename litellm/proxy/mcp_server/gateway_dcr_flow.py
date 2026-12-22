@@ -181,15 +181,10 @@ _DB_FAULTED_DESCRIPTION: Final = (
 )
 
 PROXY_API_AUDIENCE: Final[SessionAudience] = "proxy_api"
-HOSTED_CLIENT_ROUTES: Final = (
-    "llm_api_routes",
-    "skill_hub_catalog_routes",
-    "skill_hub_upload_routes",
-    "hosted_connector_routes",
-)
+HOSTED_CLIENT_ROUTES: Final = ("llm_api_routes", "skill_hub_catalog_routes", "skill_hub_upload_routes")
 HOSTED_CREDENTIAL_TTL_SECONDS: Final = 600
 """What a proxy-API credential delivered to a hosted callback may call, and for how long: it lives on
-a server rather than the user's machine, so it gets the routes a user works with (models, MCP tools and connector setup,
+a server rather than the user's machine, so it gets the routes a user works with (models, MCP tools,
 A2A agents, and listing, downloading and uploading Skills Hub skills), each under that user's and team's
 current grants, never the key, team or user management ones nor the Skills Hub's editing, deleting,
 importing, publishing, review and version ones, and expires in minutes. The rotating refresh token, which a revocation ends,

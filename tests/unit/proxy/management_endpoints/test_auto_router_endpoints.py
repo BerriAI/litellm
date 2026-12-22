@@ -223,7 +223,10 @@ async def test_preview_missing_unresolvable_default_is_a_config_error(monkeypatc
         await preview_auto_router_routing(
             http_request=ROUTING_HTTP_REQUEST,
             data=_request(
-                "hello", tiers={}, classifier_type="llm", classifier_fallback="default_model",
+                "hello",
+                tiers={},
+                classifier_type="llm",
+                classifier_fallback="default_model",
                 classifier_llm_config={"model": "unconfigured-classifier"},
             ),
             user_api_key_dict=ADMIN,
@@ -277,7 +280,9 @@ async def test_escalation_keyword_bumps_the_classified_tier(monkeypatch: pytest.
     assert response.routing_decision["escalation_keyword"] == "ultrathink"
 
 
-@pytest.mark.parametrize("default_model,expected,configured", ((None, "mid-model", True), ("never-configured", "never-configured", False)))
+@pytest.mark.parametrize(
+    "default_model,expected,configured", ((None, "mid-model", True), ("never-configured", "never-configured", False))
+)
 @pytest.mark.asyncio
 async def test_tier_model_missing_from_the_proxy_is_reported(
     monkeypatch: pytest.MonkeyPatch, default_model: str | None, expected: str, configured: bool
@@ -892,6 +897,33 @@ class TestAutoRouterBenchmarks:
         assert totals.savings_estimated_classifier_cost == 0.4
 
     @pytest.mark.asyncio
+    async def test_a_switchyard_router_with_recorded_savings_enters_the_compared_totals(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        switchyard: Final = self.ROW.model_copy(
+            update={
+                "router_name": "switchyard-auto",
+                "router_type": "switchyard",
+                "turns": 10,
+                "spend": 3.0,
+                "saved_spend": 9.0,
+                "savings_estimated_turns": 10,
+                "classifier_cost": 0.1,
+                "classifier_cost_recorded_turns": 10,
+            }
+        )
+        response: Final = await self._benchmarks(
+            monkeypatch, rows=[self.ROW.model_dump(), switchyard.model_dump()], model_list=[], recorded=39.0
+        )
+        group: Final = response.groups[1]
+        assert (group.saved_spend, group.baseline_spend, group.saved_pct) == (9.0, 12.0, 75.0)
+        assert (group.savings_estimated_turns, group.savings_estimated_classifier_cost) == (10, 0.1)
+        totals: Final = response.totals
+        assert (totals.saved_spend, totals.baseline_spend, totals.saved_pct) == (39.0, 52.0, 75.0)
+        assert (totals.savings_estimated_turns, totals.savings_estimated_actual_spend) == (50, 13.0)
+        assert totals.savings_estimated_classifier_cost == pytest.approx(0.5)
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("recorded, unattributed", [(30.0, None), (33.0, 3.0), (27.0, -3.0)])
     async def test_the_headline_is_the_overall_daily_total_and_untracked_savings_void_the_baseline(
         self, recorded: float, unattributed: float | None, monkeypatch: pytest.MonkeyPatch
@@ -969,14 +1001,6 @@ class TestAutoRouterBenchmarks:
         assert totals.savings_estimated_classifier_cost == 0.4
         unknown_cost = other.model_copy(update={"savings_estimated_classifier_cost": None})
         assert _benchmark_totals(_summed_agg_row([self.ROW, unknown_cost])).savings_estimated_classifier_cost is None
-
-    def test_tier_names_stay_scoped_to_the_router_type_that_recorded_them(self):
-        quality = self.ROW.model_copy(
-            update={"router_name": "quality-auto", "router_type": "quality", "tier_turns": {"2": 7}}
-        )
-        complexity = self.ROW.model_copy(update={"tier_turns": {"medium": 7}})
-        assert complexity.tier_turns == {"medium": 7}
-        assert quality.tier_turns == {"2": 7}
 
     def test_summed_totals_carry_no_tier_map_because_names_are_router_scoped(self):
         from litellm.proxy.management_endpoints.auto_router_endpoints import _summed_agg_row
@@ -1132,7 +1156,9 @@ class TestAutoRouterBenchmarks:
         from litellm.proxy.management_endpoints.auto_router_endpoints import get_auto_router_benchmarks
 
         monkeypatch.setattr(
-            proxy_server, "prisma_client", _benchmark_db([{**TestAutoRouterBenchmarks.ROW.model_dump(), "tier_turns": wire_value}])
+            proxy_server,
+            "prisma_client",
+            _benchmark_db([{**TestAutoRouterBenchmarks.ROW.model_dump(), "tier_turns": wire_value}]),
         )
 
         response = await get_auto_router_benchmarks(
@@ -1354,9 +1380,7 @@ class TestAutoRouterSession:
             "savings_estimated_turns": 3 if estimated else 0,
             "savings_estimated_actual_spend": 0.14 if estimated else 0.0,
             "baseline_spend": pytest.approx(spend + 0.24),
-            "savings_estimated_baseline_spend": (
-                pytest.approx(0.38 if turns == 3 else 0.10) if estimated else None
-            ),
+            "savings_estimated_baseline_spend": (pytest.approx(0.38 if turns == 3 else 0.10) if estimated else None),
             "baseline_model": "anthropic/claude-opus-5",
             "baseline_models": {"anthropic/claude-opus-5": 3},
         }
@@ -1412,6 +1436,16 @@ class TestAutoRouterSession:
         assert ADMIN.api_key != "sk-test"
 
     @pytest.mark.asyncio
+    async def test_a_caller_without_a_key_gets_a_404_without_a_lookup(self, monkeypatch: pytest.MonkeyPatch):
+        from litellm.proxy.management_endpoints.auto_router_endpoints import get_auto_router_session
+
+        lookups: Final = self._rig(monkeypatch, [{**self.ROW, "api_key": "sk-other", "session_id": "sess-1"}])
+        with pytest.raises(HTTPException) as err:
+            await get_auto_router_session(user_api_key_dict=UserAPIKeyAuth(user_id="u1"), session_id="sess-1")
+        assert err.value.status_code == 404
+        assert lookups == []
+
+    @pytest.mark.asyncio
     async def test_the_sessions_most_recently_active_router_is_the_one_reported(self, monkeypatch: pytest.MonkeyPatch):
         from litellm.proxy.management_endpoints.auto_router_endpoints import get_auto_router_session
 
@@ -1429,9 +1463,7 @@ class TestAutoRouterSession:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("mixed", [False, True])
-    async def test_session_preserves_historical_baseline_labels(
-        self, monkeypatch: pytest.MonkeyPatch, mixed: bool
-    ):
+    async def test_session_preserves_historical_baseline_labels(self, monkeypatch: pytest.MonkeyPatch, mixed: bool):
         from litellm.proxy.management_endpoints.auto_router_endpoints import get_auto_router_session
 
         priced = {"anthropic/claude-opus-5": 2, "anthropic/claude-sonnet-5": 1}
@@ -2822,7 +2854,17 @@ async def test_jev_test_routing_authorizes_paid_evaluation_before_contacting_typ
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case",
-    ["allowed", "credential-free", "team-admin-environment", "missing", "blocked", "key", "budget", "team", "not-router"],
+    [
+        "allowed",
+        "credential-free",
+        "team-admin-environment",
+        "missing",
+        "blocked",
+        "key",
+        "budget",
+        "team",
+        "not-router",
+    ],
 )
 async def test_saved_jev_probe_uses_authorized_server_configuration(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     router, recorded_calls = _recording_router("SIMPLE")
@@ -2850,8 +2892,11 @@ async def test_saved_jev_probe_uses_authorized_server_configuration(monkeypatch:
                     "id": "saved-jev-id",
                     "blocked": case == "blocked",
                     "team_id": (
-                        "owner-team" if case == "team"
-                        else "admin-preview-team" if case == "team-admin-environment" else None
+                        "owner-team"
+                        if case == "team"
+                        else "admin-preview-team"
+                        if case == "team-admin-environment"
+                        else None
                     ),
                 },
             }
@@ -2877,8 +2922,11 @@ async def test_saved_jev_probe_uses_authorized_server_configuration(monkeypatch:
             "prompt": "what is 2+2",
             "saved_model_id": "missing-id" if case == "missing" else "saved-jev-id",
             "team_id": (
-                "member-preview-team" if case == "team"
-                else "admin-preview-team" if case == "team-admin-environment" else None
+                "member-preview-team"
+                if case == "team"
+                else "admin-preview-team"
+                if case == "team-admin-environment"
+                else None
             ),
         },
         classifier_type="jev",
@@ -3481,7 +3529,9 @@ async def test_team_admin_cannot_preview_or_validate_environment_references(
         "tiers": TIERS,
         "classifier_type": "jev" if legacy else "oss_classifier",
         "jev_classifier_config" if legacy else "opensource_classifier_config": {
-            "api_key": "caller-key", "api_base": "https://denied-jev.test", field: "os.environ/PRIVATE_JEV_VALUE",
+            "api_key": "caller-key",
+            "api_base": "https://denied-jev.test",
+            field: "os.environ/PRIVATE_JEV_VALUE",
         },
     }
     validation: Final = ComplexityRouterConfigValidationRequest(
