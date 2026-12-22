@@ -188,7 +188,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_strict_tools_fallback,
     deployment_model_info,
     for_bedrock_json_tool_retry,
-    params_bedrock_rejected,
+    is_bedrock_service_tier_rejection,
     without_bedrock_route_prefix,
 )
 from litellm.llms.bedrock_mantle.chat.claude_transformation import bedrock_mantle_chat_config
@@ -4563,58 +4563,54 @@ def _native_output_attempt_timeout(
 
 def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
     params: Final = ctx.optional_params
-    if not drops_unsupported_params(ctx.litellm_params.get("drop_params")) or params.keys().isdisjoint(
-        ("service_tier", "serviceTier", "top_p", "topP")
-    ):
+    tier: Final = params.get("service_tier")
+    converse_params: Final = as_str_mapping(params.get("serviceTier"))
+    requested_tier: Final = converse_params.get("type") if converse_params is not None else tier
+    if not isinstance(requested_tier, str) or not drops_unsupported_params(ctx.litellm_params.get("drop_params")):
         return _complete_bedrock_attempt(ctx)
 
-    current = replace(ctx, unnarrowed_optional_params=dict(params))  # rebind-ok: narrowed after each rejection
-    while True:
-        try:
-            answer = _complete_bedrock_attempt(current)
-        except BedrockError as error:
-            current = _without_the_params_bedrock_rejected(current, error)
-            continue
-        return _await_bedrock_attempt(answer, current) if isinstance(answer, Coroutine) else answer
+    def retry() -> _CompletionDispatchResult:
+        verbose_logger.warning(
+            "Bedrock rejected service_tier=%r for %s. Retrying without it.", requested_tier, ctx.model
+        )
+        ctx.logging.record_dropped_service_tier()
+        without_tier: Final = without(params, "service_tier", "serviceTier")
+
+        def remap_without_tier(model_info: Mapping[str, object] | None) -> dict[str, object]:
+            return without(ctx.optional_params_for_model_info(model_info), "service_tier", "serviceTier")
+
+        return _complete_bedrock_attempt(
+            replace(
+                ctx,
+                optional_params=without_tier,
+                unnarrowed_optional_params=without_tier,
+                optional_params_for_model_info=remap_without_tier,
+            )
+        )
+
+    try:
+        initial: Final = _complete_bedrock_attempt(replace(ctx, unnarrowed_optional_params=dict(params)))
+    except BedrockError as error:
+        if not is_bedrock_service_tier_rejection(error, requested_tier):
+            raise
+        return retry()
+    if isinstance(initial, Coroutine):
+        return _await_bedrock_service_tier_attempt(initial, requested_tier, retry)
+    return initial
 
 
-def _without_the_params_bedrock_rejected(
-    ctx: CompletionDispatchContext, error: BedrockError
-) -> CompletionDispatchContext:
-    params: Final = ctx.optional_params
-    rejected: Final = params_bedrock_rejected(error, params)
-    if not rejected:
-        raise error
-    verbose_logger.warning(
-        "Bedrock rejected %s=%r for %s. Retrying without it.", rejected[0], params.get(rejected[0]), ctx.model
-    )
-    ctx.logging.record_dropped_params(rejected)
-    kept: Final = without(params, *rejected)
-
-    def remap_without_rejected(model_info: Mapping[str, object] | None) -> dict[str, object]:
-        return without(ctx.optional_params_for_model_info(model_info), *rejected)
-
-    return replace(
-        ctx,
-        optional_params=kept,
-        unnarrowed_optional_params=kept,
-        optional_params_for_model_info=remap_without_rejected,
-    )
-
-
-async def _await_bedrock_attempt(
+async def _await_bedrock_service_tier_attempt(
     initial: Coroutine[object, object, ModelResponse | CustomStreamWrapper],
-    ctx: CompletionDispatchContext,
+    tier: str,
+    retry: Callable[[], _CompletionDispatchResult],
 ) -> ModelResponse | CustomStreamWrapper:
-    current = ctx  # rebind-ok: narrowed after each rejection
-    pending: _CompletionDispatchResult | None = initial  # rebind-ok: cleared once awaited
-    while True:
-        try:
-            answer = pending if pending is not None else _complete_bedrock_attempt(current)
-            return await answer if isinstance(answer, Coroutine) else answer
-        except BedrockError as error:
-            current = _without_the_params_bedrock_rejected(current, error)
-            pending = None
+    try:
+        return await initial
+    except BedrockError as error:
+        if not is_bedrock_service_tier_rejection(error, tier):
+            raise
+    result: Final = retry()
+    return await result if isinstance(result, Coroutine) else result
 
 
 def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
