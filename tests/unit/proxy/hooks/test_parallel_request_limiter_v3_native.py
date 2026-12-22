@@ -1192,6 +1192,18 @@ async def test_a_responses_websocket_turn_that_outlives_its_minute_leaves_the_ne
 
 
 @pytest.mark.asyncio
+async def test_a_responses_websocket_turn_with_a_negative_estimate_settles_only_the_tokens_it_used() -> None:
+    side: Final = _side(_clock(None))
+    auth: Final = _auth(metadata={"model_itpm_limit": {"gpt-4o": 400}, "model_otpm_limit": {"gpt-4o": 1000}})
+
+    settle: Final = await side.limiter.enforce_project_io_token_quota_for_frame(auth, "gpt-4o", -50, -200000)
+    assert settle is not None
+    await settle(1, 1)
+
+    assert _io_tokens(side)[:2] == [1, 1]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("held", "used", "frames_already_admitted", "admitted_while_settling"),
     [

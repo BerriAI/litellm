@@ -1324,16 +1324,13 @@ class ParallelRequestLimiterHook(CustomLogger):
         """
         if user_api_key_dict is None:
             return None
+        held: Final = (max(0, estimated_input_tokens), max(0, estimated_output_tokens))
         scoped: Final = await run_scoped(
             self,
             user_api_key_dict,
             MappingProxyType({"model": requested_model}),
             {"kind": "project_io"},
-            {
-                "kind": "reserve_io",
-                "input_tokens": estimated_input_tokens,
-                "output_tokens": estimated_output_tokens,
-            },
+            {"kind": "reserve_io", "input_tokens": held[0], "output_tokens": held[1]},
         )
         response: Final = _native_reply(scoped.reply)
         if response["overall_code"] == "OVER_LIMIT":
@@ -1349,7 +1346,7 @@ class ParallelRequestLimiterHook(CustomLogger):
                 _project_io_settlement_operations(
                     descriptors,
                     reservation_windows,
-                    (estimated_input_tokens, estimated_output_tokens),
+                    held,
                     (input_tokens, output_tokens),
                     self.window_size,
                 ),

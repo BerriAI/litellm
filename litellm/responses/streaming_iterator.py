@@ -2700,7 +2700,11 @@ def _frame_output_token_allowance(params: Mapping[str, object]) -> int:
     if params.get("generate") is False:
         return 0
     max_output_tokens: Final = params.get("max_output_tokens")
-    return max_output_tokens if isinstance(max_output_tokens, int) else _FRAME_NO_MAX_OUTPUT_TOKENS_FLOOR
+    return (
+        max_output_tokens
+        if isinstance(max_output_tokens, int) and max_output_tokens > 0
+        else _FRAME_NO_MAX_OUTPUT_TOKENS_FLOOR
+    )
 
 
 def _connection_model_group(litellm_metadata: Mapping[str, object]) -> str | None:

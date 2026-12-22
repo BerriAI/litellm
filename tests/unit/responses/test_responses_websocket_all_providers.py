@@ -2388,6 +2388,25 @@ class TestWebSocketProjectQuotaEnforcement:
         assert (quota_settlements is None) is refused
         assert websocket.send_text.await_count == (1 if refused else 0)
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("max_output_tokens", [-200000, 0], ids=["negative", "zero"])
+    async def test_a_frame_without_a_positive_max_output_tokens_holds_what_an_uncapped_frame_holds(
+        self, max_output_tokens: int
+    ):
+        handler, websocket = _native_handler_on_a_project_limit(
+            {"model_otpm_limit": {"codex-model": 1000}}, {"model_group": "codex-model"}
+        )
+
+        uncapped: Final = await handler._enforce_or_reject_frame(
+            json.dumps({"type": "response.create", "input": "hi"})
+        )
+        capped: Final = await handler._enforce_or_reject_frame(
+            json.dumps({"type": "response.create", "input": "hi", "max_output_tokens": max_output_tokens})
+        )
+
+        assert (uncapped, capped) == (None, None)
+        assert websocket.send_text.await_count == 2
+
 
 def _native_handler_on_a_project_limit(
     project_metadata: Mapping[str, Mapping[str, int]], litellm_metadata: Mapping[str, str]
