@@ -103,7 +103,7 @@ export function StackedUsageChart({
 
   return (
     <ChartContainer config={config} className={cn("aspect-auto h-[380px] w-full", className)}>
-      <BarChart data={[...data]} margin={{ left: 8, right: 8 }} barCategoryGap="15%" maxBarSize={64}>
+      <BarChart data={[...data]} margin={{ top: 10, left: 8, right: 8 }} barCategoryGap="15%" maxBarSize={64}>
         <CartesianGrid vertical={false} />
         <XAxis
           dataKey={xKey}
