@@ -1583,16 +1583,13 @@ def _estimated_prompt_usage(
     )
 
 
-_CLIENT_INPUT_FIELDS: Final = ("messages", "input", "prompt", "contents")
-
-
 def _unredacted_request_input(model_call_details: Mapping[str, object], request_body: Mapping[str, object]) -> object:
     """The prompt to estimate. A ``no-log`` request that ``no_log_mode: redact`` logs has its logged messages
-    replaced by the failure handler, so its prompt is read from the request the proxy dispatched."""
-    logged_input: Final = model_call_details.get("messages")
-    if not is_redacted_no_log_call(request_body):
-        return logged_input
-    return next((request_body[field] for field in _CLIENT_INPUT_FIELDS if request_body.get(field)), logged_input)
+    replaced by the failure handler, so its prompt is read from the logging object, which keeps the one it sent."""
+    logging_obj: Final = request_body.get("litellm_logging_obj")
+    if is_redacted_no_log_call(request_body) and isinstance(logging_obj, Logging) and logging_obj.messages is not None:
+        return logging_obj.messages
+    return model_call_details.get("messages")
 
 
 def _dispatched_tool_param(
