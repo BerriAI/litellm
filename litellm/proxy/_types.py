@@ -39,6 +39,7 @@ from typing_extensions import (
 
 from litellm._uuid import uuid
 from litellm.constants import DEFAULT_STAGGER_WINDOW_SECONDS, KEY_EXPIRY_ALERT_MAX_DAYS, MCP_STDIO_ALLOWED_COMMANDS
+from litellm.exceptions import CONTEXT_LENGTH_EXCEEDED_CODE
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     OTEL_DESTINATION_VALIDATORS,
     validate_arize_otlp_protocol_value,
@@ -64,7 +65,8 @@ from litellm.types.integrations.compression_interception import (
 from litellm.types.integrations.otel_span_attributes import (
     SpanAttributes as SpanAttributes,  # noqa: PLC0414  # public re-export
 )
-from litellm.types.integrations.slack_alerting import AlertType
+from litellm.types.integrations.slack_alerting import AlertType as AlertType  # noqa: PLC0414  # re-exported
+from litellm.types.integrations.slack_alerting import ConfigurableAlertType
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -231,6 +233,8 @@ class LitellmTableNames(str, enum.Enum):
     UI_SETTINGS_TABLE_NAME = "LiteLLM_UISettings"
     AGENT_TABLE_NAME = "LiteLLM_AgentsTable"
     GUARDRAILS_TABLE_NAME = "LiteLLM_GuardrailsTable"
+    MCP_SERVER_TABLE_NAME = "LiteLLM_MCPServerTable"
+    MCP_TOOLSET_TABLE_NAME = "LiteLLM_MCPToolsetTable"
 
 
 from litellm.types.integrations.slack_alerting import (
@@ -637,6 +641,7 @@ class LiteLLMRoutes(enum.Enum):
         "/user/info",
         "/v2/user/info",
         "/management/v1/users/me",
+        "/management/v1/users/me/permissions",
         "/model/info",
         "/v1/model/info",
         "/v2/model/info",
@@ -904,6 +909,7 @@ class LiteLLMRoutes(enum.Enum):
             # Create/update/delete and test_connection stay admin-only.
             "/search_tools/list",
             "/search_tools/ui/available_providers",
+            "/model/provider_plugins",
         ]
         + spend_tracking_routes
         + key_management_routes
@@ -3049,7 +3055,7 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         None,
         description="List of alerting integrations - e.g. `alerting: ['slack', 'webhook', 'email']`. 'slack' posts Slack-format messages to any Slack-compatible webhook (Slack, Rocket.Chat, Mattermost); 'webhook' posts structured JSON budget alerts to WEBHOOK_URL",
     )
-    alert_types: list[AlertType] | None = Field(
+    alert_types: list[ConfigurableAlertType] | None = Field(
         None,
         description="List of alerting types. By default it is all alerts",
     )
@@ -3357,6 +3363,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     mcp_require_explicit_server_scope: bool = Field(
         default=False,
         description="Require aggregate MCP requests to include x-mcp-servers unless a toolset or gateway OAuth session already scopes the server. Off by default.",
+    )
+    mcp_remove_single_server_prefix: bool = Field(
+        default=False,
+        description="When true, single-server MCP gateway endpoints (/mcp/{server} and /{server}/mcp) omit the LiteLLM server prefix from listed tool, prompt, resource, and resource-template names. Aggregate /mcp, x-mcp-servers header-scoped requests, multi-server selections, access-group endpoints, and /mcp/proxy keep prefixes. Off by default.",
     )
     require_key_mcp_access_defined: bool | None = Field(
         None,
@@ -3934,6 +3944,7 @@ class TokenCountRequest(LiteLLMPydanticObjectBase):
     response_format: JsonValue = None
     web_search_options: JsonValue = None
     instructions: JsonValue = None
+    extra_body: JsonValue = None
     system_instruction: JsonValue = Field(
         default=None,
         validation_alias=AliasChoices("systemInstruction", "system_instruction"),
@@ -4330,6 +4341,10 @@ def proxy_exception_status_code(message: str, code: str) -> str:
     return code
 
 
+def openai_error_body_code(carried_code: object, status_code: str) -> str:
+    return CONTEXT_LENGTH_EXCEEDED_CODE if carried_code == CONTEXT_LENGTH_EXCEEDED_CODE else status_code
+
+
 class ProxyException(Exception):
     # NOTE: DO NOT MODIFY THIS
     # This is used to map exactly to OPENAI Exceptions
@@ -4367,7 +4382,7 @@ class ProxyException(Exception):
             "message": self.message,
             "type": self.type,
             "param": self.param,
-            "code": self.code,
+            "code": openai_error_body_code(self.openai_code, self.code),
         }
         if self.provider_specific_fields:
             error_dict["provider_specific_fields"] = self.provider_specific_fields
@@ -5281,6 +5296,15 @@ class UnregisteredJWTClientBehavior(str, enum.Enum):
     LINK_ONLY = "link_only"
 
 
+def _refuse_null(value: object) -> object:
+    if value is None:
+        raise ValueError(
+            "must not be null. An os.environ/ reference to an unset variable resolves to null, "
+            "so set that variable or remove the key"
+        )
+    return value
+
+
 class JWTIssuerConfig(LiteLLMBaseModel):
     """
     Issuer-bound JWT validation configuration.
@@ -5335,11 +5359,11 @@ class JWTIssuerConfig(LiteLLMBaseModel):
     customer_team_id_jwt_field: str | None = None
     virtual_key_claim_field: str | None = Field(
         default=None,
-        description="Issuer-specific claim path used for the virtual key mapping lookup. Falls back to the global field.",
+        description="Issuer-specific claim path used for the virtual key mapping lookup. Falls back to the global field, or to sub when spiffe_trust_domain is set.",
     )
     unregistered_jwt_client_behavior: UnregisteredJWTClientBehavior | None = Field(
         default=None,
-        description="Issuer-specific policy when the virtual key claim has no mapping. Falls back to the global policy.",
+        description="Issuer-specific policy when the virtual key claim has no mapping. Falls back to the global policy, or to reject when spiffe_trust_domain is set.",
     )
     agent_identity_provider: Literal["okta"] | None = Field(
         default=None,
@@ -5349,8 +5373,32 @@ class JWTIssuerConfig(LiteLLMBaseModel):
         default=None,
         description="The Okta org this issuer belongs to. Required with agent_identity_provider: okta.",
     )
+    spiffe_trust_domain: str | None = Field(
+        default=None,
+        description=(
+            "The SPIFFE trust domain this issuer signs for, such as example.org. When set, every token from the issuer "
+            "must be a JWT-SVID whose sub is a SPIFFE ID in this trust domain."
+        ),
+    )
 
     model_config = ConfigDict(extra="forbid")
+
+    @field_validator("spiffe_trust_domain", mode="before")
+    @classmethod
+    def refuse_a_null_spiffe_trust_domain(cls, value: object) -> object:
+        return _refuse_null(value)
+
+    @model_validator(mode="after")
+    def validate_spiffe_issuer(self) -> "JWTIssuerConfig":
+        if self.spiffe_trust_domain is None:
+            return self
+        if not re.fullmatch(r"[a-z0-9._-]{1,255}", self.spiffe_trust_domain):
+            raise ValueError(
+                f"spiffe_trust_domain must be a lowercase SPIFFE trust domain name, got {self.spiffe_trust_domain!r}"
+            )
+        if self.disable_audience_validation:
+            raise ValueError("spiffe_trust_domain needs audience validation")
+        return self
 
     @model_validator(mode="after")
     def validate_okta_agent_issuer(self) -> "JWTIssuerConfig":
@@ -5381,6 +5429,19 @@ class JWTIssuerConfig(LiteLLMBaseModel):
                 f"JWT issuer {self.issuer} cannot set audience and disable_audience_validation=True together"
             )
         return self
+
+    @property
+    def own_virtual_key_claim_field(self) -> str | None:
+        """A SPIFFE issuer never inherits the global field or policy, whose defaults admit every workload."""
+        if self.virtual_key_claim_field is None and self.spiffe_trust_domain is not None:
+            return "sub"
+        return self.virtual_key_claim_field
+
+    @property
+    def own_unregistered_jwt_client_behavior(self) -> UnregisteredJWTClientBehavior | None:
+        if self.unregistered_jwt_client_behavior is None and self.spiffe_trust_domain is not None:
+            return UnregisteredJWTClientBehavior.REJECT
+        return self.unregistered_jwt_client_behavior
 
 
 DEFAULT_JWKS_STALE_TTL: Final = 3600
@@ -5678,11 +5739,24 @@ class LiteLLM_JWTAuth(LiteLLMPydanticObjectBase):
     @field_validator("public_key_url", "audience", mode="before")
     @classmethod
     def refuse_a_null_global_jwks_url_or_audience(cls, value: object) -> object:
-        if value is None:
-            raise ValueError(
-                "must not be null. An os.environ/ reference to an unset variable resolves to null, "
-                "so set that variable or remove the key"
-            )
+        return _refuse_null(value)
+
+    @field_validator("issuers", mode="after")
+    @classmethod
+    def refuse_a_spiffe_issuer_listed_twice(
+        cls, value: Sequence[JWTIssuerConfig] | None
+    ) -> Sequence[JWTIssuerConfig] | None:
+        issuers: Final = tuple(config.issuer for config in value or ())
+        repeated: Final = next(
+            (
+                config.issuer
+                for config in value or ()
+                if config.spiffe_trust_domain is not None and issuers.count(config.issuer) > 1
+            ),
+            None,
+        )
+        if repeated is not None:
+            raise ValueError(f"JWT issuer {repeated} sets spiffe_trust_domain and is listed more than once")
         return value
 
     def get_issuer_config(self, issuer: str | None) -> JWTIssuerConfig | None:
@@ -5693,12 +5767,12 @@ class LiteLLM_JWTAuth(LiteLLMPydanticObjectBase):
     def is_virtual_key_mapping_configured(self) -> bool:
         if self.virtual_key_claim_field is not None:
             return True
-        return any(config.virtual_key_claim_field is not None for config in self.issuers or ())
+        return any(config.own_virtual_key_claim_field is not None for config in self.issuers or ())
 
     def get_virtual_key_claim_field(self, issuer: str | None) -> str | None:
         issuer_config: Final = self.get_issuer_config(issuer)
-        if issuer_config is not None and issuer_config.virtual_key_claim_field is not None:
-            return issuer_config.virtual_key_claim_field
+        if issuer_config is not None and issuer_config.own_virtual_key_claim_field is not None:
+            return issuer_config.own_virtual_key_claim_field
         return self.virtual_key_claim_field
 
     def is_user_identity_claim(self, claim_field: str, issuer: str | None) -> bool:
@@ -5712,8 +5786,8 @@ class LiteLLM_JWTAuth(LiteLLMPydanticObjectBase):
 
     def get_unregistered_jwt_client_behavior(self, issuer: str | None) -> UnregisteredJWTClientBehavior:
         issuer_config: Final = self.get_issuer_config(issuer)
-        if issuer_config is not None and issuer_config.unregistered_jwt_client_behavior is not None:
-            return issuer_config.unregistered_jwt_client_behavior
+        if issuer_config is not None and issuer_config.own_unregistered_jwt_client_behavior is not None:
+            return issuer_config.own_unregistered_jwt_client_behavior
         return self.unregistered_jwt_client_behavior
 
 
@@ -5763,6 +5837,12 @@ class DefaultInternalUserParams(LiteLLMPydanticObjectBase):
     max_parallel_requests: int | None = Field(
         default=None, ge=0, le=2_147_483_647, description="Default maximum parallel requests for new users"
     )
+    tpm_limit: int | None = Field(
+        default=None, ge=0, le=2**53 - 1, description="Default tokens per minute limit for new users"
+    )
+    rpm_limit: int | None = Field(
+        default=None, ge=0, le=2**53 - 1, description="Default requests per minute limit for new users"
+    )
     models: list[str] | None = Field(default=None, description="Default list of models that new users can access")
 
     teams: list[str] | list[NewUserRequestTeam] | None = Field(
@@ -5775,7 +5855,7 @@ class StoredDefaultInternalUserParams(DefaultInternalUserParams):
     __doc__ = DefaultInternalUserParams.__doc__
     model_config = ConfigDict(frozen=True)
 
-    _read_parallel_limit = field_validator("max_parallel_requests", mode="wrap")(_none_when_invalid)
+    _read_limits = field_validator("max_parallel_requests", "tpm_limit", "rpm_limit", mode="wrap")(_none_when_invalid)
 
 
 class BaseDailySpendTransaction(TypedDict):

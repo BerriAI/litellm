@@ -173,85 +173,207 @@ class TestMCPRegistryFile:
                     assert "name" in var, f"env_var in {server['name']} missing 'name'"
 
 
-class TestDiscoverEndpointFiltering:
-    """Tests for the discover endpoint filtering logic (unit-level)."""
+_SAMPLE_REGISTRY: Final = {
+    "servers": [
+        {
+            "name": "slack",
+            "title": "Slack",
+            "description": "Send messages and read channels",
+            "category": "Communication",
+            "deployment_mode": "remote",
+            "transport": "http",
+            "url": "https://mcp.slack.com/mcp",
+        },
+        {
+            "name": "linear",
+            "title": "Linear",
+            "description": "Manage issues and projects",
+            "category": "Productivity",
+            "deployment_mode": "remote",
+            "transport": "http",
+            "url": "https://mcp.linear.app/mcp",
+        },
+        {
+            "name": "postgres_local",
+            "title": "PostgreSQL Local",
+            "description": "Query a local Postgres database",
+            "category": "Databases",
+            "deployment_mode": "self_hosted",
+            "transport": "stdio",
+            "command": "npx",
+        },
+    ]
+}
 
-    @pytest.fixture
-    def sample_servers(self):
-        return [
+
+class TestMCPDiscoverEndpoint:
+    """Tests for GET /v1/mcp/discover auth and deployment_mode filtering."""
+
+    @staticmethod
+    def _build_client(monkeypatch: pytest.MonkeyPatch, user_role: str | None = "internal_user"):
+        from fastapi import FastAPI, HTTPException
+        from fastapi.testclient import TestClient
+
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+        from litellm.proxy.management_endpoints import mcp_management_endpoints
+
+        monkeypatch.setattr(mcp_management_endpoints, "_mcp_registry_cache", _SAMPLE_REGISTRY)
+
+        app: Final = FastAPI()
+        app.include_router(mcp_management_endpoints.router)
+
+        if user_role is None:
+
+            async def _reject_auth() -> UserAPIKeyAuth:
+                raise HTTPException(status_code=401, detail="Authentication required")
+
+            app.dependency_overrides[user_api_key_auth] = _reject_auth
+        else:
+
+            async def _allow_auth() -> UserAPIKeyAuth:
+                return UserAPIKeyAuth(user_id="user-1", user_role=user_role)
+
+            app.dependency_overrides[user_api_key_auth] = _allow_auth
+
+        return TestClient(app)
+
+    @pytest.mark.parametrize("role", ["internal_user", "internal_user_viewer", "customer", "proxy_admin"])
+    def test_any_authenticated_role_can_access_discover(self, monkeypatch: pytest.MonkeyPatch, role: str) -> None:
+        client: Final = self._build_client(monkeypatch, user_role=role)
+        response: Final = client.get("/v1/mcp/discover")
+        assert response.status_code == 200, response.text
+        body: Final = response.json()
+        assert [s["name"] for s in body["servers"]] == ["slack", "linear", "postgres_local"]
+        assert body["categories"] == ["Communication", "Databases", "Productivity"]
+
+    def test_unauthenticated_request_is_rejected(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client: Final = self._build_client(monkeypatch, user_role=None)
+        response: Final = client.get("/v1/mcp/discover")
+        assert response.status_code == 401, response.text
+
+    def test_deployment_mode_remote_filters_servers_and_categories(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client: Final = self._build_client(monkeypatch)
+        response: Final = client.get("/v1/mcp/discover", params={"deployment_mode": "remote"})
+        assert response.status_code == 200, response.text
+        body: Final = response.json()
+        assert [s["name"] for s in body["servers"]] == ["slack", "linear"]
+        assert body["categories"] == ["Communication", "Productivity"]
+
+    def test_deployment_mode_self_hosted_filters_servers_and_categories(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client: Final = self._build_client(monkeypatch)
+        response: Final = client.get("/v1/mcp/discover", params={"deployment_mode": "self_hosted"})
+        assert response.status_code == 200, response.text
+        body: Final = response.json()
+        assert [s["name"] for s in body["servers"]] == ["postgres_local"]
+        assert body["categories"] == ["Databases"]
+
+    def test_deployment_mode_combines_with_query_and_category(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client: Final = self._build_client(monkeypatch)
+        response: Final = client.get(
+            "/v1/mcp/discover",
+            params={"deployment_mode": "remote", "query": "slack", "category": "Communication"},
+        )
+        assert response.status_code == 200, response.text
+        body: Final = response.json()
+        assert [s["name"] for s in body["servers"]] == ["slack"]
+        assert body["categories"] == ["Communication", "Productivity"]
+
+    def test_invalid_deployment_mode_returns_422(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client: Final = self._build_client(monkeypatch)
+        response: Final = client.get("/v1/mcp/discover", params={"deployment_mode": "invalid"})
+        assert response.status_code == 422, response.text
+
+    def test_shipped_registry_partitions_cleanly_by_deployment_mode(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from litellm.proxy.management_endpoints import mcp_management_endpoints
+
+        client: Final = self._build_client(monkeypatch)
+        monkeypatch.setattr(mcp_management_endpoints, "_mcp_registry_cache", None)
+
+        all_resp: Final = client.get("/v1/mcp/discover")
+        remote_resp: Final = client.get("/v1/mcp/discover", params={"deployment_mode": "remote"})
+        self_hosted_resp: Final = client.get("/v1/mcp/discover", params={"deployment_mode": "self_hosted"})
+
+        assert all_resp.status_code == 200, all_resp.text
+        assert remote_resp.status_code == 200, remote_resp.text
+        assert self_hosted_resp.status_code == 200, self_hosted_resp.text
+
+        all_names: Final = {s["name"] for s in all_resp.json()["servers"]}
+        remote_names: Final = {s["name"] for s in remote_resp.json()["servers"]}
+        self_hosted_names: Final = {s["name"] for s in self_hosted_resp.json()["servers"]}
+
+        assert remote_names, "expected non-empty remote catalog from shipped registry"
+        assert self_hosted_names, "expected non-empty self_hosted catalog from shipped registry"
+        assert remote_names.isdisjoint(self_hosted_names)
+        assert remote_names | self_hosted_names == all_names
+
+    def test_fallback_classifies_loopback_http_as_self_hosted(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from litellm.proxy.management_endpoints import mcp_management_endpoints
+
+        client: Final = self._build_client(monkeypatch)
+        monkeypatch.setattr(
+            mcp_management_endpoints,
+            "_mcp_registry_cache",
             {
-                "name": "github",
-                "title": "GitHub",
-                "description": "Repository management",
-                "category": "Developer Tools",
-                "transport": "http",
-                "url": "https://mcp.github.com/sse",
+                "servers": [
+                    {
+                        "name": "local_http",
+                        "title": "Local HTTP",
+                        "description": "Self-hosted HTTP server",
+                        "category": "Communication",
+                        "transport": "http",
+                        "url": "http://localhost:3000/mcp",
+                    },
+                    {
+                        "name": "hosted_http",
+                        "title": "Hosted HTTP",
+                        "description": "Vendor-hosted HTTP server",
+                        "category": "Communication",
+                        "transport": "http",
+                        "url": "https://mcp.example.com/mcp",
+                    },
+                ]
             },
-            {
-                "name": "slack",
-                "title": "Slack",
-                "description": "Channel management and messaging",
-                "category": "Communication",
-                "transport": "stdio",
-                "command": "npx",
-            },
-            {
-                "name": "postgresql",
-                "title": "PostgreSQL",
-                "description": "Query and manage databases",
-                "category": "Databases",
-                "transport": "stdio",
-                "command": "npx",
-            },
-        ]
+        )
 
-    def test_query_filter_by_name(self, sample_servers):
-        query = "github"
-        q = query.lower()
-        result = [
-            s
-            for s in sample_servers
-            if q in s.get("name", "").lower()
-            or q in s.get("title", "").lower()
-            or q in s.get("description", "").lower()
-        ]
-        assert len(result) == 1
-        assert result[0]["name"] == "github"
+        remote_resp: Final = client.get("/v1/mcp/discover", params={"deployment_mode": "remote"})
+        self_hosted_resp: Final = client.get("/v1/mcp/discover", params={"deployment_mode": "self_hosted"})
 
-    def test_query_filter_by_description(self, sample_servers):
-        query = "messaging"
-        q = query.lower()
-        result = [
-            s
-            for s in sample_servers
-            if q in s.get("name", "").lower()
-            or q in s.get("title", "").lower()
-            or q in s.get("description", "").lower()
-        ]
-        assert len(result) == 1
-        assert result[0]["name"] == "slack"
+        assert [s["name"] for s in remote_resp.json()["servers"]] == ["hosted_http"]
+        assert [s["name"] for s in self_hosted_resp.json()["servers"]] == ["local_http"]
 
-    def test_category_filter(self, sample_servers):
-        category = "Databases"
-        result = [s for s in sample_servers if s.get("category") == category]
-        assert len(result) == 1
-        assert result[0]["name"] == "postgresql"
+    def test_route_checks_allow_get_discover_for_llm_api_routes_and_non_admins(self) -> None:
+        from fastapi import HTTPException
+        from starlette.requests import Request
 
-    def test_no_filter_returns_all(self, sample_servers):
-        assert len(sample_servers) == 3
+        from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+        from litellm.proxy.auth.route_checks import RouteChecks
 
-    def test_query_filter_no_match(self, sample_servers):
-        query = "nonexistent"
-        q = query.lower()
-        result = [
-            s
-            for s in sample_servers
-            if q in s.get("name", "").lower()
-            or q in s.get("title", "").lower()
-            or q in s.get("description", "").lower()
-        ]
-        assert len(result) == 0
+        get_request: Final = Request({"type": "http", "method": "GET", "path": "/v1/mcp/discover", "headers": []})
+        post_request: Final = Request({"type": "http", "method": "POST", "path": "/v1/mcp/discover", "headers": []})
+        key: Final = UserAPIKeyAuth(user_id="user-1", allowed_routes=["llm_api_routes"])
 
-    def test_categories_extraction(self, sample_servers):
-        categories = sorted(set(s.get("category", "Other") for s in sample_servers))
-        assert categories == ["Communication", "Databases", "Developer Tools"]
+        assert RouteChecks.assert_key_allowed_routes_grant(
+            route="/v1/mcp/discover", valid_token=key, request=get_request
+        )
+        with pytest.raises(HTTPException) as exc_info:
+            RouteChecks.assert_key_allowed_routes_grant(
+                route="/v1/mcp/discover", valid_token=key, request=post_request
+            )
+        assert exc_info.value.status_code == 403
+
+        for role in (
+            LitellmUserRoles.INTERNAL_USER,
+            LitellmUserRoles.INTERNAL_USER_VIEW_ONLY,
+            LitellmUserRoles.CUSTOMER,
+        ):
+            RouteChecks.non_proxy_admin_allowed_routes_check(
+                user_obj=None,
+                _user_role=role.value,
+                route="/v1/mcp/discover",
+                request=get_request,
+                valid_token=key,
+                request_data={},
+            )

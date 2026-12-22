@@ -5247,7 +5247,8 @@ export interface paths {
          *
          *     Question types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with
          *     `probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the
-         *     `instructions` describe, with `confidence`). Requests that break these rules are rejected with a 400 before
+         *     `instructions` describe with its `confidence`, or null when the model finds no such object, plus a `found`
+         *     score when the provider sends one). Requests that break these rules are rejected with a 400 before
          *     any provider is called. `model` is any decision model in the proxy
          *     model list. System One decision models accept this format too, LiteLLM translates the request and the
          *     answers. Streaming is not supported.
@@ -11907,6 +11908,26 @@ export interface paths {
          * @description Allows adding new models to the model list in the config.yaml
          */
         post: operations["add_new_model_model_new_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/model/provider_plugins": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Provider Plugins
+         * @description List enabled provider plugins and their Add Model fields.
+         */
+        get: operations["get_provider_plugins_model_provider_plugins_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -18639,9 +18660,11 @@ export interface paths {
          * @description Judge a `state` against one or more named `questions` and get one calibrated answer per question name.
          *
          *     Question types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with
-         *     `confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,
-         *     `legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).
-         *     TypeSafe and Bivia models also take images in `assets`, each one referenced by its key in `state`. A
+         *     `confidence` and `probabilities`, or with `multiple` set the `choices` at 0.5 or above and each one's
+         *     probability), `score` (an index into the `criteria` levels, with `confidence`, `legend` and `probabilities`)
+         *     and `box` (the image region the `instructions` describe with its `confidence`, or null when the model finds
+         *     no such object, plus a `found` score when the provider sends one).
+         *     TypeSafe, Eevo and Bivia models also take images in `assets`, each one referenced by its key in `state`. A
          *     `multipart/form-data` body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part,
          *     and each asset names the file part holding its image in `part`. Requests that break
          *     these rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format
@@ -22493,7 +22516,8 @@ export interface paths {
          *
          *     Question types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with
          *     `probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the
-         *     `instructions` describe, with `confidence`). Requests that break these rules are rejected with a 400 before
+         *     `instructions` describe with its `confidence`, or null when the model finds no such object, plus a `found`
+         *     score when the provider sends one). Requests that break these rules are rejected with a 400 before
          *     any provider is called. `model` is any decision model in the proxy
          *     model list. System One decision models accept this format too, LiteLLM translates the request and the
          *     answers. Streaming is not supported.
@@ -25075,9 +25099,11 @@ export interface paths {
          * @description Judge a `state` against one or more named `questions` and get one calibrated answer per question name.
          *
          *     Question types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with
-         *     `confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,
-         *     `legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).
-         *     TypeSafe and Bivia models also take images in `assets`, each one referenced by its key in `state`. A
+         *     `confidence` and `probabilities`, or with `multiple` set the `choices` at 0.5 or above and each one's
+         *     probability), `score` (an index into the `criteria` levels, with `confidence`, `legend` and `probabilities`)
+         *     and `box` (the image region the `instructions` describe with its `confidence`, or null when the model finds
+         *     no such object, plus a `found` score when the provider sends one).
+         *     TypeSafe, Eevo and Bivia models also take images in `assets`, each one referenced by its key in `state`. A
          *     `multipart/form-data` body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part,
          *     and each asset names the file part holding its image in `part`. Requests that break
          *     these rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format
@@ -31490,9 +31516,15 @@ export interface components {
         };
         /** BoxAnswer */
         BoxAnswer: {
-            box: components["schemas"]["DecisionsBox"];
+            /** @description Null when the model finds no such object in the image */
+            box: components["schemas"]["DecisionsBox"] | null;
             /** Confidence */
-            confidence: number | null;
+            confidence?: number | null;
+            /**
+             * Found
+             * @description How likely the object is in the image at all
+             */
+            found?: number | null;
             /**
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
@@ -32776,7 +32808,7 @@ export interface components {
              * Provider
              * @enum {string}
              */
-            provider: "openai" | "bedrock" | "azure" | "vertex_ai" | "anthropic";
+            provider: "openai" | "bedrock" | "anthropic";
             /** Provider Spend */
             provider_spend: number;
             /** Start Date */
@@ -34498,6 +34530,12 @@ export interface components {
              */
             mcp_prefer_client_id_metadata_document?: boolean | null;
             /**
+             * Mcp Remove Single Server Prefix
+             * @description When true, single-server MCP gateway endpoints (/mcp/{server} and /{server}/mcp) omit the LiteLLM server prefix from listed tool, prompt, resource, and resource-template names. Aggregate /mcp, x-mcp-servers header-scoped requests, multi-server selections, access-group endpoints, and /mcp/proxy keep prefixes. Off by default.
+             * @default false
+             */
+            mcp_remove_single_server_prefix: boolean;
+            /**
              * Mcp Require Explicit Server Scope
              * @description Require aggregate MCP requests to include x-mcp-servers unless a toolset or gateway OAuth session already scopes the server. Off by default.
              * @default false
@@ -36126,7 +36164,7 @@ export interface components {
         DecisionsResponse: {
             /** Answers */
             answers: {
-                [key: string]: components["schemas"]["NoulAnswer"] | components["schemas"]["ChoiceAnswer"] | components["schemas"]["ScoreAnswer"] | components["schemas"]["BoxAnswer"];
+                [key: string]: components["schemas"]["NoulAnswer"] | components["schemas"]["SingleOrMultiChoiceAnswer"] | components["schemas"]["ScoreAnswer"] | components["schemas"]["BoxAnswer"];
             };
             /** Model */
             model?: string | null;
@@ -36175,10 +36213,20 @@ export interface components {
              */
             models?: string[] | null;
             /**
+             * Rpm Limit
+             * @description Default requests per minute limit for new users
+             */
+            rpm_limit?: number | null;
+            /**
              * Teams
              * @description Default teams for new users created
              */
             teams?: string[] | components["schemas"]["NewUserRequestTeam"][] | null;
+            /**
+             * Tpm Limit
+             * @description Default tokens per minute limit for new users
+             */
+            tpm_limit?: number | null;
             /**
              * User Role
              * @description Default role assigned to new users created
@@ -38898,16 +38946,16 @@ export interface components {
              */
             group_search_base: string;
             /**
-             * Interval Minutes
-             * @default 30
-             */
-            interval_minutes: number;
-            /**
              * Litellm Match Field
              * @default user_email
              * @enum {string}
              */
             litellm_match_field: "user_email" | "user_id" | "sso_user_id";
+            /**
+             * Max Run Seconds
+             * @default 600
+             */
+            max_run_seconds: number;
             /**
              * Member Attribute
              * @default member
@@ -38918,6 +38966,11 @@ export interface components {
              * @default uid
              */
             member_lookup_attribute: string;
+            /**
+             * Schedule
+             * @default *\/30 * * * *
+             */
+            schedule: string;
             /**
              * Server Url
              * @default
@@ -44304,6 +44357,33 @@ export interface components {
             /** Connect Url */
             connect_url: string;
         };
+        /** MultiChoiceAnswer */
+        MultiChoiceAnswer: {
+            /**
+             * Choices
+             * @description The choices at 0.5 or above, in the question's order
+             */
+            choices: string[];
+            /**
+             * Multiple
+             * @constant
+             */
+            multiple: true;
+            /**
+             * Probabilities
+             * @description Each choice's own probability, which need not add up to 1
+             */
+            probabilities: {
+                [key: string]: number;
+            };
+            /**
+             * Type
+             * @constant
+             */
+            type: "choice";
+        } & {
+            [key: string]: unknown;
+        };
         /**
          * MutualTLSSecurityScheme
          * @description Defines a security scheme using mTLS authentication.
@@ -45434,9 +45514,15 @@ export interface components {
         };
         /** OpenAIBoxAnswer */
         OpenAIBoxAnswer: {
-            box: components["schemas"]["DecisionsBox"];
+            /** @description Null when the model finds no such object in the image */
+            box: components["schemas"]["DecisionsBox"] | null;
             /** Confidence */
             confidence: number | null;
+            /**
+             * Found
+             * @description How likely the object is in the image at all
+             */
+            found?: number | null;
             /** Name */
             name: string | null;
             /**
@@ -46971,6 +47057,23 @@ export interface components {
             updated_at: string | null;
             /** Version */
             version: string | null;
+        };
+        /** PluginProviderInfo */
+        PluginProviderInfo: {
+            /** Credential Fields */
+            credential_fields: components["schemas"]["ProviderCredentialField"][];
+            /** Default Model Placeholder */
+            default_model_placeholder?: string | null;
+            /** Litellm Provider */
+            litellm_provider: string;
+            /** Logo */
+            logo: string | null;
+            /** Models */
+            models: string[];
+            /** Provider */
+            provider: string;
+            /** Provider Display Name */
+            provider_display_name: string;
         };
         /**
          * PluginResponse
@@ -50498,6 +50601,7 @@ export interface components {
             safety_identifier?: string | null;
             /** Service Tier */
             service_tier?: string | null;
+            storage_routing?: components["schemas"]["ResponsesAPIStorageRouting"] | null;
             /** Store */
             store?: boolean | null;
             /** Stream */
@@ -50677,6 +50781,11 @@ export interface components {
             user?: string | null;
         } & {
             [key: string]: unknown;
+        };
+        /** ResponsesAPIStorageRouting */
+        ResponsesAPIStorageRouting: {
+            /** Routing Key */
+            routing_key?: string | null;
         };
         /** ResponsesAPIStreamOptions */
         ResponsesAPIStreamOptions: {
@@ -52100,6 +52209,7 @@ export interface components {
             /** Type */
             type: "shell" | string;
         };
+        SingleOrMultiChoiceAnswer: components["schemas"]["ChoiceAnswer"] | components["schemas"]["MultiChoiceAnswer"];
         /**
          * Skill
          * @description Represents a skill from the Anthropic Skills API
@@ -52891,18 +53001,6 @@ export interface components {
              */
             anthropic_workspace_ids: string[];
             /**
-             * Azure Cost Management Scopes
-             * @description Azure Cost Management scopes summed as the Azure bill, such as /subscriptions/<id> or /subscriptions/<id>/resourceGroups/<name>. Required for the azure provider
-             * @default []
-             */
-            azure_cost_management_scopes: string[];
-            /**
-             * Azure Cost Service Names
-             * @description Limit the Azure bill to these Cost Management ServiceName values; empty counts every charge in the scopes, which fits a subscription or resource group that holds only model deployments
-             * @default []
-             */
-            azure_cost_service_names: string[];
-            /**
              * Bedrock Cost Explorer Services
              * @description Limit the Bedrock bill to these AWS Cost Explorer SERVICE names; empty sums every Bedrock service: Amazon Bedrock, Amazon Bedrock Service, and each '<model> (Amazon Bedrock Edition)' service that a third-party model is billed under
              * @default []
@@ -52914,25 +53012,6 @@ export interface components {
              * @default []
              */
             bedrock_linked_account_ids: string[];
-            /**
-             * Gcp Billing Export Table
-             * @description The Cloud Billing standard usage cost export table in BigQuery, as <project>.<dataset>.<table>. Required for the vertex_ai provider
-             */
-            gcp_billing_export_table?: string | null;
-            /**
-             * Gcp Billing Project Ids
-             * @description Scope the Google Cloud bill to these project ids; empty compares against every project in the export. Captured spend is never scoped, so list every project LiteLLM's Vertex AI traffic uses
-             * @default []
-             */
-            gcp_billing_project_ids: string[];
-            /**
-             * Gcp Billing Service Names
-             * @description service.description values in the export summed as the Vertex AI bill. Partner models are billed under their own service name, so list each one LiteLLM calls
-             * @default [
-             *       "Vertex AI"
-             *     ]
-             */
-            gcp_billing_service_names: string[];
             /**
              * Lookback Days
              * @default 7
@@ -52950,7 +53029,7 @@ export interface components {
              *       "openai"
              *     ]
              */
-            providers: ("openai" | "bedrock" | "azure" | "vertex_ai" | "anthropic")[];
+            providers: ("openai" | "bedrock" | "anthropic")[];
             /**
              * Settle Days
              * @description Most recent UTC days left out of the window, today included, so a bill that lags is not read early
@@ -54788,6 +54867,7 @@ export interface components {
             }[] | null;
             /** Drop Params */
             drop_params?: boolean | null;
+            extra_body?: components["schemas"]["JsonValue"];
             instructions?: components["schemas"]["JsonValue"];
             /** Messages */
             messages?: {
@@ -67183,8 +67263,25 @@ export interface operations {
                         content_type: string;
                     })[];
                     /**
+                     * Documents
+                     * @description PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, an http(s) URL, or {content_type, base64}
+                     * @default []
+                     */
+                    documents?: (string | {
+                        /**
+                         * Base64
+                         * @description Base64-encoded PDF bytes
+                         */
+                        base64: string;
+                        /**
+                         * Content Type
+                         * @description A PDF media type (application/pdf)
+                         */
+                        content_type: string;
+                    })[];
+                    /**
                      * Input
-                     * @description The text being judged, or user, developer, and system messages. Developer and system messages are input text. User messages can mix input text, images, and JSON.
+                     * @description The text being judged, or user, developer, and system messages. Developer and system messages are input text. User messages can mix input text, images, files, and JSON.
                      */
                     input: string | {
                         /** Content */
@@ -67228,6 +67325,24 @@ export interface operations {
                              * @constant
                              */
                             type: "input_image";
+                        } | {
+                            /**
+                             * File Data
+                             * @description A base64-encoded application/pdf data URL
+                             */
+                            file_data?: string | null;
+                            /**
+                             * File Url
+                             * @description An http(s) URL pointing to a PDF document
+                             */
+                            file_url?: string | null;
+                            /** Filename */
+                            filename?: string | null;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "input_file";
                         } | {
                             /** Data */
                             data: {
@@ -67347,7 +67462,7 @@ export interface operations {
                     } | {
                         /**
                          * Instructions
-                         * @description What to find in the input's image
+                         * @description What to find, and in which image when there are several. On Eevo and TypeSafe, input_image parts are named litellm_image_1, litellm_image_2 and so on, in the order they appear, and a question can use those names. From 10 images the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position
                          */
                         instructions: string;
                         /**
@@ -70491,7 +70606,7 @@ export interface operations {
         parameters: {
             query?: {
                 /** @description Number of keys to get. Will return Top 'n' keys. */
-                limit?: number;
+                limit?: number | null;
             };
             header?: never;
             path?: never;
@@ -77495,6 +77610,26 @@ export interface operations {
             };
         };
     };
+    get_provider_plugins_model_provider_plugins_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PluginProviderInfo"][];
+                };
+            };
+        };
+    };
     model_settings_model_settings_get: {
         parameters: {
             query?: never;
@@ -78934,6 +79069,7 @@ export interface operations {
                     safety_identifier?: string | null;
                     /** Service Tier */
                     service_tier?: string | null;
+                    storage_routing?: components["schemas"]["ResponsesAPIStorageRouting"] | null;
                     /** Store */
                     store?: boolean | null;
                     /** Stream */
@@ -82905,6 +83041,7 @@ export interface operations {
                     safety_identifier?: string | null;
                     /** Service Tier */
                     service_tier?: string | null;
+                    storage_routing?: components["schemas"]["ResponsesAPIStorageRouting"] | null;
                     /** Store */
                     store?: boolean | null;
                     /** Stream */
@@ -85466,8 +85603,8 @@ export interface operations {
                 start_date: string;
                 /** @description Last UTC day of the range, YYYY-MM-DD, inclusive */
                 end_date: string;
-                /** @description Provider whose bill to compare against. openai needs OPENAI_ADMIN_KEY and anthropic needs ANTHROPIC_ADMIN_KEY set on the proxy, anthropic scoped by spend_capture_rate_check.anthropic_workspace_ids; bedrock reads AWS Cost Explorer with the proxy's AWS credentials and azure reads Azure Cost Management with the proxy's Azure identity and vertex_ai reads the Cloud Billing BigQuery export with the proxy's Google credentials, all three scoped by general_settings.spend_capture_rate_check */
-                provider?: "openai" | "bedrock" | "azure" | "vertex_ai" | "anthropic";
+                /** @description Provider whose bill to compare against. openai needs OPENAI_ADMIN_KEY and anthropic needs ANTHROPIC_ADMIN_KEY set on the proxy, anthropic scoped by spend_capture_rate_check.anthropic_workspace_ids; bedrock reads AWS Cost Explorer with the proxy's AWS credentials, scoped by general_settings.spend_capture_rate_check */
+                provider?: "openai" | "bedrock" | "anthropic";
                 /** @description Ratio under which the report flags below_threshold */
                 threshold?: number;
                 /** @description Ratio over which the report flags above_threshold */
@@ -86352,7 +86489,7 @@ export interface operations {
                 "application/json": {
                     /**
                      * Assets
-                     * @description TypeSafe and Bivia only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
+                     * @description TypeSafe, Eevo and Bivia only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
                      */
                     assets?: {
                         [key: string]: {
@@ -86385,6 +86522,23 @@ export interface operations {
                         /**
                          * Content Type
                          * @description An audio/* media type, such as audio/wav
+                         */
+                        content_type: string;
+                    })[];
+                    /**
+                     * Documents
+                     * @description PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, an http(s) URL, or {content_type, base64}
+                     * @default []
+                     */
+                    documents?: (string | {
+                        /**
+                         * Base64
+                         * @description Base64-encoded PDF bytes
+                         */
+                        base64: string;
+                        /**
+                         * Content Type
+                         * @description A PDF media type (application/pdf)
                          */
                         content_type: string;
                     })[];
@@ -86487,7 +86641,7 @@ export interface operations {
                         }) | ({
                             /**
                              * Instructions
-                             * @description What to find, and in which image, such as 'the coffee mug in `photo`'
+                             * @description What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position
                              */
                             instructions: string | {
                                 [key: string]: unknown;
@@ -86533,7 +86687,7 @@ export interface operations {
                     request: {
                         /**
                          * Assets
-                         * @description TypeSafe and Bivia only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
+                         * @description TypeSafe, Eevo and Bivia only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
                          */
                         assets?: {
                             [key: string]: {
@@ -86579,6 +86733,23 @@ export interface operations {
                             /**
                              * Content Type
                              * @description An audio/* media type, such as audio/wav
+                             */
+                            content_type: string;
+                        })[];
+                        /**
+                         * Documents
+                         * @description PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, an http(s) URL, or {content_type, base64}
+                         * @default []
+                         */
+                        documents?: (string | {
+                            /**
+                             * Base64
+                             * @description Base64-encoded PDF bytes
+                             */
+                            base64: string;
+                            /**
+                             * Content Type
+                             * @description A PDF media type (application/pdf)
                              */
                             content_type: string;
                         })[];
@@ -86681,7 +86852,7 @@ export interface operations {
                             }) | ({
                                 /**
                                  * Instructions
-                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'
+                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position
                                  */
                                 instructions: string | {
                                     [key: string]: unknown;
@@ -91925,8 +92096,25 @@ export interface operations {
                         content_type: string;
                     })[];
                     /**
+                     * Documents
+                     * @description PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, an http(s) URL, or {content_type, base64}
+                     * @default []
+                     */
+                    documents?: (string | {
+                        /**
+                         * Base64
+                         * @description Base64-encoded PDF bytes
+                         */
+                        base64: string;
+                        /**
+                         * Content Type
+                         * @description A PDF media type (application/pdf)
+                         */
+                        content_type: string;
+                    })[];
+                    /**
                      * Input
-                     * @description The text being judged, or user, developer, and system messages. Developer and system messages are input text. User messages can mix input text, images, and JSON.
+                     * @description The text being judged, or user, developer, and system messages. Developer and system messages are input text. User messages can mix input text, images, files, and JSON.
                      */
                     input: string | {
                         /** Content */
@@ -91970,6 +92158,24 @@ export interface operations {
                              * @constant
                              */
                             type: "input_image";
+                        } | {
+                            /**
+                             * File Data
+                             * @description A base64-encoded application/pdf data URL
+                             */
+                            file_data?: string | null;
+                            /**
+                             * File Url
+                             * @description An http(s) URL pointing to a PDF document
+                             */
+                            file_url?: string | null;
+                            /** Filename */
+                            filename?: string | null;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "input_file";
                         } | {
                             /** Data */
                             data: {
@@ -92089,7 +92295,7 @@ export interface operations {
                     } | {
                         /**
                          * Instructions
-                         * @description What to find in the input's image
+                         * @description What to find, and in which image when there are several. On Eevo and TypeSafe, input_image parts are named litellm_image_1, litellm_image_2 and so on, in the order they appear, and a question can use those names. From 10 images the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position
                          */
                         instructions: string;
                         /**
@@ -93517,6 +93723,8 @@ export interface operations {
                 query?: string | null;
                 /** @description Filter by category */
                 category?: string | null;
+                /** @description Filter by deployment mode ('remote' or 'self_hosted') */
+                deployment_mode?: ("remote" | "self_hosted") | null;
             };
             header?: never;
             path?: never;
@@ -95426,6 +95634,7 @@ export interface operations {
                     safety_identifier?: string | null;
                     /** Service Tier */
                     service_tier?: string | null;
+                    storage_routing?: components["schemas"]["ResponsesAPIStorageRouting"] | null;
                     /** Store */
                     store?: boolean | null;
                     /** Stream */
@@ -95969,7 +96178,7 @@ export interface operations {
                 "application/json": {
                     /**
                      * Assets
-                     * @description TypeSafe and Bivia only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
+                     * @description TypeSafe, Eevo and Bivia only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
                      */
                     assets?: {
                         [key: string]: {
@@ -96002,6 +96211,23 @@ export interface operations {
                         /**
                          * Content Type
                          * @description An audio/* media type, such as audio/wav
+                         */
+                        content_type: string;
+                    })[];
+                    /**
+                     * Documents
+                     * @description PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, an http(s) URL, or {content_type, base64}
+                     * @default []
+                     */
+                    documents?: (string | {
+                        /**
+                         * Base64
+                         * @description Base64-encoded PDF bytes
+                         */
+                        base64: string;
+                        /**
+                         * Content Type
+                         * @description A PDF media type (application/pdf)
                          */
                         content_type: string;
                     })[];
@@ -96104,7 +96330,7 @@ export interface operations {
                         }) | ({
                             /**
                              * Instructions
-                             * @description What to find, and in which image, such as 'the coffee mug in `photo`'
+                             * @description What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position
                              */
                             instructions: string | {
                                 [key: string]: unknown;
@@ -96150,7 +96376,7 @@ export interface operations {
                     request: {
                         /**
                          * Assets
-                         * @description TypeSafe and Bivia only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
+                         * @description TypeSafe, Eevo and Bivia only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
                          */
                         assets?: {
                             [key: string]: {
@@ -96196,6 +96422,23 @@ export interface operations {
                             /**
                              * Content Type
                              * @description An audio/* media type, such as audio/wav
+                             */
+                            content_type: string;
+                        })[];
+                        /**
+                         * Documents
+                         * @description PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, an http(s) URL, or {content_type, base64}
+                         * @default []
+                         */
+                        documents?: (string | {
+                            /**
+                             * Base64
+                             * @description Base64-encoded PDF bytes
+                             */
+                            base64: string;
+                            /**
+                             * Content Type
+                             * @description A PDF media type (application/pdf)
                              */
                             content_type: string;
                         })[];
@@ -96298,7 +96541,7 @@ export interface operations {
                             }) | ({
                                 /**
                                  * Instructions
-                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'
+                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position
                                  */
                                 instructions: string | {
                                     [key: string]: unknown;
