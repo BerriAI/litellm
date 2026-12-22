@@ -1480,6 +1480,20 @@ def test_usage_limit_routes_reject_values_outside_bounds(
     repository.cache_leakage_keys.assert_not_awaited()
 
 
+def test_model_top_keys_by_deployment_keeps_traffic_from_every_model_group(
+    daily_activity_client: tuple[TestClient, _FakeRepository],
+) -> None:
+    client, repository = daily_activity_client
+    response: Final = client.get(
+        "/user/daily/activity/aggregated/model_top_keys",
+        params={**_entity_params("user_id", "user-a"), "model_group": "openai/gpt-test", "by_model_group": "false"},
+    )
+    assert response.status_code == 200, response.text
+    scope: Final = repository.model_top_keys.call_args.args[0]
+    assert scope.model_group is None
+    assert repository.model_top_keys.call_args.kwargs["model_group"] == "openai/gpt-test"
+
+
 @pytest.mark.parametrize(("prefix", "query_name", "entity_id"), _ENTITY_CASES)
 def test_model_top_routes_rank_keys_and_include_metadata(
     daily_activity_client: tuple[TestClient, _FakeRepository], prefix: str, query_name: str, entity_id: str

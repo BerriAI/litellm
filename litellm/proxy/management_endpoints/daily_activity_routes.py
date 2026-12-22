@@ -490,7 +490,7 @@ def _register_model_top_keys_route(router: APIRouter, resolver: EntityScopeResol
                 user_aggregated=False,
             )
             rows: tuple[KeySpendRow, ...] = await repository.model_top_keys(
-                resolved.scope,
+                replace(resolved.scope, model_group=None),
                 model_group=model_group,
                 by_model_group=by_model_group,
                 limit=limit,
