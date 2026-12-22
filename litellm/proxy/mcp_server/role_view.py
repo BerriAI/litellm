@@ -84,8 +84,6 @@ _SHOWN_INFO: Final = frozenset(
 
 
 _HOST: Final = re.compile(r"[\w.-]+|[0-9a-f:.]+")
-# A host written without a scheme: a domain ending in letters, or an IPv4 address.
-_BARE_HOST: Final = re.compile(r"(?:[\w-]+\.)+[^\W\d_]{2,}\.?|(?:[0-9]{1,3}\.){3}[0-9]{1,3}|localhost")
 
 _SERVER_ERROR: Final = "Something went wrong with this server. A proxy admin can see the details."
 _TIMED_OUT: Final = "The server did not answer in time."
@@ -156,21 +154,10 @@ def _config_value(server: LiteLLM_MCPServerTable, name: str) -> object:
 
 
 def _is_address(name: str, server: LiteLLM_MCPServerTable | MCPServer) -> bool:
-    """Whether a name is the server's address, or reads as any address, with or without a scheme."""
+    """Whether a name is a URL, or the server's own address without its scheme."""
     text: Final = name.strip().rstrip("/")
-    stored: Final = tuple(address.rstrip("/") for address in (server.url, server.spec_path) if address)
-    if "://" in text or any(text in (address, address.partition("://")[2]) for address in stored):
-        return True
-    if not text or any(character.isspace() for character in text):
-        return False
-    try:
-        parts: Final = urlsplit(f"//{text}")
-        port: Final = parts.port
-    except ValueError:
-        return False
-    if port is not None or "@" in parts.netloc or "[" in parts.netloc:
-        return True
-    return bool(_BARE_HOST.fullmatch(parts.hostname or ""))
+    stored: Final = (address.rstrip("/").partition("://")[2] for address in (server.url, server.spec_path) if address)
+    return "://" in text or (bool(text) and text in stored)
 
 
 def name_for_role(name: str | None, server: LiteLLM_MCPServerTable | MCPServer) -> str | None:

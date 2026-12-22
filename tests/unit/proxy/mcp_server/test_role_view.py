@@ -272,12 +272,6 @@ _URL: Final = "https://mcp.example.com/mcp/zq-path-secret"
         _URL,
         "mcp.example.com/mcp/zq-path-secret",
         "https://elsewhere.example.org",
-        "mcp.example.com",
-        "gateway:8080/mcp",
-        "localhost:9000",
-        "10.0.0.5",
-        "[::1]:80",
-        "user@internal",
     ],
 )
 @pytest.mark.parametrize("held", [READ, READ_CONFIG])
@@ -288,7 +282,7 @@ def test_an_address_saved_as_a_name_is_never_shown(address: str, held: frozenset
     assert server_shown(server, held).mcp_info == {"server_name": "weather"}
 
 
-@pytest.mark.parametrize("name", ["weather", "Weather tools", "weather.v2", "v1.2", "CI/CD", "docs_search"])
+@pytest.mark.parametrize("name", ["weather", "Weather tools", "weather.v2", "monday.com", "CI/CD", "docs_search"])
 def test_a_name_that_is_not_an_address_is_kept(name: str) -> None:
     assert info_for_role(_server(url=_URL, mcp_info={"server_name": name})) == {"server_name": name}
 
