@@ -2722,7 +2722,8 @@ async def test_find_member_if_email_prefers_the_exact_letter_case() -> None:
 
 
 @pytest.mark.asyncio
-async def test_find_member_if_email_ignores_an_outsider_with_the_exact_letter_case() -> None:
+async def test_find_member_if_email_never_falls_back_to_somebody_else_in_another_letter_case() -> None:
+    """Otherwise repeating a delete by email would remove a second person"""
     from litellm.proxy.management_endpoints.organization_endpoints import find_member_if_email
 
     tables: Final = _OrgMemberTables(
@@ -2733,4 +2734,6 @@ async def test_find_member_if_email_ignores_an_outsider_with_the_exact_letter_ca
     )
     await tables.join("member")
 
-    assert (await find_member_if_email("twin@example.com", "org-1", tables)).user_id == "member"
+    with pytest.raises(HTTPException) as exc_info:
+        await find_member_if_email("twin@example.com", "org-1", tables)
+    assert exc_info.value.status_code == 400
