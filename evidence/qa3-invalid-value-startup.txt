@@ -1,0 +1,12 @@
+boot.py started both proxies with litellm_settings.no_log_mode: Redact (capital R), 2 workers each.
+
+== Before 54648499a11 (x-base)
+x-base: ready on 29344 pid 79935
+
+== After 4faab94c88a (x-head)
+x-head: proxy exited rc=0
+  Input should be 'skip' or 'redact' [type=literal_error, input_value='Redact', input_type=str]
+ERROR:    Application startup failed. Exiting.
+ERROR:    Child process [83376] failed to start, stopping the parent process.
+pydantic_core._pydantic_core.ValidationError: 1 validation error for literal['skip','redact']
+(boot.py polls /health/readiness: "ready on" means it answered 200, "proxy exited" means the proxy process ended before it ever answered.)
