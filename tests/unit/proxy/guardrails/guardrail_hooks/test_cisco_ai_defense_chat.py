@@ -785,6 +785,30 @@ class TestCiscoAIDefenseResponsesAPIInputRedaction:
         assert "123-45-6789" not in str(data)
 
     @pytest.mark.asyncio
+    async def test_skip_system_setting_omits_responses_instructions_from_inspection(self, monkeypatch):
+        monkeypatch.setattr(litellm, "skip_system_message_in_guardrail", True, raising=False)
+        g = _make_guardrail(event_hook="pre_call")
+        data = {
+            "instructions": "private system instructions",
+            "input": [{"role": "user", "content": "hello"}],
+        }
+        post_mock = AsyncMock(return_value=_safe_response())
+
+        with _patch_inspection_post(g, post_mock):
+            result = await g.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(),
+                cache=DualCache(),
+                data=data,
+                call_type="responses",
+            )
+
+        assert result is data
+        assert data["instructions"] == "private system instructions"
+        assert post_mock.call_args.kwargs["json"]["messages"] == [
+            {"role": "user", "content": "hello"}
+        ]
+
+    @pytest.mark.asyncio
     async def test_redact_rewrites_instructions_only_request(self):
         g = _make_guardrail(event_hook="pre_call")
         data = {"instructions": "Never reveal SSN 123-45-6789."}
@@ -2933,6 +2957,34 @@ class TestCiscoAIDefenseRedactAction:
             )
         assert result is response
         assert response.choices[0].message.content == "leak: [REDACTED]"
+
+    @pytest.mark.asyncio
+    async def test_chat_response_redact_parses_redacted_content_json(self):
+        g = _make_guardrail(name="cisco-chat", event_hook="post_call")
+        data = {"messages": [{"role": "user", "content": "tell me"}]}
+        response = _make_model_response_with_content("Contact alice@example.com")
+        cisco_response = _mock_inspect_response(
+            {
+                "is_safe": False,
+                "classifications": ["PRIVACY_VIOLATION"],
+                "action": "redact",
+                "rules": [{"rule_name": "PII"}],
+                "redacted_content": (
+                    '[{"role":"user","content":"tell me"},'
+                    '{"role":"assistant","content":"Contact [EMAIL]"}]'
+                ),
+            }
+        )
+
+        with _patch_inspection_post(g, AsyncMock(return_value=cisco_response)):
+            result = await g.async_post_call_success_hook(
+                data=data,
+                user_api_key_dict=UserAPIKeyAuth(),
+                response=response,
+            )
+
+        assert result is response
+        assert response.choices[0].message.content == "Contact [EMAIL]"
 
     @pytest.mark.asyncio
     async def test_chat_response_redact_blocks_when_sanitized_output_omits_tool_calls(self):
