@@ -13,6 +13,8 @@ pub enum LlmProviders {
     Aiand,
     #[strum(serialize = "anthropic")]
     Anthropic,
+    #[strum(serialize = "anthropic_google_cloud")]
+    AnthropicGoogleCloud,
     #[strum(serialize = "aws_textract")]
     AwsTextract,
     #[strum(serialize = "azure_ai")]
