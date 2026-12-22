@@ -355,6 +355,12 @@ def test_row_accepts_unquoted_clickhouse_integers() -> None:
     assert (row["startTime"], row["request_duration_ms"]) == ("2023-11-14T22:13:20.123000+00:00", 2)
 
 
+@pytest.mark.parametrize("stored", ["--1", "\u00b2", "1.5", "-", ""])
+def test_row_with_a_time_that_is_not_an_integer_leaves_the_time_empty(stored: str) -> None:
+    row: Final = ui_row(_clickhouse_row(start_ms=stored))
+    assert (row["startTime"], row["request_duration_ms"]) == (None, None)
+
+
 @pytest.mark.usefixtures("reads_from_clickhouse", "postgres")
 def test_every_supported_filter_reaches_clickhouse_as_a_parameter(
     client: TestClient, clickhouse: FakeClickHouse
