@@ -5049,6 +5049,31 @@ async def test_ProxyConfig_get_credentials_carries_the_stored_display_name_and_m
     )
 
 
+@pytest.mark.asyncio
+async def test_ProxyConfig_get_credentials_reads_a_reference_again_on_every_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+
+    pc = ProxyConfig()
+    fake_prisma = _fake_prisma_with_encrypted_credential("vault-cred", "os.environ/PROXY_CONFIG_ROTATED_KEY")
+    _stub_add_deployment_collaborators(monkeypatch, pc, fake_prisma)
+
+    monkeypatch.setenv("PROXY_CONFIG_ROTATED_KEY", "secret-before-rotation")
+    await pc.get_credentials(prisma_client=fake_prisma)
+    before_rotation: Final = CredentialAccessor.get_credential_values("vault-cred")
+    monkeypatch.setenv("PROXY_CONFIG_ROTATED_KEY", "secret-after-rotation")
+    await pc.get_credentials(prisma_client=fake_prisma)
+
+    loaded: Final = CredentialAccessor.find_credential("vault-cred")
+    assert loaded is not None
+    assert (before_rotation, CredentialAccessor.get_credential_values("vault-cred"), dict(loaded.written_values)) == (
+        {"api_key": "secret-before-rotation"},
+        {"api_key": "secret-after-rotation"},
+        {"api_key": "os.environ/PROXY_CONFIG_ROTATED_KEY"},
+    )
+
+
 class _ComparisonCounter:
     def __init__(self) -> None:
         self.count = 0

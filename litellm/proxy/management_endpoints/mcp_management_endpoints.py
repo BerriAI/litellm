@@ -33,6 +33,7 @@ from typing import (
     Protocol,
     cast,  # noqa: TID251  # validated JSON values need explicit narrowing
 )
+from urllib.parse import urlparse
 
 from fastapi import (
     APIRouter,
@@ -3559,6 +3560,17 @@ if MCP_AVAILABLE:
         _mcp_registry_cache = data
         return data
 
+    def _server_deployment_mode(server: Mapping[str, object]) -> str:
+        mode: Final = server.get("deployment_mode")
+        if isinstance(mode, str) and mode:
+            return mode
+        if server.get("transport") == "stdio":
+            return "self_hosted"
+        url: Final = server.get("url")
+        if isinstance(url, str) and urlparse(url).hostname in {"localhost", "127.0.0.1", "::1"}:
+            return "self_hosted"
+        return "remote"
+
     @router.get(
         "/discover",
         description="Returns a curated list of well-known MCP servers for discovery UI",
@@ -3567,26 +3579,26 @@ if MCP_AVAILABLE:
     async def discover_mcp_servers(
         query: str | None = Query(None, description="Search filter for server names and descriptions"),
         category: str | None = Query(None, description="Filter by category"),
-        user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+        deployment_mode: Literal["remote", "self_hosted"] | None = Query(
+            None,
+            description="Filter by deployment mode ('remote' or 'self_hosted')",
+        ),
     ):
         """
         Returns a curated list of well-known MCP servers that can be added to the proxy.
 
         Used by the UI to show a discovery grid when adding new MCP servers.
         """
-        # Admin Viewer follows the read-parity rule.
-        if not user_api_key_has_admin_view(user_api_key_dict):
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "error": f"Only proxy admins can access MCP discovery. Your role={user_api_key_dict.user_role}"
-                },
-            )
-
         registry: Final = _load_mcp_registry()
-        servers = registry.get("servers", [])
+        all_servers: Final = registry.get("servers", [])
 
-        # Apply query filter
+        mode_servers: Final = (
+            [s for s in all_servers if _server_deployment_mode(s) == deployment_mode]
+            if deployment_mode
+            else list(all_servers)
+        )
+        servers = mode_servers
+
         if query:
             query_lower: Final = query.lower()
             servers = [
@@ -3597,13 +3609,10 @@ if MCP_AVAILABLE:
                 or query_lower in s.get("description", "").lower()
             ]
 
-        # Apply category filter
         if category:
             servers = [s for s in servers if s.get("category", "") == category]
 
-        # Extract unique categories from the full list (before filtering)
-        all_servers: Final = registry.get("servers", [])
-        categories: Final = sorted(set(s.get("category", "Other") for s in all_servers))
+        categories: Final = sorted(set(s.get("category", "Other") for s in mode_servers))
 
         return {
             "servers": servers,

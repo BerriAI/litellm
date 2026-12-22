@@ -3008,6 +3008,14 @@ def test_anthropic_image_block_with_empty_base64_data():
         ),
         (
             {
+                "type": "mcp_tool_result",
+                "tool_use_id": "mcp_1",
+                "content": {"type": "text", "text": "Streaming added."},
+            },
+            "Streaming added.",
+        ),
+        (
+            {
                 "type": "bash_code_execution_tool_result",
                 "tool_use_id": "srv_1",
                 "content": {
@@ -3091,6 +3099,31 @@ def test_token_counter_counts_server_tool_errors(tool: str) -> None:
         "content": {"type": f"{tool}_tool_result_error", "error_code": "unavailable"},
     }
     assert _count_content_list(len, [block], False, None) == len("unavailable")
+
+
+@pytest.mark.parametrize(
+    ("media", "expected"),
+    (
+        ({"type": "image", "source": {"type": "url", "url": "https://example.invalid/a.png"}}, None),
+        (
+            {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "Streaming added."}},
+            len("Streaming added."),
+        ),
+    ),
+    ids=("image", "document"),
+)
+def test_token_counter_counts_a_single_media_block_in_a_tool_result_like_a_one_item_list(
+    media: Mapping[str, object], expected: int | None
+) -> None:
+    from litellm.constants import DEFAULT_IMAGE_TOKEN_COUNT
+    from litellm.litellm_core_utils.token_counter import _count_content_list
+
+    def count(content: object) -> int:
+        return _count_content_list(
+            len, [{"type": "mcp_tool_result", "tool_use_id": "mcp_1", "content": content}], True, None
+        )
+
+    assert count(media) == count([media]) == (DEFAULT_IMAGE_TOKEN_COUNT if expected is None else expected)
 
 
 @pytest.mark.parametrize(

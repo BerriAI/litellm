@@ -1082,6 +1082,28 @@ def _assign_attributes(target: BaseModel, values: Iterable[tuple[str, object]]) 
         set_extra_attribute(target, key, value)
 
 
+_PARENT_OTEL_SPAN_KEY: Final = "litellm_parent_otel_span"
+_METADATA_BUCKETS: Final = ("metadata", "litellm_metadata")
+
+
+def _copy_keeping_parent_otel_span(
+    bucket: Mapping[str, object],
+) -> dict[str, object]:  # mutable-ok: the request's own metadata shape
+    """A span is not picklable, so the rest of the bucket is deep-copied and the span is carried over as is."""
+    copied: Final = copy.deepcopy({k: v for k, v in bucket.items() if k != _PARENT_OTEL_SPAN_KEY})
+    return {k: bucket[k] if k == _PARENT_OTEL_SPAN_KEY else copied[k] for k in bucket}
+
+
+def with_parent_otel_span_hidden(request: Mapping[str, object]) -> dict[str, object]:  # mutable-ok: a request's kwargs
+    """For a view of the request that must stay out of the caller's trace, like a shadow call or logged text."""
+    return {
+        k: {**v, _PARENT_OTEL_SPAN_KEY: "placeholder"}
+        if k in _METADATA_BUCKETS and isinstance(v, dict) and _PARENT_OTEL_SPAN_KEY in v
+        else v
+        for k, v in request.items()
+    }
+
+
 def safe_deep_copy(data):
     """
     Safe Deep Copy
@@ -1099,24 +1121,15 @@ def safe_deep_copy(data):
     if litellm.safe_memory_mode is True:
         return data
 
-    litellm_parent_otel_span: object | None = None
-    # Step 1: Remove the litellm_parent_otel_span
-    litellm_parent_otel_span = None
-    if isinstance(data, dict):
-        # remove litellm_parent_otel_span since this is not picklable
-        if "metadata" in data and "litellm_parent_otel_span" in data["metadata"]:
-            litellm_parent_otel_span = data["metadata"].pop("litellm_parent_otel_span")
-            data["metadata"]["litellm_parent_otel_span"] = "placeholder"
-        if "litellm_metadata" in data and "litellm_parent_otel_span" in data["litellm_metadata"]:
-            litellm_parent_otel_span = data["litellm_metadata"].pop("litellm_parent_otel_span")
-            data["litellm_metadata"]["litellm_parent_otel_span"] = "placeholder"
-
-    # Step 2: Per-key deepcopy with fallback
     if isinstance(data, dict):
         new_data = {}
         for k, v in data.items():
             try:
-                new_data[k] = copy.deepcopy(v)
+                new_data[k] = (
+                    _copy_keeping_parent_otel_span(v)  # pyright: ignore[reportUnknownArgumentType]  # the untyped request's bucket
+                    if k in _METADATA_BUCKETS and isinstance(v, dict) and _PARENT_OTEL_SPAN_KEY in v
+                    else copy.deepcopy(v)
+                )
             except Exception:
                 new_data[k] = v
     else:
@@ -1124,13 +1137,6 @@ def safe_deep_copy(data):
             new_data = copy.deepcopy(data)
         except Exception:
             new_data = data
-
-    # Step 3: re-add the litellm_parent_otel_span after doing a deep copy
-    if isinstance(data, dict) and litellm_parent_otel_span is not None:
-        if "metadata" in data and "litellm_parent_otel_span" in data["metadata"]:
-            data["metadata"]["litellm_parent_otel_span"] = litellm_parent_otel_span
-        if "litellm_metadata" in data and "litellm_parent_otel_span" in data["litellm_metadata"]:
-            data["litellm_metadata"]["litellm_parent_otel_span"] = litellm_parent_otel_span
     return new_data
 
 
