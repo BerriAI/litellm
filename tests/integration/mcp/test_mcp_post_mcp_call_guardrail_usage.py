@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
-from itertools import chain
+from itertools import chain, product
 from pathlib import Path
 from typing import Final, Literal
 
@@ -325,8 +325,7 @@ def test_progress_messages_are_scanned_but_the_tool_call_records_one_post_mcp_ca
 def test_the_guardrails_monitor_counts_every_post_mcp_call_run_on_every_entry_point(rig: Rig) -> None:
     runs: Final = tuple(
         rig.call_note(entry, f"{marker} {entry} {uuid.uuid4().hex}", rig.monitored)
-        for entry in ENTRIES
-        for marker in ("monitored", BLOCK_MARK)
+        for entry, marker in product(ENTRIES, ("monitored", BLOCK_MARK))
     )
     assert [run.blocked for run in runs] == [False, True] * len(ENTRIES), runs
     today: Final = datetime.now(timezone.utc).date()

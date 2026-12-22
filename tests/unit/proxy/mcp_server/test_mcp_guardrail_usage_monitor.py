@@ -323,7 +323,7 @@ async def test_call_tool_threads_logging_obj_into_both_hooks():
     assert seen == {"pre_call": logging_obj, "during_call": logging_obj}
 
 
-POST_GUARDRAIL = "post-mcp-guardrail"
+POST_GUARDRAIL: Final = "post-mcp-guardrail"
 
 
 class _ToolResultGuardrail(CustomGuardrail):
