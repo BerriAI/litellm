@@ -16,7 +16,7 @@ use axum::{
     extract::{ConnectInfo, Request},
     http::Method,
 };
-use litellm_config::{Config, Environment};
+use litellm_config::{Config, Environment, db::models};
 use litellm_gateway::{StoredConfig, host::auth::AuthStore};
 use litellm_license::Entitlements;
 use litellm_model_catalog::{CostMap, IntegrityLimits};
@@ -422,6 +422,7 @@ impl Sent {
 #[case::jwt_user_id_upsert("jwt_user_id_upsert")]
 #[case::jwt_user_id_upsert_with_defaults("jwt_user_id_upsert_with_defaults")]
 #[case::model_info_mode("model_info_mode")]
+#[case::named_credentials("named_credentials")]
 #[case::model_info_read_elsewhere("model_info_read_elsewhere")]
 #[case::customer_apps("customer_apps")]
 #[case::customer_apps_undefined("customer_apps_undefined")]
@@ -448,7 +449,10 @@ async fn admit_answers_each_request_as_its_scenario_says(#[case] name: &str) {
         (Some(held), true) => with_database(scenario.config.clone(), held.url()),
         _ => scenario.config.clone(),
     };
-    let config = Config::from_value(config).unwrap();
+    let config = models::merge(config, [], [])
+        .unwrap()
+        .into_config()
+        .unwrap();
     let jwks_url = jwks_url(scenario.jwks).await;
     let process = move |name: &str| (name == "JWT_PUBLIC_KEY_URL").then(|| jwks_url.clone());
     let resources = litellm_gateway::Resources::over(&config, Arc::new(process)).unwrap();

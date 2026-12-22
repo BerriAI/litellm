@@ -640,6 +640,7 @@ fn sections(config: &Config, companion: Companion) -> impl Iterator<Item = Box<s
         default_vertex_config,
         mcp_servers,
         credential_list: _,
+        unfilled_credentials: _,
         guardrails,
         prompts,
         sandbox_tools,
