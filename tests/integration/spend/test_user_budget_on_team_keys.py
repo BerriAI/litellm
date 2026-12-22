@@ -50,7 +50,6 @@ _MCP_TOOL_COST: Final = 0.25
 _TEAM_TABLE_SPEND: Final = 'SELECT spend FROM "LiteLLM_TeamTable" WHERE team_id=%s'
 _WINDOW_ROW_SPEND: Final = 'SELECT spend FROM "LiteLLM_BudgetWindowSpend" WHERE entity_id=%s AND window_duration=%s'
 _KEY_SPEND_LOG_TOTAL: Final = 'SELECT COALESCE(SUM(spend), 0) AS spend FROM "LiteLLM_SpendLogs" WHERE api_key=%s'
-_USER_SPEND_LOG_COUNT: Final = 'SELECT COUNT(*) AS rows FROM "LiteLLM_SpendLogs" WHERE "user"=%s'
 _REMAINING_USER_BUDGET: Final = "litellm_remaining_user_budget_metric"
 _GAUGE_BUDGET: Final = 10.0
 _EMBEDDING_COST_PER_TOKEN: Final = 0.001
@@ -486,11 +485,7 @@ def test_a_window_added_after_team_spend_is_rebuilt_from_personal_spend_only_whe
         first: Final = _chat(proxy, owner.personal_model, owner.personal_key)
         assert first.status_code == 200, first.text
         first_cost: Final = _cost(first.json(), _PERSONAL_RATES)
-        eventually(
-            lambda: proxy.rows(_USER_SPEND_LOG_COUNT, (owner.user,)),
-            lambda rows: rows == [{"rows": 2}],
-            seconds=70,
-        )
+        _user_charged(proxy, owner, first_cost, first_cost + team_cost)
 
         proxy.post(
             "/user/update", {"user_id": owner.user, "budget_limits": [{"budget_duration": "30d", "max_budget": 10.0}]}
