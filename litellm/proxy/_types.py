@@ -444,6 +444,7 @@ class LiteLLMRoutes(enum.Enum):
         "/mistral",
         "/laya",
         "/bespoke",
+        "/bivia",
         "/openrouter",
         "/milvus",
         "/opensearch",
