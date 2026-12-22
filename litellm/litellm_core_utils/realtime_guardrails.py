@@ -1,7 +1,7 @@
 import json
-from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, TypeAlias
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -11,6 +11,7 @@ from litellm.exceptions import ModifyResponseException
 if TYPE_CHECKING:
     from litellm.integrations.custom_guardrail import CustomGuardrail
     from litellm.types.guardrails import GuardrailEventHooks
+    from litellm.types.utils import GenericGuardrailAPIInputs
 
 _DEFAULT_VIOLATION_MESSAGE: Final = "I'm sorry, that request was blocked by the content filter."
 BLOCKED_TOOL_OUTPUT: Final = json.dumps({"error": "Tool output blocked by content policy"})
@@ -18,6 +19,7 @@ _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 _JSON_ARRAY: Final = TypeAdapter(tuple[object, ...])
 _TEXTS: Final = TypeAdapter(tuple[str, ...])
 _TYPED_TEXT_PART_TYPES: Final = frozenset({"input_text", "output_text", "text"})
+_InstructionsContainer: TypeAlias = Literal["session", "response"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +43,11 @@ RealtimeGuardrailVerdict: TypeAlias = RealtimeGuardrailBlock | RealtimeGuardrail
 
 
 @dataclass(frozen=True, slots=True)
+class RealtimeGuardrailUnavailable:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
 class RealtimeMessageText:
     role: str
     texts: tuple[str, ...]
@@ -52,7 +59,26 @@ class RealtimeToolOutput:
     sanitized_event: str
 
 
-RealtimeGuardedItem: TypeAlias = RealtimeMessageText | RealtimeToolOutput
+@dataclass(frozen=True, slots=True)
+class RealtimeInstructions:
+    texts: tuple[str, ...]
+
+
+RealtimeGuardedItem: TypeAlias = RealtimeMessageText | RealtimeToolOutput | RealtimeInstructions
+
+
+@dataclass(frozen=True, slots=True)
+class _InstructionsField:
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class _PromptVariableField:
+    name: str
+    text: str
+
+
+_InstructionField: TypeAlias = _InstructionsField | _PromptVariableField
 
 
 def _json_object(value: object) -> Mapping[str, object] | None:
@@ -97,9 +123,41 @@ def _tool_output(client_event: Mapping[str, object], item: Mapping[str, object])
     return RealtimeToolOutput(texts=(text,), sanitized_event=sanitized_event)
 
 
-def realtime_guarded_item(client_event: Mapping[str, object]) -> RealtimeGuardedItem | None:
-    if client_event.get("type") != "conversation.item.create":
+def _prompt_variable_text(value: object) -> str | None:
+    if isinstance(value, str):
+        return value
+    variable: Final = _json_object(value)
+    if variable is None or variable.get("type") != "input_text":
         return None
+    text: Final[object] = variable.get("text")
+    return text if isinstance(text, str) else None
+
+
+def _prompt_variables(settings: Mapping[str, object]) -> Mapping[str, object]:
+    prompt: Final = _json_object(settings.get("prompt"))
+    return (_json_object(prompt.get("variables")) if prompt is not None else None) or {}
+
+
+def _prompt_variable_fields(settings: Mapping[str, object]) -> tuple[_PromptVariableField, ...]:
+    texts: Final = ((name, _prompt_variable_text(value)) for name, value in _prompt_variables(settings).items())
+    return tuple(_PromptVariableField(name=name, text=text) for name, text in texts if text)
+
+
+def _instruction_fields(settings: Mapping[str, object], *, prompt_variables: bool) -> tuple[_InstructionField, ...]:
+    instructions: Final[object] = settings.get("instructions")
+    leading: Final = (_InstructionsField(text=instructions),) if isinstance(instructions, str) and instructions else ()
+    return (*leading, *_prompt_variable_fields(settings)) if prompt_variables else leading
+
+
+def _instructions(
+    client_event: Mapping[str, object], container: _InstructionsContainer, *, prompt_variables: bool
+) -> RealtimeInstructions | None:
+    settings: Final = _json_object(client_event.get(container)) or {}
+    fields: Final = _instruction_fields(settings, prompt_variables=prompt_variables)
+    return RealtimeInstructions(texts=tuple(field.text for field in fields)) if fields else None
+
+
+def _conversation_item(client_event: Mapping[str, object]) -> RealtimeGuardedItem | None:
     item: Final = _json_object(client_event.get("item"))
     if item is None:
         return None
@@ -108,6 +166,24 @@ def realtime_guarded_item(client_event: Mapping[str, object]) -> RealtimeGuarded
     texts: Final = _typed_texts(item.get("content"))
     role: Final[object] = item.get("role")
     return RealtimeMessageText(role=role if isinstance(role, str) else "user", texts=texts) if any(texts) else None
+
+
+def realtime_guarded_item(
+    client_event: Mapping[str, object],
+    forwards_response_instructions: bool = True,
+    *,
+    forwards_session_instructions: bool = True,
+    forwards_prompt_variables: bool = True,
+) -> RealtimeGuardedItem | None:
+    match client_event.get("type"):
+        case "conversation.item.create":
+            return _conversation_item(client_event)
+        case "session.update" if forwards_session_instructions:
+            return _instructions(client_event, "session", prompt_variables=forwards_prompt_variables)
+        case "response.create" if forwards_response_instructions:
+            return _instructions(client_event, "response", prompt_variables=forwards_prompt_variables)
+        case _:
+            return None
 
 
 def rewritten_item(client_event: Mapping[str, object], texts: tuple[str, ...]) -> Mapping[str, object]:
@@ -126,6 +202,51 @@ def rewritten_item(client_event: Mapping[str, object], texts: tuple[str, ...]) -
     }
 
 
+def _with_variable_text(value: object, text: str | None) -> object:
+    if text is None:
+        return value
+    return text if isinstance(value, str) else _with_text(value, text)
+
+
+def _with_masked_variables(settings: Mapping[str, object], masked: Mapping[str, str]) -> Mapping[str, object]:
+    if not masked:
+        return {}
+    variables: Final = _prompt_variables(settings)
+    prompt: Final = _json_object(settings.get("prompt")) or {}
+    return {
+        "prompt": {
+            **prompt,
+            "variables": {name: _with_variable_text(value, masked.get(name)) for name, value in variables.items()},
+        }
+    }
+
+
+def _with_instructions(
+    client_event: Mapping[str, object],
+    container: _InstructionsContainer,
+    texts: tuple[str, ...],
+    *,
+    prompt_variables: bool,
+) -> Mapping[str, object]:
+    settings: Final = _json_object(client_event.get(container)) or {}
+    screened: Final = tuple(zip(_instruction_fields(settings, prompt_variables=prompt_variables), texts))
+    instructions: Final = {"instructions": text for field, text in screened if isinstance(field, _InstructionsField)}
+    variables: Final = {field.name: text for field, text in screened if isinstance(field, _PromptVariableField)}
+    return {**client_event, container: {**settings, **instructions, **_with_masked_variables(settings, variables)}}
+
+
+def rewritten_event(
+    client_event: Mapping[str, object], texts: tuple[str, ...], *, prompt_variables: bool = True
+) -> Mapping[str, object]:
+    match client_event.get("type"):
+        case "session.update":
+            return _with_instructions(client_event, "session", texts, prompt_variables=prompt_variables)
+        case "response.create":
+            return _with_instructions(client_event, "response", texts, prompt_variables=prompt_variables)
+        case _:
+            return {**client_event, "item": rewritten_item(client_event, texts)}
+
+
 def _violation_text(error: Exception) -> str:
     detail: Final[object] = getattr(error, "detail", None)
     detail_object: Final = _json_object(detail)
@@ -141,8 +262,26 @@ def _is_guardrail_block(error: Exception) -> bool:
     return hasattr(error, "status_code") or isinstance(error, (ValueError, ModifyResponseException))
 
 
-def _screened_texts(screened: object, texts: tuple[str, ...]) -> tuple[str, ...]:
+def _message_content(message: object) -> str | None:
+    message_object: Final = _json_object(message)
+    content: Final[object] = message_object.get("content") if message_object else None
+    return content if isinstance(content, str) else None
+
+
+def _rewritten_system_messages(screened_object: Mapping[str, object], texts: tuple[str, ...]) -> tuple[str, ...] | None:
+    messages: Final = _content_parts(screened_object.get("structured_messages"))
+    contents: Final = tuple(_message_content(message) for message in messages)
+    rewritten: Final = tuple(content for content in contents if content is not None)
+    return rewritten if len(rewritten) == len(contents) == len(texts) and rewritten != texts else None
+
+
+def _screened_texts(screened: object, texts: tuple[str, ...], *, instructions: bool) -> tuple[str, ...]:
     screened_object: Final = _json_object(screened)
+    rewritten_messages: Final = (
+        _rewritten_system_messages(screened_object, texts) if screened_object is not None and instructions else None
+    )
+    if rewritten_messages is not None:
+        return rewritten_messages
     try:
         returned: Final = _TEXTS.validate_python(screened_object.get("texts") if screened_object else None)
     except ValidationError:
@@ -150,12 +289,22 @@ def _screened_texts(screened: object, texts: tuple[str, ...]) -> tuple[str, ...]
     return returned if len(returned) == len(texts) else texts
 
 
+def _guardrail_inputs(texts: tuple[str, ...], *, instructions: bool) -> "GenericGuardrailAPIInputs":
+    if not instructions:
+        return {"texts": list(texts), "images": []}
+    return {
+        "texts": list(texts),
+        "images": [],
+        "structured_messages": [{"role": "system", "content": text} for text in texts],
+    }
+
+
 async def _guardrail_outcome(
-    guardrail: "CustomGuardrail", texts: tuple[str, ...], request_data: Mapping[str, object]
+    guardrail: "CustomGuardrail", texts: tuple[str, ...], request_data: Mapping[str, object], *, instructions: bool
 ) -> RealtimeGuardrailBlock | tuple[str, ...]:
     try:
         screened: Final = await guardrail.apply_guardrail(
-            inputs={"texts": list(texts), "images": []},
+            inputs=_guardrail_inputs(texts, instructions=instructions),
             request_data=dict(request_data),
             input_type="request",
         )
@@ -168,37 +317,56 @@ async def _guardrail_outcome(
             ends_session_on_violation=guardrail.on_violation == "end_session",
             end_session_after_n_fails=guardrail.end_session_after_n_fails,
         )
-    return _screened_texts(screened, texts)
+    return _screened_texts(screened, texts, instructions=instructions)
 
 
 async def _screen(
-    guardrails: Sequence["CustomGuardrail"], texts: tuple[str, ...], request_data: Mapping[str, object]
+    guardrails: Sequence["CustomGuardrail"],
+    texts: tuple[str, ...],
+    request_data: Mapping[str, object],
+    *,
+    instructions: bool,
 ) -> RealtimeGuardrailBlock | tuple[str, ...]:
     if not guardrails:
         return texts
-    outcome: Final = await _guardrail_outcome(guardrails[0], texts, request_data)
+    outcome: Final = await _guardrail_outcome(guardrails[0], texts, request_data, instructions=instructions)
     if isinstance(outcome, RealtimeGuardrailBlock):
         return outcome
-    return await _screen(guardrails[1:], outcome, request_data)
+    return await _screen(guardrails[1:], outcome, request_data, instructions=instructions)
 
 
 async def _screened_until_block(
-    guardrails: Sequence["CustomGuardrail"], texts: tuple[str, ...], request_data: Mapping[str, object]
+    guardrails: Sequence["CustomGuardrail"],
+    texts: tuple[str, ...],
+    request_data: Mapping[str, object],
+    *,
+    instructions: bool,
 ) -> AsyncIterator[RealtimeGuardrailBlock | str]:
     for text in texts:
-        if isinstance(outcome := await _screen(guardrails, (text,), request_data), RealtimeGuardrailBlock):
+        if isinstance(
+            outcome := await _screen(guardrails, (text,), request_data, instructions=instructions),
+            RealtimeGuardrailBlock,
+        ):
             yield outcome
             return
         for screened in outcome:
             yield screened
 
 
-async def _screen_each(
-    guardrails: Sequence["CustomGuardrail"], texts: tuple[str, ...], request_data: Mapping[str, object]
-) -> RealtimeGuardrailBlock | tuple[str, ...]:
-    outcomes: Final = tuple([outcome async for outcome in _screened_until_block(guardrails, texts, request_data)])
+def _block_or_texts(outcomes: Sequence[RealtimeGuardrailBlock | str]) -> RealtimeGuardrailBlock | tuple[str, ...]:
     block: Final = next((outcome for outcome in outcomes if isinstance(outcome, RealtimeGuardrailBlock)), None)
     return block if block is not None else tuple(outcome for outcome in outcomes if isinstance(outcome, str))
+
+
+async def _screen_each(
+    guardrails: Sequence["CustomGuardrail"],
+    texts: tuple[str, ...],
+    request_data: Mapping[str, object],
+    *,
+    instructions: bool,
+) -> RealtimeGuardrailBlock | tuple[str, ...]:
+    screened: Final = _screened_until_block(guardrails, texts, request_data, instructions=instructions)
+    return _block_or_texts([outcome async for outcome in screened])
 
 
 def _joins(texts: tuple[str, ...]) -> tuple[str, ...]:
@@ -209,13 +377,17 @@ def _joins(texts: tuple[str, ...]) -> tuple[str, ...]:
 
 
 async def _rewritten_parts(
-    guardrails: Sequence["CustomGuardrail"], texts: tuple[str, ...], request_data: Mapping[str, object]
+    guardrails: Sequence["CustomGuardrail"],
+    texts: tuple[str, ...],
+    request_data: Mapping[str, object],
+    *,
+    instructions: bool,
 ) -> RealtimeGuardrailBlock | tuple[str, ...]:
-    parts: Final = await _screen_each(guardrails, texts, request_data)
+    parts: Final = await _screen_each(guardrails, texts, request_data, instructions=instructions)
     if isinstance(parts, RealtimeGuardrailBlock):
         return parts
     rejoined: Final = _joins(parts)
-    screened_rejoined: Final = await _screen_each(guardrails, rejoined, request_data)
+    screened_rejoined: Final = await _screen_each(guardrails, rejoined, request_data, instructions=instructions)
     if isinstance(screened_rejoined, RealtimeGuardrailBlock):
         return screened_rejoined
     masked_join: Final = next((text for text, join in zip(screened_rejoined, rejoined) if text != join), None)
@@ -276,6 +448,21 @@ async def realtime_guardrail_verdict(
     user_api_key_dict: object | None,
     callbacks: Iterable[object],
 ) -> RealtimeGuardrailVerdict:
+    return await _texts_verdict(
+        texts, role, event_hooks, request_data, user_api_key_dict, callbacks, instructions=False
+    )
+
+
+async def _texts_verdict(
+    texts: tuple[str, ...],
+    role: str,
+    event_hooks: Sequence["GuardrailEventHooks"],
+    request_data: Mapping[str, object],
+    user_api_key_dict: object | None,
+    callbacks: Iterable[object],
+    *,
+    instructions: bool,
+) -> RealtimeGuardrailVerdict:
     check_data: Final = {**request_data, "transcript": " ".join(texts), "stream": True}
     in_scope: Final = realtime_screening_guardrails(role, event_hooks, check_data, callbacks)
     guardrail_request_data: Final = {
@@ -283,15 +470,66 @@ async def realtime_guardrail_verdict(
         "user_api_key_dict": user_api_key_dict,
     }
     joined: Final = _joins(texts)
-    screened: Final = await _screen_each(in_scope, joined, guardrail_request_data)
+    screened: Final = await _screen_each(in_scope, joined, guardrail_request_data, instructions=instructions)
     if isinstance(screened, RealtimeGuardrailBlock):
         return screened
     if screened == joined:
         return None
-    rewritten: Final = screened if len(texts) < 2 else await _rewritten_parts(in_scope, texts, guardrail_request_data)
+    rewritten: Final = (
+        screened
+        if len(texts) < 2
+        else await _rewritten_parts(in_scope, texts, guardrail_request_data, instructions=instructions)
+    )
     if isinstance(rewritten, RealtimeGuardrailBlock):
         return rewritten
     return None if rewritten == texts else RealtimeGuardrailRewrite(texts=rewritten)
+
+
+async def _separately_screened(
+    texts: tuple[str, ...],
+    event_hooks: Sequence["GuardrailEventHooks"],
+    request_data: Mapping[str, object],
+    user_api_key_dict: object | None,
+    callbacks: tuple[object, ...],
+) -> AsyncIterator[RealtimeGuardrailBlock | str]:
+    for text in texts:
+        match await _texts_verdict(
+            (text,), "system", event_hooks, request_data, user_api_key_dict, callbacks, instructions=True
+        ):
+            case RealtimeGuardrailBlock() as block:
+                yield block
+                return
+            case RealtimeGuardrailRewrite(texts=masked):
+                yield " ".join(masked)
+            case None:
+                yield text
+
+
+async def realtime_instructions_verdict(
+    texts: tuple[str, ...],
+    event_hooks: Sequence["GuardrailEventHooks"],
+    request_data: Mapping[str, object],
+    user_api_key_dict: object | None,
+    callbacks: Iterable[object],
+) -> RealtimeGuardrailVerdict:
+    outcomes: Final = [
+        outcome
+        async for outcome in _separately_screened(texts, event_hooks, request_data, user_api_key_dict, tuple(callbacks))
+    ]
+    screened: Final = _block_or_texts(outcomes)
+    if isinstance(screened, RealtimeGuardrailBlock):
+        return screened
+    return None if screened == texts else RealtimeGuardrailRewrite(texts=screened)
+
+
+async def realtime_verdict_or_unavailable(
+    pending: Awaitable[RealtimeGuardrailVerdict],
+) -> RealtimeGuardrailVerdict | RealtimeGuardrailUnavailable:
+    try:
+        return await pending
+    except Exception as error:  # noqa: BLE001  # a guardrail that cannot decide fails closed, never as a relay failure
+        verbose_logger.warning("[realtime guardrail] a guardrail could not decide, ending the session: %s", error)
+        return RealtimeGuardrailUnavailable()
 
 
 def guardrail_violation_error_event(message: str) -> str:

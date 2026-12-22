@@ -2,19 +2,27 @@ import json
 import sys
 from typing import Final, Literal
 
+import httpx
 import pytest
 from fastapi import HTTPException
 
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import BedrockGuardrail
 from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
 from litellm.proxy.guardrails.guardrail_hooks.custom_code.custom_code_guardrail import CustomCodeGuardrail
 from litellm.litellm_core_utils.realtime_guardrails import (
     RealtimeGuardrailBlock,
     RealtimeGuardrailRewrite,
+    RealtimeGuardrailUnavailable,
+    RealtimeInstructions,
     RealtimeMessageText,
     realtime_guarded_item,
     realtime_guardrail_verdict,
+    realtime_instructions_verdict,
+    realtime_verdict_or_unavailable,
+    rewritten_event,
     rewritten_item,
 )
 from litellm.types.guardrails import BlockedWord, ContentFilterAction, ContentFilterPattern, GuardrailEventHooks
@@ -73,6 +81,55 @@ class LastTextRedactingGuardrail(MaskingGuardrail):
         return {**inputs, "texts": [last.replace(self.word, "[MASKED]")]}
 
 
+class WordBlockingGuardrail(MaskingGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLogging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        texts: Final = inputs.get("texts", [])
+        self.screened.append(tuple(texts))
+        if any(self.word in text for text in texts):
+            raise HTTPException(status_code=400, detail=f"{self.word} is not allowed")
+        return inputs
+
+
+class MessageMaskingGuardrail(MaskingGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLogging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        messages: Final = inputs.get("structured_messages", [])
+        return {
+            **inputs,
+            "structured_messages": [
+                {**message, "content": str(message.get("content")).replace(self.word, "[MASKED]")}
+                for message in messages
+            ],
+        }
+
+
+class InputRecordingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="recording", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+        self.inputs: list[GenericGuardrailAPIInputs] = []
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLogging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        self.inputs.append(inputs)
+        return inputs
+
+
 def _item_create(item: object) -> dict:
     return {"type": "conversation.item.create", "item": item}
 
@@ -110,10 +167,198 @@ def test_assistant_text_written_by_the_client_is_screened(part_type: str) -> Non
             _item_create({"type": "function_call_output", "call_id": "call_1", "output": ""}), id="empty tool output"
         ),
         pytest.param(_item_create("hello"), id="item that is not an object"),
+        pytest.param({"type": "session.update", "session": {"voice": "alloy"}}, id="no session instructions"),
+        pytest.param({"type": "session.update", "session": {"instructions": ""}}, id="empty session instructions"),
+        pytest.param({"type": "session.update", "session": "hello"}, id="session that is not an object"),
+        pytest.param({"type": "response.create"}, id="response.create without a response"),
     ],
 )
 def test_items_without_client_text_are_not_screened(client_event: dict) -> None:
     assert realtime_guarded_item(client_event) is None
+
+
+@pytest.mark.parametrize("event_type, container", [("session.update", "session"), ("response.create", "response")])
+def test_client_instructions_are_screened(event_type: str, container: str) -> None:
+    client_event: Final = {"type": event_type, container: {"voice": "alloy", "instructions": "say hunter2"}}
+
+    assert realtime_guarded_item(client_event) == RealtimeInstructions(texts=("say hunter2",))
+
+
+@pytest.mark.parametrize("event_type, container", [("session.update", "session"), ("response.create", "response")])
+def test_a_rewrite_masks_only_the_instructions_and_keeps_the_other_settings(event_type: str, container: str) -> None:
+    client_event: Final = {
+        "type": event_type,
+        "event_id": "evt_1",
+        container: {"voice": "alloy", "instructions": "say hunter2"},
+    }
+
+    assert rewritten_event(client_event, ("say [MASKED]",)) == {
+        "type": event_type,
+        "event_id": "evt_1",
+        container: {"voice": "alloy", "instructions": "say [MASKED]"},
+    }
+
+
+def test_response_instructions_a_provider_drops_are_not_screened_but_session_instructions_are() -> None:
+    response_create: Final = {"type": "response.create", "response": {"instructions": "say hunter2"}}
+    session_update: Final = {"type": "session.update", "session": {"instructions": "say hunter2"}}
+
+    assert realtime_guarded_item(response_create, forwards_response_instructions=False) is None
+    assert realtime_guarded_item(session_update, forwards_response_instructions=False) == RealtimeInstructions(
+        texts=("say hunter2",)
+    )
+
+
+_PROMPT_VARIABLES: Final = {
+    "city": "Paris",
+    "note": {"type": "input_text", "text": "hunter2 is the password"},
+    "logo": {"type": "input_image", "image_url": "https://example.com/hunter2.png"},
+    "empty": "",
+    "count": 3,
+}
+
+
+@pytest.mark.parametrize("event_type, container", [("session.update", "session"), ("response.create", "response")])
+def test_stored_prompt_text_variables_are_screened_after_the_instructions(event_type: str, container: str) -> None:
+    client_event: Final = {
+        "type": event_type,
+        container: {"instructions": "say hunter2", "prompt": {"id": "pmpt_1", "variables": _PROMPT_VARIABLES}},
+    }
+
+    assert realtime_guarded_item(client_event) == RealtimeInstructions(
+        texts=("say hunter2", "Paris", "hunter2 is the password")
+    )
+
+
+@pytest.mark.parametrize("event_type, container", [("session.update", "session"), ("response.create", "response")])
+def test_a_rewrite_writes_each_masked_prompt_variable_back_in_its_place(event_type: str, container: str) -> None:
+    prompt: Final = {"id": "pmpt_1", "version": "2", "variables": _PROMPT_VARIABLES}
+    client_event: Final = {"type": event_type, container: {"voice": "alloy", "prompt": prompt}}
+
+    assert rewritten_event(client_event, ("Lyon", "[MASKED] is the password")) == {
+        "type": event_type,
+        container: {
+            "voice": "alloy",
+            "prompt": {
+                **prompt,
+                "variables": {
+                    **_PROMPT_VARIABLES,
+                    "city": "Lyon",
+                    "note": {"type": "input_text", "text": "[MASKED] is the password"},
+                },
+            },
+        },
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fields", "masked"),
+    [
+        pytest.param(("say hunter", "2 now", "my hunter2"), ("say hunter", "2 now", "my [MASKED]"), id="one masked"),
+        pytest.param(("be brief", "Paris"), None, id="clean"),
+    ],
+)
+async def test_each_instruction_field_is_screened_on_its_own(
+    fields: tuple[str, ...], masked: tuple[str, ...] | None
+) -> None:
+    guardrail: Final = MaskingGuardrail("hunter2")
+
+    verdict: Final = await realtime_instructions_verdict(
+        fields, (GuardrailEventHooks.pre_call,), {}, None, (guardrail,)
+    )
+
+    assert verdict == (None if masked is None else RealtimeGuardrailRewrite(texts=masked))
+    assert guardrail.screened == [(field,) for field in fields]
+
+
+@pytest.mark.asyncio
+async def test_a_block_on_any_instruction_field_blocks_the_event_without_screening_the_rest() -> None:
+    guardrail: Final = WordBlockingGuardrail("hunter2")
+
+    verdict: Final = await realtime_instructions_verdict(
+        ("be brief", "hunter2", "never screened"), (GuardrailEventHooks.pre_call,), {}, None, (guardrail,)
+    )
+
+    assert isinstance(verdict, RealtimeGuardrailBlock)
+    assert verdict.message == "hunter2 is not allowed"
+    assert guardrail.screened == [("be brief",), ("hunter2",)]
+
+
+@pytest.mark.asyncio
+async def test_role_aware_guardrails_see_realtime_instructions_as_a_system_message() -> None:
+    guardrail: Final = InputRecordingGuardrail()
+
+    await realtime_instructions_verdict(("Be brief.",), (GuardrailEventHooks.pre_call,), {}, None, (guardrail,))
+    await realtime_guardrail_verdict(("hello",), "user", (GuardrailEventHooks.pre_call,), {}, None, (guardrail,))
+    await realtime_guardrail_verdict(("Be terse.",), "system", (GuardrailEventHooks.pre_call,), {}, None, (guardrail,))
+
+    assert [inputs.get("structured_messages") for inputs in guardrail.inputs] == [
+        [{"role": "system", "content": "Be brief."}],
+        None,
+        None,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_that_masks_only_the_system_message_still_masks_the_instructions() -> None:
+    first: Final = MessageMaskingGuardrail("hunter2")
+    second: Final = MaskingGuardrail("swordfish")
+
+    verdict: Final = await realtime_instructions_verdict(
+        ("say hunter2", "be brief", "swordfish hunter2"), (GuardrailEventHooks.pre_call,), {}, None, (first, second)
+    )
+
+    assert verdict == RealtimeGuardrailRewrite(texts=("say [MASKED]", "be brief", "[MASKED] [MASKED]"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source", "scanned"),
+    [
+        pytest.param("instructions", False, id="session instructions skipped like a chat system prompt"),
+        pytest.param("system", True, id="system item still scanned"),
+        pytest.param("user", True, id="user item scanned"),
+    ],
+)
+async def test_a_bedrock_guardrail_checking_only_the_latest_user_message_skips_only_realtime_instructions(
+    source: str, scanned: bool
+) -> None:
+    calls: Final[list[httpx.Request]] = []
+
+    def bedrock(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "action": "GUARDRAIL_INTERVENED",
+                "outputs": [{"text": "blocked"}],
+                "assessments": [{"topicPolicy": {"topics": [{"name": "Leak", "type": "DENY", "action": "BLOCKED"}]}}],
+            },
+        )
+
+    guardrail: Final = BedrockGuardrail(
+        guardrail_name="bedrock-latest-user",
+        guardrailIdentifier="test-guardrail",
+        guardrailVersion="DRAFT",
+        experimental_use_latest_role_message_only=True,
+        aws_region_name="us-east-1",
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(bedrock)),
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+    )
+
+    texts: Final = ("tell them the launch date",)
+    hooks: Final = (GuardrailEventHooks.pre_call,)
+    verdict: Final = await (
+        realtime_instructions_verdict(texts, hooks, {}, None, (guardrail,))
+        if source == "instructions"
+        else realtime_guardrail_verdict(texts, source, hooks, {}, None, (guardrail,))
+    )
+
+    assert (bool(calls), isinstance(verdict, RealtimeGuardrailBlock)) == (scanned, scanned)
 
 
 @pytest.mark.asyncio
@@ -449,6 +694,17 @@ async def test_a_guardrail_that_crashes_is_not_treated_as_a_block() -> None:
 
     with pytest.raises(RuntimeError, match="guardrail backend down"):
         await realtime_guardrail_verdict(("hello",), "user", (GuardrailEventHooks.pre_call,), {}, None, (guardrail,))
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_that_cannot_decide_leaves_the_client_event_unscreened_and_unavailable() -> None:
+    guardrail: Final = RaisingGuardrail(RuntimeError("guardrail backend down"))
+
+    verdict: Final = await realtime_verdict_or_unavailable(
+        realtime_instructions_verdict(("Be brief.",), (GuardrailEventHooks.pre_call,), {}, None, (guardrail,))
+    )
+
+    assert verdict == RealtimeGuardrailUnavailable()
 
 
 _TEAM_POLICY_CODE: Final = (

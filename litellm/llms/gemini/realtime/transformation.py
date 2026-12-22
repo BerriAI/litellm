@@ -2572,6 +2572,9 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
     def builds_setup_from_session_update(self) -> bool:
         return True
 
+    def forwards_response_instructions(self) -> bool:
+        return False
+
     def session_configuration_request(self, model: str) -> str:
         """
 

@@ -8,6 +8,7 @@ bytes, two of which hold the status code, and a longer reason makes the close
 frame itself fail, which is how a loud failure turns back into a silent one.
 """
 
+import contextlib
 import json
 from types import MappingProxyType
 from typing import Final, Protocol
@@ -15,6 +16,7 @@ from typing import Final, Protocol
 from litellm.types.realtime import RealtimeErrorDetail, RealtimeErrorEvent
 
 WEBSOCKET_CLOSE_REASON_MAX_BYTES: Final = 123
+GUARDRAIL_UNAVAILABLE_MESSAGE: Final = "A guardrail could not check this request, so the session was ended"
 
 
 class _ClientWebSocket(Protocol):
@@ -80,3 +82,10 @@ async def close_after_upstream_handshake_refusal(websocket: _ClientWebSocket, st
         code=upstream_handshake_close_code(status_code),
         reason=websocket_close_reason(message, fallback="Upstream handshake rejected"),
     )
+
+
+async def close_after_guardrail_outage(websocket: _ClientWebSocket) -> None:
+    with contextlib.suppress(Exception):
+        await websocket.send_text(realtime_error_event(GUARDRAIL_UNAVAILABLE_MESSAGE, error_type="guardrail_error"))
+    with contextlib.suppress(Exception):
+        await websocket.close()

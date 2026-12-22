@@ -530,6 +530,9 @@ class SonioxRealtimeConfig(BaseRealtimeConfig):
     def session_refusal(self) -> Exception | None:
         return self._transformer.refusal
 
+    def forwards_session_instructions(self) -> bool:
+        return False
+
     def unbilled_usage_on_session_close(self, model: str) -> RealtimeInputAudioTranscriptionUsage | None:
         started_at: Final = self._started_at
         if self._transformer.refusal is not None:

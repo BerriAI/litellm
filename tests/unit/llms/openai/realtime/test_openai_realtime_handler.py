@@ -1,14 +1,21 @@
 import asyncio
 import json
 from collections.abc import Mapping
-from typing import Final
+from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import HTTPException
 from pydantic import TypeAdapter
+from websockets.asyncio.server import ServerConnection, serve
 
+import litellm
+from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.custom_httpx.http_handler import get_shared_realtime_ssl_context
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.realtime import RealtimeQueryParams
+from litellm.types.utils import GenericGuardrailAPIInputs
 
 
 @pytest.mark.parametrize("api_base", ["https://api.openai.com/v1", "https://api.openai.com"])
@@ -610,3 +617,89 @@ async def test_translation_websocket_uses_direct_transport(beta_client: bool) ->
     assert "OpenAI-Beta" not in connect.call_args.kwargs["additional_headers"]
     sent: Final = TypeAdapter(Mapping[str, object]).validate_json(backend.send.call_args_list[0].args[0])
     assert sent["session"] == {"audio": {"output": {"language": "fr"}}}
+
+
+_EVENT: Final = TypeAdapter(Mapping[str, object])
+_ADDRESS: Final = TypeAdapter(tuple[str, int])
+
+
+class _SecretWordGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: Mapping[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        if any("hunter2" in text for text in inputs.get("texts", [])):
+            raise HTTPException(status_code=400, detail={"error": "hunter2 is not allowed"})
+        return inputs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "backend_events", "client_errors"),
+    [
+        ("openai/gpt-realtime-2.1", ["conversation.item.create"], ["guardrail_violation"]),
+        ("xai/grok-voice-3.0", ["session.update", "conversation.item.create"], []),
+    ],
+    ids=["openai fills them in", "xai drops them"],
+)
+async def test_a_guardrail_screens_stored_prompt_variables_only_where_the_provider_fills_them_in(
+    monkeypatch: pytest.MonkeyPatch, model: str, backend_events: list[str], client_errors: list[str]
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_SecretWordGuardrail(guardrail_name="secrets", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
+    )
+    openai_received: Final[list[object]] = []  # mutable-ok: records each event the fake OpenAI server receives
+
+    async def handle(connection: ServerConnection) -> None:
+        await connection.send(json.dumps({"type": "session.created", "session": {"id": "sess_1"}}))
+        async for message in connection:
+            openai_received.append(json.loads(message))
+            if openai_received[-1]["type"] == "conversation.item.create":
+                return
+
+    client_messages: Final = asyncio.Queue[str]()
+    client_messages.put_nowait(
+        json.dumps(
+            {"type": "session.update", "session": {"prompt": {"id": "pmpt_1", "variables": {"code": "hunter2"}}}}
+        )
+    )
+    client_messages.put_nowait(
+        json.dumps(
+            {
+                "type": "conversation.item.create",
+                "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+            }
+        )
+    )
+    client_received: Final[list[str]] = []  # mutable-ok: records what the proxy relays to the client
+    client: Final = MagicMock(
+        scope={"headers": []},
+        receive_text=client_messages.get,
+        send_text=AsyncMock(side_effect=client_received.append),
+        close=AsyncMock(),
+    )
+    async with serve(handle, "127.0.0.1", 0) as server:
+        _, port = _ADDRESS.validate_python(next(iter(server.sockets)).getsockname())
+        router: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "realtime",
+                    "litellm_params": {
+                        "model": model,
+                        "api_base": f"http://127.0.0.1:{port}/v1",
+                        "api_key": "<OPENAI_KEY>",
+                    },
+                }
+            ]
+        )
+        await asyncio.wait_for(router._arealtime(model="realtime", websocket=client), timeout=10)
+
+    assert [event["type"] for event in openai_received] == backend_events
+    assert [
+        event["error"]["type"] for event in map(_EVENT.validate_json, client_received) if event["type"] == "error"
+    ] == client_errors
