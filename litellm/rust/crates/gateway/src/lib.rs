@@ -20,6 +20,7 @@ mod resources;
 mod services;
 mod state;
 mod stored;
+mod telemetry;
 #[cfg(test)]
 mod test_support;
 pub use admit::{
@@ -47,6 +48,7 @@ pub use reload::{Poller, Source, reload_every};
 pub use resources::Resources;
 pub use state::AppState;
 pub use stored::{Loaded, StoredConfig};
+pub use telemetry::GatewayTelemetry;
 
 /// The gateway served through the Rust host.
 pub type Gateway = litellm_gateway_inference::Gateway<host::RustHost>;
@@ -135,6 +137,7 @@ pub async fn build_inference(
         &FlushSupervisor::default(),
         None,
         None,
+        None,
     )
     .await
 }
@@ -159,6 +162,7 @@ pub(crate) async fn inference_over(
     flushes: &FlushSupervisor,
     metrics: Option<&Arc<Metrics>>,
     services: Option<Arc<Services>>,
+    telemetry: Option<&Arc<GatewayTelemetry>>,
 ) -> Result<Inference, Error> {
     let catalog = Catalog::parse(BUNDLED_REGISTRY)?.value;
     let router = boot::router(config).await?;
@@ -209,6 +213,7 @@ pub(crate) async fn inference_over(
             .chain(configured)
             .chain([key_limiter.to_registered()])
             .chain(spend_log.map(SpendLog::to_registered))
+            .chain(telemetry.map(GatewayTelemetry::to_registered))
             .collect(),
     )?
     .logging_over(router.clone())
@@ -297,7 +302,8 @@ pub fn router(state: AppState, config: &Config) -> Router {
     );
     let metrics = (callbacks::registration::PROMETHEUS.count_served_spellings(config) > 0)
         .then(|| prometheus::router(state.metrics.clone(), state.auth(config), config));
-    let app = middleware::inference(inference).merge(health::router(state));
+    let app =
+        middleware::inference(inference, state.telemetry.clone()).merge(health::router(state));
     match metrics {
         Some(metrics) => app.merge(metrics),
         None => app,
