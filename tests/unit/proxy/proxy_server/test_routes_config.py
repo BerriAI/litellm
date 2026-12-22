@@ -449,6 +449,39 @@ def test_config_field_update_persists_request_log_flags(
     assert ps.disable_spend_logs is (flag == "disable_spend_logs")
 
 
+@pytest.mark.parametrize("saved", [0.3, "0.3"])
+def test_config_field_update_saves_a_safeguards_threshold_the_classifier_then_uses(
+    client: TestClient,
+    auth_as: Callable[..., contextlib.AbstractContextManager[object]],
+    mock_prisma: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    saved: float | str,
+) -> None:
+    from litellm.llms.anthropic.messages.safeguards import read_flag_threshold_setting
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    table = _install_litellm_config(mock_prisma)
+    table.find_first = AsyncMock(return_value=None)
+    table.upsert = AsyncMock(return_value={})
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    _seed_settings_store(monkeypatch, {})
+    monkeypatch.setattr(ps, "general_settings", {})
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.post(
+            "/config/field/update",
+            json={
+                "field_name": "safeguards_classifier_threshold",
+                "field_value": saved,
+                "config_type": "general_settings",
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert read_flag_threshold_setting() == 0.3
+
+
 def test_config_field_update_non_admin_rejected(client, auth_as, mock_prisma, monkeypatch):
     """Non-admin cannot update config fields — returns 400 with not-allowed
     detail (handler uses 400 for the auth gate, not 403)."""
