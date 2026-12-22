@@ -229,6 +229,7 @@ mod tests {
     #[case::a_mapped_peer_is_not_in_an_ipv6_range(Some(list(&["::/0"])), false, Some("::ffff:192.0.2.7"), None, refused("::ffff:192.0.2.7"))]
     #[case::the_whole_ipv4_range(Some(list(&["0.0.0.0/0"])), false, Some("192.0.2.7"), None, Ok(()))]
     #[case::an_entry_that_is_no_range_takes_nothing_else(Some(list(&["not-an-address", "192.0.2.0/33", "192.0.2.0/+24"])), false, Some("192.0.2.7"), None, refused("192.0.2.7"))]
+    #[case::a_range_written_with_a_netmask_takes_nothing(Some(list(&["192.0.2.0/255.255.255.0", "192.0.2.7/0.0.0.0"])), false, Some("192.0.2.7"), None, refused("192.0.2.7"))]
     #[case::an_entry_that_is_no_range_leaves_the_others(Some(list(&["not-an-address", "192.0.2.0/24"])), false, Some("192.0.2.7"), None, Ok(()))]
     #[case::a_zoned_entry_takes_only_its_zone(Some(list(&["fe80::1%3"])), false, Some("fe80::1"), None, refused("fe80::1"))]
     #[case::a_zoned_peer_is_in_no_range(Some(list(&["fe80::/10"])), false, Some("fe80::1%3"), None, refused("fe80::1%3"))]

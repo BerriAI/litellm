@@ -241,6 +241,9 @@ def _parse_client_address(client_ip: str | None) -> IPv4Address | IPv6Address:
 def _is_address_in_entry(client_address: IPv4Address | IPv6Address, entry: object) -> bool:
     if not isinstance(entry, str) or "%" in entry:
         return False
+    _, slash, prefix = entry.partition("/")
+    if slash and not (prefix.isascii() and prefix.isdigit()):
+        return False
     try:
         return client_address in parse_key_ip_network(entry)
     except ValueError:
