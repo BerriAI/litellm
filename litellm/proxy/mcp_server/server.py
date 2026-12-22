@@ -88,6 +88,7 @@ from litellm.proxy.mcp_server.oauth_utils import (
     well_known_root_suffix,
 )
 from litellm.proxy.mcp_server.scope_challenge import (
+    FORWARDED_TOKEN_HOLD_SECONDS,
     LISTING_METHODS,
     SCOPE_RESPONSE_KEY,
     MCPHeaderDeadline,
@@ -2693,6 +2694,32 @@ if MCP_AVAILABLE:
             header_deadline.extend(scoped_server.timeout if scoped_server.timeout is not None else MCP_CLIENT_TIMEOUT)
         return header_deadline
 
+    def _forwarded_token_call(
+        mcp_servers: Sequence[str] | None, scoped_server_endpoint: bool, body: bytes, client_ip: str | None
+    ) -> tuple[str | None, float | None]:
+        """The server a tool call addressed alone with the client's own token, and how long to hold its response."""
+        from litellm.proxy.mcp_server.upstream import checks_forwarded_token
+        from litellm.types.mcp import has_header
+
+        no_challenge: Final = (None, None)
+        if not scoped_server_endpoint or mcp_servers is None or len(mcp_servers) != 1:
+            return no_challenge
+        # A body cut off before its method may still be a tool call, and only a tool call raises the challenge.
+        peek_cut: Final = len(body) >= _MCP_ROUTING_PEEK_MAX_BYTES
+        if not is_tool_call_request(body) and not (
+            peek_cut and _jsonrpc_text_method(body.decode("utf-8", errors="replace")) in (None, "tools/call")
+        ):
+            return no_challenge
+        server: Final = operations.global_mcp_server_manager.get_mcp_server_by_identifier(
+            mcp_servers[0], client_ip=client_ip
+        )
+        # A configured Authorization header replaces the client's token, so signing in again cannot help.
+        if server is None or not server.is_client_forwarded_token or has_header(server.static_headers, "Authorization"):
+            return no_challenge
+        # Claim checks already held a response until the upstream answered, except for OpenAPI-backed servers.
+        waits: Final = checks_forwarded_token(server) and not server.spec_path
+        return mcp_servers[0], None if waits else FORWARDED_TOKEN_HOLD_SECONDS
+
     async def handle_streamable_http_mcp(scope: Scope, receive: Receive, send: Send) -> None:
         """Handle MCP requests through StreamableHTTP."""
         try:
@@ -2875,12 +2902,17 @@ if MCP_AVAILABLE:
                 return
 
             reauthorize_as: Final = _server_to_reauthorize(mcp_servers, scoped_server_endpoint, body, _client_ip)
+            forwarded_token_server, forwarded_token_hold = _forwarded_token_call(
+                mcp_servers, scoped_server_endpoint, body, _client_ip
+            )
             scope_response: Final = (
                 OAuthScopeResponse(
                     send,
                     get_request_base_url(StarletteRequest(scope)),
                     get_route_relative_request_path(scope),
                     reauthorize_as=reauthorize_as,
+                    forwarded_token_server=forwarded_token_server,
+                    forwarded_token_hold_seconds=forwarded_token_hold,
                     header_deadline=header_deadline,
                 )
                 if is_tool_call_request(body) or len(body) >= _MCP_ROUTING_PEEK_MAX_BYTES or reauthorize_as is not None

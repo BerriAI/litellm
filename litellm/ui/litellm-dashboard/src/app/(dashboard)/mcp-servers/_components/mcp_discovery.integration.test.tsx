@@ -158,6 +158,19 @@ describe("MCPDiscovery", () => {
     expect(onSelectServer).toHaveBeenCalledWith(githubServer);
   });
 
+  it("lets a keyboard user reach a server row and pick it", async () => {
+    const onSelectServer = vi.fn();
+    const user = userEvent.setup();
+    render(<MCPDiscovery {...defaultProps} onSelectServer={onSelectServer} />);
+    const row = await screen.findByRole("button", { name: "GitHub" });
+
+    for (let presses = 0; presses < 20 && document.activeElement !== row; presses += 1) await user.tab();
+    expect(row).toHaveFocus();
+    await user.keyboard("{Enter}");
+
+    expect(onSelectServer).toHaveBeenCalledWith(githubServer);
+  });
+
   it("offers a custom-server escape hatch", async () => {
     const onCustomServer = vi.fn();
     render(<MCPDiscovery {...defaultProps} onCustomServer={onCustomServer} />);

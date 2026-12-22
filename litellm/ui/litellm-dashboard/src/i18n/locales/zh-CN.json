@@ -7541,6 +7541,8 @@
       },
       "labels": {
         "llmExceptions": "LLM 异常",
+        "agentChangeProposed": "智能体变更已提出",
+        "agentChangeDecided": "智能体变更已处理",
         "llmTooSlow": "LLM 响应过慢",
         "llmRequestsHanging": "LLM 请求挂起",
         "budgetAlerts": "预算告警（API 密钥、用户）",
