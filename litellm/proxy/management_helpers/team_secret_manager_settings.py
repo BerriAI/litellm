@@ -21,8 +21,8 @@ SECRET_MANAGER_SETTINGS: Final = "secret_manager_settings"
 _RowT = TypeVar("_RowT", bound=BaseModel)
 _NOTHING_STORED: Final = object()
 MASKED_SECRET_WITHOUT_STORED_VALUE: Final = (
-    f"secret_manager_settings holds {CALLBACK_VARS_REDACTED} where this team has no stored credential. "
-    "Send the credential itself instead"
+    f"secret_manager_settings holds {CALLBACK_VARS_REDACTED} where no stored credential can be put back, "
+    "because this team has none there or the list holding it changed. Send the credential itself instead"
 )
 
 
