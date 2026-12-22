@@ -1816,8 +1816,10 @@ fn host_call_items(py: Python<'_>, dict: &Bound<'_, PyDict>, call: HostCall) -> 
             refused_ids,
             provider_refused_window,
             attempted,
+            pending,
         } => {
             dict.set_item("attempted", to_py(py, &attempted)?)?;
+            dict.set_item("pending", to_py(py, &pending)?)?;
             dict.set_item("shape", AttemptShape::from(shape))?;
             dict.set_item("refused_ids", PyList::new(py, refused_ids)?)?;
             dict.set_item("provider_refused_window", provider_refused_window)?;

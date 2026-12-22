@@ -102,6 +102,10 @@ struct FallbackHop {
 #[derive(Debug, Default)]
 struct FallbackChain {
     attempted: Vec<Tried>,
+    /// The targets the chains above the running level have left, nearest chain first.
+    pending: Vec<Pending>,
+    /// The pending targets a stream take-over starts with, which its level runs after its own.
+    resumed: Vec<Pending>,
     scopes: u32,
     provider_refused_window: bool,
     reached_a_deployment: bool,
@@ -145,6 +149,9 @@ enum Next {
     /// A weighted failover hop: the same group without the deployments already excluded.
     Failover(String, Arc<[String]>),
 }
+
+/// A fallback target a chain has not reached yet, with the order level it pins.
+pub type Pending = (FallbackTarget, Option<i64>);
 
 /// An attempt the chain already made (`fallback_attempt_key`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -548,6 +555,21 @@ impl<H: RouterHost> Call<'_, H> {
         }
         let (targets, order_path) =
             self.fallback_targets(&level, routed.as_deref(), served_as.as_deref(), &error);
+        let resumed = std::mem::take(&mut level.chain.resumed);
+        let targets = match resumed.is_empty() {
+            true => targets,
+            false => Some(
+                targets
+                    .into_iter()
+                    .flatten()
+                    .chain(
+                        resumed
+                            .into_iter()
+                            .map(|(target, order)| Next::Fallback(target, order)),
+                    )
+                    .collect(),
+            ),
+        };
         if !order_path {
             self.host.observe(&RouterEvent::FallingBack {
                 level: at.level,
@@ -656,6 +678,22 @@ impl<H: RouterHost> Call<'_, H> {
         targets: Vec<Next>,
     ) -> BoxFuture<'a, Result<RouterResponse<H::Response>, Option<Error>>> {
         Box::pin(async move {
+            let enclosing = level.chain.pending.clone();
+            let result = self.walk_fallbacks(level, targets, &enclosing).await;
+            level.chain.pending = enclosing;
+            result
+        })
+    }
+
+    /// [`Self::run_fallbacks`] with the chain's pending targets set for each hop: the rest of
+    /// `targets`, then `enclosing`.
+    fn walk_fallbacks<'a>(
+        &'a self,
+        level: &'a mut Level<'_>,
+        targets: Vec<Next>,
+        enclosing: &'a [Pending],
+    ) -> BoxFuture<'a, Result<RouterResponse<H::Response>, Option<Error>>> {
+        Box::pin(async move {
             let (snapshot, op, request, at) = (level.snapshot, level.op, level.request, level.at);
             let (target, chain) = (&level.target, &mut *level.chain);
             let max_fallbacks = request
@@ -692,7 +730,8 @@ impl<H: RouterHost> Call<'_, H> {
             // `kwargs["model"]` as a dict target's non-string `model` left it: later targets
             // without a `model` keep it.
             let mut unroutable: Option<Value> = None;
-            for next in targets {
+            let mut rest = targets.into_iter();
+            while let Some(next) = rest.next() {
                 let (tried, group, order) = match &next {
                     Next::Order(group, order) => {
                         // An order level of the group a pre-routing hook selected passes the
@@ -750,6 +789,15 @@ impl<H: RouterHost> Call<'_, H> {
                     continue;
                 }
                 chain.attempted.push(tried);
+                chain.pending = rest
+                    .as_slice()
+                    .iter()
+                    .filter_map(|later| match later {
+                        Next::Fallback(target, order) => Some((target.clone(), *order)),
+                        _ => None,
+                    })
+                    .chain(enclosing.iter().cloned())
+                    .collect();
                 if let Next::Fallback(fallback, _) = &next
                     && let Some(merged) = fallback.params()
                 {
@@ -1531,6 +1579,7 @@ impl<H: RouterHost> Call<'_, H> {
             refused_ids: inputs.refused_ids.clone(),
             provider_refused_window: level.chain.provider_refused_window,
             attempted: level.chain.attempted.clone(),
+            pending: level.chain.pending.clone(),
         };
         // Every attempt runs through the host; the core records its outcome itself, as far as the
         // request's `OutcomeCallbacks` reach, except a deferred stream's: its request counts now
@@ -1817,6 +1866,7 @@ impl<H: RouterHost> Call<'_, H> {
             refused_ids: Vec::new(),
             provider_refused_window: level.chain.provider_refused_window,
             attempted: level.chain.attempted.clone(),
+            pending: level.chain.pending.clone(),
         };
         match self.host.attempt(&attempt).await {
             Ok(output) => Ok(RouterResponse {

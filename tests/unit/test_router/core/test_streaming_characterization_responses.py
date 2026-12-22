@@ -299,6 +299,22 @@ async def test_a_dict_fallback_whose_stream_overflows_too_hands_the_stream_to_th
     assert host.deployments_called() == ["a", "a", "b"]
 
 
+async def test_a_fallback_whose_own_chain_leads_back_hands_the_stream_to_the_next_group_of_the_chain_above(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    overflows: Final = responses_stream(Event(CREATED), error=context_window())
+    host.answer("openai/a", overflows, overflows)
+    host.answer("openai/b", overflows)
+    host.answer("openai/c", fallback_ok())
+    core = build(
+        make_core,
+        model_list=[*GROUPS_AB, deployment("c", "c")],
+        fallbacks=[{"a": ["b"]}, {"b": [{"model": "a", "max_tokens": 5}, "c"]}],
+    )
+    assert await collect_event_types(await open_stream(core)) == [CREATED, TEXT_DELTA, COMPLETED]
+    assert host.deployments_called() == ["a", "b", "a", "c"]
+
+
 async def test_fallbacks_whose_streams_all_overflow_are_each_tried_once(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
@@ -395,7 +411,7 @@ async def test_after_text_the_output_ceiling_is_reduced_by_the_emitted_tokens(
     assert [call.kwargs["max_output_tokens"] for call in host.calls] == [100, 99]
 
 
-async def test_after_a_dict_fallbacks_text_the_output_ceiling_the_dict_set_is_reduced_by_the_emitted_tokens(
+async def test_after_a_dict_fallbacks_text_the_continuation_keeps_the_callers_reduced_ceiling_not_the_dicts(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
     host.answer(
@@ -405,11 +421,11 @@ async def test_after_a_dict_fallbacks_text_the_output_ceiling_the_dict_set_is_re
     )
     host.answer("openai/b", fallback_ok())
     core = build(make_core, fallbacks=[{"a": [{"model": "a", "max_output_tokens": 100}, "b"]}])
-    await collect_event_types(await open_stream(core))
+    await collect_event_types(await open_stream(core, max_output_tokens=50))
     assert [(call.kwargs["model"], call.kwargs.get("max_output_tokens")) for call in host.calls] == [
-        ("openai/a", None),
+        ("openai/a", 50),
         ("openai/a", 100),
-        ("openai/b", 99),
+        ("openai/b", 49),
     ]
 
 

@@ -11,9 +11,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::{
-    Failed, FallbackChain, FallbackHop, Level, Lists, Target, Tried, context_window_refusal,
-    counting, ends_call, fallback_lookup, group_members, refused_by_provider,
-    retry_deployment_count,
+    Failed, FallbackChain, FallbackHop, Level, Lists, Pending, Target, Tried,
+    context_window_refusal, counting, ends_call, fallback_lookup, group_members,
+    refused_by_provider, retry_deployment_count,
 };
 use crate::{
     Call, Router, RouterStateSnapshot,
@@ -44,8 +44,17 @@ pub struct StreamOrigin {
     committed_budget: Option<u32>,
     refused_ids: Vec<String>,
     provider_refused_window: bool,
-    /// What the fallback chain had tried when the attempt ran, which a take-over never tries again.
+    walked: Box<Walked>,
+}
+
+/// Where the fallback walk stood when a stream's attempt ran.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Walked {
+    /// What the chain had tried, which a take-over never tries again.
     attempted: Vec<Tried>,
+    /// The targets the chains above the attempt's level had left, which a take-over runs after
+    /// its own level's.
+    pending: Vec<Pending>,
 }
 
 /// A [`StreamOrigin`] as the Python host hands it back. It names the level without the
@@ -69,6 +78,7 @@ struct Document {
     refused_ids: Vec<String>,
     provider_refused_window: bool,
     attempted: Vec<Tried>,
+    pending: Vec<Pending>,
 }
 
 impl From<Document> for StreamOrigin {
@@ -88,7 +98,10 @@ impl From<Document> for StreamOrigin {
             committed_budget: document.committed_budget,
             refused_ids: document.refused_ids,
             provider_refused_window: document.provider_refused_window,
-            attempted: document.attempted,
+            walked: Box::new(Walked {
+                attempted: document.attempted,
+                pending: document.pending,
+            }),
         }
     }
 }
@@ -149,7 +162,10 @@ impl StreamOrigin {
             committed_budget: None,
             refused_ids: attempt.refused_ids.clone(),
             provider_refused_window: attempt.provider_refused_window,
-            attempted: attempt.attempted.clone(),
+            walked: Box::new(Walked {
+                attempted: attempt.attempted.clone(),
+                pending: attempt.pending.clone(),
+            }),
         }
     }
 
@@ -195,7 +211,7 @@ impl StreamOrigin {
     /// What a take-over never tries again: what the chain had tried when the attempt ran, and
     /// the requested group.
     fn tried(&self, request: &RouterRequest) -> Vec<Tried> {
-        let mut tried = self.attempted.clone();
+        let mut tried = self.walked.attempted.clone();
         let requested = Tried::Target(FallbackTarget::Name(request.model.clone()));
         if request.model != self.target.group && !tried.contains(&requested) {
             tried.push(requested);
@@ -219,6 +235,18 @@ impl StreamOrigin {
     /// resolved chain counts; a fallback hop counts what the chain has not tried.
     fn has_unattempted(&self, request: &RouterRequest, chain: Option<Vec<FallbackTarget>>) -> bool {
         chain.is_some_and(|chain| self.depth == 0 || self.has_untried(request, &chain))
+            || self.has_pending(request)
+    }
+
+    /// Whether a chain above the stream's level still has a target the walk would run.
+    fn has_pending(&self, request: &RouterRequest) -> bool {
+        let pending: Vec<FallbackTarget> = self
+            .walked
+            .pending
+            .iter()
+            .map(|(target, _)| target.clone())
+            .collect();
+        self.has_untried(request, &pending)
     }
 }
 
@@ -376,6 +404,8 @@ impl<H: RouterHost> Call<'_, H> {
                 || origin.provider_refused_window
                 || refused_by_provider(&failed.error),
             attempted: origin.tried(request),
+            pending: origin.walked.pending.clone(),
+            resumed: origin.walked.pending.clone(),
             ..FallbackChain::default()
         };
         let level = Level {
@@ -403,7 +433,8 @@ impl<H: RouterHost> Call<'_, H> {
         let mut chain = FallbackChain {
             provider_refused_window: origin.provider_refused_window
                 || failure.is_a("ContextWindowExceededError"),
-            attempted: origin.attempted.clone(),
+            attempted: origin.walked.attempted.clone(),
+            pending: origin.walked.pending.clone(),
             ..FallbackChain::default()
         };
         let level = Level {
@@ -760,7 +791,8 @@ fn chain_is_runnable(
     let max_fallbacks = request
         .max_fallbacks
         .unwrap_or(snapshot.settings.max_fallbacks);
-    origin.depth < max_fallbacks && origin.has_untried(request, chain)
+    origin.depth < max_fallbacks
+        && (origin.has_untried(request, chain) || origin.has_pending(request))
 }
 
 /// The chain the group matched in `context_window_fallbacks` is the only one the walk runs for a

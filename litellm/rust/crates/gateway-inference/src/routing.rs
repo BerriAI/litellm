@@ -664,6 +664,7 @@ mod tests {
             refused_ids: Vec::new(),
             provider_refused_window: false,
             attempted: Vec::new(),
+            pending: Vec::new(),
         }
     }
 

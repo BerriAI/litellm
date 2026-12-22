@@ -4230,6 +4230,17 @@ async fn served_while_every_stream_overflows(
     json!([{"primary": [{"model": "backup", "max_tokens": 24}, "context"]}]),
     &["p1", "b1", "c1"]
 )]
+#[case::a_chain_of_a_fallback_that_leads_back_to_the_first_group_ahead_of_another(
+    json!([
+        {"primary": ["backup"]},
+        {"backup": [{"model": "primary", "max_tokens": 5}, "context"]},
+    ]),
+    &["p1", "b1", "p1", "c1"]
+)]
+#[case::a_fallback_with_a_chain_of_its_own_ahead_of_another_group(
+    json!([{"primary": ["backup", "context"]}, {"backup": ["primary"]}]),
+    &["p1", "b1", "c1"]
+)]
 #[tokio::test]
 async fn a_fallback_whose_stream_fails_is_taken_over_by_the_next_target_the_call_has_not_tried(
     #[case] fallbacks: Value,
