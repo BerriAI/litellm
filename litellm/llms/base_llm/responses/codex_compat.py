@@ -34,6 +34,7 @@ from litellm.types.llms.openai import ResponseInputParam
 
 AGENT_MESSAGE_INPUT_ITEM_TYPE: Final = "agent_message"
 CONTEXT_COMPACTION_INPUT_ITEM_TYPE: Final = "context_compaction"
+FUNCTION_CALL_INPUT_ITEM_TYPE: Final = "function_call"
 LOCAL_SHELL_CALL_INPUT_ITEM_TYPE: Final = "local_shell_call"
 
 
@@ -118,6 +119,12 @@ def _normalize_local_shell_call_item(item: "Mapping[str, object]") -> "_Rewritte
     return rewritten
 
 
+def _normalize_function_call_item(item: "Mapping[str, object]") -> "tuple[object, str | None]":
+    if "encrypted_function_args" not in item or isinstance(item.get("arguments"), str):
+        return item, None
+    return {**item, "arguments": "{}"}, FUNCTION_CALL_INPUT_ITEM_TYPE
+
+
 def _normalize_input_item(item: object, keep_encrypted_agent_messages: bool) -> "tuple[object, str | None]":
     """Returns (normalized item, or None to drop it; original type when rewritten)."""
     mapping: Final = as_str_mapping(item)
@@ -130,6 +137,8 @@ def _normalize_input_item(item: object, keep_encrypted_agent_messages: bool) -> 
         return _normalize_agent_message_item(mapping), AGENT_MESSAGE_INPUT_ITEM_TYPE
     if item_type == CONTEXT_COMPACTION_INPUT_ITEM_TYPE:
         return _normalize_context_compaction_item(mapping), CONTEXT_COMPACTION_INPUT_ITEM_TYPE
+    if item_type == FUNCTION_CALL_INPUT_ITEM_TYPE:
+        return _normalize_function_call_item(mapping)
     if item_type == LOCAL_SHELL_CALL_INPUT_ITEM_TYPE:
         return _normalize_local_shell_call_item(mapping), LOCAL_SHELL_CALL_INPUT_ITEM_TYPE
     return item, None

@@ -1118,6 +1118,25 @@ class TestBedrockMantleCodexInputItemNormalization:
             self._USER_MESSAGE,
         ]
 
+    def test_function_call_with_only_encrypted_function_args_gets_empty_arguments(self, caplog):
+        function_call = {
+            "type": "function_call",
+            "name": "exec",
+            "call_id": "call_1",
+            "encrypted_function_args": "gAAAA==",
+        }
+        function_output = {"type": "function_call_output", "call_id": "call_1", "output": "done"}
+        original_call = copy.deepcopy(function_call)
+        with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+            body = self._transform(input=[self._USER_MESSAGE, function_call, function_output])
+        assert body["input"] == [
+            self._USER_MESSAGE,
+            {**original_call, "arguments": "{}"},
+            function_output,
+        ]
+        assert function_call == original_call
+        assert any("function_call" in record.getMessage() for record in caplog.records)
+
     def test_context_compaction_without_ciphertext_is_dropped(self):
         body = self._transform(
             input=[
