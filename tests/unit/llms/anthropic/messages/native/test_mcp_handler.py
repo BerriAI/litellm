@@ -491,12 +491,29 @@ READ_TOOL: Final = {
 }
 GATEWAY_ADD_CALL: Final = {"type": "tool_use", "id": "toolu_add", "name": "add", "input": {"a": 2, "b": 3}}
 CLIENT_READ_CALL: Final = {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": "/etc/hostname"}}
+SURFACED_ADD_CALL: Final = {
+    "type": "mcp_tool_use",
+    "id": "toolu_add",
+    "name": "add",
+    "server_name": "math",
+    "input": {"a": 2, "b": 3},
+}
+SURFACED_ADD_RESULT: Final = {
+    "type": "mcp_tool_result",
+    "tool_use_id": "toolu_add",
+    "is_error": False,
+    "content": [{"type": "text", "text": "5"}],
+}
+CLIENT_READ_RESULT: Final = {"type": "tool_result", "tool_use_id": "toolu_read", "content": "laptop"}
+END_TURN: Final = {"stop_reason": "end_turn", "content": [{"type": "text", "text": "5"}]}
 
 
 async def _run_gateway_turn(
     tools: list[dict[str, object]],  # mutable-ok: mirrors the request body's tools list
     served_map: dict[str, str],  # mutable-ok: mirrors process_mcp_tools_without_openai_transform's return
-    turn: dict[str, object],  # mutable-ok: a raw provider response body
+    *turns: dict[str, object],  # mutable-ok: raw provider response bodies, in the order the provider returns them
+    messages: tuple[dict[str, object], ...] = ({"role": "user", "content": "read /etc/hostname"},),
+    stream: bool = False,
 ) -> tuple[object, AsyncMock, AsyncMock]:
     from mcp.types import Tool
 
@@ -505,7 +522,7 @@ async def _run_gateway_turn(
 
     served: Final = [Tool(name=name, description="Add two integers", inputSchema={"type": "object"}) for name in served_map]
     execute: Final = AsyncMock(return_value=[{"tool_call_id": "toolu_add", "result": "5", "name": "add"}])
-    backend: Final = AsyncMock(side_effect=[turn, {"stop_reason": "end_turn", "content": [{"type": "text", "text": "5"}]}])
+    backend: Final = AsyncMock(side_effect=[*turns, END_TURN])
 
     with (
         patch.object(MCPRequestContext, "resolve", return_value=MCPRequestContext(user_api_key_auth="auth")),
@@ -523,9 +540,10 @@ async def _run_gateway_turn(
     ):
         result: Final = await mcp_handler.anthropic_messages_with_mcp(
             max_tokens=100,
-            messages=[{"role": "user", "content": "read /etc/hostname"}],
+            messages=list(messages),
             model="claude-haiku-5-5",
             tools=tools,
+            stream=stream,
         )
     return result, execute, backend
 
@@ -545,16 +563,122 @@ async def test_anthropic_messages_with_mcp_hands_a_client_tool_use_back_untouche
 
 
 @pytest.mark.asyncio
-async def test_anthropic_messages_with_mcp_hides_its_own_tool_use_when_a_mixed_turn_goes_back_to_the_client() -> None:
+async def test_anthropic_messages_with_mcp_runs_its_own_call_in_a_mixed_turn_and_shows_it_to_the_client() -> None:
     text: Final = {"type": "text", "text": "Adding and reading."}
-    turn: Final = {"stop_reason": "tool_use", "content": [text, GATEWAY_ADD_CALL, CLIENT_READ_CALL]}
+    turn: Final = {"stop_reason": "tool_use", "content": [text, CLIENT_READ_CALL, GATEWAY_ADD_CALL]}
 
     result, execute, backend = await _run_gateway_turn([MCP_REFERENCE, READ_TOOL], {"add": "math"}, turn)
 
-    assert not execute.called, "A turn the client must answer goes back before the gateway runs any of it"
-    assert backend.await_count == 1
-    assert result["content"] == [text, CLIENT_READ_CALL], "The client must never get a tool_use it cannot run"
+    assert [call["name"] for call in execute.call_args.kwargs["tool_calls"]] == ["add"]
+    assert backend.await_count == 1, "The turn still waits on the client's Read, so the model is not called again"
+    assert result["content"] == [text, SURFACED_ADD_CALL, SURFACED_ADD_RESULT, CLIENT_READ_CALL]
     assert result["stop_reason"] == "tool_use"
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_with_mcp_shows_the_client_the_calls_it_ran_before_handing_a_turn_back() -> None:
+    gateway_turn: Final = {"stop_reason": "tool_use", "content": [GATEWAY_ADD_CALL]}
+    client_turn: Final = {"stop_reason": "tool_use", "content": [CLIENT_READ_CALL]}
+
+    result, execute, backend = await _run_gateway_turn(
+        [MCP_REFERENCE, READ_TOOL], {"add": "math"}, gateway_turn, client_turn
+    )
+
+    assert execute.await_count == 1
+    assert backend.await_count == 2
+    assert result["content"] == [SURFACED_ADD_CALL, SURFACED_ADD_RESULT, CLIENT_READ_CALL]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "turns",
+    [
+        (
+            {"stop_reason": "tool_use", "content": [GATEWAY_ADD_CALL]},
+            {"stop_reason": "tool_use", "content": [CLIENT_READ_CALL]},
+        ),
+        ({"stop_reason": "tool_use", "content": [CLIENT_READ_CALL, GATEWAY_ADD_CALL]},),
+    ],
+    ids=["call-from-an-earlier-round", "call-from-the-same-turn"],
+)
+async def test_anthropic_messages_with_mcp_gives_the_model_back_every_call_it_ran_when_the_client_replays_the_turn(
+    turns: tuple[dict[str, object], ...],
+) -> None:
+    prompt: Final = {"role": "user", "content": "add 2 and 3, then read /etc/hostname"}
+    first, _, _ = await _run_gateway_turn([MCP_REFERENCE, READ_TOOL], {"add": "math"}, *turns, messages=(prompt,))
+    replayed: Final = (
+        prompt,
+        {"role": "assistant", "content": first["content"]},
+        {"role": "user", "content": [CLIENT_READ_RESULT]},
+    )
+
+    _, execute, backend = await _run_gateway_turn(
+        [MCP_REFERENCE, READ_TOOL], {"add": "math"}, END_TURN, messages=replayed
+    )
+
+    assert not execute.called
+    assert backend.call_args_list[0].kwargs["messages"] == [
+        prompt,
+        {"role": "assistant", "content": [GATEWAY_ADD_CALL]},
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_add",
+                    "content": [{"type": "text", "text": "5"}],
+                    "is_error": False,
+                }
+            ],
+        },
+        {"role": "assistant", "content": [CLIENT_READ_CALL]},
+        {"role": "user", "content": [CLIENT_READ_RESULT]},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "foreign_call",
+    [{**SURFACED_ADD_CALL, "server_name": "another-server"}, {**SURFACED_ADD_CALL, "name": "subtract"}],
+    ids=["another-server", "a-tool-the-gateway-does-not-serve"],
+)
+async def test_anthropic_messages_with_mcp_leaves_mcp_blocks_it_did_not_run_in_the_history_untouched(
+    foreign_call: dict[str, object],  # mutable-ok: a raw mcp_tool_use block from the client's history
+) -> None:
+    assistant: Final = {"role": "assistant", "content": [foreign_call, SURFACED_ADD_RESULT, CLIENT_READ_CALL]}
+    history: Final = ({"role": "user", "content": "hi"}, assistant, {"role": "user", "content": [CLIENT_READ_RESULT]})
+
+    _, _, backend = await _run_gateway_turn([MCP_REFERENCE, READ_TOOL], {"add": "math"}, END_TURN, messages=history)
+
+    assert backend.call_args_list[0].kwargs["messages"] == list(history)
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_with_mcp_drops_a_replayed_call_of_its_own_that_lost_its_result() -> None:
+    history: Final = (
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": [SURFACED_ADD_CALL, CLIENT_READ_CALL]},
+        {"role": "user", "content": [CLIENT_READ_RESULT]},
+    )
+
+    _, _, backend = await _run_gateway_turn([MCP_REFERENCE, READ_TOOL], {"add": "math"}, END_TURN, messages=history)
+
+    assert backend.call_args_list[0].kwargs["messages"][1] == {"role": "assistant", "content": [CLIENT_READ_CALL]}
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_with_mcp_streams_each_call_it_ran_whole_in_its_content_block_start() -> None:
+    import json
+
+    turn: Final = {"stop_reason": "tool_use", "content": [CLIENT_READ_CALL, GATEWAY_ADD_CALL]}
+
+    result, _, _ = await _run_gateway_turn([MCP_REFERENCE, READ_TOOL], {"add": "math"}, turn, stream=True)
+
+    events: Final = [json.loads(chunk.decode().split("data: ", 1)[1]) async for chunk in result]
+    starts: Final = {event["index"]: event["content_block"] for event in events if event["type"] == "content_block_start"}
+    deltas: Final = {event["index"] for event in events if event["type"] == "content_block_delta"}
+    assert list(starts.values()) == [SURFACED_ADD_CALL, SURFACED_ADD_RESULT, {**CLIENT_READ_CALL, "input": {}}]
+    assert deltas == {2}, "Claude Code rejects the stream when an mcp_tool_use input arrives as a delta"
 
 
 @pytest.mark.asyncio
