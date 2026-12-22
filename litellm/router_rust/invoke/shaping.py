@@ -862,8 +862,7 @@ def update_kwargs_with_deployment(
         credential_tag: Final = f"Credential: {credential_name}"
         existing_tags: Final = metadata.get("tags") or []  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
         if isinstance(existing_tags, list) and credential_tag not in existing_tags:
-            existing_tags.append(credential_tag)  # pyright: ignore[reportUnknownMemberType]  # the request's own tags list
-        metadata["tags"] = existing_tags
+            metadata["tags"] = [*existing_tags, credential_tag]
 
     from litellm.llms.github_copilot.app_auth import app_config
     from litellm.llms.github_copilot.per_user_auth import github_copilot_per_user_credential_name

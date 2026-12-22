@@ -309,6 +309,25 @@ async def test_deployment_tags_and_credential_name_join_the_request_tags(make_co
     assert sent["litellm_credential_name"] == "cred"
 
 
+async def test_a_tags_list_reused_across_requests_does_not_collect_other_credentials(
+    make_core: MakeCore, host: EndpointHost
+) -> None:
+    core: Final = make_core(
+        model_list=[
+            deployment("g", "d1", litellm_credential_name="cred-1"),
+            deployment("h", "d2", litellm_credential_name="cred-2"),
+        ]
+    )
+    tags: Final = ["team"]
+    await core.acompletion(model="g", messages=MESSAGES, metadata={"tags": tags})
+    await core.acompletion(model="h", messages=MESSAGES, metadata={"tags": tags})
+    assert [_bucket(_sent(host, index))["tags"] for index in (0, 1)] == [
+        ["team", "Credential: cred-1"],
+        ["team", "Credential: cred-2"],
+    ]
+    assert tags == ["team"]
+
+
 async def test_daily_reset_time_is_not_sent_to_the_host(make_core: MakeCore, host: EndpointHost):
     core: Final = make_core(model_list=[deployment("g", "d1")])
     await core.acompletion(model="g", messages=MESSAGES, daily_reset_time="00:00")
