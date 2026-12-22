@@ -15,6 +15,7 @@ class MockAICore:
     deployment_url: str
     token: respx.Route
     deployments: respx.Route
+    configuration: respx.Route
 
     def reject_token(self, route: respx.Route, authorization: str) -> None:
         accepted: Final = route.return_value
@@ -62,9 +63,12 @@ def aicore(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> Moc
             ]
         }
     )
-    respx_mock.get(f"{base_url}/lm/configurations/orchestration-config").respond(json={"executableId": "orchestration"})
+    configuration: Final = respx_mock.get(f"{base_url}/lm/configurations/orchestration-config").respond(
+        json={"executableId": "orchestration"}
+    )
     return MockAICore(
         deployment_url=deployment_url,
         token=respx_mock.post(f"{host}/auth/oauth/token"),
         deployments=deployments,
+        configuration=configuration,
     )

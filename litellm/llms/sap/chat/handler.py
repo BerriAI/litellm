@@ -26,16 +26,29 @@ class GenAIHubOrchestrationError(BaseLLMException):
         self.message = message
 
 
-def newest_orchestration_deployment_url(deployments: Sequence[tuple[str, str]]) -> str:
-    if not deployments:
-        raise GenAIHubOrchestrationError(
-            status_code=404,
-            message=(
-                "No orchestration deployment was found in the configured SAP AI Core resource group. "
-                "Create one there, or point AICORE_RESOURCE_GROUP at a resource group that has one."
-            ),
-        )
-    return max(deployments, key=lambda deployment: deployment[1])[0]
+def _is_orchestration_configuration(response: httpx.Response) -> bool:
+    return require_get(_DECODED_JSON.validate_python(response.json())).get("executableId") == "orchestration"
+
+
+def newest_orchestration_deployment_url(candidates: Sequence[tuple[str, str, httpx.Response]]) -> str:
+    """Pick the newest deployment out of (deployment URL, created at, configuration response) candidates."""
+    deployments: Final = tuple(
+        (url, created_at)
+        for url, created_at, configuration in candidates
+        if not configuration.is_error and _is_orchestration_configuration(configuration)
+    )
+    if deployments:
+        return max(deployments, key=lambda deployment: deployment[1])[0]
+    failed_lookup: Final = next((configuration for _, _, configuration in candidates if configuration.is_error), None)
+    if failed_lookup is not None:
+        raise GenAIHubOrchestrationError(status_code=failed_lookup.status_code, message=failed_lookup.text)
+    raise GenAIHubOrchestrationError(
+        status_code=404,
+        message=(
+            "No orchestration deployment was found in the configured SAP AI Core resource group. "
+            "Create one there, or point AICORE_RESOURCE_GROUP at a resource group that has one."
+        ),
+    )
 
 
 # -------------------------------

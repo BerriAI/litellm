@@ -207,24 +207,22 @@ class GenAIHubOrchestrationConfig(OpenAIGPTConfig):
             raise GenAIHubOrchestrationError(status_code=401, message=response.text)
         return response
 
-    def _is_orchestration_configuration(self, configuration_id: str) -> bool:
-        configuration: Final = _DECODED_JSON.validate_python(
-            self._get_from_ai_core(f"lm/configurations/{configuration_id}").json()
-        )
-        return require_get(configuration).get("executableId") == "orchestration"
-
     @cached_property
     def deployment_url(self) -> str:
         response: Final = self._get_from_ai_core("lm/deployments")
         if response.is_error:
             raise GenAIHubOrchestrationError(status_code=response.status_code, message=response.text)
         deployments: Final[AICoreDeploymentList] = response.json()
-        orchestration_deployments: Final = tuple(
-            (dep["deploymentUrl"], dep["createdAt"])
+        candidates: Final = tuple(
+            (
+                dep["deploymentUrl"],
+                dep["createdAt"],
+                self._get_from_ai_core(f"lm/configurations/{dep['configurationId']}"),
+            )
             for dep in deployments.get("resources", [])
-            if dep.get("scenarioId") == "orchestration" and self._is_orchestration_configuration(dep["configurationId"])
+            if dep.get("scenarioId") == "orchestration"
         )
-        return newest_orchestration_deployment_url(orchestration_deployments)
+        return newest_orchestration_deployment_url(candidates)
 
     def get_error_class(
         self, error_message: str, status_code: int, headers: dict[str, str] | httpx.Headers
