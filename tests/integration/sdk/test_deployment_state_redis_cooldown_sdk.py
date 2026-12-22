@@ -9,28 +9,19 @@ from typing import Final
 
 import pytest
 import pytest_asyncio
+from integration._support.client import eventually
 from integration._support.openai_wire import chat_reply
 from integration._support.wire import Reply, Request, Wire, wire_server
 from prometheus_client import REGISTRY
 
 import litellm
 from litellm.integrations.prometheus import PrometheusLogger
-from litellm.integrations.prometheus_helpers import deployment_state_series
-from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.router_api import RoutingContext
 from litellm.router_utils.cooldown_cache import CooldownCacheValue
 from litellm.router_utils.cooldown_callbacks import router_cooldown_event_callback
 
 FIRST_COOLDOWN_SECONDS: Final = 1.0
 LATER_COOLDOWN_SECONDS: Final = 300.0
-
-
-class ManualClock:
-    def __init__(self) -> None:
-        self.now = 0.0
-
-    def __call__(self) -> float:
-        return self.now
 
 
 @pytest.fixture
@@ -96,8 +87,6 @@ async def test_a_cooldown_written_again_to_redis_with_a_later_end_holds_the_grou
     upstream: Wire, cleanup: AsyncExitStack, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     model_id: Final = f"deployment-state-{uuid.uuid4()}"
-    clock: Final = ManualClock()
-    monkeypatch.setattr(deployment_state_series, "monotonic_seconds", clock)
     monkeypatch.setattr(litellm, "callbacks", [PrometheusLogger()])
     router: Final = litellm.Router(
         model_list=[
@@ -123,13 +112,15 @@ async def test_a_cooldown_written_again_to_redis_with_a_later_end_holds_the_grou
     cleanup.callback(router.retire)
     await report_cooldown(router, model_id, FIRST_COOLDOWN_SECONDS)
     await report_cooldown(router, model_id, LATER_COOLDOWN_SECONDS)
+    reported_at: Final = time.monotonic()
 
-    clock.now = FIRST_COOLDOWN_SECONDS + 0.5
+    await asyncio.to_thread(eventually, time.monotonic, lambda now: now > reported_at + FIRST_COOLDOWN_SECONDS)
     RoutingContext(router).health().cooldowns.cooldown_store.evict_local(model_id)
     with pytest.raises(litellm.RouterRateLimitError):
         await router.acompletion(model="prod-chat", messages=[{"role": "user", "content": "hi"}])
     await router.acompletion(model=model_id, messages=[{"role": "user", "content": "hi"}])
-    await asyncio.sleep(0)
-    await GLOBAL_LOGGING_WORKER.flush()
+    after_the_success: Final = await asyncio.to_thread(
+        eventually, lambda: deployment_states(model_id), lambda lines: lines.get("gpt-5.4-mini") == 0.0
+    )
 
-    assert deployment_states(model_id) == {"gpt-5.4-mini": 0.0, "prod-chat": 2.0}
+    assert after_the_success == {"gpt-5.4-mini": 0.0, "prod-chat": 2.0}
