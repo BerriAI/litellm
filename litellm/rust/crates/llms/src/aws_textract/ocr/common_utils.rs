@@ -17,6 +17,10 @@ const AWS_JSON_CONTENT_TYPE: &str = "application/x-amz-json-1.1";
 const TARGET_HEADER: &str = "X-Amz-Target";
 const CONTENT_TYPE_HEADER: &str = "Content-Type";
 const UNSUPPORTED_DOCUMENT: &str = "UnsupportedDocumentException";
+const THROTTLED: [&str; 2] = [
+    "ProvisionedThroughputExceededException",
+    "ThrottlingException",
+];
 const SYNC_API_GUIDANCE: &str = "aws_textract uses Textract's synchronous API, which reads a JPEG, PNG, or a single-page PDF or TIFF; other formats and multi-page documents are not supported";
 const SYNC_DOCUMENT_MAX_BYTES: usize = 10 * 1024 * 1024;
 
@@ -329,6 +333,11 @@ pub(super) fn error_class(body: String, status: u16, headers: reqwest::header::H
             message: error.message,
             guidance: SYNC_API_GUIDANCE,
         },
+        Ok(error) if THROTTLED.iter().any(|kind| error.kind.ends_with(kind)) => Error::Provider {
+            status: 429,
+            body,
+            headers: Box::new(headers),
+        },
         Ok(_) | Err(_) => Error::Provider {
             status,
             body,
@@ -564,6 +573,22 @@ mod tests {
         assert!(error.upstream_response().is_none());
         assert!(message.contains(provider_message), "{message}");
         assert!(message.contains(HINT), "{message}");
+    }
+
+    #[rstest]
+    #[case::over_the_account_quota("ProvisionedThroughputExceededException", 400)]
+    #[case::with_a_namespace("com.amazonaws.textract#ProvisionedThroughputExceededException", 400)]
+    #[case::throttled("ThrottlingException", 500)]
+    fn a_throttled_call_is_a_rate_limit(#[case] kind: &str, #[case] sent_status: u16) {
+        let body = json!({"__type": kind, "Message": "slow down"}).to_string();
+
+        let error = error_class(body.clone(), sent_status, reqwest::header::HeaderMap::new());
+
+        assert_eq!(error.http_status_code(), Some(429));
+        assert_eq!(
+            error.upstream_response().map(|response| response.body),
+            Some(body.as_str())
+        );
     }
 
     #[rstest]
