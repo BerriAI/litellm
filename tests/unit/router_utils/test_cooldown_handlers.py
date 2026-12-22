@@ -20,6 +20,7 @@ from prometheus_client.samples import Sample
 
 import litellm
 from litellm import Router
+from litellm.caching.caching import Cache
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_cache import RedisCache
@@ -1543,8 +1544,13 @@ async def test_deployment_state_returns_to_healthy_after_cooldown_when_group_nam
     clock.now = 5.0
     await in_flight["after"].answered()
     await await_scheduled_success_logging()
+    after_the_request_sent_before_the_report: Final = deployment_state_values("dep-1")
+    route.mock(return_value=httpx.Response(200, json=CHAT_COMPLETION))
+    await router.acompletion(model="prod-chat", messages=[{"role": "user", "content": "hi"}], **request_params)
+    await await_scheduled_success_logging()
 
     assert during_cooldown == [0.0, 2.0]
+    assert after_the_request_sent_before_the_report == [0.0, 2.0]
     assert deployment_state_values("dep-1") == [0.0, 0.0]
 
 
@@ -1582,6 +1588,13 @@ async def test_cooldown_without_request_history_labels_the_state_with_the_model_
         for sample in deployment_state_samples("dep-1")
     }
     assert labelled == {("prod-chat", "openai")}
+
+
+def succeed_with_a_provider_call_sent_now(prometheus_logger: PrometheusLogger, **series: object) -> None:
+    from litellm.integrations.prometheus import _logging_request
+
+    with _logging_request(time.time()):
+        prometheus_logger.set_deployment_healthy(**series)
 
 
 class ManualClock:
@@ -1678,10 +1691,10 @@ async def test_a_late_cooldown_event_ends_the_deployment_state_cooldown_when_the
     }
 
     clock.now = 2.9
-    prometheus_logger.set_deployment_healthy(**success)
+    succeed_with_a_provider_call_sent_now(prometheus_logger, **success)
     before_the_router_cooldown_ended: Final = deployment_state_values("dep-1")
     clock.now = 3.0
-    prometheus_logger.set_deployment_healthy(**success)
+    succeed_with_a_provider_call_sent_now(prometheus_logger, **success)
 
     assert before_the_router_cooldown_ended == [2.0]
     assert deployment_state_values("dep-1") == [0.0]
@@ -1750,10 +1763,10 @@ async def test_a_cooldown_written_again_while_it_runs_ends_the_deployment_state_
     }
 
     clock.now = first_deadline - 0.1
-    prometheus_logger.set_deployment_healthy(**success)
+    succeed_with_a_provider_call_sent_now(prometheus_logger, **success)
     before_the_first_deadline: Final = deployment_state_values("dep-1")
     clock.now = first_deadline
-    prometheus_logger.set_deployment_healthy(**success)
+    succeed_with_a_provider_call_sent_now(prometheus_logger, **success)
 
     assert before_the_first_deadline == [2.0]
     assert deployment_state_values("dep-1") == [0.0]
@@ -1835,8 +1848,9 @@ async def test_a_cooldown_event_arriving_after_the_router_cooldown_ended_lets_th
     (marked,) = deployment_state_samples("dep-1")
     marked_state: Final = marked.value
 
-    prometheus_logger.set_deployment_healthy(
-        **{label: marked.labels[label] for label in ("litellm_model_name", "model_id", "api_base", "api_provider")}
+    succeed_with_a_provider_call_sent_now(
+        prometheus_logger,
+        **{label: marked.labels[label] for label in ("litellm_model_name", "model_id", "api_base", "api_provider")},
     )
 
     assert marked_state == 2.0
@@ -2110,17 +2124,20 @@ PROD_CHAT_BASE: Final = "https://prod.example/v1"
 
 
 @pytest.mark.parametrize(
-    ("failed_before_the_report", "failed_after_the_report"),
+    ("failed_before_the_report", "failed_at", "failed_after_the_report", "group_line"),
     [
-        pytest.param((PROD_CHAT_BASE,), (), id="before_the_report"),
-        pytest.param((), (PROD_CHAT_BASE, "https://pod-0.example/v1"), id="after_the_known_end"),
+        pytest.param((PROD_CHAT_BASE,), 2.0, (), 2.0, id="before_the_report"),
+        pytest.param((), 2.0, (PROD_CHAT_BASE, "https://pod-0.example/v1"), 2.0, id="before_the_known_end"),
+        pytest.param((), 6.0, (PROD_CHAT_BASE, "https://pod-0.example/v1"), 1.0, id="after_the_known_end"),
     ],
 )
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown", "isolated_prometheus_registry")
 @pytest.mark.asyncio
-async def test_failures_on_the_line_a_label_filter_shares_with_the_group_line_leave_it_at_two(
+async def test_failures_on_the_line_a_label_filter_shares_with_the_group_line_leave_it_at_two_until_the_known_end(
     failed_before_the_report: Sequence[str],
+    failed_at: float,
     failed_after_the_report: Sequence[str],
+    group_line: float,
     monkeypatch: pytest.MonkeyPatch,
     deployment_state_samples: Callable[[str], list[Sample]],
 ) -> None:
@@ -2146,14 +2163,14 @@ async def test_failures_on_the_line_a_label_filter_shares_with_the_group_line_le
             litellm_model_name="gpt-5.4-mini", model_id="dep-1", api_base=api_base, api_provider="openai"
         )
     await report_router_cooldowns(router, clock, started, ((0.0, 5.0),))
-    clock.now = 6.0
+    clock.now = failed_at
     for api_base in failed_after_the_report:
         prometheus_logger.set_deployment_partial_outage(
             litellm_model_name="gpt-5.4-mini", model_id="dep-1", api_base=api_base, api_provider="openai"
         )
 
     assert {sample.labels["api_base"]: sample.value for sample in deployment_state_samples("dep-1")} == {
-        PROD_CHAT_BASE: 2.0,
+        PROD_CHAT_BASE: group_line,
         **dict.fromkeys(failed_after_the_report[1:], 1.0),
     }
 
@@ -2256,6 +2273,247 @@ async def test_a_group_line_a_label_filter_shares_between_two_deployments_stays_
 
     assert after_the_shorter_cooldown == {"prod-chat": 2.0, "gpt-5.4-mini": 0.0}
     assert exported_deployment_states() == {"prod-chat": 0.0, "gpt-5.4-mini": 0.0}
+
+
+@pytest.mark.usefixtures(
+    "_vcr_outcome_gate", "setup_and_teardown", "isolated_prometheus_registry", "proxy_server_imported"
+)
+@pytest.mark.asyncio
+async def test_a_deployment_that_recovered_while_another_held_their_shared_line_clears_it_after_both_cooldowns_ended(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+) -> None:
+    clock: Final = ManualClock()
+    monkeypatch.setattr(deployment_state_series, "monotonic_seconds", clock)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "prometheus_exclude_labels", ["model_id"])
+    monkeypatch.setattr(litellm, "callbacks", [PrometheusLogger()])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "prod-chat",
+                "litellm_params": {"model": "openai/gpt-5.4-mini", "api_key": "fake", "api_base": PROD_CHAT_BASE},
+                "model_info": {"id": model_id},
+            }
+            for model_id in ("dep-a", "dep-b")
+        ],
+        num_retries=0,
+    )
+    respx_mock.post(f"{PROD_CHAT_BASE}/chat/completions").mock(return_value=httpx.Response(200, json=CHAT_COMPLETION))
+    started: Final = time.time()
+    monkeypatch.setattr(cooldown_callbacks, "wall_seconds", lambda: started + clock.now)
+    await report_router_cooldowns(router, clock, started, ((0.0, 5.0),), deployment_id="dep-a")
+    await report_router_cooldowns(router, clock, started, ((0.0, 60.0),), deployment_id="dep-b")
+
+    clock.now = 5.0
+    await router.acompletion(model="dep-a", messages=[{"role": "user", "content": "hi"}])
+    await await_scheduled_success_logging()
+    while_the_longer_cooldown_runs: Final = exported_deployment_states()
+    clock.now = 60.0
+    await router.acompletion(model="dep-a", messages=[{"role": "user", "content": "hi"}])
+    await await_scheduled_success_logging()
+
+    assert while_the_longer_cooldown_runs == {"prod-chat": 2.0, "gpt-5.4-mini": 0.0}
+    assert exported_deployment_states() == {"prod-chat": 0.0, "gpt-5.4-mini": 0.0}
+
+
+@pytest.mark.usefixtures(
+    "_vcr_outcome_gate", "setup_and_teardown", "isolated_prometheus_registry", "proxy_server_imported"
+)
+@pytest.mark.asyncio
+async def test_a_deployment_moved_to_another_group_and_cooled_down_again_clears_both_group_lines_on_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    deployment_states_by_name: Callable[[str], dict[str, float]],
+) -> None:
+    clock: Final = ManualClock()
+    monkeypatch.setattr(deployment_state_series, "monotonic_seconds", clock)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [PrometheusLogger()])
+
+    def deployment_in(model_name: str) -> DeploymentTypedDict:
+        return {
+            "model_name": model_name,
+            "litellm_params": {"model": "openai/gpt-5.4-mini", "api_key": "fake"},
+            "model_info": {"id": "dep-1"},
+        }
+
+    router: Final = Router(model_list=[deployment_in("prod-chat")], num_retries=0)
+    respx_mock.post(url__regex=r".*/chat/completions$").mock(return_value=httpx.Response(200, json=CHAT_COMPLETION))
+    started: Final = time.time()
+    monkeypatch.setattr(cooldown_callbacks, "wall_seconds", lambda: started + clock.now)
+    await report_router_cooldowns(router, clock, started, ((0.0, 5.0),))
+    router.set_model_list([deployment_in("prod-chat-v2")])
+    await report_router_cooldowns(router, clock, started, ((6.0, 5.0),))
+
+    clock.now = 11.0
+    await router.acompletion(model="dep-1", messages=[{"role": "user", "content": "hi"}])
+    await await_scheduled_success_logging()
+
+    assert deployment_states_by_name("dep-1") == {"prod-chat": 0.0, "prod-chat-v2": 0.0, "gpt-5.4-mini": 0.0}
+
+
+@pytest.mark.parametrize(
+    ("failed_at", "group_line"),
+    [pytest.param(2.0, 2.0, id="before_the_known_end"), pytest.param(6.0, 1.0, id="after_the_known_end")],
+)
+@pytest.mark.usefixtures(
+    "_vcr_outcome_gate", "setup_and_teardown", "isolated_prometheus_registry", "proxy_server_imported"
+)
+@pytest.mark.asyncio
+async def test_a_provider_error_of_a_group_named_like_its_model_reads_one_once_the_known_end_passed(
+    failed_at: float,
+    group_line: float,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    deployment_state_values: Callable[[str], list[float]],
+) -> None:
+    clock: Final = ManualClock()
+    monkeypatch.setattr(deployment_state_series, "monotonic_seconds", clock)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [PrometheusLogger()])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpt-5.4-mini",
+                "litellm_params": {"model": "openai/gpt-5.4-mini", "api_key": "fake", "api_base": PROD_CHAT_BASE},
+                "model_info": {"id": "dep-1"},
+            }
+        ],
+        num_retries=0,
+    )
+    chat: Final = respx_mock.post(f"{PROD_CHAT_BASE}/chat/completions").mock(
+        return_value=httpx.Response(200, json=CHAT_COMPLETION)
+    )
+    await router.acompletion(model="gpt-5.4-mini", messages=[{"role": "user", "content": "hi"}])
+    await await_scheduled_success_logging()
+    started: Final = time.time()
+    monkeypatch.setattr(cooldown_callbacks, "wall_seconds", lambda: started + clock.now)
+    await report_router_cooldowns(router, clock, started, ((0.0, 5.0),))
+    bad_request: Final = {"error": {"message": "bad request", "type": "invalid_request_error"}}
+    chat.mock(return_value=httpx.Response(400, json=bad_request))
+
+    clock.now = failed_at
+    RoutingContext(router).health().cooldowns.cooldown_store.evict_local("dep-1")
+    with pytest.raises(litellm.BadRequestError):
+        await router.acompletion(model="gpt-5.4-mini", messages=[{"role": "user", "content": "hi"}])
+    await await_scheduled_success_logging()
+    after_the_provider_error: Final = deployment_state_values("dep-1")
+    chat.mock(return_value=httpx.Response(200, json=CHAT_COMPLETION))
+    clock.now = 6.0
+    RoutingContext(router).health().cooldowns.cooldown_store.evict_local("dep-1")
+    await router.acompletion(model="gpt-5.4-mini", messages=[{"role": "user", "content": "hi"}])
+    await await_scheduled_success_logging()
+
+    assert after_the_provider_error == [group_line]
+    assert deployment_state_values("dep-1") == [0.0]
+
+
+@pytest.mark.usefixtures(
+    "_vcr_outcome_gate", "setup_and_teardown", "isolated_prometheus_registry", "proxy_server_imported"
+)
+@pytest.mark.asyncio
+async def test_only_a_success_the_provider_answered_to_a_request_sent_after_the_report_clears_the_group_line(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    deployment_states_by_name: Callable[[str], dict[str, float]],
+) -> None:
+    clock: Final = ManualClock()
+    monkeypatch.setattr(deployment_state_series, "monotonic_seconds", clock)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [PrometheusLogger()])
+    monkeypatch.setattr(litellm, "cache", Cache())
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "prod-chat",
+                "litellm_params": {"model": "openai/gpt-5.4-mini", "api_key": "fake"},
+                "model_info": {"id": "dep-1"},
+            }
+        ],
+        num_retries=0,
+    )
+    route: Final = respx_mock.post(url__regex=r".*/chat/completions$").mock(
+        return_value=httpx.Response(200, json=CHAT_COMPLETION)
+    )
+    await router.acompletion(model="prod-chat", messages=[{"role": "user", "content": "cached"}], caching=True)
+    await await_scheduled_success_logging()
+    in_flight: Final = await send_held_at_the_upstream(
+        router, route, lambda: httpx.Response(200, json=CHAT_COMPLETION), ("sent_before_the_report",), {}
+    )
+    started: Final = time.time()
+    monkeypatch.setattr(cooldown_callbacks, "wall_seconds", lambda: started + clock.now)
+    await report_router_cooldowns(router, clock, started, ((0.0, 5.0),))
+
+    clock.now = 6.0
+    await in_flight["sent_before_the_report"].answered()
+    await await_scheduled_success_logging()
+    after_the_request_sent_before_the_report: Final = deployment_states_by_name("dep-1")["prod-chat"]
+    RoutingContext(router).health().cooldowns.cooldown_store.evict_local("dep-1")
+    await router.acompletion(model="prod-chat", messages=[{"role": "user", "content": "cached"}], caching=True)
+    await await_scheduled_success_logging()
+    after_a_cache_hit: Final = deployment_states_by_name("dep-1")["prod-chat"]
+    route.mock(return_value=httpx.Response(200, json=CHAT_COMPLETION))
+    await router.acompletion(model="prod-chat", messages=[{"role": "user", "content": "fresh"}])
+    await await_scheduled_success_logging()
+
+    assert route.call_count == 3
+    assert after_the_request_sent_before_the_report == 2.0
+    assert after_a_cache_hit == 2.0
+    assert deployment_states_by_name("dep-1") == {"gpt-5.4-mini": 0.0, "prod-chat": 0.0}
+
+
+def deployment_limit_model_ids(name: str) -> set[str]:
+    from prometheus_client import REGISTRY
+
+    families: Final = (family for family in REGISTRY.collect() if family.name == name)
+    return {
+        sample.labels["model_id"] for sample in itertools.chain.from_iterable(family.samples for family in families)
+    }
+
+
+@pytest.mark.parametrize(
+    ("request_params", "limit_model_id"),
+    [
+        pytest.param({}, "dep-1", id="plain_request"),
+        pytest.param(
+            {"litellm_metadata": {"user_api_key_hash": "hashed-key"}},
+            "None",
+            id="guardrail_planted_litellm_metadata_without_model_info",
+        ),
+    ],
+)
+@pytest.mark.usefixtures(
+    "_vcr_outcome_gate", "setup_and_teardown", "isolated_prometheus_registry", "proxy_server_imported"
+)
+@pytest.mark.asyncio
+async def test_the_deployment_limit_metrics_keep_the_model_id_they_read_from_the_request_model_info(
+    request_params: dict[str, dict[str, str]],
+    limit_model_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    deployment_state_values: Callable[[str], list[float]],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [PrometheusLogger()])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "prod-chat",
+                "litellm_params": {"model": "openai/gpt-5.4-mini", "api_key": "fake", "tpm": 1000, "rpm": 10},
+                "model_info": {"id": "dep-1"},
+            }
+        ],
+        num_retries=0,
+    )
+    respx_mock.post(url__regex=r".*/chat/completions$").mock(return_value=httpx.Response(200, json=CHAT_COMPLETION))
+
+    await router.acompletion(model="prod-chat", messages=[{"role": "user", "content": "hi"}], **request_params)
+    await await_scheduled_success_logging()
+
+    assert deployment_limit_model_ids("litellm_deployment_tpm_limit") == {limit_model_id}
+    assert deployment_limit_model_ids("litellm_deployment_rpm_limit") == {limit_model_id}
+    assert deployment_state_values("dep-1") == [0.0]
 
 
 def exported_deployment_states() -> dict[str, float]:

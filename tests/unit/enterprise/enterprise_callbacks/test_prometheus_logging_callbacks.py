@@ -1,6 +1,7 @@
 
 
 import asyncio
+import time
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Final, TypeAlias
@@ -37,6 +38,13 @@ REQUEST_SERIES: Final = {
     "api_provider": "openai",
 }
 LABELS_DERIVED_FROM_CONFIG: Final = {**REQUEST_SERIES, "litellm_model_name": "prod-chat", "api_base": ""}
+
+
+def succeed_with_a_provider_call_sent_now(prometheus_logger: PrometheusLogger, **series: object) -> None:
+    from litellm.integrations.prometheus import _logging_request
+
+    with _logging_request(time.time()):
+        prometheus_logger.set_deployment_healthy(**series)
 
 
 @pytest.fixture
@@ -1228,7 +1236,7 @@ def test_a_cooldown_writes_two_on_the_group_line_only_and_the_next_success_clear
     assert deployment_state_values("dep-1") == [request_line, 2.0]
     assert deployment_state_values("dep-2") == [0.0]
 
-    prometheus_logger.set_deployment_healthy(**REQUEST_SERIES)
+    succeed_with_a_provider_call_sent_now(prometheus_logger, **REQUEST_SERIES)
 
     assert deployment_state_values("dep-1") == [0.0, 0.0]
 
@@ -1236,13 +1244,13 @@ def test_a_cooldown_writes_two_on_the_group_line_only_and_the_next_success_clear
 def test_a_cooldown_leaves_the_request_line_as_its_requests_wrote_it_and_the_next_success_clears_the_group_line(
     prometheus_logger: PrometheusLogger, deployment_state_samples: Callable[[str], list[Sample]]
 ) -> None:
-    prometheus_logger.set_deployment_healthy(**REQUEST_SERIES)
+    succeed_with_a_provider_call_sent_now(prometheus_logger, **REQUEST_SERIES)
 
     prometheus_logger.set_deployment_complete_outage(**LABELS_DERIVED_FROM_CONFIG)
     during_cooldown: Final = {
         sample.labels["litellm_model_name"]: sample.value for sample in deployment_state_samples("dep-1")
     }
-    prometheus_logger.set_deployment_healthy(**REQUEST_SERIES)
+    succeed_with_a_provider_call_sent_now(prometheus_logger, **REQUEST_SERIES)
 
     assert during_cooldown == {"gpt-5.4-mini": 0.0, "prod-chat": 2.0}
     assert {sample.labels["litellm_model_name"]: sample.value for sample in deployment_state_samples("dep-1")} == {
@@ -1259,7 +1267,7 @@ def test_cooldown_before_any_request_series_is_cleared_by_the_next_success(
 
     assert deployment_state_values("dep-1") == [1.0, 2.0]
 
-    prometheus_logger.set_deployment_healthy(**REQUEST_SERIES)
+    succeed_with_a_provider_call_sent_now(prometheus_logger, **REQUEST_SERIES)
 
     assert deployment_state_values("dep-1") == [0.0, 0.0]
 
@@ -1267,7 +1275,7 @@ def test_cooldown_before_any_request_series_is_cleared_by_the_next_success(
 def test_failures_logged_during_the_cooldown_read_one_on_the_request_line_and_leave_the_group_line_at_two(
     prometheus_logger: PrometheusLogger, deployment_state_values: DeploymentStateValues
 ) -> None:
-    prometheus_logger.set_deployment_healthy(**REQUEST_SERIES)
+    succeed_with_a_provider_call_sent_now(prometheus_logger, **REQUEST_SERIES)
     prometheus_logger.set_deployment_complete_outage(**LABELS_DERIVED_FROM_CONFIG)
 
     prometheus_logger.set_deployment_partial_outage(**REQUEST_SERIES)
@@ -1275,7 +1283,7 @@ def test_failures_logged_during_the_cooldown_read_one_on_the_request_line_and_le
 
     assert deployment_state_values("dep-1") == [1.0, 2.0]
 
-    prometheus_logger.set_deployment_healthy(**REQUEST_SERIES)
+    succeed_with_a_provider_call_sent_now(prometheus_logger, **REQUEST_SERIES)
 
     assert deployment_state_values("dep-1") == [0.0, 0.0]
 
@@ -1287,7 +1295,7 @@ def test_a_second_cooldown_leaves_no_series_stuck_at_two_after_the_next_success(
     prometheus_logger.set_deployment_partial_outage(**REQUEST_SERIES)
     prometheus_logger.set_deployment_complete_outage(**LABELS_DERIVED_FROM_CONFIG)
 
-    prometheus_logger.set_deployment_healthy(**REQUEST_SERIES)
+    succeed_with_a_provider_call_sent_now(prometheus_logger, **REQUEST_SERIES)
 
     assert deployment_state_values("dep-1") == [0.0, 0.0]
 
@@ -1296,14 +1304,14 @@ def test_a_cooldown_leaves_every_request_line_of_the_deployment_as_its_requests_
     prometheus_logger: PrometheusLogger, deployment_state_values: DeploymentStateValues
 ) -> None:
     streaming_series: Final = {**REQUEST_SERIES, "api_base": "https://api.openai.com/v1/streaming"}
-    prometheus_logger.set_deployment_healthy(**REQUEST_SERIES)
+    succeed_with_a_provider_call_sent_now(prometheus_logger, **REQUEST_SERIES)
     prometheus_logger.set_deployment_partial_outage(**streaming_series)
 
     prometheus_logger.set_deployment_complete_outage(**LABELS_DERIVED_FROM_CONFIG)
 
     assert deployment_state_values("dep-1") == [0.0, 1.0, 2.0]
 
-    prometheus_logger.set_deployment_healthy(**REQUEST_SERIES)
+    succeed_with_a_provider_call_sent_now(prometheus_logger, **REQUEST_SERIES)
 
     assert deployment_state_values("dep-1") == [0.0, 0.0, 1.0]
 
@@ -1311,13 +1319,27 @@ def test_a_cooldown_leaves_every_request_line_of_the_deployment_as_its_requests_
 def test_a_failure_after_the_deployment_recovered_from_a_cooldown_is_a_partial_outage_again(
     prometheus_logger: PrometheusLogger, deployment_state_values: DeploymentStateValues
 ) -> None:
-    prometheus_logger.set_deployment_healthy(**REQUEST_SERIES)
+    succeed_with_a_provider_call_sent_now(prometheus_logger, **REQUEST_SERIES)
     prometheus_logger.set_deployment_complete_outage(**LABELS_DERIVED_FROM_CONFIG)
-    prometheus_logger.set_deployment_healthy(**REQUEST_SERIES)
+    succeed_with_a_provider_call_sent_now(prometheus_logger, **REQUEST_SERIES)
 
     prometheus_logger.set_deployment_partial_outage(**REQUEST_SERIES)
 
     assert deployment_state_values("dep-1") == [0.0, 1.0]
+
+
+def test_a_success_with_no_provider_call_time_leaves_the_group_line_at_two(
+    prometheus_logger: PrometheusLogger, deployment_state_values: DeploymentStateValues
+) -> None:
+    prometheus_logger.set_deployment_complete_outage(**LABELS_DERIVED_FROM_CONFIG)
+
+    prometheus_logger.set_deployment_healthy(**REQUEST_SERIES)
+
+    assert deployment_state_values("dep-1") == [0.0, 2.0]
+
+    succeed_with_a_provider_call_sent_now(prometheus_logger, **REQUEST_SERIES)
+
+    assert deployment_state_values("dep-1") == [0.0, 0.0]
 
 
 def test_a_success_leaves_the_partial_outage_of_another_series_alone_when_no_cooldown_happened(

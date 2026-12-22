@@ -28,20 +28,36 @@ ExportedLine: TypeAlias = Callable[[DeploymentStateSeries], Hashable]
 
 
 @dataclass(frozen=True, slots=True)
-class GroupLineHeld:
-    """A deployment's cooldown, holding the line of the series it was reported on at 2."""
+class CoolingDeployment:
+    """A deployment's cooldown, and the lines it holds at 2: one per series its cooldowns were reported on."""
 
-    series: DeploymentStateSeries
-    line: Hashable
+    lines: frozenset[Hashable]
     ends: tuple[float, ...]
+    reported_at: float
 
     def running(self, now: float) -> bool:
         """Whether the cooldown has a known end that ``now`` has not reached."""
         return now < min(self.ends, default=-math.inf)
 
+    def sent_after_report(self, sent_at: float | None) -> bool:
+        """Whether a request whose provider call started at ``sent_at`` was sent after the latest cooldown report."""
+        return sent_at is not None and sent_at >= self.reported_at
+
+
+@dataclass(frozen=True, slots=True)
+class HeldLine:
+    """A line held at 2, the series last reported on it, and the deployments holding it."""
+
+    series: DeploymentStateSeries
+    holders: frozenset[object]
+
 
 def monotonic_seconds() -> float:
     return time.monotonic()
+
+
+def wall_seconds() -> float:
+    return time.time()
 
 
 def each_series_its_own_line(series: DeploymentStateSeries) -> Hashable:
@@ -50,14 +66,18 @@ def each_series_its_own_line(series: DeploymentStateSeries) -> Hashable:
 
 class DeploymentStateSeriesTracker:
     """
-    A cooldown writes 2 on the series it is reported on, the deployment's model group line, and holds it there until
-    a success of that deployment after the cooldown's known end, which writes 0 on it. Failures never lower it. A
-    cooldown reported again ends no later than the earlier ones still running, as the router's in-memory cooldown
-    keeps its first deadline, unless its length replaces the earlier ones, as the latest cooldown written to Redis
-    does. A cooldown with no known length lasts until the next success. Requests write their own series, 0 on a
-    success and 1 on a failure, unless it is on a line a cooldown holds at 2. Series are told apart by
-    ``exported_line``, the line the metric exports each one on: under a label filter several deployments can hold one
-    line, which a success then clears only once none of them is inside its known cooldown.
+    A cooldown writes 2 on the series it is reported on, the deployment's model group line, and the deployment holds
+    that line there until it recovers: its first success after the cooldown's known end whose provider call started
+    after the latest cooldown report, which writes 0 on it. A success with no provider call, as a cache hit, or sent
+    before the report does not recover it. A cooldown with no known length ends at once. A deployment cooled down
+    again under another line, as after its model group or api_base changed, holds both. A cooldown reported again
+    ends no later than the earlier ones still running, as the router's in-memory cooldown keeps its first deadline,
+    unless its length replaces the earlier ones, as the latest cooldown written to Redis does. Requests write their
+    own series, 0 on a success and 1 on a failure. On a held line, a request writes nothing while a holder is inside
+    its known cooldown; after that, a failure writes 1 and only a success that recovers every holder writes 0. Series
+    are told apart by ``exported_line``, the line the metric exports each one on: under a label filter several
+    deployments can hold one line, and a recovered deployment keeps holding it while another holder is inside its
+    known cooldown.
     """
 
     def __init__(
@@ -65,71 +85,89 @@ class DeploymentStateSeriesTracker:
         write: Callable[[DeploymentState, object, object, object, object], None],
         lock: AbstractContextManager[object] | None = None,
         clock: Callable[[], float] | None = None,
+        wall_clock: Callable[[], float] | None = None,
         exported_line: ExportedLine = each_series_its_own_line,
     ) -> None:
         self._write = write
         self._clock: Final = monotonic_seconds if clock is None else clock
+        self._wall_clock: Final = wall_seconds if wall_clock is None else wall_clock
         self._line: Final = exported_line
-        self._held: dict[object, GroupLineHeld] = {}  # mutable-ok: emptied by each deployment's success after its end
-        self._holders: dict[Hashable, frozenset[object]] = {}  # mutable-ok: the deployments holding each line
+        self._cooling: dict[object, CoolingDeployment] = {}  # mutable-ok: emptied as each held line is cleared
+        self._held: dict[Hashable, HeldLine] = {}  # mutable-ok: emptied as each held line is cleared
         self._lock: AbstractContextManager[object] = Lock() if lock is None else lock
 
-    def healthy(self, series: DeploymentStateSeries) -> None:
+    def healthy(self, series: DeploymentStateSeries, sent_at: float | None = None) -> None:
         with self._lock:
-            held: Final = self._held.get(series.model_id)
-            if held is not None and not held.running(self._clock()):
-                self._release(series.model_id, held)
-            self._write_request(DeploymentState.HEALTHY, series)
+            cooling: Final = self._cooling.get(series.model_id)
+            if cooling is not None and self._recovered(cooling, sent_at):
+                self._recover(series.model_id, cooling)
+            self._write_request(DeploymentState.HEALTHY, series, sent_at)
 
     def partial_outage(self, series: DeploymentStateSeries) -> None:
         with self._lock:
-            self._write_request(DeploymentState.PARTIAL_OUTAGE, series)
+            self._write_request(DeploymentState.PARTIAL_OUTAGE, series, None)
 
     def complete_outage(self, derived_from_config: DeploymentStateSeries) -> None:
         with self._lock:
             model_id: Final = derived_from_config.model_id
-            earlier: Final = self._held.get(model_id)
+            line: Final = self._line(derived_from_config)
+            earlier: Final = self._cooling.get(model_id)
             now: Final = self._clock()
-            if earlier is not None:
-                self._stop_holding(model_id, earlier.line)
-            held: Final = GroupLineHeld(
-                series=derived_from_config,
-                line=self._line(derived_from_config),
+            self._cooling[model_id] = CoolingDeployment(
+                lines=(frozenset[Hashable]() if earlier is None else earlier.lines) | {line},
                 ends=() if earlier is None else tuple(end for end in earlier.ends if end > now),
+                reported_at=self._wall_clock(),
             )
-            self._held[model_id] = held
-            self._holders[held.line] = self._holders.get(held.line, frozenset()) | {model_id}
+            held: Final = self._held.get(line)
+            self._held[line] = HeldLine(
+                series=derived_from_config, holders=(frozenset[object]() if held is None else held.holders) | {model_id}
+            )
             self._write_series(DeploymentState.COMPLETE_OUTAGE, derived_from_config)
 
     def cooldown_lasts(self, model_id: object, seconds: float, *, replaces_earlier: bool = False) -> None:
         with self._lock:
-            held: Final = self._held.get(model_id)
-            if held is not None:
+            cooling: Final = self._cooling.get(model_id)
+            if cooling is not None:
                 end: Final = self._clock() + seconds
-                self._held[model_id] = replace(held, ends=(end,) if replaces_earlier else (*held.ends, end))
+                self._cooling[model_id] = replace(cooling, ends=(end,) if replaces_earlier else (*cooling.ends, end))
 
-    def _release(self, model_id: object, held: GroupLineHeld) -> None:
+    def _recovered(self, cooling: CoolingDeployment, sent_at: float | None) -> bool:
+        return not cooling.running(self._clock()) and cooling.sent_after_report(sent_at)
+
+    def _recover(self, model_id: object, cooling: CoolingDeployment) -> None:
         now: Final = self._clock()
-        others: Final = self._holders[held.line] - {model_id}
-        if any(self._held[other].running(now) for other in others):
-            del self._held[model_id]
-            self._holders[held.line] = others
-            return
-        for holder in (model_id, *others):
-            del self._held[holder]
-        del self._holders[held.line]
+        still_held: Final = frozenset(
+            line
+            for line in cooling.lines
+            if any(self._cooling[holder].running(now) for holder in self._held[line].holders - {model_id})
+        )
+        for line in cooling.lines - still_held:
+            self._clear(line)
+
+    def _clear(self, line: Hashable) -> None:
+        held: Final = self._held.pop(line)
+        for holder in held.holders:
+            still_held = self._cooling[holder].lines - {line}
+            if still_held:
+                self._cooling[holder] = replace(self._cooling[holder], lines=still_held)
+            else:
+                del self._cooling[holder]
         self._write_series(DeploymentState.HEALTHY, held.series)
 
-    def _stop_holding(self, model_id: object, line: Hashable) -> None:
-        others: Final = self._holders[line] - {model_id}
-        if others:
-            self._holders[line] = others
-        else:
-            del self._holders[line]
-
-    def _write_request(self, state: DeploymentState, series: DeploymentStateSeries) -> None:
-        if not self._holders or self._line(series) not in self._holders:
+    def _write_request(self, state: DeploymentState, series: DeploymentStateSeries, sent_at: float | None) -> None:
+        line: Final = self._line(series) if self._held else None
+        held: Final = None if line is None else self._held.get(line)
+        if held is None:
             self._write_series(state, series)
+            return
+        holders: Final = tuple(self._cooling[holder] for holder in held.holders)
+        if any(holder.running(self._clock()) for holder in holders):
+            return
+        if state == DeploymentState.HEALTHY:
+            if not all(holder.sent_after_report(sent_at) for holder in holders):
+                return
+            self._clear(line)
+        self._write_series(state, series)
 
     def _write_series(self, state: DeploymentState, series: DeploymentStateSeries) -> None:
         self._write(state, series.litellm_model_name, series.model_id, series.api_base, series.api_provider)
