@@ -50,6 +50,14 @@ describe("dailyActivityAggregatedCall", () => {
     );
   });
 
+  it("sends a model group filter as model_group and leaves model out", async () => {
+    const mockFetch = captureFetch();
+    await dailyActivityAggregatedCall("user", req({ modelGroup: "smart-router" }));
+    const params = requestedUrl(mockFetch).searchParams;
+    expect(params.get("model_group")).toBe("smart-router");
+    expect(params.has("model")).toBe(false);
+  });
+
   it.each<[DailyActivityEntity, string]>([
     ["user", "user_id"],
     ["team", "team_ids"],

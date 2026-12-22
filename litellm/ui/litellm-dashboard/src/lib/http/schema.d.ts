@@ -50564,6 +50564,7 @@ export interface components {
             safety_identifier?: string | null;
             /** Service Tier */
             service_tier?: string | null;
+            storage_routing?: components["schemas"]["ResponsesAPIStorageRouting"] | null;
             /** Store */
             store?: boolean | null;
             /** Stream */
@@ -50743,6 +50744,11 @@ export interface components {
             user?: string | null;
         } & {
             [key: string]: unknown;
+        };
+        /** ResponsesAPIStorageRouting */
+        ResponsesAPIStorageRouting: {
+            /** Routing Key */
+            routing_key?: string | null;
         };
         /** ResponsesAPIStreamOptions */
         ResponsesAPIStreamOptions: {
@@ -60113,6 +60119,7 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
+                model_group?: string | null;
                 api_key?: string | null;
                 exclude_agent_ids?: string | null;
                 timezone?: number | null;
@@ -60152,6 +60159,7 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
+                model_group?: string | null;
                 api_key?: string | null;
                 exclude_agent_ids?: string | null;
                 timezone?: number | null;
@@ -60231,6 +60239,7 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
+                model_group?: string | null;
                 api_key?: string | null;
                 exclude_agent_ids?: string | null;
                 timezone?: number | null;
@@ -60272,6 +60281,7 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
+                model_group?: string | null;
                 api_key?: string | null;
                 exclude_agent_ids?: string | null;
                 timezone?: number | null;
@@ -66617,6 +66627,7 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
+                model_group?: string | null;
                 api_key?: string | null;
                 exclude_end_user_ids?: string | null;
                 timezone?: number | null;
@@ -66657,6 +66668,7 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
+                model_group?: string | null;
                 api_key?: string | null;
                 exclude_end_user_ids?: string | null;
                 timezone?: number | null;
@@ -66738,6 +66750,7 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
+                model_group?: string | null;
                 api_key?: string | null;
                 exclude_end_user_ids?: string | null;
                 timezone?: number | null;
@@ -66780,6 +66793,7 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
+                model_group?: string | null;
                 api_key?: string | null;
                 exclude_end_user_ids?: string | null;
                 timezone?: number | null;
@@ -67729,6 +67743,7 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
+                model_group?: string | null;
                 api_key?: string | null;
                 exclude_end_user_ids?: string | null;
                 timezone?: number | null;
@@ -67769,6 +67784,7 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
+                model_group?: string | null;
                 api_key?: string | null;
                 exclude_end_user_ids?: string | null;
                 timezone?: number | null;
@@ -67850,6 +67866,7 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
+                model_group?: string | null;
                 api_key?: string | null;
                 exclude_end_user_ids?: string | null;
                 timezone?: number | null;
@@ -67892,6 +67909,7 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
+                model_group?: string | null;
                 api_key?: string | null;
                 exclude_end_user_ids?: string | null;
                 timezone?: number | null;
@@ -78971,6 +78989,7 @@ export interface operations {
                     safety_identifier?: string | null;
                     /** Service Tier */
                     service_tier?: string | null;
+                    storage_routing?: components["schemas"]["ResponsesAPIStorageRouting"] | null;
                     /** Store */
                     store?: boolean | null;
                     /** Stream */
@@ -79949,6 +79968,7 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
+                model_group?: string | null;
                 api_key?: string | null;
                 exclude_organization_ids?: string | null;
                 timezone?: number | null;
@@ -79988,6 +80008,7 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
+                model_group?: string | null;
                 api_key?: string | null;
                 exclude_organization_ids?: string | null;
                 timezone?: number | null;
@@ -80067,6 +80088,7 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
+                model_group?: string | null;
                 api_key?: string | null;
                 exclude_organization_ids?: string | null;
                 timezone?: number | null;
@@ -80108,6 +80130,7 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
+                model_group?: string | null;
                 api_key?: string | null;
                 exclude_organization_ids?: string | null;
                 timezone?: number | null;
@@ -82942,6 +82965,7 @@ export interface operations {
                     safety_identifier?: string | null;
                     /** Service Tier */
                     service_tier?: string | null;
+                    storage_routing?: components["schemas"]["ResponsesAPIStorageRouting"] | null;
                     /** Store */
                     store?: boolean | null;
                     /** Stream */
@@ -86826,6 +86850,7 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
+                model_group?: string | null;
                 api_key?: string | null;
                 tags?: string | null;
                 timezone?: number | null;
@@ -86864,6 +86889,7 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
+                model_group?: string | null;
                 api_key?: string | null;
                 tags?: string | null;
                 timezone?: number | null;
@@ -86941,6 +86967,7 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
+                model_group?: string | null;
                 api_key?: string | null;
                 tags?: string | null;
                 timezone?: number | null;
@@ -86981,6 +87008,7 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
+                model_group?: string | null;
                 api_key?: string | null;
                 tags?: string | null;
                 timezone?: number | null;
@@ -87525,6 +87553,7 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
+                model_group?: string | null;
                 api_key?: string | null;
                 exclude_team_ids?: string | null;
                 timezone?: number | null;
@@ -87564,6 +87593,7 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
+                model_group?: string | null;
                 api_key?: string | null;
                 exclude_team_ids?: string | null;
                 timezone?: number | null;
@@ -87643,6 +87673,7 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
+                model_group?: string | null;
                 api_key?: string | null;
                 exclude_team_ids?: string | null;
                 timezone?: number | null;
@@ -87684,6 +87715,7 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
+                model_group?: string | null;
                 api_key?: string | null;
                 exclude_team_ids?: string | null;
                 timezone?: number | null;
@@ -89730,6 +89762,8 @@ export interface operations {
                 end_date?: string | null;
                 /** @description Filter by specific model */
                 model?: string | null;
+                /** @description Filter by model group, the model_name requests were sent to. Use it for an auto-router, whose rows store the deployment that answered in model. */
+                model_group?: string | null;
                 /** @description Filter by reporting API key ID. Missing keys are reported as unattributed. For a literal key unattributed or a key starting with raw:, add an extra raw: prefix */
                 api_key?: string | null;
                 /** @description Filter by specific user ID. Admins can filter by any user or omit for global view. Non-admins must provide their own user_id. */
@@ -89775,6 +89809,8 @@ export interface operations {
                 end_date?: string | null;
                 /** @description Filter by specific model */
                 model?: string | null;
+                /** @description Filter by model group, the model_name requests were sent to. Use it for an auto-router, whose rows store the deployment that answered in model. */
+                model_group?: string | null;
                 /** @description Filter by reporting API key ID. Missing keys are reported as unattributed. For a literal key unattributed or a key starting with raw:, add an extra raw: prefix */
                 api_key?: string | null;
                 /** @description Filter by specific user ID. Admins can filter by any user or omit for global view. Non-admins must provide their own user_id. */
@@ -89821,6 +89857,8 @@ export interface operations {
                 end_date?: string | null;
                 /** @description Filter by specific model */
                 model?: string | null;
+                /** @description Filter by model group, the model_name requests were sent to. Use it for an auto-router, whose rows store the deployment that answered in model. */
+                model_group?: string | null;
                 /** @description Filter by reporting API key ID. Missing keys are reported as unattributed. For a literal key unattributed or a key starting with raw:, add an extra raw: prefix */
                 api_key?: string | null;
                 /** @description Filter by specific user ID. Admins can filter by any user or omit for global view. Non-admins must provide their own user_id. */
@@ -89914,6 +89952,8 @@ export interface operations {
                 end_date?: string | null;
                 /** @description Filter by specific model */
                 model?: string | null;
+                /** @description Filter by model group, the model_name requests were sent to. Use it for an auto-router, whose rows store the deployment that answered in model. */
+                model_group?: string | null;
                 /** @description Filter by reporting API key ID. Missing keys are reported as unattributed. For a literal key unattributed or a key starting with raw:, add an extra raw: prefix */
                 api_key?: string | null;
                 /** @description Filter by specific user ID. Admins can filter by any user or omit for global view. Non-admins must provide their own user_id. */
@@ -89960,6 +90000,8 @@ export interface operations {
                 end_date?: string | null;
                 /** @description Filter by specific model */
                 model?: string | null;
+                /** @description Filter by model group, the model_name requests were sent to. Use it for an auto-router, whose rows store the deployment that answered in model. */
+                model_group?: string | null;
                 /** @description Filter by reporting API key ID. Missing keys are reported as unattributed. For a literal key unattributed or a key starting with raw:, add an extra raw: prefix */
                 api_key?: string | null;
                 /** @description Filter by specific user ID. Admins can filter by any user or omit for global view. Non-admins must provide their own user_id. */
@@ -90008,6 +90050,8 @@ export interface operations {
                 end_date?: string | null;
                 /** @description Filter by specific model */
                 model?: string | null;
+                /** @description Filter by model group, the model_name requests were sent to. Use it for an auto-router, whose rows store the deployment that answered in model. */
+                model_group?: string | null;
                 /** @description Filter by reporting API key ID. Missing keys are reported as unattributed. For a literal key unattributed or a key starting with raw:, add an extra raw: prefix */
                 api_key?: string | null;
                 /** @description Filter by specific user ID. Admins can filter by any user or omit for global view. Non-admins must provide their own user_id. */
@@ -95463,6 +95507,7 @@ export interface operations {
                     safety_identifier?: string | null;
                     /** Service Tier */
                     service_tier?: string | null;
+                    storage_routing?: components["schemas"]["ResponsesAPIStorageRouting"] | null;
                     /** Store */
                     store?: boolean | null;
                     /** Stream */

@@ -1432,6 +1432,7 @@ const dailyActivityQuery = (
     start_date: formatDate(req.startTime),
     end_date: formatDate(req.endTime),
     model: req.model,
+    model_group: req.modelGroup,
     api_key: req.apiKey,
     [ENTITY_ID_QUERY_PARAM[entity]]: entityIdValue,
     ...(excludeParam

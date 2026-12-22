@@ -32,6 +32,7 @@ class EntityQuery:
     timezone_offset_minutes: int | None
     include_current_utc_day: bool
     team_ids: tuple[str, ...] | None = None
+    model_group: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +91,7 @@ def _build_scope(
             start_date=start_date,
             end_date=end_date,
             model=query.model,
+            model_group=query.model_group,
             timezone_offset_minutes=query.timezone_offset_minutes,
             include_current_utc_day=query.include_current_utc_day,
             team_ids=query.team_ids,
@@ -218,6 +220,11 @@ def _user_query(
     start_date: str | None = Query(default=None, description="Start date in YYYY-MM-DD format"),
     end_date: str | None = Query(default=None, description="End date in YYYY-MM-DD format"),
     model: str | None = Query(default=None, description="Filter by specific model"),
+    model_group: str | None = Query(
+        default=None,
+        description="Filter by model group, the model_name requests were sent to. "
+        "Use it for an auto-router, whose rows store the deployment that answered in model.",
+    ),
     api_key: str | None = Query(
         default=None,
         description="Filter by reporting API key ID. Missing keys are reported as unattributed. "
@@ -248,6 +255,7 @@ def _user_query(
         start_date=start_date,
         end_date=end_date,
         model=model,
+        model_group=model_group,
         timezone_offset_minutes=timezone,
         include_current_utc_day=include_current_utc_day,
     )
@@ -258,6 +266,7 @@ def _team_query(
     start_date: str | None = None,
     end_date: str | None = None,
     model: str | None = None,
+    model_group: str | None = None,
     api_key: str | None = None,
     exclude_team_ids: str | None = None,
     timezone: int | None = None,
@@ -269,6 +278,7 @@ def _team_query(
         start_date=start_date,
         end_date=end_date,
         model=model,
+        model_group=model_group,
         timezone_offset_minutes=timezone,
         include_current_utc_day=False,
     )
@@ -278,6 +288,7 @@ def _tag_query(
     start_date: str | None = None,
     end_date: str | None = None,
     model: str | None = None,
+    model_group: str | None = None,
     api_key: str | None = None,
     tags: str | None = None,
     timezone: int | None = None,
@@ -289,6 +300,7 @@ def _tag_query(
         start_date=start_date,
         end_date=end_date,
         model=model,
+        model_group=model_group,
         timezone_offset_minutes=timezone,
         include_current_utc_day=False,
     )
@@ -299,6 +311,7 @@ def _organization_query(
     start_date: str | None = None,
     end_date: str | None = None,
     model: str | None = None,
+    model_group: str | None = None,
     api_key: str | None = None,
     exclude_organization_ids: str | None = None,
     timezone: int | None = None,
@@ -310,6 +323,7 @@ def _organization_query(
         start_date=start_date,
         end_date=end_date,
         model=model,
+        model_group=model_group,
         timezone_offset_minutes=timezone,
         include_current_utc_day=False,
     )
@@ -320,6 +334,7 @@ def _customer_query(
     start_date: str | None = None,
     end_date: str | None = None,
     model: str | None = None,
+    model_group: str | None = None,
     api_key: str | None = None,
     exclude_end_user_ids: str | None = None,
     timezone: int | None = None,
@@ -333,6 +348,7 @@ def _customer_query(
         start_date=start_date,
         end_date=end_date,
         model=model,
+        model_group=model_group,
         timezone_offset_minutes=timezone,
         include_current_utc_day=False,
     )
@@ -343,6 +359,7 @@ def _agent_query(
     start_date: str | None = None,
     end_date: str | None = None,
     model: str | None = None,
+    model_group: str | None = None,
     api_key: str | None = None,
     exclude_agent_ids: str | None = None,
     timezone: int | None = None,
@@ -354,6 +371,7 @@ def _agent_query(
         start_date=start_date,
         end_date=end_date,
         model=model,
+        model_group=model_group,
         timezone_offset_minutes=timezone,
         include_current_utc_day=False,
     )

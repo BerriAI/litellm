@@ -81,6 +81,19 @@ def test_where_clause_binds_each_filter_as_a_single_array_parameter() -> None:
     )
 
 
+def test_where_clause_filters_by_model_group_between_model_and_api_keys() -> None:
+    scope = replace(_scope(entity_ids=None, api_keys=("key-1",), model="openai/gpt-test"), model_group="smart-router")
+
+    sql, params = build_where_clause(scope)
+
+    assert sql == (
+        "date >= $1 AND date <= $2 AND model = $3 AND "
+        "COALESCE(NULLIF(model_group, ''), NULLIF(model, ''), 'unknown-model-group') = $4 "
+        "AND api_key = ANY($5::text[])"
+    )
+    assert params == ("2026-01-01", "2026-01-31", "openai/gpt-test", "smart-router", ["key-1"])
+
+
 def test_where_clause_exclusion_keeps_null_entity_rows() -> None:
     scope = _scope(table=DailyActivityTable.TEAM, entity_ids=None, exclude_entity_ids=("litellm-dashboard",))
 

@@ -77,7 +77,8 @@ def build_where_clause(scope: DailyActivityScope, *, start_index: int = 1) -> tu
     has_entity_array: Final = scope.entity_ids is not None and bool(scope.entity_ids)
     exclusion_index: Final = entity_index + int(has_entity_array)
     model_index: Final = exclusion_index + int(bool(scope.exclude_entity_ids))
-    api_keys_index: Final = model_index + int(bool(scope.model))
+    model_group_index: Final = model_index + int(bool(scope.model))
+    api_keys_index: Final = model_group_index + int(bool(scope.model_group))
     team_index: Final = api_keys_index + int(bool(scope.api_keys))
     app_index: Final = team_index + int(scope.table is DailyActivityTable.CUSTOMER and scope.team_ids is not None)
     conditions: Final = (
@@ -103,6 +104,7 @@ def build_where_clause(scope: DailyActivityScope, *, start_index: int = 1) -> tu
             if scope.model
             else ()
         ),
+        *((f"{_MODEL_GROUP_EXPR} = ${model_group_index}",) if scope.model_group else ()),
         *(
             ("FALSE",)
             if scope.api_keys == ()
@@ -131,6 +133,7 @@ def build_where_clause(scope: DailyActivityScope, *, start_index: int = 1) -> tu
         *((list(scope.entity_ids or ()),) if has_entity_array else ()),
         *((list(scope.exclude_entity_ids),) if scope.exclude_entity_ids else ()),
         *((scope.model,) if scope.model else ()),
+        *((scope.model_group,) if scope.model_group else ()),
         *((list(scope.api_keys),) if scope.api_keys else ()),
         *((list(scope.team_ids),) if scope.table is DailyActivityTable.CUSTOMER and scope.team_ids is not None else ()),
         *((scope.app_id,) if scope.app_id is not None else ()),

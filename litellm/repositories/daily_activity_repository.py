@@ -433,7 +433,7 @@ class DailyActivityRepository:
                 if include_entity_breakdown
                 else None
             )
-            if not include_guardrails or scope.model:
+            if not include_guardrails or scope.model or scope.model_group:
                 return DailyReportSnapshot(groups, entities, None)
             async with db_span("daily_activity_transaction", None):
                 await transaction.execute_raw("SAVEPOINT optional_guardrails")
@@ -642,19 +642,33 @@ class DailyActivityRepository:
             if scope.exclude_entity_ids
             else {}
         )
+        model_filters: Final = (
+            *(
+                ({"OR": [{"model": None}, {"model": ""}, {"model": scope.model}]},)
+                if scope.model == UNKNOWN_MODEL_SPEND_LOG_MODEL
+                else ()
+            ),
+            *(
+                (
+                    {
+                        "OR": [
+                            {"model_group": scope.model_group},
+                            {"OR": [{"model_group": None}, {"model_group": ""}], "model": scope.model_group},
+                        ]
+                    },
+                )
+                if scope.model_group
+                else ()
+            ),
+        )
         conditions: Final = {
             "date": {"gte": adjusted_start, "lte": adjusted_end},
             **({"app_id": scope.app_id} if scope.app_id is not None else {}),
             **({"app_group_id": scope.app_group_id} if scope.app_group_id is not None else {}),
             **({scope.entity_id_field: {"in": list(scope.entity_ids)}} if scope.entity_ids is not None else {}),
             **exclusion_filter,
-            **(
-                {"AND": [{"OR": [{"model": None}, {"model": ""}, {"model": scope.model}]}]}
-                if scope.model == UNKNOWN_MODEL_SPEND_LOG_MODEL
-                else {"model": scope.model}
-                if scope.model
-                else {}
-            ),
+            **({"model": scope.model} if scope.model and scope.model != UNKNOWN_MODEL_SPEND_LOG_MODEL else {}),
+            **({"AND": list(model_filters)} if model_filters else {}),
             **({"api_key": {"in": list(scope.api_keys)}} if scope.api_keys is not None else {}),
         }
         count, rows = await asyncio.gather(

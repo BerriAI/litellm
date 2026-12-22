@@ -1,4 +1,4 @@
-import ResourceActivity from "@/components/UsagePage/ResourceActivity";
+import ResourceActivity, { modelActivityTarget } from "@/components/UsagePage/ResourceActivity";
 import { useActivityDateRange } from "@/app/(dashboard)/cost-optimization/_components/useDailyActivityRange";
 import { useModelCostMap } from "@/app/(dashboard)/hooks/models/useModelCostMap";
 import { useModelHub, useModelsInfo } from "@/app/(dashboard)/hooks/models/useModels";
@@ -755,7 +755,7 @@ export default function ModelInfoView({
           </TabsContent>
 
           <TabsContent value="activity">
-            <ResourceActivity scope="model" id={modelData.litellm_model_name} activity={activityDateRange} />
+            <ResourceActivity {...modelActivityTarget(modelData)} activity={activityDateRange} />
           </TabsContent>
 
           <TabsContent value="raw" keepMounted>

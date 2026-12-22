@@ -19,18 +19,31 @@ import { hasProxyWideSpendView, spendScopeUserId } from "@/utils/roles";
 import { EMPTY_DAILY_ACTIVITY_METADATA, toDailyData, type DailyActivityRequest } from "./dailyActivityApi";
 import { keyDetailFromResponse, overallUsageMetrics, reportingKeyId } from "./keyActivityData";
 import { matchesWildcard } from "@/lib/wildcard_routes";
+import { isAutoRouterDeployment, type AutoRouterParams } from "@/components/add_model/auto_router_strategies";
 
 interface ResourceActivityProps {
-  scope: "key" | "team" | "user" | "model";
+  scope: "key" | "team" | "user" | "model" | "model_group";
   id: string;
   activity?: ActivityDateRange;
 }
+
+interface ModelActivitySource {
+  model_name: string;
+  litellm_model_name: string;
+  litellm_params?: AutoRouterParams | null;
+}
+
+export const modelActivityTarget = (model: ModelActivitySource): Pick<ResourceActivityProps, "scope" | "id"> =>
+  isAutoRouterDeployment(model.litellm_params)
+    ? { scope: "model_group", id: model.model_name }
+    : { scope: "model", id: model.litellm_model_name };
 
 export default function ResourceActivity({ scope, id, activity }: ResourceActivityProps) {
   const { t } = useTranslation();
   const { accessToken, userId, userRole } = useAuthorized();
   const localActivity = useActivityDateRange();
   const { dateValue, onDateChange } = activity ?? localActivity;
+  const modelScoped = scope === "model" || scope === "model_group";
   const wildcard = scope === "model" && id.includes("*");
   const entity = scope === "team" ? "team" : "user";
   const entityId = scope === "team" || scope === "user" ? id : spendScopeUserId(userRole, userId);
@@ -48,8 +61,9 @@ export default function ResourceActivity({ scope, id, activity }: ResourceActivi
           entityIds: entityId ? [entityId] : null,
           apiKey,
           apiKeyLimit: 1,
-          includeEntityBreakdown: scope === "model" ? false : undefined,
+          includeEntityBreakdown: modelScoped ? false : undefined,
           model: scope === "model" && !wildcard ? id : undefined,
+          modelGroup: scope === "model_group" ? id : undefined,
           includeCurrentUtcDay: true,
         }
       : null;
@@ -108,7 +122,7 @@ export default function ResourceActivity({ scope, id, activity }: ResourceActivi
           {t(scope === "team" ? "shared.resourceActivity.teamScope" : "shared.resourceActivity.ownUsage")}
         </p>
       )}
-      {scope === "model" && (
+      {modelScoped && (
         <p className="text-sm text-muted-foreground">{t("shared.resourceActivity.modelScope", { model: id })}</p>
       )}
       {content}

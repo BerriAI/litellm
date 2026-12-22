@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import * as networking from "@/components/networking";
 import { EMPTY_DAILY_ACTIVITY_METADATA, type DailyActivityAggregatedResponse } from "./dailyActivityApi";
-import ResourceActivity from "./ResourceActivity";
+import ResourceActivity, { modelActivityTarget } from "./ResourceActivity";
 
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({ default: vi.fn() }));
 
@@ -43,6 +43,28 @@ const response: DailyActivityAggregatedResponse = {
     total_tokens: 4200,
   },
 };
+
+describe("modelActivityTarget", () => {
+  it("targets an auto-router by its public model name, since no spend row stores the strategy", () => {
+    expect(
+      modelActivityTarget({
+        model_name: "smart-router",
+        litellm_model_name: "auto_router/complexity_router",
+        litellm_params: { model: "auto_router/complexity_router" },
+      }),
+    ).toEqual({ scope: "model_group", id: "smart-router" });
+  });
+
+  it("targets a regular deployment by the model it calls", () => {
+    expect(
+      modelActivityTarget({
+        model_name: "fast",
+        litellm_model_name: "openai/example-model",
+        litellm_params: { model: "openai/example-model" },
+      }),
+    ).toEqual({ scope: "model", id: "openai/example-model" });
+  });
+});
 
 describe("ResourceActivity", () => {
   afterEach(() => vi.useRealTimers());
@@ -142,6 +164,16 @@ describe("ResourceActivity", () => {
     expect(networking.dailyActivityAggregatedCall).toHaveBeenCalledExactlyOnceWith(
       "user",
       expect.objectContaining({ model: undefined, includeEntityBreakdown: false }),
+    );
+  });
+
+  it("asks for an auto-router's usage by its model group and shows the returned totals", async () => {
+    vi.mocked(networking.dailyActivityAggregatedCall).mockResolvedValue(response);
+    render(<ResourceActivity scope="model_group" id="smart-router" />);
+    expect(await screen.findByText("$12.34")).toBeInTheDocument();
+    expect(networking.dailyActivityAggregatedCall).toHaveBeenCalledExactlyOnceWith(
+      "user",
+      expect.objectContaining({ model: undefined, modelGroup: "smart-router", includeEntityBreakdown: false }),
     );
   });
 

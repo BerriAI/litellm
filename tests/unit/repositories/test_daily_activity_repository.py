@@ -699,6 +699,29 @@ async def test_daily_rows_selects_the_table_and_applies_filters_and_pagination(
 
 
 @pytest.mark.asyncio
+async def test_daily_rows_model_group_filter_also_matches_rows_stored_without_a_group() -> None:
+    database = _FakeDatabase()
+    repository, _ = _repository(database)
+
+    await repository.daily_rows(replace(_scope(), model_group="smart-router"), page=1, page_size=10)
+
+    assert database.litellm_dailyuserspend.find_many_calls == [
+        {
+            "date": {"gte": "2026-01-01", "lte": "2026-01-31"},
+            "user_id": {"in": ["user-1"]},
+            "AND": [
+                {
+                    "OR": [
+                        {"model_group": "smart-router"},
+                        {"OR": [{"model_group": None}, {"model_group": ""}], "model": "smart-router"},
+                    ]
+                }
+            ],
+        }
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("empty", (False, True))
 async def test_customer_team_page_returns_loaded_metrics_and_retains_count_on_empty_pages(empty: bool) -> None:
     stored: Final = {
