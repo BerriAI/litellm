@@ -35,7 +35,6 @@ pub(in crate::admit) fn fields(_: &Admit, fields: &Map<String, Value>) -> Option
         ),
         ("unread_key", fields.keys().any(|key| !is_read(key))),
         ("call_controls", call_controls::unread_key(fields).is_some()),
-        ("cache_control", sent("cache_control").is_some()),
         ("thread", sent("thread").is_some()),
         ("diagnostics", sent("diagnostics").is_some()),
         (
@@ -90,6 +89,7 @@ mod tests {
     #[case::a_tool_the_provider_runs(
         r#","tools":[{"name":"get_weather","input_schema":{"type":"object"}},{"type":"web_search_20250305","name":"web_search"}]"#
     )]
+    #[case::automatic_caching(r#","cache_control":{"type":"ephemeral","ttl":"1h"}"#)]
     #[case::the_calls_controls(r#","timeout":30,"num_retries":0,"disable_fallbacks":true"#)]
     #[case::a_container_by_id(r#","container":"container_1""#)]
     #[case::safeguards_the_provider_answers(
@@ -109,7 +109,6 @@ mod tests {
     #[rstest]
     #[case::an_unknown_param(r#","not_a_param":1"#, "unread_key")]
     #[case::a_timeout_that_is_no_number(r#","timeout":"30""#, "call_controls")]
-    #[case::cache_control(r#","cache_control":{"type":"ephemeral"}"#, "cache_control")]
     #[case::thread(r#","thread":{"type":"create"}"#, "thread")]
     #[case::diagnostics_of_an_earlier_message(
         r#","diagnostics":{"previous_message_id":"msg_1"}"#,

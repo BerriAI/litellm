@@ -37,12 +37,11 @@ const HONORED_GENERAL_SETTINGS: [&str; 2] = ["supported_db_objects", "encryption
 const NEW_USER_PARAMS: &str = "default_internal_user_params";
 
 /// The `litellm_settings` keys a variable can fill, as `Config::with_environment` layers them.
-/// `reasoning_auto_summary` and `request_timeout` read their variables as Python does, so neither
-/// is here.
-const LAYERED: [&str; 11] = [
+/// `enable_anthropic_prompt_caching`, `reasoning_auto_summary` and `request_timeout` read their
+/// variables as Python does, so none of them is here.
+const LAYERED: [&str; 10] = [
     "litellm_settings.drop_params",
     "litellm_settings.modify_params",
-    "litellm_settings.enable_anthropic_prompt_caching",
     "litellm_settings.use_chat_completions_url_for_anthropic_messages",
     "litellm_settings.route_all_chat_openai_to_responses",
     "litellm_settings.gemini_live_defer_setup",
@@ -573,7 +572,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         priority_reservation_settings,
         cost_discount_config: _,
         modify_params,
-        enable_anthropic_prompt_caching,
+        enable_anthropic_prompt_caching: _,
         request_timeout,
         num_retries,
         max_fallbacks,
@@ -588,7 +587,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         success_callback: _,
         failure_callback: _,
         service_callback,
-        anthropic_prompt_caching_ttl,
+        anthropic_prompt_caching_ttl: _,
         model_cost_map_url,
         anthropic_beta_headers_url,
         additional_fields,
@@ -596,10 +595,8 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     set!(
         "litellm_settings.",
         [
-            anthropic_prompt_caching_ttl,
             anthropic_beta_headers_url,
         ],
-        on: [enable_anthropic_prompt_caching],
         by: [
             priority_reservation_settings => borrows,
             request_timeout => |_| unkept(config),
