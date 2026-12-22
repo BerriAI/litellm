@@ -43,7 +43,7 @@ def _serialize(value: object) -> str:
     try:
         if isinstance(value, BaseModel):
             return value.model_dump_json(warnings=False)
-        return json.dumps(value, default=_json_default)
+        return json.dumps(value, default=_json_default, ensure_ascii=False)
     except (TypeError, ValueError):
         return repr(value)
 
@@ -97,7 +97,7 @@ class InMemoryCache(BaseCache):
             if hasattr(value, "isoformat"):  # datetime objects
                 return True  # datetime strings are always small
 
-            return sys.getsizeof(_serialize(value)) / 1024 <= self.max_size_per_item
+            return len(_serialize(value).encode("utf-8", errors="replace")) / 1024 <= self.max_size_per_item
 
         except Exception:
             return False

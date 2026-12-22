@@ -307,6 +307,23 @@ def test_retained_manifest_bytes_count_toward_the_archive_cache_limit(
     assert _ARCHIVE_CACHE.get_cache(f"{name}:{stamp.isoformat()}") is None
 
 
+def test_an_archive_within_the_cache_limit_is_cached_whatever_its_manifest_declares(
+    index_enabled: None,
+) -> None:
+    stamp: Final = datetime(2026, 9, 6, 9, 0, tzinfo=timezone.utc)
+    name: Final = "litellm_skill_long_description"
+    description: Final = '"' * (MAX_CACHED_ARCHIVE_BYTES - 8192)
+    manifest: Final = f"---\nname: long-description\ndescription: '{description}'\n---\n".encode()
+    client: Final = client_for(skill(name, files={"s/SKILL.md": manifest}, updated_at=stamp))
+
+    response: Final = client.get(f"/v1/skills/{name}/archive")
+
+    assert response.status_code == 200
+    assert len(response.content) + len(manifest) <= MAX_CACHED_ARCHIVE_BYTES
+    cached: Final = _ARCHIVE_CACHE.get_cache(f"{name}:{stamp.isoformat()}")
+    assert cached is not None and cached.content == response.content
+
+
 def test_a_skill_edited_since_the_last_read_is_republished(index_enabled):
     stamp = datetime(2026, 9, 6, 9, 0, tzinfo=timezone.utc)
     before = client_for(skill("litellm_skill_edited", files={"s/SKILL.md": MANIFEST}, updated_at=stamp))
