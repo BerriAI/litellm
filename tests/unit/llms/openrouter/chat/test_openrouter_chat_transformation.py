@@ -600,20 +600,36 @@ def test_openrouter_non_reasoning_models_support_reasoning_params():
     assert "thinking" in supported_params
 
 
-def test_openrouter_reasoning_effort_max_maps_to_xhigh():
-    """
-    OpenRouter expects 'xhigh' instead of 'max' for reasoning_effort.
-    """
-    config = OpenrouterConfig()
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("effort", ["max", "xhigh"])
+def test_openrouter_sends_the_reasoning_effort_the_caller_asked_for(effort: str, stream: bool):
+    sent_bodies = []
 
-    result = config.map_openai_params(
-        non_default_params={"reasoning_effort": "max"},
-        optional_params={},
-        model="openrouter/deepseek/deepseek-r1",
-        drop_params=False,
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent_bodies.append(json.loads(request.content))
+        if stream:
+            return httpx.Response(200, text="data: [DONE]\n\n", headers={"content-type": "text/event-stream"})
+        return httpx.Response(
+            200,
+            json={
+                "id": "gen-1",
+                "object": "chat.completion",
+                "created": 1700000000,
+                "model": "z-ai/glm-5.4",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}],
+            },
+        )
+
+    litellm.completion(
+        model="openrouter/z-ai/glm-5.4",
+        messages=[{"role": "user", "content": "hi"}],
+        reasoning_effort=effort,
+        stream=stream,
+        api_key="<API_KEY>",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond))),
     )
 
-    assert result["reasoning_effort"] == "xhigh"
+    assert [body["reasoning_effort"] for body in sent_bodies] == [effort]
 
 
 def test_openrouter_reasoning_effort_max_does_not_mutate_caller_dict():
