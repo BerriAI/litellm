@@ -999,25 +999,31 @@ def requests_background_run(params: Mapping[str, object]) -> bool:
 
 
 _BACKGROUND_RUN_FIELDS: Final = frozenset({"background", "background_options"})
+_BACKGROUND_OPTIONS_FIELD: Final = frozenset({"background_options"})
+
+
+def _without_fields(
+    optional_params: Mapping[str, object], fields: frozenset[str]
+) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    kept: Final = {key: value for key, value in optional_params.items() if key not in fields}
+    extra_body: Final = as_str_mapping(optional_params.get("extra_body"))
+    if extra_body is None or fields.isdisjoint(extra_body):
+        return kept
+    return {**kept, "extra_body": {key: value for key, value in extra_body.items() if key not in fields}}
 
 
 def without_background(
     optional_params: Mapping[str, object],
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
-    kept: Final = {key: value for key, value in optional_params.items() if key not in _BACKGROUND_RUN_FIELDS}
-    extra_body: Final = as_str_mapping(optional_params.get("extra_body"))
-    if extra_body is None or _BACKGROUND_RUN_FIELDS.isdisjoint(extra_body):
-        return kept
-    return {
-        **kept,
-        "extra_body": {key: value for key, value in extra_body.items() if key not in _BACKGROUND_RUN_FIELDS},
-    }
+    return _without_fields(optional_params, _BACKGROUND_RUN_FIELDS)
 
 
 def without_dropped_background(params: Mapping[str, object]) -> Mapping[str, object]:
-    if not requests_background_run(params) or not drop_policy(params).drops("background"):
+    if not drop_policy(params).drops("background"):
         return params
-    return without_background(params)
+    return _without_fields(
+        params, _BACKGROUND_RUN_FIELDS if requests_background_run(params) else _BACKGROUND_OPTIONS_FIELD
+    )
 
 
 _DROP_BACKGROUND_HINT: Final = (
@@ -1044,10 +1050,13 @@ def unretrievable_background_run(
     )
 
 
-def background_unsupported_on_messages(model: str, custom_llm_provider: str | None) -> litellm.UnsupportedParamsError:
-    return litellm.UnsupportedParamsError(
+def reject_background_on_messages(model: str, params: Mapping[str, object]) -> None:
+    if not requests_background_run(params) or drop_policy(params).drops("background"):
+        return
+    provider_hint: Final = params.get("custom_llm_provider")
+    raise litellm.UnsupportedParamsError(
         model=model,
-        llm_provider=custom_llm_provider,
+        llm_provider=provider_hint if isinstance(provider_hint, str) else litellm.get_llm_provider(model=model)[1],
         message=(
             f"/v1/messages does not support parameters: ['background'], for model={model}. "
             "A background run answers with a response id the Anthropic Messages API has no way to retrieve. "

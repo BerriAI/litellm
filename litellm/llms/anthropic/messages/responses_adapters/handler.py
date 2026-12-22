@@ -292,22 +292,6 @@ def _forwarded_kwargs(extra_kwargs: Mapping[str, object] | None) -> Mapping[str,
     return extra_kwargs or {}
 
 
-def _served_provider(model: str, kwargs: Mapping[str, object]) -> str:
-    provider_hint: Final = kwargs.get("custom_llm_provider")
-    return provider_hint if isinstance(provider_hint, str) else litellm.get_llm_provider(model=model)[1]
-
-
-def _reject_background_run(model: str, kwargs: Mapping[str, object]) -> None:
-    from litellm.completion_extras.litellm_responses_transformation.transformation import (
-        background_unsupported_on_messages,
-        requests_background_run,
-    )
-
-    if not requests_background_run(kwargs) or drop_policy(kwargs).drops("background"):
-        return
-    raise background_unsupported_on_messages(model, _served_provider(model, kwargs))
-
-
 def _provider_returns_encrypted_reasoning(
     model: str, custom_llm_provider: object, deployment_model_info: object = None
 ) -> bool:
@@ -663,6 +647,7 @@ def _build_responses_kwargs(
     Build the kwargs dict to pass directly to litellm.responses() / litellm.aresponses().
     """
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        reject_background_on_messages,
         without_dropped_background,
     )
     from litellm.responses.bridge_check import drop_refused_forwarded_reasoning
@@ -681,7 +666,7 @@ def _build_responses_kwargs(
             llm_provider=target_provider if isinstance(target_provider, str) else None,
         )
     reject_malformed_text(messages, model, forwarded_kwargs)
-    _reject_background_run(model, forwarded_kwargs)
+    reject_background_on_messages(model, forwarded_kwargs)
     explicitly_dropped: Final = drop_policy(forwarded_kwargs).additional_drop_params
     explicitly_drops_mcp_servers: Final = "mcp_servers" in explicitly_dropped
     sent_mcp_servers: Final = None if explicitly_drops_mcp_servers else mcp_servers

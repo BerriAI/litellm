@@ -1846,6 +1846,36 @@ async def test_dropped_background_and_its_options_never_reach_openai(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("background_request", "sent_background"),
+    [
+        pytest.param({"background_options": {"completion_window": "8h"}}, None, id="options-alone"),
+        pytest.param(
+            {"background": False, "background_options": {"completion_window": "8h"}}, False, id="beside-false"
+        ),
+        pytest.param(
+            {"extra_body": {"background": False, "background_options": {"completion_window": "8h"}}},
+            False,
+            id="extra-body-beside-false",
+        ),
+    ],
+)
+async def test_drop_params_drops_background_options_without_a_background_run(
+    background_request: Mapping[str, object],
+    sent_background: bool | None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = _responses_upstream(respx_mock, monkeypatch)
+
+    await _send_messages(drop_params=True, **background_request)
+
+    body: Final = json.loads(upstream.calls.last.request.content)
+    assert "background_options" not in body
+    assert body.get("background") is sent_background
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "background_request",
     [{"background": False}, {"extra_body": {"background": False}}],
     ids=["top-level", "extra-body"],

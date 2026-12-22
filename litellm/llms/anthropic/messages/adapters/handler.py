@@ -1200,8 +1200,13 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         litellm_router: Final[Router | None] = _router_or_proxy_fallback(kwargs.pop("litellm_router", None))
 
         proxy_litellm_metadata, user_api_key_auth = _extract_proxy_litellm_metadata(kwargs)
+        from litellm.completion_extras.litellm_responses_transformation.transformation import (
+            reject_background_on_messages,
+        )
+
         request_kwargs: Final = _REQUEST_KWARGS.validate_python(kwargs)
         reject_malformed_text(messages, model, request_kwargs)
+        reject_background_on_messages(model, request_kwargs)
         drop_invalid_edits: Final = drops_unsupported_params(request_kwargs.get("drop_params"))
         sub_call_logging_kwargs: Final = proxy_sub_call_logging_kwargs(request_kwargs)
         sub_call_trace_id: Final = proxy_sub_call_trace_id(request_kwargs)
@@ -1325,8 +1330,13 @@ class LiteLLMMessagesToCompletionTransformationHandler:
                 **kwargs,
             )
 
+        from litellm.completion_extras.litellm_responses_transformation.transformation import (
+            reject_background_on_messages,
+        )
+
         sync_request_kwargs: Final = _REQUEST_KWARGS.validate_python(kwargs)
         reject_malformed_text(messages, model, sync_request_kwargs)
+        reject_background_on_messages(model, sync_request_kwargs)
 
         # Run the context_management polyfill on the sync path too so that
         # ``litellm.messages.create()`` callers don't silently lose edits like

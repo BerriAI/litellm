@@ -169,9 +169,19 @@ WEATHER_TOOL: Final = {
             True,
             id="chat-completions-url-flag-other-host",
         ),
+        pytest.param({"model": "openai/gpt-4o-mini", "stop_sequences": ["STOPPROBE"]}, False, id="stop-sequences"),
+        pytest.param(
+            {"model": "openai/gpt-4o-mini", "api_base": "https://gateway.example/v1"},
+            True,
+            id="chat-completions-url-flag-plain-chat-other-host",
+        ),
+        pytest.param(
+            {"model": "bedrock_mantle/openai.gpt-oss-120b", "aws_region_name": "us-east-1"}, False, id="mantle-chat-model"
+        ),
+        pytest.param({"model": "gemini/gemini-2.5-flash"}, False, id="gemini"),
     ],
 )
-async def test_background_on_the_chat_route_answers_400_before_a_responses_api_starts_the_run(
+async def test_background_on_the_chat_route_answers_400_before_any_upstream_call(
     monkeypatch: pytest.MonkeyPatch, deployment: Mapping[str, object], chat_completions_url: bool, stream: bool
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
@@ -193,26 +203,84 @@ async def test_background_on_the_chat_route_answers_400_before_a_responses_api_s
     assert any_call.call_count == 0
 
 
-@pytest.mark.asyncio
-async def test_background_on_the_chat_route_reaches_a_chat_completions_api_as_sent(
+def test_sync_background_on_the_chat_route_answers_400_before_any_upstream_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock(assert_all_called=False) as upstream:
+        any_call: Final = upstream.route().respond(500)
+        with pytest.raises(litellm.UnsupportedParamsError) as rejected:
+            litellm.anthropic.messages.create(
+                model="openai/gpt-4o-mini",
+                max_tokens=40,
+                messages=[{"role": "user", "content": "hi"}],
+                api_key="test-api-key",
+                stop_sequences=["STOPPROBE"],
+                background=True,
+            )
+
+    assert rejected.value.status_code == 400
+    assert any_call.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_background_answers_400_before_compaction_calls_the_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", True)
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.general_settings", {"context_management_summary_model": "azure/gpt-6-sol"}
+    )
+    monkeypatch.setenv("AZURE_API_BASE", "https://example.invalid")
+    monkeypatch.setenv("AZURE_API_KEY", "test-api-key")
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    with respx.mock(assert_all_called=False) as upstream:
+        any_call: Final = upstream.route().respond(500)
+        with pytest.raises(litellm.UnsupportedParamsError) as rejected:
+            await litellm.anthropic.messages.acreate(
+                model="azure/gpt-6-sol",
+                api_base="https://example.invalid",
+                api_version="2025-04-01-preview",
+                tools=[WEATHER_TOOL],
+                max_tokens=40,
+                messages=[{"role": "user", "content": "word " * 60000}],
+                api_key="test-api-key",
+                background=True,
+                context_management={
+                    "edits": [{"type": "compact_20260112", "trigger": {"type": "input_tokens", "value": 50000}}]
+                },
+            )
+
+    assert rejected.value.status_code == 400
+    assert any_call.call_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "background_request",
+    [
+        pytest.param({"background_options": {"completion_window": "8h"}}, id="options-alone"),
+        pytest.param({"background": False, "background_options": {"completion_window": "8h"}}, id="beside-false"),
+    ],
+)
+async def test_drop_params_on_the_chat_route_drops_background_options_without_a_background_run(
+    monkeypatch: pytest.MonkeyPatch, background_request: Mapping[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     with respx.mock as upstream:
-        chat: Final = upstream.post("https://bedrock-mantle.us-east-1.api.aws/v1/chat/completions").respond(
-            200, json=CHAT_COMPLETION
-        )
-        result: Final = await litellm.anthropic.messages.acreate(
-            model="bedrock_mantle/openai.gpt-oss-120b",
-            aws_region_name="us-east-1",
+        chat: Final = upstream.post("https://api.openai.com/v1/chat/completions").respond(200, json=CHAT_COMPLETION)
+        await litellm.anthropic.messages.acreate(
+            model="openai/gpt-4o-mini",
             max_tokens=40,
             messages=[{"role": "user", "content": "hi"}],
             api_key="test-api-key",
-            background=True,
+            stop_sequences=["STOPPROBE"],
+            drop_params=True,
+            **background_request,
         )
 
-    assert result["content"] == [{"type": "text", "text": "done"}]
-    assert json.loads(chat.calls.last.request.content)["background"] is True
+    body: Final = json.loads(chat.calls.last.request.content)
+    assert "background_options" not in body
+    assert body.get("background") == background_request.get("background")
 
 
 CONTAINER_RESPONSE: Final = {
