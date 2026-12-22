@@ -194,6 +194,9 @@ def _defer_fresh_stream_cost(result: object, cache_hit: bool | None) -> None:
         result.defer_response_cost_to_stream_end()
 
 
+STREAM_START_COST_IS_FIXED_MARGIN_ALONE: Final = "stream_start_cost_is_fixed_margin_alone"
+
+
 def _is_fresh_stream_head(result: object, logging_obj: LiteLLMLoggingObject, cache_hit: bool | None) -> bool:
     return logging_obj.stream is True and cache_hit is not True and not isinstance(result, BaseModel)
 
@@ -212,15 +215,19 @@ class ResponseMetadata:
         """Check if response type supports timing metrics"""
         return isinstance(self.result, (ModelResponse, EmbeddingResponse, TranscriptionResponse))
 
-    def _response_cost(
+    def _cost_params(
         self, logging_obj: LiteLLMLoggingObject, model: str | None, model_id: str | None, cache_hit: bool | None
-    ) -> float | None:
+    ) -> Mapping[str, object]:
+        if isinstance(self.result, PricedAtStreamEnd):
+            return {}
         response_cost: Final = logging_obj.response_cost_calculator(
             result=self.result, litellm_model_name=model, router_model_id=model_id, cache_hit=cache_hit
         )
-        if _is_fresh_stream_head(self.result, logging_obj, cache_hit):
-            return logging_obj.stream_start_cost_without_fixed_margin(self.result, response_cost, model, model_id)
-        return response_cost
+        if _is_fresh_stream_head(
+            self.result, logging_obj, cache_hit
+        ) and logging_obj.stream_start_cost_is_fixed_margin_alone(self.result, response_cost, model, model_id):
+            return {"response_cost": response_cost, STREAM_START_COST_IS_FIXED_MARGIN_ALONE: True}
+        return {"response_cost": response_cost}
 
     def set_hidden_params(
         self,
@@ -240,11 +247,7 @@ class ResponseMetadata:
         ## ADD OTHER HIDDEN PARAMS
         model_info: Final = kwargs.get("model_info", {}) or {}
         model_id: Final = model_info.get("id", None)
-        cost_params: Final = (
-            {}
-            if isinstance(self.result, PricedAtStreamEnd)
-            else {"response_cost": self._response_cost(logging_obj, model, model_id, cache_hit)}
-        )
+        cost_params: Final = self._cost_params(logging_obj, model, model_id, cache_hit)
         new_params: Final = {
             "litellm_call_id": getattr(logging_obj, "litellm_call_id", None),
             "api_base": _reported_api_base(

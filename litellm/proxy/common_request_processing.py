@@ -139,6 +139,9 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.llm_response_utils.get_headers import (
     get_response_headers,
 )
+from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
+    STREAM_START_COST_IS_FIXED_MARGIN_ALONE,
+)
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import configuration_update_tool_definitions
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
@@ -3058,6 +3061,15 @@ def stream_response_cost_header_value(
     return _response_cost_header_value(hidden_params)
 
 
+def without_fixed_margin_only_cost(
+    headers: Mapping[str, str], hidden_params: Mapping[str, object]
+) -> Mapping[str, str]:
+    """A stream's headers without a total cost that is only the fixed margin, charged before any usage is known."""
+    if hidden_params.get(STREAM_START_COST_IS_FIXED_MARGIN_ALONE) is not True:
+        return headers
+    return {name: value for name, value in headers.items() if name != "x-litellm-response-cost"}
+
+
 def _failed_request_response_cost(
     request_data: Mapping[str, object],
     logging_obj: LiteLLMLoggingObj | None,
@@ -4504,20 +4516,23 @@ class ProxyBaseLLMRequestProcessing:
         """The streaming response headers describing `hidden_params`' deployment."""
         return MappingProxyType(
             {
-                **ProxyBaseLLMRequestProcessing.get_custom_headers(
-                    user_api_key_dict=user_api_key_dict,
-                    call_id=logging_obj.litellm_call_id,
-                    model_id=self._get_model_id_from_response(hidden_params, self.data),
-                    cache_key=hidden_params.get("cache_key") or "",
-                    api_base=hidden_params.get("api_base") or "",
-                    version=version,
-                    response_cost=stream_response_cost_header_value(served_image, hidden_params, logging_obj),
-                    model_region=getattr(user_api_key_dict, "allowed_model_region", ""),
-                    fastest_response_batch_completion=hidden_params.get("fastest_response_batch_completion"),
-                    request_data=self.data,
-                    hidden_params=hidden_params,
-                    litellm_logging_obj=logging_obj,
-                    **(hidden_params.get("additional_headers") or MappingProxyType({})),
+                **without_fixed_margin_only_cost(
+                    ProxyBaseLLMRequestProcessing.get_custom_headers(
+                        user_api_key_dict=user_api_key_dict,
+                        call_id=logging_obj.litellm_call_id,
+                        model_id=self._get_model_id_from_response(hidden_params, self.data),
+                        cache_key=hidden_params.get("cache_key") or "",
+                        api_base=hidden_params.get("api_base") or "",
+                        version=version,
+                        response_cost=stream_response_cost_header_value(served_image, hidden_params, logging_obj),
+                        model_region=getattr(user_api_key_dict, "allowed_model_region", ""),
+                        fastest_response_batch_completion=hidden_params.get("fastest_response_batch_completion"),
+                        request_data=self.data,
+                        hidden_params=hidden_params,
+                        litellm_logging_obj=logging_obj,
+                        **(hidden_params.get("additional_headers") or MappingProxyType({})),
+                    ),
+                    hidden_params,
                 ),
                 **callback_headers,
             }

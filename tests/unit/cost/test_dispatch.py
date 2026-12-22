@@ -55,7 +55,11 @@ from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse, OCRUs
 from litellm.llms.base_llm.search.transformation import SearchResponse, SearchResult
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.xai.common_utils import USD_TICKS_PER_DOLLAR
-from litellm.proxy.common_request_processing import cost_headers, stream_response_cost_header_value
+from litellm.proxy.common_request_processing import (
+    cost_headers,
+    stream_response_cost_header_value,
+    without_fixed_margin_only_cost,
+)
 from litellm.types.agents import LiteLLMSendMessageResponse
 from litellm.types.decisions import DecisionsResponse, DecisionsUsage
 from litellm.types.llms.base import CachedTokensDetails
@@ -13478,16 +13482,20 @@ async def test_stream_wrapper_charges_the_fixed_margin_with_the_final_cost_not_a
         **_CUSTOM_PRICING_RATES,
     )
 
-    headers_at_start: Final = cost_headers(
-        stream_response_cost_header_value(False, stream._hidden_params, stream.logging_obj), stream.logging_obj
+    cost_at_start: Final = stream._hidden_params["response_cost"]
+    headers_at_start: Final = without_fixed_margin_only_cost(
+        cost_headers(
+            stream_response_cost_header_value(False, stream._hidden_params, stream.logging_obj), stream.logging_obj
+        ),
+        stream._hidden_params,
     )
     _ = [chunk async for chunk in stream]
 
     assert (
-        float(headers_at_start["x-litellm-response-cost"] or 0),
-        float(headers_at_start["x-litellm-response-cost-margin-amount"] or 0),
+        headers_at_start.get("x-litellm-response-cost"),
+        cost_at_start,
         stream._hidden_params["response_cost"],
-    ) == (0.0, fixed_margin, pytest.approx(_CUSTOM_PRICING_EXPECTED_COST * 1.1 + fixed_margin))
+    ) == (None, fixed_margin, pytest.approx(_CUSTOM_PRICING_EXPECTED_COST * 1.1 + fixed_margin))
 
 
 @pytest.mark.usefixtures("isolated_pricing_registry")
@@ -13516,13 +13524,17 @@ async def test_stream_wrapper_keeps_the_fixed_margin_at_stream_start_when_the_mo
         **free_rates,
     )
 
-    headers_at_start: Final = cost_headers(
-        stream_response_cost_header_value(False, stream._hidden_params, stream.logging_obj), stream.logging_obj
+    cost_at_start: Final = stream._hidden_params["response_cost"]
+    headers_at_start: Final = without_fixed_margin_only_cost(
+        cost_headers(
+            stream_response_cost_header_value(False, stream._hidden_params, stream.logging_obj), stream.logging_obj
+        ),
+        stream._hidden_params,
     )
     _ = [chunk async for chunk in stream]
 
     assert (
-        float(headers_at_start["x-litellm-response-cost"] or 0),
+        float(headers_at_start.get("x-litellm-response-cost") or 0),
         stream._hidden_params["response_cost"],
     ) == (fixed_margin, pytest.approx(fixed_margin))
 
@@ -13573,16 +13585,20 @@ async def test_responses_stream_charges_the_fixed_margin_with_the_final_cost_not
         **_CUSTOM_PRICING_RATES,
     )
 
-    headers_at_start: Final = cost_headers(
-        stream_response_cost_header_value(False, stream._hidden_params, stream.logging_obj), stream.logging_obj
+    cost_at_start: Final = stream._hidden_params["response_cost"]
+    headers_at_start: Final = without_fixed_margin_only_cost(
+        cost_headers(
+            stream_response_cost_header_value(False, stream._hidden_params, stream.logging_obj), stream.logging_obj
+        ),
+        stream._hidden_params,
     )
     _ = [event async for event in stream]
 
     assert (
-        float(headers_at_start["x-litellm-response-cost"] or 0),
-        float(headers_at_start["x-litellm-response-cost-margin-amount"] or 0),
+        headers_at_start.get("x-litellm-response-cost"),
+        cost_at_start,
         stream.logging_obj.model_call_details["response_cost"],
-    ) == (0.0, fixed_margin, pytest.approx(_CUSTOM_PRICING_EXPECTED_COST * 1.1 + fixed_margin))
+    ) == (None, fixed_margin, pytest.approx(_CUSTOM_PRICING_EXPECTED_COST * 1.1 + fixed_margin))
 
 
 def _primary_overloaded(request: httpx.Request) -> httpx.Response:

@@ -4061,24 +4061,22 @@ class Logging(LiteLLMLoggingBaseClass):
         self.model_call_details["response_cost"] = failed_cost - repeated_fixed_margin
         self.cost_breakdown = breakdown_less_repeated_fixed_margin(failed_breakdown, repeated_fixed_margin)
 
-    def stream_start_cost_without_fixed_margin(
+    def stream_start_cost_is_fixed_margin_alone(
         self,
         result: object,
         stream_start_cost: float | None,
         litellm_model_name: str | None,
         router_model_id: str | None,
-    ) -> float | None:
-        """The cost a stream was priced at before it reported any usage, less the fixed margin.
+    ) -> bool:
+        """Whether the cost a stream was priced at before it reported any usage is only the fixed margin.
 
-        The fixed margin is a per-request fee charged with the stream's final cost. Left in, the proxy would advertise
-        the fee alone as the cost of the whole request. A model whose tokens are priced at zero keeps it, since the
-        fee is then the whole bill."""
-        if stream_start_cost is None or self.cost_breakdown is None or self.cost_breakdown.get("original_cost"):
-            return stream_start_cost
-        fixed_margin: Final = _fixed_margin(self.cost_breakdown)
-        if not fixed_margin or self._tokens_are_declared_free(result, litellm_model_name, router_model_id):
-            return stream_start_cost
-        return stream_start_cost - min(fixed_margin, stream_start_cost)
+        The fixed margin is a per-request fee, so before any usage it is the whole price. The proxy must not advertise
+        it as the cost of the request, unless the model's tokens are priced at zero and the fee is the whole bill."""
+        if not stream_start_cost or self.cost_breakdown is None or self.cost_breakdown.get("original_cost"):
+            return False
+        return bool(_fixed_margin(self.cost_breakdown)) and not self._tokens_are_declared_free(
+            result, litellm_model_name, router_model_id
+        )
 
     def record_billed_rounds_for_failure(self, spend: BilledRoundsSpend, served_tier: str | None = None) -> None:
         """Bill every round of a fully streamed request on the failure log when a post-call hook rejects it."""
