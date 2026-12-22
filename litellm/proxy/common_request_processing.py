@@ -237,7 +237,7 @@ from litellm.proxy.common_utils.sse_keepalive import (
 )
 from litellm.proxy.dd_span_tagger import DDSpanTagger
 from litellm.proxy.guardrails.auto_router_compression import arm_pre_call as _arm_auto_router_compression
-from litellm.proxy.guardrails.latency_added import CallBeside
+from litellm.proxy.guardrails.latency_added import CallBeside, runs_recorded
 from litellm.proxy.hooks.model_capacity_native import NativeDynamicRateLimiter
 from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     ParallelRequestLimiterHook,
@@ -4737,13 +4737,15 @@ class ProxyBaseLLMRequestProcessing:
             logging_obj.defer_async_logging = True
 
         call_beside: Final = CallBeside()
+        during_call_data: Final = cast("dict[str, object]", self.data)  # cast-ok: untyped request body
+        during_runs_from: Final = runs_recorded(during_call_data)
         tasks: Final = []
         # Start the moderation check (during_call_hook) as early as possible
         # This gives it a head start to mask/validate input while the proxy handles routing
         tasks.append(
             asyncio.create_task(
                 proxy_logging_obj.during_call_hook(
-                    data=self.data,
+                    data=during_call_data,
                     user_api_key_dict=user_api_key_dict,
                     call_type=route_type,
                 )
@@ -4796,7 +4798,7 @@ class ProxyBaseLLMRequestProcessing:
                 del llm_call_task
         finally:
             await _cancel_pending_gather_tasks(tasks)
-            call_beside.record_latency_added(self.data)
+            call_beside.record_latency_added(during_call_data, during_runs_from)
             del tasks
 
         response = responses[1]

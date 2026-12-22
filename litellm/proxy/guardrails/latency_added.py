@@ -1,11 +1,14 @@
 """The wait a during_call or during_mcp_call guardrail adds: only the part of its run past the end of the call it runs
-beside, since the caller waits for both."""
+beside, since the caller waits for both. A run that held the event loop the whole time also held that call back, so
+it counts in full."""
 
 import asyncio
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Final, TypeVar
 
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.proxy.policy_engine.pipeline_executor import recorded_guardrail_information
 from litellm.types.guardrails import GuardrailEventHooks
 
@@ -13,12 +16,54 @@ _T = TypeVar("_T")
 _DURING_MODES: Final = (GuardrailEventHooks.during_call, GuardrailEventHooks.during_mcp_call)
 
 
+def _records(
+    runs: Sequence[object],
+) -> Iterator[dict[str, object]]:  # mutable-ok: the logged record is stamped in place
+    return (run for run in runs if is_str_keyed_dict(run))
+
+
+def _runs_during(mode: object) -> bool:
+    if isinstance(mode, str):
+        return mode in _DURING_MODES
+    modes: Final = as_object_list(mode)
+    if modes is not None:
+        return any(_runs_during(each) for each in modes)
+    tagged: Final = as_str_mapping(mode)
+    return tagged is not None and any(_runs_during(each) for each in tagged.values())
+
+
+def runs_recorded(request_data: Mapping[str, object]) -> int:
+    return len(recorded_guardrail_information(request_data))
+
+
+class LoopTurn:
+    """Started just before a guardrail runs: if the event loop never ran its queued callback by the time the run
+    ended, the run held the loop throughout."""
+
+    __slots__ = ("turned",)
+
+    def __init__(self) -> None:
+        self.turned: bool = False
+        _ = asyncio.get_running_loop().call_soon(self._turn)
+
+    def _turn(self) -> None:
+        self.turned = True
+
+    def count_held_runs_in_full(self, request_data: Mapping[str, object], recorded_before: int) -> None:
+        if self.turned:
+            return
+        for run in _records(recorded_guardrail_information(request_data)[recorded_before:]):
+            if isinstance(duration := run.get("duration"), float):
+                run["latency_added"] = duration
+
+
 class CallBeside:
     """The model or MCP tool call that during guardrails run beside, and when it ended."""
 
-    __slots__ = ("ended_at",)
+    __slots__ = ("ended_at", "opened_at")
 
     def __init__(self) -> None:
+        self.opened_at: Final = time.time()
         self.ended_at: float | None = None
 
     def watch(self, call: "asyncio.Task[_T]") -> "asyncio.Task[_T]":
@@ -34,9 +79,12 @@ class CallBeside:
         counted_from: Final = max(start, self.ended_at) if isinstance(start, float) else self.ended_at
         return max(0.0, end - counted_from)
 
-    def record_latency_added(self, request_data: Mapping[str, object]) -> None:
-        for run in recorded_guardrail_information(request_data):
-            if not isinstance(run, dict):
+    def record_latency_added(self, request_data: Mapping[str, object], recorded_before: int) -> None:
+        """Stamp the during runs recorded on ``request_data`` after its first ``recorded_before`` runs. A list or
+        tag mode is logged as is, so it counts as during when it names a during hook. A run whose end_time is not a
+        wall-clock time after this call was set up, such as a monotonic clock reading, is left to count in full."""
+        for run in _records(recorded_guardrail_information(request_data)[recorded_before:]):
+            if "latency_added" in run or not _runs_during(run.get("guardrail_mode")):
                 continue
-            if run.get("guardrail_mode") in _DURING_MODES and isinstance(end := run.get("end_time"), float):
+            if isinstance(end := run.get("end_time"), float) and end >= self.opened_at:
                 run["latency_added"] = self._wait_past_call(run.get("start_time"), end)

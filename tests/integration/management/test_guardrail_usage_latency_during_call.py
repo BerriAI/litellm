@@ -19,6 +19,7 @@ from integration._support.client import (
     string_value,
 )
 from integration._support.database import read_rows, scratch_database
+from integration._support.loop_holding_guardrail import SECONDS as _HOLD_SECONDS
 from integration._support.mcp import EntryPoint, JsonRpc, McpCaller, ScriptedTool, scripted_peer, text_result
 from integration._support.openai_wire import answering_model_discovery, chat_reply, responses_reply
 from integration._support.process import OwnedProxy, WorkerHealthcheck, graceful_stop_seconds, owned_proxy_process
@@ -31,13 +32,15 @@ _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 _MODEL: Final = "guardrail-during-latency-model"
 _CALL_SECONDS: Final = 1.0
 _TOOL: Final = "note"
+_IN_PROCESS: Final = "filter"
+_HOLDING: Final = "holding"
 _ALLOW: Final = Reply(body=json.dumps({"action": "NONE"}).encode())
 _BLOCK: Final = Reply(body=json.dumps({"action": "BLOCKED", "blocked_reason": "scripted block"}).encode())
 
 
 @dataclass(frozen=True, slots=True)
 class _Vendor:
-    mode: str
+    mode: str | list[str]
     seconds: float
     reply: Reply = _ALLOW
 
@@ -48,6 +51,7 @@ _VENDORS: Final[Mapping[str, _Vendor]] = {
     "blocking": _Vendor("during_call", 0.3, _BLOCK),
     "mcp-quick": _Vendor("during_mcp_call", 0.3),
     "mcp-slow": _Vendor("during_mcp_call", 1.6),
+    "listed": _Vendor(["during_call", "during_mcp_call"], 0.3),
     "pre": _Vendor("pre_call", 0.2),
     "pre-mcp": _Vendor("pre_mcp_call", 0.25),
 }
@@ -102,17 +106,36 @@ def _config(path: Path, urls: tuple[str, str], servers: Mapping[str, JsonValue],
         ],
         "mcp_servers": dict(servers),
         "guardrails": [
+            *(
+                {
+                    "guardrail_name": names[cell],
+                    "litellm_params": {
+                        "guardrail": "generic_guardrail_api",
+                        "mode": vendor.mode,
+                        "default_on": False,
+                        "api_base": f"{vendor_url}/{cell}",
+                        "api_key": "synthetic-guardrail-key",
+                    },
+                }
+                for cell, vendor in _VENDORS.items()
+            ),
             {
-                "guardrail_name": names[cell],
+                "guardrail_name": names[_IN_PROCESS],
                 "litellm_params": {
-                    "guardrail": "generic_guardrail_api",
-                    "mode": vendor.mode,
+                    "guardrail": "litellm_content_filter",
+                    "mode": "during_call",
                     "default_on": False,
-                    "api_base": f"{vendor_url}/{cell}",
-                    "api_key": "synthetic-guardrail-key",
+                    "blocked_words": [{"keyword": f"forbidden{names[_IN_PROCESS]}", "action": "BLOCK"}],
                 },
-            }
-            for cell, vendor in _VENDORS.items()
+            },
+            {
+                "guardrail_name": names[_HOLDING],
+                "litellm_params": {
+                    "guardrail": "integration._support.loop_holding_guardrail.LoopHoldingGuardrail",
+                    "mode": ["during_call", "during_mcp_call"],
+                    "default_on": False,
+                },
+            },
         ],
     }
     path.write_text(yaml.safe_dump(config))
@@ -135,7 +158,7 @@ def _server_id(gateway: Gateway, alias: str) -> str:
 def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
     directory: Final = tmp_path_factory.mktemp("guardrail-during-latency")
     tag: Final = uuid.uuid4().hex[:12]
-    names: Final = {cell: f"{cell}-{tag}" for cell in _VENDORS}
+    names: Final = {cell: f"{cell}-{tag}" for cell in (*_VENDORS, _IN_PROCESS, _HOLDING)}
     alias: Final = f"notes{tag[:6]}"
     with (
         wire_server(answering_model_discovery(_provider)) as provider,
@@ -165,17 +188,17 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
             yield _Rig(owned, database_url, alias, server_id, names, keys, _window())
 
 
-def _body(path: str, stream: bool) -> Mapping[str, JsonValue]:
-    text: Final = f"hello {uuid.uuid4().hex}"
+def _body(path: str, stream: bool, text: str = "") -> Mapping[str, JsonValue]:
+    prompt: Final = text or f"hello {uuid.uuid4().hex}"
     if path == "/v1/responses":
-        return {"model": _MODEL, "input": text, "stream": stream}
+        return {"model": _MODEL, "input": prompt, "stream": stream}
     if path == "/v1/messages":
-        return {"model": _MODEL, "max_tokens": 16, "messages": [{"role": "user", "content": text}], "stream": stream}
-    return {"model": _MODEL, "messages": [{"role": "user", "content": text}], "stream": stream}
+        return {"model": _MODEL, "max_tokens": 16, "messages": [{"role": "user", "content": prompt}], "stream": stream}
+    return {"model": _MODEL, "messages": [{"role": "user", "content": prompt}], "stream": stream}
 
 
-def _call(rig: _Rig, cell: str, path: str = "/v1/chat/completions", stream: bool = False) -> int:
-    return rig.owned.gateway.request("POST", path, _body(path, stream), key=rig.keys[cell]).status_code
+def _call(rig: _Rig, cell: str, path: str = "/v1/chat/completions", stream: bool = False, text: str = "") -> int:
+    return rig.owned.gateway.request("POST", path, _body(path, stream, text), key=rig.keys[cell]).status_code
 
 
 def _tool_call(rig: _Rig, cell: str, entry: EntryPoint) -> str | None:
@@ -288,6 +311,40 @@ def test_a_during_mcp_call_guardrail_that_outlasts_the_tool_call_counts_only_the
     assert all(0 < _seconds(run, "latency_added") < _seconds(run, "duration") for run in stored), stored
     assert detail["avgLatency"] == pytest.approx(_mean_ms(stored, "latency_added"), abs=0.1), (detail, stored)
     assert _overview_latency(rig, "mcp-slow") == detail["avgLatency"]
+
+
+def test_a_guardrail_saved_with_a_list_of_during_modes_adds_no_latency_when_it_finishes_first(rig: _Rig) -> None:
+    statuses: Final = (_call(rig, "listed"), _call(rig, "listed", stream=True))
+    replies: Final = (_tool_call(rig, "listed", "mcp"), _tool_call(rig, "listed", "rest"))
+    assert (statuses, replies) == ((200, 200), ("noted", "noted")), (statuses, replies)
+    detail: Final = _settled(rig, "listed", 4)
+    stored: Final = _stored_runs(rig, "listed")
+    assert [run["guardrail_mode"] for run in stored] == [["during_call", "during_mcp_call"]] * 4, stored
+    assert all(_seconds(run, "duration") >= _VENDORS["listed"].seconds for run in stored), stored
+    assert detail["avgLatency"] == 0.0, (detail, stored)
+    assert [_seconds(run, "latency_added") for run in stored] == [0.0] * 4, stored
+
+
+def test_a_during_call_guardrail_that_holds_the_event_loop_counts_its_whole_run(rig: _Rig) -> None:
+    prompt: Final = " ".join(f"word{index} {uuid.uuid4().hex}" for index in range(10_000))
+    statuses: Final = (_call(rig, _IN_PROCESS, text=prompt), _call(rig, _IN_PROCESS, stream=True, text=prompt))
+    assert statuses == (200, 200), statuses
+    detail: Final = _settled(rig, _IN_PROCESS, 2)
+    stored: Final = _stored_runs(rig, _IN_PROCESS)
+    assert len(stored) == 2, stored
+    assert all(_seconds(run, "latency_added") == _seconds(run, "duration") > 0 for run in stored), stored
+    assert detail["avgLatency"] == pytest.approx(_mean_ms(stored, "duration"), abs=0.1), (detail, stored)
+
+
+def test_a_during_guardrail_that_holds_the_event_loop_counts_its_whole_run_on_chat_and_mcp(rig: _Rig) -> None:
+    status: Final = _call(rig, _HOLDING)
+    replies: Final = (_tool_call(rig, _HOLDING, "mcp"), _tool_call(rig, _HOLDING, "rest"))
+    assert (status, replies) == (200, ("noted", "noted")), (status, replies)
+    detail: Final = _settled(rig, _HOLDING, 3)
+    stored: Final = _stored_runs(rig, _HOLDING)
+    assert len(stored) == 3, stored
+    assert all(_seconds(run, "latency_added") == _seconds(run, "duration") >= _HOLD_SECONDS for run in stored), stored
+    assert detail["avgLatency"] == pytest.approx(_mean_ms(stored, "duration"), abs=0.1), (detail, stored)
 
 
 def _assert_whole_runs_averaged(rig: _Rig, cell: str, runs: int) -> None:

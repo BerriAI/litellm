@@ -15,8 +15,7 @@ the bridge (which native guardrails depend on), including on the block path.
 
 import asyncio
 import datetime
-import time
-from typing import Any
+from typing import Any, Final
 from unittest import mock
 
 import pytest
@@ -316,6 +315,9 @@ async def test_call_tool_threads_logging_obj_into_both_hooks():
     assert seen == {"pre_call": logging_obj, "during_call": logging_obj}
 
 
+_LATER: Final = 4_000_000_000.0
+
+
 @pytest.mark.asyncio
 async def test_a_during_guardrail_outlasting_an_openapi_tool_records_only_the_wait_past_it() -> None:
     tool_returned = asyncio.Event()
@@ -338,7 +340,7 @@ async def test_a_during_guardrail_outlasting_an_openapi_tool_records_only_the_wa
         await tool_returned.wait()
         await asyncio.sleep(0)
         data["metadata"].setdefault("standard_logging_guardrail_information", []).append(
-            {"guardrail_mode": "during_mcp_call", "end_time": time.time() + 5.0, "duration": 6.0}
+            {"guardrail_mode": "during_mcp_call", "start_time": _LATER, "end_time": _LATER + 5.0, "duration": 6.0}
         )
 
     plo.during_call_hook.side_effect = _guardrail
@@ -357,4 +359,4 @@ async def test_a_during_guardrail_outlasting_an_openapi_tool_records_only_the_wa
         )
 
     assert [run["duration"] for run in logging_obj.recorded_guardrails] == [6.0]
-    assert logging_obj.recorded_guardrails[0]["latency_added"] == pytest.approx(5.0, abs=0.5)
+    assert logging_obj.recorded_guardrails[0]["latency_added"] == pytest.approx(5.0)
