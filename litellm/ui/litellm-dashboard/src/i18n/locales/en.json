@@ -5032,10 +5032,6 @@
     },
     "cacheLeakage": {
       "sortBy": "Sort by {{label}}",
-      "subjects": {
-        "models": "models",
-        "keys": "keys"
-      },
       "columns": {
         "model": "Model",
         "key": "Key",
@@ -5070,7 +5066,10 @@
       "keyLoadFailed": "Could not load key usage for this range.",
       "empty": "No {{noun}} usage in this range.",
       "title": "Cache leakage by {{dimension}}",
-      "description": "Top 10 {{subject}} with uncached input, ranked by estimated potential savings (or uncached input when overall caching is not net positive). Cache hit rate is the share of input tokens read from the provider cache, separate from cache writes; {{subject}} with all writes and no uncached input are excluded. Potential savings is an estimate.",
+      "descriptions": {
+        "key": "Up to 10 keys with uncached input from the top 20 candidate keys by non-cache-read input, ranked by estimated potential savings (or uncached input when overall caching is not net positive). Cache hit rate is the share of input tokens read from the provider cache, separate from cache writes; keys with all writes and no uncached input are excluded. Potential savings is an estimate.",
+        "model": "Top 10 models with uncached input, ranked by estimated potential savings (or uncached input when overall caching is not net positive). Cache hit rate is the share of input tokens read from the provider cache, separate from cache writes; models with all writes and no uncached input are excluded. Potential savings is an estimate."
+      },
       "tabs": {
         "byKey": "By Virtual Key",
         "byModel": "By model"

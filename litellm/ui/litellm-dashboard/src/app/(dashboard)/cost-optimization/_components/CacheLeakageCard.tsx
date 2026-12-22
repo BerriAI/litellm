@@ -136,10 +136,10 @@ const CacheLeakageCard: React.FC<CacheLeakageCardProps> = ({ activity }) => {
       leak_dir: prev.leak_sort === column ? flipped(prev.leak_dir) : NATURAL_DIR[column],
     }));
 
-  const subject =
+  const description =
     dimension === "model"
-      ? t("costOptimization.cacheLeakage.subjects.models")
-      : t("costOptimization.cacheLeakage.subjects.keys");
+      ? t("costOptimization.cacheLeakage.descriptions.model")
+      : t("costOptimization.cacheLeakage.descriptions.key");
   const firstColumn =
     dimension === "model"
       ? t("costOptimization.cacheLeakage.columns.model")
@@ -167,9 +167,7 @@ const CacheLeakageCard: React.FC<CacheLeakageCardProps> = ({ activity }) => {
                       : t("costOptimization.cacheLeakage.nouns.virtualKey"),
                 })}
               </CardTitle>
-              <p className="mt-1 text-sm text-muted-foreground">
-                {t("costOptimization.cacheLeakage.description", { subject })}
-              </p>
+              <p className="mt-1 text-sm text-muted-foreground">{description}</p>
             </div>
           </div>
           <Tabs

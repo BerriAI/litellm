@@ -162,6 +162,9 @@ describe("CacheLeakageCard", () => {
     expect(rows[2]).toHaveTextContent("2,000");
     expect(rows[2]).toHaveTextContent("54.5%");
 
+    expect(
+      screen.getByText(/Up to 10 keys with uncached input from the top 20 candidate keys by non-cache-read input/),
+    ).toBeInTheDocument();
     expect(screen.getByText("Est. potential savings")).toBeInTheDocument();
     [
       "Uncached input tokens out of total input tokens and the uncached percentage (total input minus cache reads and cache writes).",
