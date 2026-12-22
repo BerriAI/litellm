@@ -1019,6 +1019,22 @@ async def test_turn_keeps_pure_unless_opencode_says_it_is_2(version: CompletedRu
     assert "instructions" not in json.loads(turn["env"]["OPENCODE_CONFIG_CONTENT"])
 
 
+@pytest.mark.parametrize(
+    ("version", "reason"),
+    [
+        (CompletedRun("", "cannot open shared object file\n", 1), "cannot open shared object file"),
+        (SandboxError("command timed out"), "command timed out"),
+    ],
+    ids=["probe_fails", "probe_times_out"],
+)
+async def test_a_failed_version_check_is_logged_with_its_reason(
+    version: CompletedRun | SandboxError, reason: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level("WARNING", logger="LiteLLM"):
+        await first_turn(version)
+    assert [reason in record.getMessage() for record in caplog.records] == [True]
+
+
 def first_permission(turn: Mapping[str, Mapping[str, str]]) -> dict[str, object]:
     return json.loads(turn["env"]["OPENCODE_CONFIG_CONTENT"])["permission"]
 
@@ -1064,8 +1080,21 @@ async def test_opencode_2_disabling_every_tool_beats_what_the_mode_allows(permis
     assert not any(is_allowed(rules, tool, "a.py") for tool in ("read", "edit", "glob", "webfetch", "execute"))
 
 
-async def test_opencode_2_full_mode_allows_everything() -> None:
-    assert first_permission(await first_turn(OPENCODE_2, permissions="full")) == {"*": "allow"}
+@pytest.mark.parametrize("permissions", ["read-only", "edit", "full"])
+async def test_opencode_2_offers_web_search_only_with_a_configured_provider(permissions: str) -> None:
+    configured: Final = OpenCodeOptions(config={"websearch": {"provider": "exa"}})
+    without: Final = first_permission(await first_turn(OPENCODE_2, permissions=permissions))
+    with_provider: Final = first_permission(await first_turn(OPENCODE_2, permissions=permissions, options=configured))
+    disabled: Final = first_permission(
+        await first_turn(OPENCODE_2, permissions=permissions, options=configured, disable_tools=["web_search"])
+    )
+    offered: Final = [is_allowed(rules, "websearch") for rules in (without, with_provider, disabled)]
+    assert offered == [False, True, False]
+
+
+async def test_opencode_2_full_mode_allows_everything_but_web_search_without_a_provider() -> None:
+    rules: Final = first_permission(await first_turn(OPENCODE_2, permissions="full"))
+    assert rules == {"*": "allow", "websearch": "deny"}
 
 
 @pytest.mark.parametrize("printed", ["opencode v2.0.0\n", "2.2.7\n"])

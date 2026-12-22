@@ -682,14 +682,17 @@ class OpenCode2HarnessConfig(OpenCodeHarnessConfig):
         return (f"{workdir.rstrip('/')}/{PROJECT_INSTRUCTIONS_FILENAME}",)
 
     def get_permission_rules(self, ctx: SessionContext, private_dir: str) -> Mapping[str, object]:
-        if ctx.permissions == "full":
-            return super().get_permission_rules(ctx, private_dir)
         mode_rules: Final = permission_rules(ctx.permissions, ())
-        denied: Final = dict.fromkeys(native_tool_names(ctx.disable_tools, NORMALIZED_TO_NATIVE), "deny")
+        config: Final = self.get_options(ctx).config
+        # With no provider configured, opencode 2 asks the user to pick one, and `opencode run` fails the turn.
+        unusable: Final = () if config.get("websearch") else ("websearch",)
+        denied: Final = dict.fromkeys((*native_tool_names(ctx.disable_tools, NORMALIZED_TO_NATIVE), *unusable), "deny")
+        if ctx.permissions == "full":
+            return {**mode_rules, **denied}
         readable: Final = (f"{private_dir}/skills/*", f"{private_dir}/{XDG_DIRNAME}/data/opencode/tool-output/*")
         rules: Final = {
             **OPENCODE_2_RESTRICTED_RULES,
-            **{f"{server}_*": "allow" for server in mcp_server_names(self.get_options(ctx).config)},
+            **{f"{server}_*": "allow" for server in mcp_server_names(config)},
             **mode_rules,
             "edit": {"*": mode_rules["edit"], "/*": "deny"},
             "external_directory": dict.fromkeys(readable, "allow"),

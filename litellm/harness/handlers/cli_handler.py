@@ -138,6 +138,12 @@ async def resumable_session_id(
     return await import_session_copy(sandbox, copy, setup_env)
 
 
+def warn_version_unknown(binary: str, reason: str) -> None:
+    verbose_logger.warning(
+        "harness: could not read the version of %s, so a newer release may reject its flags: %s", binary, reason
+    )
+
+
 async def config_for_installed_version(
     config: BaseCLIHarnessConfig[object, object], ctx: SessionContext, private_dir: str
 ) -> BaseCLIHarnessConfig[object, object]:
@@ -149,9 +155,12 @@ async def config_for_installed_version(
             request.argv, env=request.env, timeout=HARNESS_VERSION_COMMAND_TIMEOUT_SECONDS
         )
     except SandboxError as exc:
-        verbose_logger.debug("harness: could not read the version of %s: %s", config.get_binary(), exc)
+        warn_version_unknown(config.get_binary(), str(exc))
         return config
-    return config.for_version(run.stdout) if run.exit_code == 0 else config
+    if run.exit_code != 0:
+        warn_version_unknown(config.get_binary(), run.stderr.strip() or f"exit code {run.exit_code}")
+        return config
+    return config.for_version(run.stdout)
 
 
 async def copy_skills(sandbox: Sandbox, skills: Sequence[str], skills_root: str) -> None:
