@@ -56,7 +56,8 @@
     "api_key_env": "BINERIC_API_KEY",
     "api_base_env": "BINERIC_API_BASE",
     "supported_endpoints": [
-      "/v1/chat/completions"
+      "/v1/chat/completions",
+      "/v1/messages"
     ],
     "provider_info": {
       "supports_function_calling": true

@@ -19847,18 +19847,21 @@
         "output_cost_per_token": 5.5e-06,
         "source": "https://api.bineric.com/v1/models",
         "supports_function_calling": true,
+        "supports_reasoning": true,
         "supports_vision": true
     },
     "bineric/claude-haiku-5.5": {
         "input_cost_per_token": 1.1e-07,
+        "input_cost_per_token_above_100k_tokens": 5.5e-07,
         "litellm_provider": "bineric",
         "max_input_tokens": 100000,
         "max_output_tokens": 8192,
         "mode": "chat",
         "output_cost_per_token": 5.5e-07,
+        "output_cost_per_token_above_100k_tokens": 2.75e-06,
         "source": "https://api.bineric.com/v1/models",
-        "supports_reasoning": true,
         "supports_function_calling": true,
+        "supports_reasoning": true,
         "supports_vision": true
     },
     "bineric/claude-opus-4-5": {
@@ -19870,6 +19873,7 @@
         "output_cost_per_token": 2.75e-05,
         "source": "https://api.bineric.com/v1/models",
         "supports_function_calling": true,
+        "supports_reasoning": true,
         "supports_vision": true
     },
     "bineric/claude-opus-4-6": {
@@ -19881,6 +19885,7 @@
         "output_cost_per_token": 2.75e-05,
         "source": "https://api.bineric.com/v1/models",
         "supports_function_calling": true,
+        "supports_reasoning": true,
         "supports_vision": true
     },
     "bineric/claude-opus-4-7": {
@@ -19892,6 +19897,7 @@
         "output_cost_per_token": 2.75e-05,
         "source": "https://api.bineric.com/v1/models",
         "supports_function_calling": true,
+        "supports_reasoning": true,
         "supports_vision": true
     },
     "bineric/claude-opus-4.8": {
@@ -19938,6 +19944,7 @@
         "output_cost_per_token": 1.65e-05,
         "source": "https://api.bineric.com/v1/models",
         "supports_function_calling": true,
+        "supports_reasoning": true,
         "supports_vision": true
     },
     "bineric/claude-sonnet-5": {
@@ -19949,6 +19956,7 @@
         "output_cost_per_token": 1.1e-05,
         "source": "https://api.bineric.com/v1/models",
         "supports_function_calling": true,
+        "supports_reasoning": true,
         "supports_vision": true
     },
     "bineric/claude-sonnet-5.5": {
@@ -20020,9 +20028,11 @@
         "output_cost_per_token": 1.65e-05,
         "source": "https://api.bineric.com/v1/models",
         "supports_function_calling": true,
+        "supports_reasoning": true,
         "supports_vision": true
     },
     "bineric/gpt-4o": {
+        "cache_read_input_token_cost": 1.375e-06,
         "input_cost_per_token": 2.75e-06,
         "litellm_provider": "bineric",
         "max_input_tokens": 128000,
@@ -20034,6 +20044,7 @@
         "supports_vision": true
     },
     "bineric/gpt-5.1": {
+        "cache_read_input_token_cost": 1.375e-07,
         "input_cost_per_token": 1.375e-06,
         "litellm_provider": "bineric",
         "max_input_tokens": 272000,
@@ -20042,6 +20053,7 @@
         "output_cost_per_token": 1.1e-05,
         "source": "https://api.bineric.com/v1/models",
         "supports_function_calling": true,
+        "supports_reasoning": true,
         "supports_vision": true
     },
     "bineric/gpt-5.2": {
@@ -20053,64 +20065,97 @@
         "output_cost_per_token": 1.4e-05,
         "source": "https://api.bineric.com/v1/models",
         "supports_function_calling": true,
+        "supports_reasoning": true,
         "supports_vision": true
     },
     "bineric/gpt-5.4": {
+        "cache_read_input_token_cost": 2.75e-07,
+        "cache_read_input_token_cost_above_272k_tokens": 5.5e-07,
         "input_cost_per_token": 2.75e-06,
+        "input_cost_per_token_above_272k_tokens": 5.5e-06,
         "litellm_provider": "bineric",
         "max_input_tokens": 272000,
         "max_output_tokens": 16384,
         "mode": "chat",
         "output_cost_per_token": 1.65e-05,
+        "output_cost_per_token_above_272k_tokens": 2.475e-05,
         "source": "https://api.bineric.com/v1/models",
         "supports_function_calling": true,
+        "supports_reasoning": true,
         "supports_vision": true
     },
     "bineric/gpt-5.5": {
+        "cache_read_input_token_cost": 5.5e-07,
+        "cache_read_input_token_cost_above_272k_tokens": 1.1e-06,
         "input_cost_per_token": 5.5e-06,
+        "input_cost_per_token_above_272k_tokens": 1.1e-05,
         "litellm_provider": "bineric",
         "max_input_tokens": 272000,
         "max_output_tokens": 16384,
         "mode": "chat",
         "output_cost_per_token": 3.3e-05,
+        "output_cost_per_token_above_272k_tokens": 4.95e-05,
         "source": "https://api.bineric.com/v1/models",
         "supports_function_calling": true,
+        "supports_reasoning": true,
         "supports_vision": true
     },
     "bineric/gpt-5.6-luna": {
+        "cache_creation_input_token_cost": 2.75e-07,
+        "cache_creation_input_token_cost_above_272k_tokens": 5.5e-07,
+        "cache_read_input_token_cost": 2.2e-08,
+        "cache_read_input_token_cost_above_272k_tokens": 4.4e-08,
         "input_cost_per_token": 2.2e-07,
+        "input_cost_per_token_above_272k_tokens": 4.4e-07,
         "litellm_provider": "bineric",
         "max_input_tokens": 272000,
         "max_output_tokens": 127998,
         "mode": "chat",
         "output_cost_per_token": 1.32e-06,
+        "output_cost_per_token_above_272k_tokens": 1.98e-06,
         "source": "https://api.bineric.com/v1/models",
         "supports_function_calling": true,
+        "supports_reasoning": true,
         "supports_vision": true
     },
     "bineric/gpt-5.6-sol": {
+        "cache_creation_input_token_cost": 5.5e-06,
+        "cache_creation_input_token_cost_above_272k_tokens": 1.1e-05,
+        "cache_read_input_token_cost": 4.4e-07,
+        "cache_read_input_token_cost_above_272k_tokens": 8.8e-07,
         "input_cost_per_token": 4.4e-06,
+        "input_cost_per_token_above_272k_tokens": 8.8e-06,
         "litellm_provider": "bineric",
         "max_input_tokens": 272000,
         "max_output_tokens": 128000,
         "mode": "chat",
         "output_cost_per_token": 2.2e-05,
+        "output_cost_per_token_above_272k_tokens": 3.3e-05,
         "source": "https://api.bineric.com/v1/models",
         "supports_function_calling": true,
+        "supports_reasoning": true,
         "supports_vision": true
     },
     "bineric/gpt-5.6-terra": {
+        "cache_creation_input_token_cost": 2.75e-06,
+        "cache_creation_input_token_cost_above_272k_tokens": 5.5e-06,
+        "cache_read_input_token_cost": 2.2e-07,
+        "cache_read_input_token_cost_above_272k_tokens": 4.4e-07,
         "input_cost_per_token": 2.2e-06,
+        "input_cost_per_token_above_272k_tokens": 4.4e-06,
         "litellm_provider": "bineric",
         "max_input_tokens": 272000,
         "max_output_tokens": 127999,
         "mode": "chat",
         "output_cost_per_token": 1.32e-05,
+        "output_cost_per_token_above_272k_tokens": 1.98e-05,
         "source": "https://api.bineric.com/v1/models",
         "supports_function_calling": true,
+        "supports_reasoning": true,
         "supports_vision": true
     },
     "bineric/gpt-5-mini": {
+        "cache_read_input_token_cost": 2.75e-08,
         "input_cost_per_token": 2.75e-07,
         "litellm_provider": "bineric",
         "max_input_tokens": 272000,
@@ -20119,6 +20164,7 @@
         "output_cost_per_token": 2.2e-06,
         "source": "https://api.bineric.com/v1/models",
         "supports_function_calling": true,
+        "supports_reasoning": true,
         "supports_vision": true
     },
     "bineric/mistral_large_24_02": {
@@ -20142,6 +20188,7 @@
         "supports_function_calling": true
     },
     "bineric/gpt-5": {
+        "cache_read_input_token_cost": 1.375e-07,
         "input_cost_per_token": 1.375e-06,
         "litellm_provider": "bineric",
         "max_input_tokens": 272000,
@@ -20150,6 +20197,7 @@
         "output_cost_per_token": 1.1e-05,
         "source": "https://api.bineric.com/v1/models",
         "supports_function_calling": true,
+        "supports_reasoning": true,
         "supports_vision": true
     },
     "bineric/gpt-oss-120b": {

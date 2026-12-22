@@ -1,3 +1,4 @@
+import asyncio
 import json
 from collections.abc import Mapping
 from typing import Final
@@ -6,10 +7,14 @@ import pytest
 import respx
 
 import litellm
+from litellm.caching.llm_caching_handler import LLMClientCache
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+from litellm.types.utils import PromptTokensDetailsWrapper, Usage
 
 _DEFAULT_API_BASE: Final = "https://api.bineric.com/v1"
 _CHAT_COMPLETIONS_URL: Final = f"{_DEFAULT_API_BASE}/chat/completions"
+_MESSAGES_URL: Final = f"{_DEFAULT_API_BASE}/messages"
 _CHAT_COMPLETION: Final = {
     "id": "chatcmpl_bineric",
     "object": "chat.completion",
@@ -28,9 +33,31 @@ _MODELS_THAT_TAKE_REASONING_EFFORT: Final = (
     "bineric/claude-haiku-5.5",
     "bineric/claude-opus-4.8",
     "bineric/claude-opus-5.5",
+    "bineric/claude-sonnet-5",
     "bineric/claude-sonnet-5.5",
+    "bineric/gemini-4-neon",
+    "bineric/gpt-5.5",
     "bineric/gpt-oss-120b",
     "bineric/gpt-oss-20b",
+)
+_MODELS_WITH_A_CACHED_INPUT_PRICE: Final = (
+    "bineric/gpt-4o",
+    "bineric/gpt-5",
+    "bineric/gpt-5-mini",
+    "bineric/gpt-5.1",
+    "bineric/gpt-5.4",
+    "bineric/gpt-5.5",
+    "bineric/gpt-5.6-luna",
+    "bineric/gpt-5.6-sol",
+    "bineric/gpt-5.6-terra",
+)
+_LONG_CONTEXT_THRESHOLDS: Final = (
+    ("bineric/claude-haiku-5.5", 100_000),
+    ("bineric/gpt-5.4", 272_000),
+    ("bineric/gpt-5.5", 272_000),
+    ("bineric/gpt-5.6-luna", 272_000),
+    ("bineric/gpt-5.6-sol", 272_000),
+    ("bineric/gpt-5.6-terra", 272_000),
 )
 BINERIC_MODELS: Final = tuple(sorted(name for name in litellm.model_cost if name.startswith("bineric/")))
 BINERIC_CHAT_MODELS: Final = tuple(name for name in BINERIC_MODELS if litellm.model_cost[name]["mode"] == "chat")
@@ -108,8 +135,8 @@ def test_bineric_model_cost_and_capabilities(model: str):
     entry: Final = litellm.model_cost[model]
     prompt_cost, completion_cost = cost_per_token(
         model=model,
-        prompt_tokens=1_000_000,
-        completion_tokens=1_000_000,
+        prompt_tokens=10_000,
+        completion_tokens=10_000,
         custom_llm_provider="bineric",
     )
     model_info: Final = litellm.get_model_info(model)
@@ -118,8 +145,8 @@ def test_bineric_model_cost_and_capabilities(model: str):
     )
 
     assert entry["input_cost_per_token"] > 0
-    assert prompt_cost == pytest.approx(entry["input_cost_per_token"] * 1_000_000)
-    assert completion_cost == pytest.approx(entry["output_cost_per_token"] * 1_000_000)
+    assert prompt_cost == pytest.approx(entry["input_cost_per_token"] * 10_000)
+    assert completion_cost == pytest.approx(entry["output_cost_per_token"] * 10_000)
     assert model_info["max_tokens"] == entry.get("max_output_tokens")
     assert model_info["max_input_tokens"] == entry.get("max_input_tokens")
     assert model_info["litellm_provider"] == "bineric"
@@ -230,3 +257,105 @@ def test_bineric_forwards_tools_for_a_model_without_a_cost_row():
 )
 def test_bineric_decision_models_do_not_take_tools(model: str):
     assert litellm.supports_function_calling(model) is False
+
+
+def _anthropic_message(model: str, usage: Mapping[str, float]) -> Mapping[str, object]:
+    return {
+        "id": "msg_bineric",
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": [{"type": "text", "text": "391"}],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": dict(usage),
+    }
+
+
+class _ResponseCostRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: Final = asyncio.Event()
+        self.response_cost: float | None = None
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self.response_cost = kwargs.get("response_cost")
+        self.logged.set()
+
+
+@pytest.mark.asyncio
+async def test_bineric_anthropic_messages_reach_bineric_natively_with_thinking(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    thinking: Final = {"type": "adaptive"}
+    with respx.mock() as upstream:
+        route: Final = upstream.post(_MESSAGES_URL).respond(
+            200, json=_anthropic_message("claude-sonnet-5.5", {"input_tokens": 12, "output_tokens": 3})
+        )
+        response: Final = await litellm.anthropic.messages.acreate(
+            model="bineric/claude-sonnet-5.5",
+            messages=[{"role": "user", "content": "What is 17*23?"}],
+            max_tokens=2048,
+            thinking=thinking,
+            api_key="bineric-test-key",
+        )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert route.call_count == 1
+    assert body["model"] == "claude-sonnet-5.5"
+    assert body["thinking"] == thinking
+    assert response["content"][0]["text"] == "391"
+
+
+@pytest.mark.asyncio
+async def test_bineric_anthropic_messages_bill_the_cost_bineric_reports(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    recorder: Final = _ResponseCostRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    with respx.mock() as upstream:
+        upstream.post(_MESSAGES_URL).respond(
+            200,
+            json=_anthropic_message(
+                "model-without-a-cost-row", {"input_tokens": 5, "output_tokens": 14, "cost": 0.0123}
+            ),
+        )
+        await litellm.anthropic.messages.acreate(
+            model="bineric/model-without-a-cost-row",
+            messages=[{"role": "user", "content": "Say hi"}],
+            max_tokens=64,
+            api_key="bineric-test-key",
+        )
+        await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+
+    assert recorder.response_cost == pytest.approx(0.0123)
+
+
+def _prompt_cost(model: str, prompt_tokens: int, cached_tokens: int) -> float:
+    from litellm.cost_calculator import cost_per_token
+
+    return cost_per_token(
+        model=model,
+        custom_llm_provider="bineric",
+        usage_object=Usage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=0,
+            total_tokens=prompt_tokens,
+            prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=cached_tokens),
+        ),
+    )[0]
+
+
+@pytest.mark.parametrize("model", _MODELS_WITH_A_CACHED_INPUT_PRICE)
+def test_bineric_cached_prompt_tokens_bill_below_the_uncached_price(model: str):
+    assert _prompt_cost(model, prompt_tokens=4_638, cached_tokens=4_352) < _prompt_cost(
+        model, prompt_tokens=4_638, cached_tokens=0
+    )
+
+
+@pytest.mark.parametrize(("model", "threshold"), _LONG_CONTEXT_THRESHOLDS)
+def test_bineric_prompts_past_the_long_context_threshold_bill_a_higher_rate(model: str, threshold: int):
+    short_rate: Final = _prompt_cost(model, prompt_tokens=threshold, cached_tokens=0) / threshold
+    long_rate: Final = _prompt_cost(model, prompt_tokens=threshold + 1_000, cached_tokens=0) / (threshold + 1_000)
+
+    assert long_rate > short_rate
