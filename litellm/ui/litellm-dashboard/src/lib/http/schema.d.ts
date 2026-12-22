@@ -21837,6 +21837,150 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/agents/discovery/inventory": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read Inventory
+         * @description Read up to 25 agents and their registration matches from a consistent inventory snapshot.
+         */
+        get: operations["read_inventory_v1_agents_discovery_inventory_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/agents/discovery/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Resume
+         * @description Resume scheduling eligible sources while respecting outstanding provider waits.
+         */
+        post: operations["resume_v1_agents_discovery_resume_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/agents/discovery/sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Sources
+         * @description List the installation's sources, scan results and provider waits.
+         */
+        get: operations["sources_v1_agents_discovery_sources_get"];
+        put?: never;
+        /**
+         * Add Source
+         * @description Schedule the first inventory scan for a cloud scope and deployment identity.
+         */
+        post: operations["add_source_v1_agents_discovery_sources_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/agents/discovery/sources/{source_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Update Source
+         * @description Edit or retire a source at the expected revision, preserving its last inventory.
+         */
+        patch: operations["update_source_v1_agents_discovery_sources__source_id__patch"];
+        trace?: never;
+    };
+    "/v1/agents/discovery/sources/{source_id}/resolve-wait": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Resolve Wait
+         * @description Resolve a lost response after confirming child exit and provider permission to retry.
+         */
+        post: operations["resolve_wait_v1_agents_discovery_sources__source_id__resolve_wait_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/agents/discovery/sources/{source_id}/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Queue
+         * @description Queue one scan and return its earliest eligible time. Repeated requests coalesce.
+         */
+        post: operations["queue_v1_agents_discovery_sources__source_id__sync_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/agents/discovery/stop": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Halt
+         * @description Stop scanning on all replicas of this installation and cancel pending sync requests.
+         */
+        post: operations["halt_v1_agents_discovery_stop_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/agents/identity/providers": {
         parameters: {
             query?: never;
@@ -36560,6 +36704,58 @@ export interface components {
             /** Url */
             url: string;
         };
+        /** DiscoveredAgent */
+        DiscoveredAgent: {
+            /** External Id */
+            external_id: string;
+            /**
+             * First Seen
+             * Format: date-time
+             */
+            first_seen: string;
+            /**
+             * Last Seen
+             * Format: date-time
+             */
+            last_seen: string;
+            /** Missing Since */
+            missing_since: string | null;
+            /** Name */
+            name: string;
+            /** Registration */
+            registration: string;
+            /**
+             * Source Id
+             * Format: uuid
+             */
+            source_id: string;
+            /** Version */
+            version: string | null;
+        };
+        /**
+         * DiscoveryCommand
+         * @description An optional empty object. The URL identifies the command and its target.
+         */
+        DiscoveryCommand: Record<string, never>;
+        /** DiscoveryInventory */
+        DiscoveryInventory: {
+            /** Configured */
+            configured: number;
+            /** Count */
+            count: number;
+            /** Covered */
+            covered: number;
+            /** Next */
+            next: string | null;
+            /** Rows */
+            rows: components["schemas"]["DiscoveredAgent"][];
+            /** Snapshot */
+            snapshot: string;
+            /** Sources */
+            sources: components["schemas"]["DiscoverySourceHealth"][];
+            /** Stopped */
+            stopped: boolean;
+        };
         /**
          * DiscoveryMode
          * @description How to locate the upstream agent card.
@@ -36568,6 +36764,254 @@ export interface components {
          * @enum {string}
          */
         DiscoveryMode: "well_known_fallback" | "langgraph_platform";
+        /** DiscoveryRecovery */
+        DiscoveryRecovery: {
+            /**
+             * Child Stopped
+             * @constant
+             */
+            child_stopped: true;
+            /**
+             * Pending
+             * Format: uuid
+             */
+            pending: string;
+            /**
+             * Retry Permitted
+             * @constant
+             */
+            retry_permitted: true;
+        };
+        /** DiscoverySource */
+        DiscoverySource: {
+            /** Account */
+            account?: string | null;
+            /** Identity Ref */
+            identity_ref: string;
+            /**
+             * Interval Seconds
+             * @default 300
+             */
+            interval_seconds: number;
+            /** Name */
+            name: string;
+            /** Project */
+            project?: string | null;
+            /** Project Number */
+            project_number?: string | null;
+            /**
+             * Provider
+             * @enum {string}
+             */
+            provider: "aws_agentcore" | "azure_foundry" | "vertex_ai";
+            /** Region */
+            region?: string | null;
+        };
+        /** DiscoverySourceEdit */
+        DiscoverySourceEdit: {
+            /** Identity Ref */
+            identity_ref?: string | null;
+            /** Interval Seconds */
+            interval_seconds?: number | null;
+            /** Name */
+            name?: string | null;
+            /** Revision */
+            revision: number;
+            /** State */
+            state?: ("active" | "paused" | "retired") | null;
+        };
+        /** DiscoverySourceHealth */
+        DiscoverySourceHealth: {
+            /** Account */
+            account?: string | null;
+            /** Attempted */
+            attempted: string | null;
+            /** Crashes */
+            crashes: number;
+            /**
+             * Due
+             * Format: date-time
+             */
+            due: string;
+            /** Eligible */
+            eligible: string | null;
+            /** Error */
+            error: string | null;
+            /** Expires */
+            expires: string | null;
+            /** Failures */
+            failures: number;
+            /** Identity Ref */
+            identity_ref: string;
+            /**
+             * Installation Id
+             * Format: uuid
+             */
+            installation_id: string;
+            /**
+             * Interval Seconds
+             * @default 300
+             */
+            interval_seconds: number;
+            /** Inventory Revision */
+            inventory_revision: number;
+            /** Name */
+            name: string;
+            /** Pending */
+            pending: string | null;
+            /** Project */
+            project?: string | null;
+            /** Project Number */
+            project_number?: string | null;
+            /**
+             * Provider
+             * @enum {string}
+             */
+            provider: "aws_agentcore" | "azure_foundry" | "vertex_ai";
+            /** Quota Deadline */
+            quota_deadline: string | null;
+            /** Region */
+            region?: string | null;
+            /** Resolved At */
+            resolved_at: string | null;
+            /** Resolved By */
+            resolved_by: string | null;
+            /** Result */
+            result: ("succeeded" | "failed" | "cancelled") | null;
+            /** Retry After */
+            retry_after: string | null;
+            /** Revision */
+            revision: number;
+            /** Scan Id */
+            scan_id: string | null;
+            /** Scanning */
+            scanning: boolean;
+            /** Scope */
+            scope: string;
+            /**
+             * Source Id
+             * Format: uuid
+             */
+            source_id: string;
+            /** Stale */
+            stale: string | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "active" | "paused" | "retired";
+            /** Successful Finish */
+            successful_finish: string | null;
+            /** Successful Start */
+            successful_start: string | null;
+            /** Sync Requested */
+            sync_requested: string | null;
+            /** Unknown Wait */
+            unknown_wait: boolean;
+        };
+        /** DiscoverySourceRecord */
+        DiscoverySourceRecord: {
+            /** Account */
+            account?: string | null;
+            /** Attempted */
+            attempted: string | null;
+            /** Crashes */
+            crashes: number;
+            /**
+             * Due
+             * Format: date-time
+             */
+            due: string;
+            /** Error */
+            error: string | null;
+            /** Expires */
+            expires: string | null;
+            /** Failures */
+            failures: number;
+            /** Identity Ref */
+            identity_ref: string;
+            /**
+             * Installation Id
+             * Format: uuid
+             */
+            installation_id: string;
+            /**
+             * Interval Seconds
+             * @default 300
+             */
+            interval_seconds: number;
+            /** Inventory Revision */
+            inventory_revision: number;
+            /** Name */
+            name: string;
+            /** Pending */
+            pending: string | null;
+            /** Project */
+            project?: string | null;
+            /** Project Number */
+            project_number?: string | null;
+            /**
+             * Provider
+             * @enum {string}
+             */
+            provider: "aws_agentcore" | "azure_foundry" | "vertex_ai";
+            /** Region */
+            region?: string | null;
+            /** Resolved At */
+            resolved_at: string | null;
+            /** Resolved By */
+            resolved_by: string | null;
+            /** Result */
+            result: ("succeeded" | "failed" | "cancelled") | null;
+            /** Retry After */
+            retry_after: string | null;
+            /** Revision */
+            revision: number;
+            /** Scan Id */
+            scan_id: string | null;
+            /**
+             * Source Id
+             * Format: uuid
+             */
+            source_id: string;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "active" | "paused" | "retired";
+            /** Successful Finish */
+            successful_finish: string | null;
+            /** Successful Start */
+            successful_start: string | null;
+            /** Sync Requested */
+            sync_requested: string | null;
+        };
+        /** DiscoveryStatus */
+        DiscoveryStatus: {
+            /** Sources */
+            sources: components["schemas"]["DiscoverySourceHealth"][];
+            /** Stopped */
+            stopped: boolean;
+        };
+        /** DiscoverySwitch */
+        DiscoverySwitch: {
+            /** Actor */
+            actor?: string | null;
+            /** Resumed At */
+            resumed_at?: string | null;
+            /** Stopped */
+            stopped: boolean;
+            /** Stopped At */
+            stopped_at?: string | null;
+        };
+        /** DiscoverySyncQueued */
+        DiscoverySyncQueued: {
+            /**
+             * Eligible
+             * Format: date-time
+             */
+            eligible: string;
+        };
         /**
          * DistinctTagResponse
          * @description Response for distinct user agent tags
@@ -55862,6 +56306,11 @@ export interface components {
         UiDiscoveryEndpoints: {
             /** Admin Ui Disabled */
             admin_ui_disabled: boolean;
+            /**
+             * Agent Discovery Enabled
+             * @default false
+             */
+            agent_discovery_enabled: boolean;
             /** Auto Redirect To Sso */
             auto_redirect_to_sso: boolean;
             /**
@@ -90899,6 +91348,426 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+        };
+    };
+    read_inventory_v1_agents_discovery_inventory_get: {
+        parameters: {
+            query?: {
+                source_id?: string | null;
+                state?: "listed" | "missing";
+                cursor?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiscoveryInventory"];
+                };
+            };
+            /** @description Invalid discovery input */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Conflicting discovery state */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Discovery storage unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication required, access denied or resource unavailable */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    resume_v1_agents_discovery_resume_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["DiscoveryCommand"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiscoverySwitch"];
+                };
+            };
+            /** @description Invalid discovery input */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Conflicting discovery state */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Discovery storage unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication required, access denied or resource unavailable */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    sources_v1_agents_discovery_sources_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiscoveryStatus"];
+                };
+            };
+            /** @description Invalid discovery input */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Conflicting discovery state */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Discovery storage unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication required, access denied or resource unavailable */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    add_source_v1_agents_discovery_sources_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DiscoverySource"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiscoverySourceRecord"];
+                };
+            };
+            /** @description Invalid discovery input */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Conflicting discovery state */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Discovery storage unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication required, access denied or resource unavailable */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    update_source_v1_agents_discovery_sources__source_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DiscoverySourceEdit"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiscoverySourceRecord"];
+                };
+            };
+            /** @description Invalid discovery input */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Conflicting discovery state */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Discovery storage unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication required, access denied or resource unavailable */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    resolve_wait_v1_agents_discovery_sources__source_id__resolve_wait_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DiscoveryRecovery"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: boolean;
+                    };
+                };
+            };
+            /** @description Invalid discovery input */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Conflicting discovery state */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Discovery storage unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication required, access denied or resource unavailable */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    queue_v1_agents_discovery_sources__source_id__sync_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["DiscoveryCommand"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiscoverySyncQueued"];
+                };
+            };
+            /** @description Invalid discovery input */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Conflicting discovery state */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Discovery storage unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication required, access denied or resource unavailable */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    halt_v1_agents_discovery_stop_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["DiscoveryCommand"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiscoverySwitch"];
+                };
+            };
+            /** @description Invalid discovery input */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Conflicting discovery state */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Discovery storage unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication required, access denied or resource unavailable */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

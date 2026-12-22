@@ -15,6 +15,7 @@ class UiDiscoveryEndpoints(LiteLLMBaseModel):
     gateway_base_url: str | None = None
     auto_redirect_to_sso: bool
     admin_ui_disabled: bool
+    agent_discovery_enabled: bool = False
     sso_configured: bool
     hide_default_credentials_hint: bool = False
     is_control_plane: bool = False
