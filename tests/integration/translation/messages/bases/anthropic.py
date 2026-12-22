@@ -675,3 +675,281 @@ CLAUDE_FABLE_5_1_TEST_CASE: Final = TranslationTestCase(
         "usage": {**object_value(CLAUDE_FABLE_5_1_RESPONSE_FIELDS["usage"]), "speed": "standard"},
     },
 )
+
+CLAUDE_SONNET_5_6_THINKING_SIGNATURE_0: Final = (
+    "CAQSrQoKEAgkGAI4AUIIdGhpbmtpbmcSDJfBcLAid+khxZGCBRoMphos1yJ8rGQdGvlLIjDTcsG7mS027mFJvRCQEOVsiXDQeo/aJNPi9BZe"
+    "DdDOcODRSpoor7NiY+k4NoRD6Mkqygkbe6VLS8ipnyRMyGOoXIbxjZnl38lU4pT+WISLbWSwJ8A6Y4lQbyye3SGmsuMRn2hdogdwb66tbW9a"
+    "HvJUFJp0+2g9sN+OVDIlBa/I7oJZM4EbHjN/XHcSUyvOOX62iFsI1WQv1Gs3N2FKSCN/1FOLZUV2zg6vx4JShH3pY/tNPY2qc/fScgNNf/VJ"
+    "IfeviVCVcsojF1cNzibnSb1aK5A/Uc+y2V4Elka/AvLyt80gs1g0s0C0rn9bFpXHlSNApV5d3BmGwgO6Bgk0+vZ1vDvsBC2TnP7J/Q4KQn69"
+    "ey3uBbH7tpnsvu0KUdiy10afF3erYk1vC2fxsyrApG//UbL66eQZ9/IKRkuHH6h9MDSQNonMVkWWqtNmkCT1ZJhR8Gntp9Lpcvr/e8Crz2HO"
+    "RXl3m3ZlnJUaFja/5Luo80K1JmBVSxagXFzScbUDtHUtgnh7hUy3HbLm7GHXZRhMuzxJp3NTRGF7NYd+b8rNxvqT88iYoraM64q4AWF6HB5K"
+    "73aOQwo6q12P4ZfuqBLI4xWXPwPrPBhZPAkuXEwtQL5lNaRRsftPc1V86Mqp1yFciyoO42n+8KcEukoDQ82ef7PEHisDZv9bVk09xcALp5ub"
+    "PsnPpxP4yj6J24a2FV3Ank/v58i5sDzTad6oy+ZKnNrtt43NDJDho39jWkNVprVABkeuhKuxVq4lVWMA+r4Bx/SISuQTL9HXkP1XbyaK+imF"
+    "qlSewtg7btuT1FCFsnuONpnCaQVinddsZDskHUPimRWy/ET8loDQVik9WeUEuyB96yCix+onRX3l2zzMWoIPk9ydujWHzZRQI0v2CerXufPC"
+    "RT6g57yLz+4o2941x2omse7ldB3qk55nvTasU91O6Z5NUtrKMeJUOhJxpHo3lS0C+c/pxXOhgxCrKqnNV61W9zDoIKb5MOITA/5eviXihmRy"
+    "ZrWTMrZf+PNHMwX+EG0prYeFwRXKWJ1Bshr2SZ4jb+V/fRjDYRvIxA17ZffgUYIkyWqV9Pt6PZi9IKYEBSDBho5cQUG/SqfEKaNKsLoErLR0"
+    "WwZqW/qNc4rvDvL4ZSWWOPyRTPDss6lLUB/05xXbHDbYYWg2+5p/uQDoGJYECuOvHScCnAJ0/Dmr3ReMsvwhQ2PB20XkV7yzLQijWrvqyA8F"
+    "pucDeQb8Ep42x0fDWuRywzjs0kADoxOo8M7PabqNBe5X4pWdYnp17DShbIz1LhNznetgrCqQoJ4BGN+1XzXd3ov0kFKwWOFjO5kj/8+kfPbS"
+    "GkceRRB8ZdsTOHQPayCNSDQiKsEAjLqAYMAG7xzfz+QBhzYWNRFuHS6eqacIJhAWRgtvBH2BXWT7MAQJV2/Y9ItZ7IIk7Fr9OY6kFYtD86h+"
+    "AWerhopdx2FDeBuk67cpzXuh12OWjsYbLGYExQRDi6OXg06CtbOiojqxKMA46JAN1Hu+JBbzK6SV26OQ2PIJyZZZTM9jjZ2CgrMqabmUBRfG"
+    "dQAJoiWCGxHXCX6t/4HhfOmti6iMZ6BaDgczQR3Z0GOmfdjkXZDN5qXWx2cxD+GH1kDJzwLnD150SgPr9sM1S1yIU5V+2oU9bOainiQ4/MwR"
+    "0ysBRJ/24xfYvEod7BMEUo9n8PK0lKEuMttakPiUL+3DcxgB"
+)
+
+CLAUDE_SONNET_5_6_THINKING_SIGNATURE_1: Final = (
+    "CAQSlQgKEQgkGAI4AUIJbmFycmF0aW9uEgxNXeew99k7n7WTKM0aDP038JhbLgBcIR8c+iIwkQENvl7p1bBGIAXW92NfwFvZn3Dx2eEE7n5H"
+    "jHWq09GtsSO1AIx4boQPN9BItbvtKrEHuCnLxAb+pwZYAAd3k8SL1VKrDQm8lH+cuYJs6CbkiGJdWT/Y0MPu5/lmoM6Sh4kvshtcOihE31c9"
+    "Kih7GD8pEIwaM6h2dx3ZKTLmRsXJVp8VNO0yE86HVTQiBFPPEcUnCEXa5p/+ODsO/OG246uCIz0vBdliouCCVupDz8DKmkmXUUk1Jdpem7V5"
+    "HTESEUuGYLcxLJeKFWu4lEe/UZ6uhV8Ct+//pITI/N4NLxJKdKMw0RN0hajxxnRfRxRKF5I9pP4bf22T9bglVYTF/BIOVjM5+9MTNIKjQHKF"
+    "qlONe0BtN9WXZy73IY8TFKU/v7i9gxVqLX2K35KUB4AEOMWBu+62IHNmnoN+CT3yISNODF3PZ6KFv77lUv55T6T8I+3AHIE01aUYCcxjf3nY"
+    "qy0JASfhKTZwLck5v6IderNO/yQqam0f0mGFjkXR5kPtK9sjfXrJt8X09XuYBDHK1J++ZnXDa1c0LJjTo+uGG3h/fSIsVdR0DfSimaVbiO9c"
+    "A268kR9WSjngmhMog5c6297OGruoLYxrvQoL3kUXC1WsXWW2hZH7sHnqWS3PBRSAH/2Q8qn6PnuhH3m3+9VISOT5SFULyOB09z8V0DffGZB3"
+    "DQRNBzkMoVz71frRCYMA+VHqWw8FQ5CljYmIunkMRau6+pAusAuNLh2yo3Fv1AzJXYm/MC9Th9ks/rQdOfHcFGHqScz0W7NkVIRh+XeEgefR"
+    "LznIJ5kiOfFnCirN1Dci7KnD1KV5JjLg3nPju6VxnTK+x0DrbmxwW7lnMrYDih6jLhmkNSrWtC4++/bs+DpdS8+Ii83Ke3fuTYkXH8UgH9lS"
+    "SRT1WFDxE5ePtoOmyqDJIabQrZ9VK1oqZu5oBmKAPoFJR0ccP9nQaIrf1l+mW+mQC5QpSD00IGCbUY1b99yfMSSTScwLPeK4UDFTH7VGezfx"
+    "BFjL4VYWGcf44ZMC3nXye5IHNqhGXM5cDTJZuB2CcaMXrQ6zHmWefapdHDLgH5qIJyiPS7d0hUgoRnVw4stzzFdaUPGynh5upB9ccbOGjWML"
+    "Y/cB+hJ7XaSCJgjBAhv+xj1O6lv+24ssw9ZU1J4kWBYYbtmDl6VMlIhC2FoCBr9YVcJeI9MYefgI8lT1Vb0Eyi8azoqwFZnZpW9v+7N2TVY8"
+    "SPWUFrK6wjDg4yVGLvpQZAdXTR6w43ZUjTEpKoYwpqcNltjIqp5XarCZqrNpFSI0mSWWifEA14WuIesqPdY1w5/jgiDObslRlD2s3tVtGAE="
+)
+
+CLAUDE_SONNET_5_6_TEST_CASE: Final = TranslationTestCase(
+    scenario="basic",
+    litellm_endpoint="/v1/messages",
+    litellm_request={**MESSAGES_REQUEST, "model": "anthropic/claude-sonnet-5-6"},
+    expected_provider_endpoint="/v1/messages",
+    expected_provider_headers={
+        "x-api-key": "synthetic-anthropic-key",
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+    },
+    expected_provider_request={
+        **ANTHROPIC_MESSAGES_REQUEST,
+        "model": "claude-sonnet-5-6",
+        "messages": MESSAGES_REQUEST["messages"],
+        "system": MESSAGES_REQUEST["system"],
+        "tools": MESSAGES_REQUEST["tools"],
+        "stream": False,
+    },
+    mock_provider_response={
+        **ANTHROPIC_MESSAGES_RESPONSE,
+        **{
+            "model": "claude-sonnet-5-6",
+            "id": "msg_011CiGxWiJExGtzoxS9Tks5e",
+            "content": [
+                {
+                    "type": "thinking",
+                    "thinking": "The user wants the validation file read first, so I'll open shop/validation.py before anything else. The test file could be read alongside it since they don't depend on each other, but the request is to start with validation, so I'm leaning toward reading just that one for now.\n\nI'll also plan to explain my choice and keep zero, negative, and non-integer quantities in view, then work through the validation file's first sixty lines or so.\n\n",
+                    "signature": CLAUDE_SONNET_5_6_THINKING_SIGNATURE_0,
+                },
+                {
+                    "type": "thinking",
+                    "thinking": 'I\'m reading shop/validation.py next to see how validate_quantity handles zero, negatives and non-integers like 1.5, "2" or True, before I suggest any change.\n\n',
+                    "signature": CLAUDE_SONNET_5_6_THINKING_SIGNATURE_1,
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_01JnoFGnL1422iACcfhqGYC3",
+                    "name": "read_file",
+                    "input": {"path": "shop/validation.py", "start_line": 1, "end_line": 60},
+                    "caller": {"type": "direct"},
+                },
+            ],
+            "container": None,
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "stop_details": None,
+            "usage": {
+                "input_tokens": 4,
+                "cache_creation_input_tokens": 872,
+                "cache_read_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 872, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 393,
+                "output_tokens_details": {"thinking_tokens": 188},
+                "service_tier": "standard",
+                "inference_geo": "global",
+                "speed": "standard",
+            },
+            "diagnostics": None,
+        },
+    },
+    expected_litellm_response={
+        **MESSAGES_RESPONSE,
+        **{
+            "id": "msg_011CiGxWiJExGtzoxS9Tks5e",
+            "model": "anthropic/claude-sonnet-5-6",
+            "content": [
+                {
+                    "type": "thinking",
+                    "thinking": "The user wants the validation file read first, so I'll open shop/validation.py before anything else. The test file could be read alongside it since they don't depend on each other, but the request is to start with validation, so I'm leaning toward reading just that one for now.\n\nI'll also plan to explain my choice and keep zero, negative, and non-integer quantities in view, then work through the validation file's first sixty lines or so.\n\n",
+                    "signature": CLAUDE_SONNET_5_6_THINKING_SIGNATURE_0,
+                },
+                {
+                    "type": "thinking",
+                    "thinking": 'I\'m reading shop/validation.py next to see how validate_quantity handles zero, negatives and non-integers like 1.5, "2" or True, before I suggest any change.\n\n',
+                    "signature": CLAUDE_SONNET_5_6_THINKING_SIGNATURE_1,
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_01JnoFGnL1422iACcfhqGYC3",
+                    "name": "read_file",
+                    "input": {"path": "shop/validation.py", "start_line": 1, "end_line": 60},
+                    "caller": {"type": "direct"},
+                },
+            ],
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "usage": {
+                "input_tokens": 4,
+                "cache_creation_input_tokens": 872,
+                "cache_read_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 872, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 393,
+                "output_tokens_details": {"thinking_tokens": 188},
+                "service_tier": "standard",
+                "inference_geo": "global",
+                "speed": "standard",
+            },
+            "container": None,
+            "stop_details": None,
+            "diagnostics": None,
+        },
+    },
+)
+
+CLAUDE_OPUS_5_6_THINKING_SIGNATURE_0: Final = (
+    "CAQStgYKEAgkGAI4AUIIdGhpbmtpbmcSDKGDdChvk4Xdju3rJRoMQy8RQaq86KoNSllPIjAI/vo5y4ItYdBJRGA3ADE1ydGal/TWp2oiTc1P"
+    "G8BrAah2cz9/eP5A13rGX+hHO9Qq0wVfkgJqGckLYIog3juubrWo1/CoF3uQ+PVXn+RwJZk9FmaIO6AznnKaPt9ZFDOZYOfm3I0wqhn4dOXy"
+    "hASBdYqy6zz1Yu/qrmE1piBGbEaBDoAZZjjTZhQNTvw+hwXfLUXHjonGFA4/tKsQSzp1PqhQ64yfFc6yXSPxHOU/jYCYcdPoFO/98qi5hIDF"
+    "T12BaYGAlbeIR3zDVbQKVdN3h3zpJ/BaKuYkAyZZb5v9Qn85ntZ1o0UdLi5lq+KdEiHS5tbOEK/XNvnXn2i80JKfr6GYZTMIgL2yYCvsC4nB"
+    "f1xEYfUEprgKeOdO3wEkMm2P0aVlkk+PYcnjhShBCAC34BR0HTN9SIQSsGZmtgvD334iPrpK5eVRkko9iFtIoUjpojrPoNl64mPgeJD8iSE9"
+    "BoZxisUTNu6lLPBGPIEnrJm08LRTDWwKMfuhppERiuWOrNqP3r2axH0CR5P6k1Phz8Z3Hq2g/oYrM5+fZV0iwMxxamT06qZL9eLPt01gKF9c"
+    "riYd+5Ui0LIRRF+FwXZswaLfdiIVPjJtB5wUmUGzKZW+3S1fKb8H5uwT/NTC+qQG3YVOpkY/FXilol2eblJzKdko4SK8v0rYH/XnE94h1Fts"
+    "4TWoS/7mAchXdkRFkqHlen5doIySHli08S7FsuRfTZReHdsENw6G4TlU2sA9Tbe93Il7MlZMCumuDA6hHM0aVwvV10NR8rFGdL9MCdqKcl9v"
+    "qaNUnY87Be67uytI9R1ByqHWCTSNnvri7VNG43R9JoFi3NY2UEEYZpJULmthGhMoH8cU8v7pXTyxpDaGpqhd+O9dN3uuZfnGIZ9Fo9Tte8J9"
+    "mWcb1Om+u0DgEVgNOy+yBGmZBBYD8qj/+vMweoB/7APegWGSP5XD3laAkAT/rbPca8evA+HuFwlV1I9I3DD67xfyKAbF68MJ7379lKgOCO7m"
+    "OuQ5gJ/AuJgTIwxAW4wcgAMYAQ=="
+)
+
+CLAUDE_OPUS_5_6_THINKING_SIGNATURE_1: Final = (
+    "CAQS1AoKEQgkGAI4AUIJbmFycmF0aW9uEgwMhb3+zovk1wSwNJAaDLWcr2wiWH9dKkb0QCIwwLg/pWx4P5dbReD+Ka74p1TqKAoji9UpOTb2"
+    "Gc6Sm4F+xUeJOLR0V/tKuamMnyxXKvAJANr+1EBtj6EcyjWaGhJvA1erSTwd0x+5sB9zGDxEiF3UA4QHMKTLqPOKtg/KPuw/8IswLqxkwD+J"
+    "RUeotmkJaBRFYA5jc1mFBfbFaxNpYxvjv5oHor/qosr98/e0xEwETJaR8LcN3kzI3jFPVbMpySvEwpAztDQRbGS76QphGvvEMl59j2ATz/oF"
+    "//5/tADRl+lEsL6A0f0uZaO2fzlS1e2Z1R2kplScXbxvCLWtbeG7Y5XrYOXvV9FVla4v1QArnB382NKI+7dQaYaCF5X3DpzdfahpDWxPPf2j"
+    "2qG2XqcLXbpaUNohtMhhxu22+6qWIA7on0IfRrJOsNZdRK5rM7VbERcVJrbY5LhPu2FApVGXVZxT0lIlbK5BU8QhoyVHjxiUCdZB4JGvejLe"
+    "H9J5x7wTpJQSgLG9j53EYALhpZKVeQIk5vPCTozcjyhPtY40jcIjspLhgj/LpzoFHzNCR86kMldRv/5b2bpRozEwKIXOTZTGtjdKi7IZWE6j"
+    "v3Kj0ER8L0RTk+LK6wUmIqCbcwTxjMaRw8YtUG7r2yMTjCcz9PVQZW+5QhQ2Q83xxWyfIFYieUHP1FdQ7PYtgfcRcGJ3dzhHDwBf7fofi/hz"
+    "5j/k0VgHQRQEQ/2+LHKGIFNQ3v8vtqGbsCZJoJX//RAxOfWYcUJQqtnMLcYmjG26/h//9+9jiI8drh6w+w2dr7nxkCGHy+H/O0jItQB3XpPf"
+    "YS6lW63tQAIgJ8V0fnXvemIlr5yxPd4GJzlm8JkhgvLyQw37a+KLDgwXpbfFNVkXnVIwM7HdEYHvMSk3R35D6+pxq4YSp82B+df2Il6awB5q"
+    "mCzYkq2J+hlPOaUA2Hbw/jB6dBUxXYsy+x4AAC382SfpfVKKP39BOReTUs+xbsHpmoyFpdtMwHZvRccnFTDrJ7BJDiqxcO8trSFEs18DXb1b"
+    "RKmZtSbHsbZNQmsD2FmRCVFSOFLclpV2MT4hY8n0cVIMbP2qwfABel9DakZq30V7b1PfLjhiVomKOek3+m/Ecab6o9tOu3TCdjZyKyZnk9KI"
+    "bop14hMQSo9dGVT3SaM2G738dCBqQD4ToN4EBfazS7qucWrSSTHw0IWXjLQ+bZZch6nduHYeKO2L5IGj6mfNpT1BfhshCb+U2yFCe4O6vlBf"
+    "9q+p9SyHlNnzpvhah3TnL26uIuJdiaKRiG1N+efe/JY/vZ/5bVSLKYqlg+aHWFwkUvwT4qhqCRMx186ZQk1EXylIBsWDtxkf/WJ0POMBQH1Y"
+    "ZLIbZspq2iKMR0Aor2DLpsfSWMwji0YSS8V+xf6oWngKimfU4JhpgjqF16zH8ojHyW9hKGIPdhcWFKJlde2lfhaI/u0mLR/YXlr+ycO3cscZ"
+    "Yv/nGEjpgItBZvxNMs5EdkFMJZAaw4AWQW327fu181RXrJ1rdNDikcI1+uR6OdbO0B7aizgsWxQ3KYHp3bxtCyfcqH66O8b9zxT+jvpkrjo3"
+    "F4zHkHyoTQjrN8TV88Ghzs8l2/ZxnM9B+N3Q5Jl3dca1CFDR5YX7JhirNaVwa0A1noiAadI9VquxgLvoWgIt2d8JUlFeJ2YWBKjo/267vO7F"
+    "0mKyDOYXoU2wC7vlBbFKD2W6CnXPecsuA51J+OlORBRbm9LIa2V7TIes1mRxeJ+P7CLqGQUxYqpKcyzkm0BIGyHvYMs+NPffnRgB"
+)
+
+CLAUDE_OPUS_5_6_TEST_CASE: Final = TranslationTestCase(
+    scenario="basic",
+    litellm_endpoint="/v1/messages",
+    litellm_request={**MESSAGES_REQUEST, "model": "anthropic/claude-opus-5-6"},
+    expected_provider_endpoint="/v1/messages",
+    expected_provider_headers={
+        "x-api-key": "synthetic-anthropic-key",
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+    },
+    expected_provider_request={
+        **ANTHROPIC_MESSAGES_REQUEST,
+        "model": "claude-opus-5-6",
+        "messages": MESSAGES_REQUEST["messages"],
+        "system": MESSAGES_REQUEST["system"],
+        "tools": MESSAGES_REQUEST["tools"],
+        "stream": False,
+    },
+    mock_provider_response={
+        **ANTHROPIC_MESSAGES_RESPONSE,
+        **{
+            "model": "claude-opus-5-6",
+            "id": "msg_011CiGxXAcGtrqYoKwDkMs8Y",
+            "content": [
+                {
+                    "type": "thinking",
+                    "thinking": "I need to work out which file to open next, and the user has asked for the validation file first, so I'll read only that one. I'll also keep zero, negative, and non-integer inputs in mind while I look through it.\n\n",
+                    "signature": CLAUDE_OPUS_5_6_THINKING_SIGNATURE_0,
+                },
+                {
+                    "type": "thinking",
+                    "thinking": "I'm going to check `validate_quantity` in `shop/validation.py` (line 18) for how it handles zero, negative, and non-integer inputs, including `True`, starting from the top of the file.\n\n",
+                    "signature": CLAUDE_OPUS_5_6_THINKING_SIGNATURE_1,
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_01VtzjUuKLxM2LNkgzH6mauU",
+                    "name": "read_file",
+                    "input": {"path": "shop/validation.py", "start_line": 1, "end_line": 60},
+                    "caller": {"type": "direct"},
+                },
+            ],
+            "container": None,
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "stop_details": None,
+            "usage": {
+                "input_tokens": 4,
+                "cache_creation_input_tokens": 872,
+                "cache_read_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 872, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 365,
+                "output_tokens_details": {"thinking_tokens": 42},
+                "service_tier": "standard",
+                "inference_geo": "global",
+                "speed": "standard",
+            },
+            "diagnostics": None,
+        },
+    },
+    expected_litellm_response={
+        **MESSAGES_RESPONSE,
+        **{
+            "id": "msg_011CiGxXAcGtrqYoKwDkMs8Y",
+            "model": "anthropic/claude-opus-5-6",
+            "content": [
+                {
+                    "type": "thinking",
+                    "thinking": "I need to work out which file to open next, and the user has asked for the validation file first, so I'll read only that one. I'll also keep zero, negative, and non-integer inputs in mind while I look through it.\n\n",
+                    "signature": CLAUDE_OPUS_5_6_THINKING_SIGNATURE_0,
+                },
+                {
+                    "type": "thinking",
+                    "thinking": "I'm going to check `validate_quantity` in `shop/validation.py` (line 18) for how it handles zero, negative, and non-integer inputs, including `True`, starting from the top of the file.\n\n",
+                    "signature": CLAUDE_OPUS_5_6_THINKING_SIGNATURE_1,
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_01VtzjUuKLxM2LNkgzH6mauU",
+                    "name": "read_file",
+                    "input": {"path": "shop/validation.py", "start_line": 1, "end_line": 60},
+                    "caller": {"type": "direct"},
+                },
+            ],
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "usage": {
+                "input_tokens": 4,
+                "cache_creation_input_tokens": 872,
+                "cache_read_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 872, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 365,
+                "output_tokens_details": {"thinking_tokens": 42},
+                "service_tier": "standard",
+                "inference_geo": "global",
+                "speed": "standard",
+            },
+            "container": None,
+            "stop_details": None,
+            "diagnostics": None,
+        },
+    },
+)

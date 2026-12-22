@@ -908,3 +908,323 @@ CLAUDE_FABLE_5_1_TEST_CASE: Final = TranslationTestCase(
         "provider_specific_fields": {"citations": None, "thinking_blocks": None},
     },
 )
+
+CLAUDE_SONNET_5_6_THINKING_SIGNATURE_0: Final = (
+    "CAQShwkKEAgkGAI4AUIIdGhpbmtpbmcSDHZE9Qd0JbziZbW4BRoMQVEt80YEHMbfL/L2IjB/cvF3cAy3WqZEiIFlnMB1pV8TRzPuSkcmHCZB"
+    "7cWMCALdQKVskaA9eFGHr9jcLOsqpAiqBf+ICFmyMVEveu71yFsCo3pwJSfpDUkup+tBvCnTcxOmQZfFrkPNCDn4KPJIfdwie4kVz3yOvYY9"
+    "vpfaxeFZA6QjG9uTZUQzyvXzBav1H5FHL7IxqpUnyy0QyaqYtNhLHVnbSgeo4LPCtrYr6X3mOz6aGu9CHmYs43d0g+bHEHmoJA6jL8GpKA0S"
+    "Et4AQ+c/hroWI5qIoUE1PjVRCzjlz/6/a+fjPQrMteLvbvJE1HMab7f936sWFNAUCKwD3ZXETmTbrksct+HE2oy/+RmD2m6SFJBmhr2JYCpH"
+    "GLWjBv1Bcn+6iBELT2HVMIZopM0nu+wG4DplDWv3ZnmO9NGeUmbGPAbOvenUBrMMH+n8OD1hy+nVPJXlYZWuMO+oIi0+XPEjZfdbipjoJ5Hz"
+    "ZhNcsC+jORUabxhtlU0e6c6eFzjfj2+Vn/OptVWtnaYCPZWWZYS/om3AKwgnBNdS74wbi9X+LcvH1zlZeQTO7uNC9x8PKJBoHur0NyZgfP9+"
+    "JW7r5sLTEZFA2JuCLzlK3PsKBLohNoqhOl6dPsvBI2feqvm5nA+sFLaZ9I7SXC0cKLHk6ciUSqLZuLr1Grn5v7WNtg3l1eb2XqOu/kB2Kv78"
+    "7FczVI0lHmItSDu2tdYu0wDiLxdTC7fCoyg7gXiNeAh0qYqxKjlaHTKx5qJgrTFukSM/So57GYQQ4nf+9tDlgFIS3Yiq373iDgAIhx3/8b+d"
+    "H8pqs6jylwBDmQP1Euqw4UKlowhw1PI5lzN4Cd+xpTbnAGVxKcRG8+WhO/bOuYAFjO0o/eKe2Nr/kLnERD/Ca/22pfnj2mgGl/KcXh/OP4FG"
+    "5jmjLZM3vnHUvKP4VGe8VIRMRjK+d2Dm32n69sgPz69Gk79mWO82U02rP6nHZqmkFJS/3NXFyzqCLrRFYSGhXdLMfST9adI81pUMCORpgYF8"
+    "dzh5tHSMNu2W2kQJ9T50KO6rmm75SzUFklV1n8s9X6V80mTQkciXHM9gWWss9F2aUyz5hneE1SY9NOJEZabyvAkMZS/96qP38v9/Lkw3lqa3"
+    "bcOLr2NCjMPVPwFGL1aEbw1FkkHnKANEX1W1InGxiOirZLF96GfBUJUaxE1IiMzrQw/CUyvuc/ZfD7Gvqem/uvjrc4nFVBuSkUf4hxGiStKh"
+    "hY1QK0sadiYjFPggdbl7fxR+0ZEdWAFrXLso3WFH2QsIoOncvxXr6ExKXuqCvdXxiiuyW5asF6hkTg0vrc3M3r7wdIOhHjACbyTuyELhPx4T"
+    "AdQfDcnLAXz6/BHmGj/MEcr+8ykHy8WL9ikFP0gihpcsi2WZj068Orx1NWAmFORQgTxFmIGVHvU+RamNOahuZI0WzDm8T/aKlIxsk8HyGIWI"
+    "SOrvgHuL+CFuSNg67Dz8M/rGU9ByD29ao2u6Cf3YGAE="
+)
+
+CLAUDE_SONNET_5_6_THINKING_SIGNATURE_1: Final = (
+    "CAQSzQcKEQgkGAI4AUIJbmFycmF0aW9uEgwlX2gvYhFPJ+2/dbYaDFSU3m1uTN5x2aun/yIw5nk5/RdJoSQISOFND7WTuTs5K64AW/DFA4uy"
+    "rSuzO9ztIrJS9YBObkv6lLU+eF1FKukGnhT+yL4B6Ms4j7XnhoU1hMF9+VAAhvZAuMAwW02E1XOa7SXfd7ClxBQEHEc3+oqd4NP+iWwioItE"
+    "QWaG91EanGrYqFPWy+IEO+AotQqhez6k1H7F1016PpSMJngaq4y23wDQjyOQf5oL3vi1kOt05UD8vdmM2eB2opdEHXMsvXu1azX0jZv6tkDb"
+    "bTP8BG35ZPCgEIUfpGrSy2/KLy/xXEXM3IicyhWGB+0sDYMoiK+OWHY5Z0aLIpU6cCJD9stCPyBwdAduESgm9s6aaLx7+tjFwb1e5iPnMhaf"
+    "joKMMTdXqJJ8wc/Jcb1HUHsvUSj+hNkvmlfiQOxo7iRntzeO/xVTtgVBPP8Q+lfWiPZXXKJV7P5wBBwMfPx4DouBvAQx34c7H3gQjIs93JDY"
+    "HbpAHZDeL3c2gpOOTmgWpdaw2CCGvFbbcMPtdbWx7+ntV9zhXOmJCMyoy9bX7TToiJ8zQl1ZI7n0w3QjeF2hD6T7Yczn+MBHYCHmhCYN0Xs8"
+    "7m87lZ3iqXaj5qtdPLM8sVR3f7/blqRua3qcH0WhHn7dIqoEnCX82eHDOtWEyth2FE5zoNXIbSR58W3NAcYC/3BTWHvOq05zbdeiPygR71sB"
+    "2/oSu6cC3NqN8RJKoqwG5Qb+QrVApvh4G3Gj9S3TDH1+hJZpBTEC1GEc+LZC/QSZ+cF8hgSmHuHoN2OodHrzHJ+8St7jcL2fkbIxh2Z688s3"
+    "rQUJDoVI19FDi0QvCjgg70w7fRQ1NWi6p/VXShGgxF8STC+p8Qz4ANm6/cg1LWCr+r1FvrLU1y/Gio8P4YQbSTV/ror7jITymFlwoaEIDwK0"
+    "AqNqDsEUpli3gT8kpt5idRWc5T1MLJCtV8OKIpoeCXKibCtyQcZOkXD0Q6NLfgsDTbIq1O1/uGUo22OYKyix1dtueBTkwFhE2tqLIuhPIDze"
+    "YEGpjS45VcACwkWVKNSK/CTc+2vq0KV7MX3Zl49/uhPejc4uOI2aoTpOnXnUdWAbCK7YbjLjxM1h4Hmr+XvmKHKhhDM4lSZy117vHEWOAALB"
+    "7QPGFOkrglWXemFli1xPh09MrG6badv4WDsKEHZlN+Kkdu19yGxYQdRHa8Y/Tqkqlf1YfAi+Ggtvn0CgTECurbZxWK6tT1t7SNwZZ5seYvYC"
+    "Pb+2zUkrGAE="
+)
+
+CLAUDE_SONNET_5_6_TEST_CASE: Final = TranslationTestCase(
+    scenario="basic",
+    litellm_endpoint="/v1/responses",
+    litellm_request={**RESPONSES_REQUEST, "model": "anthropic/claude-sonnet-5-6"},
+    expected_provider_endpoint="/v1/messages",
+    expected_provider_headers={
+        "x-api-key": "synthetic-anthropic-key",
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+    },
+    expected_provider_request={
+        **ANTHROPIC_MESSAGES_REQUEST,
+        "model": "claude-sonnet-5-6",
+        "system": [
+            {
+                "type": "text",
+                "text": "You help maintain a synthetic Python project. Read the relevant files before suggesting a fix. Explain which file you need next, then call a read-only tool. Never change files. Use the responses client for this project review. Consider zero, negative and non-integer quantities before choosing the next file to inspect.",
+            }
+        ],
+    },
+    mock_provider_response={
+        **ANTHROPIC_MESSAGES_RESPONSE,
+        **{
+            "model": "claude-sonnet-5-6",
+            "id": "msg_011CiGxXt9biqWtwL4U8QGpn",
+            "content": [
+                {
+                    "type": "thinking",
+                    "thinking": "I'm going to read shop/validation.py first, since that's the file the user asked for and it's where line 18 sits. Before picking the next file, I want to think through how zero, negative, and non-integer quantities get handled. I'll keep the read to the start of the file through about line 60.\n\nStill unsure whether rejecting zero quantities is intended behavior or a bug, so I'll hold off on judging it until I've seen the code.\n\n",
+                    "signature": CLAUDE_SONNET_5_6_THINKING_SIGNATURE_0,
+                },
+                {
+                    "type": "thinking",
+                    "thinking": 'Next I\'m checking shop/validation.py, where validate_quantity lives, to see how it handles zero, negatives, and non-integers like 1.5 or "2", including whether a type check runs before the numeric comparison.\n\n',
+                    "signature": CLAUDE_SONNET_5_6_THINKING_SIGNATURE_1,
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_01Km7KWr758ZN6CTefDBozBs",
+                    "name": "read_file",
+                    "input": {"path": "shop/validation.py", "start_line": 1, "end_line": 60},
+                    "caller": {"type": "direct"},
+                },
+            ],
+            "container": None,
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "stop_details": None,
+            "usage": {
+                "input_tokens": 4,
+                "cache_creation_input_tokens": 872,
+                "cache_read_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 872, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 343,
+                "output_tokens_details": {"thinking_tokens": 166},
+                "service_tier": "standard",
+                "inference_geo": "global",
+                "speed": "standard",
+            },
+            "diagnostics": None,
+        },
+    },
+    expected_litellm_response={
+        **RESPONSES_RESPONSE,
+        **{
+            "model": "anthropic/claude-sonnet-5-6",
+            "output": [
+                {
+                    "type": "reasoning",
+                    "id": ANY,
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": "I'm going to read shop/validation.py first, since that's the file the user asked for and it's where line 18 sits. Before picking the next file, I want to think through how zero, negative, and non-integer quantities get handled. I'll keep the read to the start of the file through about line 60.\n\nStill unsure whether rejecting zero quantities is intended behavior or a bug, so I'll hold off on judging it until I've seen the code.\n\nNext I'm checking shop/validation.py, where validate_quantity lives, to see how it handles zero, negatives, and non-integers like 1.5 or \"2\", including whether a type check runs before the numeric comparison.\n\n",
+                            "annotations": [],
+                        }
+                    ],
+                    "phase": None,
+                    "encrypted_content": '[{"type":"thinking","thinking":"I\'m going to read shop/validation.py first, since that\'s the file the user asked for and it\'s where line 18 sits. Before picking the next file, I want to think through how zero, negative, and non-integer quantities get handled. I\'ll keep the read to the start of the file through about line 60.\\n\\nStill unsure whether rejecting zero quantities is intended behavior or a bug, so I\'ll hold off on judging it until I\'ve seen the code.\\n\\n","signature":"CAQShwkKEAgkGAI4AUIIdGhpbmtpbmcSDHZE9Qd0JbziZbW4BRoMQVEt80YEHMbfL/L2IjB/cvF3cAy3WqZEiIFlnMB1pV8TRzPuSkcmHCZB7cWMCALdQKVskaA9eFGHr9jcLOsqpAiqBf+ICFmyMVEveu71yFsCo3pwJSfpDUkup+tBvCnTcxOmQZfFrkPNCDn4KPJIfdwie4kVz3yOvYY9vpfaxeFZA6QjG9uTZUQzyvXzBav1H5FHL7IxqpUnyy0QyaqYtNhLHVnbSgeo4LPCtrYr6X3mOz6aGu9CHmYs43d0g+bHEHmoJA6jL8GpKA0SEt4AQ+c/hroWI5qIoUE1PjVRCzjlz/6/a+fjPQrMteLvbvJE1HMab7f936sWFNAUCKwD3ZXETmTbrksct+HE2oy/+RmD2m6SFJBmhr2JYCpHGLWjBv1Bcn+6iBELT2HVMIZopM0nu+wG4DplDWv3ZnmO9NGeUmbGPAbOvenUBrMMH+n8OD1hy+nVPJXlYZWuMO+oIi0+XPEjZfdbipjoJ5HzZhNcsC+jORUabxhtlU0e6c6eFzjfj2+Vn/OptVWtnaYCPZWWZYS/om3AKwgnBNdS74wbi9X+LcvH1zlZeQTO7uNC9x8PKJBoHur0NyZgfP9+JW7r5sLTEZFA2JuCLzlK3PsKBLohNoqhOl6dPsvBI2feqvm5nA+sFLaZ9I7SXC0cKLHk6ciUSqLZuLr1Grn5v7WNtg3l1eb2XqOu/kB2Kv787FczVI0lHmItSDu2tdYu0wDiLxdTC7fCoyg7gXiNeAh0qYqxKjlaHTKx5qJgrTFukSM/So57GYQQ4nf+9tDlgFIS3Yiq373iDgAIhx3/8b+dH8pqs6jylwBDmQP1Euqw4UKlowhw1PI5lzN4Cd+xpTbnAGVxKcRG8+WhO/bOuYAFjO0o/eKe2Nr/kLnERD/Ca/22pfnj2mgGl/KcXh/OP4FG5jmjLZM3vnHUvKP4VGe8VIRMRjK+d2Dm32n69sgPz69Gk79mWO82U02rP6nHZqmkFJS/3NXFyzqCLrRFYSGhXdLMfST9adI81pUMCORpgYF8dzh5tHSMNu2W2kQJ9T50KO6rmm75SzUFklV1n8s9X6V80mTQkciXHM9gWWss9F2aUyz5hneE1SY9NOJEZabyvAkMZS/96qP38v9/Lkw3lqa3bcOLr2NCjMPVPwFGL1aEbw1FkkHnKANEX1W1InGxiOirZLF96GfBUJUaxE1IiMzrQw/CUyvuc/ZfD7Gvqem/uvjrc4nFVBuSkUf4hxGiStKhhY1QK0sadiYjFPggdbl7fxR+0ZEdWAFrXLso3WFH2QsIoOncvxXr6ExKXuqCvdXxiiuyW5asF6hkTg0vrc3M3r7wdIOhHjACbyTuyELhPx4TAdQfDcnLAXz6/BHmGj/MEcr+8ykHy8WL9ikFP0gihpcsi2WZj068Orx1NWAmFORQgTxFmIGVHvU+RamNOahuZI0WzDm8T/aKlIxsk8HyGIWISOrvgHuL+CFuSNg67Dz8M/rGU9ByD29ao2u6Cf3YGAE="},{"type":"thinking","thinking":"Next I\'m checking shop/validation.py, where validate_quantity lives, to see how it handles zero, negatives, and non-integers like 1.5 or \\"2\\", including whether a type check runs before the numeric comparison.\\n\\n","signature":"CAQSzQcKEQgkGAI4AUIJbmFycmF0aW9uEgwlX2gvYhFPJ+2/dbYaDFSU3m1uTN5x2aun/yIw5nk5/RdJoSQISOFND7WTuTs5K64AW/DFA4uyrSuzO9ztIrJS9YBObkv6lLU+eF1FKukGnhT+yL4B6Ms4j7XnhoU1hMF9+VAAhvZAuMAwW02E1XOa7SXfd7ClxBQEHEc3+oqd4NP+iWwioItEQWaG91EanGrYqFPWy+IEO+AotQqhez6k1H7F1016PpSMJngaq4y23wDQjyOQf5oL3vi1kOt05UD8vdmM2eB2opdEHXMsvXu1azX0jZv6tkDbbTP8BG35ZPCgEIUfpGrSy2/KLy/xXEXM3IicyhWGB+0sDYMoiK+OWHY5Z0aLIpU6cCJD9stCPyBwdAduESgm9s6aaLx7+tjFwb1e5iPnMhafjoKMMTdXqJJ8wc/Jcb1HUHsvUSj+hNkvmlfiQOxo7iRntzeO/xVTtgVBPP8Q+lfWiPZXXKJV7P5wBBwMfPx4DouBvAQx34c7H3gQjIs93JDYHbpAHZDeL3c2gpOOTmgWpdaw2CCGvFbbcMPtdbWx7+ntV9zhXOmJCMyoy9bX7TToiJ8zQl1ZI7n0w3QjeF2hD6T7Yczn+MBHYCHmhCYN0Xs87m87lZ3iqXaj5qtdPLM8sVR3f7/blqRua3qcH0WhHn7dIqoEnCX82eHDOtWEyth2FE5zoNXIbSR58W3NAcYC/3BTWHvOq05zbdeiPygR71sB2/oSu6cC3NqN8RJKoqwG5Qb+QrVApvh4G3Gj9S3TDH1+hJZpBTEC1GEc+LZC/QSZ+cF8hgSmHuHoN2OodHrzHJ+8St7jcL2fkbIxh2Z688s3rQUJDoVI19FDi0QvCjgg70w7fRQ1NWi6p/VXShGgxF8STC+p8Qz4ANm6/cg1LWCr+r1FvrLU1y/Gio8P4YQbSTV/ror7jITymFlwoaEIDwK0AqNqDsEUpli3gT8kpt5idRWc5T1MLJCtV8OKIpoeCXKibCtyQcZOkXD0Q6NLfgsDTbIq1O1/uGUo22OYKyix1dtueBTkwFhE2tqLIuhPIDzeYEGpjS45VcACwkWVKNSK/CTc+2vq0KV7MX3Zl49/uhPejc4uOI2aoTpOnXnUdWAbCK7YbjLjxM1h4Hmr+XvmKHKhhDM4lSZy117vHEWOAALB7QPGFOkrglWXemFli1xPh09MrG6badv4WDsKEHZlN+Kkdu19yGxYQdRHa8Y/Tqkqlf1YfAi+Ggtvn0CgTECurbZxWK6tT1t7SNwZZ5seYvYCPb+2zUkrGAE="}]',
+                },
+                {
+                    "arguments": '{"path": "shop/validation.py", "start_line": 1, "end_line": 60}',
+                    "call_id": "toolu_01Km7KWr758ZN6CTefDBozBs",
+                    "name": "read_file",
+                    "type": "function_call",
+                    "id": "fc_toolu_01Km7KWr758ZN6CTefDBozBs",
+                    "namespace": None,
+                    "status": "completed",
+                },
+            ],
+            "status": "completed",
+            "usage": {
+                "input_tokens": 876,
+                "input_tokens_details": {
+                    "audio_tokens": None,
+                    "cached_tokens": 0,
+                    "cached_tokens_details": None,
+                    "cache_write_tokens": 872,
+                    "image_tokens": None,
+                    "text_tokens": 4,
+                    "video_tokens": None,
+                },
+                "output_tokens": 343,
+                "output_tokens_details": {"audio_tokens": None, "reasoning_tokens": 166, "text_tokens": 177},
+                "total_tokens": 1219,
+                "cost": 0.005618000000000001,
+                "speed": "standard",
+            },
+            "provider_specific_fields": {
+                "citations": None,
+                "thinking_blocks": [
+                    {
+                        "type": "thinking",
+                        "thinking": "I'm going to read shop/validation.py first, since that's the file the user asked for and it's where line 18 sits. Before picking the next file, I want to think through how zero, negative, and non-integer quantities get handled. I'll keep the read to the start of the file through about line 60.\n\nStill unsure whether rejecting zero quantities is intended behavior or a bug, so I'll hold off on judging it until I've seen the code.\n\n",
+                        "signature": CLAUDE_SONNET_5_6_THINKING_SIGNATURE_0,
+                    },
+                    {
+                        "type": "thinking",
+                        "thinking": 'Next I\'m checking shop/validation.py, where validate_quantity lives, to see how it handles zero, negatives, and non-integers like 1.5 or "2", including whether a type check runs before the numeric comparison.\n\n',
+                        "signature": CLAUDE_SONNET_5_6_THINKING_SIGNATURE_1,
+                    },
+                ],
+            },
+        },
+    },
+)
+
+CLAUDE_OPUS_5_6_THINKING_SIGNATURE_0: Final = (
+    "CAQSkAYKEAgkGAI4AUIIdGhpbmtpbmcSDJuB+67YgFILAYoP+BoMBTvitWE6fJkfhGCQIjBvZfG4O8W5dQIPW+J1v2LWja5htkW5ojLzoer4"
+    "Zz6qKvmZnPYTroSoG0EcoNuxuowqrQVSpkLHmRhPTZs4gQScDafKTtlT5vlqJRvUTlg3zwKGfqkyXExNrRgUkwze1NUh18SzAVGm4Lsn8DG9"
+    "RNfhtsYiuhktxSED1Nzrt63u7VPYJLCjqProOnmhi9uGGeqDTgc212tCEJPc6844zbtWjj8pplyqzqEh936DRAhLDhtdfidG7Lz2To4NwMK+"
+    "VAa3VwyNUMDJtsOMMkiQ5SbO39yhQlkMKOXrLqT8htX/n3ZzqSiq11OJzZ8kll3eILgTkaI7i5V89sx4mBOpiZ3yy8Qvqt7N3kFjGfJc+QOF"
+    "FHJlrgtaBFVCDInXQJcNAxdZ12NUE7HgLC7iiHEMErOGyUxzs6YF9Rz8IB7zBppdmUxG03rTqTW3bF7CnPcSmNGA41bhqYeTZZmpfKKEhgCt"
+    "YwnbfJShLeqK4UEF1DyjXbVPdt2ZEZ6Re5vK/P9XAj94I5FVilh94FI4+pFXTHL51Myfcj3eqiebAyxqLNtAy9GA+J31QdonnX//liU1JVBp"
+    "A8v82ox157Xqgaz1PnttJMp3Eg4tSfDFTAn3PCMsVjYZxs5zdKD04NMEQZmazF71fpsRCFEHV8IhzCznnGT/QVlYfilirhy3MQzreVy+TPIP"
+    "r2Tt3B7aQ3HyswjHMORuPk1IP1R5TP4WuiGeozM+VejVrT3q3OQRWmPwYRKOPtg+aLY//Aacdnoni/w0IGBOzLVJva8WX41V5t5HeJABD/VT"
+    "1HBatUfXspSaUdbBbrA9fB0GgWZvy7d0bujKNkUoSNKSgNY9r+7c/hcmBEsCQ0f/hk3oU3Ix9ISo5a2GbvrS/wMaZC4/MWwrVxggNSebd6jf"
+    "O9huVh7wHQJA0EmqYhpwta/XC+/fq7JgiNTrFmlYJkLsD9sAi9svUqRrXb/pmrmxFFaHuJ29EWFFOz4FGAE="
+)
+
+CLAUDE_OPUS_5_6_THINKING_SIGNATURE_1: Final = (
+    "CAQSwwcKEQgkGAI4AUIJbmFycmF0aW9uEgxW7kua2E0Sm99BjkcaDBF9Z+FCY887+Xbl+CIwUyw/ao2nVLYZTMQFJ6ofNXZKz/JmQggxg5ee"
+    "RNzo2KE1cQLbI3tw3T++e5M24iUOKt8GV7RuHduj5kq27lQZK/GIRF+3YqLdFCApSaGeB6WRc1B8gHiW+//3pq7nFmh2rWZeuRiCWwzJv1/a"
+    "xRh/HSBDkWU9Bd/yYVTab/ecZRp1u4+HTMwN3muE+4hXKz61q/Ry0AvLojEernTAijqM8RbyAWlXm25rXUxruDiPyKMIk0jQGhyFORdAIcyl"
+    "FKNUAqsnIlU/NgdFGxZS4gVbBMOa3KCMZEIdIXbt2XUENQEM6BXylt5vibXB6Rr+we6871UhUVE4Jj1m5Wi2GTfFRusYd+/qhMJp2151AXrA"
+    "VOSMSYhfPSzmzbMnGP1t1eS74LuO77Ttm390/sDgTWMGMG3GH8Dts3Z3slWpCdKOM5lPxbp7CHLBTXNM351turPu8yC+/r4sxyQmNgHTj9RX"
+    "IRvofik8QUQxBu/WEFcvy3A03wCvrq2gbcIyJs97HQAhoUspDjeuLMmjguiCN2nH50swQRSTIFo00n79BcRyT8PiExlQLrZDBgAGYMXlZfDP"
+    "upym+ui9JNNfW660+5APIcnHZHuPkqTefQpku658N3wampbBzG9JkRXSMDklju5NK0IRKiMlP9O6VeNYED5TEyUBRSswJLi5vBgq9WgUOeQS"
+    "Cczq7LdPhlDJ6Mmpxl3hGu+NO//pxTuIZf8DgpB0qtYMtPvW8AJMzhvBfh9NKNEsJtevcwyfsNPBme/IfN+qppUKbhNc48TkX+GzjXL2RI5f"
+    "frV41+CH/Ua5nV/W7o31TZBhtCXu5Whfru76WjtXHsU7NJ+0v2E17LFNdQS2S75Oy+NAMdHs3p9xhcIm7tQuZgSvIU+fRoqbHMt6TW7xx2U+"
+    "USCGftUrHWclcKPRQ6tu9bRF609GKyXV9VolKge1hHG7k0Xgv2T70MLWf/iBcrPpztaxmPBWEe82z8W+mcB4zEMGG7HzNVSLJC1LmUPGXVtZ"
+    "9VSPhXV/RilDRlLAWirk9qGvPZpygmCTP7EZd0OhAPuUhLVPiX4lM22eh5E8oUcFJcs8cN+JmaQCTg684DKbNc2LTxg3Y42g+Oaum31IQXA6"
+    "psEbs4z7RiXFL4cQsTNxhYl9/U4ZzRnkhmVKE6S1/YgcICK34DSgsjGlTzA4XhHVfTbGw67vjeS1VkzM2UDIKfDzSVESE8/rhIkrAJEYAQ=="
+)
+
+CLAUDE_OPUS_5_6_TEST_CASE: Final = TranslationTestCase(
+    scenario="basic",
+    litellm_endpoint="/v1/responses",
+    litellm_request={**RESPONSES_REQUEST, "model": "anthropic/claude-opus-5-6"},
+    expected_provider_endpoint="/v1/messages",
+    expected_provider_headers={
+        "x-api-key": "synthetic-anthropic-key",
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+    },
+    expected_provider_request={
+        **ANTHROPIC_MESSAGES_REQUEST,
+        "model": "claude-opus-5-6",
+        "system": [
+            {
+                "type": "text",
+                "text": "You help maintain a synthetic Python project. Read the relevant files before suggesting a fix. Explain which file you need next, then call a read-only tool. Never change files. Use the responses client for this project review. Consider zero, negative and non-integer quantities before choosing the next file to inspect.",
+            }
+        ],
+    },
+    mock_provider_response={
+        **ANTHROPIC_MESSAGES_RESPONSE,
+        **{
+            "model": "claude-opus-5-6",
+            "id": "msg_011CiGxYLye8fuuwQozVHJbU",
+            "content": [
+                {
+                    "type": "thinking",
+                    "thinking": "I'll figure out which file to explain next and then make the call. The user wants the validation file first, so I'll read it, starting at line 18 through line 60.\n\n",
+                    "signature": CLAUDE_OPUS_5_6_THINKING_SIGNATURE_0,
+                },
+                {
+                    "type": "thinking",
+                    "thinking": "I'm reading `validate_quantity` in `shop/validation.py` (line 18) to see how it treats zero, negatives, floats, strings and booleans, then I'll compare that with the tests.\n\n",
+                    "signature": CLAUDE_OPUS_5_6_THINKING_SIGNATURE_1,
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_01AThBPwiASk5sva95VsGFcA",
+                    "name": "read_file",
+                    "input": {"path": "shop/validation.py", "start_line": 1, "end_line": 60},
+                    "caller": {"type": "direct"},
+                },
+            ],
+            "container": None,
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "stop_details": None,
+            "usage": {
+                "input_tokens": 4,
+                "cache_creation_input_tokens": 872,
+                "cache_read_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 872, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 216,
+                "output_tokens_details": {"thinking_tokens": 37},
+                "service_tier": "standard",
+                "inference_geo": "global",
+                "speed": "standard",
+            },
+            "diagnostics": None,
+        },
+    },
+    expected_litellm_response={
+        **RESPONSES_RESPONSE,
+        **{
+            "model": "anthropic/claude-opus-5-6",
+            "output": [
+                {
+                    "type": "reasoning",
+                    "id": ANY,
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": "I'll figure out which file to explain next and then make the call. The user wants the validation file first, so I'll read it, starting at line 18 through line 60.\n\nI'm reading `validate_quantity` in `shop/validation.py` (line 18) to see how it treats zero, negatives, floats, strings and booleans, then I'll compare that with the tests.\n\n",
+                            "annotations": [],
+                        }
+                    ],
+                    "phase": None,
+                    "encrypted_content": '[{"type":"thinking","thinking":"I\'ll figure out which file to explain next and then make the call. The user wants the validation file first, so I\'ll read it, starting at line 18 through line 60.\\n\\n","signature":"CAQSkAYKEAgkGAI4AUIIdGhpbmtpbmcSDJuB+67YgFILAYoP+BoMBTvitWE6fJkfhGCQIjBvZfG4O8W5dQIPW+J1v2LWja5htkW5ojLzoer4Zz6qKvmZnPYTroSoG0EcoNuxuowqrQVSpkLHmRhPTZs4gQScDafKTtlT5vlqJRvUTlg3zwKGfqkyXExNrRgUkwze1NUh18SzAVGm4Lsn8DG9RNfhtsYiuhktxSED1Nzrt63u7VPYJLCjqProOnmhi9uGGeqDTgc212tCEJPc6844zbtWjj8pplyqzqEh936DRAhLDhtdfidG7Lz2To4NwMK+VAa3VwyNUMDJtsOMMkiQ5SbO39yhQlkMKOXrLqT8htX/n3ZzqSiq11OJzZ8kll3eILgTkaI7i5V89sx4mBOpiZ3yy8Qvqt7N3kFjGfJc+QOFFHJlrgtaBFVCDInXQJcNAxdZ12NUE7HgLC7iiHEMErOGyUxzs6YF9Rz8IB7zBppdmUxG03rTqTW3bF7CnPcSmNGA41bhqYeTZZmpfKKEhgCtYwnbfJShLeqK4UEF1DyjXbVPdt2ZEZ6Re5vK/P9XAj94I5FVilh94FI4+pFXTHL51Myfcj3eqiebAyxqLNtAy9GA+J31QdonnX//liU1JVBpA8v82ox157Xqgaz1PnttJMp3Eg4tSfDFTAn3PCMsVjYZxs5zdKD04NMEQZmazF71fpsRCFEHV8IhzCznnGT/QVlYfilirhy3MQzreVy+TPIPr2Tt3B7aQ3HyswjHMORuPk1IP1R5TP4WuiGeozM+VejVrT3q3OQRWmPwYRKOPtg+aLY//Aacdnoni/w0IGBOzLVJva8WX41V5t5HeJABD/VT1HBatUfXspSaUdbBbrA9fB0GgWZvy7d0bujKNkUoSNKSgNY9r+7c/hcmBEsCQ0f/hk3oU3Ix9ISo5a2GbvrS/wMaZC4/MWwrVxggNSebd6jfO9huVh7wHQJA0EmqYhpwta/XC+/fq7JgiNTrFmlYJkLsD9sAi9svUqRrXb/pmrmxFFaHuJ29EWFFOz4FGAE="},{"type":"thinking","thinking":"I\'m reading `validate_quantity` in `shop/validation.py` (line 18) to see how it treats zero, negatives, floats, strings and booleans, then I\'ll compare that with the tests.\\n\\n","signature":"CAQSwwcKEQgkGAI4AUIJbmFycmF0aW9uEgxW7kua2E0Sm99BjkcaDBF9Z+FCY887+Xbl+CIwUyw/ao2nVLYZTMQFJ6ofNXZKz/JmQggxg5eeRNzo2KE1cQLbI3tw3T++e5M24iUOKt8GV7RuHduj5kq27lQZK/GIRF+3YqLdFCApSaGeB6WRc1B8gHiW+//3pq7nFmh2rWZeuRiCWwzJv1/axRh/HSBDkWU9Bd/yYVTab/ecZRp1u4+HTMwN3muE+4hXKz61q/Ry0AvLojEernTAijqM8RbyAWlXm25rXUxruDiPyKMIk0jQGhyFORdAIcylFKNUAqsnIlU/NgdFGxZS4gVbBMOa3KCMZEIdIXbt2XUENQEM6BXylt5vibXB6Rr+we6871UhUVE4Jj1m5Wi2GTfFRusYd+/qhMJp2151AXrAVOSMSYhfPSzmzbMnGP1t1eS74LuO77Ttm390/sDgTWMGMG3GH8Dts3Z3slWpCdKOM5lPxbp7CHLBTXNM351turPu8yC+/r4sxyQmNgHTj9RXIRvofik8QUQxBu/WEFcvy3A03wCvrq2gbcIyJs97HQAhoUspDjeuLMmjguiCN2nH50swQRSTIFo00n79BcRyT8PiExlQLrZDBgAGYMXlZfDPupym+ui9JNNfW660+5APIcnHZHuPkqTefQpku658N3wampbBzG9JkRXSMDklju5NK0IRKiMlP9O6VeNYED5TEyUBRSswJLi5vBgq9WgUOeQSCczq7LdPhlDJ6Mmpxl3hGu+NO//pxTuIZf8DgpB0qtYMtPvW8AJMzhvBfh9NKNEsJtevcwyfsNPBme/IfN+qppUKbhNc48TkX+GzjXL2RI5ffrV41+CH/Ua5nV/W7o31TZBhtCXu5Whfru76WjtXHsU7NJ+0v2E17LFNdQS2S75Oy+NAMdHs3p9xhcIm7tQuZgSvIU+fRoqbHMt6TW7xx2U+USCGftUrHWclcKPRQ6tu9bRF609GKyXV9VolKge1hHG7k0Xgv2T70MLWf/iBcrPpztaxmPBWEe82z8W+mcB4zEMGG7HzNVSLJC1LmUPGXVtZ9VSPhXV/RilDRlLAWirk9qGvPZpygmCTP7EZd0OhAPuUhLVPiX4lM22eh5E8oUcFJcs8cN+JmaQCTg684DKbNc2LTxg3Y42g+Oaum31IQXA6psEbs4z7RiXFL4cQsTNxhYl9/U4ZzRnkhmVKE6S1/YgcICK34DSgsjGlTzA4XhHVfTbGw67vjeS1VkzM2UDIKfDzSVESE8/rhIkrAJEYAQ=="}]',
+                },
+                {
+                    "arguments": '{"path": "shop/validation.py", "start_line": 1, "end_line": 60}',
+                    "call_id": "toolu_01AThBPwiASk5sva95VsGFcA",
+                    "name": "read_file",
+                    "type": "function_call",
+                    "id": "fc_toolu_01AThBPwiASk5sva95VsGFcA",
+                    "namespace": None,
+                    "status": "completed",
+                },
+            ],
+            "status": "completed",
+            "usage": {
+                "input_tokens": 876,
+                "input_tokens_details": {
+                    "audio_tokens": None,
+                    "cached_tokens": 0,
+                    "cached_tokens_details": None,
+                    "cache_write_tokens": 872,
+                    "image_tokens": None,
+                    "text_tokens": 4,
+                    "video_tokens": None,
+                },
+                "output_tokens": 216,
+                "output_tokens_details": {"audio_tokens": None, "reasoning_tokens": 37, "text_tokens": 179},
+                "total_tokens": 1092,
+                "cost": 0.008696,
+                "speed": "standard",
+            },
+            "provider_specific_fields": {
+                "citations": None,
+                "thinking_blocks": [
+                    {
+                        "type": "thinking",
+                        "thinking": "I'll figure out which file to explain next and then make the call. The user wants the validation file first, so I'll read it, starting at line 18 through line 60.\n\n",
+                        "signature": CLAUDE_OPUS_5_6_THINKING_SIGNATURE_0,
+                    },
+                    {
+                        "type": "thinking",
+                        "thinking": "I'm reading `validate_quantity` in `shop/validation.py` (line 18) to see how it treats zero, negatives, floats, strings and booleans, then I'll compare that with the tests.\n\n",
+                        "signature": CLAUDE_OPUS_5_6_THINKING_SIGNATURE_1,
+                    },
+                ],
+            },
+        },
+    },
+)

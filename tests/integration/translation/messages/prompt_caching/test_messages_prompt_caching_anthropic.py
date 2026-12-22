@@ -6,7 +6,10 @@ import pytest
 from integration._support.client import Gateway
 from integration._support.provider import SharedProvider
 from integration.translation.case import TranslationTestCase
-from integration.translation.messages.bases.anthropic import CLAUDE_SONNET_5_5_TEST_CASE
+from integration.translation.messages.bases.anthropic import (
+    CLAUDE_SONNET_5_5_TEST_CASE,
+    CLAUDE_SONNET_5_6_TEST_CASE,
+)
 from integration.translation.runner import assert_translation
 from pydantic import JsonValue
 
@@ -71,6 +74,109 @@ CLAUDE_SONNET_5_5_CACHE_HIT_TEST_CASE: Final = replace(
     expected_litellm_response={
         **CLAUDE_SONNET_5_5_TEST_CASE.expected_litellm_response,
         **CLAUDE_SONNET_5_5_CACHE_HIT_RESPONSE_FIELDS,
+    },
+)
+
+
+CLAUDE_SONNET_5_6_CACHE_HIT_THINKING_SIGNATURE_0: Final = (
+    "CAQS1QgKEAgkGAI4AUIIdGhpbmtpbmcSDGyZlaLQKGIFRp8TExoMoTNvA/ljj4eNbF/FIjDVO+en/rjxIs3xEtPXwEbzrZfIn1KbSQc0Nf7C"
+    "FPbD/zFxZ+AsQUepo/lz9RU/0Pwq8gd4mfCxcZwI0g/7XVPPmyN1UOHHOGpbhAR+o50H5VUi92UNVjLYAOHp/MVB0yFs1oP6KgOcAFnI+aNY"
+    "T7yNxLKWqtgZnidvsP+OoFEwNbmU0jzj+pIPSYcG5sI0GECqrQEMsHHIdJPtSjsjwtoCMvyS6nt71voyUGm51S+nOLy8joQ7QP/jcGuRikQ8"
+    "6RQbQmfIGqKeDYUNbRwB7L3SSNJatSFi4YdvwM/FA7yX7ZgBHL5Wi5U5nCMb1RKcHpX+Aamfet053k2rn8DIUPxwpONzgLJqqn9qPIc4w2gi"
+    "mDaDwaOe6eQL7tQnhw1erUF090WQA1O0ufy24oerkr3lG7bTLaikkMM2/D0QY5oOy2/LSrH8u1IdiAuNSrdMV+EfLhYvN0nLrTDaingI7pFa"
+    "72rGZkpQbP/crCvDBSsOSnElSOkpJb9KADRpoSI5q8zEVP8ezbXJUEQ93rT6FJOL2QFgw6ZAdaTgsZAFd775tHh6nARt+SBbAt2GEyXrAQC4"
+    "maZAsF06VkCLsxMQy4ecbOPBRkjUERA90A8Ynvt68Vnx/Aes6ymKyKKk+uKDPhzmVgk/Ep9J4k9m/V3EkL7hxY/GImkXAmh9MuwcgsokBB83"
+    "9rYH6NA69TY58/+lu/QZj0noe66talnmEKWYOmMvh5ne4Tu3jYouWnkKCvUthSUdOGGaywJLz/tHcqI7GlXVhNx3vm2vDQQblPj0UKPcZQk/"
+    "6oPu7leVSliInJ3/fMs5ydRxF5I7H9LgskQTnzrJag4Sp0L+rjPNLEHrGjpYfwR9a9Ekn9+fTZ9KQrmFM9OKg4W+7Fpc+WkyVKyTZpv2EW2Q"
+    "6/ptHRZcLb/QxVTLvEq9STgtxXZ382NmTvGzfQ3t+p+g+9FR36fX/VsWsnglXLbs7gv5OlKCqZM+RfmZYQnmdB0ZbxBsmYEKy6nLqsDYxt5d"
+    "GL10LRLgsPysqOTI7D61Gc8uSoGW1pxQVK59sLVaJSpsbt63BOvxM4v/3TSwKRw05HYi3nozAJ/TVC2WvT3uiJvFSttBr42EeZqsQPe47clA"
+    "bWnNMYLUiUK5Wny5CyMzuRzzx02yiMam5LyUGvYS+0PZtki6sM533tTKq5cEv6W/bGDLyNb4oDqD4vLy/Aj1ElAVNzkzb3b8HaqMg9arbBDy"
+    "CK6aFLj3XjNZHTsWWabKb5+RpAUh+OCcetHtmgg2Jgapzwo+TWiM+AHGZBbONW5G7Wt+5P1w1YcMXws0o2XiXGip0slpR1zDT8GyE5OQqIIy"
+    "GbJTVj3krdVuoIF4w4EImSwfVKK0sQR3f94m8PQP4UTlcZEmpZRO6cTRgSpTK9bGByR7fae2O/AhS+8/lRgB"
+)
+
+CLAUDE_SONNET_5_6_CACHE_HIT_TEST_CASE: Final = replace(
+    CLAUDE_SONNET_5_6_TEST_CASE,
+    scenario="prompt_cache_hit",
+    mock_provider_response={
+        **CLAUDE_SONNET_5_6_TEST_CASE.mock_provider_response,
+        **{
+            "id": "msg_011CiGxWy2Wf1osSonDdbg3W",
+            "content": [
+                {
+                    "type": "thinking",
+                    "thinking": "I'm going to read the validation file first, since the user asked for that specifically, even though the tests could be read in parallel. I'll check lines 1 to 60 around line 18. After that, I want to consider zero, negative, and non-integer cases before picking the next file.\n\n",
+                    "signature": CLAUDE_SONNET_5_6_CACHE_HIT_THINKING_SIGNATURE_0,
+                },
+                {
+                    "type": "text",
+                    "text": "I'll read `shop/validation.py` first to see how `validate_quantity` handles zero, negative and non-integer values.",
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_01D1d4uV53q3VTdedpcVoS7m",
+                    "name": "read_file",
+                    "input": {"path": "shop/validation.py", "start_line": 1, "end_line": 60},
+                    "caller": {"type": "direct"},
+                },
+            ],
+            "container": None,
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "stop_details": None,
+            "usage": {
+                "input_tokens": 4,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 872,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 263,
+                "output_tokens_details": {"thinking_tokens": 124},
+                "service_tier": "standard",
+                "inference_geo": "global",
+                "speed": "standard",
+            },
+            "diagnostics": None,
+        },
+    },
+    expected_litellm_response={
+        **CLAUDE_SONNET_5_6_TEST_CASE.expected_litellm_response,
+        **{
+            "id": "msg_011CiGxWy2Wf1osSonDdbg3W",
+            "content": [
+                {
+                    "type": "thinking",
+                    "thinking": "I'm going to read the validation file first, since the user asked for that specifically, even though the tests could be read in parallel. I'll check lines 1 to 60 around line 18. After that, I want to consider zero, negative, and non-integer cases before picking the next file.\n\n",
+                    "signature": CLAUDE_SONNET_5_6_CACHE_HIT_THINKING_SIGNATURE_0,
+                },
+                {
+                    "type": "text",
+                    "text": "I'll read `shop/validation.py` first to see how `validate_quantity` handles zero, negative and non-integer values.",
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_01D1d4uV53q3VTdedpcVoS7m",
+                    "name": "read_file",
+                    "input": {"path": "shop/validation.py", "start_line": 1, "end_line": 60},
+                    "caller": {"type": "direct"},
+                },
+            ],
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "usage": {
+                "input_tokens": 4,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 872,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 263,
+                "output_tokens_details": {"thinking_tokens": 124},
+                "service_tier": "standard",
+                "inference_geo": "global",
+                "speed": "standard",
+            },
+            "container": None,
+            "stop_details": None,
+            "diagnostics": None,
+        },
     },
 )
 

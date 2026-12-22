@@ -1133,3 +1133,223 @@ GEMINI_4_ARGON_TEST_CASE: Final = TranslationTestCase(
         ],
     },
 )
+
+CLAUDE_SONNET_5_6_MESSAGES_THINKING_SIGNATURE_0: Final = (
+    "CAQS2QYKEggkEAIYAjgBQgh0aGlua2luZxIMgVwErAdlCLBpQ+BnGgzNqPh16P7Af21UO7AiMH9SnGHDvUpeybENpOqLFqcY5L4ZYjLhs4Xq"
+    "wnKXQQA+NYcz44OP6xdPg9PhRiyeVir0BSbTS/RmoLy3BDnvQ6rdoYOi4v+dYlRC3Q45z8z0Q0NOgIx13VJppZ+Sz19RGEbyBVs7zBJMYlCU"
+    "Tqdsx+ttKJ3kE7586x0mskq8OwkNFmZhE8IXO0cE+rIQ6Nvb18FZ+6c74wJfqDeYv26vblCniSPbv5WqkCVXzcQxSN2/OrFU2fdSkVAMdWdB"
+    "z/y0CN7HG//NAltvpU5oRI4Y0cfNTTlDNydB0D4ai8jqqrwUvvZyPXIgL0hgH4tmmrRmX9bGlJzIXF3cvIdBh2sbAhbgXednE9SmFtbSapzk"
+    "2UYqbHNK6XKjaWoKU0278ShQuAwnW+OYZbDQlufwE0rbmWfSf6kftw/lTf9uHsvfIhgdBkG+8jyBrFtQ8ioqC+tt4uOYmbatLDBz1JiTeiuR"
+    "SxNtwm/h8K3zAm1+CWBNkr4eERdTH7LYRccRiW4M9n2PByaHape7egaydXYqc6wgH613sYshSZMg64RKzI5VWcntXOG0WLR7cl6Hj0U6dCyU"
+    "sx/ZOBbWxdjKKs6hkw32Yd54ptgj8M04w9ryceNBVST96/YZUl7PnlyRgbnggDjhVZG/3pAFdp/ghPl13+kCMnD0npBstTO6YnBHZYT1zyln"
+    "vItymX83JW+HdRuTZjtdl9R45pB7CDmVQsCXtiTllccQ4s0tgmm2W6jT+gMR+yCyzrB1nVyjjcPpZx+XPVrVzlHNZ2+DYLSkZfEZGexm4qFg"
+    "QBy2KkR+X4fnkgUGlABgiIgTjEX1xPziC+c/2I62rC0y/QZwvm6Ge99ABew3aX2PC1vxUmikXT6Gsdn6rhbu+TAu78EZionYe7kCCJ3ej/it"
+    "2v+iokqqGMOf2MnPtxZdh6sbHz1lL+OSiKesi40kFkffbdOcA0edgxbZhqQiEr8/apWERtSfUzacqOOw2BBW4BPJ0Q+PhHshl5RPH9o3Yz38"
+    "osd/TxBw5bcMrxSTTR2pWQ9bHfZPFufjt56rfbxgFnCf/HDVdzx/8OnlMunNxaHSaKoa3hgB"
+)
+
+CLAUDE_SONNET_5_6_TEST_CASE: Final = TranslationTestCase(
+    scenario="basic",
+    litellm_endpoint="/v1/messages",
+    litellm_request={**MESSAGES_REQUEST, "model": "vertex_ai/claude-sonnet-5-6@default"},
+    expected_provider_endpoint="/v1/projects/synthetic-vertex-project/locations/global/publishers/anthropic/models/claude-sonnet-5-6@default:rawPredict",
+    expected_provider_headers={"authorization": "Bearer scripted-token", "content-type": "application/json"},
+    expected_provider_request={
+        **VERTEX_AI_ANTHROPIC_MESSAGES_REQUEST,
+        "messages": MESSAGES_REQUEST["messages"],
+        "system": [{"type": "text", "text": MESSAGES_REQUEST["system"]}],
+        "tools": MESSAGES_REQUEST["tools"],
+        "stream": False,
+    },
+    mock_provider_response={
+        **VERTEX_AI_ANTHROPIC_MESSAGES_RESPONSE,
+        **{
+            "model": "claude-sonnet-5-6",
+            "id": "msg_vrtx_011CiGxXUamKF3h4V3ucLbNK",
+            "content": [
+                {
+                    "type": "thinking",
+                    "thinking": "I need to read the validation file first, so I'll explain that briefly and then make the call. Zero, negative, and non-integer quantities are worth keeping in mind as I look at it. The function starts at line 18, so I'll read lines 1 to 60.\n\n",
+                    "signature": CLAUDE_SONNET_5_6_MESSAGES_THINKING_SIGNATURE_0,
+                },
+                {
+                    "type": "text",
+                    "text": "I'll read `shop/validation.py`, where `validate_quantity` is defined. I'll check how it handles zero and negative values, and also non-integers such as `1.5`, `\"2\"` or `True`.",
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_vrtx_01CSEmoGCSRoGUeLFgpqMksm",
+                    "name": "read_file",
+                    "input": {"path": "shop/validation.py", "start_line": 1, "end_line": 60},
+                },
+            ],
+            "container": None,
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "stop_details": None,
+            "usage": {
+                "input_tokens": 4,
+                "cache_creation_input_tokens": 872,
+                "cache_read_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 872, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 274,
+                "output_tokens_details": {"thinking_tokens": 108},
+                "speed": "standard",
+            },
+        },
+    },
+    expected_litellm_response={
+        **VERTEX_AI_ANTHROPIC_MESSAGES_RESPONSE,
+        **{
+            "id": "msg_vrtx_011CiGxXUamKF3h4V3ucLbNK",
+            "model": "vertex_ai/claude-sonnet-5-6@default",
+            "content": [
+                {
+                    "type": "thinking",
+                    "thinking": "I need to read the validation file first, so I'll explain that briefly and then make the call. Zero, negative, and non-integer quantities are worth keeping in mind as I look at it. The function starts at line 18, so I'll read lines 1 to 60.\n\n",
+                    "signature": CLAUDE_SONNET_5_6_MESSAGES_THINKING_SIGNATURE_0,
+                },
+                {
+                    "type": "text",
+                    "text": "I'll read `shop/validation.py`, where `validate_quantity` is defined. I'll check how it handles zero and negative values, and also non-integers such as `1.5`, `\"2\"` or `True`.",
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_vrtx_01CSEmoGCSRoGUeLFgpqMksm",
+                    "name": "read_file",
+                    "input": {"path": "shop/validation.py", "start_line": 1, "end_line": 60},
+                },
+            ],
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "usage": {
+                "input_tokens": 4,
+                "cache_creation_input_tokens": 872,
+                "cache_read_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 872, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 274,
+                "output_tokens_details": {"thinking_tokens": 108},
+                "speed": "standard",
+            },
+            "container": None,
+            "stop_details": None,
+        },
+    },
+)
+
+CLAUDE_OPUS_5_6_MESSAGES_THINKING_SIGNATURE_0: Final = (
+    "CAQSqgUKEggkEAIYAjgBQgh0aGlua2luZxIMklyH4FQyB61bI3Y4GgyAYJFHxlgAJHduAksiMIXqgsO4qbHDhKN/P5W+d3RGTnm7lbFDrNtU"
+    "dLV5dbH7sp0g5HqopAvx8GkL13LmZSrFBGwZ3uspiU6J2+qgMceOPSKNfxBHxvFeLHJroK3ee0q5mx1Yn94VPQWvOZnk3Vg+AE3JSDGg1PiV"
+    "Bc9+v3mg8X5B/90+jJYJ53Uc6J+QMKj42Oa+Uq3zg+gtoDi98yJS5NuTj1Zuo4Ix+PBfa7THJXKaXUf9666ijYQrCVYBQmmlyvPZI82dx5bi"
+    "ZEGfSo6GiwT+VlkNWyZWcJbgGh153viNc91iltObTpR6pzrk7l55lcl9aOl82DXn+2GkQAWuxbxGiJsni5yc+gwlCJpkDPFbwFgcLGrhrDGe"
+    "fSdNceuduTiiSJsI3WpC4Lw0MARBWJPRUU8xKchemYbhDZN88t/sqN+OvrMNTJB+WLaOhx8uY8u5yvUIaLNYzUDoM35uWBABznPWiCIPoYqH"
+    "c8HCAhtiG8bbvJdqz9bK79qmyRceXgmVCYzR0r5NvoFyR56GUHtZMxsmUxImVgjgcF7575pQPKTbRcpZyYIK9IthCLI918MhEvJejlQA4Hha"
+    "LZsAyUqusbdNMItkf83ppj44yvyFCJQzDJizRTwWH129b+HSForE58HCsYJpPLG6reHngCZ0cTdws86igW+EJJHjv0GC81tykICAtw3nNTrw"
+    "3nGqirXfDsoQ2oFEr6osCsa6mTUhj/mlC0c40zQuSoIejNmYhgeBhEPkl5MpLahk1m2r4yxtwLoBgl630kaXzWrThDBrmJ/LcHnQ3ZoBpvJb"
+    "axyBd3DTaof5kMYG/VWZ90NUhMlTgYsKQg0JGbzL7rIuvoVHTlbUGAE="
+)
+
+CLAUDE_OPUS_5_6_MESSAGES_THINKING_SIGNATURE_1: Final = (
+    "CAQSzgYKEwgkEAIYAjgBQgluYXJyYXRpb24SDL3IShqcIAOgaBs6jBoMJ1/w1iZQwBnG9ofKIjCTg8WU/neUeUAnaB3fQqnzfxFNv/xN2wBs"
+    "8oMMPgVLcF37RcdvhL9tcUaTOKX95KEq6AXyL/XJRQOc+HOr2CZFIXiMBL/m+XBeuJJGwKhVGUB02cLpnJspBgQuTfLJgCLMEq5yd/LGOWtA"
+    "83ZLyaxsWLVSA5/Dz5JTt/JOKAK4+gbbHVxU4XEvDxdF2i5XIUbOBSgVmXJPbdhMek0uY92J1DtTZpdbE2vrHU25exPTFHB4zI7yYrZQX+Oc"
+    "+1IzMqUV3/uqF1ErZhsrNnnUf9jFWXyyVv0BBWfCZ+uLtVEZbou3PZVTiXmjhQsc2QYXKCCthqic6qOZut2tvb6JL3ikigYRDUqtkHwY2XRd"
+    "Ep2hNhW/0x4u1yLyRwAB2O+YG110Upp92Yt6KroedW4zE5s08ifNkuw85HidBu6ajs0tnwtReqdCzw97+RkdbtPYfU7yR3Uq1jFw1IkQSPf+"
+    "tgWdB+qsQm0md8Hc3LMS6UZo2+xYrW433Ax/S8xVquY39mNmLhs3lSG8EMPSQ06de4+08RQ7B713fivUo2iuS2st3feo7ayZEfOPFx5PzKim"
+    "n4z9fqjP2GCS2pVElQu9N8XVSbz4OeZJNQ0FtEB7Df2WNcK9X/ZjBqJ360fQjW0R5jQ8rHL4XwD8d3Kw5ITfXOdZrsAbwHbdhRdcMXO7lJRP"
+    "qsL2POYBZqM4XLjdSqpWbSWukdI9JdR+L4lAKbvym4xUqUV5/um1gJlDPDy7TI+WlZXz+vqQwEKWWvueE/ia2YV3qiOnqobAyD1EbJNpDZ4L"
+    "wyAkZNOM0AoBUMiT39C3gjO1RIMpVNQdgrBmalFGADOaeml5oH8gylc1LQEeYP+RwnzN88Lai8zN1Nx0+is4wpRN7PqGuypSgiv33unCU2Xp"
+    "o7li6qDNJdkInJhhAVH3Nydyo4IK31enmxtnfDJa0dgyvOjPSJuOF26bpBlwAIHq7RFrMqfNH77rhTt6iH4jIdA8L+UXJx9JiLQ+mBHCZtY/"
+    "2dnL7awzDm+yV49fUcyJyAIKeBpgN6IwVTcEdFFBxzXrEWtimrJghYUYAQ=="
+)
+
+CLAUDE_OPUS_5_6_TEST_CASE: Final = TranslationTestCase(
+    scenario="basic",
+    litellm_endpoint="/v1/messages",
+    litellm_request={**MESSAGES_REQUEST, "model": "vertex_ai/claude-opus-5-6@default"},
+    expected_provider_endpoint="/v1/projects/synthetic-vertex-project/locations/global/publishers/anthropic/models/claude-opus-5-6@default:rawPredict",
+    expected_provider_headers={"authorization": "Bearer scripted-token", "content-type": "application/json"},
+    expected_provider_request={
+        **VERTEX_AI_ANTHROPIC_MESSAGES_REQUEST,
+        "messages": MESSAGES_REQUEST["messages"],
+        "system": [{"type": "text", "text": MESSAGES_REQUEST["system"]}],
+        "tools": MESSAGES_REQUEST["tools"],
+        "stream": False,
+    },
+    mock_provider_response={
+        **VERTEX_AI_ANTHROPIC_MESSAGES_RESPONSE,
+        **{
+            "model": "claude-opus-5-6",
+            "id": "msg_vrtx_011CiGxXfFxPns7TMmw3dQL3",
+            "content": [
+                {
+                    "type": "thinking",
+                    "thinking": "I'm going to read the validation file first, since that's what the user asked for. I'll mention which file comes next and then make the tool call.\n\n",
+                    "signature": CLAUDE_OPUS_5_6_MESSAGES_THINKING_SIGNATURE_0,
+                },
+                {
+                    "type": "thinking",
+                    "thinking": "I'm reading shop/validation.py next, checking how validate_quantity handles zero, negatives and non-integers, then the test file.\n\n",
+                    "signature": CLAUDE_OPUS_5_6_MESSAGES_THINKING_SIGNATURE_1,
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_vrtx_01DM77TsNw7DsRPm1QT9YznB",
+                    "name": "read_file",
+                    "input": {"path": "shop/validation.py", "start_line": 1, "end_line": 60},
+                },
+            ],
+            "container": None,
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "stop_details": None,
+            "usage": {
+                "input_tokens": 4,
+                "cache_creation_input_tokens": 872,
+                "cache_read_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 872, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 255,
+                "output_tokens_details": {"thinking_tokens": 51},
+                "speed": "standard",
+            },
+        },
+    },
+    expected_litellm_response={
+        **VERTEX_AI_ANTHROPIC_MESSAGES_RESPONSE,
+        **{
+            "id": "msg_vrtx_011CiGxXfFxPns7TMmw3dQL3",
+            "model": "vertex_ai/claude-opus-5-6@default",
+            "content": [
+                {
+                    "type": "thinking",
+                    "thinking": "I'm going to read the validation file first, since that's what the user asked for. I'll mention which file comes next and then make the tool call.\n\n",
+                    "signature": CLAUDE_OPUS_5_6_MESSAGES_THINKING_SIGNATURE_0,
+                },
+                {
+                    "type": "thinking",
+                    "thinking": "I'm reading shop/validation.py next, checking how validate_quantity handles zero, negatives and non-integers, then the test file.\n\n",
+                    "signature": CLAUDE_OPUS_5_6_MESSAGES_THINKING_SIGNATURE_1,
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_vrtx_01DM77TsNw7DsRPm1QT9YznB",
+                    "name": "read_file",
+                    "input": {"path": "shop/validation.py", "start_line": 1, "end_line": 60},
+                },
+            ],
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "usage": {
+                "input_tokens": 4,
+                "cache_creation_input_tokens": 872,
+                "cache_read_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 872, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 255,
+                "output_tokens_details": {"thinking_tokens": 51},
+                "speed": "standard",
+            },
+            "container": None,
+            "stop_details": None,
+        },
+    },
+)

@@ -11,8 +11,10 @@ from integration.translation.chat_completions.bases.vertex_ai import (
     CLAUDE_FABLE_5_TEST_CASE,
     CLAUDE_HAIKU_4_5_TEST_CASE,
     CLAUDE_OPUS_5_5_TEST_CASE,
+    CLAUDE_OPUS_5_6_TEST_CASE,
     CLAUDE_OPUS_5_TEST_CASE,
     CLAUDE_SONNET_5_5_TEST_CASE,
+    CLAUDE_SONNET_5_6_TEST_CASE,
     GEMINI_3_1_PRO_PREVIEW_TEST_CASE,
     GEMINI_3_8_FLASH_TEST_CASE,
     GEMINI_4_ARGON_TEST_CASE,
@@ -3267,5 +3269,812 @@ GEMINI_4_ARGON_AGENT_STREAMING_TEST_CASE: Final = StreamingTranslationTestCase(
         "total_tokens": 630,
         "prompt_tokens_details": {"text_tokens": 582},
         "completion_tokens_details": {"text_tokens": 48},
+    },
+)
+
+CLAUDE_SONNET_5_6_AGENT_TEST_CASE: Final = replace(
+    CLAUDE_SONNET_5_6_TEST_CASE,
+    scenario="agent_tools",
+    litellm_request={**CODING_AGENT_REQUEST, "model": "vertex_ai/claude-sonnet-5-6@default"},
+    expected_provider_endpoint="/v1/projects/synthetic-vertex-project/locations/global/publishers/anthropic/models/claude-sonnet-5-6@default:rawPredict",
+    expected_provider_headers={
+        "content-type": "application/json",
+        "x-api-key": "scripted-token",
+        "anthropic-version": "2023-06-01",
+        "authorization": "Bearer scripted-token",
+    },
+    expected_provider_request={
+        **ANTHROPIC_AGENT_REQUEST,
+        "thinking": {"type": "adaptive", "display": "summarized"},
+        "output_config": {"effort": "low"},
+        "anthropic_version": "vertex-2023-10-16",
+    },
+    mock_provider_response={
+        **ANTHROPIC_AGENT_RESPONSE,
+        **{
+            "model": "claude-sonnet-5-6",
+            "id": "msg_vrtx_011CiGxg4XuLfA4FqocYesSx",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "toolu_vrtx_01PZq57Q6nSyM85zwYNCuzod",
+                    "name": "search_code",
+                    "input": {"query": "retries_remaining"},
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_vrtx_01LDSNzJ2ZvfPwXonTmDrscM",
+                    "name": "run_tests",
+                    "input": {"path": "tests/test_retry.py"},
+                },
+            ],
+            "container": None,
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "stop_details": None,
+            "usage": {
+                "input_tokens": 1183,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 105,
+                "output_tokens_details": {"thinking_tokens": 0},
+                "speed": "standard",
+            },
+        },
+    },
+    expected_litellm_response={
+        **CODING_AGENT_RESPONSE,
+        **{
+            "model": "vertex_ai/claude-sonnet-5-6@default",
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "function": {"arguments": '{"query": "retries_remaining"}', "name": "search_code"},
+                                "id": "toolu_vrtx_01PZq57Q6nSyM85zwYNCuzod",
+                                "type": "function",
+                            },
+                            {
+                                "index": 1,
+                                "function": {"arguments": '{"path": "tests/test_retry.py"}', "name": "run_tests"},
+                                "id": "toolu_vrtx_01LDSNzJ2ZvfPwXonTmDrscM",
+                                "type": "function",
+                            },
+                        ],
+                        "provider_specific_fields": {"citations": None, "thinking_blocks": None},
+                        "content": None,
+                    },
+                }
+            ],
+            "usage": {
+                "completion_tokens": 105,
+                "prompt_tokens": 1183,
+                "total_tokens": 1288,
+                "completion_tokens_details": {"reasoning_tokens": 0, "text_tokens": 105},
+                "prompt_tokens_details": {
+                    "cached_tokens": 0,
+                    "text_tokens": 1183,
+                    "cache_write_tokens": 0,
+                    "cache_creation_tokens": 0,
+                    "cache_creation_token_details": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                },
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "speed": "standard",
+            },
+        },
+    },
+)
+
+CLAUDE_SONNET_5_6_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
+    CLAUDE_SONNET_5_6_AGENT_TEST_CASE,
+    scenario="agent_tools_followup",
+    litellm_request=followup_request(
+        CLAUDE_SONNET_5_6_AGENT_TEST_CASE.litellm_request,
+        CLAUDE_SONNET_5_6_AGENT_TEST_CASE.expected_litellm_response,
+    ),
+    expected_provider_request={
+        **CLAUDE_SONNET_5_6_AGENT_TEST_CASE.expected_provider_request,
+        "messages": [
+            *list_value(CLAUDE_SONNET_5_6_AGENT_TEST_CASE.expected_provider_request["messages"]),
+            *[
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_vrtx_01PZq57Q6nSyM85zwYNCuzod",
+                            "name": "search_code",
+                            "input": {"query": "retries_remaining"},
+                        },
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_vrtx_01LDSNzJ2ZvfPwXonTmDrscM",
+                            "name": "run_tests",
+                            "input": {"path": "tests/test_retry.py"},
+                        },
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_vrtx_01PZq57Q6nSyM85zwYNCuzod",
+                            "content": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = retries_remaining(3, attempts)"}]}',
+                        },
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_vrtx_01LDSNzJ2ZvfPwXonTmDrscM",
+                            "content": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - assert 4 == 2"}',
+                        },
+                        {
+                            "type": "text",
+                            "text": "Stop after these diagnostics. Do not call more tools or change files. Summarize the bug, the caller found and the failed test in two short sentences.",
+                        },
+                    ],
+                },
+            ],
+        ],
+    },
+    mock_provider_response={
+        **ANTHROPIC_AGENT_RESPONSE,
+        **{
+            "model": "claude-sonnet-5-6",
+            "id": "msg_vrtx_011CiGxgAxceFXpQ3viWNVnV",
+            "content": [
+                {
+                    "type": "text",
+                    "text": "`retries_remaining` in `src/retry.py` returns `limit + attempts` instead of the retries left, clamped at zero; a search found one other caller, in `src/worker.py` (line 12: `retries_remaining(3, attempts)`). `tests/test_retry.py::test_retries_remaining` failed with `assert 4 == 2` (exit code 1), and I have not changed any files.",
+                }
+            ],
+            "container": None,
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "stop_details": None,
+            "usage": {
+                "input_tokens": 1491,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 131,
+                "output_tokens_details": {"thinking_tokens": 0},
+                "speed": "standard",
+            },
+        },
+    },
+    expected_litellm_response={
+        **CODING_AGENT_RESPONSE,
+        **{
+            "model": "vertex_ai/claude-sonnet-5-6@default",
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "index": 0,
+                    "message": {
+                        "content": "`retries_remaining` in `src/retry.py` returns `limit + attempts` instead of the retries left, clamped at zero; a search found one other caller, in `src/worker.py` (line 12: `retries_remaining(3, attempts)`). `tests/test_retry.py::test_retries_remaining` failed with `assert 4 == 2` (exit code 1), and I have not changed any files.",
+                        "role": "assistant",
+                        "provider_specific_fields": {"citations": None, "thinking_blocks": None},
+                    },
+                }
+            ],
+            "usage": {
+                "completion_tokens": 131,
+                "prompt_tokens": 1491,
+                "total_tokens": 1622,
+                "completion_tokens_details": {"reasoning_tokens": 0, "text_tokens": 131},
+                "prompt_tokens_details": {
+                    "cached_tokens": 0,
+                    "text_tokens": 1491,
+                    "cache_write_tokens": 0,
+                    "cache_creation_tokens": 0,
+                    "cache_creation_token_details": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                },
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "speed": "standard",
+            },
+        },
+    },
+)
+
+CLAUDE_SONNET_5_6_AGENT_STREAMING_TEST_CASE: Final = StreamingTranslationTestCase(
+    scenario="agent_tools_streaming",
+    litellm_endpoint=CLAUDE_SONNET_5_6_AGENT_TEST_CASE.litellm_endpoint,
+    litellm_request={
+        **CLAUDE_SONNET_5_6_AGENT_TEST_CASE.litellm_request,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    },
+    expected_provider_endpoint="/v1/projects/synthetic-vertex-project/locations/global/publishers/anthropic/models/claude-sonnet-5-6@default:streamRawPredict?alt=sse",
+    expected_provider_headers=CLAUDE_SONNET_5_6_AGENT_TEST_CASE.expected_provider_headers,
+    expected_provider_request={
+        **CLAUDE_SONNET_5_6_AGENT_TEST_CASE.expected_provider_request,
+        "stream": True,
+    },
+    mock_provider_frames=(
+        SSEFrame(
+            data={
+                "type": "message_start",
+                "message": {
+                    "model": "claude-sonnet-5-6",
+                    "id": "msg_vrtx_011CiGxgGYDtU76AGBmVcnD7",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [],
+                    "container": None,
+                    "stop_reason": None,
+                    "stop_sequence": None,
+                    "stop_details": None,
+                    "usage": {
+                        "input_tokens": 1183,
+                        "cache_creation_input_tokens": 0,
+                        "cache_read_input_tokens": 0,
+                        "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                        "output_tokens": 16,
+                        "speed": "standard",
+                    },
+                },
+            },
+            event="message_start",
+        ),
+        SSEFrame(data={"type": "ping"}, event="ping"),
+        SSEFrame(
+            data={
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "toolu_vrtx_01Bmd3PV7CcncH5fuhSfr2sh",
+                    "name": "search_code",
+                    "input": {},
+                },
+            },
+            event="content_block_start",
+        ),
+        SSEFrame(
+            data={"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": ""}},
+            event="content_block_delta",
+        ),
+        SSEFrame(
+            data={
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": '{"query'},
+            },
+            event="content_block_delta",
+        ),
+        SSEFrame(
+            data={
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": '": "ret'},
+            },
+            event="content_block_delta",
+        ),
+        SSEFrame(
+            data={
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": "ries_re"},
+            },
+            event="content_block_delta",
+        ),
+        SSEFrame(
+            data={
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": "maining"},
+            },
+            event="content_block_delta",
+        ),
+        SSEFrame(
+            data={
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": '"}'},
+            },
+            event="content_block_delta",
+        ),
+        SSEFrame(data={"type": "content_block_stop", "index": 0}, event="content_block_stop"),
+        SSEFrame(
+            data={
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "toolu_vrtx_018HSNfF2hD59kNm2x2GZ6j3",
+                    "name": "run_tests",
+                    "input": {},
+                },
+            },
+            event="content_block_start",
+        ),
+        SSEFrame(
+            data={"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": ""}},
+            event="content_block_delta",
+        ),
+        SSEFrame(
+            data={
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "input_json_delta", "partial_json": '{"path"'},
+            },
+            event="content_block_delta",
+        ),
+        SSEFrame(
+            data={
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "input_json_delta", "partial_json": ': "test'},
+            },
+            event="content_block_delta",
+        ),
+        SSEFrame(
+            data={
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "input_json_delta", "partial_json": "s/test_"},
+            },
+            event="content_block_delta",
+        ),
+        SSEFrame(
+            data={
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "input_json_delta", "partial_json": "retry.p"},
+            },
+            event="content_block_delta",
+        ),
+        SSEFrame(
+            data={
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "input_json_delta", "partial_json": 'y"}'},
+            },
+            event="content_block_delta",
+        ),
+        SSEFrame(data={"type": "content_block_stop", "index": 1}, event="content_block_stop"),
+        SSEFrame(
+            data={
+                "type": "message_delta",
+                "delta": {"stop_reason": "tool_use", "stop_sequence": None, "stop_details": None, "container": None},
+                "usage": {
+                    "input_tokens": 1183,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "output_tokens": 105,
+                    "output_tokens_details": {"thinking_tokens": 0},
+                },
+            },
+            event="message_delta",
+        ),
+        SSEFrame(data={"type": "message_stop"}, event="message_stop"),
+    ),
+    expected_litellm_message=coding_agent_stream_message(
+        ("toolu_vrtx_01Bmd3PV7CcncH5fuhSfr2sh", "toolu_vrtx_018HSNfF2hD59kNm2x2GZ6j3")
+    ),
+    expected_litellm_usage={
+        "prompt_tokens": 1183,
+        "completion_tokens": 105,
+        "total_tokens": 1288,
+        "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "text_tokens": 1183,
+            "cache_write_tokens": 0,
+            "cache_creation_tokens": 0,
+            "cache_creation_token_details": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+        },
+        "completion_tokens_details": {"reasoning_tokens": 0, "text_tokens": 105},
+    },
+)
+
+
+CLAUDE_OPUS_5_6_AGENT_TEST_CASE: Final = replace(
+    CLAUDE_OPUS_5_6_TEST_CASE,
+    scenario="agent_tools",
+    litellm_request={**CODING_AGENT_REQUEST, "model": "vertex_ai/claude-opus-5-6@default"},
+    expected_provider_endpoint="/v1/projects/synthetic-vertex-project/locations/global/publishers/anthropic/models/claude-opus-5-6@default:rawPredict",
+    expected_provider_headers={
+        "content-type": "application/json",
+        "x-api-key": "scripted-token",
+        "anthropic-version": "2023-06-01",
+        "authorization": "Bearer scripted-token",
+    },
+    expected_provider_request={
+        **ANTHROPIC_AGENT_REQUEST,
+        "thinking": {"type": "adaptive", "display": "summarized"},
+        "output_config": {"effort": "low"},
+        "anthropic_version": "vertex-2023-10-16",
+    },
+    mock_provider_response={
+        **ANTHROPIC_AGENT_RESPONSE,
+        **{
+            "model": "claude-opus-5-6",
+            "id": "msg_vrtx_011CiGxgn9CWRDz57A96ozGF",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "toolu_vrtx_01PWTMWwsHbCRATpEGut8CDY",
+                    "name": "search_code",
+                    "input": {"query": "retries_remaining"},
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_vrtx_01FojV15toXMTFex3m2XuPAr",
+                    "name": "run_tests",
+                    "input": {"path": "tests/test_retry.py"},
+                },
+            ],
+            "container": None,
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "stop_details": None,
+            "usage": {
+                "input_tokens": 1183,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 105,
+                "output_tokens_details": {"thinking_tokens": 0},
+                "speed": "standard",
+            },
+        },
+    },
+    expected_litellm_response={
+        **CODING_AGENT_RESPONSE,
+        **{
+            "model": "vertex_ai/claude-opus-5-6@default",
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "function": {"arguments": '{"query": "retries_remaining"}', "name": "search_code"},
+                                "id": "toolu_vrtx_01PWTMWwsHbCRATpEGut8CDY",
+                                "type": "function",
+                            },
+                            {
+                                "index": 1,
+                                "function": {"arguments": '{"path": "tests/test_retry.py"}', "name": "run_tests"},
+                                "id": "toolu_vrtx_01FojV15toXMTFex3m2XuPAr",
+                                "type": "function",
+                            },
+                        ],
+                        "provider_specific_fields": {"citations": None, "thinking_blocks": None},
+                        "content": None,
+                    },
+                }
+            ],
+            "usage": {
+                "completion_tokens": 105,
+                "prompt_tokens": 1183,
+                "total_tokens": 1288,
+                "completion_tokens_details": {"reasoning_tokens": 0, "text_tokens": 105},
+                "prompt_tokens_details": {
+                    "cached_tokens": 0,
+                    "text_tokens": 1183,
+                    "cache_write_tokens": 0,
+                    "cache_creation_tokens": 0,
+                    "cache_creation_token_details": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                },
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "speed": "standard",
+            },
+        },
+    },
+)
+
+CLAUDE_OPUS_5_6_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
+    CLAUDE_OPUS_5_6_AGENT_TEST_CASE,
+    scenario="agent_tools_followup",
+    litellm_request=followup_request(
+        CLAUDE_OPUS_5_6_AGENT_TEST_CASE.litellm_request,
+        CLAUDE_OPUS_5_6_AGENT_TEST_CASE.expected_litellm_response,
+    ),
+    expected_provider_request={
+        **CLAUDE_OPUS_5_6_AGENT_TEST_CASE.expected_provider_request,
+        "messages": [
+            *list_value(CLAUDE_OPUS_5_6_AGENT_TEST_CASE.expected_provider_request["messages"]),
+            *[
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_vrtx_01PWTMWwsHbCRATpEGut8CDY",
+                            "name": "search_code",
+                            "input": {"query": "retries_remaining"},
+                        },
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_vrtx_01FojV15toXMTFex3m2XuPAr",
+                            "name": "run_tests",
+                            "input": {"path": "tests/test_retry.py"},
+                        },
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_vrtx_01PWTMWwsHbCRATpEGut8CDY",
+                            "content": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = retries_remaining(3, attempts)"}]}',
+                        },
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_vrtx_01FojV15toXMTFex3m2XuPAr",
+                            "content": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - assert 4 == 2"}',
+                        },
+                        {
+                            "type": "text",
+                            "text": "Stop after these diagnostics. Do not call more tools or change files. Summarize the bug, the caller found and the failed test in two short sentences.",
+                        },
+                    ],
+                },
+            ],
+        ],
+    },
+    mock_provider_response={
+        **ANTHROPIC_AGENT_RESPONSE,
+        **{
+            "model": "claude-opus-5-6",
+            "id": "msg_vrtx_011CiGxguCrC8X8qedaizmsc",
+            "content": [
+                {
+                    "type": "text",
+                    "text": "`retries_remaining` in `src/retry.py` returns `limit + attempts` instead of subtracting and clamping at zero, so `test_retries_remaining` in `tests/test_retry.py` fails with `assert 4 == 2`. The only caller found is `src/worker.py` line 12, which calls `retries_remaining(3, attempts)` and so currently gets an inflated count; no files have been changed.",
+                }
+            ],
+            "container": None,
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "stop_details": None,
+            "usage": {
+                "input_tokens": 1491,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 136,
+                "output_tokens_details": {"thinking_tokens": 0},
+                "speed": "standard",
+            },
+        },
+    },
+    expected_litellm_response={
+        **CODING_AGENT_RESPONSE,
+        **{
+            "model": "vertex_ai/claude-opus-5-6@default",
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "index": 0,
+                    "message": {
+                        "content": "`retries_remaining` in `src/retry.py` returns `limit + attempts` instead of subtracting and clamping at zero, so `test_retries_remaining` in `tests/test_retry.py` fails with `assert 4 == 2`. The only caller found is `src/worker.py` line 12, which calls `retries_remaining(3, attempts)` and so currently gets an inflated count; no files have been changed.",
+                        "role": "assistant",
+                        "provider_specific_fields": {"citations": None, "thinking_blocks": None},
+                    },
+                }
+            ],
+            "usage": {
+                "completion_tokens": 136,
+                "prompt_tokens": 1491,
+                "total_tokens": 1627,
+                "completion_tokens_details": {"reasoning_tokens": 0, "text_tokens": 136},
+                "prompt_tokens_details": {
+                    "cached_tokens": 0,
+                    "text_tokens": 1491,
+                    "cache_write_tokens": 0,
+                    "cache_creation_tokens": 0,
+                    "cache_creation_token_details": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                },
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "speed": "standard",
+            },
+        },
+    },
+)
+
+CLAUDE_OPUS_5_6_AGENT_STREAMING_TEST_CASE: Final = StreamingTranslationTestCase(
+    scenario="agent_tools_streaming",
+    litellm_endpoint=CLAUDE_OPUS_5_6_AGENT_TEST_CASE.litellm_endpoint,
+    litellm_request={
+        **CLAUDE_OPUS_5_6_AGENT_TEST_CASE.litellm_request,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    },
+    expected_provider_endpoint="/v1/projects/synthetic-vertex-project/locations/global/publishers/anthropic/models/claude-opus-5-6@default:streamRawPredict?alt=sse",
+    expected_provider_headers=CLAUDE_OPUS_5_6_AGENT_TEST_CASE.expected_provider_headers,
+    expected_provider_request={
+        **CLAUDE_OPUS_5_6_AGENT_TEST_CASE.expected_provider_request,
+        "stream": True,
+    },
+    mock_provider_frames=(
+        SSEFrame(
+            data={
+                "type": "message_start",
+                "message": {
+                    "model": "claude-opus-5-6",
+                    "id": "msg_vrtx_011CiGxh4jb6PHLziZHoMfyc",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [],
+                    "container": None,
+                    "stop_reason": None,
+                    "stop_sequence": None,
+                    "stop_details": None,
+                    "usage": {
+                        "input_tokens": 1183,
+                        "cache_creation_input_tokens": 0,
+                        "cache_read_input_tokens": 0,
+                        "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                        "output_tokens": 17,
+                        "speed": "standard",
+                    },
+                },
+            },
+            event="message_start",
+        ),
+        SSEFrame(data={"type": "ping"}, event="ping"),
+        SSEFrame(
+            data={
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "toolu_vrtx_01YFnmWdkgutVWzCkCmCZwuD",
+                    "name": "search_code",
+                    "input": {},
+                },
+            },
+            event="content_block_start",
+        ),
+        SSEFrame(
+            data={"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": ""}},
+            event="content_block_delta",
+        ),
+        SSEFrame(
+            data={
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": '{"query'},
+            },
+            event="content_block_delta",
+        ),
+        SSEFrame(
+            data={
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": '": "ret'},
+            },
+            event="content_block_delta",
+        ),
+        SSEFrame(
+            data={
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": "ries_re"},
+            },
+            event="content_block_delta",
+        ),
+        SSEFrame(
+            data={
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": "maining"},
+            },
+            event="content_block_delta",
+        ),
+        SSEFrame(
+            data={
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": '"}'},
+            },
+            event="content_block_delta",
+        ),
+        SSEFrame(data={"type": "content_block_stop", "index": 0}, event="content_block_stop"),
+        SSEFrame(
+            data={
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "toolu_vrtx_01JCfbpo2CcYyPkNbU1AJXBx",
+                    "name": "run_tests",
+                    "input": {},
+                },
+            },
+            event="content_block_start",
+        ),
+        SSEFrame(
+            data={"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": ""}},
+            event="content_block_delta",
+        ),
+        SSEFrame(
+            data={
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "input_json_delta", "partial_json": '{"path"'},
+            },
+            event="content_block_delta",
+        ),
+        SSEFrame(
+            data={
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "input_json_delta", "partial_json": ': "test'},
+            },
+            event="content_block_delta",
+        ),
+        SSEFrame(
+            data={
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "input_json_delta", "partial_json": "s/test_"},
+            },
+            event="content_block_delta",
+        ),
+        SSEFrame(
+            data={
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "input_json_delta", "partial_json": "retry.p"},
+            },
+            event="content_block_delta",
+        ),
+        SSEFrame(
+            data={
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "input_json_delta", "partial_json": 'y"}'},
+            },
+            event="content_block_delta",
+        ),
+        SSEFrame(data={"type": "content_block_stop", "index": 1}, event="content_block_stop"),
+        SSEFrame(
+            data={
+                "type": "message_delta",
+                "delta": {"stop_reason": "tool_use", "stop_sequence": None, "stop_details": None, "container": None},
+                "usage": {
+                    "input_tokens": 1183,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "output_tokens": 105,
+                    "output_tokens_details": {"thinking_tokens": 0},
+                },
+            },
+            event="message_delta",
+        ),
+        SSEFrame(data={"type": "message_stop"}, event="message_stop"),
+    ),
+    expected_litellm_message=coding_agent_stream_message(
+        ("toolu_vrtx_01YFnmWdkgutVWzCkCmCZwuD", "toolu_vrtx_01JCfbpo2CcYyPkNbU1AJXBx")
+    ),
+    expected_litellm_usage={
+        "prompt_tokens": 1183,
+        "completion_tokens": 105,
+        "total_tokens": 1288,
+        "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "text_tokens": 1183,
+            "cache_write_tokens": 0,
+            "cache_creation_tokens": 0,
+            "cache_creation_token_details": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+        },
+        "completion_tokens_details": {"reasoning_tokens": 0, "text_tokens": 105},
     },
 )
