@@ -6,6 +6,7 @@ from typing import Final
 import dotenv
 
 PYTHON_310_REMOVAL_DATE: Final = "2027-02-01"
+_shown_deprecation_messages: Final[set[str]] = set()  # mutable-ok: the CLI and SDK both apply defaults
 
 
 def python_310_deprecation_message(python_version: tuple[int, int]) -> str | None:
@@ -38,5 +39,6 @@ def apply_process_defaults() -> None:
     if os.getenv("LITELLM_MODE", "DEV") == "DEV":
         dotenv.load_dotenv(override=_dev_env_hot_reload_enabled())
     python_310_message: Final = python_310_deprecation_message(sys.version_info[:2])
-    if python_310_message is not None:
+    if python_310_message is not None and python_310_message not in _shown_deprecation_messages:
+        _shown_deprecation_messages.add(python_310_message)
         warnings.warn(python_310_message, FutureWarning, stacklevel=3)

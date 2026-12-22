@@ -4,6 +4,7 @@ from typing import Final
 
 import pytest
 
+from litellm import _process_defaults
 from litellm._process_defaults import (
     PYTHON_310_REMOVAL_DATE,
     apply_process_defaults,
@@ -31,9 +32,11 @@ def test_process_defaults_warn_only_on_python_310(
 ) -> None:
     monkeypatch.setenv("LITELLM_MODE", "PRODUCTION")
     monkeypatch.setattr(sys, "version_info", (*python_version, 0, "final", 0))
+    monkeypatch.setattr(_process_defaults, "_shown_deprecation_messages", set())
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
+        apply_process_defaults()
         apply_process_defaults()
 
     messages: Final = [str(warning.message) for warning in caught if warning.category is FutureWarning]
