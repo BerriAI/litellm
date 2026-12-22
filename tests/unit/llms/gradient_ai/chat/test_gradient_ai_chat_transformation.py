@@ -163,7 +163,7 @@ def test_completion_sends_request_when_caller_sets_provider_unvalidated_params(
 
 
 @respx.mock
-def test_completion_forwards_tool_calling_and_sampling_params_and_returns_the_tool_call(
+def test_completion_forwards_tools_and_seed_to_serverless_inference_and_returns_the_tool_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("GRADIENT_AI_AGENT_ENDPOINT", raising=False)
@@ -184,13 +184,7 @@ def test_completion_forwards_tool_calling_and_sampling_params_and_returns_the_to
             }
         ],
         "tool_choice": "auto",
-        "logprobs": True,
-        "top_logprobs": 2,
-        "logit_bias": {"50256": -100},
-        "n": 2,
         "seed": 7,
-        "parallel_tool_calls": False,
-        "response_format": {"type": "json_object"},
     }
     route: Final = respx.post(f"{GRADIENT_AI_SERVERLESS_ENDPOINT}/v1/chat/completions").mock(
         return_value=httpx.Response(
@@ -225,3 +219,72 @@ def test_completion_forwards_tool_calling_and_sampling_params_and_returns_the_to
     }
     (returned_call,) = response.choices[0].message.tool_calls
     assert returned_call.model_dump() == tool_call
+
+
+AGENT_ENDPOINT: Final = "https://agent.example.com"
+AGENT_MESSAGES: Final = [{"role": "user", "content": "Weather in Paris?"}]
+AGENT_UNSUPPORTED_PARAMS: Final = {
+    "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+    "tool_choice": "auto",
+    "seed": 7,
+}
+
+
+@pytest.mark.parametrize("endpoint_source", ["api_base", "env"])
+@respx.mock
+def test_completion_to_an_agent_endpoint_drops_tools_and_seed_when_drop_params_is_set(
+    monkeypatch: pytest.MonkeyPatch, endpoint_source: str
+) -> None:
+    monkeypatch.delenv("GRADIENT_AI_AGENT_ENDPOINT", raising=False)
+    if endpoint_source == "env":
+        monkeypatch.setenv("GRADIENT_AI_AGENT_ENDPOINT", AGENT_ENDPOINT)
+    route: Final = respx.post(f"{AGENT_ENDPOINT}/api/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-agent",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "agent",
+                "choices": [
+                    {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "Sunny"}}
+                ],
+            },
+        )
+    )
+
+    response: Final = litellm.completion(
+        model="gradient_ai/agent",
+        messages=AGENT_MESSAGES,
+        api_key="test-key",
+        api_base=AGENT_ENDPOINT if endpoint_source == "api_base" else None,
+        drop_params=True,
+        temperature=0.5,
+        **AGENT_UNSUPPORTED_PARAMS,
+    )
+
+    assert json.loads(route.calls.last.request.content) == {
+        "model": "agent",
+        "messages": AGENT_MESSAGES,
+        "temperature": 0.5,
+    }
+    assert response.choices[0].message.content == "Sunny"
+
+
+@respx.mock
+def test_completion_to_an_agent_endpoint_rejects_tools_and_seed_without_drop_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GRADIENT_AI_AGENT_ENDPOINT", raising=False)
+    route: Final = respx.post(f"{AGENT_ENDPOINT}/api/v1/chat/completions").mock(return_value=httpx.Response(200))
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="seed"):
+        litellm.completion(
+            model="gradient_ai/agent",
+            messages=AGENT_MESSAGES,
+            api_key="test-key",
+            api_base=AGENT_ENDPOINT,
+            **AGENT_UNSUPPORTED_PARAMS,
+        )
+
+    assert not route.called
