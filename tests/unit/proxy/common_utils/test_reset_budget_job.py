@@ -2863,6 +2863,86 @@ def test_budget_table_reset_invalidates_counters_and_management_cache(
     assert cache_keys <= deleted
 
 
+_BUSY_COUNTERS: Final = (
+    "spend:key:busy",
+    "spend:user:busy",
+    "spend:team:busy",
+    "spend:tag:busy",
+    "spend:end_user:busy",
+    "spend:key:busy:window:1h",
+)
+
+
+@pytest.mark.asyncio
+async def test_a_reset_does_not_leave_a_busy_worker_enforcing_the_old_periods_spend(
+    reset_budget_job, mock_prisma_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    broadcast: Final[list[str]] = []
+
+    async def _broadcast(keys: Sequence[str]) -> None:
+        broadcast.extend(keys)
+
+    monkeypatch.setattr(reset_budget_job_module, "broadcast_evictions", _broadcast)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    expired: Final = {
+        "spend": 100.0,
+        "max_budget": 200.0,
+        "budget_duration": "1h",
+        "budget_reset_at": datetime.now(timezone.utc),
+    }
+    mock_prisma_client.data.update(
+        {
+            "key": [types.SimpleNamespace(token="busy", **expired)],
+            "user": [types.SimpleNamespace(user_id="busy", **expired)],
+            "team": [types.SimpleNamespace(team_id="busy", **expired)],
+            "budget": [_budget_row(budget_id="budget-1")],
+        }
+    )
+    mock_prisma_client.db.litellm_tagtable.set_find_many_results([types.SimpleNamespace(tag_name="busy")])
+    mock_prisma_client.db.litellm_endusertable.set_find_many_results(
+        [types.SimpleNamespace(user_id="busy", spend=100.0, budget_id="budget-1")]
+    )
+    windows_prisma: Final = _window_prisma_client()
+    windows_prisma.db.query_raw = AsyncMock(
+        side_effect=lambda query, *_: (
+            [
+                {
+                    "token": "busy",
+                    "budget_limits": [
+                        {"budget_duration": "1h", "max_budget": 200.0, "reset_at": "2000-01-01T01:00:00Z"}
+                    ],
+                }
+            ]
+            if '"LiteLLM_VerificationToken"' in query
+            else []
+        )
+    )
+    for counter in _BUSY_COUNTERS:
+        proxy_server.spend_counter_store.set_local(counter, 100.0)
+        proxy_server.spend_counter_cache.in_memory_cache.set_cache(f"spend_db_floor:{counter}", 100.0, ttl=60)
+
+    async def enforced() -> dict[str, float]:
+        return {
+            counter: await proxy_server.get_current_spend(
+                counter_key=counter, fallback_spend=0.0, max_budget=200.0, recheck_recorded_spend=True
+            )
+            for counter in _BUSY_COUNTERS
+        }
+
+    before: Final = await enforced()
+    await reset_budget_job.reset_budget_for_litellm_keys()
+    await reset_budget_job.reset_budget_for_litellm_users()
+    await reset_budget_job.reset_budget_for_litellm_teams()
+    await reset_budget_job.reset_budget_for_litellm_budget_table()
+    await ResetBudgetJob(proxy_logging_obj=MagicMock(), prisma_client=windows_prisma).reset_budget_windows()
+
+    assert before == dict.fromkeys(_BUSY_COUNTERS, 100.0)
+    assert await enforced() == dict.fromkeys(_BUSY_COUNTERS, 0.0)
+    assert {f"spend_db_floor:{counter}" for counter in _BUSY_COUNTERS} <= set(broadcast)
+
+
 def test_budget_table_reset_invalidates_every_tag_not_just_the_first(reset_budget_job, mock_prisma_client, monkeypatch):
     """When several tags share the expiring tier, all of them are evicted."""
     counter_cache = _make_counter_invalidation_job(monkeypatch)
