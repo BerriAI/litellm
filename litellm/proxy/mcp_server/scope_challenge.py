@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from typing import TYPE_CHECKING, Final
 
 from pydantic import TypeAdapter, ValidationError
@@ -18,6 +19,10 @@ if TYPE_CHECKING:
 SCOPE_RESPONSE_KEY: Final = "litellm.mcp.scope_response"
 _REQUEST: Final = TypeAdapter[dict[str, object]](dict[str, object])
 
+
+# A rejected token is refused at once, so a call still running after this long is a slow tool: commit the response
+# before a load balancer or client drops a connection that has sent nothing.
+FORWARDED_TOKEN_HOLD_SECONDS: Final = 10.0
 
 LISTING_METHODS: Final = frozenset({"tools/list", "prompts/list", "resources/list", "resources/templates/list"})
 
@@ -39,11 +44,21 @@ def is_listing_request(body: bytes) -> bool:
 
 
 class OAuthScopeResponse:
-    def __init__(self, send: Send, base_url: str, request_path: str | None, reauthorize_as: str | None = None) -> None:
+    def __init__(
+        self,
+        send: Send,
+        base_url: str,
+        request_path: str | None,
+        reauthorize_as: str | None = None,
+        forwarded_token_server: str | None = None,
+        forwarded_token_hold_seconds: float = FORWARDED_TOKEN_HOLD_SECONDS,
+    ) -> None:
         self._send = send
         self._base_url = base_url
         self._request_path = request_path
         self._reauthorize_as = reauthorize_as
+        self._forwarded_token_server = forwarded_token_server
+        self._forwarded_token_hold_seconds = forwarded_token_hold_seconds
         self._ready = asyncio.Event()
         self._lock = asyncio.Lock()
         self._challenge: MCPUpstreamAuthError | None = None
@@ -53,11 +68,17 @@ class OAuthScopeResponse:
     def pending(self) -> bool:
         return not self._ready.is_set()
 
+    @property
+    def awaits_forwarded_token(self) -> bool:
+        return self._forwarded_token_server is not None
+
     def allow(self) -> None:
         self._ready.set()
 
     def deny(self, error: MCPUpstreamAuthError) -> None:
-        if self._is_gateway_challenge(error):
+        if error.client_reauth and error.status_code == 401:
+            self._challenge_as_listing(self._forwarded_token_server)
+        elif self._is_gateway_challenge(error):
             self._refuse(error)
 
     @staticmethod
@@ -69,12 +90,15 @@ class OAuthScopeResponse:
         return False
 
     def deny_reauth(self) -> None:
-        if self._reauthorize_as is not None:
+        self._challenge_as_listing(self._reauthorize_as)
+
+    def _challenge_as_listing(self, server_name: str | None) -> None:
+        if server_name is not None:
             self._refuse(
                 MCPUpstreamAuthError(
                     status_code=401,
                     www_authenticate=None,
-                    server_name=self._reauthorize_as,
+                    server_name=server_name,
                     managed_reauth=True,
                 )
             )
@@ -96,6 +120,14 @@ class OAuthScopeResponse:
             )
             self._ready.set()
 
+    async def _wait_until_ready(self) -> None:
+        if self._forwarded_token_server is None:
+            await self._ready.wait()
+            return
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(self._ready.wait(), self._forwarded_token_hold_seconds)
+        self.allow()
+
     async def __call__(self, message: Message) -> None:
         async with self._lock:
             if self._closed:
@@ -104,7 +136,7 @@ class OAuthScopeResponse:
                 if message["type"] == "http.response.start":
                     if message["status"] != 200:
                         self.allow()
-                    await self._ready.wait()
+                    await self._wait_until_ready()
                     if self._challenge is not None:
                         error: Final = self._challenge.to_http_exception(self._base_url, self._request_path)
                         response: Final = JSONResponse(

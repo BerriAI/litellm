@@ -2292,6 +2292,15 @@ async def _list_tools_before_first_call(
     return listing.outcomes.get(_aggregate_server_key(server))
 
 
+def _challenge_rejected_forwarded_token(server: MCPServer | None, outcome: ServerOutcome | None) -> None:
+    """Ask the client to sign in again when the listing before its first call rejected its own token."""
+    if server is None or not server.is_client_forwarded_token:
+        return
+    response: Final = get_scope_response()
+    if response is not None and isinstance(outcome, ServerListFault) and outcome.tag == "auth_required":
+        response.deny(MCPUpstreamAuthError(401, None, server.name, client_reauth=True))
+
+
 async def execute_mcp_tool(
     name: str,
     arguments: Mapping[str, object],
@@ -2440,6 +2449,7 @@ async def _execute_mcp_tool(
         raw_headers=raw_headers,
         client_ip=client_ip,
     )
+    _challenge_rejected_forwarded_token(first_call_target, first_call_outcome)
 
     if requested_server is not None and not name_is_prefixed:
         # REST callers may pass server_id with the upstream tool name (no

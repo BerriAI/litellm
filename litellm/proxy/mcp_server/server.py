@@ -2663,6 +2663,23 @@ if MCP_AVAILABLE:
         )
         return mcp_servers[0] if reauthorizes else None
 
+    def _forwarded_token_server_called(
+        mcp_servers: Sequence[str] | None, scoped_server_endpoint: bool, body: bytes, client_ip: str | None
+    ) -> str | None:
+        """The server a tool call addressed alone, when the client sends that server's token itself."""
+        if not scoped_server_endpoint or mcp_servers is None or len(mcp_servers) != 1:
+            return None
+        # A body cut off before its method may still be a tool call, and only a tool call raises the challenge.
+        peek_cut: Final = len(body) >= _MCP_ROUTING_PEEK_MAX_BYTES
+        if not is_tool_call_request(body) and not (
+            peek_cut and _jsonrpc_text_method(body.decode("utf-8", errors="replace")) in (None, "tools/call")
+        ):
+            return None
+        server: Final = operations.global_mcp_server_manager.get_mcp_server_by_identifier(
+            mcp_servers[0], client_ip=client_ip
+        )
+        return mcp_servers[0] if server is not None and server.is_client_forwarded_token else None
+
     async def handle_streamable_http_mcp(scope: Scope, receive: Receive, send: Send) -> None:
         """Handle MCP requests through StreamableHTTP."""
         try:
@@ -2849,6 +2866,9 @@ if MCP_AVAILABLE:
                     get_request_base_url(StarletteRequest(scope)),
                     get_route_relative_request_path(scope),
                     reauthorize_as=reauthorize_as,
+                    forwarded_token_server=_forwarded_token_server_called(
+                        mcp_servers, scoped_server_endpoint, body, _client_ip
+                    ),
                 )
                 if is_tool_call_request(body) or len(body) >= _MCP_ROUTING_PEEK_MAX_BYTES or reauthorize_as is not None
                 else None
