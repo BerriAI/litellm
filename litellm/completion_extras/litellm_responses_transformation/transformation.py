@@ -31,6 +31,7 @@ from litellm.completion_extras.litellm_responses_transformation.history import (
     UnknownPhase,
     message_item_phase,
     output_message_text,
+    persistent_reasoning_fields,
     reasoning_input_item,
     replay_fields,
     replay_items,
@@ -65,6 +66,11 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     responses_reasoning_items_from_thinking_blocks,
     thinking_blocks_from_reasoning_items,
 )
+from litellm.litellm_core_utils.reasoning_effort_utils import (
+    requests_persistent_reasoning,
+    with_persistent_reasoning_requirements,
+    without_persistent_reasoning_items,
+)
 from litellm.litellm_core_utils.tool_fields import qualified_member_name
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.bridges.completion_transformation import (
@@ -81,9 +87,13 @@ from litellm.responses.sse_output_recovery import (
     record_output_text_chunk,
 )
 from litellm.responses.utils import (
+    FillsMissingUsageCounts,
+    ResponseAPILoggingUtils,
     ResponsesAPIRequestUtils,
+    ignores_persistent_reasoning,
     normalize_responses_api_stream_options,
     opt_in_auto_reasoning_summary,
+    responses_api_response_typed_where_valid,
 )
 from litellm.types.llms.openai import (
     ChatCompletionAnnotation,
@@ -264,6 +274,14 @@ def _extra_body_params_to_lift(optional_params: Mapping[str, object]) -> Mapping
         for key, value in extra_body.items()
         if key in _LIFTED_EXTRA_BODY_PARAMS
     }
+
+
+def _null_reasoning_replaces_persistent_effort(optional_params: Mapping[str, object]) -> bool:
+    return (
+        "reasoning" in optional_params
+        and optional_params["reasoning"] is None
+        and requests_persistent_reasoning(optional_params.get("reasoning_effort"))
+    )
 
 
 def _last_reasoning_param(optional_params: Mapping[str, object]) -> tuple[str, object] | None:
@@ -723,11 +741,21 @@ def _stream_output_index(chunk: _StreamEvent) -> int | None:
     return output_index if isinstance(output_index, int) and not isinstance(output_index, bool) else None
 
 
+def _stream_content_index(chunk: _StreamEvent) -> int:
+    content_index: Final = chunk.get("content_index")
+    return content_index if isinstance(content_index, int) and not isinstance(content_index, bool) else 0
+
+
+_CONTENT_PART_TEXT_EVENTS: Final = (
+    ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA.value,
+    ResponsesAPIStreamEvents.OUTPUT_TEXT_ANNOTATION_ADDED.value,
+)
 _TOOL_CALL_ITEM_TYPES: Final = ("function_call", "custom_tool_call")
 _TOOL_ARGUMENTS_DELTA_EVENTS: Final = (
     ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DELTA.value,
     ResponsesAPIStreamEvents.CUSTOM_TOOL_CALL_INPUT_DELTA.value,
 )
+_USAGE_BEARING_EVENT_TYPES: Final = ("response.completed", "response.incomplete")
 
 
 _STREAM_ITEM: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
@@ -833,7 +861,7 @@ def _reasoning_done_stream_chunk(
     )
 
 
-def _shift_annotation(annotation: ChatCompletionAnnotation, offset: int) -> ChatCompletionAnnotation:
+def _shift_annotation(annotation: Mapping[str, object], offset: int) -> ChatCompletionAnnotation:
     shifted: Final = {
         key: value + offset if key in ("start_index", "end_index") and isinstance(value, int) else value
         for key, value in annotation.items()
@@ -905,9 +933,11 @@ def _fold_choices_into_one(
 def _with_replay_fields(
     choice: "Choices", output_items: Sequence[object], *, completed: bool, structured_output: bool
 ) -> "Choices":
+    carried: Final = {**(choice.message.provider_specific_fields or {}), **persistent_reasoning_fields(output_items)}
+    carrying: Final = choice.message.model_copy(update={"provider_specific_fields": carried or None})
     fields: Final = {
-        **(choice.message.provider_specific_fields or {}),
-        **replay_fields(output_items, choice.message, completed=completed, first_message_only=structured_output),
+        **carried,
+        **replay_fields(output_items, carrying, completed=completed, first_message_only=structured_output),
     }
     message: Final = choice.message.model_copy(update={"provider_specific_fields": fields or None})
     return choice.model_copy(update={"message": message})
@@ -927,15 +957,16 @@ def completed_stream_history(
 ) -> dict[str, object] | None:  # mutable-ok: Delta.provider_specific_fields is typed as a dict
     items: Final = _STREAMED_OUTPUT_ITEMS.validate_python(output_payload)
     calls: Final = tuple(item for item in items if item.get("type") in ("function_call", "custom_tool_call"))
+    carried: Final = {**(tool_search_fields or {}), **persistent_reasoning_fields(items)}
     streamed_message: Final = {
         "role": "assistant",
         "content": output_message_text(items, first_message_only=structured_output),
         "tool_calls": [tool_call_dict_from_output_item(call, index) for index, call in enumerate(calls)],
         "reasoning_items": list(_reasoning_items_from_output_items(items)),
-        "provider_specific_fields": tool_search_fields,
+        "provider_specific_fields": carried or None,
     }
     fields: Final = {
-        **(tool_search_fields or {}),
+        **carried,
         **replay_fields(items, streamed_message, completed=completed, first_message_only=structured_output),
     }
     return fields or None
@@ -1576,6 +1607,8 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
     def _responses_reasoning(
         self, optional_params: Mapping[str, object], model: str | None = None, custom_llm_provider: str | None = None
     ) -> Reasoning | None:
+        if _null_reasoning_replaces_persistent_effort(optional_params):
+            return None
         match _last_reasoning_param(optional_params):
             case ("reasoning_effort", reasoning_effort):
                 return self.map_reasoning_effort(reasoning_effort, model, custom_llm_provider)
@@ -1785,7 +1818,13 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         if headers:
             request_data["extra_headers"] = headers
 
-        return dict(with_long_instructions_in_input(request_data))
+        return dict(
+            with_long_instructions_in_input(
+                without_persistent_reasoning_items(request_data)
+                if ignores_persistent_reasoning(model, provider)
+                else with_persistent_reasoning_requirements(request_data)
+            )
+        )
 
     @staticmethod
     def _convert_response_output_to_choices(
@@ -2062,12 +2101,28 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         json_mode: bool | None = None,
     ) -> "ModelResponse":
         """Transform Responses API response to chat completion response"""
-        from litellm.responses.utils import ResponseAPILoggingUtils
-        from litellm.types.llms.openai import ResponsesAPIResponse
-
         if not isinstance(raw_response, ResponsesAPIResponse):
             raise ValueError(f"Unexpected response type: {type(raw_response)}")
+        return self._chat_response(
+            model=model,
+            raw_response=responses_api_response_typed_where_valid(raw_response),
+            model_response=model_response,
+            logging_obj=logging_obj,
+            request_data=request_data,
+            optional_params=optional_params,
+            litellm_params=litellm_params,
+        )
 
+    def _chat_response(
+        self,
+        model: str,
+        raw_response: ResponsesAPIResponse,
+        model_response: "ModelResponse",
+        logging_obj: object,
+        request_data: Mapping[str, object],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+    ) -> "ModelResponse":
         if raw_response.error is not None:
             raise ValueError(f"Error in response: {raw_response.error}")
 
@@ -2088,14 +2143,8 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         choices: Final = self._convert_response_output_to_choices(
             output_items=output_items,
             handle_raw_dict_callback=self._handle_raw_dict_response_item,
-            structured_output=is_structured_output_request(
-                cast("Mapping[str, object]", optional_params)  # cast-ok: optional_params is an untyped dict
-            ),
-            replay_openai_history=replays_responses_history(
-                _served_provider(
-                    cast("Mapping[str, object]", litellm_params)  # cast-ok: litellm_params is an untyped dict
-                )
-            ),
+            structured_output=is_structured_output_request(optional_params),
+            replay_openai_history=replays_responses_history(_served_provider(litellm_params)),
             completed=raw_response.status == "completed",
             keeps_every_reasoning_item=serves_anthropic_messages(logging_obj),
         )
@@ -2107,9 +2156,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             if raw_response.status in _UNFINISHED_RUN_STATUSES and requests_background_run(request_data):
                 raise unretrievable_background_run(
                     model,
-                    _served_provider(
-                        cast("Mapping[str, object]", litellm_params)  # cast-ok: litellm_params is an untyped dict
-                    ),
+                    _served_provider(litellm_params),
                     started=True,
                 )
             raise ValueError(f"Unknown items in responses API response: {output_items}")
@@ -2558,6 +2605,9 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         streams_reasoning_signatures: bool = False,
     ):
         super().__init__(streaming_response, sync_stream, json_mode)
+        self._usage_counts_filler: Final = (
+            streaming_response if isinstance(streaming_response, FillsMissingUsageCounts) else None
+        )
         self._replays_openai_history: Final = replays_openai_history
         self._streams_reasoning_signatures: Final = streams_reasoning_signatures
         self._chat_completion_id: str | None = None
@@ -2569,6 +2619,8 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         self._reasoning_summary_streamed: bool = False
         self._summary_streamed_outputs: frozenset[int | None] = frozenset()
         self._tool_arguments_streamed_outputs: frozenset[int] = frozenset()
+        self._streamed_content_length: int = 0
+        self._content_part_offsets: Mapping[tuple[int, int], int] = MappingProxyType({})
 
     def _handle_string_chunk(
         self, str_line: Union[str, "BaseModel"]
@@ -2611,6 +2663,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         item_phase: Phase | None = None,
         reasoning_summary_streamed: bool = False,
         keeps_raw_reasoning_text: bool = False,
+        annotation_offset: int = 0,
     ) -> "ModelResponseStream":
         """
         Translate a Responses API streaming chunk to OpenAI chat completion streaming format.
@@ -2623,6 +2676,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             structured_output: Only the first message item became content
             item_phase: Phase of the message item this chunk belongs to
             reasoning_summary_streamed: Whether earlier chunks already streamed reasoning summary text
+            annotation_offset: Length of the content streamed before the annotated content part
 
         Returns:
             ModelResponseStream: OpenAI-formatted streaming chunk
@@ -2714,7 +2768,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             ResponsesAPIStreamEvents.CUSTOM_TOOL_CALL_INPUT_DELTA,
         ):
             content_part: str | None = parsed_chunk.get("delta", None)
-            if content_part:
+            if content_part is not None:
                 tool_call_index = OpenAiResponsesToChatCompletionStreamIterator._sequential_tool_call_index(
                     tool_call_index_map, parsed_chunk.get("output_index", 0)
                 )
@@ -2819,6 +2873,22 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                 ],
                 provider_specific_fields={PHASE_FIELD: item_phase} if item_phase is not None else None,
             )
+        elif event_type == ResponsesAPIStreamEvents.OUTPUT_TEXT_ANNOTATION_ADDED.value:
+            annotation: Final = require_attributes(stream_event, _StreamEvent, "get").get("annotation")
+            citation: Final = _STREAM_ITEM.validate_python(annotation) if isinstance(annotation, dict) else None
+            return ModelResponseStream(
+                choices=[
+                    StreamingChoices(
+                        index=0,
+                        delta=Delta(
+                            annotations=[_shift_annotation(citation, annotation_offset)]
+                            if citation is not None and citation.get("type") == "url_citation"
+                            else None
+                        ),
+                        finish_reason=None,
+                    )
+                ]
+            )
         elif event_type == "response.reasoning_summary_part.added" and reasoning_summary_streamed:
             return ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(reasoning_content=" "))])
         elif event_type == "response.reasoning_summary_text.delta":
@@ -2832,7 +2902,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                         )
                     ]
                 )
-        elif event_type in ("response.completed", "response.incomplete"):
+        elif event_type in _USAGE_BEARING_EVENT_TYPES:
             response_data: Final = parsed_chunk.get("response", {})
             output_items: Final = response_data.get("output", []) if response_data else []
 
@@ -2919,7 +2989,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             ModelResponseStream: OpenAI-formatted streaming chunk
         """
         verbose_logger.debug("Chat provider: transform_streaming_response called with chunk: %s", chunk)
-        event: Final = require_attributes(chunk, _StreamEvent, "get")
+        event: Final = self._with_missing_usage_counts_filled(require_attributes(chunk, _StreamEvent, "get"))
         self._remember_served_service_tier(event)
         self._remember_message_phase(event)
         reasoning_chunk: Final = (
@@ -2935,7 +3005,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         )
         translated: Final = (
             self._empty_content_chunk()
-            if self._is_text_delta_after_structured_answer(event)
+            if self._is_message_content_after_structured_answer(event)
             else reasoning_chunk
             if reasoning_chunk is not None
             else _tool_arguments_stream_chunk(unstreamed_tool_arguments, self._tool_call_index_map[output_index])
@@ -2948,8 +3018,10 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                 item_phase=self._item_phase(event),
                 reasoning_summary_streamed=self._reasoning_summary_streamed,
                 keeps_raw_reasoning_text=self._streams_reasoning_signatures,
+                annotation_offset=self._content_part_offset(event),
             )
         )
+        self._streamed_content_length += sum(len(choice.delta.content or "") for choice in translated.choices)
         if unstreamed_tool_arguments or _starts_streaming_tool_arguments(event):
             self._tool_arguments_streamed_outputs = self._tool_arguments_streamed_outputs | {output_index}
         if self._structured_output and _is_message_item_done(event):
@@ -2959,15 +3031,39 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             self._summary_streamed_outputs = self._summary_streamed_outputs | {_stream_output_index(event)}
         return self._with_served_service_tier(self._with_stream_scoped_id(translated))
 
-    def _is_text_delta_after_structured_answer(self, chunk: _StreamEvent) -> bool:
+    def _with_missing_usage_counts_filled(self, event: _StreamEvent) -> _StreamEvent:
+        if _responses_event_type(event) not in _USAGE_BEARING_EVENT_TYPES:
+            return event
+        fields: Final = as_str_mapping(event)
+        response: Final = as_str_mapping(event.get("response"))
+        if fields is None or response is None or self._usage_counts_filler is None:
+            return event
+        filled: Final = self._usage_counts_filler.usage_with_missing_counts_filled(response.get("usage"))
+        if filled is None:
+            return event
+        return {**fields, "response": {**response, "usage": filled}}
+
+    def _is_message_content_after_structured_answer(self, chunk: _StreamEvent) -> bool:
         """Under a structured response_format the first message item is the whole answer, so
-        text from any later message item is dropped, matching the non-stream fold."""
+        text and annotations from any later message item are dropped, matching the non-stream fold."""
         return (
             self._structured_output
             and self._first_message_item_done
             and _responses_event_type(chunk)
-            in (ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA.value, ResponsesAPIStreamEvents.REFUSAL_DELTA.value)
+            in (ResponsesAPIStreamEvents.REFUSAL_DELTA.value, *_CONTENT_PART_TEXT_EVENTS)
         )
+
+    def _content_part_offset(self, chunk: _StreamEvent) -> int:
+        """Annotation indices count from the start of their own content part, while the stream
+        joins every part into one content string, as the non-stream fold does."""
+        if _responses_event_type(chunk) not in _CONTENT_PART_TEXT_EVENTS:
+            return 0
+        part: Final = (_stream_output_index(chunk) or 0, _stream_content_index(chunk))
+        if part not in self._content_part_offsets:
+            self._content_part_offsets = MappingProxyType(
+                {**self._content_part_offsets, part: self._streamed_content_length}
+            )
+        return self._content_part_offsets[part]
 
     @staticmethod
     def _empty_content_chunk() -> "ModelResponseStream":

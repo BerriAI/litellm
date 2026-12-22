@@ -487,11 +487,13 @@ async def systemone(
     Judge a `state` against one or more named `questions` and get one calibrated answer per question name.
 
     Question types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with
-    `confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,
-    `legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).
-    TypeSafe models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`
-    body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part, and each asset names
-    the file part holding its image in `part`. Requests that break
+    `confidence` and `probabilities`, or with `multiple` set the `choices` at 0.5 or above and each one's
+    probability), `score` (an index into the `criteria` levels, with `confidence`, `legend` and `probabilities`)
+    and `box` (the image region the `instructions` describe with its `confidence`, or null when the model finds
+    no such object, plus a `found` score when the provider sends one).
+    TypeSafe, Eevo and Bivia models also take images in `assets`, each one referenced by its key in `state`. A
+    `multipart/form-data` body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part,
+    and each asset names the file part holding its image in `part`. Requests that break
     these rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format
     too, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.
 
@@ -535,7 +537,8 @@ async def decisions(
 
     Question types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with
     `probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the
-    `instructions` describe, with `confidence`). Requests that break these rules are rejected with a 400 before
+    `instructions` describe with its `confidence`, or null when the model finds no such object, plus a `found`
+    score when the provider sends one). Requests that break these rules are rejected with a 400 before
     any provider is called. `model` is any decision model in the proxy
     model list. System One decision models accept this format too, LiteLLM translates the request and the
     answers. Streaming is not supported.

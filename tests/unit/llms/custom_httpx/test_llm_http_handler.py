@@ -790,6 +790,7 @@ async def test_async_response_api_handler_validates_environment_off_the_event_lo
 
     config: Final = Mock()
     config.validate_environment.side_effect = validate_environment
+    config.pin_provider_owned_headers.side_effect = lambda headers, _litellm_params: headers
     config.get_complete_url.return_value = "https://responses.example.com/v1/responses"
     config.async_transform_responses_api_request = AsyncMock(return_value={"model": "model", "input": "hi"})
     config.sign_request.return_value = ({}, None)
@@ -2416,14 +2417,16 @@ _BOUND_THINKING_ERROR: Final = (
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("prefix_mismatch_behavior", "expected_posts"),
-    (("error", 1), ("drop_block", 2)),
+    "thinking",
+    (
+        {"type": "adaptive"},
+        {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}},
+    ),
+    ids=("unpinned", "pinned"),
 )
-async def test_anthropic_post_skips_the_thinking_strip_retry_when_block_binding_errors(
-    prefix_mismatch_behavior: str, expected_posts: int
+async def test_anthropic_post_returns_a_thinking_binding_mismatch_without_stripping_and_retrying(
+    thinking: Mapping[str, object],
 ) -> None:
-    """A caller that pinned ``prefix_mismatch_behavior: error`` asked for the 400,
-    so the handler must surface it instead of stripping the bound blocks and retrying."""
     from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
 
     handler = BaseLLMHTTPHandler()
@@ -2434,7 +2437,7 @@ async def test_anthropic_post_skips_the_thinking_strip_retry_when_block_binding_
             {"role": "user", "content": "hi"},
             {"role": "assistant", "content": [thinking_block, {"type": "text", "text": "hello"}]},
         ],
-        "thinking": {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": prefix_mismatch_behavior}},
+        "thinking": thinking,
     }
     request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
     http_client = Mock()
@@ -2462,15 +2465,13 @@ async def test_anthropic_post_skips_the_thinking_strip_retry_when_block_binding_
             model="claude-opus-5-5",
         )
 
-    if expected_posts == 1:
-        with pytest.raises(BaseLLMException) as raised:
-            await _post()
-        assert raised.value.status_code == 400
-        assert "bound to a different conversation" in raised.value.message
-        assert request_body["messages"][1]["content"][0] == thinking_block
-    else:
-        assert (await _post()).status_code == 200
-    assert http_client.post.await_count == expected_posts
+    with pytest.raises(BaseLLMException) as raised:
+        await _post()
+    assert raised.value.status_code == 400
+    assert "bound to a different conversation" in raised.value.message
+    assert request_body["messages"][1]["content"][0] == thinking_block
+    assert request_body["thinking"] == thinking
+    assert http_client.post.await_count == 1
 
 
 @pytest.mark.asyncio
@@ -2487,7 +2488,8 @@ async def test_anthropic_post_skips_the_thinking_strip_retry_when_block_binding_
     [
         pytest.param(
             "thinking_strip",
-            _BOUND_THINKING_ERROR,
+            '{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: '
+            'Invalid `signature` in `thinking` block"}}',
             {
                 "model": "claude-fable-5-2",
                 "max_tokens": 1024,
@@ -7636,17 +7638,28 @@ async def _search_through(transport: httpx.MockTransport, is_async: bool) -> obj
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
-    ("api_base", "explicit_header", "expected_session"),
+    ("api_base", "configured_header", "explicit_header", "expected_header", "expected_session"),
     [
-        ("https://opencode.ai/inference/go/anthropic", None, "conversation-123"),
-        ("https://opencode.ai/inference/go/anthropic", "caller-override", "caller-override"),
-        ("https://other.example", None, None),
+        ("https://opencode.ai/inference/go/anthropic", None, None, "x-opencode-session", "conversation-123"),
+        ("https://opencode.ai/inference/go/anthropic", None, "caller-override", "x-opencode-session", "caller-override"),
+        ("https://other.example", None, None, "x-opencode-session", None),
+        ("https://other.example", "x-session-affinity", None, "x-session-affinity", "conversation-123"),
+        ("https://other.example", "anthropic-beta", None, "anthropic-beta", None),
+        (
+            "https://opencode.ai/inference/go/anthropic",
+            "x-session-affinity",
+            None,
+            "x-session-affinity",
+            "conversation-123",
+        ),
     ],
 )
-async def test_messages_opencode_session_header(
+async def test_messages_sends_the_session_in_the_configured_or_default_affinity_header(
     stream: bool,
     api_base: str,
+    configured_header: str | None,
     explicit_header: str | None,
+    expected_header: str,
     expected_session: str | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -7687,6 +7700,7 @@ async def test_messages_opencode_session_header(
             api_key="test-key",
             stream=stream,
             litellm_session_id="conversation-123",
+            provider_affinity_header=configured_header,
             client=upstream,
             extra_headers={"X-OpenCode-Session": explicit_header} if explicit_header else {"x-existing": "unchanged"},
         )
@@ -7700,7 +7714,7 @@ async def test_messages_opencode_session_header(
         await upstream.close()
     sent: Final = received.get_nowait()
     assert str(sent.url) == f"{api_base}/v1/messages"
-    assert sent.headers.get("x-opencode-session") == expected_session
+    assert sent.headers.get(expected_header) == expected_session
     assert sent.headers["x-api-key"] == "test-key"
     assert json.loads(sent.content) == {
         "model": "claude-haiku-5-5",

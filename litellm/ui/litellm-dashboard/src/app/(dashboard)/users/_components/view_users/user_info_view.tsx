@@ -82,8 +82,10 @@ interface TeamOption {
   team_alias: string;
 }
 
-const shouldRefreshBudget = (user: UserInfoV2Response, changes: Record<string, unknown>) =>
-  user.rollover_max_budget != null || changes.rollover_max_budget !== undefined;
+const shouldRefetchUser = (user: UserInfoV2Response, changes: Record<string, unknown>) =>
+  user.rollover_max_budget != null ||
+  changes.rollover_max_budget !== undefined ||
+  changes.max_parallel_requests !== undefined;
 
 const mergeUpdatedUserData = (
   userData: UserInfoV2Response,
@@ -366,7 +368,7 @@ export default function UserInfoView({
       );
 
       // Update local state with new values
-      if (shouldRefreshBudget(userData, formValues)) {
+      if (shouldRefetchUser(userData, formValues)) {
         setUserData(await userGetInfoV2(accessToken, userData.user_id));
       } else {
         setUserData(mergeUpdatedUserData(userData, formValues, objectPermission));
@@ -430,6 +432,7 @@ export default function UserInfoView({
       rollover_max_budget: userData.rollover_max_budget,
       tpm_limit: userData.tpm_limit,
       rpm_limit: userData.rpm_limit,
+      max_parallel_requests: userData.max_parallel_requests,
       budget_duration: userData.budget_duration,
       budget_limits: userData.budget_limits,
       metadata: userData.metadata,

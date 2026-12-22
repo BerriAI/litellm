@@ -36,6 +36,16 @@ def _day(day: str, amount: str, unit: str = "USD") -> dict[str, object]:
     return {"TimePeriod": {"Start": day}, "Total": {"UnblendedCost": {"Amount": amount, "Unit": unit}}}
 
 
+def _day_by_service(day: str, **billed: str) -> dict[str, object]:
+    return {
+        "TimePeriod": {"Start": day},
+        "Groups": [
+            {"Keys": [service], "Metrics": {"UnblendedCost": {"Amount": amount, "Unit": "USD"}}}
+            for service, amount in billed.items()
+        ],
+    }
+
+
 async def _fetch(api: _FakeCostExplorer, **scope):
     return await fetch_bedrock_daily_costs(
         date(2026, 9, 20),
@@ -87,6 +97,50 @@ async def test_bedrock_costs_are_scoped_to_the_listed_services_and_accounts():
             {"Dimensions": {"Key": "LINKED_ACCOUNT", "Values": ["1"]}},
         ]
     }
+
+
+@pytest.mark.asyncio
+async def test_bedrock_costs_without_listed_services_sum_every_bedrock_service_and_nothing_else():
+    api = _FakeCostExplorer(
+        {
+            "ResultsByTime": [
+                _day_by_service(
+                    "2026-09-20",
+                    **{
+                        "Amazon Bedrock": "1",
+                        "Amazon Bedrock Service": "2",
+                        "Claude Sonnet 4.5 (Amazon Bedrock Edition)": "4",
+                        "Amazon Bedrock AgentCore": "8",
+                        "Cohere Embed 4": "16",
+                        "Amazon Simple Storage Service": "32",
+                    },
+                )
+            ],
+            "NextPageToken": "next",
+        },
+        {"ResultsByTime": [_day_by_service("2026-09-21", **{"Cohere Rerank 3.5 (Amazon Bedrock Edition)": "64"})]},
+    )
+
+    billed = await _fetch(api, services=())
+
+    assert billed == {"2026-09-20": 7.0, "2026-09-21": 64.0}
+    assert api.calls[0][1] == {
+        "TimePeriod": {"Start": "2026-09-20", "End": "2026-09-22"},
+        "Granularity": "DAILY",
+        "Metrics": ["UnblendedCost"],
+        "GroupBy": [{"Type": "DIMENSION", "Key": "SERVICE"}],
+    }
+    assert api.calls[1][1]["NextPageToken"] == "next"
+
+
+@pytest.mark.asyncio
+async def test_bedrock_costs_without_listed_services_are_still_scoped_to_the_listed_accounts():
+    api = _FakeCostExplorer({"ResultsByTime": []})
+
+    await _fetch(api, services=(), linked_account_ids=("1",))
+
+    assert api.calls[0][1]["Filter"] == {"Dimensions": {"Key": "LINKED_ACCOUNT", "Values": ["1"]}}
+    assert api.calls[0][1]["GroupBy"] == [{"Type": "DIMENSION", "Key": "SERVICE"}]
 
 
 @pytest.mark.asyncio

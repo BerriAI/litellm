@@ -856,7 +856,9 @@ def test_an_advisor_block_with_a_list_id_is_dropped_only_under_drop_params(
     ],
 )
 @pytest.mark.parametrize("drop_params", [False, True])
-def test_none_disables_only_optional_default_thinking(model: str, expected: dict[str, str] | None, drop_params: bool) -> None:
+def test_none_disables_only_optional_default_thinking(
+    model: str, expected: dict[str, str] | None, drop_params: bool
+) -> None:
     params: Final[dict[str, object]] = {"reasoning_effort": "none", "output_config": {"effort": "high"}}
     AnthropicMessagesConfig()._translate_reasoning_effort_to_anthropic(model, params, 1024, "anthropic", drop_params)
     assert params == ({"thinking": expected} if expected is not None else {})
@@ -1025,3 +1027,74 @@ def test_an_anthropic_base_from_the_environment_keeps_the_anthropic_version_2026
     )
 
     assert request.keys().isdisjoint(_SAMPLING_PARAMS)
+
+
+ADVISOR_ROUTER_MODELS: Final = (
+    {"model_name": "code/claude-opus-4-8", "litellm_params": {"model": "anthropic/claude-opus-4-8"}},
+    {"model_name": "bare-opus", "litellm_params": {"model": "claude-opus-4-8"}},
+    {"model_name": "wild/*", "litellm_params": {"model": "anthropic/*"}},
+    {"model_name": "bedrock-opus", "litellm_params": {"model": "bedrock/us.anthropic.claude-opus-4-8"}},
+    {"model_name": "mixed-opus", "litellm_params": {"model": "bedrock/us.anthropic.claude-opus-4-8"}},
+    {"model_name": "mixed-opus", "litellm_params": {"model": "anthropic/claude-opus-4-8"}},
+    {"model_name": "bare-mixed-opus", "litellm_params": {"model": "gpt-4o"}},
+    {"model_name": "bare-mixed-opus", "litellm_params": {"model": "claude-opus-4-8"}},
+    {"model_name": "bare-gpt", "litellm_params": {"model": "gpt-4o"}},
+)
+
+
+@pytest.mark.parametrize(
+    ("advisor_model", "sent_model"),
+    [
+        ("code/claude-opus-4-8", "claude-opus-4-8"),
+        ("opus-alias", "claude-opus-4-8"),
+        ("bare-opus", "claude-opus-4-8"),
+        ("wild/claude-opus-4-8", "claude-opus-4-8"),
+        ("mixed-opus", "claude-opus-4-8"),
+        ("bare-mixed-opus", "claude-opus-4-8"),
+        ("bare-gpt", "bare-gpt"),
+        ("bedrock-opus", "bedrock-opus"),
+        ("claude-opus-4-8", "claude-opus-4-8"),
+        ("claude-not-in-the-router", "claude-not-in-the-router"),
+    ],
+)
+def test_an_advisor_tool_reaches_anthropic_with_the_model_its_proxy_model_group_serves(
+    monkeypatch: pytest.MonkeyPatch, advisor_model: str, sent_model: str
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm import Router
+
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(model_list=list(ADVISOR_ROUTER_MODELS), model_group_alias={"opus-alias": "code/claude-opus-4-8"}),
+    )
+    lookup_tool: Final = {"name": "lookup_record", "input_schema": {"type": "object", "properties": {}}}
+    advisor_tool: Final = {"type": "advisor_20260301", "name": "advisor", "model": advisor_model, "max_uses": 2}
+
+    request: Final = AnthropicMessagesConfig().transform_anthropic_messages_request(
+        model="claude-sonnet-5",
+        messages=[{"role": "user", "content": "is 91 prime"}],
+        anthropic_messages_optional_request_params={"max_tokens": 64, "tools": [lookup_tool, advisor_tool]},
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+
+    assert request["tools"] == [lookup_tool, {**advisor_tool, "model": sent_model}]
+    assert advisor_tool["model"] == advisor_model, "the caller's tool must not be rewritten in place"
+
+
+def test_an_advisor_tool_keeps_its_model_when_no_proxy_router_is_running(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+
+    monkeypatch.setattr(proxy_server, "llm_router", None)
+    advisor_tool: Final = {"type": "advisor_20260301", "name": "advisor", "model": "code/claude-opus-4-8"}
+
+    request: Final = AnthropicMessagesConfig().transform_anthropic_messages_request(
+        model="claude-sonnet-5",
+        messages=[{"role": "user", "content": "is 91 prime"}],
+        anthropic_messages_optional_request_params={"max_tokens": 64, "tools": [advisor_tool]},
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+
+    assert request["tools"] == [advisor_tool]
