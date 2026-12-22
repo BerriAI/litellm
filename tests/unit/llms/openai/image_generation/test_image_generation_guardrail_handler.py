@@ -43,6 +43,19 @@ class TestHandlerDiscovery:
 class TestInputProcessing:
     """Test input processing functionality"""
 
+    @pytest.mark.parametrize("parts", [("A red kite",), ("A red ", "kite")])
+    @pytest.mark.asyncio
+    async def test_image_prompt_keeps_text_parts_from_an_earlier_hook(self, parts: tuple[str, ...]) -> None:
+        content: Final = [{"type": "text", "text": part} for part in parts]
+        result: Final = await OpenAIImageGenerationHandler().process_input_messages(
+            {"prompt": "A kite", "messages": [{"role": "user", "content": content}]},
+            MockGuardrail(guardrail_name="test"),
+        )
+
+        expected: Final = "A red kite [GUARDRAILED]"
+        assert result["prompt"] == expected
+        assert result["messages"] == [{"role": "user", "content": expected}]
+
     @pytest.mark.asyncio
     async def test_process_simple_prompt(self):
         """Test processing a simple text prompt"""
