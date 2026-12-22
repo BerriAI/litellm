@@ -145,6 +145,12 @@ class AzureStorageLogQueueItem:
     cold_storage_path: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _SignIn:
+    task: asyncio.Task[None]
+    started_at: float
+
+
 def _queued_log(kwargs: Mapping[str, object], payload: StandardLoggingPayload) -> AzureStorageLogQueueItem:
     payload_id: Final = payload.get("id")
     event_key: Final = payload_id and logged_event_key(kwargs, payload_id)
@@ -220,7 +226,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
 
             asyncio.create_task(self.periodic_flush())
             self.flush_lock = asyncio.Lock()
-            self._token_refresh: asyncio.Task[None] | None = None
+            self._sign_in: _SignIn | None = None
             self.log_queue: list[AzureStorageLogQueueItem] = []
             super().__init__(**kwargs, flush_lock=self.flush_lock)
         except Exception as e:
@@ -324,7 +330,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         fails or the file cannot be read in time"""
         try:
             if not self.azure_storage_account_key:
-                await asyncio.wait_for(self.set_valid_azure_ad_token(), timeout=_COLD_STORAGE_SIGN_IN_WAIT_SECONDS)
+                await self._wait_for_sign_in(_COLD_STORAGE_SIGN_IN_WAIT_SECONDS)
             content: Final = await asyncio.wait_for(
                 self._download_file(cold_storage_file_path(object_key)), timeout=_COLD_STORAGE_READ_TIMEOUT_SECONDS
             )
@@ -487,15 +493,24 @@ class AzureBlobStorageLogger(CustomBatchLogger):
     async def set_valid_azure_ad_token(self) -> None:
         """Callers share the refresh in flight, and one that gives up leaves it running for the next caller instead
         of tying up another worker thread on an identity that has not answered"""
-        await asyncio.shield(self._token_refresh_in_flight())
+        await asyncio.shield(self._sign_in_in_flight().task)
 
-    def _token_refresh_in_flight(self) -> asyncio.Task[None]:
-        running: Final = self._token_refresh
-        if running is not None and not running.done():
+    async def _wait_for_sign_in(self, seconds_from_its_start: float) -> None:
+        """Reads that arrive after a sign-in has already run this long give up at once instead of each waiting again,
+        so a follow-up reading many earlier turns one by one is not held for every turn"""
+        sign_in: Final = self._sign_in_in_flight()
+        remaining: Final = sign_in.started_at + seconds_from_its_start - asyncio.get_running_loop().time()
+        await asyncio.wait_for(asyncio.shield(sign_in.task), timeout=max(remaining, 0.0))
+
+    def _sign_in_in_flight(self) -> _SignIn:
+        running: Final = self._sign_in
+        if running is not None and not running.task.done():
             return running
-        started: Final = asyncio.create_task(self._refresh_azure_ad_token())
-        started.add_done_callback(_read_refresh_failure)
-        self._token_refresh = started
+        started: Final = _SignIn(
+            task=asyncio.create_task(self._refresh_azure_ad_token()), started_at=asyncio.get_running_loop().time()
+        )
+        started.task.add_done_callback(_read_refresh_failure)
+        self._sign_in = started
         return started
 
     async def _refresh_azure_ad_token(self) -> None:

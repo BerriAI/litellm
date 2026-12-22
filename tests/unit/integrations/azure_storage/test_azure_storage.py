@@ -1139,6 +1139,14 @@ def _store_holding_the_log(monkeypatch) -> _DataLakeOverRest:
     return store
 
 
+async def _first_read_after_the_sign_in_ends(logger: AzureBlobStorageLogger) -> object:
+    for _ in range(500):
+        if (read := await logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY)) is not None:
+            return read
+        await asyncio.sleep(0.01)
+    return None
+
+
 @pytest.mark.parametrize("auth_env_vars", ["mock_env_vars", "workload_identity_env_vars"])
 @pytest.mark.asyncio
 async def test_cold_storage_reads_give_up_on_a_silent_identity_after_the_sign_in_wait_and_share_one_token_request(
@@ -1176,11 +1184,39 @@ async def test_cold_storage_reads_give_up_on_a_silent_identity_after_the_sign_in
     later_opens: Final = [await open_while_silent() for _ in range(4)]
     with counting:
         identity_answers.set()
-    reopened: Final = await asyncio.wait_for(
-        logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY), timeout=5
-    )
+    reopened: Final = await asyncio.wait_for(_first_read_after_the_sign_in_ends(logger), timeout=10)
 
     assert (first_open, later_opens, len(asked_while_silent), reopened) == (None, [None] * 4, 1, _STORED_LOG)
+
+
+@pytest.mark.parametrize("auth_env_vars", ["mock_env_vars", "workload_identity_env_vars"])
+@pytest.mark.asyncio
+async def test_reads_one_after_another_during_a_silent_sign_in_wait_once_in_total_not_once_each(
+    auth_env_vars, request, monkeypatch
+):
+    request.getfixturevalue(auth_env_vars)
+    _store_holding_the_log(monkeypatch)
+    sign_in_wait: Final = 1.0
+    monkeypatch.setattr(azure_storage_module, "_COLD_STORAGE_SIGN_IN_WAIT_SECONDS", sign_in_wait)
+    identity_answers: Final = threading.Event()
+
+    def silent_identity() -> str:
+        identity_answers.wait(timeout=30)
+        return "late-token"
+
+    monkeypatch.setattr(azure_storage_module, "get_azure_ad_token_from_entra_id", lambda **_: silent_identity)
+    logger: Final = AzureBlobStorageLogger(build_credential_chain_token_provider=lambda: silent_identity)
+
+    started: Final = time.monotonic()
+    earlier_turns: Final = [
+        await asyncio.wait_for(logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY), 10)
+        for _ in range(5)
+    ]
+    waited: Final = time.monotonic() - started
+    identity_answers.set()
+
+    assert earlier_turns == [None] * 5
+    assert waited < sign_in_wait * 2
 
 
 @pytest.mark.parametrize("auth_env_vars", ["mock_env_vars", "workload_identity_env_vars"])
