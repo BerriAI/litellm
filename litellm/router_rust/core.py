@@ -511,6 +511,7 @@ _DYNAMIC_SETTINGS: Final = frozenset(
         "fallbacks",
         "context_window_fallbacks",
         "content_policy_fallbacks",
+        "default_fallbacks",
         "num_retries",
         "max_fallbacks",
         "allowed_fails",
@@ -700,6 +701,12 @@ def _document(value: object) -> Mapping[str, object]:
     return as_str_mapping(_plain(value)) or {}
 
 
+def _default_fallbacks(value: object) -> object:
+    if isinstance(value, str):
+        raise TypeError(f"default_fallbacks must be a list of model names, got '{value}'. Use ['{value}']")
+    return value
+
+
 def _as_list(value: object) -> Sequence[object]:
     return value if isinstance(value, list) else ()  # pyright: ignore[reportUnknownVariableType]  # a list's items are read as objects
 
@@ -818,11 +825,7 @@ class Resolved:
         get: Final = config.get
         configured: Final[Sequence[object] | None] = list(_as_list(get("fallbacks"))) or dynamic.fallbacks or None
         refuse_malformed_fallbacks(configured)
-        default_fallbacks: Final = get("default_fallbacks") or dynamic.default_fallbacks
-        if isinstance(default_fallbacks, str):
-            raise TypeError(
-                f"default_fallbacks must be a list of model names, got '{default_fallbacks}'. Use ['{default_fallbacks}']"
-            )
+        default_fallbacks: Final = _default_fallbacks(get("default_fallbacks") or dynamic.default_fallbacks)
         fallbacks: Final[list[object] | None] = (  # mutable-ok: the setting as Python spells it
             configured if default_fallbacks is None else [*(configured or ()), {"*": default_fallbacks}]  # pyright: ignore[reportAssignmentType]  # the process list as given
         )
@@ -933,7 +936,16 @@ class Resolved:
         unknown: Final = sorted(
             set(values)
             - {*SETTING_FIELDS, *PLAIN_SETTING_ATTRIBUTES, *ASSIGNABLE_ALIASES}
-            - (updated & {"routing_strategy_args", "routing_groups", "enable_tag_filtering", "tag_routing_prefix"})
+            - (
+                updated
+                & {
+                    "routing_strategy_args",
+                    "routing_groups",
+                    "enable_tag_filtering",
+                    "tag_routing_prefix",
+                    "default_fallbacks",
+                }
+            )
         )
         if unknown:
             raise ValueError(f"not assignable router settings: {unknown}")
@@ -954,9 +966,9 @@ class Resolved:
                 updates[name] = _optional_bool(value)
             elif name == "enable_pre_call_checks":
                 updates[name] = bool(value)
-            elif name == "fallbacks" and name in updated:
-                updates[name] = self._with_default_fallbacks(_as_list(value))
-            elif name in ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks"):
+            elif name in ("fallbacks", "default_fallbacks"):
+                updates.update(self._fallbacks_with_defaults(values))
+            elif name in ("context_window_fallbacks", "content_policy_fallbacks"):
                 updates[name] = list(_as_list(value)) or None
             elif name == "default_deployment":
                 updates[name] = detached(value)
@@ -977,18 +989,26 @@ class Resolved:
             **updates,
             assigned=self.assigned | frozenset(values),
             given=MappingProxyType(
-                {**self.given, **kept, **({"fallbacks": updates["fallbacks"]} if "fallbacks" in updated else {})}
+                {**self.given, **kept, **({"fallbacks": updates["fallbacks"]} if "fallbacks" in updates else {})}
             ),
         )  # pyright: ignore[reportArgumentType]  # each value converted to its field's type above
 
-    def _with_default_fallbacks(
-        self, fallbacks: Sequence[object]
-    ) -> list[object] | None:  # mutable-ok: the setting as Python spells it
-        """The fallbacks ``update_settings`` stores: the constructor's ``default_fallbacks`` stay
-        the ``"*"`` entry unless the new list brings its own."""
-        if self.default_fallbacks is None or any(isinstance(entry, Mapping) and "*" in entry for entry in fallbacks):
-            return list(fallbacks) or None
-        return [*fallbacks, {"*": self.default_fallbacks}]
+    def _fallbacks_with_defaults(self, values: Mapping[str, object]) -> Mapping[str, object]:
+        """``fallbacks`` and ``default_fallbacks`` after a change to either: the defaults stay the
+        ``"*"`` entry the constructor adds, unless the fallbacks bring their own."""
+        defaults: Final = (
+            _default_fallbacks(values["default_fallbacks"] or None)
+            if "default_fallbacks" in values
+            else self.default_fallbacks
+        )
+        current: Final = self.fallbacks or []
+        added: Final = self.default_fallbacks is not None and current[-1:] == [{"*": self.default_fallbacks}]
+        configured: Final = _as_list(values["fallbacks"]) if "fallbacks" in values else current[: -1 if added else None]
+        own_wildcard: Final = any(isinstance(entry, Mapping) and "*" in entry for entry in configured)
+        return {
+            "default_fallbacks": defaults,
+            "fallbacks": [*configured, *([] if defaults is None or own_wildcard else [{"*": defaults}])] or None,
+        }
 
     def _number_setting(self, name: str, value: object) -> object:
         """A numeric setting as the crate reads it; the value as given is kept in ``given``."""
@@ -2362,7 +2382,7 @@ class RustCore(
             )
             static_changed: Final = bool(_STATIC_SETTINGS & set(values))
             self._resolved = resolved
-            if set(values) & set(SETTING_FIELDS):
+            if set(values) & {*SETTING_FIELDS, "default_fallbacks"}:
                 self._settings = None  # the snapshot holds settings fields, not the plain attributes
             if "model_group_alias" in values:
                 self._hosted._core_model_group_alias = dict(resolved.model_group_alias)  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # see __init__
