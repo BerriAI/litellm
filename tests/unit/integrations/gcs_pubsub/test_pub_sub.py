@@ -260,3 +260,49 @@ async def test_v1_publishes_unknown_spend_as_null(
     request: Final = TypeAdapter(dict[str, list[dict[str, str]]]).validate_json(route.calls.last.request.content)
     payload: Final = TypeAdapter(dict[str, object]).validate_json(base64.b64decode(request["messages"][0]["data"]))
     assert payload["spend"] is None
+
+
+@pytest.mark.asyncio
+async def test_messages_logged_while_a_full_batch_is_publishing_are_published_exactly_once(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, tmp_path: Path
+) -> None:
+    from litellm.integrations.gcs_pubsub.pub_sub import GcsPubSubLogger
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    publish_started: Final = asyncio.Event()
+    finish_publish: Final = asyncio.Event()
+
+    async def publish(request: httpx.Request) -> httpx.Response:
+        publish_started.set()
+        await finish_publish.wait()
+        return httpx.Response(200, json={"messageIds": ["test-message"]})
+
+    route: Final = respx_mock.post(
+        "https://pubsub.googleapis.com/v1/projects/test-project/topics/test-topic:publish"
+    ).mock(side_effect=publish)
+    logger: Final = GcsPubSubLogger(
+        project_id="test-project",
+        topic_id="test-topic",
+        credentials_path=_authorized_user_credentials(monkeypatch, tmp_path, "test-project"),
+    )
+    logger.batch_size = 2
+    now: Final = datetime.datetime(2026, 1, 2, tzinfo=datetime.timezone.utc)
+
+    async def log(request_id: str) -> None:
+        await logger.async_log_success_event({"standard_logging_object": {"id": request_id}}, {}, now, now)
+
+    await log("a")
+    fills_the_batch: Final = asyncio.create_task(log("b"))
+    await publish_started.wait()
+    logged_during_publish: Final = tuple(asyncio.create_task(log(request_id)) for request_id in ("c", "d", "e"))
+    await asyncio.sleep(0)
+    finish_publish.set()
+    await asyncio.gather(fills_the_batch, *logged_during_publish)
+    await logger.flush_queue()
+
+    published: Final = tuple(
+        json.loads(base64.b64decode(message["data"]))["id"]
+        for call in route.calls
+        for message in json.loads(call.request.content)["messages"]
+    )
+    assert sorted(published) == ["a", "b", "c", "d", "e"]

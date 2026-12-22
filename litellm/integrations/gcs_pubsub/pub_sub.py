@@ -34,6 +34,8 @@ _DECODED_JSON: Final = TypeAdapter(object)
 
 
 class GcsPubSubLogger(CustomBatchLogger):
+    preserve_events_added_during_flush = True
+
     def __init__(
         self,
         project_id: str | None = None,
@@ -134,7 +136,7 @@ class GcsPubSubLogger(CustomBatchLogger):
                 self.log_queue.append(standard_logging_payload)
 
             if len(self.log_queue) >= self.batch_size:
-                await self.async_send_batch()
+                await self.flush_queue()
 
         except Exception as e:
             verbose_logger.exception("PubSub Layer Error - %s\n%s", e, traceback.format_exc())
@@ -149,13 +151,10 @@ class GcsPubSubLogger(CustomBatchLogger):
 
             verbose_logger.debug("PubSub - about to flush %s events", len(self.log_queue))
 
-            for message in self.log_queue:
-                await self.publish_message(message)
+            await asyncio.gather(*(self.publish_message(message) for message in tuple(self.log_queue)))
 
         except Exception as e:
             verbose_logger.exception("PubSub Error sending batch - %s\n%s", e, traceback.format_exc())
-        finally:
-            self.log_queue.clear()
 
     async def publish_message(self, message: SpendLogsPayload | StandardLoggingPayload) -> object:
         """

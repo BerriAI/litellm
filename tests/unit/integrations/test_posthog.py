@@ -1,10 +1,12 @@
 import asyncio
 import importlib
+import json
 import os
 import os as os_posthog
 from collections.abc import AsyncIterator
 from typing import Final, cast
 
+import httpx
 import pytest
 import pytest_asyncio
 
@@ -12,6 +14,7 @@ import litellm
 from litellm.constants import LOGGING_WORKER_MAX_TIME_PER_COROUTINE
 from litellm.integrations.posthog import PostHogLogger
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.utils import StandardLoggingPayload
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
@@ -679,3 +682,27 @@ def setup_and_teardown():
         if hasattr(litellm, "in_memory_llm_clients_cache"):
             litellm.in_memory_llm_clients_cache.flush_cache()
     yield
+
+
+@pytest.mark.asyncio
+async def test_event_logged_while_a_flush_is_in_flight_is_sent_by_the_next_flush():
+    sent: Final[list[str]] = []
+    posthog_logger: Final = PostHogLogger()
+    log_kwargs: Final = tuple(
+        {"standard_logging_object": {**create_standard_logging_payload(), "model": model}, "litellm_params": {}}
+        for model in ("first", "second")
+    )
+
+    async def intake(request: httpx.Request) -> httpx.Response:
+        sent.extend(event["properties"]["$ai_model"] for event in json.loads(request.content)["batch"])
+        if len(sent) == 1:
+            await posthog_logger.async_log_success_event(log_kwargs[1], None, None, None)
+        return httpx.Response(200, request=request)
+
+    posthog_logger.async_client = AsyncHTTPHandler(transport=httpx.MockTransport(intake))
+    await posthog_logger.async_log_success_event(log_kwargs[0], None, None, None)
+
+    await posthog_logger.flush_queue()
+    await posthog_logger.flush_queue()
+
+    assert sent == ["first", "second"]

@@ -467,6 +467,8 @@ def _to_dd_tool_definitions(model_parameters: object) -> tuple[ToolDefinition, .
 
 
 class DataDogLLMObsLogger(CustomBatchLogger):
+    preserve_events_added_during_flush = True
+
     def __init__(self, **kwargs):
         try:
             verbose_logger.debug("DataDogLLMObs: Initializing logger")
@@ -566,8 +568,8 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             verbose_logger.debug("DataDogLLMObs: Payload: %s", payload)
             self.log_queue.append(payload)
 
-            if len(self.log_queue) >= self.batch_size:
-                await self.async_send_batch()
+            if len(self.log_queue) % self.batch_size == 0:
+                await self.flush_queue()
         except Exception as e:
             verbose_logger.exception("DataDogLLMObs: Error logging success event - %s", e)
 
@@ -580,8 +582,8 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             verbose_logger.debug("DataDogLLMObs: Payload: %s", payload)
             self.log_queue.append(payload)
 
-            if len(self.log_queue) >= self.batch_size:
-                await self.async_send_batch()
+            if len(self.log_queue) % self.batch_size == 0:
+                await self.flush_queue()
         except Exception as e:
             verbose_logger.exception("DataDogLLMObs: Error logging failure event - %s", e)
 
@@ -590,7 +592,8 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             if not self.log_queue:
                 return
 
-            verbose_logger.debug("DataDogLLMObs: Flushing %s events", len(self.log_queue))
+            batch: Final = tuple(self.log_queue)
+            verbose_logger.debug("DataDogLLMObs: Flushing %s events", len(batch))
 
             if self.is_mock_mode:
                 verbose_logger.debug("[DATADOG MOCK] Mock mode enabled - API calls will be intercepted")
@@ -603,7 +606,7 @@ class DataDogLLMObsLogger(CustomBatchLogger):
                         ml_app=get_datadog_service(),
                         # Datadog copies batch tags onto every span, and each span already carries DD_TAGS
                         tags=get_datadog_tags(include_dd_tags=False),
-                        spans=self.log_queue,
+                        spans=list(batch),
                     ),
                 ),
             }
@@ -634,12 +637,15 @@ class DataDogLLMObsLogger(CustomBatchLogger):
                 )
 
             if self.is_mock_mode:
-                verbose_logger.debug("[DATADOG MOCK] Batch of %s events successfully mocked", len(self.log_queue))
+                verbose_logger.debug("[DATADOG MOCK] Batch of %s events successfully mocked", len(batch))
             else:
                 verbose_logger.debug("DataDogLLMObs: Successfully sent batch - status_code: %s", response.status_code)
-            self.log_queue.clear()
         except httpx.HTTPStatusError as e:
             verbose_logger.exception("DataDogLLMObs: Error sending batch - %s", e.response.text)
+            if e.response.status_code == 429 or e.response.status_code >= 500:
+                raise
+        except (httpx.TransportError, litellm.Timeout):
+            raise
         except Exception as e:
             verbose_logger.exception("DataDogLLMObs: Error sending batch - %s", e)
 

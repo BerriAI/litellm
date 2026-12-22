@@ -9,6 +9,7 @@ Fixtures mirror what a live proxy run recorded on the callback, including the pr
 spelling of prompt-cache counts (`prompt_tokens_details.cached_tokens`).
 """
 
+import asyncio
 import json
 import os
 from datetime import datetime, timedelta
@@ -21,6 +22,7 @@ import pytest
 import litellm
 from litellm.integrations.datadog.datadog_llm_obs import DataDogLLMObsLogger
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import StandardLoggingGuardrailInformation
 
@@ -122,6 +124,82 @@ async def test_batch_tags_leave_dd_tags_to_each_span(logger: DataDogLLMObsLogger
     assert [tag for tag in [*attributes["tags"], *attributes["spans"][0]["tags"]] if tag.startswith("team:")] == [
         "team:payments"
     ]
+
+
+@pytest.mark.asyncio
+async def test_spans_logged_while_a_full_batch_is_uploading_are_sent_exactly_once(
+    logger: DataDogLLMObsLogger,
+) -> None:
+    sent: Final[list[str]] = []
+    upload_started: Final = asyncio.Event()
+    finish_upload: Final = asyncio.Event()
+
+    async def intake(request: httpx.Request) -> httpx.Response:
+        spans: Final = json.loads(request.content)["data"]["attributes"]["spans"]
+        sent.extend(span["meta"]["input"]["messages"][0]["content"] for span in spans)
+        upload_started.set()
+        await finish_upload.wait()
+        return httpx.Response(202, request=request)
+
+    async def log(prompt: str) -> None:
+        start: Final = datetime(2026, 9, 1, 12, 0, 0)
+        request: Final = build_payload(messages=[{"role": "user", "content": prompt}])
+        await logger.async_log_success_event(request, None, start, start + timedelta(seconds=2))
+
+    logger.async_client = AsyncHTTPHandler(transport=httpx.MockTransport(intake))
+    logger.batch_size = 2
+    await log("a")
+    fills_the_batch: Final = asyncio.create_task(log("b"))
+    await upload_started.wait()
+    logged_during_upload: Final = tuple(asyncio.create_task(log(prompt)) for prompt in ("c", "d", "e"))
+    await asyncio.sleep(0)
+    finish_upload.set()
+    await asyncio.gather(fills_the_batch, *logged_during_upload)
+    await logger.flush_queue()
+
+    assert sorted(sent) == ["a", "b", "c", "d", "e"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "expected"), [(503, ["a", "a"]), (400, ["a"])], ids=["outage", "rejected"])
+async def test_spans_wait_for_the_next_flush_only_when_the_intake_is_unavailable(
+    logger: DataDogLLMObsLogger, status: int, expected: list[str]
+) -> None:
+    received: Final[list[str]] = []
+
+    async def intake(request: httpx.Request) -> httpx.Response:
+        spans: Final = json.loads(request.content)["data"]["attributes"]["spans"]
+        received.extend(span["meta"]["input"]["messages"][0]["content"] for span in spans)
+        return httpx.Response(202 if len(received) > 1 else status, request=request)
+
+    logger.async_client = AsyncHTTPHandler(transport=httpx.MockTransport(intake))
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+    payload: Final = build_payload(messages=[{"role": "user", "content": "a"}])
+    await logger.async_log_success_event(payload, None, start, start + timedelta(seconds=2))
+
+    for _ in range(3):
+        await logger.flush_queue()
+
+    assert received == expected
+    assert logger.log_queue == []
+
+
+@pytest.mark.asyncio
+async def test_an_outage_retries_once_per_full_batch_not_once_per_request(logger: DataDogLLMObsLogger) -> None:
+    uploads: Final[list[int]] = []
+
+    async def intake(request: httpx.Request) -> httpx.Response:
+        uploads.append(len(json.loads(request.content)["data"]["attributes"]["spans"]))
+        return httpx.Response(503, request=request)
+
+    logger.async_client = AsyncHTTPHandler(transport=httpx.MockTransport(intake))
+    logger.batch_size = 2
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+    for _ in range(5):
+        await logger.async_log_success_event(build_payload(), None, start, start + timedelta(seconds=2))
+
+    assert uploads == [2, 4]
+    assert len(logger.log_queue) == 5
 
 
 @pytest.mark.parametrize("choices", [["hello"], [None], [], "hello"], ids=["text", "null", "empty", "not-a-list"])

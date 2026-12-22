@@ -876,6 +876,67 @@ class _DataLakeOverRest:
         )
 
 
+class _DataLakeRefusingOneFile(_DataLakeOverRest):
+    async def put(self, url: str, headers: dict[str, str]) -> httpx.Response:
+        status: Final = 503 if _file_a_url_names(url) == "refused.json" else 201
+        return httpx.Response(status, request=httpx.Request("PUT", url))
+
+
+@pytest.mark.asyncio
+async def test_one_refused_upload_does_not_lose_the_rest_of_the_batch(mock_env_vars, monkeypatch):
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    lake: Final = _DataLakeRefusingOneFile()
+    monkeypatch.setattr(azure_storage_module, "get_async_httpx_client", lambda **_: lake)
+    logger: Final = AzureBlobStorageLogger()
+    logger.azure_auth_token = "mock-azure-ad-token"
+    logger.token_expiry = datetime.now() + timedelta(hours=1)
+    for payload_id in ("first", "refused", "third", "fourth"):
+        await logger.async_log_success_event(
+            {"standard_logging_object": StandardLoggingPayload(id=payload_id)}, None, None, None
+        )
+
+    await logger.flush_queue()
+
+    assert set(lake.files) == {"first.json", "third.json", "fourth.json"}
+
+
+@pytest.mark.asyncio
+async def test_a_log_added_during_the_sign_in_of_a_flush_is_uploaded_only_by_the_next_flush(monkeypatch):
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_NAME", "test-account")
+    monkeypatch.setenv("AZURE_STORAGE_FILE_SYSTEM", "test-container")
+    for name in ("TENANT_ID", "CLIENT_ID", "CLIENT_SECRET", "ACCOUNT_KEY"):
+        monkeypatch.delenv(f"AZURE_STORAGE_{name}", raising=False)
+    lake: Final = _DataLakeOverRest()
+    monkeypatch.setattr(azure_storage_module, "get_async_httpx_client", lambda **_: lake)
+    signing_in: Final = threading.Event()
+    signed_in: Final = threading.Event()
+
+    def identity_that_waits() -> str:
+        signing_in.set()
+        signed_in.wait(timeout=5)
+        return "mock-azure-ad-token"
+
+    logger: Final = AzureBlobStorageLogger(build_credential_chain_token_provider=lambda: identity_that_waits)
+
+    async def log(payload_id: str) -> None:
+        await logger.async_log_success_event(
+            {"standard_logging_object": StandardLoggingPayload(id=payload_id)}, None, None, None
+        )
+
+    await log("first")
+    flush: Final = asyncio.create_task(logger.flush_queue())
+    await asyncio.to_thread(signing_in.wait, 5)
+    await log("late")
+    signed_in.set()
+    await flush
+    uploaded_by_the_first_flush: Final = tuple(lake.files)
+    await logger.flush_queue()
+
+    assert uploaded_by_the_first_flush == ("first.json",)
+    assert set(lake.files) == {"first.json", "late.json"}
+
+
 class _DataLakeOverSdk:
     """The SDK surface the account key paths use: one file system that keeps what is appended"""
 
