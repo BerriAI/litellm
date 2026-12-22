@@ -779,15 +779,15 @@ async def test_retrieve_after_an_edit_falls_back_to_the_new_address_once_the_old
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "survivor_base, survivor_compressed, expected_key",
+    "survivor_base, survivor_compressed",
     [
-        ("https://headroom-b.example.com", True, "key-a"),
-        ("https://headroom-a.example.com", True, "key-b"),
-        ("https://headroom-a.example.com", False, "key-b"),
+        ("https://headroom-b.example.com", True),
+        ("https://headroom-a.example.com", True),
+        ("https://headroom-a.example.com", False),
     ],
 )
 async def test_retrieve_issued_by_a_deleted_guardrail_is_answered_by_the_headroom_guardrail_left_on_the_request(
-    survivor_base: str, survivor_compressed: bool, expected_key: str
+    survivor_base: str, survivor_compressed: bool
 ):
     hash_a: Final = "aaaaaaaaaaaaaaaaaaaaaaaa"
     base_a: Final = "https://headroom-a.example.com"
@@ -836,7 +836,53 @@ async def test_retrieve_issued_by_a_deleted_guardrail_is_answered_by_the_headroo
     assert survivor_claims
     assert _tool_results(plan) == [rows]
     assert [(c.kwargs["url"], c.kwargs["headers"]["Authorization"]) for c in survivor_handler.get.await_args_list] == [
-        (f"{base_a}/v1/retrieve/{hash_a}", f"Bearer {expected_key}")
+        (f"{base_a}/v1/retrieve/{hash_a}", "Bearer key-a")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_retrieve_for_a_deleted_guardrail_never_falls_back_to_another_guardrails_service():
+    hash_a: Final = "aaaaaaaaaaaaaaaaaaaaaaaa"
+    base_a: Final = "https://headroom-a.example.com"
+
+    async def retrieve(url: str, **_: object) -> MagicMock:
+        if url.startswith(base_a):
+            return _make_retrieve_response("", status=404)
+        return _make_retrieve_response("rows only the other team's service stored")
+
+    deleted: Final = _make_guardrail(
+        guardrail_id="headroom-a-row",
+        api_base=base_a,
+        api_key="key-a",
+        async_handler=MagicMock(
+            post=AsyncMock(return_value=_make_compress_response(COMPRESSED_MESSAGES_WITH_HASH, ccr_hashes=[hash_a]))
+        ),
+    )
+    survivor_handler: Final = MagicMock(get=AsyncMock(side_effect=retrieve))
+    survivor: Final = _make_guardrail(
+        guardrail_id="headroom-x-row",
+        api_base="https://headroom-x.example.com",
+        api_key="key-x",
+        async_handler=survivor_handler,
+    )
+    request_data: Final[dict[str, object]] = {"model": "gpt-4o"}
+    tools: Final = (
+        await deleted.apply_guardrail(
+            inputs=GenericGuardrailAPIInputs(texts=["A" * 5000], structured_messages=ORIGINAL_MESSAGES, tools=[]),
+            request_data=request_data,
+            input_type="request",
+        )
+    ).get("tools")
+    response: Final = _make_openai_response_with_tool_call(
+        tool_name=HEADROOM_RETRIEVE_TOOL_NAME, arguments={"hash": hash_a}
+    )
+    kwargs: Final = dict(request_data)
+
+    assert await _claims(survivor, response, tools, kwargs)
+    plan: Final = await _retrieve_plan(survivor, (hash_a,), response, kwargs)
+    assert _tool_results(plan) == [f"[Headroom: hash={hash_a} not found or expired]"]
+    assert [(c.kwargs["url"], c.kwargs["headers"]["Authorization"]) for c in survivor_handler.get.await_args_list] == [
+        (f"{base_a}/v1/retrieve/{hash_a}", "Bearer key-a")
     ]
 
 

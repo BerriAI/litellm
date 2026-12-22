@@ -966,7 +966,7 @@ class HeadroomGuardrail(CustomGuardrail):
         add_guardrail_to_applied_guardrails_header(request_data=request_data, guardrail_name=self.guardrail_name)
 
     def _retrieve_key(self, context: HeadroomRequestContext) -> str | None:
-        if context.api_base == self.headroom_api_base:
+        if context.owner == self.request_context_owner and context.api_base == self.headroom_api_base:
             return self.headroom_api_key
         return context.api_key.get_secret_value() if context.api_key is not None else None
 
@@ -974,7 +974,11 @@ class HeadroomGuardrail(CustomGuardrail):
         at_compress_address: Final = await self._fetch_retrieve(
             context.api_base, self._retrieve_key(context), context.affinity, hash_value, query
         )
-        if isinstance(at_compress_address, _RetrieveFailed) and context.api_base != self.headroom_api_base:
+        if (
+            isinstance(at_compress_address, _RetrieveFailed)
+            and context.owner == self.request_context_owner
+            and context.api_base != self.headroom_api_base
+        ):
             at_current_address: Final = await self._fetch_retrieve(
                 self.headroom_api_base, self.headroom_api_key, context.affinity, hash_value, query
             )
