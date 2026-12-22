@@ -1416,6 +1416,26 @@ def test_sync_sdk_span_is_still_sent_when_the_script_is_already_exiting(
     assert intake.call_count == 1
 
 
+def test_sync_sdk_span_is_still_sent_when_the_logging_backlog_is_full(
+    logger_built_without_event_loop: DataDogLLMObsLogger, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.integrations.datadog import datadog_llm_obs
+    from litellm.litellm_core_utils.thread_pool_executor import BoundedLoggingThreadPoolExecutor
+
+    intake: Final = respx_mock.post(INTAKE_URL).respond(202)
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+    release: Final = threading.Event()
+    with BoundedLoggingThreadPoolExecutor(max_workers=1, max_pending_tasks=1) as threads:
+        monkeypatch.setattr(datadog_llm_obs, "executor", threads)
+        _ = threads.submit(release.wait, 5)
+
+        logger_built_without_event_loop.log_success_event(build_payload(), None, start, start + timedelta(seconds=2))
+        sent_while_backlog_was_full: Final = intake.call_count
+        release.set()
+
+    assert sent_while_backlog_was_full == 1
+
+
 @pytest.mark.respx(assert_all_called=False)
 def test_mock_mode_keeps_sync_sdk_spans_off_the_network(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, sync_sends: ThreadPoolExecutor

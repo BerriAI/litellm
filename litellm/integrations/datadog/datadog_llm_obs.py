@@ -607,11 +607,15 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         span: Final = self.create_llm_obs_payload(  # pyright: ignore[reportUnknownMemberType]  # bare dict param
             self.redact_standard_logging_payload_from_model_call_details(kwargs), start_time, end_time
         )
-        try:
-            _ = executor.submit(self._send_sync_span, span)
-        except RuntimeError:
-            # A script that exits right after its call is already shutting the executor down
+        if not self._hand_off_sync_span(span):
             self._send_sync_span(span)
+
+    def _hand_off_sync_span(self, span: LLMObsPayload) -> bool:
+        # The executor refuses work when its backlog is full or a script is exiting right after its call
+        try:
+            return not executor.submit(self._send_sync_span, span).cancelled()
+        except RuntimeError:
+            return False
 
     def _send_sync_span(self, span: LLMObsPayload) -> None:
         try:
