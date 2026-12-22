@@ -206,7 +206,7 @@ fn cost_breakdown(priced: &PricedCost) -> Value {
 
 /// The `ModelResponse` Python logs for the answer that served the call:
 /// `_handle_anthropic_messages_response_logging` over a complete answer or a stream.
-/// `model` is `model_call_details["model"]`, which names a stream's response.
+/// `model` names a stream's response.
 fn logged_response(
     served: &ServedMessage,
     entries: &CallState,
@@ -305,6 +305,12 @@ pub fn standard_logging_payload(
     // else the model the request named.
     let requested = entries.model().unwrap_or_default();
     let kwargs_model = served_model.map_or(requested, |served| served.model);
+    // The handler's own `model_call_details["model"]`, which names a stream's response.
+    let called_model = entries
+        .attempt
+        .as_ref()
+        .and_then(|attempt| attempt.alias_target.as_deref())
+        .unwrap_or(kwargs_model);
     let model = reconstruct_model_name(
         kwargs_model,
         provider.as_deref(),
@@ -321,7 +327,7 @@ pub fn standard_logging_payload(
             logged_response(
                 message,
                 entries,
-                kwargs_model,
+                called_model,
                 created,
                 context.count_tokens,
             )
