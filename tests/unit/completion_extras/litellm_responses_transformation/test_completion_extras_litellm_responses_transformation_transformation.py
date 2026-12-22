@@ -1161,7 +1161,7 @@ async def test_bridged_chat_stream_keeps_the_upstream_headers_when_its_output_ca
         ({"extra_body": {"store": False}}, {"store": False}, False),
         ({"store": False, "extra_body": {"store": True}}, {"store": True}, False),
         ({"store": True, "extra_body": {"store": False}}, {"store": False}, False),
-        ({"store": False, "conversation": "conv_prior"}, {"store": False}, False),
+        ({"store": False, "conversation": "conv_prior"}, {"store": False, "conversation": "conv_prior"}, False),
         ({"store": False, "truncation": "auto"}, {"store": False, "truncation": "auto"}, True),
         ({"previous_response_id": None}, {}, False),
         ({"previous_response_id": "resp_prior", "additional_drop_params": ["previous_response_id"]}, {}, False),

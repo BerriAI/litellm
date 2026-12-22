@@ -592,17 +592,27 @@ async def aresponses_api_with_mcp(
                 )
 
                 if tool_results:
-                    chains_on_first_round: Final = not LiteLLM_Proxy_MCP_Handler.is_persistence_disabled(
-                        call_params
-                    ) and provider_stores_the_conversation(
+                    provider_stores_the_turn: Final = provider_stores_the_conversation(
                         model, custom_llm_provider, {**kwargs, "previous_response_id": previous_response_id}
                     )
+                    conversation_holds_the_turn: Final = LiteLLM_Proxy_MCP_Handler.conversation_holds_the_turn(
+                        call_params, provider_stores_the_turn
+                    )
+                    chains_on_first_round: Final = (
+                        provider_stores_the_turn
+                        and not conversation_holds_the_turn
+                        and not LiteLLM_Proxy_MCP_Handler.is_persistence_disabled(call_params)
+                    )
 
-                    follow_up_input: Final = LiteLLM_Proxy_MCP_Handler.create_follow_up_input(
-                        response=response,
-                        tool_results=tool_results,
-                        original_input=input,
-                        preserve_reasoning=not chains_on_first_round,
+                    follow_up_input: Final = (
+                        list(LiteLLM_Proxy_MCP_Handler.tool_outputs_as_input(tool_results))
+                        if conversation_holds_the_turn
+                        else LiteLLM_Proxy_MCP_Handler.create_follow_up_input(
+                            response=response,
+                            tool_results=tool_results,
+                            original_input=input,
+                            preserve_reasoning=not chains_on_first_round,
+                        )
                     )
 
                     # Prepare parameters for follow-up call (restores original stream setting)

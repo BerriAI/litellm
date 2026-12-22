@@ -1797,6 +1797,44 @@ async def test_the_follow_up_after_a_gateway_call_keeps_the_converted_allowlist_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
+async def test_the_follow_up_in_a_provider_conversation_sends_only_the_tool_output(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    route: Final = _serve_responses(
+        respx_mock,
+        monkeypatch,
+        tuple(
+            _streamed(body) if stream else httpx.Response(200, content=json.dumps(body, default=dict))
+            for body in (_ROUND_ONE_BODY, _ROUND_TWO_BODY)
+        ),
+    )
+    _served_by_a_recording_mcp_server(
+        monkeypatch, AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="PING")]))
+    )
+
+    with _echo_tool_listed():
+        response: Final = await litellm.aresponses(
+            model="openai/gpt-5.6",
+            input="Call echo with PING",
+            tools=[dict(_DEMO_LABELED_ECHO_TOOL)],
+            conversation="conv_support",
+            api_key="fake-key",
+            api_base="https://mcp-rounds.example.com/v1",
+            stream=stream,
+        )
+        if stream:
+            await _drain(response)
+
+    follow_up: Final = json.loads(route.calls[1].request.content)
+    assert {key: follow_up.get(key) for key in ("conversation", "previous_response_id", "input")} == {
+        "conversation": "conv_support",
+        "previous_response_id": None,
+        "input": [{"type": "function_call_output", "call_id": "call_echo", "output": "PING"}],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
 async def test_a_gateway_mcp_entry_that_allows_no_converted_tool_sends_none_and_runs_nothing(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool
 ) -> None:

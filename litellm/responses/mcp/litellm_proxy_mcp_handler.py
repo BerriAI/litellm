@@ -1428,6 +1428,26 @@ class LiteLLM_Proxy_MCP_Handler:
     _is_persistence_disabled = is_persistence_disabled
 
     @staticmethod
+    def conversation_holds_the_turn(call_params: Mapping[str, object], provider_stores_the_turn: bool) -> bool:
+        """A provider conversation already holds the input and the tool calls, so only tool outputs go back."""
+        return (
+            provider_stores_the_turn
+            and call_params.get("conversation") is not None
+            and not LiteLLM_Proxy_MCP_Handler.is_persistence_disabled(call_params)
+        )
+
+    @staticmethod
+    def tool_outputs_as_input(tool_results: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, object], ...]:
+        return tuple(
+            {
+                "type": "function_call_output",
+                "call_id": tool_result["tool_call_id"],
+                "output": tool_result["result"],
+            }
+            for tool_result in tool_results
+        )
+
+    @staticmethod
     def create_follow_up_input(
         response: ResponsesAPIResponse,
         tool_results: Sequence[Mapping[str, object]],
@@ -1494,15 +1514,7 @@ class LiteLLM_Proxy_MCP_Handler:
 
         follow_up_input.extend(turn_items)
 
-        # Add tool results (function call outputs)
-        for tool_result in tool_results:
-            follow_up_input.append(
-                {
-                    "type": "function_call_output",
-                    "call_id": tool_result["tool_call_id"],
-                    "output": tool_result["result"],
-                }
-            )
+        follow_up_input.extend(LiteLLM_Proxy_MCP_Handler.tool_outputs_as_input(tool_results))
 
         return follow_up_input
 
