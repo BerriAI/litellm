@@ -1,6 +1,7 @@
 import importlib.util
 import logging
 import os
+import subprocess
 import sys
 import threading
 from collections.abc import Callable, Iterator
@@ -211,6 +212,14 @@ def _imports_write_bytecode(folder: Path) -> bool:
     return Path(importlib.util.cache_from_source(str(module))).exists()
 
 
+def _child_imports_write_bytecode(folder: Path) -> bool:
+    module: Final = folder / "lite_child_bytecode_probe.py"
+    module.write_text("VALUE = 1\n", encoding="utf-8")
+    importer: Final = "import sys; sys.path.insert(0, sys.argv[1]); import lite_child_bytecode_probe"
+    subprocess.run((sys.executable, "-P", "-c", importer, folder), check=True)
+    return Path(importlib.util.cache_from_source(str(module))).exists()
+
+
 @pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs a test folder that root does not own")
 @pytest.mark.parametrize(
     ("uid", "install", "writes_bytecode"),
@@ -232,6 +241,7 @@ def test_root_running_another_users_lite_writes_no_bytecode_their_later_upgrades
     monkeypatch.setattr(sys, "prefix", str(install(tmp_path)))
     monkeypatch.setattr(os, "geteuid", lambda: uid)
     monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "")
     monkeypatch.setattr(sys, "argv", ["lite", "--help"])
 
     with pytest.raises(SystemExit) as exited:
@@ -239,3 +249,4 @@ def test_root_running_another_users_lite_writes_no_bytecode_their_later_upgrades
 
     assert exited.value.code == 0
     assert _imports_write_bytecode(tmp_path) is writes_bytecode
+    assert _child_imports_write_bytecode(tmp_path) is writes_bytecode

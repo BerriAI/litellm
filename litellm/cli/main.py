@@ -297,14 +297,16 @@ def _owned_by_another_user(path: Path) -> bool:
 
 
 def root_runs_another_users_install(prefix: Path) -> bool:
-    """Whether root runs a user's own lite, as `sudo lite` does wherever sudo keeps HOME. Any bytecode root writes
-    there goes into `__pycache__` folders that the user's later upgrades cannot remove"""
+    """Whether root runs a user's own lite, as `sudo lite` does wherever sudo keeps HOME. Any bytecode root or a
+    Python process it starts, like the autoroute proxy, writes there goes into `__pycache__` folders that the user's
+    later upgrades cannot remove"""
     return sys.platform != "win32" and os.geteuid() == 0 and _owned_by_another_user(prefix)
 
 
 def _run_after_any_upgrade(load: Callable[[], Callable[[], None]]) -> None:
     if root_runs_another_users_install(Path(sys.prefix)):
         sys.dont_write_bytecode = True
+        os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     run_lite(
         load,
         lock_path=Path.home() / UPGRADE_LOCK,
