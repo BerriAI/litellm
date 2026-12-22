@@ -825,6 +825,61 @@ def test_native_output_rejection_inside_the_retry_falls_back_to_the_json_tool_of
     assert bedrock.lookups.call_count == 1
 
 
+@pytest.mark.parametrize(("asynchronous", "stream"), MODES)
+def test_denied_lookup_retry_answers_json_schema_with_bedrocks_native_output(
+    router: respx.MockRouter, asynchronous: bool, stream: bool
+) -> None:
+    bedrock: Final = _bedrock(router, _deny)
+    request: Final = {"reasoning_effort": "high", "response_format": JSON_SCHEMA_RESPONSE_FORMAT}
+
+    _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", request, asynchronous=asynchronous, stream=stream)
+    _complete(f"bedrock/converse/{HAIKU_5_5}", request, asynchronous=asynchronous, stream=stream)
+
+    first, retry, named = bedrock.bodies()
+    assert "outputConfig" not in first
+    assert (retry["outputConfig"], _model_fields(retry)) == (named["outputConfig"], _summarized("high"))
+    assert "toolConfig" not in retry
+    assert bedrock.runtime.calls[1].request.url.path.endswith("/converse-stream") is stream
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_native_output_rejection_inside_the_denied_lookup_retry_falls_back_to_the_json_tool(
+    router: respx.MockRouter, asynchronous: bool
+) -> None:
+    bedrock: Final = _bedrock(router, _deny, runtime_answer=_runtime_rejecting_native_output)
+    request: Final = {"reasoning_effort": "high", "response_format": JSON_SCHEMA_RESPONSE_FORMAT}
+
+    answer: Final = _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", request, asynchronous=asynchronous)
+
+    _, native, tool = bedrock.bodies()
+    assert "textFormat" in native["outputConfig"]
+    assert ("outputConfig" in tool, "toolConfig" in tool) == (False, True)
+    assert _model_fields(tool) == _model_fields(native) == _summarized("high")
+    assert (json.loads(answer), bedrock.statuses()) == ({"answer": "hi"}, (400, 400, 200))
+
+
+@pytest.mark.parametrize(
+    "native_output_flag", ["supports_bedrock_native_structured_output", "supports_native_structured_output"]
+)
+def test_denied_lookup_retry_keeps_the_json_tool_when_the_deployment_turns_native_output_off(
+    router: respx.MockRouter, native_output_flag: str
+) -> None:
+    bedrock: Final = _bedrock(router, _deny)
+
+    _complete(
+        f"bedrock/converse/{HAIKU_PROFILE_ARN}",
+        {
+            "reasoning_effort": "high",
+            "response_format": JSON_SCHEMA_RESPONSE_FORMAT,
+            "model_info": {native_output_flag: False},
+        },
+    )
+
+    _, retry = bedrock.bodies()
+    assert ("outputConfig" in retry, "toolConfig" in retry) == (False, True)
+    assert bedrock.statuses() == (400, 200)
+
+
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 def test_deployment_that_opts_out_of_native_output_keeps_the_json_tool_in_the_retry(
     router: respx.MockRouter, asynchronous: bool

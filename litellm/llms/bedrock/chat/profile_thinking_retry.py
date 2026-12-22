@@ -32,6 +32,9 @@ from litellm.types.completion import CompletionDispatchContext
 BedrockAttempt: TypeAlias = Callable[[CompletionDispatchContext], NativeOutputAttemptResult]
 
 _REQUEST_IDENTITY_KEYS: Final = frozenset({"metadata", "litellm_metadata"})
+_NATIVE_OUTPUT_FLAGS: Final = frozenset(
+    {"supports_native_structured_output", "supports_bedrock_native_structured_output"}
+)
 
 
 def complete_with_profile_thinking_retry(
@@ -131,15 +134,25 @@ def _retry_context(ctx: CompletionDispatchContext, profile: str, claude_model: s
             return ctx.optional_params_for_model_info(model_info, profile_model=mapped_as)
         return _with_adaptive_thinking(ctx.optional_params_for_model_info(model_info), ctx)
 
-    params: Final = remap(deployment_model_info(ctx.litellm_params))
-    found_base_model: Final = {} if claude_model is None else {"base_model": claude_model}
+    retry_params: Final = (
+        {"base_model": claude_model} if claude_model is not None else _native_output_opt_in(ctx.litellm_params)
+    )
+    litellm_params: Final = {**ctx.litellm_params, **retry_params}
+    params: Final = remap(deployment_model_info(litellm_params))
     return replace(
         ctx,
-        litellm_params={**ctx.litellm_params, **found_base_model},
+        litellm_params=litellm_params,
         optional_params=dict(params),
         unnarrowed_optional_params=dict(params),
         optional_params_for_model_info=remap,
     )
+
+
+def _native_output_opt_in(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
+    model_info: Final = deployment_model_info(litellm_params)
+    if _NATIVE_OUTPUT_FLAGS & model_info.keys():
+        return {}
+    return {"model_info": {**model_info, "supports_bedrock_native_structured_output": True}}
 
 
 def _with_adaptive_thinking(params: Mapping[str, object], ctx: CompletionDispatchContext) -> Mapping[str, object]:
