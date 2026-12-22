@@ -5,7 +5,7 @@ use litellm_llms_types::formats::messages::MessagesOptionalParams;
 use litellm_python_compat::unicode::isspace;
 use serde_json::{Map, Value};
 
-use super::{Admit, Reason, Refused};
+use super::{Admit, Reason, Refused, metadata};
 
 const REQUIRED: [&str; 2] = ["model", "messages"];
 const HOSTED_TOOLS: [&str; 2] = ["mcp", "advisor_20260301"];
@@ -34,7 +34,7 @@ pub(in crate::admit) fn fields(_: &Admit, fields: &Map<String, Value>) -> Option
         ),
         (
             "metadata",
-            sent("metadata").is_some_and(|metadata| !is_a_user_id(metadata)),
+            sent("metadata").is_some_and(|metadata| !metadata::is_served(metadata)),
         ),
         ("hosted_tool", names_a_hosted_tool(fields)),
     ]
@@ -62,15 +62,6 @@ pub(in crate::admit) fn end_user_id(fields: &Map<String, Value>) -> Option<&str>
     Some(named.trim_matches(isspace)).filter(|end_user_id| !end_user_id.is_empty())
 }
 
-/// Any other `metadata` is in a shape the proxy rewrites before the provider sees it.
-fn is_a_user_id(metadata: &Value) -> bool {
-    metadata.as_object().is_some_and(|fields| {
-        fields
-            .iter()
-            .all(|(key, value)| key == "user_id" && value.is_string())
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use litellm_config::Config;
@@ -90,6 +81,7 @@ mod tests {
 
     #[rstest]
     #[case::a_user_id(r#","metadata":{"user_id":"user_1_account__session_2"}"#)]
+    #[case::metadata_beyond_the_user_id(r#","metadata":{"user_id":"u","trace":"t"}"#)]
     #[case::empty_metadata(r#","metadata":{}"#)]
     #[case::a_tool_the_provider_runs(
         r#","tools":[{"name":"get_weather","input_schema":{"type":"object"}},{"type":"web_search_20250305","name":"web_search"}]"#
@@ -114,11 +106,7 @@ mod tests {
         r#","container":{"skills":[{"skill_id":"litellm_skill_1"}]}"#,
         "skills"
     )]
-    #[case::a_user_id_the_proxy_rewrites(
-        r#","metadata":{"user_id":{"session_id":"abc"}}"#,
-        "metadata"
-    )]
-    #[case::metadata_beyond_the_user_id(r#","metadata":{"user_id":"u","trace":"t"}"#, "metadata")]
+    #[case::metadata_the_proxy_reads(r#","metadata":{"user_id":"u","tags":["t"]}"#, "metadata")]
     #[case::metadata_as_text(r#","metadata":"{\"user_id\":\"u\"}""#, "metadata")]
     #[case::the_advisor(
         r#","tools":[{"type":"advisor_20260301","name":"advisor","model":"claude-opus-5-5"}]"#,
