@@ -476,6 +476,18 @@ class GoogleGenAIStreamWrapper(AdapterCompletionStreamWrapper):
         self.finish_chunk_awaiting_usage = None
         return finish_chunk
 
+    def take_calls_without_arguments(self) -> tuple[_GenAIPart, ...]:
+        names: Final = MappingProxyType(
+            {
+                index: call["name"]
+                for index, call in self.accumulated_tool_calls.items()
+                if call["name"] and not call["arguments"].strip()
+            }
+        )
+        for index in names:
+            del self.accumulated_tool_calls[index]
+        return tuple({"functionCall": {"name": name, "args": {}}} for name in names.values())
+
     def close(self) -> None:
         close_if_supported(attribute_or_none(self, "completion_stream"))
 
@@ -891,15 +903,17 @@ class GoogleGenAIAdapter:
             parts = [{"text": message_content}] if message_content else []
             finish_reason = getattr(choice, "finish_reason", None)
 
+        sent_parts: Final = [*parts, *wrapper.take_calls_without_arguments()] if finish_reason else parts
+
         # Only create response chunk if we have parts or it's the final chunk
-        if not parts and not finish_reason:
+        if not sent_parts and not finish_reason:
             return self._usage_only_streaming_chunk(response, wrapper)
 
         # Create Google GenAI streaming format response
         streaming_chunk: Final[_JsonDict] = {
             "candidates": [
                 {
-                    "content": {"parts": parts, "role": "model"},
+                    "content": {"parts": sent_parts, "role": "model"},
                     "finishReason": (self._map_finish_reason(finish_reason) if finish_reason else None),
                     "index": 0,
                     "safetyRatings": [],

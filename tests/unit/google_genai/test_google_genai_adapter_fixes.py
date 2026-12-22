@@ -158,6 +158,36 @@ def test_streaming_tool_call_with_empty_args():
         pass
 
 
+@pytest.mark.asyncio
+async def test_streamed_tool_calls_without_arguments_reach_the_client():
+    from litellm.types.utils import ChatCompletionDeltaToolCall, Delta, Function, ModelResponseStream, StreamingChoices
+
+    def chunk(delta: Delta, finish_reason: str | None = None) -> ModelResponseStream:
+        return ModelResponseStream(choices=[StreamingChoices(index=0, delta=delta, finish_reason=finish_reason)])
+
+    def call(index: int, name: str | None, arguments: str) -> Delta:
+        function = Function(name=name, arguments=arguments)
+        return Delta(tool_calls=[ChatCompletionDeltaToolCall(index=index, type="function", function=function)])
+
+    async def provider_stream():
+        yield chunk(call(0, "list_files", ""))
+        yield chunk(call(1, "read_file", ""))
+        yield chunk(call(1, None, '{"path": "a.txt"}'))
+        yield chunk(call(2, "get_time", ""))
+        yield chunk(Delta(), finish_reason="tool_calls")
+
+    sse = GoogleGenAIAdapter().translate_completion_output_params_streaming(provider_stream())
+    events = [json.loads(event.decode().removeprefix("data: ")) async for event in sse]
+    parts = [part for event in events for part in event["candidates"][0]["content"]["parts"]]
+
+    assert sorted((part["functionCall"] for part in parts), key=lambda function_call: function_call["name"]) == [
+        {"name": "get_time", "args": {}},
+        {"name": "list_files", "args": {}},
+        {"name": "read_file", "args": {"path": "a.txt"}},
+    ]
+    assert events[-1]["candidates"][0]["finishReason"] == "STOP"
+
+
 def test_tool_config_transformation():
     """Test that toolConfig is correctly transformed to tool_choice"""
     adapter = GoogleGenAIAdapter()
