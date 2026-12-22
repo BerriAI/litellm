@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import json
+import threading
 from collections.abc import Mapping
 from typing import Final, cast
 
@@ -283,6 +284,95 @@ def test_a_deployment_without_an_api_key_does_not_borrow_another_deployments_key
 
     assert first.calls[0].request.headers["authorization"] == "Bearer first-key"
     assert second.calls[0].request.headers["authorization"] == "Bearer env-key"
+
+
+def _reply_once_released(slow_model: str, release: threading.Event, slow_model_answered: threading.Event):
+    def reply(request: httpx.Request) -> httpx.Response:
+        model: Final = json.loads(request.content)["model"]
+        if model == slow_model:
+            release.wait(timeout=30)
+            slow_model_answered.set()
+        return _chat_reply(f"from {model}")
+
+    return reply
+
+
+def test_batch_completion_models_returns_the_first_model_to_answer_without_waiting_for_slower_ones(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    release_slow_model: Final = threading.Event()
+    slow_model_answered: Final = threading.Event()
+    respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=_reply_once_released("slow-model", release_slow_model, slow_model_answered)
+    )
+
+    try:
+        response: Final = cast(
+            ModelResponse,
+            litellm.batch_completion_models(
+                models=["openai/slow-model", "openai/fast-model"],
+                messages=msg1,
+                api_key="test-key",
+                max_retries=0,
+            ),
+        )
+        slow_model_had_answered: Final = slow_model_answered.is_set()
+    finally:
+        release_slow_model.set()
+
+    assert response.choices[0].message.content == "from fast-model"
+    assert not slow_model_had_answered, "the call returned only after the slower model answered"
+
+
+def test_batch_completion_models_skips_a_failed_model_when_another_answers(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        model: Final = json.loads(request.content)["model"]
+        if model == "failing-model":
+            return httpx.Response(401, json={"error": {"message": "bad key", "type": "invalid_request_error"}})
+        return _chat_reply(f"from {model}")
+
+    respx_mock.post("https://api.openai.com/v1/chat/completions").mock(side_effect=reply)
+
+    response: Final = cast(
+        ModelResponse,
+        litellm.batch_completion_models(
+            models=["openai/failing-model", "openai/healthy-model"],
+            messages=msg1,
+            api_key="test-key",
+            max_retries=0,
+        ),
+    )
+
+    assert response.choices[0].message.content == "from healthy-model"
+
+
+def test_batch_completion_models_raises_the_first_listed_models_error_when_every_model_fails(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    statuses: Final = {"unauthorized-model": 401, "missing-model": 404}
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        model: Final = json.loads(request.content)["model"]
+        return httpx.Response(statuses[model], json={"error": {"message": f"{model} failed", "type": "error"}})
+
+    respx_mock.post("https://api.openai.com/v1/chat/completions").mock(side_effect=reply)
+
+    with pytest.raises(litellm.exceptions.AuthenticationError, match="unauthorized-model failed"):
+        litellm.batch_completion_models(
+            models=["openai/unauthorized-model", "openai/missing-model"],
+            messages=msg1,
+            api_key="test-key",
+            max_retries=0,
+        )
 
 
 def _deployment(name: str, host: str, model: str = "openai/shared-model") -> dict[str, object]:

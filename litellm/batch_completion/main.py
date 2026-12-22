@@ -1,5 +1,5 @@
 from collections.abc import Coroutine, Iterator, Mapping, Sequence
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from concurrent.futures import Future as _Future
 from types import MappingProxyType
 from typing import Final
@@ -9,7 +9,6 @@ from litellm._logging import print_verbose, verbose_logger
 from litellm.litellm_core_utils.core_helpers import (
     iter_items,
     length_of,
-    require_attributes,
     unpackable_mapping,
 )
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
@@ -184,7 +183,7 @@ async def acompletion_from_deployments(
 def batch_completion_models(*args: object, **kwargs: object):
     """
     Send a request to multiple language models concurrently and return the response
-    as soon as one of the models responds.
+    as soon as one of the models succeeds.
 
     Args:
         *args: Variable-length positional arguments passed to the completion function.
@@ -193,28 +192,32 @@ def batch_completion_models(*args: object, **kwargs: object):
             - Other keyword arguments to be passed to the completion function.
 
     Returns:
-        str or None: The response from one of the language models, or None if no response is received.
+        The response from the first model that succeeds, or None if no response is received.
+
+    Raises:
+        Exception: With models, the first listed model's error when every model fails.
 
     Note:
         This function utilizes a ThreadPoolExecutor to parallelize requests to multiple models.
-        It sends requests concurrently and returns the response from the first model that responds.
+        With models, requests still running when the first one succeeds finish in the background.
     """
 
     if "model" in kwargs:
         kwargs.pop("model")
     if "models" in kwargs:
-        models: Final = kwargs["models"]
-        kwargs.pop("models")
-        futures = {}
-        with ThreadPoolExecutor(max_workers=length_of(models)) as executor:
-            for model in iter_items(models):
-                futures[model] = executor.submit(litellm.completion, *args, model=model, **kwargs)
-
-            for model, future in sorted(
-                futures.items(), key=lambda x: require_attributes(models, list[object], "index").index(x[0])
-            ):
-                if future.result() is not None:
+        models: Final = kwargs.pop("models")
+        model_executor: Final = ThreadPoolExecutor(max_workers=length_of(models))
+        try:
+            model_futures: Final = [
+                model_executor.submit(litellm.completion, *args, model=model, **kwargs) for model in iter_items(models)
+            ]
+            for future in as_completed(model_futures):
+                if future.exception() is None:
                     return future.result()
+            for future in model_futures:
+                future.result()
+        finally:
+            model_executor.shutdown(wait=False)
     elif "deployments" in kwargs:
         deployments: Final = kwargs["deployments"]
         kwargs.pop("deployments")
