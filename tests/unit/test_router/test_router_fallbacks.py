@@ -13,6 +13,7 @@ import respx
 
 import litellm
 from litellm import Router
+from litellm.router_api import ChangeSet
 import os
 from tests.fake_openai_endpoint import FAKE_OPENAI_API_BASE
 from tests.unit.llms.bedrock.slow_upstream import CONVERSE_ANSWER
@@ -2764,3 +2765,41 @@ async def test_anthropic_shaped_caller_key_stays_on_openai_without_an_anthropic_
     models: Final = frozenset(json.loads(call.request.content)["model"] for call in route.calls)
     authorizations: Final = frozenset(call.request.headers["authorization"] for call in route.calls)
     assert (models, authorizations) == (expected_models, frozenset({f"Bearer {_CALLER_ANTHROPIC_KEY}"}))
+
+
+@pytest.mark.parametrize(
+    ("updated_fallbacks", "expected_answer"),
+    [
+        ([{"audio": []}], "default answer"),
+        ([{"audio": []}, {"*": ["explicit"]}], "explicit answer"),
+        ([], "default answer"),
+    ],
+)
+def test_default_fallbacks_survive_a_fallbacks_settings_update(
+    updated_fallbacks: list[dict[str, list[str]]], expected_answer: str
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "unused", "mock_response": answer},
+            }
+            for name, answer in (
+                ("primary", "primary answer"),
+                ("default", "default answer"),
+                ("explicit", "explicit answer"),
+            )
+        ],
+        default_fallbacks=["default"],
+        fallbacks=[{"audio": []}],
+    )
+
+    router.apply(ChangeSet(settings={"fallbacks": updated_fallbacks}))
+    response: Final = router.completion(
+        model="primary", messages=[{"role": "user", "content": "hi"}], mock_testing_fallbacks=True
+    )
+
+    assert response.choices[0].message.content == expected_answer
+    assert [entry for entry in router.settings().fallbacks or [] if "*" in entry] == [
+        {"*": [expected_answer.split()[0]]}
+    ]
