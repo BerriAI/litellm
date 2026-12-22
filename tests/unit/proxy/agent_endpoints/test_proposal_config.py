@@ -646,6 +646,20 @@ def test_the_limit_counts_the_agent_as_it_will_be_stored(create: bool) -> None:
     assert _why(sized(spare + 1)) == ("config_too_large", "change")
 
 
+@pytest.mark.parametrize(("extra", "accepted"), [(-1, True), (0, True), (1, False)])
+def test_a_configuration_may_fill_the_limit_exactly(extra: int, accepted: bool) -> None:
+    empty: Final = len(canonical_json_bytes(agent(litellm_params={"model": ""})))
+    change: Final = {"litellm_params": {"model": "a" * (LIMIT - empty + extra)}}
+    result: Final = edited(agent(), change)
+    assert isinstance(result, AgentSnapshot) if accepted else _why(result) == ("config_too_large", "change")
+
+
+@pytest.mark.parametrize(("levels", "accepted"), [(62, True), (63, False), (400, False)])
+def test_a_deeply_nested_proposal_is_refused_without_a_recursion_error(levels: int, accepted: bool) -> None:
+    nested: Final = reduce(lambda inner, _: {"n": inner}, range(levels), 1)
+    assert isinstance(_with_params(extra_body={"root": nested}), AgentSnapshot if accepted else Refused)
+
+
 @pytest.mark.parametrize("shape", [lambda inner: {"n": inner}, lambda inner: [inner]], ids=["objects", "lists"])
 def test_depth_costs_no_stack(shape: Callable[[object], object]) -> None:
     nested: Final = reduce(lambda inner, _: shape(inner), range(100_000), 1)
