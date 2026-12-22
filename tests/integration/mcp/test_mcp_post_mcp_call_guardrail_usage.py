@@ -26,7 +26,15 @@ from integration._support.client import (
     object_value,
 )
 from integration._support.database import read_rows
-from integration._support.mcp import McpCaller, McpPeer, ScriptedTool, register_mcp, scripted_peer
+from integration._support.mcp import (
+    JsonRpc,
+    McpCaller,
+    McpPeer,
+    ScriptedTool,
+    register_mcp,
+    scripted_peer,
+    text_result,
+)
 from integration._support.process import owned_proxy_process
 from integration._support.wire import Reply, Request, Wire, wire_server
 from pydantic import JsonValue
@@ -38,6 +46,8 @@ ENTRIES: Final[tuple[Entry, ...]] = ("mcp", "rest", "responses")
 VENDOR_SECONDS: Final = 0.3
 BLOCK_MARK: Final = "synthetic-post-mcp-call-block"
 BLOCK_REASON: Final = "synthetic post_mcp_call block"
+PROGRESS_STEPS: Final = ("step one", f"step two {BLOCK_MARK}", "step three")
+PROGRESS_GAP_SECONDS: Final = 1.5
 TOOL_ROWS: Final = 'SELECT call_type, status, metadata FROM "LiteLLM_SpendLogs" WHERE api_key = %s ORDER BY "startTime"'
 
 
@@ -71,6 +81,32 @@ def _note_tool() -> ScriptedTool:
         "note",
         lambda params: {"content": [{"type": "text", "text": params["arguments"]["note"]}], "isError": False},
     )
+
+
+def _progress_tool() -> ScriptedTool:
+    def respond(params: JsonRpc) -> Reply:
+        token: Final = object_value(params["_meta"])["progressToken"]
+        arguments: Final = object_value(params["arguments"])
+        steps: Final = list_value(arguments["steps"])
+        notifications: Final = [
+            {
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {"progressToken": token, "progress": index + 1, "total": len(steps), "message": step},
+            }
+            for index, step in enumerate(steps)
+        ]
+        answer: Final = {"jsonrpc": "2.0", "id": token, "result": text_result(str(arguments["final"]))}
+        return Reply(
+            content_type="text/event-stream",
+            chunks=tuple(
+                b"event: message\ndata: " + json.dumps(message).encode() + b"\n\n"
+                for message in (*notifications, answer)
+            ),
+            pause_between_chunks=PROGRESS_GAP_SECONDS,
+        )
+
+    return ScriptedTool("progress", respond)
 
 
 def _model_calling_note(alias: str, note: str, seen: list[str]) -> Callable[[Request], Reply]:
@@ -214,7 +250,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
         path: Final = root / "post-mcp-call-usage.yaml"
         path.write_text(yaml.safe_dump(config))
         with (
-            scripted_peer(_note_tool()) as peer,
+            scripted_peer(_note_tool(), _progress_tool()) as peer,
             owned_proxy_process(gateway, root, {}, config=path, workers=2) as owned,
             owned.gateway.scenario() as scenario,
         ):
@@ -251,6 +287,39 @@ def test_a_blocking_post_mcp_call_run_still_blocks_and_is_recorded_as_intervened
         for call_type, _, entry_fields in recorded
     ] == [("call_mcp_tool", "post_mcp_call", "guardrail_intervened")], recorded
     assert float(str(recorded[0][2]["duration"])) >= VENDOR_SECONDS, recorded
+
+
+def test_progress_messages_are_scanned_but_the_tool_call_records_one_post_mcp_call_run(rig: Rig) -> None:
+    rig.vendor.drain()
+    key: Final = rig.scenario.key(guardrails=[rig.guardrail], object_permission={"mcp_servers": [rig.server_id]})
+    final: Final = f"progress done {uuid.uuid4().hex}"
+    response: Final = McpCaller(rig.proxy, key, "mcp", rig.alias).rpc(
+        "tools/call",
+        {
+            "name": f"{rig.alias}-progress",
+            "arguments": {"steps": list(PROGRESS_STEPS), "final": final},
+            "_meta": {"progressToken": "post-mcp-call-progress"},
+        },
+    )
+    assert response.status_code == 200, response.text
+    messages: Final = [
+        object_value(json.loads(line.removeprefix("data:")))
+        for line in response.text.splitlines()
+        if line.startswith("data:")
+    ]
+    relayed: Final = [
+        object_value(message["params"]).get("message")
+        for message in messages
+        if message.get("method") == "notifications/progress"
+    ]
+    assert relayed == [PROGRESS_STEPS[0], None, PROGRESS_STEPS[2]], messages
+    assert final in json.dumps(messages[-1]["result"]), messages
+    assert rig.vendor_scans() == ["response"] * (len(PROGRESS_STEPS) + 1), "each progress message and the result"
+    recorded: Final = rig.recorded_runs(key, rig.guardrail, "mcp")
+    assert [
+        (call_type, status, entry_fields["guardrail_mode"], entry_fields["guardrail_status"])
+        for call_type, status, entry_fields in recorded
+    ] == [("call_mcp_tool", "success", "post_mcp_call", "success")], recorded
 
 
 def test_the_guardrails_monitor_counts_every_post_mcp_call_run_on_every_entry_point(rig: Rig) -> None:

@@ -58,7 +58,7 @@ from litellm.constants import (
     MAXIMUM_TRACEBACK_LINES_TO_LOG,
     MCP_TOOL_LISTING_TIMEOUT,
 )
-from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
+from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY, guardrail_log_entries
 from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, lens_policy_for_auth
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._types import (
@@ -2923,6 +2923,7 @@ def _guarded_progress_callback(
                 guardrail_auth=guardrail_auth,
                 request_data=request_data,
                 server_guardrails=server_guardrails,
+                recorded=False,
             )
             filtered: Final = TextContent.model_validate(checked.content[0]).text
         except Exception:  # noqa: BLE001  # any guardrail failure must withhold unverified progress text
@@ -2941,6 +2942,8 @@ async def _run_post_mcp_call_guardrails(
     guardrail_auth: UserAPIKeyAuth | None,
     request_data: Mapping[str, object],
     server_guardrails: tuple[str, ...],
+    *,
+    recorded: bool = True,
 ) -> CallToolResult:
     """Run ``post_mcp_call`` guardrails over an executed tool result.
 
@@ -2949,6 +2952,8 @@ async def _run_post_mcp_call_guardrails(
     being configured, and so every dispatch route gets it: the MCP protocol
     handler, the REST endpoint, and tool search all funnel through here.
     A guardrail that rejects the result raises, matching ``pre_mcp_call``.
+    With ``recorded=False`` the runs are not added to the tool call's spend log;
+    progress messages are scanned that way, so a tool call logs one run per guardrail.
     """
     from litellm.proxy.proxy_server import proxy_logging_obj
 
@@ -2972,7 +2977,7 @@ async def _run_post_mcp_call_guardrails(
                 user_api_key_dict=post_auth,
             ),
             request_data_for_hook,
-            litellm_logging_obj,
+            litellm_logging_obj if recorded else None,
         )
     from litellm.proxy.litellm_pre_call_utils import add_guardrails_from_auth_metadata
 
@@ -3048,7 +3053,7 @@ async def _run_post_mcp_call_guardrails(
             user_api_key_dict=post_auth,
         ),
         guardrail_request_data,
-        litellm_logging_obj,
+        litellm_logging_obj if recorded else None,
     )
 
 
@@ -3057,10 +3062,15 @@ async def _recording_guardrail_evaluations(
     request_data: dict[str, object],  # mutable-ok: the hook's own request dict, which guardrails record into
     litellm_logging_obj: LiteLLMLoggingObj | None,
 ) -> CallToolResult:
+    """Await a ``post_mcp_call`` hook, then add the runs it recorded, and only those, to the tool call's spend log."""
+    logged_before: Final = frozenset(map(id, guardrail_log_entries(request_data)))
     try:
         return await hook
     finally:
-        record_mcp_guardrail_evaluations(request_data, litellm_logging_obj)
+        added: Final = [entry for entry in guardrail_log_entries(request_data) if id(entry) not in logged_before]
+        record_mcp_guardrail_evaluations(
+            {"metadata": {"standard_logging_guardrail_information": added}}, litellm_logging_obj
+        )
 
 
 def _guardrails_from_metadata(metadata: Mapping[str, object] | None) -> tuple[object, ...]:

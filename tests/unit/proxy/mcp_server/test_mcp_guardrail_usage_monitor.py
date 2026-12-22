@@ -15,6 +15,7 @@ the bridge (which native guardrails depend on), including on the block path.
 
 import asyncio
 import datetime
+from collections.abc import Iterator
 from typing import Any, Final, Literal
 from unittest import mock
 
@@ -326,9 +327,9 @@ POST_GUARDRAIL = "post-mcp-guardrail"
 
 
 class _ToolResultGuardrail(CustomGuardrail):
-    def __init__(self, *, blocks: bool) -> None:
+    def __init__(self, *, blocked_text: str | None) -> None:
         super().__init__(guardrail_name=POST_GUARDRAIL, event_hook=GuardrailEventHooks.post_mcp_call, default_on=False)
-        self.blocks = blocks
+        self.blocked_text = blocked_text
 
     @log_guardrail_information
     async def apply_guardrail(
@@ -338,7 +339,7 @@ class _ToolResultGuardrail(CustomGuardrail):
         input_type: Literal["request", "response"],
         logging_obj: Logging | None = None,
     ) -> GenericGuardrailAPIInputs:
-        if self.blocks:
+        if self.blocked_text in inputs.get("texts", ()):
             raise GuardrailRaisedException(guardrail_name=POST_GUARDRAIL, message="tool result blocked")
         return inputs
 
@@ -357,6 +358,15 @@ def _tool_call_logger() -> Logging:
     return logging_obj
 
 
+@pytest.fixture
+def post_guardrail(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache()))
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    ProxyLogging._callback_capabilities_cache.clear()
+    yield
+    ProxyLogging._callback_capabilities_cache.clear()
+
+
 def _logged_runs(logging_obj: Logging) -> list[tuple[str, str, str]]:
     metadata: Final = logging_obj.model_call_details["litellm_params"]["metadata"]
     return [
@@ -366,6 +376,7 @@ def _logged_runs(logging_obj: Logging) -> list[tuple[str, str, str]]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("post_guardrail")
 @pytest.mark.parametrize(
     ("blocks", "status"), [(False, "success"), (True, "guardrail_intervened")], ids=["passes", "blocks"]
 )
@@ -378,10 +389,7 @@ async def test_post_mcp_call_evaluation_is_recorded_on_the_tool_call_logger(
     pre and during records, on the block path too. A guardrail the key selects runs on
     the merged-auth request dict, and one the server lists runs on the logger's own
     ``model_call_details``."""
-    monkeypatch.setattr(litellm, "callbacks", [_ToolResultGuardrail(blocks=blocks)])
-    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache()))
-    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
-    ProxyLogging._callback_capabilities_cache.clear()
+    monkeypatch.setattr(litellm, "callbacks", [_ToolResultGuardrail(blocked_text="tool output" if blocks else None)])
     logging_obj: Final = _tool_call_logger()
     caller: Final = UserAPIKeyAuth(api_key="<API_KEY>", user_id="user-1", metadata={"guardrails": [POST_GUARDRAIL]})
     run: Final = operations._run_post_mcp_call_guardrails(
@@ -393,13 +401,54 @@ async def test_post_mcp_call_evaluation_is_recorded_on_the_tool_call_logger(
         server_guardrails=(POST_GUARDRAIL,) if selected_by == "server" else (),
     )
 
-    try:
-        if blocks:
-            with pytest.raises(GuardrailRaisedException):
-                await run
-        else:
+    if blocks:
+        with pytest.raises(GuardrailRaisedException):
             await run
-    finally:
-        ProxyLogging._callback_capabilities_cache.clear()
+    else:
+        await run
 
     assert _logged_runs(logging_obj) == [(POST_GUARDRAIL, "post_mcp_call", status)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("post_guardrail")
+@pytest.mark.parametrize("withheld", [None, "step 2"], ids=["progress-passes", "progress-withheld"])
+@pytest.mark.parametrize("selected_by", ["key", "server"])
+async def test_progress_message_scans_are_not_recorded_as_runs_of_the_tool_call(
+    monkeypatch: pytest.MonkeyPatch, withheld: str | None, selected_by: str
+) -> None:
+    """Every progress message is scanned before it is relayed, but the tool call records one
+    ``post_mcp_call`` run per guardrail, the scan of its final result, so a withheld progress
+    message does not show a tool call that succeeded as blocked."""
+    monkeypatch.setattr(litellm, "callbacks", [_ToolResultGuardrail(blocked_text=withheld)])
+    logging_obj: Final = _tool_call_logger()
+    caller: Final = UserAPIKeyAuth(api_key="<API_KEY>", user_id="user-1", metadata={"guardrails": [POST_GUARDRAIL]})
+    guardrail_auth: Final = caller.model_copy() if selected_by == "key" else None
+    server_guardrails: Final = (POST_GUARDRAIL,) if selected_by == "server" else ()
+    relayed: Final[list[str | None]] = []
+
+    async def host(progress: float, total: float | None, message: str | None = None) -> None:
+        relayed.append(message)
+
+    forward: Final = operations._guarded_progress_callback(
+        callback=host,
+        logging_obj=logging_obj,
+        original_auth=caller,
+        guardrail_auth=guardrail_auth,
+        request_data={},
+        server_guardrails=server_guardrails,
+    )
+    assert forward is not None
+    for step in (1, 2, 3):
+        await forward(step, 3, f"step {step}")
+    await operations._run_post_mcp_call_guardrails(
+        result=CallToolResult(content=[TextContent(type="text", text="tool output")]),
+        litellm_logging_obj=logging_obj,
+        original_auth=caller,
+        guardrail_auth=guardrail_auth,
+        request_data={},
+        server_guardrails=server_guardrails,
+    )
+
+    assert relayed == ["step 1", None if withheld else "step 2", "step 3"]
+    assert _logged_runs(logging_obj) == [(POST_GUARDRAIL, "post_mcp_call", "success")]
