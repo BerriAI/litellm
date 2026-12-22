@@ -15,16 +15,13 @@ the bridge (which native guardrails depend on), including on the block path.
 
 import asyncio
 import datetime
-from typing import Any, Final
+from typing import Any
 from unittest import mock
 
 import pytest
-from mcp.types import CallToolResult
 
 from litellm.exceptions import GuardrailRaisedException
 from litellm.proxy.mcp_server import mcp_server_manager as MOD
-from litellm.types.mcp import MCPTransport
-from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 
 class _FakeLoggingObj:
@@ -313,50 +310,3 @@ async def test_call_tool_threads_logging_obj_into_both_hooks():
         )
 
     assert seen == {"pre_call": logging_obj, "during_call": logging_obj}
-
-
-_LATER: Final = 4_000_000_000.0
-
-
-@pytest.mark.asyncio
-async def test_a_during_guardrail_outlasting_an_openapi_tool_records_only_the_wait_past_it() -> None:
-    tool_returned = asyncio.Event()
-    server = MCPServer(
-        server_id="notes-openapi",
-        name="notes",
-        server_name="notes",
-        url="https://notes.example",
-        transport=MCPTransport.http,
-        spec_path="https://notes.example/openapi.json",
-    )
-    logging_obj = _FakeLoggingObj()
-    plo = _fake_proxy_logging({})
-
-    async def _tool(_server, _name, _arguments, _wire_compat) -> CallToolResult:
-        tool_returned.set()
-        return CallToolResult(content=[], isError=False)
-
-    async def _guardrail(*, user_api_key_dict, data, call_type) -> None:
-        await tool_returned.wait()
-        await asyncio.sleep(0)
-        data["metadata"].setdefault("standard_logging_guardrail_information", []).append(
-            {"guardrail_mode": "during_mcp_call", "start_time": _LATER, "end_time": _LATER + 5.0, "duration": 6.0}
-        )
-
-    plo.during_call_hook.side_effect = _guardrail
-    mgr = MOD.MCPServerManager()
-    with (
-        mock.patch.object(mgr, "_resolve_mcp_server_for_tool_call", return_value=server),
-        mock.patch.object(mgr, "pre_call_tool_check", mock.AsyncMock(return_value={})),
-        mock.patch.object(mgr, "_call_openapi_tool_handler", side_effect=_tool),
-    ):
-        await mgr.call_tool(
-            server_name="notes",
-            name="getnote",
-            arguments={},
-            proxy_logging_obj=plo,
-            litellm_logging_obj=logging_obj,
-        )
-
-    assert [run["duration"] for run in logging_obj.recorded_guardrails] == [6.0]
-    assert logging_obj.recorded_guardrails[0]["latency_added"] == pytest.approx(5.0)

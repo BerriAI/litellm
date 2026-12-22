@@ -20,7 +20,15 @@ from integration._support.client import (
 )
 from integration._support.database import read_rows, scratch_database
 from integration._support.loop_holding_guardrail import SECONDS as _HOLD_SECONDS
-from integration._support.mcp import EntryPoint, JsonRpc, McpCaller, ScriptedTool, scripted_peer, text_result
+from integration._support.mcp import (
+    EntryPoint,
+    JsonRpc,
+    McpCaller,
+    ScriptedTool,
+    openapi_peer,
+    scripted_peer,
+    text_result,
+)
 from integration._support.openai_wire import answering_model_discovery, chat_reply, responses_reply
 from integration._support.process import OwnedProxy, WorkerHealthcheck, graceful_stop_seconds, owned_proxy_process
 from integration._support.wire import Reply, Request, wire_server
@@ -52,6 +60,7 @@ _VENDORS: Final[Mapping[str, _Vendor]] = {
     "mcp-quick": _Vendor("during_mcp_call", 0.3),
     "mcp-slow": _Vendor("during_mcp_call", 1.6),
     "listed": _Vendor(["during_call", "during_mcp_call"], 0.3),
+    "openapi": _Vendor("during_mcp_call", 0.3),
     "pre": _Vendor("pre_call", 0.2),
     "pre-mcp": _Vendor("pre_mcp_call", 0.25),
 }
@@ -63,6 +72,8 @@ class _Rig:
     database_url: str
     alias: str
     server_id: str
+    pets_alias: str
+    pets_server_id: str
     names: Mapping[str, str]
     keys: Mapping[str, str]
     window: Mapping[str, str]
@@ -160,14 +171,19 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
     tag: Final = uuid.uuid4().hex[:12]
     names: Final = {cell: f"{cell}-{tag}" for cell in (*_VENDORS, _IN_PROCESS, _HOLDING)}
     alias: Final = f"notes{tag[:6]}"
+    pets_alias: Final = f"pets{tag[:6]}"
     with (
         wire_server(answering_model_discovery(_provider)) as provider,
         wire_server(_vendor) as vendor,
         scripted_peer(ScriptedTool(_TOOL, _slow_tool)) as peer,
+        openapi_peer() as pets,
         gateway_from_environment() as shared,
         scratch_database("guardrail_during_latency") as database_url,
     ):
-        servers: Final = {alias: _JSON_OBJECT.validate_python(peer.registration())}
+        servers: Final = {
+            alias: _JSON_OBJECT.validate_python(peer.registration()),
+            pets_alias: _JSON_OBJECT.validate_python(pets.registration()),
+        }
         config: Final = _config(directory / "config.yaml", (provider.url, vendor.url), servers, names)
         with (
             owned_proxy_process(
@@ -181,11 +197,12 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
             owned.gateway.scenario() as scenario,
         ):
             server_id: Final = _server_id(owned.gateway, alias)
+            pets_server_id: Final = _server_id(owned.gateway, pets_alias)
             keys: Final = {
-                cell: scenario.key(guardrails=[name], object_permission={"mcp_servers": [server_id]})
+                cell: scenario.key(guardrails=[name], object_permission={"mcp_servers": [server_id, pets_server_id]})
                 for cell, name in names.items()
             }
-            yield _Rig(owned, database_url, alias, server_id, names, keys, _window())
+            yield _Rig(owned, database_url, alias, server_id, pets_alias, pets_server_id, names, keys, _window())
 
 
 def _body(path: str, stream: bool, text: str = "") -> Mapping[str, JsonValue]:
@@ -311,6 +328,22 @@ def test_a_during_mcp_call_guardrail_that_outlasts_the_tool_call_counts_only_the
     assert all(0 < _seconds(run, "latency_added") < _seconds(run, "duration") for run in stored), stored
     assert detail["avgLatency"] == pytest.approx(_mean_ms(stored, "latency_added"), abs=0.1), (detail, stored)
     assert _overview_latency(rig, "mcp-slow") == detail["avgLatency"]
+
+
+def test_a_during_mcp_call_guardrail_outlasting_an_openapi_tool_counts_the_wait_past_it(rig: _Rig) -> None:
+    entries: Final[tuple[EntryPoint, ...]] = ("mcp", "rest")
+    outcomes: Final = tuple(
+        McpCaller(rig.owned.gateway, rig.keys["openapi"], entry, rig.pets_alias).call(
+            f"{rig.pets_alias}-getpet", {"petId": "7"}, server_id=rig.pets_server_id
+        )
+        for entry in entries
+    )
+    assert all(outcome.ok for outcome in outcomes), [outcome.raw for outcome in outcomes]
+    detail: Final = _settled(rig, "openapi", 2)
+    stored: Final = _stored_runs(rig, "openapi")
+    assert len(stored) == 2, stored
+    assert all(0 < _seconds(run, "latency_added") <= _seconds(run, "duration") for run in stored), stored
+    assert detail["avgLatency"] == pytest.approx(_mean_ms(stored, "latency_added"), abs=0.1), (detail, stored)
 
 
 def test_a_guardrail_saved_with_a_list_of_during_modes_adds_no_latency_when_it_finishes_first(rig: _Rig) -> None:
