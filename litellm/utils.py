@@ -329,6 +329,9 @@ from litellm.types.utils import (
 )
 
 _CALL_TYPE_ENUM_MAP: Final[Mapping[str, CallTypes]] = {ct.value: ct for ct in CallTypes}
+_DEPLOYMENT_HOOK_CALL_TYPES: Final[Mapping[str, CallTypes]] = {
+    value: ct for value, ct in _CALL_TYPE_ENUM_MAP.items() if ct is not CallTypes.alist_batches
+}
 _BACKFILL_MODES: Final[frozenset[str]] = frozenset({"chat", "responses"})
 
 # +-----------------------------------------------+
@@ -1711,9 +1714,9 @@ def function_setup(
 
         if add_breadcrumb:
             try:
-                from litellm.litellm_core_utils.core_helpers import safe_deep_copy
+                from litellm.litellm_core_utils.core_helpers import safe_deep_copy, with_parent_otel_span_hidden
 
-                details_to_log = safe_deep_copy(kwargs)
+                details_to_log = safe_deep_copy(with_parent_otel_span_hidden(kwargs))
             except Exception:
                 details_to_log = kwargs
 
@@ -2225,10 +2228,7 @@ async def async_pre_call_deployment_hook(
 
     Use this instead of 'async_pre_call_hook' when you need to modify the request AFTER a deployment is selected, but BEFORE the request is sent.
     """
-    try:
-        typed_call_type = CallTypes(call_type)
-    except ValueError:
-        typed_call_type = None  # unknown call type
+    typed_call_type: Final = _DEPLOYMENT_HOOK_CALL_TYPES.get(call_type)
 
     route: Final[object] = getattr(kwargs.get("litellm_logging_obj"), "call_type", None)
     resolved: Final = resolve_deployment_tool_fields(kwargs, route)
@@ -2418,10 +2418,7 @@ async def async_post_call_failure_deployment_hook(
     every hop of the live fallback walk, so a callback calling ``.record()``
     on it would make the router skip a deployment it hasn't actually tried.
     """
-    try:
-        typed_call_type = CallTypes(call_type)
-    except ValueError:
-        typed_call_type = None  # unknown call type
+    typed_call_type: Final = _DEPLOYMENT_HOOK_CALL_TYPES.get(call_type)
 
     _raw_fallback_depth: Final = request_data.get("fallback_depth")
     fallback_depth: Final = _raw_fallback_depth if isinstance(_raw_fallback_depth, int) else None
@@ -3134,8 +3131,7 @@ def client(original_function):
                 original_function=original_function,
                 rules_obj=rules_obj,
             )
-            # Only run if call_type is a valid value in CallTypes
-            _call_type_enum: Final = _CALL_TYPE_ENUM_MAP.get(call_type)
+            _call_type_enum: Final = _DEPLOYMENT_HOOK_CALL_TYPES.get(call_type)
             if _call_type_enum is not None:
                 result = await async_post_call_success_deployment_hook(
                     request_data=_guardrail_view_of_requested_stream(call_kwargs)
@@ -6086,21 +6082,25 @@ def remove_additional_properties(schema: _SchemaT) -> _SchemaT:
 _remove_additional_properties = remove_additional_properties
 
 
+_SCHEMA_NAME_MAPS: Final = frozenset(
+    {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies"}
+)
+
+
 def remove_strict_from_schema(schema: _SchemaT) -> _SchemaT:
     """
     Relevant Issues: https://github.com/BerriAI/litellm/issues/6136, https://github.com/BerriAI/litellm/issues/6088
     """
     if isinstance(schema, dict):
-        # Remove the 'additionalProperties' key if it exists and is set to False
-        if "strict" in schema:
-            del schema["strict"]
-
-        # Recursively process all dictionary values
+        schema.pop("strict", None)
         for key, value in schema.items():
-            remove_strict_from_schema(value)
+            if key in _SCHEMA_NAME_MAPS and isinstance(value, dict):
+                for named_schema in value.values():
+                    remove_strict_from_schema(named_schema)
+            else:
+                remove_strict_from_schema(value)
 
     elif isinstance(schema, list):
-        # Recursively process all items in the list
         for item in schema:
             remove_strict_from_schema(item)
 
