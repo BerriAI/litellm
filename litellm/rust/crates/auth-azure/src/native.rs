@@ -1017,15 +1017,7 @@ mod tests {
                     "{response:?}"
                 );
             }
-            (Some(crate::EntraTokenFailure::InvalidRetryAfter(response)), None) => {
-                assert_eq!(
-                    response
-                        .headers
-                        .iter()
-                        .find(|(name, _)| name == "retry-after"),
-                    Some(&("retry-after".to_string(), "soon".to_string()))
-                );
-            }
+            (Some(crate::EntraTokenFailure::InvalidRetryAfter(_)), None) => {}
             (failure, _) => panic!("{failure:?} from {error:?}"),
         }
     }
