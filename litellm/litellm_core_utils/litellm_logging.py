@@ -105,7 +105,7 @@ from litellm.cost.shared.usage import (
     InteractionsUsageObjectTransformation,
 )
 from litellm.cost.shared.zero_cost_diagnostic import (
-    declares_text_tokens_free,
+    prices_text_tokens_at_nothing,
     diagnose_unpriced_bedrock_arn,
     diagnose_zero_cost,
     is_explicitly_free_usage,
@@ -3647,18 +3647,18 @@ class Logging(LiteLLMLoggingBaseClass):
             litellm_logging_obj=self,
         )
 
-    def _tokens_are_declared_free(
+    def _tokens_are_priced_at_nothing(
         self, result: object, litellm_model_name: str | None, router_model_id: str | None
     ) -> bool:
         try:
             pricing: Final = self._pricing_entry(result, litellm_model_name or self.model, router_model_id)
         except Exception as e:  # noqa: BLE001  # the pricing helpers raise plain Exception
-            verbose_logger.debug("pricing lookup for the stream-start cost skipped: %s", e)
-            return False
+            verbose_logger.debug("no pricing entry for the stream-start cost: %s", e)
+            return True
         entry: Final = self._per_call_pricing(self.custom_pricing_for(result)) or (
             {} if pricing is None else pricing[1]
         )
-        return declares_text_tokens_free(entry)
+        return prices_text_tokens_at_nothing(entry)
 
     def _zero_cost_finding(
         self,
@@ -4071,10 +4071,10 @@ class Logging(LiteLLMLoggingBaseClass):
         """Whether the cost a stream was priced at before it reported any usage is only the fixed margin.
 
         The fixed margin is a per-request fee, so before any usage it is the whole price. The proxy must not advertise
-        it as the cost of the request, unless the model's tokens are priced at zero and the fee is the whole bill."""
+        it as the cost of the request, unless the model's tokens have no price or a price of zero and the fee is the whole bill."""
         if not stream_start_cost or self.cost_breakdown is None or self.cost_breakdown.get("original_cost"):
             return False
-        return bool(_fixed_margin(self.cost_breakdown)) and not self._tokens_are_declared_free(
+        return bool(_fixed_margin(self.cost_breakdown)) and not self._tokens_are_priced_at_nothing(
             result, litellm_model_name, router_model_id
         )
 

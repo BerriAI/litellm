@@ -13509,7 +13509,7 @@ async def test_stream_wrapper_charges_the_fixed_margin_with_the_final_cost_not_a
 )
 @pytest.mark.asyncio
 @respx.mock
-async def test_stream_wrapper_keeps_the_fixed_margin_at_stream_start_when_the_model_tokens_are_free(
+async def test_stream_wrapper_keeps_the_fixed_margin_at_stream_start_when_the_model_tokens_cost_nothing(
     monkeypatch: pytest.MonkeyPatch, model: str, free_rates: dict[str, float]
 ) -> None:
     fixed_margin: Final = 0.001
@@ -17799,7 +17799,9 @@ def test_anthropic_google_cloud_claude_opus_5_6_fast_mode_is_priced_like_opus_5_
     fast_usage.speed = "fast"
 
     def _cost(model: str, usage: Usage) -> float:
-        return sum(litellm.cost_per_token(model=model, custom_llm_provider="anthropic_google_cloud", usage_object=usage))
+        return sum(
+            litellm.cost_per_token(model=model, custom_llm_provider="anthropic_google_cloud", usage_object=usage)
+        )
 
     fast_premium: Final = _cost("claude-opus-5-6", fast_usage) / _cost("claude-opus-5-6", standard_usage)
 
