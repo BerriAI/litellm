@@ -5798,8 +5798,8 @@ def test_advisor_tool_map_tool_helper():
     ],
 )
 def test_advisor_tool_on_chat_completions_reaches_anthropic_with_the_model_its_proxy_model_group_serves(
-    monkeypatch, team_id, advisor_model, sent_model
-):
+    monkeypatch: pytest.MonkeyPatch, team_id: str | None, advisor_model: str, sent_model: str
+) -> None:
     import litellm.proxy.proxy_server as proxy_server
     from litellm import Router
 
@@ -5822,10 +5822,10 @@ def test_advisor_tool_on_chat_completions_reaches_anthropic_with_the_model_its_p
             ]
         ),
     )
-    config = AnthropicConfig()
-    advisor_tool = {"type": "advisor_20260301", "name": "advisor", "model": advisor_model, "max_uses": 2}
+    config: Final = AnthropicConfig()
+    advisor_tool: Final = {"type": "advisor_20260301", "name": "advisor", "model": advisor_model, "max_uses": 2}
 
-    request = config.transform_request(
+    request: Final = config.transform_request(
         model="claude-sonnet-5",
         messages=[{"role": "user", "content": "is 91 prime"}],
         optional_params=config.map_openai_params(

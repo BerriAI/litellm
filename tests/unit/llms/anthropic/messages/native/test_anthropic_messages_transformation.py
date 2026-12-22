@@ -1122,6 +1122,12 @@ TEAM_ADVISOR_ROUTER_MODELS: Final = (
         "litellm_params": {"model": "anthropic/*"},
         "model_info": {"team_id": "team-b", "team_public_model_name": "team-wild/*"},
     },
+    {"model_name": "both-wild/*", "litellm_params": {"model": "anthropic/*"}},
+    {
+        "model_name": "model_name_team-b_3",
+        "litellm_params": {"model": "anthropic/claude-opus-4-6"},
+        "model_info": {"team_id": "team-b", "team_public_model_name": "both-wild/*"},
+    },
 )
 
 
@@ -1139,6 +1145,9 @@ TEAM_ADVISOR_ROUTER_MODELS: Final = (
         (None, "shared-advisor", "claude-opus-4-8"),
         ("team-b", "team-wild/claude-opus-4-8", "claude-opus-4-8"),
         ("team-a", "team-wild/claude-opus-4-8", "team-wild/claude-opus-4-8"),
+        ("team-b", "both-wild/claude-opus-4-8", "claude-opus-4-6"),
+        ("team-a", "both-wild/claude-opus-4-8", "claude-opus-4-8"),
+        (None, "both-wild/claude-opus-4-8", "claude-opus-4-8"),
     ],
 )
 def test_an_advisor_tool_reaches_anthropic_with_the_model_the_callers_team_serves_under_that_name(

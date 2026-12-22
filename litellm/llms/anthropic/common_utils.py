@@ -2218,11 +2218,9 @@ def resolve_native_advisor_model(advisor_model: str, request: Mapping[str, objec
     if not isinstance(llm_router, Router):
         return advisor_model
     registry: Final = llm_router.registry()
-    deployments: Final = (
-        registry.deployments(advisor_model, source="for_request", request=request or {})
-        or registry.deployments(advisor_model, team_id=get_request_team_id(request))
-        or ()
-    )
+    deployments: Final = registry.deployments(
+        advisor_model, source="for_request", request=request or {}
+    ) or registry.deployments(advisor_model, source="wildcard", team_id=get_request_team_id(request))
     params: Final = (as_str_mapping(deployment.get("litellm_params")) or {} for deployment in deployments)
     native: Final = (_native_advisor_upstream(entry.get("model"), entry.get("custom_llm_provider")) for entry in params)
     return next((model for model in native if model is not None), advisor_model)
