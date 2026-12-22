@@ -1,0 +1,10 @@
+$ curl -s -w "\nHTTP %{http_code}\n" localhost:$PORT/v1/responses -H "Authorization: Bearer <redacted>" -H "Content-Type: application/json" -d "{\"model\": \"resp-primary\", \"input\": \"Write one short sentence about a lighthouse at night. ref $MARK\", \"no-log\": true}"
+{"error":{"message":"Authentication Error, Invalid API key provided.","type":"token_not_found_in_db","param":"key","code":"401"}}
+HTTP 401
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:25205/api/public/observations?limit=100" | jq -c --arg m "$MARK" "[.data[] | select(.input | tostring | contains(\$m)) | {name, level, input: (.input | tostring | .[0:110])}]"
+[{"name":"litellm-aresponses","level":"ERROR","input":"{\"messages\":[{\"role\":\"user\",\"content\":\"Write one short sentence about a lighthouse at night. ref pmd51da328477"}]
+
+$ grep -h "$MARK" $CB_EVENTS | jq -c "{event, status, model_group, prompt_marks}"
+{"event":"failure","status":"failure","model_group":"resp-primary","prompt_marks":["pmd51da32847743985"]}
+
