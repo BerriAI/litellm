@@ -16,6 +16,7 @@ class HeadroomRequestContext:
     affinity: str | None
     expires_at: float
     owner: str
+    api_base: str
 
 
 class HeadroomGuardrailConfigModel(GuardrailConfigModel[BaseModel]):

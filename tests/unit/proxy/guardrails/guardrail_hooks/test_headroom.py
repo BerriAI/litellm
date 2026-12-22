@@ -169,7 +169,7 @@ def _issued_context(
     owner: str | None = None,
 ) -> tuple[HeadroomRequestContext, ...]:
     issuer: Final = owner if owner is not None else _make_guardrail().request_context_owner
-    return (HeadroomRequestContext(frozenset(hashes), affinity, expires_at, issuer),)
+    return (HeadroomRequestContext(frozenset(hashes), affinity, expires_at, issuer, FAKE_API_BASE),)
 
 
 def _recorded_guardrail_entries(request_data: dict) -> list:
@@ -667,6 +667,61 @@ async def test_retrieve_issued_before_a_guardrail_edit_is_claimed_by_the_rebuilt
         assert await _claims(rebuilt, response, tools, kwargs)
     finally:
         registry.delete_in_memory_guardrail("headroom-b-row")
+
+
+@pytest.mark.asyncio
+async def test_retrieve_after_an_edit_moves_the_guardrail_goes_to_the_service_that_compressed_the_rows():
+    issued_hash: Final = "b573993006976af767214fac"
+    old_base: Final = "https://headroom-b.example.com"
+    rows: Final = "rows only the old service stored"
+
+    async def retrieve(url: str, **_: object) -> MagicMock:
+        return _make_retrieve_response(rows) if url.startswith(old_base) else _make_retrieve_response("", status=404)
+
+    handler: Final = MagicMock(
+        post=AsyncMock(return_value=_make_compress_response(COMPRESSED_MESSAGES_WITH_HASH, ccr_hashes=[issued_hash])),
+        get=AsyncMock(side_effect=retrieve),
+    )
+    before_edit: Final = _make_guardrail(guardrail_id="headroom-b-row", api_base=old_base, async_handler=handler)
+    request_data: Final[dict[str, object]] = {"model": "gpt-4o"}
+    tools: Final = (
+        await before_edit.apply_guardrail(
+            inputs=GenericGuardrailAPIInputs(texts=["A" * 5000], structured_messages=ORIGINAL_MESSAGES, tools=[]),
+            request_data=request_data,
+            input_type="request",
+        )
+    ).get("tools")
+    after_edit: Final = _make_guardrail(
+        guardrail_id="headroom-b-row", api_base="https://headroom-b-new.example.com", async_handler=handler
+    )
+    response: Final = _make_openai_response_with_tool_call(
+        tool_name=HEADROOM_RETRIEVE_TOOL_NAME, arguments={"hash": issued_hash}
+    )
+    kwargs: Final = dict(request_data)
+
+    assert await _claims(after_edit, response, tools, kwargs)
+    plan: Final = await _retrieve_plan(after_edit, (issued_hash,), response, kwargs)
+    assert _tool_results(plan) == [rows]
+    assert [c.kwargs["url"] for c in handler.get.await_args_list] == [f"{old_base}/v1/retrieve/{issued_hash}"]
+
+
+@pytest.mark.asyncio
+async def test_retrieve_for_a_hash_no_guardrail_issued_is_answered_instead_of_reaching_the_client():
+    handler: Final = MagicMock(get=AsyncMock(return_value=_make_retrieve_response("rows")))
+    guardrail: Final = _make_guardrail(async_handler=handler)
+    planted: Final = "deadbeef000000000000dead"
+    kwargs: Final[dict[str, object]] = {
+        HEADROOM_REQUEST_CONTEXT_KEY: _issued_context("b573993006976af767214fac", owner=guardrail.request_context_owner)
+    }
+    response: Final = _make_openai_response_with_tool_call(
+        tool_name=HEADROOM_RETRIEVE_TOOL_NAME, arguments={"hash": planted}
+    )
+    tools: Final = [{"type": "function", "function": {"name": HEADROOM_RETRIEVE_TOOL_NAME}}]
+
+    assert await _claims(guardrail, response, tools, kwargs)
+    plan: Final = await _retrieve_plan(guardrail, (planted,), response, kwargs)
+    assert _tool_results(plan) == [f"[Headroom: hash={planted} was not produced by the current request]"]
+    handler.get.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -3586,7 +3641,7 @@ async def test_retrieve_call_passes_bounded_timeout(guardrail: HeadroomGuardrail
         new_callable=AsyncMock,
         return_value=_make_retrieve_response("original"),
     ) as mock_get:
-        result = await guardrail._call_retrieve("a" * 24, affinity=None)
+        result = await guardrail._call_retrieve("a" * 24, affinity=None, api_base=guardrail.headroom_api_base)
 
     assert result == "original"
     timeout = _timeout_of(mock_get.call_args)

@@ -954,10 +954,12 @@ class HeadroomGuardrail(CustomGuardrail):
         )
         add_guardrail_to_applied_guardrails_header(request_data=request_data, guardrail_name=self.guardrail_name)
 
-    async def _call_retrieve(self, hash_value: str, affinity: str | None, query: str | None = None) -> str:
+    async def _call_retrieve(
+        self, hash_value: str, affinity: str | None, api_base: str, query: str | None = None
+    ) -> str:
         try:
             raw_response: HttpxResponse = await self.async_handler.get(  # pyright: ignore[reportUnknownMemberType]  # AsyncHTTPHandler.get is untyped
-                url=f"{self.headroom_api_base}/v1/retrieve/{hash_value}",
+                url=f"{api_base}/v1/retrieve/{hash_value}",
                 params={"query": query} if query else {},
                 headers=self._request_headers(affinity),
                 timeout=self.timeout,
@@ -1088,7 +1090,13 @@ class HeadroomGuardrail(CustomGuardrail):
             request_data,
             (
                 *other_contexts,
-                HeadroomRequestContext(frozenset(hashes), affinity, expires_at, owner=self.request_context_owner),
+                HeadroomRequestContext(
+                    frozenset(hashes),
+                    affinity,
+                    expires_at,
+                    owner=self.request_context_owner,
+                    api_base=self.headroom_api_base,
+                ),
             ),
         )
 
@@ -1149,7 +1157,10 @@ class HeadroomGuardrail(CustomGuardrail):
         arguments: Final = tool_call.get("arguments", {})
         query: Final = arguments.get("query") if _is_str_object_dict(arguments) else None
         content: Final = await issuer._call_retrieve(
-            hash_value=hash_value, affinity=context.affinity, query=str(query) if query else None
+            hash_value=hash_value,
+            affinity=context.affinity,
+            api_base=context.api_base,
+            query=str(query) if query else None,
         )
         verbose_proxy_logger.debug("Headroom CCR: retrieved hash=%s (%d chars)", hash_value, len(content))
         return content
