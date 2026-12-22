@@ -20,6 +20,9 @@ _REQUEST: Final = TypeAdapter[dict[str, object]](dict[str, object])
 
 
 LISTING_METHODS: Final = frozenset({"tools/list", "prompts/list", "resources/list", "resources/templates/list"})
+CHALLENGE_METHODS: Final = frozenset(
+    {"tools/call", "prompts/get", "resources/read", "subscriptions/listen", "resources/subscribe"}
+)
 
 
 def _request_method(body: bytes) -> object:
@@ -31,6 +34,19 @@ def _request_method(body: bytes) -> object:
 
 def is_tool_call_request(body: bytes) -> bool:
     return _request_method(body) == "tools/call"
+
+
+def is_challenge_request(body: bytes) -> bool:
+    method: Final = _request_method(body)
+    return isinstance(method, str) and method in CHALLENGE_METHODS
+
+
+def is_gateway_challenge(error: MCPUpstreamAuthError) -> bool:
+    if error.status_code == 401:
+        return error.managed_reauth or error.local_challenge
+    if error.status_code == 403:
+        return error.required_scope is not None
+    return False
 
 
 def is_listing_request(body: bytes) -> bool:
@@ -57,16 +73,8 @@ class OAuthScopeResponse:
         self._ready.set()
 
     def deny(self, error: MCPUpstreamAuthError) -> None:
-        if self._is_gateway_challenge(error):
+        if is_gateway_challenge(error):
             self._refuse(error)
-
-    @staticmethod
-    def _is_gateway_challenge(error: MCPUpstreamAuthError) -> bool:
-        if error.status_code == 401:
-            return error.managed_reauth or error.local_challenge
-        if error.status_code == 403:
-            return error.required_scope is not None
-        return False
 
     def deny_reauth(self) -> None:
         if self._reauthorize_as is not None:
@@ -133,10 +141,20 @@ def scope_response_from_request(request: object) -> OAuthScopeResponse | None:
     return response if isinstance(response, OAuthScopeResponse) else None
 
 
+def allow_scope_response(request: object) -> None:
+    response: Final = scope_response_from_request(request)
+    if response is not None:
+        response.allow()
+
+
 async def finish_scope_response(context: ServerRequestContext[object, object], call_next: CallNext) -> HandlerResult:
     response: Final = scope_response_from_request(context.request)
     try:
         return await call_next(context)
+    except MCPUpstreamAuthError as error:
+        if response is not None:
+            response.deny(error)
+        raise
     finally:
         if response is not None:
             response.allow()
