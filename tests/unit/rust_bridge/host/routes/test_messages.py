@@ -396,6 +396,39 @@ def test_databricks_host_login_joins_the_sdk_login_with_the_call(
 
 
 @pytest.mark.parametrize(
+    ("advertised", "expected"),
+    [
+        pytest.param("https://api.business.githubcopilot.com/", "https://api.business.githubcopilot.com", id="own"),
+        pytest.param(None, "https://api.githubcopilot.com", id="default"),
+    ],
+)
+def test_copilot_host_login_owns_the_base_and_authorization(
+    advertised: str | None, expected: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.llms.github_copilot.authenticator import Authenticator
+
+    (tmp_path / "access-token").write_text("stored\n")
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
+    monkeypatch.setattr(Authenticator, "get_api_base", lambda _self: advertised)
+    base, headers = messages_host.host_login(
+        "github_copilot", "claude-opus-5.5", None, None, {"authorization": "caller", "Editor-Version": "mine"}
+    )
+    sent: Final = {name.lower(): value for name, value in headers}
+    assert base == expected
+    assert len(sent) == len(headers)
+    assert (sent["authorization"], sent["editor-version"]) == ("Bearer stored", "mine")
+    assert sent["x-request-id"]
+
+
+def test_copilot_host_login_without_a_token_is_an_authentication_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
+    with ThreadPoolExecutor(1) as pool, pytest.raises(litellm.AuthenticationError, match="device-code login"):
+        pool.submit(messages_host.host_login, "github_copilot", "claude-opus-5.5", None, None, {}).result()
+
+
+@pytest.mark.parametrize(
     ("model", "provider", "expected"),
     [
         pytest.param("anthropic/claude-sonnet-4-5", "anthropic", False, id="anthropic"),

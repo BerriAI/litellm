@@ -13,6 +13,7 @@ use litellm_llms::{
     },
     deepseek::messages::transformation::DEEPSEEK_MESSAGES_CONFIG,
     edenai::messages::transformation::EDENAI_MESSAGES_CONFIG,
+    github_copilot::messages::transformation::GITHUB_COPILOT_MESSAGES_CONFIG,
     minimax::messages::transformation::MINIMAX_MESSAGES_CONFIG,
     vertex_ai::messages::transformation::VERTEX_AI_MESSAGES_CONFIG,
 };
@@ -90,6 +91,9 @@ pub(crate) fn messages_provider(provider: LlmProviders, model: &str) -> Option<M
         }
         LlmProviders::Deepseek => &DEEPSEEK_MESSAGES_CONFIG,
         LlmProviders::Edenai => &EDENAI_MESSAGES_CONFIG,
+        LlmProviders::GithubCopilot if model.to_ascii_lowercase().contains("claude") => {
+            &GITHUB_COPILOT_MESSAGES_CONFIG
+        }
         LlmProviders::Minimax => &MINIMAX_MESSAGES_CONFIG,
         LlmProviders::VertexAi if model.to_ascii_lowercase().contains("claude") => {
             &VERTEX_AI_MESSAGES_CONFIG
@@ -162,6 +166,7 @@ mod tests {
     #[case::bigmodel(LlmProviders::Bigmodel, "bigmodel")]
     #[case::deepseek(LlmProviders::Deepseek, "deepseek")]
     #[case::edenai(LlmProviders::Edenai, "edenai")]
+    #[case::github_copilot(LlmProviders::GithubCopilot, "github_copilot")]
     #[case::minimax(LlmProviders::Minimax, "minimax")]
     #[case::vertex_ai(LlmProviders::VertexAi, "vertex_ai")]
     #[case::openrouter(LlmProviders::Openrouter, "openrouter")]
@@ -175,6 +180,7 @@ mod tests {
     #[case::vertex_gemini(LlmProviders::VertexAi, "gemini-2.5-pro")]
     #[case::bedrock_mantle_non_claude(LlmProviders::BedrockMantle, "openai.gpt-oss-120b")]
     #[case::azure_ai_non_claude(LlmProviders::AzureAi, "gpt-5.5")]
+    #[case::github_copilot_non_claude(LlmProviders::GithubCopilot, "gpt-5.5")]
     #[case::databricks_hosted_open_model(LlmProviders::Databricks, "databricks-gpt-oss-120b")]
     #[case::databricks_custom_endpoint(LlmProviders::Databricks, "claude-sonnet-4-5")]
     fn provider_without_a_messages_config_is_rejected(

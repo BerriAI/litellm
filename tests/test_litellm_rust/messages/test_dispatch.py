@@ -1,5 +1,7 @@
 import inspect
+import threading
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from pathlib import Path
 from typing import Final, cast  # noqa: TID251  # narrows legacy callable signatures for inspect
 
 import httpx
@@ -15,6 +17,8 @@ from litellm.llms.anthropic.messages.native import handler as python_messages
 from litellm.llms.anthropic.messages.native import interceptors as messages_interceptors
 from litellm.llms.anthropic.messages.native.interceptors import MessagesInterceptor
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.github_copilot import authenticator
+from litellm.llms.github_copilot.authenticator import Authenticator
 from litellm.messages import dispatch
 from litellm.messages.dispatch import (
     _ADISPATCH,  # pyright: ignore[reportPrivateUsage]  # tests configured dispatch
@@ -1150,6 +1154,62 @@ async def test_databricks_named_credential_base_picks_the_path(
     assert (shipped_native, result is python_result) == (
         (["async" if asynchronous else "sync"], False) if native else ([], True)
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "kwargs", "native"),
+    (
+        pytest.param("github_copilot/claude-opus-5.5", {}, True, id="shared-login"),
+        pytest.param("github_copilot/gpt-5.5", {}, False, id="non-claude"),
+        pytest.param("github_copilot/claude-opus-5.5", {"github_copilot_app_id": "1"}, False, id="github-app"),
+        pytest.param(
+            "github_copilot/claude-opus-5.5", {"litellm_credential_name": "team"}, False, id="named-credential"
+        ),
+    ),
+)
+async def test_copilot_keeps_python_for_the_sessions_it_attaches(
+    monkeypatch: pytest.MonkeyPatch,
+    shipped_native: list[str],
+    model: str,
+    kwargs: Mapping[str, object],
+    native: bool,
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "access-token").write_text("stored")
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
+    monkeypatch.setattr(Authenticator, "get_api_base", lambda _self: None)
+    monkeypatch.setattr(litellm, "callbacks", [])
+    python_result: Final = response(model)
+
+    async def apython(*call_args: object, **call_kwargs: object) -> AnthropicMessagesResponse:  # kwargs-ok: stub
+        return python_result
+
+    with rebound(dispatch, "_PYTHON_AMESSAGES", apython):
+        result: Final = await _public(True, model, kwargs)
+
+    assert (shipped_native, result is python_result) == ((["async"], False) if native else ([], True))
+
+
+@pytest.mark.asyncio
+async def test_copilot_endpoint_is_looked_up_once_off_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch, shipped_native: list[str], tmp_path: Path
+) -> None:
+    (tmp_path / "access-token").write_text("stored")
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
+    monkeypatch.setattr(litellm, "callbacks", [])
+    lookups: Final[list[bool]] = []
+
+    class RefusingGithub:
+        def get(self, url: str, *, headers: Mapping[str, str]) -> httpx.Response:
+            lookups.append(threading.current_thread() is threading.main_thread())
+            return httpx.Response(403)
+
+    monkeypatch.setattr(authenticator, "get_httpx_client", RefusingGithub)
+
+    await _public(True, "github_copilot/claude-opus-5.5", {})
+
+    assert (shipped_native, lookups) == (["async"], [False])
 
 
 @pytest.mark.asyncio

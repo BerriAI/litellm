@@ -14,7 +14,7 @@ from litellm.litellm_core_utils.get_model_cost_map import FALLBACK_GENERALIZATIO
 from litellm.litellm_core_utils.model_cost_table import ModelCostVersion, model_cost_version
 
 _DECODED_JSON: Final = TypeAdapter(object)
-_UNPREFIXED_PROVIDERS: Final = frozenset({"anthropic_google_cloud", "databricks"})
+_UNPREFIXED_PROVIDERS: Final = frozenset({"anthropic_google_cloud", "databricks", "github_copilot"})
 
 
 class _Held:
