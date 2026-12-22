@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use serde_json::{Map, Value};
 
@@ -9,8 +12,24 @@ enum Segment<'a> {
     Index(usize),
 }
 
+const ESCAPED_DOT: &str = "\\.";
+
+/// Where the field name that opens `path` ends, a `.` or `[` that no backslash escapes a dot before.
+fn field_end(path: &str) -> usize {
+    let mut escaped = 0;
+    loop {
+        let stop = path[escaped..]
+            .find(['.', '['])
+            .map_or(path.len(), |found| escaped + found);
+        if !path[..stop].ends_with('\\') || !path[stop..].starts_with('.') {
+            return stop;
+        }
+        escaped = stop + 1;
+    }
+}
+
 /// The first segment of `path` and what follows it, or `None` when `path` is spent or its first
-/// segment does not parse.
+/// segment does not parse. A field keeps its `\.` escapes, which `Removals::number` reads as dots.
 fn next_segment(path: &str) -> Option<(Segment<'_>, &str)> {
     let path = path.trim_start_matches('.');
     if let Some(after_open) = path.strip_prefix('[') {
@@ -21,12 +40,19 @@ fn next_segment(path: &str) -> Option<(Segment<'_>, &str)> {
         };
         return Some((segment, after.trim_start_matches('.')));
     }
-    let end = path.find(['.', '[']).unwrap_or(path.len());
+    let end = field_end(path);
     if end == 0 {
         return None;
     }
     let (field, after) = path.split_at(end);
     Some((Segment::Field(field), after.trim_start_matches('.')))
+}
+
+pub fn starts_with_indexed_field(path: &str, field: &str) -> bool {
+    let Some((Segment::Field(name), rest)) = next_segment(path) else {
+        return false;
+    };
+    name == field && matches!(next_segment(rest), Some((Segment::Index(_), _)))
 }
 
 type NodeId = usize;
@@ -65,8 +91,8 @@ struct Node<'a> {
 /// nor dropping it recurses, with each field name numbered once.
 struct Removals<'a> {
     nodes: Vec<Node<'a>>,
-    names: HashMap<&'a str, NameId>,
-    spelled: Vec<&'a str>,
+    names: HashMap<Cow<'a, str>, NameId>,
+    spelled: Vec<Cow<'a, str>>,
 }
 
 impl<'a> Removals<'a> {
@@ -117,8 +143,13 @@ impl<'a> Removals<'a> {
     }
 
     fn number(&mut self, name: &'a str) -> NameId {
+        let name = if name.contains(ESCAPED_DOT) {
+            Cow::Owned(name.replace(ESCAPED_DOT, "."))
+        } else {
+            Cow::Borrowed(name)
+        };
         let fresh = self.spelled.len();
-        let id = *self.names.entry(name).or_insert(fresh);
+        let id = *self.names.entry(name.clone()).or_insert(fresh);
         if id == fresh {
             self.spelled.push(name);
         }
@@ -163,7 +194,7 @@ impl<'a> Removals<'a> {
             .into_iter()
             .filter(|(name, _)| !ending.contains(name))
             .try_for_each(
-                |(name, children)| match object.get_mut(self.spelled[name]) {
+                |(name, children)| match object.get_mut(self.spelled[name].as_ref()) {
                     Some(item) => self.prune(&children, item),
                     None => Ok(()),
                 },
@@ -188,7 +219,7 @@ impl<'a> Removals<'a> {
             nodes
                 .iter()
                 .flat_map(|node| &self.nodes[*node].fields)
-                .filter(|(name, _)| object.contains_key(self.spelled[**name]))
+                .filter(|(name, _)| object.contains_key(self.spelled[**name].as_ref()))
                 .for_each(|(name, child)| reached.entry(*name).or_default().push(*child));
             return reached;
         }
@@ -272,6 +303,15 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[rstest]
+    #[case::indexed_system("system[1].cache_control", true)]
+    #[case::leading_dot(".system[1].cache_control", true)]
+    #[case::invalid_index("system[invalid].cache_control", false)]
+    #[case::message_index("messages[1].content", false)]
+    fn indexed_field_prefix_uses_the_path_grammar(#[case] path: &str, #[case] expected: bool) {
+        assert_eq!(starts_with_indexed_field(path, "system"), expected);
+    }
 
     #[fixture]
     fn body() -> Value {
@@ -390,6 +430,27 @@ mod tests {
     }))]
     fn deletes_the_addressed_field(body: Value, #[case] path: &str, #[case] expected: Value) {
         assert_eq!(delete_nested_values(body, [path]), Ok(expected));
+    }
+
+    #[rstest]
+    #[case::field_under_a_dotted_key(r"config\.v1.optional", json!({"config.v1": {"keep": 2}, "config": {"v1": {"optional": 3}}}))]
+    #[case::dotted_key_itself(r"config\.v1", json!({"config": {"v1": {"optional": 3}}}))]
+    #[case::unescaped_twin("config.v1.optional", json!({"config.v1": {"optional": 1, "keep": 2}, "config": {"v1": {}}}))]
+    fn an_escaped_dot_stays_inside_the_field_name(#[case] path: &str, #[case] expected: Value) {
+        let dotted =
+            json!({"config.v1": {"optional": 1, "keep": 2}, "config": {"v1": {"optional": 3}}});
+        assert_eq!(delete_nested_values(dotted, [path]), Ok(expected));
+    }
+
+    #[rstest]
+    #[case::dotted_key_around_every_element(
+        r"tools[*].schema\.v1.items[0].extra",
+        json!({"tools": [{"schema.v1": {"items": [{"keep": 1}, {"extra": 2}]}}]})
+    )]
+    fn an_escaped_dot_composes_with_list_steps(#[case] path: &str, #[case] expected: Value) {
+        let tools =
+            json!({"tools": [{"schema.v1": {"items": [{"extra": 1, "keep": 1}, {"extra": 2}]}}]});
+        assert_eq!(delete_nested_values(tools, [path]), Ok(expected));
     }
 
     #[rstest]

@@ -11,9 +11,11 @@ import pydantic
 import pytest
 
 import litellm
+from litellm.litellm_core_utils.routing_common_utils import as_retry_skipped_deployment_ids
 from litellm.router_api import ChangeSet
-from litellm.types.router import CustomRoutingStrategyBase, RouterRateLimitError, RoutingStrategy
-from tests.unit.test_router.core.scripted_host import ScriptedHost, deployment
+from litellm.router_core import RouterCore
+from litellm.types.router import CustomRoutingStrategyBase, RetryPolicy, RouterRateLimitError, RoutingStrategy
+from tests.unit.test_router.core.scripted_host import ScriptedHost, bad_request, deployment, rate_limit
 from tests.unit.test_router.core.selection_helpers import MESSAGES, MakeCore, picked_ids
 
 SPREAD_PICKS: Final = 60
@@ -348,12 +350,154 @@ async def test_completion_calls_the_deployment_a_custom_strategy_returns(
     assert host.calls[-1].model == "openai/custom"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("picked", "requested", "expected_upstream"),
+    [
+        (deployment("openai/*", "wild", model="openai/*"), "openai/gpt-4o", "openai/gpt-4o"),
+        (deployment("openai/*", "wild", model="openai/*"), "openai/a*b", "openai/a*b"),
+        (
+            {
+                "model_name": "team-internal",
+                "litellm_params": {"model": "azure/*"},
+                "model_info": {"id": "team-wild", "team_public_model_name": "team-a/*"},
+            },
+            "team-a/gpt-4o",
+            "azure/gpt-4o",
+        ),
+    ],
+)
+async def test_a_custom_strategys_wildcard_pick_is_served_for_the_requested_model(
+    make_core: MakeCore,
+    host: ScriptedHost,
+    picked: dict[str, object],  # mutable-ok: the strategy interface's own type
+    requested: str,
+    expected_upstream: str,
+) -> None:
+    class ServesTheWildcard(FixedStrategy):
+        async def async_get_available_deployment(
+            self, model: str, *args: object, **kwargs: object
+        ) -> dict:  # mutable-ok: the strategy interface's own type  # kwargs-ok: the strategy interface
+            return picked
+
+        def get_available_deployment(
+            self, model: str, *args: object, **kwargs: object
+        ) -> dict:  # mutable-ok: the strategy interface's own type  # kwargs-ok: the strategy interface
+            return picked
+
+    core: Final = make_core(model_list=_two())
+    core.register_plugin(ServesTheWildcard())
+    chosen: Final = await core.select(requested)
+    assert chosen["litellm_params"]["model"] == expected_upstream  # pyright: ignore[reportIndexIssue]
+    await core.acompletion(model=requested, messages=MESSAGES)  # pyright: ignore[reportAttributeAccessIssue]
+    core.completion(model=requested, messages=MESSAGES)  # pyright: ignore[reportAttributeAccessIssue]
+    assert [call.model for call in host.calls] == [expected_upstream, expected_upstream]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requested", ["openai/gpt-4o", "openai/a*b"])
+async def test_a_custom_strategys_pick_among_the_served_deployments_goes_upstream_as_served(
+    make_core: MakeCore, host: ScriptedHost, requested: str
+) -> None:
+    core: Final = make_core(model_list=[deployment("openai/*", "wild", model="openai/*")])
+
+    class FirstServed(FixedStrategy):
+        async def async_get_available_deployment(
+            self, model: str, *args: object, **kwargs: object
+        ) -> dict:  # mutable-ok: the strategy interface's own type  # kwargs-ok: the strategy interface
+            served: Final = await core.select(model, kind="healthy")
+            return served[0]  # pyright: ignore[reportIndexIssue, reportReturnType]  # the healthy list
+
+    core.register_plugin(FirstServed())
+    await core.acompletion(model=requested, messages=MESSAGES)  # pyright: ignore[reportAttributeAccessIssue]
+    assert [call.model for call in host.calls] == [requested]
+
+
 def test_sync_completion_uses_the_custom_strategys_sync_pick(make_core: MakeCore, host: ScriptedHost) -> None:
     core: Final = make_core(model_list=_two())
     core.register_plugin(FixedStrategy())
     core.completion(model="g", messages=MESSAGES)  # pyright: ignore[reportAttributeAccessIssue]
     assert host.deployments_called("completion") == ["sync-custom"]
     assert core.get_available_deployment("g") == _fixed("sync-custom")  # pyright: ignore[reportAttributeAccessIssue]
+
+
+class FirstNotSkipped(FixedStrategy):
+    def _pick(self, request_kwargs: dict | None) -> dict:  # mutable-ok: the strategy interface's own type
+        skipped: Final = as_retry_skipped_deployment_ids((request_kwargs or {}).get("_retry_skipped_deployment_ids"))
+        if request_kwargs is not None:
+            request_kwargs["user"] = f"picked-after-{len(skipped)}-refusals"
+        return next(_fixed(name) for name in ("refuses", "serves") if name not in skipped)
+
+    async def async_get_available_deployment(
+        self, model: str, *args: object, request_kwargs: dict | None = None, **kwargs: object
+    ) -> dict:  # mutable-ok: the strategy interface's own type  # kwargs-ok: the strategy interface
+        return self._pick(request_kwargs)
+
+    def get_available_deployment(
+        self, model: str, *args: object, request_kwargs: dict | None = None, **kwargs: object
+    ) -> dict:  # mutable-ok: the strategy interface's own type  # kwargs-ok: the strategy interface
+        return self._pick(request_kwargs)
+
+
+def _retrying_bad_requests(make_core: MakeCore, host: ScriptedHost) -> RouterCore:
+    host.answer("openai/refuses", bad_request())
+    core: Final = make_core(model_list=_two(), retry_policy=RetryPolicy(BadRequestErrorRetries=2), num_retries=2)
+    core.register_plugin(FirstNotSkipped())
+    return core
+
+
+def _users_sent(host: ScriptedHost, op: str) -> list[object]:  # mutable-ok: a fresh list
+    return [call.kwargs.get("user") for call in host.calls_to(op)]
+
+
+@pytest.mark.asyncio
+async def test_a_custom_strategy_is_told_which_deployment_refused_before_the_retry(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = _retrying_bad_requests(make_core, host)
+    await core.acompletion(model="g", messages=MESSAGES)  # pyright: ignore[reportAttributeAccessIssue]
+    assert host.deployments_called("acompletion") == ["refuses", "serves"]
+    assert _users_sent(host, "acompletion") == ["picked-after-0-refusals", "picked-after-1-refusals"]
+
+
+def test_a_sync_custom_strategy_is_told_which_deployment_refused_before_the_retry(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = _retrying_bad_requests(make_core, host)
+    core.completion(model="g", messages=MESSAGES)  # pyright: ignore[reportAttributeAccessIssue]
+    assert host.deployments_called("completion") == ["refuses", "serves"]
+    assert _users_sent(host, "completion") == ["picked-after-0-refusals", "picked-after-1-refusals"]
+
+
+class AvoidsTheRateLimited(FirstNotSkipped):
+    def _pick(self, request_kwargs: dict | None) -> dict:  # mutable-ok: the strategy interface's own type
+        kwargs: Final = request_kwargs or {}
+        moved_on: Final = (
+            "limited" in (kwargs.get("_excluded_deployment_ids") or ()) or kwargs.get("_target_order") == 2
+        )
+        return _fixed("serves" if moved_on else "limited")
+
+
+@pytest.mark.parametrize(
+    ("orders", "settings"),
+    [
+        pytest.param((1, 2), {}, id="order fallback"),
+        pytest.param((None, None), {"enable_weighted_failover": True}, id="weighted failover"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_custom_strategy_is_told_how_the_router_moved_on_from_a_rate_limited_deployment(
+    make_core: MakeCore, host: ScriptedHost, orders: tuple[int | None, int | None], settings: dict[str, object]
+) -> None:
+    host.answer("openai/limited", rate_limit())
+    model_list: Final = [
+        deployment("g", name, **({} if order is None else {"order": order}))
+        for name, order in zip(("limited", "serves"), orders, strict=True)
+    ]
+    core: Final = make_core(model_list=model_list, num_retries=2, **settings)
+    core.register_plugin(AvoidsTheRateLimited())
+    await core.acompletion(model="g", messages=MESSAGES)  # pyright: ignore[reportAttributeAccessIssue]
+    assert host.deployments_called("acompletion")[-1] == "serves"
 
 
 @pytest.mark.asyncio

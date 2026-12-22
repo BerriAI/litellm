@@ -23,6 +23,7 @@ from litellm.proxy.db.rollup_lock_timeout import ROLLUP_LOCK_TIMEOUT_SQL
 
 TAG_TABLE = DAILY_SPEND_TABLES["tag"]
 USER_TABLE = DAILY_SPEND_TABLES["user"]
+TEAM_TABLE = DAILY_SPEND_TABLES["team"]
 
 # Every nullable member of the unique constraint, so a test that only varied the provider
 # cannot pass while a sibling column still leaks a NULL into the conflict target.
@@ -109,6 +110,23 @@ def test_conflict_target_is_the_full_unique_constraint():
     assert conflict_target.group(1) == (
         '"tag", "date", "api_key", "model", "custom_llm_provider", "mcp_namespaced_tool_name", "endpoint"'
     )
+
+
+def test_defaulted_key_columns_widen_the_conflict_target_without_being_inserted():
+    team_txn = {**{k: v for k, v in tag_txn().items() if k not in ("tag", "request_id")}, "team_id": "team-a"}
+    sql, _ = build_bulk_upsert(
+        TEAM_TABLE, merge_by_conflict_key(TEAM_TABLE, (team_txn,)), defaulted_key_columns=("user_id", "ai_tool")
+    )
+
+    conflict_target = re.search(r"ON CONFLICT \(([^)]*)\)", sql)
+    assert conflict_target is not None
+    assert conflict_target.group(1) == (
+        '"team_id", "date", "api_key", "model", "custom_llm_provider", "mcp_namespaced_tool_name", "endpoint", '
+        '"user_id", "ai_tool"'
+    )
+    insert_columns = sql.split("VALUES", 1)[0]
+    assert '"user_id"' not in insert_columns
+    assert '"ai_tool"' not in insert_columns
 
 
 @pytest.mark.parametrize(

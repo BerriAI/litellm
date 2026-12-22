@@ -11,11 +11,10 @@ Payloads and SSE follow the OpenAI Responses spec, so this inherits
 OpenAIResponsesAPIConfig and overrides only the endpoint URL, authentication, the
 Codex history-item normalization the endpoint requires, and the tool filter below.
 
-Tools: bedrock-runtime runs no server-side tools, so it rejects Codex's default
-``web_search`` tool with "web search is not supported for this request". The
-Converse bridge dropped that tool silently (Converse has no web search either),
-so this config drops every tool type the endpoint rejects the same way. The
-supported set is the one bedrock-runtime's own validation error names.
+Tools: bedrock-runtime hosts Web Search on the Responses API, so ``web_search``
+is forwarded. Other unsupported server-side tool types (such as ``file_search``
+and ``image_generation``) are still dropped the same way the Converse bridge
+dropped them. The supported set matches what bedrock-runtime accepts.
 
 Parity with the Converse bridge on what it used to accept: ``background`` never
 reached Converse (the bridge answered synchronously), while bedrock-runtime rejects
@@ -34,6 +33,7 @@ inference profile, so the model is named ``us.openai.gpt-5.6-sol`` or
 """
 
 import asyncio
+import re
 from collections.abc import Awaitable, Callable, Mapping
 from types import MappingProxyType
 from typing import Final
@@ -42,6 +42,7 @@ import httpx
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.aws_partition import get_bedrock_host_region
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     async_convert_url_to_base64,
     convert_url_to_base64,
@@ -49,7 +50,7 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.responses.codex_compat import drop_unsupported_tools, normalize_codex_input_items
-from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, sign_aws_request
 from litellm.llms.bedrock.common_utils import (
     BEDROCK_CHAT_COMPLETIONS_ROUTE_PREFIX,
     BEDROCK_RUNTIME_OPENAI_CHAT_ROUTE_SUFFIXES,
@@ -63,6 +64,7 @@ from litellm.llms.bedrock.common_utils import (
 )
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.secret_managers.main import get_secret_str
+from litellm.types.llms.bedrock import AwsAuthParams
 from litellm.types.llms.openai import ResponseInputParam, ResponsesAPIOptionalRequestParams
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
@@ -75,12 +77,13 @@ BEDROCK_RUNTIME_OPENAI_BASE_SUFFIXES: Final = (
     "/v1",
 )
 BEDROCK_RUNTIME_SUPPORTED_RESPONSE_TOOL_TYPES: Final = frozenset(
-    {"function", "mcp", "custom", "apply_patch", "namespace", "tool_search", "computer"}
+    {"function", "mcp", "custom", "apply_patch", "namespace", "tool_search", "computer", "web_search"}
 )
 BEDROCK_RUNTIME_UNSUPPORTED_RESPONSE_PARAMS: Final = frozenset({"background"})
 REMOTE_IMAGE_URL_SCHEMES: Final = ("http://", "https://")
 IMAGE_BLOCK_KEYS: Final = ("content", "output")
 IMAGE_BLOCK_TYPES: Final = frozenset({"input_image", "computer_screenshot"})
+KIMI_K3_TOP_P: Final = 0.95
 
 
 def _without_chat_completions_route(model: str) -> str:
@@ -183,6 +186,29 @@ def _without_disabled_reasoning_effort(
     return {**without_reasoning, "reasoning": rest} if rest else without_reasoning
 
 
+def _without_top_p_kimi_k3_rejects(
+    params: Mapping[str, object], model: str, drop_params: bool
+) -> dict[str, object]:  # mutable-ok: becomes the map_openai_params return value
+    top_p: Final = params.get("top_p")
+    if top_p is None or top_p == KIMI_K3_TOP_P or re.search(r"moonshotai\.kimi-k3", model) is None:
+        return dict(params)
+    if not (drop_params or litellm.drop_params):
+        raise litellm.UnsupportedParamsError(
+            message=(
+                f"{model} takes top_p only as {KIMI_K3_TOP_P} on the Bedrock Responses API, got top_p={top_p}. "
+                "To drop unsupported params, set `litellm.drop_params = True`."
+            ),
+            status_code=400,
+        )
+    verbose_logger.warning(
+        "Dropping top_p=%r for Bedrock model=%r (drop_params=True) because it takes top_p only as %s.",
+        top_p,
+        model,
+        KIMI_K3_TOP_P,
+    )
+    return {key: value for key, value in params.items() if key != "top_p"}
+
+
 class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
     """Responses API config for the OpenAI models on the bedrock-runtime endpoint."""
 
@@ -224,12 +250,15 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
         # The OpenAI base builds a blank response, dropping x-amzn-RequestId.
         return BedrockError(status_code=status_code, message=error_message, headers=headers)
 
+    def _region_name(self, params: Mapping[str, object]) -> str:
+        return self._get_aws_region_name(optional_params=dict(params), model=None)
+
     def get_complete_url(
         self,
         api_base: str | None,
-        litellm_params: dict,  # mutable-ok: signature fixed by the BaseResponsesAPIConfig override contract
+        litellm_params: dict[str, object],  # mutable-ok: signature fixed by the base override contract
     ) -> str:
-        region: Final = self._get_aws_region_name(optional_params=litellm_params, model=None)
+        region: Final = self._region_name(litellm_params)
         configured_endpoint: Final = litellm_params.get("aws_bedrock_runtime_endpoint")
         host: Final = (
             (configured_endpoint if isinstance(configured_endpoint, str) else None)
@@ -283,6 +312,29 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
             fake_stream=fake_stream,
         )
 
+    def sign_stored_response_request(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, object],  # mutable-ok: signature fixed by the BaseResponsesAPIConfig override contract
+        litellm_params: GenericLiteLLMParams,
+        body: bytes = b"",
+    ) -> dict[str, object]:  # mutable-ok: signature fixed by the BaseResponsesAPIConfig override contract
+        if resolve_bedrock_bearer_token(litellm_params.api_key):
+            return headers
+        aws_params: Final = dict(litellm_params)
+        aws_region_name: Final = self._region_name(aws_params)
+        signed: Final = sign_aws_request(
+            method,
+            lambda: self.resolve_credentials(AwsAuthParams.model_validate(aws_params), aws_region_name, aws_params),
+            "bedrock",
+            get_bedrock_host_region(url) or aws_region_name,
+            url,
+            body,
+            {name: str(value) for name, value in self._filter_headers_for_aws_signature(headers).items()},
+        )
+        return {**headers, **signed.headers}
+
     def map_openai_params(
         self,
         response_api_optional_params: ResponsesAPIOptionalRequestParams,
@@ -299,7 +351,9 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
                 unsupported,
             )
         supported: Final[dict[str, object]] = {key: value for key, value in mapped.items() if key not in unsupported}
-        params: Final = _without_disabled_reasoning_effort(supported, model, drop_params)
+        params: Final = _without_top_p_kimi_k3_rejects(
+            _without_disabled_reasoning_effort(supported, model, drop_params), model, drop_params
+        )
         tools: Final = params.get("tools")
         if not isinstance(tools, list):
             return params

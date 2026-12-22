@@ -8,6 +8,8 @@ import { usePathname, useRouter } from "next/navigation";
 import { useTranslation } from "react-i18next";
 import { useKeys } from "@/app/(dashboard)/hooks/keys/useKeys";
 import { useTeams } from "@/app/(dashboard)/hooks/teams/useTeams";
+import { controlPlaneMenuGroups } from "@/components/ControlPlaneSidebar";
+import { menuGroups } from "@/components/LeftNav";
 import { Badge } from "@/components/ui/badge";
 import {
   Command,
@@ -26,6 +28,9 @@ import { DEBOUNCE_WAIT_MS } from "@/utils/debounceConstants";
 import { keyDetailHref } from "@/utils/entityLinks";
 import { routeSegmentForPathname, uiHref } from "@/utils/uiHref";
 import type { KeyResponse } from "@/components/key_team_helpers/key_list";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
+import { controlPlaneModeHref } from "@/lib/controlPlaneModeUrl";
+import { controlPlanePageReason } from "@/lib/controlPlaneNavigation";
 import { useVisibleMenuGroups } from "./useVisibleMenuGroups";
 import { flattenNavItems, matchNavItems, paletteScopeForRoute, type PaletteNavItem, type PaletteScope } from "./utils";
 
@@ -92,12 +97,16 @@ export function CommandPalette({ open, setOpen }: { open: boolean; setOpen: (ope
 
 function CommandPaletteContent({ setOpen }: { setOpen: (open: boolean) => void }) {
   const { t } = useTranslation();
+  const controlPlane = useControlPlane();
+  const keysUnavailable = Boolean(controlPlane && controlPlanePageReason("api-keys", controlPlane, t));
   const pathname = usePathname();
   const router = useRouter();
   const inputRef = useRef<HTMLInputElement>(null);
   useActiveDescendantOnSelectedRow(inputRef);
   const [query, setQuery] = useState("");
-  const [scope, setScope] = useState<PaletteScope>(() => paletteScopeForRoute(routeSegmentForPathname(pathname)));
+  const [scope, setScope] = useState<PaletteScope>(() =>
+    keysUnavailable ? "global" : paletteScopeForRoute(routeSegmentForPathname(pathname)),
+  );
   const [debouncedQuery] = useDebouncedValue(query, { wait: DEBOUNCE_WAIT_MS });
   const trimmedQuery = query.trim();
   const debouncedSearch = debouncedQuery.trim();
@@ -120,7 +129,10 @@ function CommandPaletteContent({ setOpen }: { setOpen: (open: boolean) => void }
   const hasKeyError = scope === "keys" && keyResults.isError && keyResults.data === undefined;
   const visibleGroups = useVisibleMenuGroups();
   const term = useTerminology();
-  const navItems = useMemo(() => flattenNavItems(visibleGroups, term), [visibleGroups, term]);
+  const navItems = useMemo(
+    () => flattenNavItems(controlPlane ? controlPlaneMenuGroups(menuGroups, controlPlane, t) : visibleGroups, term),
+    [controlPlane, t, term, visibleGroups],
+  );
   const navMatches = useMemo(
     () => (scope === "global" || trimmedQuery ? matchNavItems(navItems, query) : []),
     [navItems, query, scope, trimmedQuery],
@@ -141,7 +153,9 @@ function CommandPaletteContent({ setOpen }: { setOpen: (open: boolean) => void }
 
     if (scope === "global") {
       const showSearchKeysAction =
-        !trimmedQuery || t("shell.commandPalette.searchKeys.title").toLowerCase().includes(trimmedQuery.toLowerCase());
+        !keysUnavailable &&
+        (!trimmedQuery ||
+          t("shell.commandPalette.searchKeys.title").toLowerCase().includes(trimmedQuery.toLowerCase()));
       const searchKeysAction: PaletteEntry = {
         id: "action:search-keys",
         kind: "search-keys",
@@ -204,11 +218,22 @@ function CommandPaletteContent({ setOpen }: { setOpen: (open: boolean) => void }
       { heading: t("shell.commandPalette.groups.actions"), entries: [filterAction] },
       ...pagesGroups,
     ];
-  }, [hasKeyError, isLoadingKeys, keyResults.data?.keys, navMatches, scope, t, teamAliases, trimmedQuery]);
+  }, [
+    hasKeyError,
+    isLoadingKeys,
+    keyResults.data?.keys,
+    keysUnavailable,
+    navMatches,
+    scope,
+    t,
+    teamAliases,
+    trimmedQuery,
+  ]);
 
   const resultSet = [scope, query, isLoadingKeys].join("\n");
   const [highlight, setHighlight] = useState<{ value: string; resultSet: string } | null>(null);
-  const highlightedValue = highlight?.resultSet === resultSet ? highlight.value : groups[0]?.entries[0]?.id ?? "";
+  const initialHighlight = groups[0]?.entries[0];
+  const highlightedValue = highlight?.resultSet === resultSet ? highlight.value : initialHighlight?.id ?? "";
 
   const activate = (entry: PaletteEntry) => {
     switch (entry.kind) {
@@ -225,7 +250,7 @@ function CommandPaletteContent({ setOpen }: { setOpen: (open: boolean) => void }
         setScope("keys");
         return;
       case "page":
-        router.push(uiHref(entry.page.route));
+        router.push(controlPlaneModeHref(uiHref(entry.page.route), { dataplane: controlPlane?.selected }));
         setOpen(false);
         return;
     }

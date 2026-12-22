@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use litellm_callbacks::{BudgetReservation, Host, Scalar};
 use litellm_callbacks_budgets::{CounterStep, CustomerWindow, Failure as Failed, post_call};
-use litellm_python_compat::json;
+use litellm_python_compat::scalar::python_value;
 use litellm_redis_store::{RequestRedis, spend_counters::SpendCounter};
 use litellm_spend_log_row::{
     LedgerColumns, LedgerInput, RowConfig, RowInput, SpendLogRow, SpendLogRowBuilder,
@@ -578,7 +578,7 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
             );
         }
         let built = self.build(settings, write);
-        let skipped = built.as_ref().is_ok_and(|row| {
+        let reuses_creation_row_id = built.as_ref().is_ok_and(|row| {
             settings.disable_responses_id_security
                 && RESPONSES_ID_CALL_TYPES.contains(&row.call_type.as_str())
                 && row.status == SpendLogStatus::Success
@@ -588,10 +588,7 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
         let accounting = host
             .call(AccountingContext {
                 position: write.position,
-                built: match &built {
-                    Ok(row) if !skipped => Some(AccountingRow::from(row)),
-                    _ => None,
-                },
+                built: built.as_ref().ok().map(AccountingRow::from),
                 token: token.clone(),
                 team_id: identity.team_id.clone(),
                 user_id: identity.user_id.clone(),
@@ -629,12 +626,17 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
                         .clone()
                         .unwrap_or_else(|| accounting.committed_tracked.clone()),
                 };
-                if skipped {
-                    return written;
-                }
                 match self
                     .write_row(
-                        settings, identity, write, row, billable, token, accounting, host,
+                        settings,
+                        identity,
+                        write,
+                        row,
+                        billable,
+                        token,
+                        accounting,
+                        reuses_creation_row_id,
+                        host,
                     )
                     .await
                 {
@@ -668,7 +670,7 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
             RowConfig::from(&settings.row_config),
             std::sync::Arc::clone(&self.tokens),
         );
-        Ok(builder.build_row(&RowInput::from_value(&json::from_json(input))?)?)
+        Ok(builder.build_row(&RowInput::from_value(&python_value(&input))?)?)
     }
 
     /// The ledger columns, the record, then the post-write host call. Returns whether the
@@ -686,6 +688,7 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
         billable: Option<f64>,
         token: Option<String>,
         accounting: crate::host::Accounting,
+        reuses_creation_row_id: bool,
         host: &Host,
     ) -> Result<bool, Error> {
         if let Some(org_id) = identity.org_id.as_ref().filter(|id| !id.is_empty()) {
@@ -727,12 +730,20 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
             savings: accounting.savings.unwrap_or_default(),
         })?;
         let keep = !settings.disable_spend_logs
+            && !reuses_creation_row_id
             && !(row.status == SpendLogStatus::Failure && settings.disable_error_logs);
         let mut written = row.clone();
         written.spend = Some(columns.spend);
         let accounting_payload = row
             .settles_once()
             .then(|| columns.accounting_payload.clone());
+        if let Some(delivery_id) = columns
+            .accounting_delivery_id
+            .as_ref()
+            .filter(|_| reuses_creation_row_id)
+        {
+            row.request_id.clone_from(delivery_id);
+        }
         let recorded = self
             .record(
                 row,

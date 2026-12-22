@@ -19,6 +19,18 @@ const UNATTRIBUTED_TRACKABLE_CALL_TYPES: [&str; 5] = [
     "call_mcp_tool",
     "aretrieve_batch",
 ];
+/// `_PAYLOADLESS_CALL_TYPES`: never billed, so a success carries no logging payload by design.
+const PAYLOADLESS_CALL_TYPES: [&str; 9] = [
+    "_arealtime",
+    "acreate_realtime_client_secret",
+    "acreate_realtime_transcription_session",
+    "arealtime_calls",
+    "acreate_realtime_translation_client_secret",
+    "arealtime_translation_calls",
+    "aget_interaction",
+    "adelete_interaction",
+    "acancel_interaction",
+];
 /// `_CAPTURED_IDENTITY_CALL_TYPES`, both spellings.
 const CAPTURED_IDENTITY_CALL_TYPES: [&str; 2] = ["aretrieve_batch", "CallTypes.aretrieve_batch"];
 
@@ -69,7 +81,10 @@ pub(crate) fn disposition(success: &Success, cost: Option<f64>) -> Disposition {
     let row = &success.row.row;
     if payload(row).is_none()
         && (!model(row).is_some_and(json_truthy)
-            || success.call_type.as_deref() == Some("_arealtime"))
+            || success
+                .call_type
+                .as_deref()
+                .is_some_and(|kind| PAYLOADLESS_CALL_TYPES.contains(&kind)))
     {
         return Disposition::Released;
     }
@@ -196,6 +211,35 @@ mod tests {
             stream,
             stream_complete,
             ..success(row)
+        };
+        assert_eq!(disposition(&request, None), expected);
+    }
+
+    #[rstest]
+    #[case::realtime_session("_arealtime", Disposition::Released)]
+    #[case::realtime_client_secret("acreate_realtime_client_secret", Disposition::Released)]
+    #[case::realtime_transcription_session(
+        "acreate_realtime_transcription_session",
+        Disposition::Released
+    )]
+    #[case::realtime_calls("arealtime_calls", Disposition::Released)]
+    #[case::realtime_translation_client_secret(
+        "acreate_realtime_translation_client_secret",
+        Disposition::Released
+    )]
+    #[case::realtime_translation_calls("arealtime_translation_calls", Disposition::Released)]
+    #[case::interaction_read("aget_interaction", Disposition::Released)]
+    #[case::interaction_delete("adelete_interaction", Disposition::Released)]
+    #[case::interaction_cancel("acancel_interaction", Disposition::Released)]
+    #[case::interaction_create("acreate_interaction", Disposition::Unpriced)]
+    #[case::completion("acompletion", Disposition::Unpriced)]
+    fn a_call_with_a_model_and_no_payload_is_released_only_when_it_is_never_billed(
+        #[case] call_type: &str,
+        #[case] expected: Disposition,
+    ) {
+        let request = Success {
+            call_type: Some(call_type.to_owned()),
+            ..success(json!({"standard_logging_object": null, "kwargs": {"model": "m"}}))
         };
         assert_eq!(disposition(&request, None), expected);
     }

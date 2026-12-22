@@ -138,3 +138,71 @@ def test_base_counts_builds_the_base_native_module_when_head_cannot_stand_in(tmp
     change(repo)
     with patch("signal.signal"), pytest.raises(SystemExit, match="uv exited"):
         gate.base_counts("HEAD", repo_root=repo, checker=checker)
+
+
+_CHECKER_THAT_IMPORTS_THE_TREE: Final = "import served_app\nprint('POST /v1/test OA001')\n"
+
+
+def _commit_app(repo: Path, source: str, message: str) -> str:
+    (repo / "served_app.py").write_text(source)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", message)
+    return subprocess.run(
+        ("git", "rev-parse", "HEAD"), cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def _shallow_clone_with_head_native(origin: Path, clone: Path) -> Path:
+    subprocess.run(("git", "clone", "-q", "--depth=1", f"file://{origin}", str(clone)), check=True, capture_output=True)
+    (clone / "litellm/rust_bridge/_rust.abi3.so").write_bytes(b"head build")
+    return clone
+
+
+def _origin_with_native_layout(tmp_path: Path) -> Path:
+    origin: Final = tmp_path / "origin"
+    (origin / "litellm/rust_bridge").mkdir(parents=True)
+    (origin / "litellm/rust_bridge/__init__.py").write_text("")
+    (origin / ".gitignore").write_text("*.so\n")
+    _git(origin, "init", "-q", "-b", "main")
+    return origin
+
+
+def test_an_unimportable_base_falls_back_to_the_newest_importable_ancestor_in_a_shallow_clone(
+    tmp_path: Path,
+) -> None:
+    origin: Final = _origin_with_native_layout(tmp_path)
+    importable: Final = _commit_app(origin, "", "importable")
+    _commit_app(origin, "from a_module_that_moved import helper\n", "breaks the import")
+    broken_tip: Final = _commit_app(origin, "from a_module_that_moved import helper\nVERSION = 2\n", "still broken")
+    clone: Final = _shallow_clone_with_head_native(origin, tmp_path / "clone")
+    checker: Final = tmp_path / "check_openapi_docs.py"
+    checker.write_text(_CHECKER_THAT_IMPORTS_THE_TREE)
+    with patch("signal.signal"):
+        measured: Final = gate.measure_base(
+            broken_tip, repo_root=clone, checker=checker, cache_dir=tmp_path / "cache", fetch=lambda c, p: None
+        )
+    assert measured == gate.MeasuredBase(importable, {"OA001": 1})
+
+
+def test_a_base_with_no_importable_ancestor_reports_nothing_to_compare_against(tmp_path: Path) -> None:
+    origin: Final = _origin_with_native_layout(tmp_path)
+    _commit_app(origin, "from a_module_that_moved import helper\n", "broken from the start")
+    broken_tip: Final = _commit_app(origin, "from a_module_that_moved import helper\nVERSION = 2\n", "still broken")
+    clone: Final = _shallow_clone_with_head_native(origin, tmp_path / "clone")
+    checker: Final = tmp_path / "check_openapi_docs.py"
+    checker.write_text(_CHECKER_THAT_IMPORTS_THE_TREE)
+    with patch("signal.signal"):
+        assert (
+            gate.measure_base(
+                broken_tip, repo_root=clone, checker=checker, cache_dir=tmp_path / "cache", fetch=lambda c, p: None
+            )
+            is None
+        )
+
+
+def test_an_unimportable_head_still_fails_the_gate(tmp_path: Path) -> None:
+    (tmp_path / "served_app.py").write_text("from a_module_that_moved import helper\n")
+    checker: Final = tmp_path / "check_openapi_docs.py"
+    checker.write_text(_CHECKER_THAT_IMPORTS_THE_TREE)
+    with pytest.raises(SystemExit, match="failed at HEAD"):
+        gate.head_violations(root=tmp_path, checker=checker)

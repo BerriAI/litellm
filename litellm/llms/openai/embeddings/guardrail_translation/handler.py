@@ -77,6 +77,15 @@ def _with_slot_texts(input_data: Sequence[object], texts: Iterator[str]) -> Sequ
     ]
 
 
+def embedding_input_texts(input_data: object) -> tuple[str, ...]:
+    """The text an embeddings `input` carries, which is nothing for token arrays."""
+    if isinstance(input_data, str):
+        return (input_data,)
+    if isinstance(input_data, list):
+        return _slot_texts(_GROUP.validate_python(input_data))
+    return ()
+
+
 class OpenAIEmbeddingsHandler(BaseTranslation):
     """
     Handler for processing OpenAI embeddings requests with guardrails.

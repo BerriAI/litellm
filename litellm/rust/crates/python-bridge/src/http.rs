@@ -1,9 +1,10 @@
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::BTreeSet,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex, PoisonError},
+    sync::{Arc, LazyLock},
 };
 
+use litellm_core_utils::first_seen::FirstSeen;
 use litellm_env::ProcessEnvironment;
 use litellm_http::{
     Client, ClientVariant, HttpClientConfig, HttpClientPool, HttpSettings, HttpSettingsLayer,
@@ -101,7 +102,7 @@ pub(crate) fn resources() -> &'static litellm_inference::resources::CoreResource
     &RESOURCES
 }
 
-static REPORTED_UNSUPPORTED: LazyLock<Mutex<HashSet<Unsupported>>> = LazyLock::new(Mutex::default);
+static REPORTED_UNSUPPORTED: FirstSeen<Unsupported> = FirstSeen::new();
 
 pub(crate) fn pool() -> &'static HttpClientPool {
     &resources().pool
@@ -178,10 +179,14 @@ fn resolution(settings: HttpSettings) -> Resolution {
 /// The client config `settings` resolve to, warning once per process about each setting the client cannot apply
 fn resolve_client_config(py: Python<'_>, settings: HttpSettings) -> HttpClientConfig {
     let resolution = resolution(settings);
-    for unsupported in take_unreported(&REPORTED_UNSUPPORTED, resolution.unsupported) {
-        crate::logger::capture(py).scope(|| tracing::warn!("{unsupported}"));
-    }
+    report_unsupported_tls_settings(py, &resolution.unsupported);
     resolution.config
+}
+
+fn report_unsupported_tls_settings(py: Python<'_>, unsupported: &[Unsupported]) {
+    for setting in unreported(&REPORTED_UNSUPPORTED, unsupported) {
+        crate::logger::capture(py).scope(|| tracing::warn!("{setting}"));
+    }
 }
 
 pub(crate) fn provider_client(
@@ -219,15 +224,13 @@ pub(crate) fn client_error(error: litellm_http::Error) -> PyErr {
     }
 }
 
-fn take_unreported(
-    reported: &Mutex<HashSet<Unsupported>>,
-    unsupported: Vec<Unsupported>,
-) -> Vec<Unsupported> {
-    let mut reported = reported.lock().unwrap_or_else(PoisonError::into_inner);
+fn unreported<'a>(
+    reported: &'a FirstSeen<Unsupported>,
+    unsupported: &'a [Unsupported],
+) -> impl Iterator<Item = &'a Unsupported> {
     unsupported
-        .into_iter()
-        .filter(|unsupported| reported.insert(unsupported.clone()))
-        .collect()
+        .iter()
+        .filter(|setting| reported.is_first(setting))
 }
 
 pub(crate) fn url_policy(py: Python<'_>) -> PyResult<UrlPolicy> {
@@ -485,14 +488,15 @@ user_agent='litellm/9.9.9',
 
     #[test]
     fn unsupported_settings_are_reported_once_per_process() {
-        let reported = Mutex::default();
+        let reported = FirstSeen::default();
         let curve = Unsupported::EcdhCurve("secp521r1".into());
         let level = Unsupported::SecurityLevel("@SECLEVEL=1".into());
+        let first = [curve.clone(), level.clone()];
         assert_eq!(
-            take_unreported(&reported, vec![curve.clone(), level.clone()]),
-            [curve.clone(), level]
+            unreported(&reported, &first).collect::<Vec<_>>(),
+            [&curve, &level]
         );
-        assert_eq!(take_unreported(&reported, vec![curve]), []);
+        assert_eq!(unreported(&reported, &[curve]).count(), 0);
     }
 
     #[test]
