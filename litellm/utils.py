@@ -3490,9 +3490,10 @@ HuggingFaceTokenizerKind = Literal["cohere", "anthropic", "deepseek", "llama2", 
 
 _DEEPSEEK_TOKENIZER_MODEL: Final = re.compile(
     r"deepseek[-_.](?:(?:chat[-_.])?v[34]|r1(?:-0528)?(?:-(?:turbo|tput|basic|maas|671b|v1:0|fast)|:(?:671b(?:-[\w.]+)*|free)"
-    r"|/community)$|r1-0528$)"
+    r"|/community)$|r1-(?:0528|zero)$)"
     r"|(?:^|/)(?:azure|azure_ai|deepseek(?:-ai)?|fireworks/models|github|kyma|sambanova|snowflake|streamlake)/deepseek[-_.]r1$"
-    r"|(?:^|/)deepseek-(?:chat|reasoner|flash)(?::free)?$",
+    r"|(?:^|/)deepseek-(?:chat|reasoner|flash)(?::free)?$"
+    r"|(?:^|/)mai-ds-r1$",
     re.IGNORECASE,
 )
 

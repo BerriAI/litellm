@@ -15559,6 +15559,7 @@
         "source": "https://azure.microsoft.com/en-us/pricing/details/ai-document-intelligence/"
     },
     "azure_ai/MAI-DS-R1": {
+        "token_count_tokenizer": "deepseek",
         "successor_model": "azure_ai/deepseek-v4.1-flash-1017",
         "deprecation_date": "2026-02-27",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/retired-models",
