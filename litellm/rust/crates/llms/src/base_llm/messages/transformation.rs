@@ -235,6 +235,11 @@ pub trait MessagesReply {
     fn reported_cost(&self, _response: &MessagesResponse) -> Option<serde_json::Number> {
         None
     }
+    /// Whether a failure with this status can be answered by sending the request again rewritten,
+    /// asked before the sent body is parsed back for the two methods below.
+    fn recovers_from_status(&self, status: u16) -> bool {
+        status == 400
+    }
     fn retries_without_native_output(
         &self,
         _status: u16,
