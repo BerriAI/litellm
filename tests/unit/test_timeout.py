@@ -8,6 +8,7 @@ from litellm.exceptions import Timeout
 from litellm.timeout import timeout
 
 HANG_GUARD_SECONDS: Final = 5.0
+SHORTEST_TIMEOUT_SECONDS: Final = 1e-9
 
 
 async def _never_returns(**_kwargs: object) -> str:
@@ -21,9 +22,11 @@ async def test_async_call_times_out_at_the_shorter_per_call_timeout(timeout_kwar
     decorated: Final = timeout(timeout_duration=600.0)(_never_returns)
 
     with pytest.raises(Timeout) as raised:
-        await asyncio.wait_for(decorated(model="test-model", **{timeout_kwarg: 0}), timeout=HANG_GUARD_SECONDS)
+        await asyncio.wait_for(
+            decorated(model="test-model", **{timeout_kwarg: SHORTEST_TIMEOUT_SECONDS}), timeout=HANG_GUARD_SECONDS
+        )
 
-    assert "longer than 0 second(s)" in str(raised.value), str(raised.value)
+    assert f"longer than {SHORTEST_TIMEOUT_SECONDS} second(s)" in str(raised.value), str(raised.value)
 
 
 @pytest.mark.asyncio
@@ -56,15 +59,16 @@ async def test_async_call_prefers_force_timeout_over_request_timeout() -> None:
 
     with pytest.raises(Timeout) as raised:
         await asyncio.wait_for(
-            decorated(model="test-model", force_timeout=0, request_timeout=600.0), timeout=HANG_GUARD_SECONDS
+            decorated(model="test-model", force_timeout=SHORTEST_TIMEOUT_SECONDS, request_timeout=600.0),
+            timeout=HANG_GUARD_SECONDS,
         )
 
-    assert "longer than 0 second(s)" in str(raised.value), str(raised.value)
+    assert f"longer than {SHORTEST_TIMEOUT_SECONDS} second(s)" in str(raised.value), str(raised.value)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("timeout_kwarg", ["request_timeout", "force_timeout"])
-@pytest.mark.parametrize("not_a_duration", ["0", False, float("nan"), object()])
+@pytest.mark.parametrize("not_a_duration", ["0", False, object(), 10**400, Decimal("sNaN"), 0, -1])
 async def test_async_call_ignores_a_per_call_timeout_that_is_not_a_duration(
     timeout_kwarg: str, not_a_duration: object
 ) -> None:
@@ -88,7 +92,8 @@ async def test_async_call_honors_a_per_call_timeout_that_converts_to_seconds(tim
 
     with pytest.raises(Timeout):
         await asyncio.wait_for(
-            decorated(model="test-model", **{timeout_kwarg: Decimal(0)}), timeout=HANG_GUARD_SECONDS
+            decorated(model="test-model", **{timeout_kwarg: Decimal(str(SHORTEST_TIMEOUT_SECONDS))}),
+            timeout=HANG_GUARD_SECONDS,
         )
 
 
@@ -97,6 +102,32 @@ async def test_async_call_without_a_model_still_raises_timeout() -> None:
     decorated: Final = timeout(timeout_duration=600.0)(_never_returns)
 
     with pytest.raises(Timeout) as raised:
-        await asyncio.wait_for(decorated(request_timeout=0), timeout=HANG_GUARD_SECONDS)
+        await asyncio.wait_for(decorated(request_timeout=SHORTEST_TIMEOUT_SECONDS), timeout=HANG_GUARD_SECONDS)
 
     assert raised.value.model is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout_kwarg", ["request_timeout", "force_timeout"])
+async def test_async_call_with_a_nan_per_call_timeout_keeps_the_decorator_timeout(timeout_kwarg: str) -> None:
+    decorated: Final = timeout(timeout_duration=0)(_never_returns)
+
+    with pytest.raises(Timeout) as raised:
+        await asyncio.wait_for(
+            decorated(model="test-model", **{timeout_kwarg: float("nan")}), timeout=HANG_GUARD_SECONDS
+        )
+
+    assert "longer than 0 second(s)" in str(raised.value), str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_async_call_with_a_none_force_timeout_uses_the_request_timeout() -> None:
+    decorated: Final = timeout(timeout_duration=600.0)(_never_returns)
+
+    with pytest.raises(Timeout) as raised:
+        await asyncio.wait_for(
+            decorated(model="test-model", force_timeout=None, request_timeout=SHORTEST_TIMEOUT_SECONDS),
+            timeout=HANG_GUARD_SECONDS,
+        )
+
+    assert f"longer than {SHORTEST_TIMEOUT_SECONDS} second(s)" in str(raised.value), str(raised.value)

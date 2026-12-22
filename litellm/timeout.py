@@ -92,9 +92,13 @@ def _per_call_timeout_seconds(kwargs: Mapping[str, object]) -> float | None:
     per_call_timeout: Final = force_timeout if force_timeout is not None else kwargs.get("request_timeout")
     if isinstance(per_call_timeout, bool) or not isinstance(per_call_timeout, SupportsFloat):
         return None
-    if math.isnan(float(per_call_timeout)):
+    try:
+        seconds: Final = float(per_call_timeout)
+    except (OverflowError, ValueError):
         return None
-    return per_call_timeout if isinstance(per_call_timeout, (int, float)) else float(per_call_timeout)
+    if math.isnan(seconds) or seconds <= 0:
+        return None
+    return per_call_timeout if isinstance(per_call_timeout, (int, float)) else seconds
 
 
 class _LoopWrapper(Thread):
