@@ -57,38 +57,53 @@ _ANTHROPIC_TOOL_CHOICE_TYPES: Final = ("auto", "any", "tool", "none")
 _MAX_ECHOED_TOOL_CHOICE_TYPE_LENGTH: Final = 64
 
 
-def _malformed_tool_choice(message: str) -> MalformedRequestFieldError:
-    return MalformedRequestFieldError(message=message, model="", llm_provider="anthropic")
-
-
-def is_malformed_anthropic_tool_choice(tool_choice: object) -> bool:
-    try:
-        reject_malformed_anthropic_tool_choice(tool_choice)
-    except MalformedRequestFieldError:
-        return True
-    return False
-
-
-def reject_malformed_anthropic_tool_choice(tool_choice: object) -> None:
+def _malformed_tool_choice_message(tool_choice: object) -> str | None:
     choice: Final = as_str_mapping(tool_choice)
     if choice is None:
-        raise _malformed_tool_choice("tool_choice: Input should be a valid dictionary or object to extract fields from")
+        return "tool_choice: Input should be a valid dictionary or object to extract fields from"
     if "type" not in choice:
-        raise _malformed_tool_choice("tool_choice.type: Field required")
+        return "tool_choice.type: Field required"
     choice_type: Final = choice["type"]
     if isinstance(choice_type, str) and choice_type in _ANTHROPIC_TOOL_CHOICE_TYPES:
-        if choice_type == "tool" and not isinstance(choice.get("name", ""), str):
-            raise _malformed_tool_choice("tool_choice.tool.name: Input should be a valid string")
-        return
+        return (
+            "tool_choice.tool.name: Input should be a valid string"
+            if choice_type == "tool" and not isinstance(choice.get("name", ""), str)
+            else None
+        )
     echoed: Final = (
         repr(choice_type)
         if isinstance(choice_type, str) and len(choice_type) <= _MAX_ECHOED_TOOL_CHOICE_TYPE_LENGTH
         else f"<{type(choice_type).__name__}>"
     )
     expected: Final = ", ".join(map(repr, _ANTHROPIC_TOOL_CHOICE_TYPES))
-    raise _malformed_tool_choice(
-        f"tool_choice: Input tag {echoed} found using 'type' does not match any of the expected tags: {expected}"
-    )
+    return f"tool_choice: Input tag {echoed} found using 'type' does not match any of the expected tags: {expected}"
+
+
+def reject_malformed_anthropic_tool_choice(
+    tool_choice: object, *, model: str = "", llm_provider: str | None = "anthropic"
+) -> None:
+    message: Final = _malformed_tool_choice_message(tool_choice)
+    if message is not None:
+        raise MalformedRequestFieldError(
+            message=message,
+            model=model,
+            llm_provider=llm_provider,
+            body={"type": "invalid_request_error", "param": "tool_choice"},
+        )
+
+
+_ToolChoiceT = TypeVar("_ToolChoiceT")
+
+
+def anthropic_tool_choice_to_send(
+    tool_choice: _ToolChoiceT | None, *, dropped: bool, model: str, llm_provider: str | None
+) -> _ToolChoiceT | None:
+    if not tool_choice and tool_choice != {}:
+        return None
+    if dropped and _malformed_tool_choice_message(tool_choice) is not None:
+        return None
+    reject_malformed_anthropic_tool_choice(tool_choice, model=model, llm_provider=llm_provider)
+    return tool_choice
 
 
 ThinkingOffSwitch: TypeAlias = Literal["disabled", "between_tools"]

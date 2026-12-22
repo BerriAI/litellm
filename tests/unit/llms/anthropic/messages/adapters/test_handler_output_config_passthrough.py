@@ -342,7 +342,24 @@ def test_drop_params_drops_the_mcp_toolset_tools_of_dropped_mcp_servers(
     assert ("tool_choice" in completion_kwargs) == bool(kept_tool_names)
 
 
-@pytest.mark.parametrize("tool_choice", [{"type": "web_search"}, {"name": "get_weather"}])
+@pytest.mark.parametrize("tool_choice", [{}, {"type": "web_search"}, {"name": "get_weather"}])
+def test_a_malformed_tool_choice_is_a_400_that_names_the_target_model_and_provider(
+    tool_choice: dict[str, object],
+) -> None:
+    with pytest.raises(litellm.MalformedRequestFieldError) as raised:
+        _call_prepare(
+            extra_kwargs={"custom_llm_provider": "mistral"},
+            model="mistral-small-latest",
+            tools=[_WEATHER_TOOL],
+            tool_choice=tool_choice,
+        )
+
+    assert raised.value.status_code == 400
+    assert (raised.value.model, raised.value.llm_provider) == ("mistral-small-latest", "mistral")
+    assert raised.value.body == {"type": "invalid_request_error", "param": "tool_choice"}
+
+
+@pytest.mark.parametrize("tool_choice", [{}, {"type": "web_search"}, {"name": "get_weather"}])
 def test_additional_drop_params_leaves_out_a_listed_malformed_tool_choice(tool_choice: dict[str, object]) -> None:
     completion_kwargs, _ = _call_prepare(
         extra_kwargs={"custom_llm_provider": "mistral", "additional_drop_params": ["tool_choice"]},
