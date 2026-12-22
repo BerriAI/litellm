@@ -634,24 +634,25 @@ CONTACT_CLASSES: Final = ["top", "person", "organizationalPerson", "contact"]
 COMPUTER_CLASSES: Final = ["top", "person", "organizationalPerson", "user", "computer"]
 
 
+CONTACT_ONLY: Final = DirectoryGroup(
+    "project-a",
+    "project-a",
+    (found("alice"), DirectoryUser("srv01@example.org", f"cn=srv01-contact,{PEOPLE}", provisionable=False)),
+    group_dn("project-a"),
+)
+
+
 @pytest.mark.parametrize(
-    ("contact_mail", "expected"),
+    ("contact_mail", "computer_mail", "expected"),
     [
-        ([], team("project-a", "alice", ignored=("srv01",))),
-        (
-            ["srv01@example.org"],
-            DirectoryGroup(
-                "project-a",
-                "project-a",
-                (found("alice"), DirectoryUser("srv01@example.org", f"cn=srv01-contact,{PEOPLE}", provisionable=False)),
-                group_dn("project-a"),
-            ),
-        ),
+        ([], [], team("project-a", "alice", ignored=("srv01",))),
+        (["srv01@example.org"], [], CONTACT_ONLY),
+        (["srv01@example.org"], ["one@example.org", "two@example.org"], CONTACT_ONLY),
     ],
-    ids=["both_without_identity", "only_the_contact_has_one"],
+    ids=["both_without_identity", "only_the_contact_has_one", "computer_with_two"],
 )
 def test_member_uid_matching_no_account_ignores_contacts_and_computers_without_an_identity(
-    contact_mail: list[str], expected: DirectoryGroup
+    contact_mail: list[str], computer_mail: list[str], expected: DirectoryGroup
 ):
     settings: Final = SETTINGS.model_copy(update={"member_attribute": "memberUid"})
     contact: Final = entry(
@@ -661,7 +662,9 @@ def test_member_uid_matching_no_account_ignores_contacts_and_computers_without_a
         mail=contact_mail,
         objectClass=CONTACT_CLASSES,
     )
-    computer: Final = entry(f"cn=srv01,{PEOPLE}", cn=["srv01"], uid=["srv01"], objectClass=COMPUTER_CLASSES)
+    computer: Final = entry(
+        f"cn=srv01,{PEOPLE}", cn=["srv01"], uid=["srv01"], mail=computer_mail, objectClass=COMPUTER_CLASSES
+    )
     connection: Final = Connection([group(memberUid=["alice", "srv01"])], [person("alice"), contact, computer])
     assert read_directory(settings, connection) == (expected,)
 
