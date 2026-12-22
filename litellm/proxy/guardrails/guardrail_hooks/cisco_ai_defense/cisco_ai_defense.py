@@ -1664,16 +1664,16 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                     pass
         return True
 
-    @classmethod
-    def _drop_provider_reasoning_details(cls, message: object) -> bool:
-        provider_fields: Final = cls._field(message, "provider_specific_fields")
-        if not isinstance(provider_fields, dict) or "reasoning_details" not in provider_fields:
+    @staticmethod
+    def _drop_provider_reasoning_details(message: object) -> bool:
+        if not isinstance(message, Message):
             return False
-        setattr(
-            message,
-            "provider_specific_fields",
-            {key: value for key, value in provider_fields.items() if key != "reasoning_details"},
-        )
+        provider_fields: Final[Mapping[str, object]] = message.provider_specific_fields or {}
+        if "reasoning_details" not in provider_fields:
+            return False
+        message.provider_specific_fields = {  # rebind-ok: a redaction must land on the message it scanned
+            key: value for key, value in provider_fields.items() if key != "reasoning_details"
+        }
         return True
 
     @staticmethod
