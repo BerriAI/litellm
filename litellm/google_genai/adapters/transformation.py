@@ -394,7 +394,7 @@ def _genai_content_messages(content: object) -> tuple[AllMessageValues, ...]:
     parts: Final = _genai_content_parts(fields.get("parts", ()))
     converted: Final = _genai_message_parts(parts)
     role: Final = fields.get("role", "user")
-    if role == "user":
+    if role in ("user", "tool", "function"):
         user_message: Final = (
             (
                 ChatCompletionUserMessage(
