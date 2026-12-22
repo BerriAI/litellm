@@ -4945,8 +4945,6 @@ def test_a_form_labelled_json_body_auth_already_read_answers_a_415_naming_the_js
         ("POST", "/team/member_delete"),
         ("POST", "/team/member_update"),
         ("POST", "/team/team-1/callback"),
-        ("DELETE", "/organization/member_delete"),
-        ("PATCH", "/organization/member_update"),
         ("POST", "/project/new"),
         ("POST", "/project/update"),
         ("POST", "/credentials"),
@@ -4962,11 +4960,23 @@ def test_a_form_labelled_json_body_on_a_management_model_route_answers_the_422_n
 
     client: Final = TestClient(litellm.proxy.proxy_server.app, raise_server_exceptions=False)
     response: Final = client.request(
-        method,
-        path, content=b'{"model": "m"}', headers={"content-type": "application/x-www-form-urlencoded"}
+        method, path, content=b'{"model": "m"}', headers={"content-type": "application/x-www-form-urlencoded"}
     )
 
     assert response.status_code == 422, response.text
     assert [(error["type"], error["loc"]) for error in response.json()["detail"]] == [
         ("model_attributes_type", ["body"])
     ]
+
+
+@pytest.mark.parametrize("model_name", ["OrganizationMemberDeleteRequest", "OrganizationMemberUpdateRequest"])
+def test_raw_bytes_given_to_an_organization_member_request_model_raise_a_validation_error(model_name: str) -> None:
+    """The organization member routes sit behind the enterprise check, so their models are validated directly."""
+    import pydantic
+
+    import litellm.proxy._types
+
+    with pytest.raises(pydantic.ValidationError) as raised:
+        getattr(litellm.proxy._types, model_name).model_validate(b'{"model": "m"}')
+
+    assert [error["type"] for error in raised.value.errors()] == ["model_type"]
