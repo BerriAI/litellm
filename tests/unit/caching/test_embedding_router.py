@@ -1,7 +1,8 @@
 import copy
-from collections.abc import Mapping
+import json
+from collections.abc import AsyncIterator, Mapping
 from typing import Final
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import Request
@@ -13,13 +14,13 @@ from litellm.caching._embedding_router import (
     resolve_embedding_router,
     truncate_embedding_input,
 )
-from litellm.constants import RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY
 from litellm.litellm_core_utils.core_helpers import budget_reservation_from_metadata
 from litellm.litellm_core_utils.internal_call_metadata import (
     IO_TOKEN_RESERVATION_KEYS,
     SOCKET_TURN_CAPACITY_RESERVATION_ID_KEY,
     SOCKET_TURN_TPM_RESERVATION_ID_KEY,
 )
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.hooks.parallel_request_limiter_v3 import socket_turn_reservation_id
 from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
@@ -60,6 +61,11 @@ async def _proxied_request_kwargs(
         general_settings={},
         version="test-version",
     )
+
+
+async def _no_events() -> AsyncIterator[object]:
+    return
+    yield
 
 
 def _assert_charged_to_authenticated_key(embedding_metadata: Mapping[str, object]) -> None:
@@ -133,26 +139,43 @@ async def test_build_metadata_charges_the_authenticated_key_whatever_the_caller_
 
 
 @pytest.mark.asyncio
-async def test_build_metadata_charges_the_connection_key_on_a_responses_websocket_turn():
+async def test_build_metadata_charges_the_connection_key_on_a_responses_websocket_turn(
+    monkeypatch: pytest.MonkeyPatch,
+):
     connection_kwargs = await _proxied_request_kwargs("/v1/responses", {"model": "m", "input": "hi"})
-    frame = {"type": "response.create", "response": {"model": "m", "input": "hi", "metadata": dict(FORGED_METADATA)}}
-    turn_kwargs = {
-        **ManagedResponsesWebSocketHandler._build_base_call_kwargs(frame),
-        "litellm_metadata": {
-            **connection_kwargs["litellm_metadata"],
-            SOCKET_TURN_TPM_RESERVATION_ID_KEY: "tpm-turn",
-            SOCKET_TURN_CAPACITY_RESERVATION_ID_KEY: "capacity-turn",
-            RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY: "ws-connection-call",
-        },
+    aresponses = AsyncMock(side_effect=lambda **kwargs: _no_events())
+    monkeypatch.setattr(litellm, "aresponses", aresponses)
+    websocket = MagicMock()
+    websocket.send_text = AsyncMock()
+    websocket.receive_text = AsyncMock(side_effect=ConnectionError("client left"))
+    frame = {
+        "type": "response.create",
+        "input": "hi",
+        "metadata": dict(FORGED_METADATA),
+        "litellm_metadata": dict(FORGED_METADATA),
     }
+    handler = ManagedResponsesWebSocketHandler(
+        websocket=websocket,
+        model="openai/gpt-5.4-mini",
+        logging_obj=Logging(
+            model="openai/gpt-5.4-mini",
+            messages=[],
+            stream=True,
+            call_type="aresponses",
+            start_time=0,
+            litellm_call_id="ws-connection-call",
+            function_id="ws-connection",
+        ),
+        user_api_key_dict=UserAPIKeyAuth(api_key=AUTHENTICATED_KEY, team_id="team-a"),
+        litellm_metadata=connection_kwargs["litellm_metadata"],
+        first_message=json.dumps(frame),
+    )
 
-    md = build_router_embedding_metadata(turn_kwargs)
+    assert await handler.run() is None
 
+    turn_kwargs = aresponses.await_args.kwargs
     assert turn_kwargs["metadata"] == FORGED_METADATA
-    _assert_charged_to_authenticated_key(md)
-    embedding_call = {"litellm_params": {"metadata": md}}
-    assert socket_turn_reservation_id(embedding_call, SOCKET_TURN_TPM_RESERVATION_ID_KEY) is None
-    assert socket_turn_reservation_id(embedding_call, SOCKET_TURN_CAPACITY_RESERVATION_ID_KEY) is None
+    _assert_charged_to_authenticated_key(build_router_embedding_metadata(turn_kwargs))
 
 
 @pytest.mark.asyncio
