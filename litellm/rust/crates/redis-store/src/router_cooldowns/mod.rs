@@ -196,14 +196,76 @@ impl RouterCooldowns {
         let memory = self.cooldowns.memory();
         let remaining = cooldown.remaining(now);
         if remaining <= 0.0 {
-            memory.delete(&key)?;
+            memory.expire_held(&key, cooldown, Duration::ZERO)?;
             return Ok(false);
         }
         let remaining = Duration::try_from_secs_f64(remaining).unwrap_or(Duration::MAX);
         let ends = now.saturating_add(remaining);
         if memory.expires_at(&key)? > Some(ends.saturating_add(CORRECTION_SLACK)) {
-            memory.refresh(&key, cooldown.clone(), remaining.min(MAX_CORRECTED_TTL))?;
+            memory.expire_held(&key, cooldown, remaining.min(MAX_CORRECTED_TTL))?;
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::atomic::Ordering, time::Duration};
+
+    use rstest::rstest;
+
+    use super::{Cooldown, RouterCooldowns, TierPolicy, keys};
+    use crate::{
+        Number,
+        test_support::{START, clock},
+    };
+
+    const POLICY: TierPolicy = TierPolicy {
+        refresh_after: Duration::from_secs(1),
+        tracked_reads: 1000,
+        default_in_memory_ttl: None,
+    };
+
+    fn cooldown(starts: u64, seconds: i64) -> Cooldown {
+        Cooldown {
+            exception_received: "RateLimitError".to_owned(),
+            status_code: "429".to_owned(),
+            timestamp: Number::Float(starts as f64),
+            cooldown_time: Number::Int(seconds),
+        }
+    }
+
+    #[rstest]
+    #[case::still_active(10, true)]
+    #[case::ended(1, false)]
+    #[tokio::test]
+    async fn a_read_never_undoes_a_cooldown_written_after_it(
+        #[case] first_seconds: u64,
+        #[case] active: bool,
+    ) {
+        let (now, seconds) = clock();
+        let store = RouterCooldowns::with_clock(None, POLICY, now);
+        let read = cooldown(START, first_seconds as i64);
+        store
+            .put("dep", &read, Duration::from_secs(first_seconds))
+            .await
+            .unwrap();
+        seconds.fetch_add(1, Ordering::SeqCst);
+        let written = cooldown(START + 1, 60);
+        store
+            .put("dep", &written, Duration::from_secs(60))
+            .await
+            .unwrap();
+
+        let kept = store.correct("dep", &read, store.cooldowns.now()).unwrap();
+
+        let key = keys::cooldown("dep");
+        let memory = store.cooldowns.memory();
+        assert_eq!(kept, active);
+        assert_eq!(memory.get(&key).unwrap(), Some(written));
+        assert_eq!(
+            memory.expires_at(&key).unwrap(),
+            Some(Duration::from_secs(START + 61))
+        );
     }
 }

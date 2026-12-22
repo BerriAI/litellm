@@ -332,26 +332,25 @@ async fn cooling_a_deployment_again_restarts_its_cooldown(
     let store = std::sync::Arc::new(RouterCooldowns::with_clock(None, POLICY, clock.clock()));
     let [case, _] = cooldowns();
     let model_ids = [case.model_id.to_owned()];
-    let recooled_after = 0.5;
     let cooling = |timestamp: f64, seconds: f64| Cooldown {
         timestamp: Number::Float(timestamp),
         cooldown_time: Number::Float(seconds),
         ..case.cooldown.clone()
     };
-    let recooled = cooling(1_730_000_000.0 + recooled_after, second);
-
-    for (cooldown, seconds, then_wait) in [
-        (cooling(1_730_000_000.0, first), first, recooled_after),
-        (recooled.clone(), second, second - 0.1),
-    ] {
+    let cool = async |cooldown: &Cooldown, seconds: f64| {
         let ttl = Duration::from_secs_f64(seconds);
         match format {
-            "json" => store.put(case.model_id, &cooldown, ttl).await,
-            _ => store.put_str(case.model_id, &cooldown, ttl).await,
+            "json" => store.put(case.model_id, cooldown, ttl).await,
+            _ => store.put_str(case.model_id, cooldown, ttl).await,
         }
         .unwrap();
-        clock.advance(Duration::from_secs_f64(then_wait));
-    }
+    };
+    let recooled = cooling(1_730_000_000.5, second);
+
+    cool(&cooling(1_730_000_000.0, first), first).await;
+    clock.advance(Duration::from_secs_f64(0.5));
+    cool(&recooled, second).await;
+    clock.advance(Duration::from_secs_f64(second - 0.1));
     let just_before_the_new_end = read_active(&store, &model_ids).await;
     clock.advance(Duration::from_secs_f64(0.2));
     let just_after_the_new_end = read_active(&store, &model_ids).await;

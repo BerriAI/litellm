@@ -167,6 +167,15 @@ impl<V: Clone> Memory<V> {
     }
 }
 
+impl<V: Clone + PartialEq> Memory<V> {
+    /// Ends the entry `ttl` from now while memory still holds `value`, leaving a newer write alone.
+    pub(crate) fn expire_held(&self, key: &str, value: &V, ttl: Duration) -> Result<(), Error> {
+        self.cache.update(key, Expiry::Refresh(Some(ttl)), |held| {
+            Ok((held.filter(|held| *held == value).cloned(), ()))
+        })
+    }
+}
+
 /// A value `Memory::increment` can add to.
 pub(crate) trait Counter: Clone + From<Number> {
     fn as_number(&self) -> Option<Number>;
