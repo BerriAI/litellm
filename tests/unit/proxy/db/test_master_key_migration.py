@@ -2,9 +2,12 @@ import base64
 import copy
 import json
 import re
-from collections.abc import Mapping, Sequence
-from functools import reduce
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import asynccontextmanager
+from datetime import timedelta
+from functools import partial, reduce
 from typing import Final
+from unittest.mock import MagicMock
 
 import pytest
 from pydantic import JsonValue, TypeAdapter
@@ -41,6 +44,7 @@ from litellm.proxy.db.master_key_migration import (
     replace_ciphertexts,
     stored_auth_profile_sets,
 )
+from litellm.proxy.management_endpoints.key_management_endpoints import reencrypt_credentials_for_aes_migration
 from tests._master_key import MASTER_KEY
 
 PREVIOUS_KEY = MASTER_KEY
@@ -1149,3 +1153,60 @@ async def test_aes_migration_locks_the_profile_rows_in_server_id_order(monkeypat
     await reencrypt_auth_profile_secrets(database, from_key=PREVIOUS_KEY, to_key=PREVIOUS_KEY)
 
     assert [server_id for _, _, server_id in database.writes] == ["Alpha", "build", "tickets"]
+
+
+@asynccontextmanager
+async def _transaction_on(database: _FakeDatabase, timeout: timedelta) -> AsyncIterator[_FakeDatabase]:
+    yield database
+
+
+async def _run_the_aes_migration(database: _FakeDatabase) -> None:
+    client: Final = MagicMock()
+    client.writer_db.tx = partial(_transaction_on, database)
+    await reencrypt_credentials_for_aes_migration(client, MagicMock(user_id="admin"), UNRELATED_KEY, UNRELATED_KEY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("table", "primary_key", "column"),
+    [
+        ("LiteLLM_ProxyModelTable", "model_id", "litellm_params"),
+        ("LiteLLM_CredentialsTable", "credential_id", "credential_values"),
+    ],
+)
+async def test_the_aes_migration_changes_only_the_algorithm_of_stored_model_secrets(
+    monkeypatch: pytest.MonkeyPatch, table: str, primary_key: str, column: str
+) -> None:
+    monkeypatch.setenv(SALT_KEY_ENV_VAR, PREVIOUS_KEY)
+    monkeypatch.setenv("MIGRATION_TEST_PROVIDER_KEY", "the-value-in-the-environment")
+    monkeypatch.delenv("MIGRATION_TEST_UNSET", raising=False)
+    plaintexts: Final = {
+        "api_key": "os.environ/MIGRATION_TEST_PROVIDER_KEY",
+        "aws_secret_access_key": "os.environ/MIGRATION_TEST_UNSET",
+        "api_base": "https://provider.invalid/v1",
+    }
+    under_another_key: Final = _encrypted("recoverable-with-the-old-salt-key", UNRELATED_KEY)
+    tables: Final[Tables] = {
+        table: [
+            {
+                primary_key: "row-1",
+                column: {
+                    **{name: _encrypted(value) for name, value in plaintexts.items()},
+                    "vertex_credentials": under_another_key,
+                    "rpm": 10,
+                },
+            }
+        ]
+    }
+    monkeypatch.setattr(proxy_server, "general_settings", {ENCRYPTION_ALGORITHM_SETTING: ALGO_AES_GCM})
+
+    database: Final = _FakeDatabase(tables)
+
+    await _run_the_aes_migration(database)
+
+    assert database.writes == [(table, column, "row-1")]
+    stored: Final = TypeAdapter(dict[str, JsonValue]).validate_python(tables[table][0][column])
+    migrated: Final = {name: str(stored[name]) for name in plaintexts}
+    assert all(value.startswith(V2_GCM_PREFIX) for value in migrated.values())
+    assert {name: decrypt_if_encrypted_with(value, PREVIOUS_KEY) for name, value in migrated.items()} == plaintexts
+    assert (stored["vertex_credentials"], stored["rpm"]) == (under_another_key, 10)

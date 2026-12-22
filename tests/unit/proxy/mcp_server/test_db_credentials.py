@@ -1991,7 +1991,6 @@ async def test_master_key_rotation_reencrypts_oauth_client_store(monkeypatch):
     master-key rotation must re-encrypt it alongside the server rows. Skipping it leaves
     config-declared DCR clients under the retired key, where they decrypt back to ciphertext and
     force a full re-authorization."""
-    import litellm.proxy.common_utils.encrypt_decrypt_utils as enc
     from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
     from litellm.proxy.mcp_server.db import (
         decrypt_credentials,
@@ -2008,7 +2007,7 @@ async def test_master_key_rotation_reencrypts_oauth_client_store(monkeypatch):
         )
     )
 
-    monkeypatch.setattr(enc, "get_salt_key", lambda: key_old)
+    monkeypatch.setenv("LITELLM_SALT_KEY", key_old)
 
     prisma = MagicMock()
     prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[])
@@ -2025,10 +2024,35 @@ async def test_master_key_rotation_reencrypts_oauth_client_store(monkeypatch):
     assert store_update.await_args.kwargs["where"] == {"server_id": "config_faros"}
     rotated_blob = store_update.await_args.kwargs["data"]["credentials"]
 
-    monkeypatch.setattr(enc, "get_salt_key", lambda: key_new)
+    monkeypatch.setenv("LITELLM_SALT_KEY", key_new)
     recovered = decrypt_credentials(credentials=json.loads(rotated_blob))
     assert recovered["client_id"] == "cid-123"
     assert recovered["client_secret"] == "sec-456"
+
+
+@pytest.mark.asyncio
+async def test_rotation_keeps_mcp_credentials_the_current_key_cannot_decrypt(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_if_encrypted_with, encrypt_value_helper
+    from litellm.proxy.mcp_server.db import rotate_mcp_server_credentials_master_key
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "salt-current-key")
+    under_another_key: Final = encrypt_value_helper("sec-456", new_encryption_key="salt-another-key")
+    row: Final = SimpleNamespace(
+        server_id="mcp-1",
+        credentials={"client_id": encrypt_value_helper("cid-123"), "client_secret": under_another_key},
+        env_vars=None,
+        static_headers=None,
+        env=None,
+    )
+    prisma: Final = MagicMock()
+    prisma.db.litellm_mcpservertable = MagicMock(find_many=AsyncMock(return_value=[row]), update=AsyncMock())
+    prisma.db.litellm_mcpserveroauthclient.find_many = AsyncMock(return_value=[])
+
+    await rotate_mcp_server_credentials_master_key(prisma, touched_by="test", new_master_key="salt-new-key")
+
+    stored: Final = json.loads(prisma.db.litellm_mcpservertable.update.await_args.kwargs["data"]["credentials"])
+    assert decrypt_if_encrypted_with(stored["client_id"], "salt-new-key") == "cid-123"
+    assert stored["client_secret"] == under_another_key
 
 
 @pytest.mark.asyncio
