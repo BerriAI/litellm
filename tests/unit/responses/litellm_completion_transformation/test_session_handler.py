@@ -828,10 +828,11 @@ async def test_message_history_replays_the_mcp_tools_a_turn_ran_before_its_answe
     ], "a turn that stored its tool items must not replay its call_mcp_tool rows a second time"
 
 
-def _mcp_tool_row(litellm_call_id: str, repo: str, result_text: str) -> dict:
+def _mcp_tool_row(turn_call_id: str, repo: str, result_text: str) -> dict:
+    tool_call_id: Final = f"{turn_call_id}_call_{repo.replace('/', '_')}"
     return {
-        "request_id": litellm_call_id,
-        "litellm_call_id": litellm_call_id,
+        "request_id": tool_call_id,
+        "litellm_call_id": tool_call_id,
         "call_type": "call_mcp_tool",
         "session_id": "streamed-mcp-session",
         "mcp_namespaced_tool_name": "deepwiki-read_wiki_structure",
@@ -913,7 +914,7 @@ class _PathStoredSpendLogs:
     async def query_raw(self, query: str, *args: object) -> list[dict]:
         wanted: Final = {value for arg in args if isinstance(arg, list) for value in arg}
         if "call_mcp_tool" in query:
-            return [row for row in self.tool_rows if row["litellm_call_id"] in wanted]
+            return [row for row in self.tool_rows if row["session_id"] in wanted]
         return [row for row in self.turns if row["request_id"] in wanted]
 
 

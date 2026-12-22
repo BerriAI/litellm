@@ -318,8 +318,10 @@ def _linked_mcp_call(index: int, row: _ToolCallRow) -> Mapping[str, object]:
 
 
 def _belongs_to(row: _ToolCallRow, turn: Mapping[str, object]) -> bool:
-    return (row.litellm_call_id, row.session_id, row.api_key, row.user, row.team_id) == tuple(
-        turn.get(key) for key in ("litellm_call_id", "session_id", "api_key", "user", "team_id")
+    turn_call_id: Final = turn.get("litellm_call_id")
+    ran_in_turn: Final = isinstance(turn_call_id, str) and row.litellm_call_id.startswith(f"{turn_call_id}_")
+    return ran_in_turn and (row.session_id, row.api_key, row.user, row.team_id) == tuple(
+        turn.get(key) for key in ("session_id", "api_key", "user", "team_id")
     )
 
 
@@ -856,21 +858,32 @@ _SESSION_BEFORE_QUERY: Final = _OWNER_SCOPED_QUERY.format(
 _LINKED_TOOL_ROWS_QUERY: Final = """
     SELECT *
     FROM "LiteLLM_SpendLogs"
-    WHERE litellm_call_id = ANY($1::text[])
+    WHERE session_id = ANY($1::text[])
       AND call_type = 'call_mcp_tool'
     ORDER BY "endTime" ASC;
 """
 
 
+def _may_have_logged_tool_rows(spend_log: Mapping[str, object]) -> bool:
+    return (
+        isinstance(spend_log.get("litellm_call_id"), str)
+        and _stored_responses_api_output(_stored_response(spend_log)) is None
+    )
+
+
 async def _with_linked_tool_rows(
     read_spend_logs: _ReadSpendLogs, spend_logs: Sequence[Mapping[str, object]]
 ) -> Sequence[Mapping[str, object]]:
-    call_ids: Final = [
-        call_id for spend_log in spend_logs if isinstance(call_id := spend_log.get("litellm_call_id"), str)
-    ]
-    if not call_ids:
+    session_ids: Final = sorted(
+        {
+            session_id
+            for spend_log in filter(_may_have_logged_tool_rows, spend_logs)
+            if isinstance(session_id := spend_log.get("session_id"), str)
+        }
+    )
+    if not session_ids:
         return spend_logs
-    return (*spend_logs, *await read_spend_logs(_LINKED_TOOL_ROWS_QUERY, call_ids))
+    return (*spend_logs, *await read_spend_logs(_LINKED_TOOL_ROWS_QUERY, session_ids))
 
 
 async def _spend_logs_along(
