@@ -193,6 +193,29 @@ async def test_inherited_deadline_prevents_fallback_after_primary_exhausts_budge
     assert not outcome.retryable
 
 
+def test_a_spent_sync_total_timeout_never_stops_an_async_fallback_run_inside_its_call():
+    from litellm.litellm_core_utils.total_deadline import sync_total_deadline
+
+    clock: Final = Clock()
+    cache: Final = DualCache(in_memory_cache=InMemoryCache(clock=clock))
+    primary: Final = target("sync-deadline-primary")
+    backup: Final = target("sync-deadline-backup")
+    plan: Final = VectorStoreFallbackPlan((primary, backup))
+    attempts: Final[list[str]] = []
+
+    async def attempt(candidate: VectorStoreTarget):
+        attempts.append(candidate.store_id)
+        clock.now += 61
+        if candidate == primary:
+            return Failed(candidate, httpx.ConnectError("unavailable"), True)
+        return Served(candidate, "results")
+
+    with sync_total_deadline(60, clock=clock):
+        outcome: Final = asyncio.run(execute_with_vector_store_fallbacks(plan, attempt, cache=cache, clock=clock))
+    assert attempts == [primary.store_id, backup.store_id]
+    assert outcome == Served(backup, "results", 1)
+
+
 def test_terminal_http_status_takes_precedence_over_chained_transport_error():
     primary: Final = target("bad-request-primary")
     error: Final = litellm.BadRequestError(

@@ -431,6 +431,47 @@ async fn spend_logs_off_queue_only_the_charge(golden: (Json, Json)) {
 }
 
 #[rstest]
+#[case::free_read_under_the_creation_id("aget_responses", true, 0.0, false)]
+#[case::free_cancel_under_the_creation_id("acancel_responses", true, 0.0, false)]
+#[case::free_read_under_its_own_id("aget_responses", false, 0.0, true)]
+#[case::billed_read_under_the_creation_id("aget_responses", true, 0.25, true)]
+#[case::creation("aresponses", true, 0.0, true)]
+#[tokio::test]
+async fn a_free_response_read_under_the_creation_id_queues_only_its_charge(
+    golden: (Json, Json),
+    #[case] call_type: &str,
+    #[case] security_disabled: bool,
+    #[case] cost: f64,
+    #[case] logged: bool,
+) {
+    let (config, mut row) = golden;
+    row["call_type"] = json!(call_type);
+    let harness = harness(Store::default());
+    let mut request = success(&config, row);
+    request["settings"]["disable_responses_id_security"] = json!(security_disabled);
+
+    let ran = run(
+        &harness,
+        input(Hook::AttemptEnded, request, priced(cost), None),
+        false,
+    )
+    .await;
+
+    let rows = queued(&harness);
+    assert_eq!(rows.len(), 1);
+    let stored = row_json(&rows[0]);
+    assert_eq!(stored["accounting_log_disabled"], json!(!logged));
+    assert_eq!(stored["request_id"] == json!(REQUEST_ID), logged);
+    assert!(stored["accounting_payload"].is_object());
+    assert_eq!(stored.get("metadata").is_some(), logged);
+    assert!(call(&ran.calls, "accounting_context")["built"].is_object());
+    assert_eq!(
+        call(&ran.calls, "after_write")["spend_logs_kept"],
+        json!(logged)
+    );
+}
+
+#[rstest]
 #[tokio::test]
 async fn a_charged_reservation_is_settled_and_written_back(golden: (Json, Json)) {
     let (config, row) = golden;
@@ -709,6 +750,39 @@ async fn a_failed_attempt_is_left_to_the_fallback(golden: (Json, Json)) {
     run(&harness, hook, false).await;
 
     assert!(queued(&harness).is_empty());
+}
+
+#[rstest]
+#[case::above_u64("12345678901234567890123")]
+#[case::below_i64("-9223372036854775809")]
+#[tokio::test]
+async fn an_integer_beyond_64_bits_in_the_request_body_is_stored_as_the_number_the_caller_sent(
+    golden: (Json, Json),
+    #[case] digits: &str,
+) {
+    let (config, mut row) = golden;
+    row["stores_prompts"] = json!(true);
+    row["litellm_params"]["proxy_server_request"] =
+        json!({"body": {"count": litellm_host::raw_json::encode(digits)}});
+    let harness = harness(Store::default());
+
+    run(
+        &harness,
+        input(
+            Hook::AttemptEnded,
+            success(&config, row),
+            priced(0.25),
+            None,
+        ),
+        false,
+    )
+    .await;
+
+    let stored = row_json(&queued(&harness)[0])["proxy_server_request"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(stored, format!("{{\"count\": {digits}}}"));
 }
 
 #[rstest]

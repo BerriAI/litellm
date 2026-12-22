@@ -12,6 +12,7 @@ use axum::{http::StatusCode, response::Response};
 use futures_util::StreamExt;
 use litellm_framer::sse::SseBlock;
 use litellm_gateway_auth::Authenticated;
+use litellm_gateway_auth_core::AuthzDenial;
 use litellm_host::interceptors::Cost;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
 use litellm_router_core::{Deployment, RouterResponse};
@@ -52,6 +53,17 @@ impl Refusal {
             status,
             message: message.into(),
             ..Self::default()
+        }
+    }
+
+    /// The `ModelAccessDeniedProxyException` the proxy raises while it authenticates a caller
+    /// whose own model list refuses the model.
+    pub fn model_access(denial: &AuthzDenial) -> Self {
+        let AuthzDenial::ModelAccess { list, .. } = denial;
+        Self {
+            kind: Some(record::denied_type(*list).to_owned()),
+            at_authentication: true,
+            ..Self::new(StatusCode::FORBIDDEN, denial.to_string())
         }
     }
 }

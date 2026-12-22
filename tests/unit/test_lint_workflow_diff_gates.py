@@ -395,7 +395,6 @@ CONSUMERS: Final = MappingProxyType(
         "test-unit.yml:unit-python-310": Consumer(
             _schema_base_commit_and_its_type_in_the_checkout, _merge_base_as_a_commit
         ),
-        "spend-logs-guard.yml:spend-logs-guard": Consumer(_guard_base_argument_and_checkout, _merge_base_and_tip),
         "cost-map-guard.yml:cost-map-guard": Consumer(_guard_base_argument_and_checkout, _merge_base_and_tip),
     }
 )

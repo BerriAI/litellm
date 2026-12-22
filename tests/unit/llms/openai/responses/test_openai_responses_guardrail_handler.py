@@ -43,6 +43,9 @@ from litellm.llms.openai.responses.guardrail_translation.handler import (
     OpenAIResponsesHandler,
 )
 from litellm.llms.openai.responses.guardrail_translation.tool_merge import merge_guardrailed_tools
+from litellm.llms.fireworks_ai.responses.transformation import FireworksAIResponsesAPIConfig
+from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+from litellm.types.router import GenericLiteLLMParams
 from litellm.litellm_core_utils.tool_fields import chat_member_name
 from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
 from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
@@ -547,6 +550,51 @@ class TestOpenAIResponsesHandlerInputProcessing:
         assert result["instructions"] == original["instructions"]
         assert result["input"] == original["input"]
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("extra_fields", "replayed"),
+        [
+            ({}, False),
+            ({"cache_control": {"type": "ephemeral"}}, False),
+            ({"provider_specific_fields": {"source": "client"}}, False),
+            ({"role": "developer", "content": "persimmon orchard"}, True),
+            ({"content": "persimmon orchard"}, True),
+        ],
+        ids=[
+            "gemini_search",
+            "with_cache_control",
+            "with_provider_specific_fields",
+            "with_role_and_content",
+            "with_content",
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("config", "model"),
+        [(OpenAIResponsesAPIConfig(), "gpt-6.2-sol"), (FireworksAIResponsesAPIConfig(), "kimi-k3")],
+        ids=["openai", "fireworks_ai"],
+    )
+    async def test_a_resent_search_item_reaches_the_provider_only_when_the_guardrail_saw_it(
+        self, extra_fields: dict[str, object], replayed: bool, config: OpenAIResponsesAPIConfig, model: str
+    ) -> None:
+        search: Final = {**gemini_web_search_calls("resp_1", ["persimmon tree"])[0].model_dump(), **extra_fields}
+        history: Final = [search, {"role": "user", "content": "Which fruit?"}]
+        guardrail: Final = RecordingMaskingGuardrail(guardrail_name="recorder")
+
+        await OpenAIResponsesHandler().process_input_messages(
+            {"model": model, "input": copy.deepcopy(history)}, guardrail
+        )
+        request: Final = config.transform_responses_api_request(
+            model=model,
+            input=copy.deepcopy(history),
+            response_api_optional_request_params={},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+
+        guardrail_saw_it: Final = "persimmon" in json.dumps(guardrail.seen_message_contents, default=str)
+        assert guardrail_saw_it == ("persimmon" in json.dumps(request, default=str))
+        assert guardrail_saw_it == replayed
+
 
 def _skipping_system(guardrail: CustomGuardrail) -> CustomGuardrail:
     guardrail.skip_system_message_in_guardrail = True
@@ -1030,7 +1078,7 @@ class TestToolResultItemsReachTextsGuardrails:
         assert result["input"][2]["output"] == {"result": "sunny"}
 
     @pytest.mark.asyncio
-    async def test_tool_result_without_call_id_is_left_out_like_its_structured_row(self) -> None:
+    async def test_tool_result_without_call_id_is_scanned_and_masked_like_its_structured_row(self) -> None:
         guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
         call_item, output_type = _TOOL_TURNS[0]
         orphan: Final = {"type": output_type, "output": "SECRET orphan"}
@@ -1046,9 +1094,9 @@ class TestToolResultItemsReachTextsGuardrails:
 
         result: Final = await OpenAIResponsesHandler().process_input_messages(request, guardrail)
 
-        assert guardrail.seen_texts == [["Weather?", "SECRET forecast"]]
-        assert "SECRET orphan" not in guardrail.seen_message_contents[0]
-        assert result["input"][2] == orphan
+        assert guardrail.seen_texts == [["Weather?", "SECRET orphan", "SECRET forecast"]]
+        assert "SECRET orphan" in guardrail.seen_message_contents[0]
+        assert result["input"][2]["output"] == "SECRET orphan [GUARDRAILED]"
         assert result["input"][3]["output"] == "SECRET forecast [GUARDRAILED]"
 
     @pytest.mark.asyncio
@@ -2350,6 +2398,26 @@ class TestOpenAIResponsesHandlerStreamingOutputProcessing:
 
         # Should return the responses unchanged
         assert result == responses_so_far
+
+    @pytest.mark.asyncio
+    async def test_streamed_text_fallback_sends_the_response_model_to_the_guardrail(self):
+        handler: Final = OpenAIResponsesHandler()
+        guardrail: Final = MockRecordingGuardrail(guardrail_name="test")
+
+        await handler.process_output_streaming_response(
+            responses_so_far=[
+                {"type": "response.output_text.delta", "item_id": "msg_1", "content_index": 0, "delta": "Hello"},
+                {"type": "response.output_text.delta", "item_id": "msg_1", "content_index": 0, "delta": " world"},
+                {
+                    "type": "response.completed",
+                    "response": {"id": "resp_1", "model": "gpt-5.4-mini", "output": [], "status": "completed"},
+                },
+            ],
+            guardrail_to_apply=guardrail,
+            litellm_logging_obj=None,
+        )
+
+        assert guardrail.seen_inputs == [{"texts": ["Hello world"], "model": "gpt-5.4-mini"}]
 
     @pytest.mark.asyncio
     async def test_process_output_streaming_response_with_valid_output(self):
@@ -3829,6 +3897,26 @@ class TestStructuredMessagesWriteBack:
         assert "instructions" not in result
 
     @pytest.mark.asyncio
+    async def test_a_rewrite_never_turns_a_resent_gemini_web_search_into_text(self) -> None:
+        searches: Final = [
+            search.model_dump() for search in gemini_web_search_calls("resp_1", ["persimmon tree", "fig tree"])
+        ]
+        data: Final = {
+            "model": "gemini/gemini-3.8-flash",
+            "input": [
+                {"role": "user", "content": "memo " * 400},
+                *searches,
+                {"role": "assistant", "content": "A fig grows nearby."},
+                {"role": "user", "content": "Which fruit?"},
+            ],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, StructuredRewriteGuardrail())
+
+        assert _texts(next(item for item in result["input"] if item.get("role") == "user")) == [COMPRESSED_MARKER]
+        assert [item for item in result["input"] if "tree" in str(item) and item not in searches] == []
+
+    @pytest.mark.asyncio
     async def test_rows_the_guardrail_left_alone_keep_their_cache_control_past_the_provider_cap(self):
         handler = OpenAIResponsesHandler()
         ephemeral = {"type": "ephemeral"}
@@ -3954,6 +4042,38 @@ class TestStructuredMessagesWriteBack:
         assert result["input"][4]["call_id"] == "call_exec"
         assert COMPRESSED_MARKER in str(result["input"][4]["output"])
         assert len(result["input"]) == 5
+
+    @pytest.mark.asyncio
+    async def test_codex_additional_tools_survive_a_rewrite_that_rebuilds_the_input(self):
+        additional_tools_item = {
+            "type": "additional_tools",
+            "role": "developer",
+            "tools": [{"type": "function", "name": "shell", "parameters": {"type": "object", "properties": {}}}],
+        }
+        function_call_item = {"type": "function_call", "call_id": "c1", "name": "shell", "arguments": '{"cmd":"ls"}'}
+        function_call_output_item = {"type": "function_call_output", "call_id": "c1", "output": "a.txt"}
+        data = {
+            "model": "gpt-5.6",
+            "input": [
+                additional_tools_item,
+                {"role": "user", "content": "run ls"},
+                {"role": "assistant", "content": "I will list the files."},
+                function_call_item,
+                function_call_output_item,
+                {"role": "user", "content": "now run pwd"},
+            ],
+        }
+
+        result = await OpenAIResponsesHandler().process_input_messages(data, AssistantRewriteGuardrail())
+
+        assert result["input"] == [
+            additional_tools_item,
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "run ls"}]},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": COMPRESSED_MARKER}]},
+            function_call_item,
+            function_call_output_item,
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "now run pwd"}]},
+        ]
 
     @pytest.mark.asyncio
     async def test_web_search_call_item_preserved_verbatim(self):
@@ -4652,7 +4772,11 @@ class TestOpenAIResponsesHandlerNamespaceTools:
     @pytest.mark.parametrize("top_level", [False, True], ids=["sibling_member", "top_level_function"])
     async def test_scanning_tools_whose_chat_names_collide_leaves_them_for_the_route_to_judge(self, top_level: bool):
         namespace: Final = "mcp__codex_apps__codex_document_control"
-        long_member: Final = {"type": "function", "name": "_get_document_tool_schemas", "parameters": {"type": "object"}}
+        long_member: Final = {
+            "type": "function",
+            "name": "_get_document_tool_schemas",
+            "parameters": {"type": "object"},
+        }
         shortened: Final = chat_member_name(namespace, long_member["name"])
         colliding: Final = {
             "type": "function",
@@ -6367,7 +6491,7 @@ class TestReasoningOutputReachesOutputGuardrails:
         done: Final = GenericEvent(type="response.reasoning_text.done", text="a persimmon", **position)
         part_done: Final = ContentPartDoneEvent(
             type=ResponsesAPIStreamEvents.CONTENT_PART_DONE,
-            part=ContentPartDonePartReasoningText(type="reasoning_text", reasoning="a persimmon"),
+            part=ContentPartDonePartReasoningText(type="reasoning_text", text="a persimmon"),
             **position,
         )
         sdk_part_done: Final = GenericEvent(
@@ -6387,9 +6511,33 @@ class TestReasoningOutputReachesOutputGuardrails:
 
         assert [event.delta for event in deltas] == ["a [MASKED]", ""]
         assert done.text == "a [MASKED]"
-        assert part_done.part.reasoning == "a [MASKED]"
+        assert part_done.part.text == "a [MASKED]"
         assert sdk_part_done.part["text"] == "a [MASKED]"
         assert item_done["item"]["content"][0]["text"] == "a [MASKED]"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("event_type", ["response.content_part.added", "response.content_part.done"])
+    @pytest.mark.parametrize(
+        "part",
+        [
+            {"type": "reasoning_text", "reasoning": "a persimmon"},
+            {"type": "reasoning_text", "reasoning": "a persimmon", "text": "a persimmon"},
+        ],
+    )
+    async def test_a_reasoning_part_that_carries_its_text_under_reasoning_is_masked(
+        self, event_type: str, part: dict[str, str]
+    ) -> None:
+        event: Final = {"type": event_type, "output_index": 0, "content_index": 0, "part": dict(part)}
+        item: Final = {
+            "id": "rs_1",
+            "type": "reasoning",
+            "summary": [],
+            "content": [{"type": "reasoning_text", "text": "a persimmon"}],
+        }
+
+        await _deliver([event, _completed_event(item)])
+
+        assert event["part"] == {key: ("a [MASKED]" if key != "type" else value) for key, value in part.items()}
 
     @pytest.mark.asyncio
     async def test_a_reasoning_part_done_event_with_no_part_does_not_stop_the_mask(self) -> None:
@@ -6414,7 +6562,7 @@ class TestReasoningOutputReachesOutputGuardrails:
             item_id="rs_1",
             output_index=0,
             content_index=0,
-            part=ContentPartDonePartReasoningText(type="reasoning_text", reasoning="a persimmon"),
+            part=ContentPartDonePartReasoningText(type="reasoning_text", text="a persimmon"),
         )
         announced_empty: Final = {
             "type": "response.content_part.added",
@@ -6435,7 +6583,7 @@ class TestReasoningOutputReachesOutputGuardrails:
 
         await _deliver([announced, announced_empty, _completed_event(item)])
 
-        assert announced.part.reasoning == "a [MASKED]"
+        assert announced.part.text == "a [MASKED]"
         assert announced_empty["part"]["text"] == ""
 
     @pytest.mark.asyncio
@@ -7699,7 +7847,6 @@ class TestRefusalPartsReachTextGuardrails:
         )
 
         assert (events[0].delta, events[1].refusal) == (_MASKED_REFUSAL, _MASKED_REFUSAL)
-
 
 
 def test_a_refusal_done_event_alone_supplies_the_text_to_scan() -> None:

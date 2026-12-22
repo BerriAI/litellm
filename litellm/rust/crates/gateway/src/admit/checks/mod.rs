@@ -23,6 +23,7 @@ use super::{Admit, Refused};
 use crate::host::RustRows;
 
 pub(super) use body::{end_user_id, fields as body_fields};
+pub(super) use head::is_messages;
 pub(super) use model::model;
 
 /// Why one request goes to Python: the reason the client is told, and the setting or trait behind
@@ -52,6 +53,7 @@ pub(super) const HEAD: &[fn(&Admit, &Parts) -> Option<Reason>] = &[
     head::route,
     head::forwarded_for,
     head::headers,
+    head::unsendable_forwarded_header,
 ];
 /// A scrape of `/metrics` reads no caller and no body here, since the metrics app checks its
 /// allowlists and credential itself: in front of Python it goes to Python, and standalone it is

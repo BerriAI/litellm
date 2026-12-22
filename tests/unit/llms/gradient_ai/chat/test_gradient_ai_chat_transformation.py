@@ -1,6 +1,10 @@
+import json
+
+import httpx
 import pytest
+import respx
 
-
+import litellm
 from litellm.llms.gradient_ai.chat.transformation import (
     GradientAIConfig,
     GRADIENT_AI_SERVERLESS_ENDPOINT,
@@ -115,3 +119,43 @@ def test_get_complete_url_ignores_a_trailing_slash_on_api_base(monkeypatch, conf
         stream=False,
     )
     assert url == expected_url
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    ("passthrough_params", "forwarded_params"),
+    [({"max_retries": 2}, {}), ({"user": "user-1"}, {"user": "user-1"})],
+)
+def test_completion_sends_request_when_caller_sets_provider_unvalidated_params(
+    monkeypatch, passthrough_params, forwarded_params
+):
+    monkeypatch.delenv("GRADIENT_AI_AGENT_ENDPOINT", raising=False)
+    messages = [{"role": "user", "content": "hi"}]
+    route = respx.post(f"{GRADIENT_AI_SERVERLESS_ENDPOINT}/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-gradient",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "test-model",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
+            },
+        )
+    )
+
+    response = litellm.completion(
+        model="gradient_ai/test-model",
+        messages=messages,
+        api_key="test-key",
+        temperature=0.5,
+        **passthrough_params,
+    )
+
+    assert response.choices[0].message.content == "ok"
+    assert json.loads(route.calls.last.request.content) == {
+        "model": "test-model",
+        "messages": messages,
+        "temperature": 0.5,
+        **forwarded_params,
+    }

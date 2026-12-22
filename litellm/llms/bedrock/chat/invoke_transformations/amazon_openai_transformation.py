@@ -7,18 +7,24 @@ Model format: bedrock/openai/<model-id>
 Example: bedrock/openai/arn:aws:bedrock:us-east-1:123456789012:imported-model/abc123
 """
 
-from collections.abc import Mapping
+import json
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final
 
 import httpx
 
+from litellm.litellm_core_utils.get_litellm_params import stored_control_options
+from litellm.litellm_core_utils.logging_utils import track_llm_api_timing
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+from litellm.llms.bedrock.chat.invoke_handler import make_call, make_sync_call
 from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.llms.bedrock.request_metadata import (
     bedrock_request_metadata_headers,
     merge_bedrock_invoke_headers,
 )
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.passthrough.utils import CommonUtils
 from litellm.types.llms.openai import AllMessageValues
@@ -182,3 +188,87 @@ class AmazonBedrockOpenAIConfig(OpenAIGPTConfig, BaseAWSLLM):
     ) -> BedrockError:
         """Return the appropriate error class for Bedrock."""
         return BedrockError(status_code=status_code, message=error_message, headers=headers)
+
+    @property
+    def has_custom_stream_wrapper(self) -> bool:
+        return True
+
+    @property
+    def supports_stream_param_in_request_body(self) -> bool:
+        return False
+
+    @track_llm_api_timing()
+    async def get_async_custom_stream_wrapper(
+        self,
+        model: str,
+        custom_llm_provider: str,
+        logging_obj: LiteLLMLoggingObj,
+        api_base: str,
+        headers: Mapping[str, object],
+        data: Mapping[str, object],
+        messages: Sequence[AllMessageValues],
+        client: AsyncHTTPHandler | None = None,
+        json_mode: bool | None = None,
+        signed_json_body: bytes | None = None,
+        *,
+        litellm_params: Mapping[str, object],
+        timeout: float | httpx.Timeout | None = None,
+    ) -> CustomStreamWrapper:
+        completion_stream, response_headers = await make_call(
+            client=client,
+            api_base=api_base,
+            headers=dict(headers),
+            data=json.dumps(data),
+            signed_json_body=signed_json_body,
+            model=model,
+            messages=list(messages),
+            logging_obj=logging_obj,
+            bedrock_invoke_provider="openai",
+            stream_chunk_size=stored_control_options(litellm_params).stream_chunk_size,
+            timeout=timeout,
+        )
+        return CustomStreamWrapper(
+            completion_stream=completion_stream,
+            model=model,
+            custom_llm_provider="bedrock",
+            logging_obj=logging_obj,
+            _response_headers=response_headers,
+        )
+
+    @track_llm_api_timing()
+    def get_sync_custom_stream_wrapper(
+        self,
+        model: str,
+        custom_llm_provider: str,
+        logging_obj: LiteLLMLoggingObj,
+        api_base: str,
+        headers: Mapping[str, object],
+        data: Mapping[str, object],
+        messages: Sequence[AllMessageValues],
+        client: HTTPHandler | AsyncHTTPHandler | None = None,
+        json_mode: bool | None = None,
+        signed_json_body: bytes | None = None,
+        *,
+        litellm_params: Mapping[str, object],
+        timeout: float | httpx.Timeout | None = None,
+    ) -> CustomStreamWrapper:
+        completion_stream, response_headers = make_sync_call(
+            client=client if isinstance(client, HTTPHandler) else None,
+            api_base=api_base,
+            headers=dict(headers),
+            data=json.dumps(data),
+            signed_json_body=signed_json_body,
+            model=model,
+            messages=list(messages),
+            logging_obj=logging_obj,
+            bedrock_invoke_provider="openai",
+            stream_chunk_size=stored_control_options(litellm_params).stream_chunk_size,
+            timeout=timeout,
+        )
+        return CustomStreamWrapper(
+            completion_stream=completion_stream,
+            model=model,
+            custom_llm_provider="bedrock",
+            logging_obj=logging_obj,
+            _response_headers=response_headers,
+        )

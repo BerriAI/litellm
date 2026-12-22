@@ -1,4 +1,4 @@
-from typing import Literal
+from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -7,13 +7,15 @@ from litellm.types.llms.base import LiteLLMBaseModel
 
 from .base import GuardrailConfigModel
 
+DEFAULT_DECISION_MODEL_THRESHOLD: Final = 0.7
+
 
 class DecisionModelCheck(LiteLLMBaseModel):
     """One predicate the decision model scores the request or response against."""
 
     name: str = Field(min_length=1)
     instructions: str = Field(min_length=1)
-    threshold: float = Field(default=0.7, ge=0.0, le=1.0)
+    threshold: float = Field(default=DEFAULT_DECISION_MODEL_THRESHOLD, ge=0.0, le=1.0)
     action: Literal["block", "log"] = "block"
 
     @field_validator("instructions")

@@ -1087,6 +1087,7 @@ def _addressed_config(
 ) -> Path:
     shared: Final = _CONFIG.validate_python(yaml.safe_load((_TESTS_ROOT / "integration/proxy_config.yaml").read_text()))
     wildcard: Final = f"gate-addr-wild-{suffix}"
+    chat_backend: Final = f"openai/{_CHAT_BACKEND_PREFIX}{suffix}"
     wildcard_entries: Final = (
         (
             _routed_entry(f"{wildcard}/*", api_base, "openai/*", {}),
@@ -1102,8 +1103,8 @@ def _addressed_config(
             _routed_entry(
                 names["embed"], api_base, f"openai/gate-addr-backend-{suffix}", {**_EMBED_ONLY, "id": names["embed_id"]}
             ),
-            _routed_entry(names["chat"], api_base, f"openai/{_CHAT_MODEL}", {"mode": "chat", "id": names["chat_id"]}),
-            _routed_entry(names["shared_embed"], api_base, f"openai/{_CHAT_MODEL}", _EMBED_ONLY),
+            _routed_entry(names["chat"], api_base, chat_backend, {"mode": "chat", "id": names["chat_id"]}),
+            _routed_entry(names["shared_embed"], api_base, chat_backend, _EMBED_ONLY),
             *wildcard_entries,
             _routed_entry(names["ghost_primary"], api_base, f"openai/{_EMBEDDING_MODEL}", _EMBED_ONLY),
         ],
@@ -1169,6 +1170,7 @@ def _addressed_proxy(tmp_path_factory: pytest.TempPathFactory, with_wildcards: b
                 {
                     "deployment_id": names["embed_id"],
                     "backend_name": f"openai/gate-addr-backend-{suffix}",
+                    "chat_backend_name": f"openai/{_CHAT_BACKEND_PREFIX}{suffix}",
                     "wildcard_backend_name": f"gate-addr-wild-{suffix}/{_CHAT_MODEL}",
                 }
             ),
@@ -1228,7 +1230,9 @@ def test_embeddings_sent_to_an_embedding_only_deployment_id_or_backend_name_keep
 def test_chat_sent_to_a_chat_capable_deployment_id_or_backend_name_keeps_reaching_the_upstream(
     addressed: _Addressed, address: str
 ) -> None:
-    model: Final = addressed.names["chat_id"] if address == "chat_deployment_id" else f"openai/{_CHAT_MODEL}"
+    model: Final = (
+        addressed.names["chat_id"] if address == "chat_deployment_id" else addressed.addresses["chat_backend_name"]
+    )
     marker: Final = _marker()
     response: Final = addressed.gateway.request("POST", "/v1/chat/completions", _chat_body(model, marker))
     assert response.status_code == 200, response.text

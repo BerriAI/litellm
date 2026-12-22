@@ -203,6 +203,10 @@ async def dashboard_session(
     return auth if auth.user_id == user_id else None
 
 
+def has_key_header(request: Request) -> bool:
+    return any(request.headers.get(name) for name in (*_KEY_HEADERS, *_configured_key_header()))
+
+
 async def page_auth(
     request: Request,
     *,
@@ -210,7 +214,7 @@ async def page_auth(
     key: Callable[[Request, str], Awaitable[UserAPIKeyAuth]] = _key_auth,
 ) -> UserAPIKeyAuth:
     """A key when the caller sends one (the CLI, MCP clients), otherwise the dashboard login the browser holds."""
-    if any(request.headers.get(name) for name in (*_KEY_HEADERS, *_configured_key_header())):
+    if has_key_header(request):
         return await key(request, request.headers.get(SpecialHeaders.openai_authorization.value, ""))
     auth: Final = await session(request)
     if auth is None:
