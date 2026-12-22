@@ -6,7 +6,7 @@ import os
 import random
 import traceback
 import types
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Final
 
@@ -86,6 +86,10 @@ class LangsmithLogger(CustomBatchLogger):
             create_mock_langsmith_client()
             verbose_logger.debug("[LANGSMITH MOCK] LangSmith logger initialized in mock mode")
 
+        self._configured_api_key = langsmith_api_key
+        self._configured_project = langsmith_project
+        self._configured_base_url = langsmith_base_url
+        self._configured_tenant_id = langsmith_tenant_id
         self.default_credentials = self.get_credentials_from_env(
             langsmith_api_key=langsmith_api_key,
             langsmith_project=langsmith_project,
@@ -407,10 +411,10 @@ class LangsmithLogger(CustomBatchLogger):
 
         This was added to support key/team based logging on langsmith
         """
-        if not self.log_queue:
-            return
+        await self._send_queue_objects(tuple(self.log_queue))
 
-        batch_groups: Final = self._group_batches_by_credentials()
+    async def _send_queue_objects(self, queue_objects: Sequence[LangsmithQueueObject]) -> None:
+        batch_groups: Final = self._group_batches_by_credentials(queue_objects)
         for batch_group in batch_groups.values():
             await self._log_batch_on_langsmith(
                 credentials=batch_group.credentials,
@@ -468,17 +472,20 @@ class LangsmithLogger(CustomBatchLogger):
                 if self.is_mock_mode:
                     verbose_logger.debug("[LANGSMITH MOCK] Batch of %s runs successfully mocked", len(elements_to_log))
                 else:
-                    verbose_logger.debug("Batch of %s runs successfully created", len(self.log_queue))
+                    verbose_logger.debug("Batch of %s runs successfully created", len(queue_objects))
         except httpx.HTTPStatusError as e:
             verbose_logger.exception("Langsmith HTTP Error: %s - %s", e.response.status_code, e.response.text)
         except Exception:
             verbose_logger.exception("Langsmith Layer Error - %s", traceback.format_exc())
 
-    def _group_batches_by_credentials(self) -> dict[CredentialsKey, BatchGroup]:
+    def _group_batches_by_credentials(
+        self, queue_objects: Sequence[LangsmithQueueObject] | None = None
+    ) -> dict[CredentialsKey, BatchGroup]:
         """Groups queue objects by credentials using a proper key structure"""
         log_queue_by_credentials: Final[dict[CredentialsKey, BatchGroup]] = {}
 
-        for queue_object in self.log_queue:
+        pending: Final[Sequence[LangsmithQueueObject]] = self.log_queue if queue_objects is None else queue_objects
+        for queue_object in pending:
             credentials = queue_object["credentials"]
             # if credential missing, skip - log warning
             if credentials["LANGSMITH_API_KEY"] is None or credentials["LANGSMITH_PROJECT"] is None:
@@ -524,35 +531,47 @@ class LangsmithLogger(CustomBatchLogger):
         standard_callback_dynamic_params: Final[StandardCallbackDynamicParams | None] = kwargs.get(
             "standard_callback_dynamic_params", None
         )
-        if standard_callback_dynamic_params is not None:
-            credentials = self.get_credentials_from_env(
-                langsmith_api_key=standard_callback_dynamic_params.get("langsmith_api_key", None),
-                langsmith_project=standard_callback_dynamic_params.get("langsmith_project", None),
-                langsmith_base_url=standard_callback_dynamic_params.get("langsmith_base_url", None),
-                langsmith_tenant_id=standard_callback_dynamic_params.get("langsmith_tenant_id", None),
-                allow_env_credentials=standard_callback_dynamic_params.get("langsmith_base_url", None) is None,
+        if standard_callback_dynamic_params is None:
+            return self.default_credentials
+        api_key: Final = standard_callback_dynamic_params.get("langsmith_api_key", None)
+        project: Final = standard_callback_dynamic_params.get("langsmith_project", None)
+        base_url: Final = standard_callback_dynamic_params.get("langsmith_base_url", None)
+        tenant_id: Final = standard_callback_dynamic_params.get("langsmith_tenant_id", None)
+        if base_url is not None:
+            return self.get_credentials_from_env(
+                langsmith_api_key=api_key,
+                langsmith_project=project,
+                langsmith_base_url=base_url,
+                langsmith_tenant_id=tenant_id,
+                allow_env_credentials=False,
             )
-        else:
-            credentials = self.default_credentials
-        return credentials
+        return self.get_credentials_from_env(
+            langsmith_api_key=api_key or self._configured_api_key,
+            langsmith_project=project or self._configured_project,
+            langsmith_base_url=self._configured_base_url,
+            langsmith_tenant_id=tenant_id or self._configured_tenant_id,
+        )
 
     def _send_batch(self):
-        """Calls async_send_batch in an event loop"""
-        if not self.log_queue:
+        """Sends the queued events and removes them from the queue"""
+        if not self.log_queue or self.flush_lock.locked():
             return
 
         try:
-            # Try to get the existing event loop
             loop: Final = asyncio.get_event_loop()
-            if loop.is_running():
-                # If we're already in an event loop, create a task
-                asyncio.create_task(self.async_send_batch())
-            else:
-                # If no event loop is running, run the coroutine directly
-                loop.run_until_complete(self.async_send_batch())
         except RuntimeError:
-            # If we can't get an event loop, create a new one
-            asyncio.run(self.async_send_batch())
+            asyncio.run(self._send_queue_objects(self._take_queue_objects()))
+            return
+
+        if loop.is_running():
+            asyncio.create_task(self.flush_queue())
+        else:
+            loop.run_until_complete(self._send_queue_objects(self._take_queue_objects()))
+
+    def _take_queue_objects(self) -> tuple[LangsmithQueueObject, ...]:
+        taken: Final = tuple(self.log_queue)
+        del self.log_queue[: len(taken)]
+        return taken
 
     def get_run_by_id(self, run_id: object) -> object:
         langsmith_api_key: Final = self.default_credentials["LANGSMITH_API_KEY"]

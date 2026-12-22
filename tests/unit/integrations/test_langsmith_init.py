@@ -684,3 +684,76 @@ async def test_events_appended_during_flush_are_not_dropped():
         if logger._flush_task is not None:
             logger._flush_task.cancel()
             await asyncio.gather(logger._flush_task, return_exceptions=True)
+
+
+class TestLangsmithRequestCredentials:
+    @pytest.fixture
+    def logger(self, monkeypatch: pytest.MonkeyPatch) -> LangsmithLogger:
+        for name in ("LANGSMITH_API_KEY", "LANGSMITH_PROJECT", "LANGSMITH_BASE_URL", "LANGSMITH_TENANT_ID"):
+            monkeypatch.delenv(name, raising=False)
+        return LangsmithLogger(
+            langsmith_api_key="ctor-key",
+            langsmith_project="ctor-project",
+            langsmith_base_url="https://ctor.example",
+            langsmith_tenant_id="ctor-tenant",
+        )
+
+    def test_constructor_credentials_apply_when_the_request_sets_none(self, logger: LangsmithLogger) -> None:
+        assert (
+            logger._get_credentials_to_use_for_request(kwargs={"standard_callback_dynamic_params": {}})
+            == logger.default_credentials
+        )
+
+    def test_a_request_field_overrides_only_that_constructor_field(self, logger: LangsmithLogger) -> None:
+        credentials: Final = logger._get_credentials_to_use_for_request(
+            kwargs={"standard_callback_dynamic_params": {"langsmith_project": "team-project"}}
+        )
+
+        assert credentials == {**logger.default_credentials, "LANGSMITH_PROJECT": "team-project"}
+
+
+@pytest.mark.parametrize("inside_running_loop", [False, True])
+def test_sync_logging_sends_each_event_once(monkeypatch: pytest.MonkeyPatch, inside_running_loop: bool) -> None:
+    batches: Final[list[list[str]]] = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        batches.append([run["name"] for run in json.loads(request.content)["post"]])
+        return httpx.Response(200, json={})
+
+    logger: Final = LangsmithLogger(langsmith_api_key="key", langsmith_base_url="https://langsmith.example")
+    logger.batch_size = 2
+    logger.async_httpx_client = AsyncHTTPHandler()
+    logger.async_httpx_client.client = httpx.AsyncClient(transport=httpx.MockTransport(record))
+
+    def log(name: str) -> None:
+        logger.log_success_event(_sync_event(name), None, datetime.now(), datetime.now())
+
+    async def log_all_inside_a_loop() -> None:
+        for name in ("a", "b", "c", "d"):
+            log(name)
+            await asyncio.sleep(0)
+        await asyncio.gather(*(task for task in asyncio.all_tasks() if task is not asyncio.current_task()))
+
+    if inside_running_loop:
+        asyncio.run(log_all_inside_a_loop())
+    else:
+        for name in ("a", "b", "c", "d"):
+            log(name)
+
+    assert sorted(name for batch in batches for name in batch) == ["a", "b", "c", "d"]
+    assert logger.log_queue == []
+
+
+def _sync_event(name: str) -> dict[str, object]:
+    return {
+        "litellm_params": {"metadata": {"run_name": name}},
+        "standard_logging_object": {
+            "messages": [{"role": "user", "content": name}],
+            "metadata": {},
+            "response": {"content": name},
+            "error_str": None,
+            "startTime": 1.0,
+            "endTime": 2.0,
+            "request_tags": [],
+        },
+    }
