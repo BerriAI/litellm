@@ -614,6 +614,27 @@ def anthropic_inline_document(document: Mapping[str, object]) -> InlineDocument 
             return None
 
 
+def anthropic_document_text(document: Mapping[str, object]) -> str | None:
+    match document.get("source"):
+        case {"type": "text", "data": str() as data} if data:
+            return data
+        case {"type": "content", "content": str() as text} if text:
+            return text
+        case {"type": "content", "content": list() as parts}:
+            texts: Final = tuple(_text_block_text(part) for part in parts)
+            return "\n".join(text for text in texts if text is not None) if texts and None not in texts else None
+        case _:
+            return None
+
+
+def _text_block_text(block: object) -> str | None:
+    match block:
+        case {"type": "text", "text": str() as text}:
+            return text
+        case _:
+            return None
+
+
 def is_pdf_file_part(part: object) -> bool:
     match part:
         case {"type": "file", "file": {"file_data": str() as file_data}} if file_data.startswith("data:"):

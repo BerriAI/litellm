@@ -11,7 +11,10 @@ from typing_extensions import assert_never
 
 import litellm
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
-from litellm.litellm_core_utils.prompt_templates.common_utils import is_unrendered_block_without_text
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    anthropic_document_text,
+    is_unrendered_block_without_text,
+)
 from litellm.litellm_core_utils.prompt_templates.factory import sanitize_anthropic_tool_use_id
 from litellm.types.utils import TokenCountMessagesFormat
 
@@ -61,6 +64,8 @@ def _block_label(block: JsonValue, convertible: frozenset[str]) -> str | None:
         return None
     if block_type not in convertible:
         return block_type
+    if block_type == "document" and anthropic_document_text(block) is not None:
+        return None
     return _source_label(block_type, block.get("source")) if block_type in _SOURCED_BLOCK_TYPES else None
 
 

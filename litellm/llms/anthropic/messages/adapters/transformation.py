@@ -164,6 +164,7 @@ def create_tool_name_mapping(
 from openai.types.chat.chat_completion_chunk import Choice as OpenAIStreamingChoice
 
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    anthropic_document_text,
     anthropic_inline_document,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import (
@@ -1879,6 +1880,8 @@ class LiteLLMAnthropicMessagesAdapter:
             case "text":
                 text: Final = tool_result_text_part(block)
                 return None if text is None else ChatCompletionTextObject(type="text", text=text)
+            case "document" if (document_text := anthropic_document_text(block)) is not None:
+                return ChatCompletionTextObject(type="text", text=document_text)
             case "image" | "document":
                 return self._source_image_url_part(block.get("source"))
             case "tool_reference":
@@ -1890,7 +1893,10 @@ class LiteLLMAnthropicMessagesAdapter:
 
     def _translate_anthropic_document_to_openai(
         self, document: Mapping[str, object]
-    ) -> ChatCompletionFileObject | ChatCompletionImageObject | None:
+    ) -> ChatCompletionFileObject | ChatCompletionImageObject | ChatCompletionTextObject | None:
+        document_text: Final = anthropic_document_text(document)
+        if document_text is not None:
+            return ChatCompletionTextObject(type="text", text=document_text)
         inline_document: Final = anthropic_inline_document(document)
         if inline_document is None:
             return self._source_image_url_part(document.get("source"))

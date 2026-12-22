@@ -25,6 +25,8 @@ _JSON_OBJECTS: Final = TypeAdapter(list[dict[str, JsonValue]])
 
 _PDF: Final = {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQK"}
 _PNG: Final = {"type": "base64", "media_type": "image/png", "data": "aW1hZ2U="}
+_TEXT: Final = {"type": "text", "media_type": "text/plain", "data": "text-notes"}
+_TEXT_BLOCKS: Final = {"type": "content", "content": [{"type": "text", "text": "text-notes"}]}
 
 _CONVERTED_BLOCKS: Final[tuple[tuple[str, Mapping[str, object]], ...]] = (
     ("user", {"type": "text", "text": "hi"}),
@@ -32,6 +34,8 @@ _CONVERTED_BLOCKS: Final[tuple[tuple[str, Mapping[str, object]], ...]] = (
     ("user", {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}}),
     ("user", {"type": "document", "source": _PDF}),
     ("user", {"type": "document", "source": {"type": "url", "url": "https://example.com/a.pdf"}}),
+    ("user", {"type": "document", "source": _TEXT}),
+    ("user", {"type": "document", "source": _TEXT_BLOCKS}),
     ("user", {"type": "tool_result", "tool_use_id": "toolu_01", "content": "42"}),
     ("assistant", {"type": "text", "text": "hi"}),
     ("assistant", {"type": "tool_use", "id": "toolu_01", "name": "lookup", "input": {}}),
@@ -40,7 +44,7 @@ _CONVERTED_BLOCKS: Final[tuple[tuple[str, Mapping[str, object]], ...]] = (
 
 _DROPPED_BLOCKS: Final[tuple[tuple[str, Mapping[str, object], str], ...]] = (
     ("user", {"type": "search_result", "source": "https://example.com", "title": "t", "content": []}, "search_result"),
-    ("user", {"type": "document", "source": {"type": "text", "data": "notes"}}, "document with a text source"),
+    ("user", {"type": "document", "source": {"type": "text", "data": ""}}, "document with a text source"),
     ("user", {"type": "image", "source": {"type": "file", "file_id": "file_01"}}, "image with a file source"),
     ("user", {"type": "image", "source": {"type": "base64", "data": ""}}, "image with an empty base64 source"),
     ("user", {"type": "document"}, "document without a source"),
@@ -98,6 +102,20 @@ def test_a_fallback_block_carrying_text_is_named_because_both_conversions_drop_t
     assert unconvertible_anthropic_blocks([{"role": role, "content": [block]}]) == ("fallback",)
 
 
+@pytest.mark.parametrize("source", (_TEXT, _TEXT_BLOCKS))
+def test_a_text_document_reaches_the_model_as_text_in_its_place(source: Mapping[str, object]) -> None:
+    question: Final = {"type": "text", "text": "What do the notes say?"}
+    messages: Final[list[AllAnthropicPassThroughMessageValues]] = [
+        {"role": "user", "content": [{"type": "document", "source": source}, question]}  # pyright: ignore[reportAssignmentType]  # the TypedDict has no text document source
+    ]
+
+    chat: Final = LiteLLMAnthropicMessagesAdapter().translate_anthropic_messages_to_openai(messages=messages)
+    responses: Final = LiteLLMAnthropicToResponsesAPIAdapter().translate_messages_to_responses_input(messages)
+
+    assert chat == [{"role": "user", "content": [{"type": "text", "text": "text-notes"}, question]}]
+    assert [part["text"] for part in responses[0]["content"]] == ["text-notes", question["text"]]
+
+
 def test_labels_are_listed_once_in_order_and_string_content_is_accepted() -> None:
     messages: Final = [
         {"role": "user", "content": "plain text"},
@@ -137,6 +155,8 @@ _KEPT_INSIDE_TOOL_RESULT: Final[tuple[tuple[Mapping[str, object], str], ...]] = 
     ({"type": "text", "text": "forty-two"}, "forty-two"),
     ({"type": "image", "source": _PNG}, _PNG["data"]),
     ({"type": "document", "source": _PDF}, _PDF["data"]),
+    ({"type": "document", "source": _TEXT}, "text-notes"),
+    ({"type": "document", "source": _TEXT_BLOCKS}, "text-notes"),
 )
 
 _DROPPED_INSIDE_TOOL_RESULT: Final[tuple[tuple[Mapping[str, object], str, str], ...]] = (
@@ -149,11 +169,6 @@ _DROPPED_INSIDE_TOOL_RESULT: Final[tuple[tuple[Mapping[str, object], str, str], 
         },
         "search-snippet",
         "search_result inside a tool_result",
-    ),
-    (
-        {"type": "document", "source": {"type": "text", "data": "text-notes"}},
-        "text-notes",
-        "document with a text source inside a tool_result",
     ),
     ({"type": "tool_reference", "tool_name": "find_docs"}, "find_docs", "tool_reference inside a tool_result"),
 )

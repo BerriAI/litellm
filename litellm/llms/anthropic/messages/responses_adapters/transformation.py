@@ -19,6 +19,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     TOOL_RESULT_IMAGE_BOUNDARY,
     TOOL_RESULT_IMAGE_PLACEHOLDER,
+    anthropic_document_text,
     anthropic_inline_document,
 )
 from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
@@ -525,10 +526,13 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         return {"type": "input_image", "image_url": url, "detail": "auto"}
 
     @staticmethod
-    def _translate_anthropic_document_block_to_file_part(
+    def _translate_anthropic_document_block_to_part(
         block: Mapping[str, object],
     ) -> dict[str, str] | None:  # mutable-ok: API message payload
-        """Convert an Anthropic document block to a Responses input_file part."""
+        """Convert an Anthropic document block to a Responses input_file part, or input_text when it holds text."""
+        document_text: Final = anthropic_document_text(block)
+        if document_text is not None:
+            return {"type": "input_text", "text": document_text}
         inline_document: Final = anthropic_inline_document(block)
         if inline_document is not None:
             return {
@@ -834,7 +838,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
                                     )
                                 )
                         elif btype == "document":
-                            file_part = self._translate_anthropic_document_block_to_file_part(block)
+                            file_part = self._translate_anthropic_document_block_to_part(block)
                             if file_part:
                                 user_parts.append(
                                     with_prompt_cache_breakpoint(file_part, block.get("prompt_cache_breakpoint"))
@@ -851,7 +855,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
                             )
                             document_candidates = (
                                 tuple(
-                                    self._translate_anthropic_document_block_to_file_part(c)
+                                    self._translate_anthropic_document_block_to_part(c)
                                     for c in inner
                                     if isinstance(c, dict) and c.get("type") == "document"
                                 )
