@@ -12,9 +12,24 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.types import Receive, Scope, Send
 
-from litellm.proxy._types import MCPTransport, UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_ObjectPermissionTable, MCPTransport, hash_token
 from litellm.proxy.mcp_server import operations as mcp_operations
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from tests.unit.proxy.rust_auth_stores import FakeKeyStore, RustAuthStores, install_rust_auth_stores
+
+_MASTER_KEY: Final = "master-key"
+# Auth only looks up virtual keys that carry this prefix.
+_CALLER_KEY: Final = "-".join(("sk", "caller"))
+
+
+class _EmptyDatabase:
+    """A Prisma client whose every query finds nothing. Key and permission rows come from the Rust repositories."""
+
+    def __getattr__(self, name: str) -> "_EmptyDatabase":
+        return self
+
+    async def __call__(self, *args: object, **kwargs: object) -> None:
+        return None
 
 
 class _FakeUpstream:
@@ -91,7 +106,7 @@ class _GatewayClient:
             path,
             json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
             headers={
-                "x-litellm-api-key": "Bearer caller",
+                "x-litellm-api-key": f"Bearer {_CALLER_KEY}",
                 "accept": "application/json, text/event-stream",
                 "mcp-protocol-version": "2025-11-25",
                 **(headers or {}),
@@ -130,30 +145,31 @@ async def _single_server_gateway(
     servers: Sequence[MCPServer],
     *,
     setting: bool | None = True,
-    key: UserAPIKeyAuth | None = None,
-    over_budget: bool = False,
+    key: Mapping[str, object] | None = None,
+    grant: LiteLLM_ObjectPermissionTable | None = None,
 ) -> AsyncIterator[_GatewayClient]:
-    """The proxy app in front of ``servers``, with only their HTTP transport and the key lookup faked."""
+    """The proxy app in front of ``servers``, with only their HTTP transport and the database faked."""
     import httpx2
     from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 
-    from litellm import BudgetExceededError
     from litellm.proxy import proxy_server
-    from litellm.proxy.auth.auth_checks import request_skips_budget_checks
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.proxy.mcp_server import server as gateway
-    from litellm.proxy.mcp_server.auth import user_api_key_auth_mcp
 
-    async def authenticate(api_key: str, request: Request) -> UserAPIKeyAuth:
-        if over_budget and not request_skips_budget_checks(
-            route="/mcp", model=None, llm_router=None, request_body=await request.json()
-        ):
-            raise BudgetExceededError(current_cost=2, max_budget=1)
-        return key or UserAPIKeyAuth(api_key="caller")
-
-    monkeypatch.setattr(user_api_key_auth_mcp, "user_api_key_auth", authenticate)
+    token: Final = hash_token(_CALLER_KEY)
+    permission: Final = {} if grant is None else {"object_permission_id": grant.object_permission_id}
+    keys: Final = FakeKeyStore(rows={token: {"token": token, **(key or {}), **permission}})
+    stores: Final = install_rust_auth_stores(monkeypatch, RustAuthStores(key=keys))
+    if grant is not None:
+        stores.object_permission.seed(grant.object_permission_id, grant)
+    monkeypatch.setattr(proxy_server, "prisma_client", _EmptyDatabase())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(proxy_server, "master_key", _MASTER_KEY)
     settings: Final = {} if setting is None else {"mcp_remove_single_server_prefix": setting}
     monkeypatch.setattr(
-        proxy_server, "general_settings", {"mcp_advertised_versions": ["2025-11-25", "2026-07-28"], **settings}
+        proxy_server,
+        "general_settings",
+        {"mcp_advertised_versions": ["2025-11-25", "2026-07-28"], "supported_db_objects": [], **settings},
     )
     manager: Final = mcp_operations.global_mcp_server_manager
     monkeypatch.setattr(manager, "_upstream_transport", httpx2.ASGITransport(app=upstream))
@@ -257,7 +273,6 @@ async def test_single_server_endpoint_runs_its_own_tool_named_after_another_serv
 async def test_single_server_endpoint_passes_display_names_and_virtual_tools_through(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from litellm.proxy._types import LiteLLM_ObjectPermissionTable
     from litellm.proxy.mcp_server.tool_search import VIRTUAL_TOOL_NAMES
 
     upstream: Final = _FakeUpstream({"demo": ("free", "lookup", "other")}, {"demo": ("Find it",)})
@@ -269,8 +284,7 @@ async def test_single_server_endpoint_passes_display_names_and_virtual_tools_thr
             await client.call("/mcp/demo", tool)
         await client.rpc("/mcp/demo", "prompts/get", {"name": "Find it"})
         assert upstream.ran == [("demo", "lookup"), ("demo", "other"), ("demo", "free"), ("demo", "Find it")]
-    key: Final = UserAPIKeyAuth(api_key="caller", object_permission=grant)
-    async with _single_server_gateway(monkeypatch, upstream, [server], key=key) as client:
+    async with _single_server_gateway(monkeypatch, upstream, [server], grant=grant) as client:
         assert await client.names("/mcp/demo") == sorted(VIRTUAL_TOOL_NAMES)
         found: Final = await client.rpc(
             "/mcp/demo", "tools/call", {"name": "mcp_tool_search", "arguments": {"query": "free"}}
@@ -315,15 +329,13 @@ async def test_single_server_endpoint_keeps_the_prefix_on_a_tool_whose_name_anot
 
 @pytest.mark.asyncio
 async def test_single_server_endpoint_applies_a_keys_tool_allow_list(monkeypatch: pytest.MonkeyPatch) -> None:
-    from litellm.proxy._types import LiteLLM_ObjectPermissionTable
 
     upstream: Final = _FakeUpstream({"demo": ("free", "demo-free")})
     server: Final = _http_server("demo", allow_all_keys=False)
     grant: Final = LiteLLM_ObjectPermissionTable(
         object_permission_id="p", mcp_servers=[server.server_id], mcp_tool_permissions={server.server_id: ["demo-free"]}
     )
-    key: Final = UserAPIKeyAuth(api_key="caller", object_permission=grant)
-    async with _single_server_gateway(monkeypatch, upstream, [server], key=key) as client:
+    async with _single_server_gateway(monkeypatch, upstream, [server], grant=grant) as client:
         assert await client.names("/mcp/demo") == ["demo-free"]
         for tool in ("free", "demo-free"):
             await client.call("/mcp/demo", tool)
@@ -337,7 +349,7 @@ async def test_single_server_endpoint_lets_an_over_budget_key_call_only_free_too
     upstream: Final = _FakeUpstream({"demo": ("free", "paid")})
     prices: Final = {"mcp_server_cost_info": {"tool_name_to_cost_per_query": {"paid": 1.0}}}
     server: Final = _http_server("demo", mcp_info=prices)
-    async with _single_server_gateway(monkeypatch, upstream, [server], over_budget=True) as client:
+    async with _single_server_gateway(monkeypatch, upstream, [server], key={"max_budget": 1, "spend": 2}) as client:
         for tool in ("paid", "free"):
             await client.call("/mcp/demo", tool)
         assert upstream.ran == [("demo", "free")]
@@ -355,8 +367,7 @@ async def test_single_server_endpoint_continues_a_call_that_asked_for_input(monk
         "io.modelcontextprotocol/clientCapabilities": {"elicitation": {}},
     }
     params: Final = {"name": "free", "arguments": {}, "_meta": meta}
-    key: Final = UserAPIKeyAuth(api_key="caller", user_id="u")
-    async with _single_server_gateway(monkeypatch, upstream, [server], key=key) as client:
+    async with _single_server_gateway(monkeypatch, upstream, [server], key={"user_id": "u"}) as client:
         asked: Final = await client.rpc("/mcp/demo", "tools/call", params, headers)
         state: Final = asked["result"]["requestState"]
         await client.rpc("/mcp/demo", "tools/call", {**params, "requestState": state}, headers)
