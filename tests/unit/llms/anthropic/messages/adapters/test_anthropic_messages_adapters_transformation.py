@@ -1778,13 +1778,17 @@ def test_translate_openai_content_to_anthropic_strips_gemini_thought_from_tool_c
     adapter = LiteLLMAnthropicMessagesAdapter()
     result = adapter._translate_openai_content_to_anthropic(choices=openai_choices)
 
-    assert len(result) == 1
-    assert result[0]["type"] == "tool_use"
-    assert result[0]["id"] == base
-    assert THOUGHT_SIGNATURE_SEPARATOR not in result[0]["id"]
-    assert result[0]["name"] == "get_weather"
-    assert result[0]["input"] == {"location": "Boston"}
-    assert result[0]["provider_specific_fields"] == {"signature": sig}
+    assert len(result) == 2
+    assert result[0] == {
+        "type": "redacted_thinking",
+        "data": f"litellm_thought_signature:{sig}",
+    }
+    assert result[1]["type"] == "tool_use"
+    assert result[1]["id"] == base
+    assert THOUGHT_SIGNATURE_SEPARATOR not in result[1]["id"]
+    assert result[1]["name"] == "get_weather"
+    assert result[1]["input"] == {"location": "Boston"}
+    assert result[1]["provider_specific_fields"] == {"signature": sig}
 
 
 def test_translate_openai_content_to_anthropic_keeps_the_providers_tool_call_id():
