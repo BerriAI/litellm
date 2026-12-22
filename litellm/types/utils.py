@@ -1185,6 +1185,14 @@ API_ROUTE_TO_CALL_TYPES: Final[Mapping[str, Sequence[CallTypes]]] = {
         CallTypes.agenerate_content_stream,
         CallTypes.generate_content_stream,
     ),
+    "/v1/models/{model}:generateContent": (
+        CallTypes.agenerate_content,
+        CallTypes.generate_content,
+    ),
+    "/v1/models/{model}:streamGenerateContent": (
+        CallTypes.agenerate_content_stream,
+        CallTypes.generate_content_stream,
+    ),
     # MCP (Model Context Protocol)
     "/mcp/call_tool": [CallTypes.call_mcp_tool],
     # A2A (Agent-to-Agent)
@@ -3974,9 +3982,9 @@ class CostBreakdown(TypedDict, total=False):
     service_tier: str | None
     data_residency: str | None
     vertex_location: ReadOnly[str | None]
-    input_cost: float  # Cost of raw (non-cached) input tokens only
-    cache_read_cost: float  # Cost of cache-read tokens (discounted rate)
-    cache_creation_cost: float  # Cost of cache-write tokens (premium rate)
+    input_cost: float  # Cost of all input tokens (includes cache_read_cost and cache_creation_cost)
+    cache_read_cost: float  # Cost of cache-read tokens (subset of input_cost)
+    cache_creation_cost: float  # Cost of cache-write tokens (subset of input_cost)
     output_cost: float  # Cost of output/completion tokens (includes reasoning if applicable)
     reasoning_cost: float  # Cost of reasoning tokens (subset of output_cost)
     total_cost: ReadOnly[float]  # Total cost (input + output + tool usage + guardrail)

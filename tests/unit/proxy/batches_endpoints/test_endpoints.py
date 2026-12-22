@@ -50,10 +50,13 @@ from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFil
 import litellm
 import litellm.proxy.batches_endpoints.endpoints as endpoints
 import litellm.proxy.proxy_server as proxy_server
+from litellm.caching.dual_cache import DualCache
 from litellm.constants import (
     UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY,
 )
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
+from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.openai_files_endpoints.common_utils import (
     encode_file_id_with_model,
@@ -66,7 +69,7 @@ from litellm.types.llms.openai import BatchJobStatus
 from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
 from litellm.types.utils import CredentialItem, LiteLLMBatch, SpecialEnums
 
-from fastapi import HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.testclient import TestClient
 from starlette.datastructures import Headers, QueryParams
 
@@ -1540,6 +1543,42 @@ async def test_create__exception_carries_the_litellm_call_id(harness, openai_env
     record = next(r for r in caplog.records if "Exception occured" in r.getMessage())
     assert record.litellm_call_id == call_id
     assert call_id in record.getMessage()
+
+
+class _RejectsBeforeTheCall(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> None:
+        rejection: Final = litellm.ServiceUnavailableError(message="budget reached", llm_provider="", model="")
+        rejection.headers = {
+            "Retry-After": "17",
+            "X-Check": "kept",
+            "Set-Cookie": "session=1",
+            "X-LiteLLM-Call-Id": "raised",
+        }
+        raise rejection
+
+
+def test_create_keeps_the_safe_headers_of_a_litellm_error_a_callback_raised(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(proxy_server, "llm_router", None)
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=MagicMock()))
+    monkeypatch.setattr(litellm, "callbacks", [_RejectsBeforeTheCall()])
+    app: Final = FastAPI()
+    app.include_router(endpoints.router)
+    app.add_exception_handler(ProxyException, proxy_server.openai_exception_handler)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth()
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response: Final = client.post(
+            "/v1/batches",
+            json={"input_file_id": "file-plain", "endpoint": "/v1/chat/completions", "completion_window": "24h"},
+            headers={"x-litellm-call-id": "call-1"},
+        )
+
+    assert response.status_code == 503, response.text
+    relayed: Final = {name: response.headers.get(name) for name in ("retry-after", "x-check", "set-cookie")}
+    assert relayed == {"retry-after": "17", "x-check": "kept", "set-cookie": None}, response.headers
+    assert response.headers.get_list("x-litellm-call-id") == ["call-1"]
 
 
 _UPSTREAM_BATCH_CREATE: Final = httpx.Request("POST", "https://api.openai.com/v1/batches")
