@@ -988,14 +988,11 @@ def _requested_model_name(
     response_obj: object,
 ) -> str | None:
     """The model name the request was gated on: a team-scoped deployment's public name, since the router renames
-    its model group to a unique internal one, else the model group, else the deployment's model, which for a
-    FireRouter call is the model the call asked for, since the logged model is the one FireRouter served."""
-    team_public_model_name: Final = _metadata_value(metadata.get("model_info"), "team_public_model_name")
-    if (
-        isinstance(team_public_model_name, str)
-        and team_public_model_name
-        and _GLOB_WILDCARD not in team_public_model_name
-    ):
+    its model group to a unique internal one, unless the router reached it through a ``model_group_alias``, whose
+    name the request asked for, else the model group, else the deployment's model, which for a FireRouter call is
+    the model the call asked for, since the logged model is the one FireRouter served."""
+    team_public_model_name: Final = _gated_team_public_model_name(metadata)
+    if team_public_model_name is not None:
         return team_public_model_name
     called_model: Final = kwargs.get("model")
     response_hidden_params: Final[object] = getattr(response_obj, HIDDEN_PARAMS_ATTR, None)
@@ -1014,6 +1011,13 @@ def _requested_model_name(
         )
         or standard_logging_payload.get("model")
     )
+
+
+def _gated_team_public_model_name(metadata: Mapping[str, object]) -> str | None:
+    if metadata.get("model_group_alias") is not None:
+        return None
+    name: Final = _metadata_value(metadata.get("model_info"), "team_public_model_name")
+    return name if isinstance(name, str) and name and _GLOB_WILDCARD not in name else None
 
 
 def _metadata_value(metadata: object, key: str) -> object | None:

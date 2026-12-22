@@ -1801,3 +1801,63 @@ async def test_a_latest_name_spends_its_cost_map_models_budget_only_when_nothing
     )
     spent: Final = await cache.async_get_cache(spend_key, local_only=True)
     assert spent == (None if mapping in _MAPPED_ELSEWHERE else CHAT_COST)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", (Litellm_EntityType.KEY, Litellm_EntityType.TEAM))
+@pytest.mark.parametrize(("team_id", "held"), [(TEAM_ID, True), ("team-other", False)])
+async def test_a_latest_name_a_group_alias_sends_to_a_team_model_on_its_cost_map_model_spends_that_models_budget(
+    scope: Litellm_EntityType, team_id: str, held: bool
+) -> None:
+    team_model_info: Final = {"team_id": TEAM_ID, "team_public_model_name": "ours"}
+    router: Final = Router(
+        model_list=[
+            _OTHER_MODEL,
+            {
+                "model_name": f"ours_{TEAM_ID}",
+                "litellm_params": {"model": LATEST_TARGET, "api_key": "k"},
+                "model_info": team_model_info,
+            },
+        ],
+        model_group_alias={LATEST_ALIAS: "ours"},
+    )
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(
+        dual_cache=DualCache(),
+        model_access_groups=_model_access_groups({}),
+        shared_windows=_WindowSpendDatabase().replica(),
+        counted_models=lambda model, caller_team_id: latest_alias_counted_models(model, router, caller_team_id),
+    )
+    budget: Final = {LATEST_TARGET: FAMILY_CAP}
+    key: Final = UserAPIKeyAuth(token=KEY_HASH, team_id=team_id, model_max_budget=budget)
+
+    def admission() -> Awaitable[bool]:
+        if scope == Litellm_EntityType.KEY:
+            return limiter.is_key_within_model_budget(key, LATEST_ALIAS)
+        return limiter.is_team_within_model_budget(team_id, budget, None, LATEST_ALIAS)
+
+    assert await admission()
+    await _log_success(
+        limiter,
+        {
+            "call_type": "acompletion",
+            "standard_logging_object": {
+                "model": LATEST_TARGET if held else _ELSEWHERE,
+                "model_group": LATEST_ALIAS,
+                "response_cost": CHAT_COST,
+                "metadata": {"user_api_key_hash": KEY_HASH, "user_api_key_team_id": team_id},
+            },
+            "litellm_params": {
+                "metadata": {
+                    "user_api_key_model_max_budget": budget if scope == Litellm_EntityType.KEY else {},
+                    "user_api_key_team_model_max_budget": budget if scope == Litellm_EntityType.TEAM else {},
+                    "model_group_alias": LATEST_ALIAS,
+                    "model_info": team_model_info if held else {},
+                }
+            },
+        },
+    )
+    if not held:
+        assert await admission()
+        return
+    with pytest.raises(litellm.BudgetExceededError, match="exceeded budget"):
+        await admission()
