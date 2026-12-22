@@ -2581,6 +2581,21 @@ def _openai_key_fallback(custom_llm_provider: str | None) -> str | None:
     return None
 
 
+def _raise_if_no_embedding_key(
+    custom_llm_provider: str | None,
+    model: str,
+    api_key: str | None,
+    uses_openai_client: bool,
+    headers: Mapping[str, object] | None = None,
+) -> None:
+    if (
+        no_embedding_key_error := missing_openai_compatible_provider_key_error(
+            custom_llm_provider, model, api_key, uses_openai_client, headers
+        )
+    ) is not None:
+        raise no_embedding_key_error
+
+
 def _missing_provider_key_error(ctx: CompletionDispatchContext) -> AuthenticationError | None:
     if ctx.custom_llm_provider == "bigmodel" and not ctx.api_key:
         return AuthenticationError(
@@ -6324,10 +6339,13 @@ def embedding(
                 or None  # default - https://github.com/openai/openai-python/blob/284c1799070c723c6a553337134148a7ab088dd8/openai/util.py#L105
             )
             # set API KEY
-            api_key = api_key or litellm.api_key or litellm.openai_key or get_secret_str("OPENAI_API_KEY")
+            api_key = api_key or litellm.api_key or _openai_key_fallback(custom_llm_provider)
+            _raise_if_no_embedding_key(
+                custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI), headers
+            )
 
             if headers:
-                optional_params["extra_headers"] = headers
+                optional_params["extra_headers"] = with_canonical_authorization(custom_llm_provider, headers)
 
             requested_encoding_format: Final = (
                 encoding_format
@@ -6781,6 +6799,9 @@ def embedding(
             )
         elif custom_llm_provider == "mistral":
             api_key = api_key or litellm.api_key or get_secret_str("MISTRAL_API_KEY")
+            _raise_if_no_embedding_key(
+                custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
+            )
             response = openai_chat_completions.embedding(
                 model=model,
                 input=input,
@@ -6795,6 +6816,9 @@ def embedding(
             )
         elif custom_llm_provider == "fireworks_ai":
             api_key = api_key or litellm.api_key or get_secret_str("FIREWORKS_AI_API_KEY")
+            _raise_if_no_embedding_key(
+                custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
+            )
             response = openai_chat_completions.embedding(
                 model=model,
                 input=input,
@@ -6809,6 +6833,9 @@ def embedding(
             )
         elif custom_llm_provider == "nebius":
             api_key = api_key or litellm.api_key or get_secret_str("NEBIUS_API_KEY")
+            _raise_if_no_embedding_key(
+                custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
+            )
             api_base = api_base or litellm.api_base or get_secret_str("NEBIUS_API_BASE") or "api.studio.nebius.ai/v1"
 
             response = openai_chat_completions.embedding(
@@ -6825,6 +6852,9 @@ def embedding(
             )
         elif custom_llm_provider == "wandb":
             api_key = api_key or litellm.api_key or get_secret_str("WANDB_API_KEY")
+            _raise_if_no_embedding_key(
+                custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
+            )
             api_base = (
                 api_base or litellm.api_base or get_secret_str("WANDB_API_BASE") or "https://api.inference.wandb.ai/v1"
             )
@@ -6951,6 +6981,9 @@ def embedding(
                     else (litellm.api_key or get_secret_str("AZURE_AI_API_KEY"))
                 )
                 or get_azure_ai_entra_token(litellm_params=litellm_params_dict)
+            )
+            _raise_if_no_embedding_key(
+                custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
             )
 
             ## EMBEDDING CALL
@@ -8002,7 +8035,13 @@ def transcription(
             or get_secret("OPENAI_ORGANIZATION")
             or None  # default - https://github.com/openai/openai-python/blob/284c1799070c723c6a553337134148a7ab088dd8/openai/util.py#L105
         )
-        static_api_key: Final = api_key or litellm.api_key or litellm.openai_key or get_secret("OPENAI_API_KEY")
+        static_api_key: Final = api_key or litellm.api_key or _openai_key_fallback(custom_llm_provider)
+        if (
+            no_transcription_key_error := missing_openai_compatible_provider_key_error(
+                custom_llm_provider, model, static_api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
+            )
+        ) is not None:
+            raise no_transcription_key_error
         response = openai_audio_transcriptions.audio_transcriptions(
             model=model,
             audio_file=file,
@@ -8331,10 +8370,15 @@ def speech(
         api_key = (
             caller_or_provider_api_key
             or litellm.api_key
-            or litellm.openai_key
-            or get_secret("OPENAI_API_KEY")
+            or _openai_key_fallback(custom_llm_provider)
             or dynamic_api_key
         )
+        if (
+            no_speech_key_error := missing_openai_compatible_provider_key_error(
+                custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
+            )
+        ) is not None:
+            raise no_speech_key_error
 
         organization = (
             organization

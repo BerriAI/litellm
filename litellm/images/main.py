@@ -50,7 +50,11 @@ from openai.types.audio.transcription_create_params import FileTypes
 from litellm.llms.black_forest_labs.image_edit.handler import bfl_image_edit
 from litellm.llms.black_forest_labs.image_generation.handler import bfl_image_generation
 from litellm.llms.openai.workload_identity import resolve_openai_workload_identity_config
-from litellm.llms.openai_like.common_utils import missing_json_provider_key_error, with_canonical_authorization
+from litellm.llms.openai_like.common_utils import (
+    missing_json_provider_key_error,
+    missing_openai_compatible_provider_key_error,
+    with_canonical_authorization,
+)
 from litellm.main import (
     azure_chat_completions,
     base_llm_aiohttp_handler,
@@ -678,6 +682,21 @@ def image_generation(
                 )
             ) is not None:
                 raise missing_key_error
+            if (
+                chatgpt_params is None
+                and (
+                    no_image_key_error := missing_openai_compatible_provider_key_error(
+                        custom_llm_provider,
+                        model,
+                        api_key or dynamic_api_key or litellm.api_key,
+                        isinstance(client, openai.OpenAI | openai.AsyncOpenAI),
+                        _OBJECT_DICT_ADAPTER.validate_python(headers),
+                        _OPTIONAL_OBJECT_DICT_ADAPTER.validate_python(extra_headers),
+                    )
+                )
+                is not None
+            ):
+                raise no_image_key_error
             if extra_headers is not None and chatgpt_params is None:
                 optional_params["extra_headers"] = with_canonical_authorization(
                     custom_llm_provider, require_attributes(extra_headers, dict[str, object], "items")
