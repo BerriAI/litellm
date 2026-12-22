@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use serde::Deserialize;
+use serde_json::{Map, Value};
 
 use super::{
     Failed, FallbackChain, FallbackHop, Level, Lists, Target, Tried, context_window_refusal,
@@ -47,8 +48,8 @@ pub struct StreamOrigin {
     attempted: Vec<Tried>,
 }
 
-/// A [`StreamOrigin`] as the Python host hands it back. It names the level without the params
-/// and the exclusions the level carried, so a stream that host recovers starts without them.
+/// A [`StreamOrigin`] as the Python host hands it back. It names the level without the
+/// exclusions the level carried, so a stream that host recovers starts without them.
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Document {
@@ -56,6 +57,8 @@ struct Document {
     group: String,
     /// The `order` level an order fallback targeted.
     order: Option<i64>,
+    /// The request params the chain's dict targets merged on the way to the level.
+    params: Option<Map<String, Value>>,
     depth: u32,
     level: u32,
     deployment_id: Option<String>,
@@ -74,6 +77,7 @@ impl From<Document> for StreamOrigin {
             target: Target {
                 group: document.group,
                 order: document.order,
+                params: document.params.map(Arc::new),
                 routed: document.routed,
                 ..Target::default()
             },

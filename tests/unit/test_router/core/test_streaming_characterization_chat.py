@@ -431,6 +431,21 @@ async def test_a_dict_fallback_whose_stream_overflows_too_hands_the_stream_to_th
     assert host.deployments_called() == ["a", "a", "b"]
 
 
+async def test_a_group_reached_after_a_dict_fallbacks_stream_broke_keeps_the_params_the_dict_merged(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    breaks: Final = chat_stream(error=server_error(), leading_role_chunk=True)
+    host.answer("openai/a", breaks, breaks)
+    host.answer("openai/b", chat_stream("B"))
+    core = build(make_core, fallbacks=[{"a": [{"model": "a", "max_tokens": 24}, "b"]}])
+    assert await collect_texts(await open_stream(core)) == "B"
+    assert [(call.kwargs["model"], call.kwargs.get("max_tokens")) for call in host.calls] == [
+        ("openai/a", None),
+        ("openai/a", 24),
+        ("openai/b", 24),
+    ]
+
+
 async def test_a_mid_stream_context_window_error_after_content_is_raised(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
