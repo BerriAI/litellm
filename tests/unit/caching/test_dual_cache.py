@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from litellm.caching.base_cache import BaseCache
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_cache import RedisCache, _redis_circuit_breaker_guard, _redis_circuit_breaker_guard_sync
@@ -976,3 +977,57 @@ async def test_dual_cache_debug_output_still_includes_cached_values_when_verbose
     assert "async get cache: cache key: k; local_only: False" in out
     assert "in_memory_result: formatted-cached-value" in out
     assert out.count("get cache: cache result: formatted-cached-value") == 2
+
+
+class _TtlRecordingCache(BaseCache):
+    def __init__(self) -> None:
+        super().__init__()
+        self.written_ttls: Final[list[object]] = []
+
+    def set_cache(self, key, value, **kwargs):
+        self.written_ttls.append(kwargs.get("ttl"))
+
+    async def async_set_cache(self, key, value, **kwargs):
+        self.written_ttls.append(kwargs.get("ttl"))
+
+    async def async_set_cache_pipeline(self, cache_list, **kwargs):
+        self.written_ttls.append(kwargs.get("ttl"))
+
+
+async def _write_sync(cache: DualCache, **kwargs: object) -> None:
+    cache.set_cache("key", "value", **kwargs)
+
+
+async def _write_async(cache: DualCache, **kwargs: object) -> None:
+    await cache.async_set_cache("key", "value", **kwargs)
+
+
+async def _write_pipeline(cache: DualCache, **kwargs: object) -> None:
+    await cache.async_set_cache_pipeline([("key", "value")], **kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write", [_write_sync, _write_async, _write_pipeline])
+@pytest.mark.parametrize(
+    ("default_redis_ttl", "write_kwargs", "redis_ttl", "in_memory_ttl"),
+    [
+        pytest.param(3600, {}, 3600, 60, id="redis_default_differs_from_in_memory_default"),
+        pytest.param(None, {}, 60, 60, id="no_redis_default_keeps_in_memory_default"),
+        pytest.param(3600, {"ttl": 99}, 99, 99, id="explicit_ttl_reaches_both_tiers"),
+    ],
+)
+async def test_dual_cache_writes_each_tier_with_its_own_default_ttl(
+    write, default_redis_ttl, write_kwargs, redis_ttl, in_memory_ttl
+):
+    in_memory: Final = _TtlRecordingCache()
+    redis: Final = _TtlRecordingCache()
+    cache: Final = DualCache(
+        in_memory_cache=in_memory,
+        redis_cache=redis,
+        default_in_memory_ttl=60,
+        default_redis_ttl=default_redis_ttl,
+    )
+
+    await write(cache, **write_kwargs)
+
+    assert (in_memory.written_ttls, redis.written_ttls) == ([in_memory_ttl], [redis_ttl])
