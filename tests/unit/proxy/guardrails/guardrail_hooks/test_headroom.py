@@ -1524,6 +1524,21 @@ async def test_service_declared_ccr_hashes_drive_injection_and_validation(guardr
 
 
 @pytest.mark.asyncio
+async def test_request_data_serialized_by_a_later_guardrail_hides_headroom_address_key_and_owner(
+    guardrail: HeadroomGuardrail,
+):
+    request_data: Final[dict[str, object]] = {}
+    await _apply(guardrail, HASH_SHAPED_HISTORY, ccr_hashes=["b573993006976af767214fac"], request_data=request_data)
+
+    serialized: Final = json.dumps(request_data, default=str)
+
+    assert "b573993006976af767214fac" in serialized
+    assert FAKE_API_BASE not in serialized
+    assert FAKE_API_KEY not in serialized
+    assert guardrail.request_context_owner not in serialized
+
+
+@pytest.mark.asyncio
 async def test_ccr_retrieval_disabled_ignores_service_declared_hashes(monkeypatch: pytest.MonkeyPatch):
     """`ccr_retrieval: false` in config.yaml compresses without any retrieval
     round trip, so it has to reach the instance through the initializer."""

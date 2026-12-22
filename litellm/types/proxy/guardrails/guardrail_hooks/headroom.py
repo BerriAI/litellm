@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Final, Literal, TypeAlias
 
 from pydantic import BaseModel, Field, SecretStr
@@ -15,9 +15,9 @@ class HeadroomRequestContext:
     issued_hashes: frozenset[str]
     affinity: str | None
     expires_at: float
-    owner: str
-    api_base: str
-    api_key: SecretStr | None
+    owner: str = field(repr=False)
+    api_base: str = field(repr=False)
+    api_key: SecretStr | None = field(repr=False)
 
 
 class HeadroomGuardrailConfigModel(GuardrailConfigModel[BaseModel]):
