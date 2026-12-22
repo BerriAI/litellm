@@ -907,6 +907,27 @@ def validate_anthropic_tool_choice(tool_choice: object) -> None:
             model="",
             llm_provider="anthropic",
         )
+    if tool_choice_type == "tool":
+        tool_name: Final = tool_choice.get("name")
+        if "name" not in tool_choice:
+            raise MalformedRequestFieldError(
+                message="tool_choice.name: Field required",
+                model="",
+                llm_provider="anthropic",
+            )
+        if not isinstance(tool_name, str) or not tool_name:
+            # The name itself is never echoed: a large or nested caller value would bloat the error
+            # that /v1/messages logs, the same reason the type tag above is only echoed when short.
+            detail: Final = (
+                f"Input should be a valid string, got <{type(tool_name).__name__}>"
+                if not isinstance(tool_name, str)
+                else "String should have at least 1 character"
+            )
+            raise MalformedRequestFieldError(
+                message=f"tool_choice.name: {detail}",
+                model="",
+                llm_provider="anthropic",
+            )
 
 
 _MESSAGE_ROLES: Final = frozenset({"user", "assistant", "system"})

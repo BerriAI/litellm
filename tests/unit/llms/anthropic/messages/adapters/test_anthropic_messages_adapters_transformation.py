@@ -7670,3 +7670,44 @@ def test_bedrock_converse_claude_without_an_effort_gets_no_output_config(
     )
 
     assert "output_config" not in openai_request
+
+
+@pytest.mark.parametrize(
+    ("tool_choice", "message"),
+    [
+        ({"type": "tool"}, "tool_choice.name: Field required"),
+        ({"type": "tool", "name": ""}, "tool_choice.name: String should have at least 1 character"),
+        ({"type": "tool", "name": 123}, "tool_choice.name: Input should be a valid string, got <int>"),
+        ({"type": "tool", "name": None}, "tool_choice.name: Input should be a valid string, got <NoneType>"),
+        ({"type": "tool", "name": ["get_weather"]}, "tool_choice.name: Input should be a valid string, got <list>"),
+    ],
+)
+def test_tool_choice_tool_without_non_empty_string_name_is_bad_request(
+    tool_choice: dict[str, object], message: str
+) -> None:
+    with pytest.raises(litellm.MalformedRequestFieldError) as exc_info:
+        LiteLLMAnthropicMessagesAdapter().translate_anthropic_tool_choice_to_openai(
+            cast(AnthropicMessagesToolChoice, tool_choice)
+        )
+
+    assert exc_info.value.status_code == 400
+    assert message in exc_info.value.message
+
+
+def test_oversized_tool_choice_name_is_not_echoed() -> None:
+    with pytest.raises(litellm.MalformedRequestFieldError) as exc_info:
+        LiteLLMAnthropicMessagesAdapter().translate_anthropic_tool_choice_to_openai(
+            cast(AnthropicMessagesToolChoice, {"type": "tool", "name": ["z" * 10_000]})
+        )
+
+    message: Final = exc_info.value.message
+    assert "tool_choice.name: Input should be a valid string, got <list>" in message
+    assert "z" * 100 not in message
+
+
+def test_tool_choice_tool_with_name_is_accepted() -> None:
+    result: Final = LiteLLMAnthropicMessagesAdapter().translate_anthropic_tool_choice_to_openai(
+        {"type": "tool", "name": "get_weather"}
+    )
+
+    assert result == {"type": "function", "function": {"name": "get_weather"}}
