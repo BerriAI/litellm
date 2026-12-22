@@ -8,6 +8,7 @@ pub mod bedrock_mantle;
 pub mod bigmodel;
 pub mod cohere;
 pub mod dashscope;
+pub mod databricks;
 pub mod deepseek;
 pub mod edenai;
 mod error;

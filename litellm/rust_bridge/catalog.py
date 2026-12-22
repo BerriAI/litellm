@@ -245,6 +245,7 @@ RULES: Final[Rules] = (
                 "bedrock",
                 "bedrock_mantle",
                 "bigmodel",
+                "databricks",
                 "deepseek",
                 "edenai",
                 "minimax",

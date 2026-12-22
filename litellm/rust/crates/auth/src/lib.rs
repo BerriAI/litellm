@@ -2,6 +2,7 @@
 
 pub use litellm_auth_types::*;
 
+pub mod client_credentials;
 mod services;
 pub use services::AuthServices;
 
