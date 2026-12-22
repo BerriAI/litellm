@@ -58,10 +58,7 @@ from .azure_blob_cache import AzureBlobCache
 from .base_cache import BaseCache, response_cache_entry_is_fresh
 from .dual_cache import DualCache
 from .gcs_cache import GCSCache
-from .in_memory_cache import (
-    InMemoryCache,  # noqa: F401  # pyright: ignore[reportUnusedImport]  # re-exported for litellm.caching.caching importers
-    ResponseInMemoryCache,
-)
+from .in_memory_cache import InMemoryCache
 from .qdrant_semantic_cache import QdrantSemanticCache
 from .redis_cache import RedisCache, log_redis_failure
 from .redis_cluster_cache import RedisClusterCache
@@ -694,7 +691,7 @@ class Cache:
                 embedding_timeout=semantic_cache_embedding_timeout,
             )
         elif type == LiteLLMCacheType.LOCAL:
-            self.cache = ResponseInMemoryCache()
+            self.cache = InMemoryCache.for_responses()
         elif type == LiteLLMCacheType.S3:
             self.cache = S3Cache(
                 s3_bucket_name=s3_bucket_name,

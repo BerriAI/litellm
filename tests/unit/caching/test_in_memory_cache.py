@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 
 from unittest.mock import AsyncMock
 
+from litellm.caching import caching_handler
 from litellm.caching import in_memory_cache as in_memory_cache_module
 from litellm.caching.caching import Cache
 from litellm.types.caching import LiteLLMCacheType
@@ -180,6 +181,15 @@ def test_response_cache_keeps_a_large_response_under_a_raised_limit(monkeypatch:
     response_cache.set_cache(key="large", value=large)
 
     assert response_cache.get_cache(key="large") == large
+
+
+def test_redis_response_cache_in_memory_tier_does_not_keep_an_oversized_response() -> None:
+    in_memory_tier: Final = caching_handler.in_memory_cache_obj
+    oversized_kb: Final = in_memory_tier.max_size_per_item + 100
+
+    in_memory_tier.set_cache(key="oversized-response", value={"timestamp": 0.0, "response": "a" * 1024 * oversized_kb})
+
+    assert in_memory_tier.get_cache(key="oversized-response") is None
 
 
 class _Reply(BaseModel, frozen=True):
