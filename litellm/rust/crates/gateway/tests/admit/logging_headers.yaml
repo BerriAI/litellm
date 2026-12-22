@@ -1,0 +1,42 @@
+# The headers that only name what a call is logged under are read in Rust, but for a value Rust
+# reads otherwise than Python.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+
+requests:
+  - name: a trace and a session
+    headers: {authorization: Bearer gateway-key, x-litellm-trace-id: trace-1, x-litellm-session-id: session-1}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: spend log metadata
+    headers: {authorization: Bearer gateway-key, x-litellm-spend-logs-metadata: '{"job": "nightly"}'}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: spend log metadata that is no object
+    headers: {authorization: Bearer gateway-key, x-litellm-spend-logs-metadata: '["nightly"]'}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: headers
+    over: x-litellm-spend-logs-metadata
+
+  - name: spend log metadata the proxy stamps itself
+    headers: {authorization: Bearer gateway-key, x-litellm-spend-logs-metadata: '{"prefix_block_hashes": {}}'}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: headers
+    over: x-litellm-spend-logs-metadata
+
+  - name: an agent
+    headers: {authorization: Bearer gateway-key, x-litellm-agent-id: agent-1}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: headers
+    over: proxy_header
