@@ -521,6 +521,9 @@ class _TextCompletionChoiceLike(Protocol):
     finish_reason: str | None
 
 
+_NON_STREAM_MEDIA_TYPES: Final = frozenset({"text/html", "application/json"})
+
+
 def _raise_on_text_completion_abort(choices: Sequence[_TextCompletionChoiceLike]) -> None:
     if any(choice.finish_reason == "abort" for choice in choices):
         raise upstream_abort_error()
@@ -2766,20 +2769,31 @@ class CustomStreamWrapper:
             model_response.choices[0].delta.content = close_tag
         return model_response
 
-    def _should_fail_on_clean_eof(self) -> bool:
-        return (
-            not self.is_mock
-            and self.uses_openai_chat_stream
-            and self.received_finish_reason is None
-            and self.intermittent_finish_reason is None
-            and not self.received_any_finish_reason
-        )
+    def _clean_eof_error(self) -> Exception | None:
+        if (
+            self.is_mock
+            or self.received_finish_reason is not None
+            or self.intermittent_finish_reason is not None
+            or self.received_any_finish_reason
+        ):
+            return None
+        if self.uses_openai_chat_stream:
+            return httpx.RemoteProtocolError(
+                "Stream ended before a finish_reason was received",
+                request=httpx.Request(method="POST", url="https://docs.litellm.ai/docs"),
+            )
+        return None if self.sent_first_chunk else self._non_stream_reply_error()
 
-    @staticmethod
-    def _stream_eof_error() -> httpx.RemoteProtocolError:
-        return httpx.RemoteProtocolError(
-            "Stream ended before a finish_reason was received",
-            request=httpx.Request(method="POST", url="https://docs.litellm.ai/docs"),
+    def _non_stream_reply_error(self) -> "litellm.BadGatewayError | None":
+        headers: Final = self._hidden_params["additional_headers"]
+        content_type: Final[object] = headers.get("llm_provider-content-type") if isinstance(headers, dict) else None
+        media_type: Final = content_type.partition(";")[0].strip().lower() if isinstance(content_type, str) else ""
+        if media_type not in _NON_STREAM_MEDIA_TYPES:
+            return None
+        return litellm.BadGatewayError(
+            message=f"{self.custom_llm_provider} answered a streaming request with {media_type} instead of a stream",
+            llm_provider=self.custom_llm_provider,
+            model=self.model,
         )
 
     def _final_chunk_for_logging(self, processed_chunk: "ModelResponseStream") -> "ModelResponseStream | None":
@@ -3025,8 +3039,8 @@ class CustomStreamWrapper:
                     return response
 
         except StopIteration:
-            if self._should_fail_on_clean_eof():
-                error: Final = self._stream_eof_error()
+            error: Final = self._clean_eof_error()
+            if error is not None:
                 eof_traceback: Final = traceback.format_exc()
                 self._record_partial_usage_for_failure()
                 threading.Thread(
@@ -3242,9 +3256,10 @@ class CustomStreamWrapper:
                         self._maybe_set_final_chunk_usage(returned_chunk)
                         return returned_chunk
         except (StopAsyncIteration, StopIteration):
-            if self._should_fail_on_clean_eof():
+            eof_error: Final = self._clean_eof_error()
+            if eof_error is not None:
                 await self.aclose()
-                await self._log_stream_failure_and_raise(self._stream_eof_error())
+                await self._log_stream_failure_and_raise(eof_error)
             return await self._finalize_completed_stream(cache_hit=cache_hit)
         except httpx.TimeoutException as e:  # if httpx read timeout error occues
             traceback_exception = traceback.format_exc()
