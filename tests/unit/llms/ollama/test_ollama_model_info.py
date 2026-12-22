@@ -677,6 +677,59 @@ class TestOllamaGetModelInfo:
         assert model_info["supports_function_calling"] is True
         assert captured_json[0]["name"] == "unknown-model"
 
+    def test_a_router_deployment_still_reads_its_model_info_from_the_server(self, monkeypatch):
+        show_response = {"capabilities": ["completion", "vision"], "model_info": {"glm.context_length": 32768}}
+        monkeypatch.setattr(
+            "litellm.module_level_client.post",
+            lambda url, json, headers=None: DummyResponse(show_response, status_code=200),
+        )
+        model = "ollama_chat/router-deployed-cloud-model"
+        litellm.Router(
+            model_list=[
+                {"model_name": "cloud", "litellm_params": {"model": model, "api_base": "https://ollama.test"}}
+            ]
+        )
+
+        litellm.get_model_info.cache_clear()
+        try:
+            model_info = litellm.get_model_info(model, api_base="https://ollama.test")
+        finally:
+            litellm.get_model_info.cache_clear()
+
+        assert (model_info["supports_vision"], model_info["max_input_tokens"]) == (True, 32768)
+
+    @pytest.mark.parametrize(
+        ("capabilities", "expected"),
+        [
+            (["completion", "thinking", "tools", "vision"], (True, True, True)),
+            (["completion", "vision"], (False, True, False)),
+            (["completion"], (False, False, False)),
+            (None, (False, False, False)),
+        ],
+    )
+    def test_litellm_get_model_info_reads_the_capabilities_the_server_reports(
+        self, monkeypatch, capabilities, expected
+    ):
+        show_response = {"model_info": {"glm.context_length": 32768}}
+        if capabilities is not None:
+            show_response["capabilities"] = capabilities
+
+        litellm.get_model_info.cache_clear()
+        monkeypatch.setattr(
+            "litellm.module_level_client.post",
+            lambda url, json, headers=None: DummyResponse(show_response, status_code=200),
+        )
+        try:
+            model_info = litellm.get_model_info("ollama_chat/unmapped-cloud-model", api_base="https://ollama.test")
+        finally:
+            litellm.get_model_info.cache_clear()
+
+        assert (
+            model_info["supports_function_calling"],
+            model_info["supports_vision"],
+            model_info["supports_reasoning"],
+        ) == expected
+
     def test_litellm_get_model_info_keeps_static_map_for_known_model(self, monkeypatch):
         """Mapped Ollama models should keep using the static model map."""
 

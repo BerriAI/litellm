@@ -218,7 +218,7 @@ class OllamaModelInfo(BaseLLMModelInfo):
 
     @staticmethod
     def _is_static_ollama_model(model: str) -> bool:
-        from litellm import model_cost
+        from litellm.utils import catalog_with_runtime_registrations
 
         stripped_model: Final = OllamaModelInfo._strip_ollama_model_prefix(model)
         potential_model_names: Final = {
@@ -227,13 +227,18 @@ class OllamaModelInfo(BaseLLMModelInfo):
             "ollama/" + stripped_model,
             "ollama_chat/" + stripped_model,
         }
-        model_cost_keys: Final = {key.lower() for key in (*model_cost,)}
+        model_cost_keys: Final = {key.lower() for key in catalog_with_runtime_registrations()}
         return any(name.lower() in model_cost_keys for name in potential_model_names)
+
+    @staticmethod
+    def _capabilities(ollama_model_info: object) -> frozenset[object]:
+        capabilities: Final = require_attributes(ollama_model_info, _JsonLookup, "get").get("capabilities", None)
+        return frozenset(as_object_list(capabilities) or ())
 
     @staticmethod
     def _supports_function_calling(ollama_model_info: object) -> bool:
         _template: Final[str] = str(require_attributes(ollama_model_info, _JsonLookup, "get").get("template", "") or "")
-        return "tools" in _template.lower()
+        return "tools" in OllamaModelInfo._capabilities(ollama_model_info) or "tools" in _template.lower()
 
     @staticmethod
     def _get_max_tokens(ollama_model_info: object) -> object:
@@ -291,12 +296,15 @@ class OllamaModelInfo(BaseLLMModelInfo):
 
         model_info: Final = _DECODED_JSON.validate_python(response.json())
         max_tokens: Final = self._get_max_tokens(model_info)
+        capabilities: Final = self._capabilities(model_info)
 
         return {
             "key": model,
             "litellm_provider": "ollama",
             "mode": "chat",
             "supports_function_calling": self._supports_function_calling(model_info),
+            "supports_vision": "vision" in capabilities,
+            "supports_reasoning": "thinking" in capabilities,
             "input_cost_per_token": 0.0,
             "output_cost_per_token": 0.0,
             "max_tokens": max_tokens,
