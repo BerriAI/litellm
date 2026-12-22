@@ -12,6 +12,7 @@ import pytest
 
 from litellm._logging import (
     JsonFormatter,
+    redact_aws_session_tokens,
     redact_string,
     _secret_filter,
     redact_internal_details_from_client_message,
@@ -299,22 +300,30 @@ _AWS_SESSION_TOKEN: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
         (
             f"host:bedrock-runtime.us-west-2.amazonaws.com\\nx-amz-security-token:{_AWS_SESSION_TOKEN}\\n\\n"
             "content-type;host;x-amz-date;x-amz-security-token\\n",
-            "host:bedrock-runtime.us-west-2.amazonaws.com\\nREDACTED\\n\\n"
+            "host:bedrock-runtime.us-west-2.amazonaws.com\\nx-amz-security-token:REDACTED\\n\\n"
             "content-type;host;x-amz-date;x-amz-security-token\\n",
         ),
         (
             f"<CanonicalRequest>PUT\nhost:s3.us-west-2.amazonaws.com\nx-amz-security-token:{_AWS_SESSION_TOKEN}\n\n"
             "host;x-amz-security-token\nUNSIGNED-PAYLOAD</CanonicalRequest>",
-            "<CanonicalRequest>PUT\nhost:s3.us-west-2.amazonaws.com\nREDACTED\n\n"
+            "<CanonicalRequest>PUT\nhost:s3.us-west-2.amazonaws.com\nx-amz-security-token:REDACTED\n\n"
             "host;x-amz-security-token\nUNSIGNED-PAYLOAD</CanonicalRequest>",
         ),
         (
             "GET /bucket/key?X-Amz-Security-Token=FwoGZXIvYXdzEXAMPLE%2Fsession%2Btoken%3D%3D&X-Amz-Date=20261221T000000Z",
-            "GET /bucket/key?REDACTED&X-Amz-Date=20261221T000000Z",
+            "GET /bucket/key?X-Amz-Security-Token=REDACTED&X-Amz-Date=20261221T000000Z",
         ),
         (
             f"{{'X-Amz-Security-Token': '{_AWS_SESSION_TOKEN}', 'Host': 's3.us-west-2.amazonaws.com'}}",
-            "{'REDACTED', 'Host': 's3.us-west-2.amazonaws.com'}",
+            "{'X-Amz-Security-Token': 'REDACTED', 'Host': 's3.us-west-2.amazonaws.com'}",
+        ),
+        (
+            f"-H 'X-Amz-Security-Token: {_AWS_SESSION_TOKEN}' -H 'Host: s3.us-west-2.amazonaws.com'",
+            "-H 'X-Amz-Security-Token: REDACTED' -H 'Host: s3.us-west-2.amazonaws.com'",
+        ),
+        (
+            f'{{"x-amz-security-token":"{_AWS_SESSION_TOKEN}","host":"s3.us-west-2.amazonaws.com"}}',
+            '{"x-amz-security-token":"REDACTED","host":"s3.us-west-2.amazonaws.com"}',
         ),
         (
             f"<Code>ExpiredToken</Code><Token-0>{_AWS_SESSION_TOKEN}</Token-0><RequestId>R1</RequestId>",
@@ -325,7 +334,16 @@ _AWS_SESSION_TOKEN: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
             "REDACTED<RequestId>R1</RequestId>",
         ),
     ),
-    ids=("bedrock_canonical_string", "s3_canonical_request", "presigned_url", "header_dict", "s3_token", "s3_hex_dump"),
+    ids=(
+        "bedrock_canonical_string",
+        "s3_canonical_request",
+        "presigned_url",
+        "header_dict",
+        "header_line",
+        "compact_json",
+        "s3_token",
+        "s3_hex_dump",
+    ),
 )
 def test_an_aws_session_token_a_sigv4_error_echoes_is_redacted(
     monkeypatch: pytest.MonkeyPatch, native: bool, echoed: str, expected: str
@@ -333,6 +351,14 @@ def test_an_aws_session_token_a_sigv4_error_echoes_is_redacted(
     monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
 
     assert redact_string(echoed) == expected
+
+
+def test_disabling_redaction_leaves_an_aws_error_as_aws_sent_it() -> None:
+    echoed: Final = f"<Code>InvalidToken</Code><Token-0>{_AWS_SESSION_TOKEN}</Token-0>"
+
+    with patch("litellm._logging._ENABLE_SECRET_REDACTION", False):  # test-quality-ok: the opt-out flag is the SUT
+        assert redact_aws_session_tokens(echoed) == echoed
+    assert redact_aws_session_tokens(echoed) == "<Code>InvalidToken</Code>REDACTED"
 
 
 @pytest.mark.parametrize(

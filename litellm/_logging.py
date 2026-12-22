@@ -47,6 +47,9 @@ from litellm.litellm_core_utils.secret_redaction import (
     redact_structured_value,
 )
 from litellm.litellm_core_utils.secret_redaction import (
+    redact_aws_session_tokens as _redact_aws_session_tokens,
+)
+from litellm.litellm_core_utils.secret_redaction import (
     redact_string as redact_secret_string,
 )
 from litellm.rust_bridge import diagnostics
@@ -96,6 +99,12 @@ def redact_string(value: str) -> str:
     if not _ENABLE_SECRET_REDACTION:
         return value
     return redact_secret_string(value)
+
+
+def redact_aws_session_tokens(value: str) -> str:
+    if not _ENABLE_SECRET_REDACTION:
+        return value
+    return _redact_aws_session_tokens(value)
 
 
 _redact_string = redact_string

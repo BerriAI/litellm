@@ -36,8 +36,8 @@ import litellm
 from litellm import get_llm_provider
 from litellm._logging import (
     CALLER_ERROR_LOG_EXTRA,
+    redact_aws_session_tokens,
     redact_internal_details_from_client_message,
-    redact_string,
     verbose_proxy_logger,
 )
 from litellm._uuid import uuid
@@ -1783,7 +1783,7 @@ def _bedrock_error_response(error: Exception, handled: HTTPException) -> Respons
         name: upstream.headers[name] for name in (AWS_ERROR_TYPE_HEADER, "content-type") if name in upstream.headers
     }
     return Response(
-        content=redact_string(upstream.text),
+        content=redact_aws_session_tokens(upstream.text),
         status_code=upstream.status_code,
         headers={**(handled.headers or {}), **passed_through},
     )

@@ -19,6 +19,21 @@ _MINIMUM_TOKEN_LENGTH: Final = min(MINIMUM_CUSTOM_KEY_LENGTH, len("xoxb-") + 10)
 
 _PEM_PRIVATE_KEY_BLOCK: Final = r"-----BEGIN[A-Z \-]*PRIVATE KEY-----[\s\S]*?-----END[A-Z \-]*PRIVATE KEY-----"
 
+# AWS session tokens that SigV4 errors echo back: the value of the signed header or presigned query param (its
+# name stays, as a canonical header line, a query param, a header line, or a quoted dict or JSON key), S3's
+# <Token-N> element, and S3's hex dump of a canonical request that carried the header
+_AWS_SESSION_TOKEN_ECHOES: Final = (
+    r"(?:(?<=x-amz-security-token[:=])|(?<=x-amz-security-token: )|(?<=x-amz-security-token['\"][:=]['\"])"
+    r"|(?<=x-amz-security-token['\"][:=] ['\"]))[A-Za-z0-9+/=%]+",
+    r"<Token-\d+>[^<]*</Token-\d+>",
+    r"<CanonicalRequestBytes>[^<]*</CanonicalRequestBytes>",
+)
+_AWS_SESSION_TOKEN_ECHO_RE: Final = re.compile("|".join(_AWS_SESSION_TOKEN_ECHOES), re.IGNORECASE)
+
+
+def redact_aws_session_tokens(value: str) -> str:
+    return _AWS_SESSION_TOKEN_ECHO_RE.sub(REDACTED, value)
+
 
 def _build_secret_patterns() -> "re.Pattern[str]":
     patterns: Final[list[str]] = [
@@ -30,11 +45,7 @@ def _build_secret_patterns() -> "re.Pattern[str]":
         r"(?:client_secret|azure_password|azure_username)\s+[^\s,'\"})\]{}>]+",
         # AWS access key IDs
         r"(?:AKIA|ASIA)[0-9A-Z]{16}",
-        # AWS session tokens that SigV4 errors echo back: the signed header or presigned query param, S3's
-        # <Token-N> element, and S3's hex dump of a canonical request that carried the header
-        r"x-amz-security-token['\"]?\s*[:=]\s*['\"]?[A-Za-z0-9+/=%]+",
-        r"<Token-\d+>[^<]*</Token-\d+>",
-        r"<CanonicalRequestBytes>[^<]*</CanonicalRequestBytes>",
+        *_AWS_SESSION_TOKEN_ECHOES,
         # Bearer tokens (OAuth, JWT, etc.)
         r"Bearer\s+[A-Za-z0-9\-._~+/]{10,}=*",
         # Basic auth headers
