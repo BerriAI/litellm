@@ -64,10 +64,14 @@ class Connection:
         enabled: Iterable[Mapping[str, object]] = (),
         shared_result_code: int = 0,
         unanswered_identities: Iterable[str] = (),
+        shared_disabled_result_code: int | None = None,
     ) -> None:
         self.groups = groups
         self.enabled = enabled
         self.shared_result_code = shared_result_code
+        self.shared_disabled_result_code = (
+            shared_result_code if shared_disabled_result_code is None else shared_disabled_result_code
+        )
         self.unanswered_identities = frozenset(unanswered_identities)
         self.disabled = disabled
         self.disabled_result_code = disabled_result_code
@@ -118,7 +122,8 @@ class Connection:
             both: Final = search_filter.startswith("(&(")
             carried: Final = search_filter[2 : -len(DISABLED_FILTER) - 1] if both else search_filter
             attribute, _, value = carried[1:-1].partition("=")
-            self.result = {"result": 4 if value in self.unanswered_identities else self.shared_result_code}
+            answered: Final = self.shared_disabled_result_code if both else self.shared_result_code
+            self.result = {"result": 4 if value in self.unanswered_identities else answered}
             return [
                 found
                 for found in (self.disabled if both else (*self.disabled, *self.enabled))
@@ -552,6 +557,16 @@ def test_identity_carried_only_by_a_non_user_entry_is_not_shared():
 @pytest.mark.parametrize("code", [4, 10, 50])
 def test_identity_with_a_partial_shared_lookup_is_reported_unanswered(code: int):
     connection: Final = Connection([], disabled=[user("alice@example.org")], shared_result_code=code)
+    assert read_shared_identities(
+        DEPROVISIONING, connection, identities=("alice@example.org",)
+    ) == SharedIdentities(shared=frozenset(), unanswered=frozenset({"alice@example.org"}))
+
+
+def test_identity_whose_disabled_account_lookup_fails_is_reported_unanswered():
+    twin: Final = entry("uid=alice2,ou=people,dc=example,dc=org", mail=["alice@example.org"], objectClass=["person"])
+    connection: Final = Connection(
+        [], disabled=[user("alice@example.org")], enabled=[twin], shared_disabled_result_code=4
+    )
     assert read_shared_identities(
         DEPROVISIONING, connection, identities=("alice@example.org",)
     ) == SharedIdentities(shared=frozenset(), unanswered=frozenset({"alice@example.org"}))
