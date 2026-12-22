@@ -7840,6 +7840,8 @@
       },
       "labels": {
         "llmExceptions": "LLM Exceptions",
+        "agentChangeProposed": "Agent change proposed",
+        "agentChangeDecided": "Agent change decided",
         "llmTooSlow": "LLM Responses Too Slow",
         "llmRequestsHanging": "LLM Requests Hanging",
         "budgetAlerts": "Budget Alerts (API Keys, Users)",
@@ -20310,6 +20312,7 @@
       "teamSelectionRequiredDescription": "As a team admin, you need to select your team first before adding models.",
       "provider": "Provider",
       "providerHint": "E.g. OpenAI, Azure OpenAI, Anthropic, Bedrock, etc.",
+      "browseProviderPlugins": "Browse community plugins in the Provider Directory",
       "required": "Required",
       "noProvidersFound": "No providers found",
       "loadingProviders": "Loading providers...",

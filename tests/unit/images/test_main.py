@@ -878,6 +878,50 @@ async def test_custom_handler_receives_the_callers_openai_image_edit_params(
     }
 
 
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_custom_handler_image_edit_is_logged_with_its_routed_deployment(
+    custom_image_params: SimpleQueue[dict[str, object]], is_async: bool
+) -> None:
+    logging_obj: Final = Logging(
+        model="client-alias",
+        messages=[],
+        stream=False,
+        call_type=CallTypes.aimage_edit.value if is_async else CallTypes.image_edit.value,
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="created-before-routing",
+        function_id="custom-image-edit",
+    )
+    request: Final = {
+        "model": "studio/flare-1",
+        "prompt": "draw",
+        "image": b"input-image",
+        "size": "1024x1536",
+        "quality": "high",
+        "additional_drop_params": ["quality"],
+        "model_info": {"id": "flare-1@studio"},
+        "metadata": {"model_group": "client-alias"},
+        "litellm_logging_obj": logging_obj,
+    }
+
+    _ = await litellm.aimage_edit(**request) if is_async else litellm.image_edit(**request)
+
+    logged: Final = logging_obj.model_call_details
+    assert {
+        "model": logged["model"],
+        "custom_llm_provider": logged["custom_llm_provider"],
+        "model_id": logged["litellm_params"]["model_info"]["id"],
+        "model_group": logged["litellm_params"]["metadata"]["model_group"],
+        "optional_params": logged["optional_params"],
+    } == {
+        "model": "flare-1",
+        "custom_llm_provider": "studio",
+        "model_id": "flare-1@studio",
+        "model_group": "client-alias",
+        "optional_params": {"size": "1024x1536"},
+    }
+
+
 @pytest.mark.parametrize("operation", ["generation", "edit"])
 @pytest.mark.parametrize(
     "additional_drop_params",

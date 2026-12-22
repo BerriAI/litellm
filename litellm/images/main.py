@@ -1068,17 +1068,32 @@ def image_edit(
                 raise LiteLLMUnknownProvider(model=model, custom_llm_provider=custom_llm_provider)
 
             model_response: Final = ImageResponse()
+            openai_edit_params: Final[Mapping[str, object]] = {
+                "n": n,
+                "quality": quality,
+                "response_format": response_format,
+                "size": size,
+                "user": user,
+            }
             custom_optional_params: Final = _custom_handler_edit_params(
                 _OBJECT_DICT_ADAPTER.validate_python(kwargs),
-                {
-                    "markup": markup,
-                    "mask": mask,
-                    "n": n,
-                    "quality": quality,
-                    "response_format": response_format,
-                    "size": size,
-                    "user": user,
+                {"markup": markup, "mask": mask, **openai_edit_params},
+            )
+            litellm_logging_obj.update_from_kwargs(
+                kwargs=kwargs,
+                model=model,
+                user=user,
+                optional_params={
+                    key: value for key, value in custom_optional_params.items() if key in openai_edit_params
                 },
+                litellm_params={
+                    **litellm_params.model_dump(
+                        include=set(CustomPricingLiteLLMParams.model_fields), exclude_none=True
+                    ),
+                    "litellm_call_id": litellm_call_id,
+                    "model_info": model_info,
+                },
+                custom_llm_provider=custom_llm_provider,
             )
 
             if _is_async:
