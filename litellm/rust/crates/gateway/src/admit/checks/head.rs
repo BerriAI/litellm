@@ -8,7 +8,11 @@ use axum::http::{
 use litellm_config::{LiteLlmSettings, PassThroughEndpoint};
 use litellm_gateway_inference::{client_headers, messages::INCLUDE_COST_HEADER};
 
-use super::{Admit, Reason, Refused, config::messages_only, end_user::CUSTOMER_HEADERS};
+use super::{
+    Admit, Reason, Refused,
+    config::messages_only,
+    end_user::{self, CUSTOMER_HEADERS},
+};
 use crate::callbacks::{
     prometheus,
     registration::{self, HostFact},
@@ -173,6 +177,12 @@ pub(super) fn unsendable_forwarded_header(admit: &Admit, request: &Parts) -> Opt
             "general_settings.forward_client_headers_to_llm_api",
         )
     })
+}
+
+/// A header `general_settings` reads a user from that the Rust app does not read as Python does.
+pub(super) fn end_user_header(admit: &Admit, request: &Parts) -> Option<Reason> {
+    end_user::unread_header(&admit.config.general_settings, &request.headers)
+        .map(|over| Reason::new(Refused::Headers, over))
 }
 
 fn text(headers: &HeaderMap, name: impl axum::http::header::AsHeaderName) -> Option<&str> {

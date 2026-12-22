@@ -1,0 +1,48 @@
+# `user_header_name` names a request's end user before its body does, and after the customer headers.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+    user_header_name: X-App-User
+
+keys:
+  sk-bare: {}
+
+rows:
+  - LiteLLM_EndUserTable: {user_id: eu-models, spend: 0, models: [other-model], blocked: false}
+
+requests:
+  - name: an end user with no row
+    headers: {authorization: Bearer sk-bare, x-app-user: eu-new}
+    body: {model: claude, max_tokens: 16, messages: [], user: eu-models}
+    expect: rust
+
+  - name: an end user whose row holds a model list
+    headers: {authorization: Bearer sk-bare, x-app-user: eu-models}
+    body: {model: claude, max_tokens: 16, messages: [], user: eu-new}
+    expect: python
+    reason: body
+    over: models
+
+  - name: a customer header beside it
+    headers: {authorization: Bearer sk-bare, x-app-user: eu-models, x-litellm-customer-id: eu-new}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: the body when the header is not sent
+    headers: {authorization: Bearer sk-bare}
+    body: {model: claude, max_tokens: 16, messages: [], user: eu-models}
+    expect: python
+    reason: body
+    over: models
+
+  - name: a header that is not ASCII
+    headers: {authorization: Bearer sk-bare, x-app-user: "é"}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: headers
+    over: general_settings.user_header_name
