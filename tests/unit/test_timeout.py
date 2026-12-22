@@ -47,3 +47,34 @@ async def test_async_call_with_a_none_per_call_timeout_keeps_the_decorator_timeo
         await asyncio.wait_for(decorated(model="test-model", **{timeout_kwarg: None}), timeout=HANG_GUARD_SECONDS)
 
     assert "longer than 0 second(s)" in str(raised.value), str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_async_call_prefers_force_timeout_over_request_timeout() -> None:
+    decorated: Final = timeout(timeout_duration=600.0)(_never_returns)
+
+    with pytest.raises(Timeout) as raised:
+        await asyncio.wait_for(
+            decorated(model="test-model", force_timeout=0, request_timeout=600.0), timeout=HANG_GUARD_SECONDS
+        )
+
+    assert "longer than 0 second(s)" in str(raised.value), str(raised.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout_kwarg", ["request_timeout", "force_timeout"])
+async def test_async_call_rejects_a_per_call_timeout_that_is_not_a_number(timeout_kwarg: str) -> None:
+    decorated: Final = timeout(timeout_duration=0)(_never_returns)
+
+    with pytest.raises(TypeError, match="number of seconds"):
+        await asyncio.wait_for(decorated(model="test-model", **{timeout_kwarg: "0.01"}), timeout=HANG_GUARD_SECONDS)
+
+
+@pytest.mark.asyncio
+async def test_async_call_without_a_model_still_raises_timeout() -> None:
+    decorated: Final = timeout(timeout_duration=600.0)(_never_returns)
+
+    with pytest.raises(Timeout) as raised:
+        await asyncio.wait_for(decorated(request_timeout=0), timeout=HANG_GUARD_SECONDS)
+
+    assert raised.value.model is None

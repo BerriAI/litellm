@@ -68,16 +68,18 @@ def timeout(timeout_duration: float = 0.0, exception_to_raise: Callable[..., Bas
         async def async_wrapper(*args: object, **kwargs: object):
             local_timeout_duration = timeout_duration
             force_timeout: Final = kwargs.get("force_timeout")
-            request_timeout: Final = kwargs.get("request_timeout")
-            if isinstance(force_timeout, (int, float)):
-                local_timeout_duration = force_timeout
-            elif isinstance(request_timeout, (int, float)):
-                local_timeout_duration = request_timeout
+            per_call_timeout: Final = force_timeout if force_timeout is not None else kwargs.get("request_timeout")
+            if isinstance(per_call_timeout, (int, float)):
+                local_timeout_duration = per_call_timeout
+            elif per_call_timeout is not None:
+                raise TypeError(
+                    f"The per-call timeout must be a number of seconds, got {type(per_call_timeout).__name__}."
+                )
             try:
                 value: Final = await asyncio.wait_for(func(*args, **kwargs), timeout=local_timeout_duration)
                 return value
             except asyncio.TimeoutError:
-                model: Final = args[0] if len(args) > 0 else kwargs["model"]
+                model: Final = args[0] if len(args) > 0 else kwargs.get("model")
                 raise exception_to_raise(
                     f"A timeout error occurred. The function call took longer than {local_timeout_duration} second(s).",
                     model=model,  # [TODO]: replace with logic for parsing out llm provider from model name
