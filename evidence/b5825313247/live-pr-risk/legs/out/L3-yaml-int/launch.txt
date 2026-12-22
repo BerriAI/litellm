@@ -1,0 +1,10 @@
+side=a variant=yaml-int port=24720 live=200 workers_started=0 addr_in_use=0 tree=/home/yucheng_berri_ai/w/st93-base-20c9a0f9
+side=b variant=yaml-int port=24721 live=200 workers_started=0 addr_in_use=0 tree=/home/yucheng_berri_ai/w/st93f
+side=a master=1979542 workers=1 children=1985010 
+side=b master=1986088 workers=1 children=1990051 
+drive exit=0
+side=a boot-log server_span_metadata_keys lines: 0
+side=b boot-log server_span_metadata_keys lines: 2
+06:29:20 - LiteLLM:ERROR: baggage.py:167 - server_span_metadata_keys 5 ignored: use a list of spend_logs_metadata.<key> entries
+06:29:20 - LiteLLM:ERROR: baggage.py:167 - server_span_metadata_keys 5 ignored: use a list of spend_logs_metadata.<key> entries
+LEG_DONE

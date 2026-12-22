@@ -1,0 +1,8 @@
+side=a variant=set port=24720 live=200 workers_started=0 addr_in_use=0 tree=/home/yucheng_berri_ai/w/st93f
+side=b variant=set port=24721 live=200 workers_started=0 addr_in_use=0 tree=/home/yucheng_berri_ai/w/lpr93b-merge-d38eba2e
+side=a master=2161823 workers=5 children=2163747 2163748 2163749 2163750 2163751 
+side=b master=2165999 workers=5 children=2168948 2168949 2168950 2168951 2168952 
+drive exit=0
+side=a boot-log server_span_metadata_keys lines: 0
+side=b boot-log server_span_metadata_keys lines: 0
+LEG_DONE

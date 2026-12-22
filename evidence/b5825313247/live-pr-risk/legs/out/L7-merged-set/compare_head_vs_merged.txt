@@ -1,0 +1,47 @@
+SAME chat_basic status=200
+SAME chat_stream_end status=200
+SAME chat_stream_plain status=200
+SAME chat_block status=400
+SAME chat_clear status=200
+SAME chat_header status=200
+SAME chat_header_body status=200
+SAME chat_plainkey status=200
+SAME chat_keyforge status=200
+SAME chat_provider_401 status=401
+SAME chat_provider_401_stream status=401
+SAME chat_slow_timeout status=408
+SAME chat_long_value status=200
+SAME messages status=200
+SAME messages_stream status=200
+SAME responses status=200
+SAME responses_stream status=200
+SAME embeddings status=200
+SAME moderations status=200
+SAME speech status=200
+SAME transcription status=200
+SAME files_cycle status={'upload': 200, 'get': 200, 'content': 200}
+SAME batch_cycle status={'create': 200, 'cancel': 200}
+SAME file_delete status=200
+SAME ft_list status=410
+SAME rt_client_secret status=200
+SAME rt_ws_open status=open
+SAME rt_ws_block status=open
+SAME pt_body status=200
+SAME pt_header_forged status=200
+SAME pt_header_body status=200
+DIFF pt_block
+   - spend slm differ [] vs ['{"caller_tag": "block-L7-merged-set-pt_block-327b00", "gr_decision": "block:block-L7-merged-set-pt_block-327b00", "gr_detail": {"rule": "pii"}, "gr_flag": true, "gr_list": ["x", "y"], "gr_num": 3}']
+SAME pt_stream status=200
+SAME pt_noguard_header status=200
+SAME openai_pt status=200
+SAME mcp_list status=200
+SAME mcp_echo status=200
+SAME mcp_block status=200
+SAME mcp_blank status=200
+SAME mcp_fail status=200
+SAME mcp_native status=200
+SAME mcp_rest status=200
+SAME auth_badkey status=401
+SAME auth_none status=401
+SAME pt_auth_badkey status=401
+head-vs-merged scenarios=45 same=44 diff=1

@@ -1,0 +1,3 @@
+sink-hung {"a-sync": {"median": 0.857, "p90": 0.944}, "a-stream": {"median": 0.809, "p90": 0.892}, "b-sync": {"median": 0.813, "p90": 0.907}, "b-stream": {"median": 0.83, "p90": 1.063}} statuses {'a': {200: 32}, 'b': {200: 32}}
+sink-hung-2 {"a-sync": {"median": 0.88, "p90": 1.036}, "a-stream": {"median": 0.844, "p90": 0.982}, "b-sync": {"median": 0.792, "p90": 1.015}, "b-stream": {"median": 0.752, "p90": 0.951}} statuses {'a': {200: 32}, 'b': {200: 32}}
+sink-up {"a-sync": {"median": 0.761, "p90": 0.92}, "a-stream": {"median": 0.763, "p90": 2.905}, "b-sync": {"median": 0.87, "p90": 1.104}, "b-stream": {"median": 0.792, "p90": 1.004}} statuses {'a': {200: 32}, 'b': {200: 32}}

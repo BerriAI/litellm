@@ -1,0 +1,37 @@
+F1: pass-through server span vs spend log for one request (a = base e67311043e9a, b = head b58253132473)
+
+[L2-set] chat_header_body trace=f7d1edffd6c977470d0a3d2095b26858 status a=200 b=200
+  a span 'POST /v1/chat/completions': {}
+  a spend acompletion success: {"caller_tag": "H-L2-set-chat_header_body-e6135f", "gr_decision": "allow:H-L2-set-chat_header_body-e6135f"}
+  b span 'POST /v1/chat/completions': {"caller_tag": "H-L2-set-chat_header_body-e6135f", "gr_decision": "allow:H-L2-set-chat_header_body-e6135f"}
+  b spend acompletion success: {"caller_tag": "H-L2-set-chat_header_body-e6135f", "gr_decision": "allow:H-L2-set-chat_header_body-e6135f"}
+
+[L2-set] pt_header_body trace=e99486b327387a347c87dd8c299f71a7 status a=200 b=200
+  a span 'POST /pt-chat': {}
+  a spend pass_through_endpoint success: {"caller_tag": "H-L2-set-pt_header_body-e6135f"}
+  b span 'POST /pt-chat': {"caller_tag": "B-L2-set-pt_header_body-e6135f", "gr_decision": "allow:B-L2-set-pt_header_body-e6135f"}
+  b spend pass_through_endpoint success: {"caller_tag": "H-L2-set-pt_header_body-e6135f"}
+
+[L2-set] openai_pt trace=c81e03cff8ec86825c317034d9b5d60e status a=200 b=200
+  a span 'POST /openai/v1/chat/completions': {}
+  a spend pass_through_endpoint success: {"caller_tag": "L2-set-openai_pt-e6135f", "gr_decision": "forged-header"}
+  b span 'POST /openai/v1/chat/completions': {"caller_tag": "B-L2-set-openai_pt-e6135f", "gr_decision": "allow:B-L2-set-openai_pt-e6135f"}
+  b spend pass_through_endpoint success: {"caller_tag": "L2-set-openai_pt-e6135f", "gr_decision": "forged-header"}
+
+[L6-extra-set] chat_header_body_extra trace=88130787bfa2ccd734ffc04791eb1ded status a=200 b=200
+  a span 'POST /v1/chat/completions': {}
+  a spend acompletion success: {"caller_tag": "H-L6-extra-set-chat_header_body_extra-360b03", "gr_decision": "allow:H-L6-extra-set-chat_header_body_extra-360b03"}
+  b span 'POST /v1/chat/completions': {"caller_tag": "H-L6-extra-set-chat_header_body_extra-360b03", "gr_decision": "allow:H-L6-extra-set-chat_header_body_extra-360b03"}
+  b spend acompletion success: {"caller_tag": "H-L6-extra-set-chat_header_body_extra-360b03", "gr_decision": "allow:H-L6-extra-set-chat_header_body_extra-360b03"}
+
+[L6-extra-set] pt_header_body_extra trace=8ac4d09181c8e6377cc6373bf0918f40 status a=200 b=200
+  a span 'POST /pt-chat': {}
+  a spend pass_through_endpoint success: {"caller_tag": "H-L6-extra-set-pt_header_body_extra-360b03"}
+  b span 'POST /pt-chat': {"caller_tag": "H-L6-extra-set-pt_header_body_extra-360b03", "gr_decision": "allow:", "long": "body-only-L6-extra-set-pt_header_body_extra-360b03"}
+  b spend pass_through_endpoint success: {"caller_tag": "H-L6-extra-set-pt_header_body_extra-360b03"}
+
+[L6-extra-set] openai_pt_header_body trace=753f9da25b7c25ed866f34a0b7587e86 status a=200 b=200
+  a span 'POST /openai/v1/chat/completions': {}
+  a spend pass_through_endpoint success: {"caller_tag": "H-L6-extra-set-openai_pt_header_body-360b03"}
+  b span 'POST /openai/v1/chat/completions': {"caller_tag": "B-L6-extra-set-openai_pt_header_body-360b03", "gr_decision": "allow:B-L6-extra-set-openai_pt_header_body-360b03", "long": "body-only-L6-extra-set-openai_pt_header_body-360b03"}
+  b spend pass_through_endpoint success: {"caller_tag": "H-L6-extra-set-openai_pt_header_body-360b03"}

@@ -1,0 +1,148 @@
+{
+ "images": {
+  "tag": "L8-extra2-unset-images-b620a0",
+  "trace": "0b76b56691c89f93d412bf4b971f3690",
+  "a": {
+   "status": 400,
+   "hdr_names": [
+    "content-length",
+    "content-security-policy",
+    "content-type",
+    "date",
+    "llm_provider-access-control-expose-headers",
+    "llm_provider-alt-svc",
+    "llm_provider-cf-cache-status",
+    "llm_provider-cf-ray",
+    "llm_provider-content-length",
+    "llm_provider-content-type",
+    "llm_provider-date",
+    "llm_provider-openai-organization",
+    "llm_provider-openai-processing-ms",
+    "llm_provider-openai-project",
+    "llm_provider-openai-version",
+    "llm_provider-server",
+    "llm_provider-set-cookie",
+    "llm_provider-strict-transport-security",
+    "llm_provider-x-content-type-options",
+    "llm_provider-x-request-id",
+    "request-id",
+    "traceresponse",
+    "x-content-type-options",
+    "x-frame-options",
+    "x-litellm-applied-guardrails",
+    "x-litellm-call-id",
+    "x-litellm-key-spend",
+    "x-litellm-model-id",
+    "x-litellm-model-name",
+    "x-litellm-response-cost",
+    "x-litellm-timeout",
+    "x-litellm-version"
+   ],
+   "applied": "rig-pre",
+   "call_id": "b9c4e4d3-f4e3-4ba7-b7ab-e21bca4ba698",
+   "body_keys": [
+    "error"
+   ],
+   "err": "{\"message\": \"litellm.BadRequestError: OpenAIException - The model 'gpt-image-1' does not exist.\\n\\nLiteLLM: model group 'img' failed with the error above. No fallback was attempted.\", \"type\": \"image_generation_user_error\", \"param\": \"model\", \"code\": \"400\", \"provider_specific_fields\": {\"code\": \"invali",
+   "secs": 0.58
+  },
+  "b": {
+   "status": 400,
+   "hdr_names": [
+    "content-length",
+    "content-security-policy",
+    "content-type",
+    "date",
+    "llm_provider-access-control-expose-headers",
+    "llm_provider-alt-svc",
+    "llm_provider-cf-cache-status",
+    "llm_provider-cf-ray",
+    "llm_provider-content-length",
+    "llm_provider-content-type",
+    "llm_provider-date",
+    "llm_provider-openai-organization",
+    "llm_provider-openai-processing-ms",
+    "llm_provider-openai-project",
+    "llm_provider-openai-version",
+    "llm_provider-server",
+    "llm_provider-set-cookie",
+    "llm_provider-strict-transport-security",
+    "llm_provider-x-content-type-options",
+    "llm_provider-x-request-id",
+    "request-id",
+    "traceresponse",
+    "x-content-type-options",
+    "x-frame-options",
+    "x-litellm-applied-guardrails",
+    "x-litellm-call-id",
+    "x-litellm-key-spend",
+    "x-litellm-model-id",
+    "x-litellm-model-name",
+    "x-litellm-response-cost",
+    "x-litellm-timeout",
+    "x-litellm-version"
+   ],
+   "applied": "rig-pre",
+   "call_id": "913f876b-037f-45b6-86a3-fa3eabcb8166",
+   "body_keys": [
+    "error"
+   ],
+   "err": "{\"message\": \"litellm.BadRequestError: OpenAIException - The model 'gpt-image-1' does not exist.\\n\\nLiteLLM: model group 'img' failed with the error above. No fallback was attempted.\", \"type\": \"image_generation_user_error\", \"param\": \"model\", \"code\": \"400\", \"provider_specific_fields\": {\"code\": \"invali",
+   "secs": 0.58
+  }
+ },
+ "responses_ws": {
+  "tag": "L8-extra2-unset-responses_ws-b620a0",
+  "trace": "99c0aa4751ebfbaffa6844d27eef06c8",
+  "a": {
+   "status": "open",
+   "events": [
+    "response.created",
+    "response.in_progress",
+    "response.output_item.added",
+    "response.content_part.added",
+    "response.output_text.delta",
+    "response.output_text.delta",
+    "response.output_text.done",
+    "response.content_part.done",
+    "response.output_item.done",
+    "response.completed"
+   ],
+   "secs": 0.94
+  },
+  "b": {
+   "status": "open",
+   "events": [
+    "response.created",
+    "response.in_progress",
+    "response.output_item.added",
+    "response.content_part.added",
+    "response.output_text.delta",
+    "response.output_text.delta",
+    "response.output_text.done",
+    "response.content_part.done",
+    "response.output_item.done",
+    "response.completed"
+   ],
+   "secs": 0.83
+  }
+ },
+ "responses_ws_block": {
+  "tag": "L8-extra2-unset-responses_ws_block-b620a0",
+  "trace": "d62bf280c57ecbec901724fde6ee335e",
+  "a": {
+   "status": "open",
+   "events": [
+    "error"
+   ],
+   "secs": 0.39
+  },
+  "b": {
+   "status": "open",
+   "events": [
+    "error"
+   ],
+   "secs": 0.4
+  }
+ }
+}

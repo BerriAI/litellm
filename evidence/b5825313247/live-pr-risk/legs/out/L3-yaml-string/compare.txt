@@ -1,0 +1,8 @@
+SAME chat_basic                     status=200 spans 9/9 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/chat/completions': {"caller_tag": "L3-yaml-string-chat_basic-ad761b", "gr_decision": "allow:L3-yaml-string-chat_basic-ad761b"}
+SAME chat_stream_plain              status=200 spans 4/4 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/chat/completions': {"caller_tag": "L3-yaml-string-chat_stream_plain-ad761b", "gr_decision": "allow:L3-yaml-string-chat_stream_plain-ad761b"}
+SAME pt_header_body                 status=200 spans 3/3 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /pt-chat': {"caller_tag": "B-L3-yaml-string-pt_header_body-ad761b", "gr_decision": "allow:B-L3-yaml-string-pt_header_body-ad761b"}
+OTLP exports a=403 b=604 bytes a=1379054 b=1889299
+scenarios=3 diff=0 []

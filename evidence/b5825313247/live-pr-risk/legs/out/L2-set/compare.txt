@@ -1,0 +1,141 @@
+SAME chat_basic                     status=200 spans 9/9 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/chat/completions': {"caller_tag": "L2-set-chat_basic-e6135f", "gr_decision": "allow:L2-set-chat_basic-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "during_decision": "during:L2-set-chat_basic-e6135f", "post_decision": "logged:L2-set-chat_basic-e6135f", "key_tag": "from-key", "team_tag": "from-te
+SAME chat_stream_end                status=200 spans 4/4 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/chat/completions': {"caller_tag": "L2-set-chat_stream_end-e6135f", "gr_decision": "allow:L2-set-chat_stream_end-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "during_decision": "during:L2-set-chat_stream_end-e6135f", "stream_decision": "streamed:L2-set-chat_stream_end-e6135f", "key_tag": "from-ke
+SAME chat_stream_plain              status=200 spans 4/4 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/chat/completions': {"caller_tag": "L2-set-chat_stream_plain-e6135f", "gr_decision": "allow:L2-set-chat_stream_plain-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "during_decision": "during:L2-set-chat_stream_plain-e6135f", "post_decision": "forged-post", "key_tag": "from-key", "team_tag": "from-t
+SAME chat_block                     status=400 spans 2/2 spend 1/1 probe 1/1 wire 0/0
+     head 'POST /v1/chat/completions': {"caller_tag": "block-L2-set-chat_block-e6135f", "gr_decision": "block:block-L2-set-chat_block-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team"}
+SAME chat_clear                     status=200 spans 4/4 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/chat/completions': {"caller_tag": "clear-L2-set-chat_clear-e6135f", "gr_num": "3", "gr_flag": "True", "during_decision": "during:clear-L2-set-chat_clear-e6135f", "post_decision": "logged:clear-L2-set-chat_clear-e6135f", "key_tag": "from-key", "team_tag": "from-team"}
+SAME chat_header                    status=200 spans 4/4 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/chat/completions': {"caller_tag": "L2-set-chat_header-e6135f", "gr_decision": "allow:L2-set-chat_header-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "during_decision": "during:L2-set-chat_header-e6135f", "post_decision": "logged:L2-set-chat_header-e6135f", "key_tag": "from-key", "team_tag": "fro
+SAME chat_header_body               status=200 spans 4/4 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/chat/completions': {"caller_tag": "H-L2-set-chat_header_body-e6135f", "gr_decision": "allow:H-L2-set-chat_header_body-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "during_decision": "during:H-L2-set-chat_header_body-e6135f", "post_decision": "logged:H-L2-set-chat_header_body-e6135f", "key_tag": 
+SAME chat_plainkey                  status=200 spans 5/5 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/chat/completions': {"caller_tag": "L2-set-chat_plainkey-e6135f", "gr_decision": "allow:L2-set-chat_plainkey-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "during_decision": "during:L2-set-chat_plainkey-e6135f", "post_decision": "logged:L2-set-chat_plainkey-e6135f"}
+SAME chat_keyforge                  status=200 spans 4/4 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/chat/completions': {"caller_tag": "L2-set-chat_keyforge-e6135f", "gr_decision": "allow:L2-set-chat_keyforge-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "during_decision": "during:L2-set-chat_keyforge-e6135f", "post_decision": "logged:L2-set-chat_keyforge-e6135f", "key_tag": "forged-key", "team_
+SAME chat_provider_401              status=401 spans 4/4 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/chat/completions': {"caller_tag": "L2-set-chat_provider_401-e6135f", "gr_decision": "allow:L2-set-chat_provider_401-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "during_decision": "during:L2-set-chat_provider_401-e6135f", "key_tag": "from-key", "team_tag": "from-team"}
+SAME chat_provider_401_stream       status=401 spans 4/4 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/chat/completions': {"caller_tag": "L2-set-chat_provider_401_stream-e6135f", "gr_decision": "allow:L2-set-chat_provider_401_stream-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "during_decision": "during:L2-set-chat_provider_401_stream-e6135f", "key_tag": "from-key", "team_tag": "from-team"}
+SAME chat_slow_timeout              status=408 spans 4/4 spend 1/1 probe 1/1 wire 0/0
+     head 'POST /v1/chat/completions': {"caller_tag": "L2-set-chat_slow_timeout-e6135f", "gr_decision": "allow:L2-set-chat_slow_timeout-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "during_decision": "during:L2-set-chat_slow_timeout-e6135f", "key_tag": "from-key", "team_tag": "from-team"}
+SAME chat_long_value                status=200 spans 4/4 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/chat/completions': {"caller_tag": "L2-set-chat_long_value-e6135f", "gr_decision": "allow:L2-set-chat_long_value-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "during_decision": "during:L2-set-chat_long_value-e6135f", "post_decision": "logged:L2-set-chat_long_value-e6135f", "key_tag": "from-key", 
+SAME messages                       status=200 spans 4/4 spend 1/1 probe 1/1 wire 1/1
+     head 'POST': {"caller_tag": "L2-set-messages-e6135f", "gr_decision": "allow:L2-set-messages-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "during_decision": "during:L2-set-messages-e6135f", "post_decision": "logged:L2-set-messages-e6135f", "key_tag": "from-key", "team_tag": "from-team"}
+SAME messages_stream                status=200 spans 4/4 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/messages': {"caller_tag": "L2-set-messages_stream-e6135f", "gr_decision": "allow:L2-set-messages_stream-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "during_decision": "during:L2-set-messages_stream-e6135f", "key_tag": "from-key", "team_tag": "from-team"}
+SAME responses                      status=200 spans 4/4 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/responses': {"caller_tag": "L2-set-responses-e6135f", "gr_decision": "allow:L2-set-responses-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "during_decision": "during:L2-set-responses-e6135f", "post_decision": "logged:L2-set-responses-e6135f", "key_tag": "from-key", "team_tag": "from-team"}
+SAME responses_stream               status=200 spans 4/4 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/responses': {"caller_tag": "L2-set-responses_stream-e6135f", "gr_decision": "allow:L2-set-responses_stream-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "during_decision": "during:L2-set-responses_stream-e6135f", "key_tag": "from-key", "team_tag": "from-team"}
+SAME embeddings                     status=200 spans 4/4 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/embeddings': {"caller_tag": "L2-set-embeddings-e6135f", "gr_decision": "allow:L2-set-embeddings-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "during_decision": "during:L2-set-embeddings-e6135f", "post_decision": "logged:L2-set-embeddings-e6135f", "key_tag": "from-key", "team_tag": "from-te
+SAME moderations                    status=200 spans 4/4 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/moderations': {"caller_tag": "L2-set-moderations-e6135f", "gr_decision": "allow:L2-set-moderations-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team"}
+SAME speech                         status=200 spans 5/5 spend 1/1 probe 1/1 wire 0/0
+     head 'POST /v1/audio/speech': {"caller_tag": "L2-set-speech-e6135f", "gr_decision": "allow:L2-set-speech-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team"}
+SAME transcription                  status=200 spans 4/4 spend 1/1 probe 1/1 wire 0/0
+     head 'POST /v1/audio/transcriptions': {"caller_tag": "L2-set-transcription-e6135f", "gr_decision": "allow:L2-set-transcription-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team"}
+SAME files_cycle                    status={'upload': 200, 'get': 200, 'content': 200} spans 11/11 spend 1/1 probe 2/2 wire 1/1
+     head 'GET /v1/files/{file_id:path}': {"caller_tag": "L2-set-files_cycle-e6135f-get", "gr_decision": "allow:L2-set-files_cycle-e6135f-get", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team"}
+     head 'GET /v1/files/{file_id:path}/content': {"caller_tag": "L2-set-files_cycle-e6135f-content", "gr_decision": "allow:L2-set-files_cycle-e6135f-content", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team"}
+     head 'POST /v1/files': {"caller_tag": "L2-set-files_cycle-e6135f", "gr_decision": "allow:L2-set-files_cycle-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "post_decision": "logged:L2-set-files_cycle-e6135f", "key_tag": "from-key", "team_tag": "from-team"}
+SAME batch_cycle                    status={'create': 200, 'cancel': 200} spans 10/10 spend 1/1 probe 1/1 wire 0/0
+     head 'POST /v1/batches/{batch_id:path}/cancel': {"caller_tag": "L2-set-batch_cycle-e6135f-cancel", "post_decision": "logged:L2-set-batch_cycle-e6135f-cancel", "key_tag": "from-key", "team_tag": "from-team"}
+     head 'POST /v1/batches': {"caller_tag": "L2-set-batch_cycle-e6135f", "gr_decision": "allow:L2-set-batch_cycle-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "post_decision": "logged:L2-set-batch_cycle-e6135f", "key_tag": "from-key", "team_tag": "from-team"}
+SAME file_delete                    status=200 spans 6/6 spend 0/0 probe 1/1 wire 0/0
+     head 'DELETE /v1/files/{file_id:path}': {"caller_tag": "L2-set-file_delete-e6135f", "gr_decision": "allow:L2-set-file_delete-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team"}
+SAME ft_list                        status=410 spans 2/2 spend 1/1 probe 0/0 wire 0/0
+     head 'GET /v1/fine_tuning/jobs': {"caller_tag": "L2-set-ft_list-e6135f", "gr_decision": "allow:L2-set-ft_list-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team"}
+SAME rt_client_secret               status=200 spans 5/5 spend 0/0 probe 1/1 wire 0/0
+     head 'POST': {"caller_tag": "L2-set-rt_client_secret-e6135f", "gr_decision": "allow:L2-set-rt_client_secret-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team"}
+DIFF rt_ws_open                     status=open spans 10/4 spend 0/0 probe 1/1 wire 0/0
+     - span names only-a={('postgres.select LiteLLM_VerificationToken', 3): 1, ('postgres.select LiteLLM_ObjectPermissionTable', 3): 1, ('postgres.select auth_objects', 3): 1, ('postgres.select LiteLLM_Config', 3): 1, ('postgres.select LiteLLM_TagTable', 3): 1, ('postgres.select LiteLLM_ModelAccessGroupBudgetTable', 3): 1} only-b={}
+     head 'HTTP /v1/realtime': {"caller_tag": "L2-set-rt_ws_open-e6135f", "gr_decision": "allow:L2-set-rt_ws_open-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team"}
+DIFF rt_ws_block                    status=open spans 2/8 spend 0/0 probe 0/0 wire 0/0
+     - span names only-a={} only-b={('postgres.select LiteLLM_VerificationToken', 3): 1, ('postgres.select LiteLLM_ObjectPermissionTable', 3): 1, ('postgres.select auth_objects', 3): 1, ('postgres.select LiteLLM_Config', 3): 1, ('postgres.select LiteLLM_TagTable', 3): 1, ('postgres.select LiteLLM_ModelAccessGroupBudgetTable', 3): 1}
+     head 'HTTP /v1/realtime': {"caller_tag": "block-L2-set-rt_ws_block-e6135f", "gr_decision": "block:block-L2-set-rt_ws_block-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team"}
+SAME pt_body                        status=200 spans 3/3 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /pt-chat': {"caller_tag": "L2-set-pt_body-e6135f", "gr_decision": "allow:L2-set-pt_body-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team", "post_decision": "logged:"}
+SAME pt_header_forged               status=200 spans 3/3 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /pt-chat': {"caller_tag": "L2-set-pt_header_forged-e6135f", "gr_decision": "allow:", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team", "post_decision": "logged:"}
+SAME pt_header_body                 status=200 spans 3/3 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /pt-chat': {"caller_tag": "B-L2-set-pt_header_body-e6135f", "gr_decision": "allow:B-L2-set-pt_header_body-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team", "post_decision": "logged:"}
+SAME pt_block                       status=400 spans 2/2 spend 0/0 probe 0/0 wire 0/0
+     head 'POST /pt-chat': {"caller_tag": "block-L2-set-pt_block-e6135f", "gr_decision": "block:block-L2-set-pt_block-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True"}
+SAME pt_stream                      status=200 spans 3/3 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /pt-chat': {"caller_tag": "L2-set-pt_stream-e6135f", "gr_decision": "allow:", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team"}
+SAME pt_noguard_header              status=200 spans 3/3 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /pt-noguard': {"caller_tag": "L2-set-pt_noguard_header-e6135f", "gr_decision": "allow:", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team"}
+SAME openai_pt                      status=200 spans 3/3 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /openai/v1/chat/completions': {"caller_tag": "B-L2-set-openai_pt-e6135f", "gr_decision": "allow:B-L2-set-openai_pt-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team"}
+SAME mcp_list                       status=200 spans 24/24 spend 0/0 probe 0/0 wire 0/0
+DIFF mcp_echo                       status=200 spans 20/22 spend 1/1 probe 1/1 wire 0/0
+     - span names only-a={} only-b={('postgres.select LiteLLM_Config', 3): 1, ('postgres.select LiteLLM_TagTable', 3): 1}
+     head 'POST /mcp': {"caller_tag": "L2-set-mcp_echo-e6135f", "gr_decision": "allow:L2-set-mcp_echo-e6135f", "gr_detail.rule": "mcp", "post_mcp_decision": "result:echo", "key_tag": "from-key", "team_tag": "from-team"}
+SAME mcp_block                      status=200 spans 16/16 spend 1/1 probe 1/1 wire 0/0
+     head 'POST /mcp': {"caller_tag": "L2-set-mcp_block-e6135f", "gr_decision": "block:block-L2-set-mcp_block-e6135f", "gr_detail.rule": "mcp", "key_tag": "from-key", "team_tag": "from-team"}
+SAME mcp_blank                      status=200 spans 18/18 spend 1/1 probe 1/1 wire 0/0
+     head 'POST /mcp': {"caller_tag": "L2-set-mcp_blank-e6135f", "gr_detail.rule": "mcp", "post_mcp_decision": "result:echo", "key_tag": "from-key", "team_tag": "from-team"}
+SAME mcp_fail                       status=200 spans 18/18 spend 1/1 probe 1/1 wire 0/0
+     head 'POST /mcp': {"caller_tag": "L2-set-mcp_fail-e6135f", "gr_decision": "allow:L2-set-mcp_fail-e6135f", "gr_detail.rule": "mcp", "post_mcp_decision": "result:other", "key_tag": "from-key", "team_tag": "from-team"}
+SAME mcp_native                     status=200 spans 21/21 spend 1/1 probe 1/1 wire 0/0
+     head 'POST /mcp': {"caller_tag": "L2-set-mcp_native-e6135f", "gr_decision": "allow:", "gr_detail.rule": "mcp", "post_mcp_decision": "result:other"}
+SAME mcp_rest                       status=200 spans 10/10 spend 1/1 probe 1/1 wire 0/0
+     head 'POST': {"caller_tag": "L2-set-mcp_rest-e6135f", "gr_decision": "allow:L2-set-mcp_rest-e6135f", "gr_detail.rule": "mcp", "post_mcp_decision": "result:echo", "key_tag": "from-key", "team_tag": "from-team"}
+SAME auth_badkey                    status=401 spans 3/3 spend 0/0 probe 0/0 wire 0/0
+SAME auth_none                      status=401 spans 2/2 spend 0/0 probe 0/0 wire 0/0
+SAME pt_auth_badkey                 status=401 spans 3/3 spend 0/0 probe 0/0 wire 0/0
+SAME hostile_chat_int               status=200 spans 5/5 spend 0/0 probe 0/0 wire 1/1
+     head 'POST /v1/chat/completions': {"gr_decision": "allow:", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "during_decision": "during:", "post_decision": "logged:", "key_tag": "from-key", "team_tag": "from-team"}
+SAME hostile_pt_int                 status=200 spans 3/3 spend 0/0 probe 0/0 wire 1/1
+     head 'POST /pt-chat': {"gr_decision": "allow:", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team", "post_decision": "logged:"}
+SAME hostile_unauth_int             status=401 spans 2/2 spend 0/0 probe 0/0 wire 0/0
+SAME hostile_chat_list              status=200 spans 4/4 spend 0/0 probe 0/0 wire 1/1
+     head 'POST /v1/chat/completions': {"gr_decision": "allow:", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "during_decision": "during:", "post_decision": "logged:", "key_tag": "from-key", "team_tag": "from-team"}
+SAME hostile_pt_list                status=200 spans 3/3 spend 0/0 probe 0/0 wire 1/1
+     head 'POST /pt-chat': {"gr_decision": "allow:", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team", "post_decision": "logged:"}
+SAME hostile_unauth_list            status=401 spans 2/2 spend 0/0 probe 0/0 wire 0/0
+SAME hostile_chat_empty             status=200 spans 4/4 spend 0/0 probe 0/0 wire 1/1
+     head 'POST /v1/chat/completions': {"gr_decision": "allow:", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "during_decision": "during:", "post_decision": "logged:", "key_tag": "from-key", "team_tag": "from-team"}
+SAME hostile_pt_empty               status=200 spans 3/3 spend 0/0 probe 0/0 wire 1/1
+     head 'POST /pt-chat': {"gr_decision": "allow:", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team", "post_decision": "logged:"}
+SAME hostile_unauth_empty           status=401 spans 2/2 spend 0/0 probe 0/0 wire 0/0
+SAME hostile_chat_string            status=200 spans 4/4 spend 0/0 probe 0/0 wire 1/1
+     head 'POST /v1/chat/completions': {"gr_decision": "allow:", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "during_decision": "during:", "post_decision": "logged:", "key_tag": "from-key", "team_tag": "from-team"}
+SAME hostile_pt_string              status=200 spans 3/3 spend 0/0 probe 0/0 wire 1/1
+     head 'POST /pt-chat': {"gr_decision": "allow:", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team", "post_decision": "logged:"}
+SAME hostile_unauth_string          status=401 spans 2/2 spend 0/0 probe 0/0 wire 0/0
+SAME hostile_chat_badjson           status=200 spans 4/4 spend 0/0 probe 0/0 wire 1/1
+     head 'POST /v1/chat/completions': {"gr_decision": "allow:", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "during_decision": "during:", "post_decision": "logged:", "key_tag": "from-key", "team_tag": "from-team"}
+SAME hostile_pt_badjson             status=200 spans 3/3 spend 0/0 probe 0/0 wire 1/1
+     head 'POST /pt-chat': {"gr_decision": "allow:", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team", "post_decision": "logged:"}
+SAME hostile_unauth_badjson         status=401 spans 2/2 spend 0/0 probe 0/0 wire 0/0
+SAME hostile_chat_inner_int         status=200 spans 4/4 spend 0/0 probe 0/0 wire 1/1
+     head 'POST /v1/chat/completions': {"caller_tag": "5", "gr_decision": "allow:5", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "during_decision": "during:5", "post_decision": "logged:5", "key_tag": "from-key", "team_tag": "from-team"}
+SAME hostile_pt_inner_int           status=200 spans 3/3 spend 0/0 probe 0/0 wire 1/1
+     head 'POST /pt-chat': {"caller_tag": "5", "gr_decision": "allow:", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team", "post_decision": "logged:"}
+SAME hostile_unauth_inner_int       status=401 spans 2/2 spend 0/0 probe 0/0 wire 0/0
+SAME hostile_chat_inner_list        status=200 spans 4/4 spend 0/0 probe 0/0 wire 1/1
+     head 'POST /v1/chat/completions': {"gr_decision": "allow:['a']", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "during_decision": "during:['a']", "post_decision": "logged:['a']", "key_tag": "from-key", "team_tag": "from-team"}
+SAME hostile_pt_inner_list          status=200 spans 3/3 spend 0/0 probe 0/0 wire 1/1
+     head 'POST /pt-chat': {"gr_decision": "allow:", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team", "post_decision": "logged:"}
+SAME hostile_unauth_inner_list      status=401 spans 2/2 spend 0/0 probe 0/0 wire 0/0
+SAME hostile_chat_big               status=200 spans 4/4 spend 0/0 probe 0/0 wire 1/1
+     head 'POST /v1/chat/completions': {"caller_tag": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB
+SAME hostile_pt_big                 status=200 spans 3/3 spend 0/0 probe 0/0 wire 1/1
+     head 'POST /pt-chat': {"caller_tag": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB
+SAME hostile_unauth_big             status=401 spans 2/2 spend 0/0 probe 0/0 wire 0/0
+SAME hostile_chat_nested_obj        status=200 spans 4/4 spend 0/0 probe 0/0 wire 1/1
+     head 'POST /v1/chat/completions': {"gr_decision": "allow:{'x': 1}", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "during_decision": "during:{'x': 1}", "post_decision": "logged:{'x': 1}", "key_tag": "from-key", "team_tag": "from-team"}
+SAME hostile_pt_nested_obj          status=200 spans 3/3 spend 0/0 probe 0/0 wire 1/1
+     head 'POST /pt-chat': {"gr_decision": "allow:", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team", "post_decision": "logged:"}
+SAME hostile_unauth_nested_obj      status=401 spans 2/2 spend 0/0 probe 0/0 wire 0/0
+SAME hostile_chat_duplicate_header  status=200 spans 4/4 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/chat/completions': {"caller_tag": "dup2-L2-set-hostile_chat_duplicate_header-e6135f", "gr_decision": "allow:dup2-L2-set-hostile_chat_duplicate_header-e6135f", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "during_decision": "during:dup2-L2-set-hostile_chat_duplicate_header-e6135f", "post_decision": "logge
+OTLP exports a=1260 b=1577 bytes a=4770585 b=6758033
+scenarios=73 diff=3 ['rt_ws_open', 'rt_ws_block', 'mcp_echo']

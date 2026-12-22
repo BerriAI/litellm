@@ -1,0 +1,8 @@
+SAME chat_basic                     status=200 spans 9/9 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/chat/completions': {"caller_tag": "L3-phoenix-otel-yaml-chat_basic-9e000e", "dot\\.key": "dotted-L3-phoenix-otel-yaml-chat_basic-9e000e", "during_decision": "during:L3-phoenix-otel-yaml-chat_basic-9e000e", "gr_decision": "allow:L3-phoenix-otel-yaml-chat_basic-9e000e", "gr_detail.rule": "pii", "gr_flag": "True", "gr_nu
+SAME chat_stream_plain              status=200 spans 4/4 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/chat/completions': {"caller_tag": "L3-phoenix-otel-yaml-chat_stream_plain-9e000e", "during_decision": "during:L3-phoenix-otel-yaml-chat_stream_plain-9e000e", "gr_decision": "allow:L3-phoenix-otel-yaml-chat_stream_plain-9e000e", "gr_detail.rule": "pii", "gr_flag": "True", "gr_num": "3", "key_tag": "from-key", "post_dec
+SAME chat_block                     status=400 spans 2/2 spend 1/1 probe 1/1 wire 0/0
+     head 'POST /v1/chat/completions': {"caller_tag": "block-L3-phoenix-otel-yaml-chat_block-9e000e", "gr_decision": "block:block-L3-phoenix-otel-yaml-chat_block-9e000e", "gr_detail.rule": "pii", "gr_flag": "True", "gr_num": "3", "key_tag": "from-key", "team_tag": "from-team"}
+OTLP exports a=1137 b=1232 bytes a=3664138 b=4082506
+scenarios=3 diff=0 []

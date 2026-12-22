@@ -1,0 +1,11 @@
+side=a variant=yaml-bad-entries port=24720 live=200 workers_started=0 addr_in_use=0 tree=/home/yucheng_berri_ai/w/st93-base-20c9a0f9
+side=b variant=yaml-bad-entries port=24721 live=200 workers_started=0 addr_in_use=0 tree=/home/yucheng_berri_ai/w/st93f
+side=a master=1992619 workers=1 children=1995662 
+side=b master=1996678 workers=1 children=2000312 
+drive exit=0
+side=a boot-log server_span_metadata_keys lines: 0
+side=b boot-log server_span_metadata_keys lines: 4
+06:31:10 - LiteLLM:ERROR: baggage.py:172 - server_span_metadata_keys entries (7,) ignored: each entry must be a string
+06:31:10 - LiteLLM:ERROR: baggage.py:155 - server_span_metadata_keys entries ('caller_tag', 'spend_logs_metadata.') ignored: use spend_logs_metadata.<key>
+06:31:10 - LiteLLM:ERROR: baggage.py:172 - server_span_metadata_keys entries (7,) ignored: each entry must be a string
+LEG_DONE

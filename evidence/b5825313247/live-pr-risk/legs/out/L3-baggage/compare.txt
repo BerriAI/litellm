@@ -1,0 +1,13 @@
+DIFF chat_basic                     status=200 spans 9/9 spend 1/1 probe 1/1 wire 1/1
+     - span 'chat gpt-real' attr keys only-a=['litellm.metadata.spend_logs_metadata.gr_decision'] only-b=[]
+     - span 'route gpt-real' attr keys only-a=['litellm.metadata.spend_logs_metadata.gr_decision'] only-b=[]
+     - span 'POST /v1/chat/completions' attr keys only-a=['litellm.metadata.spend_logs_metadata.gr_decision'] only-b=[]
+     - BASE has listed attrs [('route gpt-real', 'litellm.metadata.spend_logs_metadata.gr_decision'), ('POST /v1/chat/completions', 'litellm.metadata.spend_logs_metadata.gr_decision'), ('chat gpt-real', 'litellm.metadata.spend_logs_metadata.gr_decision')]
+     - HEAD listed attrs on non-server spans [('route gpt-real', 'litellm.metadata.spend_logs_metadata.gr_decision'), ('chat gpt-real', 'litellm.metadata.spend_logs_metadata.gr_decision')]
+     head 'POST /v1/chat/completions': {"caller_tag": "L3-baggage-chat_basic-7616ba", "gr_decision": "allow:L3-baggage-chat_basic-7616ba", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "during_decision": "during:L3-baggage-chat_basic-7616ba", "post_decision": "logged:L3-baggage-chat_basic-7616ba", "key_tag": "from-key", "tea
+SAME chat_stream_plain              status=200 spans 4/4 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/chat/completions': {"caller_tag": "L3-baggage-chat_stream_plain-7616ba", "gr_decision": "allow:L3-baggage-chat_stream_plain-7616ba", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "during_decision": "during:L3-baggage-chat_stream_plain-7616ba", "post_decision": "forged-post", "key_tag": "from-key", "team_t
+SAME chat_block                     status=400 spans 2/2 spend 1/1 probe 1/1 wire 0/0
+     head 'POST /v1/chat/completions': {"caller_tag": "block-L3-baggage-chat_block-7616ba", "gr_decision": "block:block-L3-baggage-chat_block-7616ba", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team"}
+OTLP exports a=923 b=1039 bytes a=3311093 b=3727431
+scenarios=3 diff=1 ['chat_basic']

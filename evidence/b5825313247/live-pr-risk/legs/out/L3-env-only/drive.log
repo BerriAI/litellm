@@ -1,0 +1,7 @@
+chat_basic                       a {"status": 200, "err": null, "secs": 4.25}
+chat_basic                       b {"status": 200, "err": null, "secs": 1.1}
+chat_stream_plain                a {"status": 200, "secs": 1.45}
+chat_stream_plain                b {"status": 200, "secs": 1.59}
+pt_header_body                   a {"status": 200, "err": null, "secs": 0.62}
+pt_header_body                   b {"status": 200, "err": null, "secs": 0.88}
+done 3

@@ -1,0 +1,8 @@
+SAME images                         status=400 spans 9/9 spend 1/1 probe 1/1 wire 0/0
+     head 'POST /v1/images/generations': {"caller_tag": "L8-extra2-set-images-95d944", "gr_decision": "allow:L8-extra2-set-images-95d944", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team"}
+SAME responses_ws                   status=open spans 10/10 spend 1/1 probe 1/1 wire 0/0
+     head 'HTTP /v1/responses': {"caller_tag": "L8-extra2-set-responses_ws-95d944", "gr_decision": "forged-ws", "key_tag": "from-key", "team_tag": "from-team"}
+SAME responses_ws_block             status=open spans 3/3 spend 0/0 probe 0/0 wire 0/0
+     head 'HTTP /v1/responses': {"caller_tag": "block-L8-extra2-set-responses_ws_block-95d944", "key_tag": "from-key", "team_tag": "from-team"}
+OTLP exports a=3877 b=3560 bytes a=11155577 b=11079537
+scenarios=3 diff=0 []

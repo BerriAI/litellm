@@ -1,0 +1,6 @@
+SAME images                         status=400 spans 9/9 spend 1/1 probe 1/1 wire 0/0
+DIFF responses_ws                   status=open spans 10/4 spend 1/1 probe 1/1 wire 0/0
+     - span names only-a={('postgres.select LiteLLM_VerificationToken', 3): 1, ('postgres.select LiteLLM_ObjectPermissionTable', 3): 1, ('postgres.select auth_objects', 3): 1, ('postgres.select LiteLLM_Config', 3): 1, ('postgres.select LiteLLM_TagTable', 3): 1, ('postgres.select LiteLLM_ModelAccessGroupBudgetTable', 3): 1} only-b={}
+SAME responses_ws_block             status=open spans 3/3 spend 0/0 probe 0/0 wire 0/0
+OTLP exports a=4172 b=3860 bytes a=11844007 b=11726173
+scenarios=3 diff=1 ['responses_ws']

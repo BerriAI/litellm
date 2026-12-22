@@ -1,0 +1,6 @@
+side=a variant=unset port=24720 live=200 workers_started=0 addr_in_use=0 tree=/home/yucheng_berri_ai/w/st93-base-20c9a0f9
+side=b variant=unset port=24721 live=200 workers_started=0 addr_in_use=0 tree=/home/yucheng_berri_ai/w/st93f
+side=a master=1820727 workers=5 children=1823672 1823673 1823674 1823675 1823676 
+side=b master=1825299 workers=5 children=1827128 1827129 1827130 1827131 1827132 
+drive exit=0
+LEG_DONE

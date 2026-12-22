@@ -1,0 +1,4 @@
+noguard stream 20 {"a": {"rows": 20, "with_served_output_texts": 5}, "b": {"rows": 20, "with_served_output_texts": 9}}
+noguard sync 10 {"a": {"rows": 10, "with_served_output_texts": 10}, "b": {"rows": 10, "with_served_output_texts": 10}}
+noguard-unset stream 20 {"a": {"rows": 20, "with_served_output_texts": 8}, "b": {"rows": 20, "with_served_output_texts": 9}}
+noguard-unset sync 10 {"a": {"rows": 10, "with_served_output_texts": 10}, "b": {"rows": 10, "with_served_output_texts": 10}}

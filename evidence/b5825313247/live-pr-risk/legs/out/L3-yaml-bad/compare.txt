@@ -1,0 +1,8 @@
+SAME chat_basic                     status=200 spans 9/9 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/chat/completions': {"gr_decision": "allow:L3-yaml-bad-chat_basic-7852ed"}
+SAME chat_stream_plain              status=200 spans 4/4 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/chat/completions': {"gr_decision": "allow:L3-yaml-bad-chat_stream_plain-7852ed"}
+SAME pt_header_body                 status=200 spans 3/3 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /pt-chat': {"gr_decision": "allow:B-L3-yaml-bad-pt_header_body-7852ed"}
+OTLP exports a=640 b=783 bytes a=2189915 b=2596924
+scenarios=3 diff=0 []

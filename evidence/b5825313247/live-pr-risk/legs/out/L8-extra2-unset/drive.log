@@ -1,0 +1,7 @@
+images                           a {"status": 400, "err": "{\"message\": \"litellm.BadRequestError: OpenAIException - The model 'gpt-image-1' does not exist.\\n\\nLiteLLM: model group 'img' failed with the error above. No fallback was attempted.\", \"type
+images                           b {"status": 400, "err": "{\"message\": \"litellm.BadRequestError: OpenAIException - The model 'gpt-image-1' does not exist.\\n\\nLiteLLM: model group 'img' failed with the error above. No fallback was attempted.\", \"type
+responses_ws                     a {"status": "open", "events": ["response.created", "response.in_progress", "response.output_item.added", "response.content_part.added", "response.output_text.delta", "response.output_text.delta", "response.output_text.don
+responses_ws                     b {"status": "open", "events": ["response.created", "response.in_progress", "response.output_item.added", "response.content_part.added", "response.output_text.delta", "response.output_text.delta", "response.output_text.don
+responses_ws_block               a {"status": "open", "events": ["error"], "secs": 0.39}
+responses_ws_block               b {"status": "open", "events": ["error"], "secs": 0.4}
+done 3

@@ -1,0 +1,18 @@
+SAME images                         status=400 spans 9/9 spend 1/1 probe 1/1 wire 0/0
+     head 'POST /v1/images/generations': {"caller_tag": "L6-extra-set-images-360b03", "gr_decision": "allow:L6-extra-set-images-360b03", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team"}
+SAME responses_ws                   status=error spans 3/3 spend 0/0 probe 0/0 wire 0/0
+     head 'HTTP /v1/responses': {"caller_tag": "L6-extra-set-responses_ws-360b03", "gr_decision": "forged-ws", "key_tag": "from-key", "team_tag": "from-team"}
+SAME responses_ws_block             status=error spans 3/3 spend 0/0 probe 0/0 wire 0/0
+     head 'HTTP /v1/responses': {"caller_tag": "block-L6-extra-set-responses_ws_block-360b03", "key_tag": "from-key", "team_tag": "from-team"}
+SAME rt_ws_open_again               status=open spans 10/10 spend 0/0 probe 1/1 wire 0/0
+     head 'HTTP /v1/realtime': {"caller_tag": "L6-extra-set-rt_ws_open_again-360b03", "gr_decision": "allow:L6-extra-set-rt_ws_open_again-360b03", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team"}
+SAME pt_block_fresh                 status=400 spans 2/2 spend 1/1 probe 0/0 wire 0/0
+     head 'POST /pt-chat': {"caller_tag": "block-L6-extra-set-pt_block_fresh-360b03", "gr_decision": "block:block-L6-extra-set-pt_block_fresh-360b03", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True"}
+SAME pt_header_body_extra           status=200 spans 3/3 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /pt-chat': {"caller_tag": "H-L6-extra-set-pt_header_body_extra-360b03", "gr_decision": "allow:", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team", "long": "body-only-L6-extra-set-pt_header_body_extra-360b03", "post_decision": "logged:"}
+SAME chat_header_body_extra         status=200 spans 4/4 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/chat/completions': {"caller_tag": "H-L6-extra-set-chat_header_body_extra-360b03", "gr_decision": "allow:H-L6-extra-set-chat_header_body_extra-360b03", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "during_decision": "during:H-L6-extra-set-chat_header_body_extra-360b03", "post_decision": "logged:H-L6-extra
+SAME openai_pt_header_body          status=200 spans 3/3 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /openai/v1/chat/completions': {"caller_tag": "B-L6-extra-set-openai_pt_header_body-360b03", "gr_decision": "allow:B-L6-extra-set-openai_pt_header_body-360b03", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team", "long": "body-only-L6-extra-set-openai_pt_header_body-360b03"}
+OTLP exports a=2438 b=2276 bytes a=6980267 b=7068507
+scenarios=8 diff=0 []

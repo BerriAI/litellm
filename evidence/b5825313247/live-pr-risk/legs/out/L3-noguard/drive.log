@@ -1,0 +1,15 @@
+chat_basic                       a {"status": 200, "err": null, "secs": 1.04}
+chat_basic                       b {"status": 200, "err": null, "secs": 1.01}
+chat_stream_end                  a {"status": 200, "secs": 1.18}
+chat_stream_end                  b {"status": 200, "secs": 1.09}
+chat_stream_plain                a {"status": 200, "secs": 0.62}
+chat_stream_plain                b {"status": 200, "secs": 0.77}
+messages_stream                  a {"status": 200, "secs": 1.33}
+messages_stream                  b {"status": 200, "secs": 0.97}
+responses_stream                 a {"status": 200, "secs": 0.65}
+responses_stream                 b {"status": 200, "secs": 0.71}
+pt_header_body                   a {"status": 404, "err": "\"Not Found\"", "secs": 0.01}
+pt_header_body                   b {"status": 404, "err": "\"Not Found\"", "secs": 0.0}
+pt_stream                        a {"status": 404, "err": "\"Not Found\"", "secs": 0.0}
+pt_stream                        b {"status": 404, "err": "\"Not Found\"", "secs": 0.0}
+done 7

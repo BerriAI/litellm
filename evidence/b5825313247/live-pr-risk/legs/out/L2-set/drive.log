@@ -1,0 +1,147 @@
+chat_basic                       a {"status": 200, "err": null, "secs": 1.13}
+chat_basic                       b {"status": 200, "err": null, "secs": 0.92}
+chat_stream_end                  a {"status": 200, "secs": 1.48}
+chat_stream_end                  b {"status": 200, "secs": 1.38}
+chat_stream_plain                a {"status": 200, "secs": 0.77}
+chat_stream_plain                b {"status": 200, "secs": 0.94}
+chat_block                       a {"status": 400, "err": "{\"message\": \"blocked by rig-pre\", \"type\": \"invalid_request_error\", \"param\": null, \"code\": \"400\", \"provider_specific_fields\": {\"error\": \"blocked by rig-pre\", \"guardrail_name\":
+chat_block                       b {"status": 400, "err": "{\"message\": \"blocked by rig-pre\", \"type\": \"invalid_request_error\", \"param\": null, \"code\": \"400\", \"provider_specific_fields\": {\"error\": \"blocked by rig-pre\", \"guardrail_name\":
+chat_clear                       a {"status": 200, "err": null, "secs": 0.54}
+chat_clear                       b {"status": 200, "err": null, "secs": 0.78}
+chat_header                      a {"status": 200, "err": null, "secs": 0.7}
+chat_header                      b {"status": 200, "err": null, "secs": 0.65}
+chat_header_body                 a {"status": 200, "err": null, "secs": 0.71}
+chat_header_body                 b {"status": 200, "err": null, "secs": 0.91}
+chat_plainkey                    a {"status": 200, "err": null, "secs": 0.77}
+chat_plainkey                    b {"status": 200, "err": null, "secs": 0.77}
+chat_keyforge                    a {"status": 200, "err": null, "secs": 0.78}
+chat_keyforge                    b {"status": 200, "err": null, "secs": 0.85}
+chat_provider_401                a {"status": 401, "err": "{\"message\": \"litellm.AuthenticationError: AuthenticationError: OpenAIException - Incorrect API key provided: sk-rig-i***************0000. You can find your API key at https://platform.openai.co
+chat_provider_401                b {"status": 401, "err": "{\"message\": \"litellm.AuthenticationError: AuthenticationError: OpenAIException - Incorrect API key provided: sk-rig-i***************0000. You can find your API key at https://platform.openai.co
+chat_provider_401_stream         a {"status": 401, "err": "{\"message\": \"litellm.AuthenticationError: AuthenticationError: OpenAIException - Incorrect API key provided: sk-rig-i***************0000. You can find your API key at https://platform.openai.co
+chat_provider_401_stream         b {"status": 401, "err": "{\"message\": \"litellm.AuthenticationError: AuthenticationError: OpenAIException - Incorrect API key provided: sk-rig-i***************0000. You can find your API key at https://platform.openai.co
+chat_slow_timeout                a {"status": 408, "err": "{\"message\": \"litellm.Timeout: APITimeoutError - Request timed out. Error_str: Request timed out. - timeout value=4.0, time taken=4.0 seconds\\n\\nDeployment Info: request_timeout: None\\ntimeou
+chat_slow_timeout                b {"status": 408, "err": "{\"message\": \"litellm.Timeout: APITimeoutError - Request timed out. Error_str: Request timed out. - timeout value=4.0, time taken=4.0 seconds\\n\\nDeployment Info: request_timeout: None\\ntimeou
+chat_long_value                  a {"status": 200, "err": null, "secs": 0.83}
+chat_long_value                  b {"status": 200, "err": null, "secs": 0.83}
+messages                         a {"status": 200, "err": null, "secs": 0.99}
+messages                         b {"status": 200, "err": null, "secs": 1.41}
+messages_stream                  a {"status": 200, "secs": 0.83}
+messages_stream                  b {"status": 200, "secs": 0.82}
+responses                        a {"status": 200, "err": null, "secs": 0.88}
+responses                        b {"status": 200, "err": null, "secs": 0.59}
+responses_stream                 a {"status": 200, "secs": 2.98}
+responses_stream                 b {"status": 200, "secs": 0.92}
+embeddings                       a {"status": 200, "err": null, "secs": 0.35}
+embeddings                       b {"status": 200, "err": null, "secs": 0.3}
+moderations                      a {"status": 200, "err": null, "secs": 1.12}
+moderations                      b {"status": 200, "err": null, "secs": 0.34}
+speech                           a {"status": 200, "secs": 1.94}
+speech                           b {"status": 200, "secs": 0.94}
+transcription                    a {"status": 200, "err": null, "secs": 1.12}
+transcription                    b {"status": 200, "err": null, "secs": 1.35}
+files_cycle                      a {"secs": 0.98}
+files_cycle                      b {"secs": 1.28}
+batch_cycle                      a {"secs": 0.77}
+batch_cycle                      b {"secs": 0.57}
+file_delete                      a {"status": 200, "err": null, "secs": 0.33}
+file_delete                      b {"status": 200, "err": null, "secs": 0.5}
+ft_list                          a {"status": 410, "err": "{\"message\": \"Error code: 410 - {'error': {'type': 'invalid_request_error', 'code': 'fine_tuning_retired', 'param': None, 'message': 'The self-serve fine-tuning API has shut down. See https://de
+ft_list                          b {"status": 410, "err": "{\"message\": \"Error code: 410 - {'error': {'type': 'invalid_request_error', 'code': 'fine_tuning_retired', 'param': None, 'message': 'The self-serve fine-tuning API has shut down. See https://de
+rt_client_secret                 a {"status": 200, "err": null, "secs": 0.4}
+rt_client_secret                 b {"status": 200, "err": null, "secs": 0.43}
+rt_ws_open                       a {"status": "open", "events": ["session.created"], "secs": 1.12}
+rt_ws_open                       b {"status": "open", "events": ["session.created"], "secs": 0.51}
+rt_ws_block                      a {"status": "open", "events": ["error"], "secs": 0.03}
+rt_ws_block                      b {"status": "open", "events": ["error"], "secs": 0.23}
+pt_body                          a {"status": 200, "err": null, "secs": 0.86}
+pt_body                          b {"status": 200, "err": null, "secs": 0.6}
+pt_header_forged                 a {"status": 200, "err": null, "secs": 0.93}
+pt_header_forged                 b {"status": 200, "err": null, "secs": 0.89}
+pt_header_body                   a {"status": 200, "err": null, "secs": 0.98}
+pt_header_body                   b {"status": 200, "err": null, "secs": 1.21}
+pt_block                         a {"status": 400, "err": "{\"message\": \"{'error': 'blocked by rig-pre', 'guardrail_name': 'rig-pre', 'guardrail_mode': 'pre_call'}\", \"type\": \"invalid_request_error\", \"param\": null, \"code\": \"400\"}", "secs": 0.0
+pt_block                         b {"status": 400, "err": "{\"message\": \"{'error': 'blocked by rig-pre', 'guardrail_name': 'rig-pre', 'guardrail_mode': 'pre_call'}\", \"type\": \"invalid_request_error\", \"param\": null, \"code\": \"400\"}", "secs": 0.0
+pt_stream                        a {"status": 200, "secs": 0.8}
+pt_stream                        b {"status": 200, "secs": 0.98}
+pt_noguard_header                a {"status": 200, "err": null, "secs": 0.83}
+pt_noguard_header                b {"status": 200, "err": null, "secs": 0.62}
+openai_pt                        a {"status": 200, "err": null, "secs": 1.0}
+openai_pt                        b {"status": 200, "err": null, "secs": 0.77}
+mcp_list                         a {"status": 200, "is_error": null, "secs": 0.53}
+mcp_list                         b {"status": 200, "is_error": null, "secs": 0.5}
+mcp_echo                         a {"status": 200, "is_error": false, "secs": 0.17}
+mcp_echo                         b {"status": 200, "is_error": false, "secs": 0.19}
+mcp_block                        a {"status": 200, "is_error": true, "secs": 0.12}
+mcp_block                        b {"status": 200, "is_error": true, "secs": 0.13}
+mcp_blank                        a {"status": 200, "is_error": false, "secs": 0.13}
+mcp_blank                        b {"status": 200, "is_error": false, "secs": 0.15}
+mcp_fail                         a {"status": 200, "is_error": true, "secs": 0.63}
+mcp_fail                         b {"status": 200, "is_error": true, "secs": 0.52}
+mcp_native                       a {"status": 200, "is_error": false, "secs": 0.34}
+mcp_native                       b {"status": 200, "is_error": false, "secs": 0.27}
+mcp_rest                         a {"status": 200, "err": null, "secs": 0.11}
+mcp_rest                         b {"status": 200, "err": null, "secs": 0.11}
+auth_badkey                      a {"status": 401, "err": "{\"message\": \"Authentication Error, Invalid API key provided.\", \"type\": \"token_not_found_in_db\", \"param\": \"key\", \"code\": \"401\"}", "secs": 0.02}
+auth_badkey                      b {"status": 401, "err": "{\"message\": \"Authentication Error, Invalid API key provided.\", \"type\": \"token_not_found_in_db\", \"param\": \"key\", \"code\": \"401\"}", "secs": 0.02}
+auth_none                        a {"status": 401, "err": "{\"message\": \"Authentication Error, No api key passed in.\", \"type\": \"auth_error\", \"param\": null, \"code\": \"401\"}", "secs": 0.01}
+auth_none                        b {"status": 401, "err": "{\"message\": \"Authentication Error, No api key passed in.\", \"type\": \"auth_error\", \"param\": null, \"code\": \"401\"}", "secs": 0.01}
+pt_auth_badkey                   a {"status": 401, "err": "{\"message\": \"Authentication Error, Invalid API key provided.\", \"type\": \"token_not_found_in_db\", \"param\": \"key\", \"code\": \"401\"}", "secs": 0.02}
+pt_auth_badkey                   b {"status": 401, "err": "{\"message\": \"Authentication Error, Invalid API key provided.\", \"type\": \"token_not_found_in_db\", \"param\": \"key\", \"code\": \"401\"}", "secs": 0.03}
+hostile_chat_int                 a {"status": 200, "err": null, "secs": 0.89}
+hostile_chat_int                 b {"status": 200, "err": null, "secs": 0.89}
+hostile_pt_int                   a {"status": 200, "err": null, "secs": 1.12}
+hostile_pt_int                   b {"status": 200, "err": null, "secs": 0.96}
+hostile_unauth_int               a {"status": 401, "err": "{\"message\": \"Authentication Error, No api key passed in.\", \"type\": \"auth_error\", \"param\": null, \"code\": \"401\"}", "secs": 0.01}
+hostile_unauth_int               b {"status": 401, "err": "{\"message\": \"Authentication Error, No api key passed in.\", \"type\": \"auth_error\", \"param\": null, \"code\": \"401\"}", "secs": 0.02}
+hostile_chat_list                a {"status": 200, "err": null, "secs": 0.8}
+hostile_chat_list                b {"status": 200, "err": null, "secs": 0.88}
+hostile_pt_list                  a {"status": 200, "err": null, "secs": 0.94}
+hostile_pt_list                  b {"status": 200, "err": null, "secs": 0.92}
+hostile_unauth_list              a {"status": 401, "err": "{\"message\": \"Authentication Error, No api key passed in.\", \"type\": \"auth_error\", \"param\": null, \"code\": \"401\"}", "secs": 0.02}
+hostile_unauth_list              b {"status": 401, "err": "{\"message\": \"Authentication Error, No api key passed in.\", \"type\": \"auth_error\", \"param\": null, \"code\": \"401\"}", "secs": 0.02}
+hostile_chat_empty               a {"status": 200, "err": null, "secs": 0.9}
+hostile_chat_empty               b {"status": 200, "err": null, "secs": 0.9}
+hostile_pt_empty                 a {"status": 200, "err": null, "secs": 0.92}
+hostile_pt_empty                 b {"status": 200, "err": null, "secs": 0.67}
+hostile_unauth_empty             a {"status": 401, "err": "{\"message\": \"Authentication Error, No api key passed in.\", \"type\": \"auth_error\", \"param\": null, \"code\": \"401\"}", "secs": 0.01}
+hostile_unauth_empty             b {"status": 401, "err": "{\"message\": \"Authentication Error, No api key passed in.\", \"type\": \"auth_error\", \"param\": null, \"code\": \"401\"}", "secs": 0.01}
+hostile_chat_string              a {"status": 200, "err": null, "secs": 0.87}
+hostile_chat_string              b {"status": 200, "err": null, "secs": 0.73}
+hostile_pt_string                a {"status": 200, "err": null, "secs": 0.81}
+hostile_pt_string                b {"status": 200, "err": null, "secs": 0.8}
+hostile_unauth_string            a {"status": 401, "err": "{\"message\": \"Authentication Error, No api key passed in.\", \"type\": \"auth_error\", \"param\": null, \"code\": \"401\"}", "secs": 0.01}
+hostile_unauth_string            b {"status": 401, "err": "{\"message\": \"Authentication Error, No api key passed in.\", \"type\": \"auth_error\", \"param\": null, \"code\": \"401\"}", "secs": 0.02}
+hostile_chat_badjson             a {"status": 200, "err": null, "secs": 0.84}
+hostile_chat_badjson             b {"status": 200, "err": null, "secs": 0.76}
+hostile_pt_badjson               a {"status": 200, "err": null, "secs": 0.65}
+hostile_pt_badjson               b {"status": 200, "err": null, "secs": 1.0}
+hostile_unauth_badjson           a {"status": 401, "err": "{\"message\": \"Authentication Error, No api key passed in.\", \"type\": \"auth_error\", \"param\": null, \"code\": \"401\"}", "secs": 0.01}
+hostile_unauth_badjson           b {"status": 401, "err": "{\"message\": \"Authentication Error, No api key passed in.\", \"type\": \"auth_error\", \"param\": null, \"code\": \"401\"}", "secs": 0.01}
+hostile_chat_inner_int           a {"status": 200, "err": null, "secs": 0.98}
+hostile_chat_inner_int           b {"status": 200, "err": null, "secs": 0.75}
+hostile_pt_inner_int             a {"status": 200, "err": null, "secs": 0.85}
+hostile_pt_inner_int             b {"status": 200, "err": null, "secs": 0.72}
+hostile_unauth_inner_int         a {"status": 401, "err": "{\"message\": \"Authentication Error, No api key passed in.\", \"type\": \"auth_error\", \"param\": null, \"code\": \"401\"}", "secs": 0.02}
+hostile_unauth_inner_int         b {"status": 401, "err": "{\"message\": \"Authentication Error, No api key passed in.\", \"type\": \"auth_error\", \"param\": null, \"code\": \"401\"}", "secs": 0.02}
+hostile_chat_inner_list          a {"status": 200, "err": null, "secs": 0.72}
+hostile_chat_inner_list          b {"status": 200, "err": null, "secs": 0.77}
+hostile_pt_inner_list            a {"status": 200, "err": null, "secs": 1.06}
+hostile_pt_inner_list            b {"status": 200, "err": null, "secs": 1.08}
+hostile_unauth_inner_list        a {"status": 401, "err": "{\"message\": \"Authentication Error, No api key passed in.\", \"type\": \"auth_error\", \"param\": null, \"code\": \"401\"}", "secs": 0.02}
+hostile_unauth_inner_list        b {"status": 401, "err": "{\"message\": \"Authentication Error, No api key passed in.\", \"type\": \"auth_error\", \"param\": null, \"code\": \"401\"}", "secs": 0.02}
+hostile_chat_big                 a {"status": 200, "err": null, "secs": 0.72}
+hostile_chat_big                 b {"status": 200, "err": null, "secs": 0.75}
+hostile_pt_big                   a {"status": 200, "err": null, "secs": 1.07}
+hostile_pt_big                   b {"status": 200, "err": null, "secs": 0.78}
+hostile_unauth_big               a {"status": 401, "err": "{\"message\": \"Authentication Error, No api key passed in.\", \"type\": \"auth_error\", \"param\": null, \"code\": \"401\"}", "secs": 0.01}
+hostile_unauth_big               b {"status": 401, "err": "{\"message\": \"Authentication Error, No api key passed in.\", \"type\": \"auth_error\", \"param\": null, \"code\": \"401\"}", "secs": 0.01}
+hostile_chat_nested_obj          a {"status": 200, "err": null, "secs": 0.69}
+hostile_chat_nested_obj          b {"status": 200, "err": null, "secs": 0.82}
+hostile_pt_nested_obj            a {"status": 200, "err": null, "secs": 0.68}
+hostile_pt_nested_obj            b {"status": 200, "err": null, "secs": 0.73}
+hostile_unauth_nested_obj        a {"status": 401, "err": "{\"message\": \"Authentication Error, No api key passed in.\", \"type\": \"auth_error\", \"param\": null, \"code\": \"401\"}", "secs": 0.01}
+hostile_unauth_nested_obj        b {"status": 401, "err": "{\"message\": \"Authentication Error, No api key passed in.\", \"type\": \"auth_error\", \"param\": null, \"code\": \"401\"}", "secs": 0.01}
+hostile_chat_duplicate_header    a {"status": 200, "err": null, "secs": 0.82}
+hostile_chat_duplicate_header    b {"status": 200, "err": null, "secs": 0.87}
+done 73

@@ -1,0 +1,17 @@
+images                           a {"status": 400, "err": "{\"message\": \"litellm.BadRequestError: OpenAIException - The model 'dall-e-2' does not exist.\\n\\nLiteLLM: model group 'img' failed with the error above. No fallback was attempted.\", \"type\":
+images                           b {"status": 400, "err": "{\"message\": \"litellm.BadRequestError: OpenAIException - The model 'dall-e-2' does not exist.\\n\\nLiteLLM: model group 'img' failed with the error above. No fallback was attempted.\", \"type\":
+responses_ws                     a {"status": "error", "events": [], "secs": 0.22}
+responses_ws                     b {"status": "error", "events": [], "secs": 0.26}
+responses_ws_block               a {"status": "error", "events": [], "secs": 0.22}
+responses_ws_block               b {"status": "error", "events": [], "secs": 0.29}
+rt_ws_open_again                 a {"status": "open", "events": ["session.created"], "secs": 1.1}
+rt_ws_open_again                 b {"status": "open", "events": ["session.created"], "secs": 1.27}
+pt_block_fresh                   a {"status": 400, "err": "{\"message\": \"{'error': 'blocked by rig-pre', 'guardrail_name': 'rig-pre', 'guardrail_mode': 'pre_call'}\", \"type\": \"invalid_request_error\", \"param\": null, \"code\": \"400\"}", "secs": 0.0
+pt_block_fresh                   b {"status": 400, "err": "{\"message\": \"{'error': 'blocked by rig-pre', 'guardrail_name': 'rig-pre', 'guardrail_mode': 'pre_call'}\", \"type\": \"invalid_request_error\", \"param\": null, \"code\": \"400\"}", "secs": 0.0
+pt_header_body_extra             a {"status": 200, "err": null, "secs": 0.99}
+pt_header_body_extra             b {"status": 200, "err": null, "secs": 0.92}
+chat_header_body_extra           a {"status": 200, "err": null, "secs": 0.75}
+chat_header_body_extra           b {"status": 200, "err": null, "secs": 0.66}
+openai_pt_header_body            a {"status": 200, "err": null, "secs": 0.81}
+openai_pt_header_body            b {"status": 200, "err": null, "secs": 0.79}
+done 8

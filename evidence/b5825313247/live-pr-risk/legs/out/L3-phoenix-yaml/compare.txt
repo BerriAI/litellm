@@ -1,0 +1,5 @@
+SAME chat_basic                     status=200 spans 9/9 spend 1/1 probe 1/1 wire 1/1
+SAME chat_stream_plain              status=200 spans 4/4 spend 1/1 probe 1/1 wire 1/1
+SAME chat_block                     status=400 spans 2/2 spend 1/1 probe 1/1 wire 0/0
+OTLP exports a=1074 b=1167 bytes a=3553180 b=3968074
+scenarios=3 diff=0 []

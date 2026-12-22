@@ -1,0 +1,12 @@
+SAME chat_basic                     status=200 spans 4/4 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/chat/completions': {"caller_tag": "L5-pgpause-chat_basic-80fb81", "gr_decision": "allow:L5-pgpause-chat_basic-80fb81", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "during_decision": "during:L5-pgpause-chat_basic-80fb81", "post_decision": "logged:L5-pgpause-chat_basic-80fb81", "key_tag": "from-key", "tea
+SAME chat_stream_plain              status=200 spans 4/4 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/chat/completions': {"caller_tag": "L5-pgpause-chat_stream_plain-80fb81", "gr_decision": "allow:L5-pgpause-chat_stream_plain-80fb81", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "during_decision": "during:L5-pgpause-chat_stream_plain-80fb81", "post_decision": "forged-post", "key_tag": "from-key", "team_t
+SAME chat_block                     status=400 spans 2/2 spend 1/1 probe 1/1 wire 0/0
+     head 'POST /v1/chat/completions': {"caller_tag": "block-L5-pgpause-chat_block-80fb81", "gr_decision": "block:block-L5-pgpause-chat_block-80fb81", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team"}
+SAME pt_header_forged               status=200 spans 3/3 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /pt-chat': {"caller_tag": "L5-pgpause-pt_header_forged-80fb81", "gr_decision": "allow:", "gr_detail.rule": "pii", "gr_num": "3", "gr_flag": "True", "key_tag": "from-key", "team_tag": "from-team", "post_decision": "logged:"}
+SAME mcp_echo                       status=503 spans 1/1 spend 0/0 probe 0/0 wire 0/0
+SAME auth_badkey                    status=503 spans 2/2 spend 0/0 probe 0/0 wire 0/0
+OTLP exports a=238 b=275 bytes a=1167581 b=1320206
+scenarios=6 diff=0 []

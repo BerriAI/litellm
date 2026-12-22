@@ -1,0 +1,8 @@
+SAME chat_basic                     status=200 spans 9/9 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/chat/completions': {"caller_tag": "L3-phoenix-env-chat_basic-ff02c1", "gr_decision": "allow:L3-phoenix-env-chat_basic-ff02c1"}
+SAME chat_stream_plain              status=200 spans 4/4 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/chat/completions': {"caller_tag": "L3-phoenix-env-chat_stream_plain-ff02c1", "gr_decision": "allow:L3-phoenix-env-chat_stream_plain-ff02c1"}
+SAME chat_block                     status=400 spans 2/2 spend 1/1 probe 1/1 wire 0/0
+     head 'POST /v1/chat/completions': {"caller_tag": "block-L3-phoenix-env-chat_block-ff02c1", "gr_decision": "block:block-L3-phoenix-env-chat_block-ff02c1"}
+OTLP exports a=993 b=1094 bytes a=3426669 b=3853566
+scenarios=3 diff=0 []

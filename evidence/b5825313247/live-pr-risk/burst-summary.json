@@ -1,0 +1,38 @@
+{
+ "a": {
+  "requests": 60,
+  "statuses": {
+   "chat:200": 16,
+   "stream:200": 16,
+   "mcp:200": 12,
+   "pt:200": 8,
+   "block:400": 8
+  },
+  "stamped_server_spans": 0,
+  "problems": [],
+  "probe_worker_pids": [
+   1840479,
+   1840480,
+   1840481,
+   1840482
+  ]
+ },
+ "b": {
+  "requests": 60,
+  "statuses": {
+   "chat:200": 16,
+   "stream:200": 16,
+   "mcp:200": 12,
+   "pt:200": 8,
+   "block:400": 8
+  },
+  "stamped_server_spans": 60,
+  "problems": [],
+  "probe_worker_pids": [
+   1847735,
+   1847736,
+   1847737,
+   1847743
+  ]
+ }
+}

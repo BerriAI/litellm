@@ -1,0 +1,23 @@
+chat_basic                       a {"status": 200, "err": null, "secs": 5.94}
+chat_basic                       b {"status": 200, "err": null, "secs": 0.63}
+chat_stream_end                  a {"status": 200, "secs": 0.75}
+chat_stream_end                  b {"status": 200, "secs": 0.89}
+chat_stream_plain                a {"status": 200, "secs": 0.84}
+chat_stream_plain                b {"status": 200, "secs": 0.86}
+chat_block                       a {"status": 400, "err": "{\"message\": \"blocked by rig-pre\", \"type\": \"invalid_request_error\", \"param\": null, \"code\": \"400\", \"provider_specific_fields\": {\"error\": \"blocked by rig-pre\", \"guardrail_name\":
+chat_block                       b {"status": 400, "err": "{\"message\": \"blocked by rig-pre\", \"type\": \"invalid_request_error\", \"param\": null, \"code\": \"400\", \"provider_specific_fields\": {\"error\": \"blocked by rig-pre\", \"guardrail_name\":
+chat_provider_401                a {"status": 401, "err": "{\"message\": \"litellm.AuthenticationError: AuthenticationError: OpenAIException - Incorrect API key provided: sk-rig-i***************0000. You can find your API key at https://platform.openai.co
+chat_provider_401                b {"status": 401, "err": "{\"message\": \"litellm.AuthenticationError: AuthenticationError: OpenAIException - Incorrect API key provided: sk-rig-i***************0000. You can find your API key at https://platform.openai.co
+messages_stream                  a {"status": 200, "secs": 0.9}
+messages_stream                  b {"status": 200, "secs": 1.08}
+responses                        a {"status": 200, "err": null, "secs": 0.84}
+responses                        b {"status": 200, "err": null, "secs": 0.91}
+pt_header_forged                 a {"status": 200, "err": null, "secs": 0.85}
+pt_header_forged                 b {"status": 200, "err": null, "secs": 1.05}
+pt_stream                        a {"status": 200, "secs": 0.67}
+pt_stream                        b {"status": 200, "secs": 0.77}
+mcp_echo                         a {"status": 200, "is_error": false, "secs": 0.48}
+mcp_echo                         b {"status": 200, "is_error": false, "secs": 0.48}
+mcp_block                        a {"status": 200, "is_error": true, "secs": 0.19}
+mcp_block                        b {"status": 200, "is_error": true, "secs": 0.15}
+done 11

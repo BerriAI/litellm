@@ -1,0 +1,15 @@
+/live-pr-risk on BerriAI/litellm#58693, head b58253132473 vs merge base e67311043e9a (GCP VM, real OpenAI, 4-worker proxies, Postgres 16, Jaeger 1.62)
+
+legs/out/L1-unset/compare.txt      setting unset, 45 scenarios per side, base vs head parity
+legs/out/L2-set/compare.txt        setting set (14 keys), 45 main + 28 hostile-header scenarios per side; head server-span values listed per scenario
+legs/out/L3-*/                     config forms: YAML string, null, int, bad entries, env var only, YAML over env, no guardrails, OTel v1, baggage key overlap, arize_phoenix preset (env, YAML only, YAML + otel)
+legs/out/L4-burst.log, burst-summary.json   60 concurrent requests per side (chat, stream, MCP on one session, pass-through, blocks), 4 workers
+legs/out/L5-*                      failure mode: OTLP sink down, OTLP sink hung, Postgres paused
+latency-sink.txt                   16 alternating rounds per side, sink hung and sink up
+legs/out/L6-*, L8-*                extra cells: images (failure path), Responses WebSocket, realtime WebSocket, body-only key on pass-through, blocked pass-through spend row
+legs/out/L7-merged-set/compare_head_vs_merged.txt   head vs refs/pull/58693/merge fb90310e1be, setting set
+served-output-texts-race.txt       pre-existing callback race, both commits
+f1-spend-rows.txt                  F1: pass-through span vs spend log vs chat route
+tests-summary.txt                  PR unit files and integration file at head on the VM
+shots/                             Jaeger UI, head and base, per scenario
+rig/                               the rig scripts and guardrails used

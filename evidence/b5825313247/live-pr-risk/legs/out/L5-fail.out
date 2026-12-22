@@ -1,0 +1,5 @@
+sink ports listening: 0
+sinkdown exit=0
+sinkhung exit=0
+pgpause exit=0
+FAIL_DONE

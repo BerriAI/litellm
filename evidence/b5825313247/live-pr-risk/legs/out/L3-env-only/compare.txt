@@ -1,0 +1,8 @@
+SAME chat_basic                     status=200 spans 9/9 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/chat/completions': {"caller_tag": "L3-env-only-chat_basic-ee3e92", "gr_detail.rule": "pii", "dot\\.key": "dotted-L3-env-only-chat_basic-ee3e92"}
+SAME chat_stream_plain              status=200 spans 4/4 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /v1/chat/completions': {"caller_tag": "L3-env-only-chat_stream_plain-ee3e92", "gr_detail.rule": "pii"}
+SAME pt_header_body                 status=200 spans 3/3 spend 1/1 probe 1/1 wire 1/1
+     head 'POST /pt-chat': {"caller_tag": "B-L3-env-only-pt_header_body-ee3e92", "gr_detail.rule": "pii"}
+OTLP exports a=707 b=847 bytes a=2429077 b=2848562
+scenarios=3 diff=0 []
