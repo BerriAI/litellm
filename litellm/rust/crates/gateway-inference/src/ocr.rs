@@ -3,6 +3,7 @@ use axum::{
     http::HeaderMap,
     response::{IntoResponse, Response},
 };
+use futures_util::FutureExt;
 use litellm_inference_ocr::{
     OcrRoute,
     types::{LiteLLMOcrRequest, OcrConnectionInputs, OcrDocumentInput},
@@ -28,15 +29,18 @@ pub(crate) async fn create<H: Host>(Checked { call, body }: Checked<H, Inference
         Ok(InferenceBody { fields, upload }) => (Ok(fields), upload),
         Err(error) => (Err(error), None),
     };
-    serve::run(&call, body, |body| {
-        Ok(OcrAttempt::new(
-            &call.gateway.ocr,
-            &call.headers,
-            upload,
-            body,
-        ))
-    })
-    .await
+    let answer = async move {
+        serve::run(&call, body, |body| {
+            Ok(OcrAttempt::new(
+                &call.gateway.ocr,
+                &call.headers,
+                upload,
+                body,
+            ))
+        })
+        .await
+    };
+    serve::to_its_end(ErrorFormat::OpenAi, answer.boxed()).await
 }
 
 struct OcrAttempt<'a> {
