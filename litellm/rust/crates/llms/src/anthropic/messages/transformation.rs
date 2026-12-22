@@ -615,14 +615,25 @@ fn feature_betas(request: &MessagesRequest) -> BetaSet {
         messages_carry_output_config(scanned_messages)
             .then_some(AnthropicBeta::PerTurnControl20260701),
         is_threaded(params).then_some(AnthropicBeta::MessageThreads20260812),
-        uses_thinking_display_updates(params)
-            .then_some(AnthropicBeta::ThinkingDisplayUpdates20260818),
-        uses_thinking_block_binding(params)
-            .then_some(AnthropicBeta::ThinkingBindingControls20260801),
         messages_carry_tool_changes(scanned_messages)
             .then_some(AnthropicBeta::MidConversationToolChanges20260701),
         has_advisor_tool(tools).then_some(AnthropicBeta::AdvisorTool20260301),
         is_tool_search_used(tools).then_some(AnthropicBeta::AdvancedToolUse20251120),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<BetaSet>()
+    .union(reshaped_param_betas(params))
+}
+
+/// The betas of the params a request transform may reshape or drop. Python reads them from what
+/// the caller sent, so a config that keeps them reads them before its transform.
+pub(crate) fn reshaped_param_betas(params: &MessagesOptionalParams) -> BetaSet {
+    [
+        uses_thinking_display_updates(params)
+            .then_some(AnthropicBeta::ThinkingDisplayUpdates20260818),
+        uses_thinking_block_binding(params)
+            .then_some(AnthropicBeta::ThinkingBindingControls20260801),
     ]
     .into_iter()
     .flatten()
@@ -1957,6 +1968,7 @@ mod tests {
                     caller_final_turn_opens_with_unsigned_thinking: false,
                     final_http_error_retry: false,
                     thinking_stripped_by_an_earlier_retry: false,
+                    proxy_serves_safeguards: false,
                 }
             );
             return;

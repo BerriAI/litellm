@@ -17,7 +17,7 @@
           "Bearer <api-key>"
         ],
         "content-length": [
-          "176"
+          "91"
         ],
         "content-type": [
           "application/json"
@@ -34,14 +34,7 @@
             "content": "hi"
           }
         ],
-        "max_tokens": 2048,
-        "thinking": {
-          "type": "enabled",
-          "budget_tokens": 1024
-        },
-        "output_config": {
-          "effort": "high"
-        }
+        "max_tokens": 2048
       }
     }
   ],
