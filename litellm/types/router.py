@@ -1049,6 +1049,7 @@ class RouterErrors(enum.Enum):
     no_deployments_available = "No deployments available for selected model"
     all_deployments_in_cooldown = "All deployments for selected model are in cooldown"
     no_deployments_with_tag_routing = "Not allowed to access model due to tags configuration"
+    no_deployments_matching_request_tags = "No deployments match the requested tag constraints"
     no_deployments_with_provider_budget_routing = "No deployments available - crossed budget"
     no_healthy_deployments = "There are no healthy deployments for this model"
     only_strategy_marker_deployments = (

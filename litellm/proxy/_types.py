@@ -4335,6 +4335,8 @@ def proxy_exception_status_code(message: str, code: str) -> str:
         return "429" if _is_router_no_deployment_error(fallback_failure) else code
     if any(no_deployment in message for no_deployment in _NO_DEPLOYMENT_MESSAGES):
         return "429"
+    if RouterErrors.no_deployments_matching_request_tags.value in message:
+        return "400"
     if RouterErrors.no_deployments_with_tag_routing.value in message:
         return "401"
     return code
