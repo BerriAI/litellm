@@ -181,9 +181,7 @@ def _fallback_plan(runner_kwargs: Mapping[str, object]) -> _FallbackPlan:
             **{key: value for key, value in merged.items() if key not in _RUNNER_PARAMS},
             "litellm_call_id": merged.get("litellm_call_id") or str(uuid.uuid4()),
         },
-        fallbacks=_FALLBACK_CHAIN.validate_python(
-            nested_kwargs.get("fallbacks") or runner_kwargs.get("fallbacks") or ()
-        ),
+        fallbacks=_FALLBACK_CHAIN.validate_python(merged.get("fallbacks") or ()),
         logging_obj=merged.get("litellm_logging_obj"),
     )
 
