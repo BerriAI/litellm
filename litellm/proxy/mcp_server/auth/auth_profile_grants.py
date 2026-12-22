@@ -86,7 +86,7 @@ async def _with_grant_column(permission_id: str, *, fresh: bool) -> LiteLLM_Obje
 
 @with_service_target(AUTH_OBJECTS_TARGET)
 async def _custom_auth_permission(caller: UserAPIKeyAuth, link: str | None) -> LiteLLM_ObjectPermissionTable | None:
-    """The row ``link`` names or, with no link or stored row, the supplied permission if it states profile grants."""
+    """The supplied permission if it states profile grants under ``link`` or there is no row, else the row."""
     from litellm.proxy.proxy_server import database_url_configured, prisma_client, user_api_key_cache
 
     supplied: Final = caller.object_permission
@@ -96,7 +96,7 @@ async def _custom_auth_permission(caller: UserAPIKeyAuth, link: str | None) -> L
     fresh: Final = caller.requires_fresh_policy
     if prisma_client is None and not database_url_configured:
         return stated
-    if stated and stated.object_permission_id == link and not fresh:
+    if stated and stated.object_permission_id == link:
         return stated
     unsaved: Final = _no_saved_row_key(link)
     if not fresh and await user_api_key_cache.async_get_cache(key=unsaved) == _NO_SAVED_ROW:

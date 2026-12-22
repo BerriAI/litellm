@@ -26,6 +26,8 @@ from litellm.types.mcp_server.auth_profile import (
 from litellm.types.mcp_server.auth_profile_grants import ProfileGrants, UnreadableGrants
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
+_PLAIN_SERVER_GRANT_WAIT_SECONDS: Final = 1.0
+
 _CLEARED_BY_PROFILE: Final = MappingProxyType(
     {
         "authorization_url": None,
@@ -322,6 +324,15 @@ async def _read_grants(caller: UserAPIKeyAuth | None, source: GrantSource) -> Gr
     return await memo.read(caller, source) if memo is not None else await source(caller)
 
 
+async def _read_plain_server_grants(caller: UserAPIKeyAuth | None, source: GrantSource) -> GrantOutcome:
+    """The grants if they arrive soon; the read itself runs on for whoever else shares it."""
+    with shared_grant_memo():
+        try:
+            return await asyncio.wait_for(_read_grants(caller, source), _PLAIN_SERVER_GRANT_WAIT_SECONDS)
+        except asyncio.TimeoutError:
+            return UnreadableGrants()
+
+
 async def verify_profile_token(server: MCPServer, caller: UserAPIKeyAuth | None) -> MCPServer:
     if (
         not server.uses_auth_profile
@@ -347,7 +358,8 @@ async def resolve_effective_server(
     if server.uses_auth_profile:
         return server
     # A key can still name a profile after the last one was removed.
-    grants: Final = await _read_grants(caller, source)
+    read: Final = _read_grants if has_auth_profiles(server) else _read_plain_server_grants
+    grants: Final = await read(caller, source)
     carriers: Final = (
         grants.other_carriers
         if isinstance(grants, OmittedCustomAuthGrants) and not has_auth_profiles(server)

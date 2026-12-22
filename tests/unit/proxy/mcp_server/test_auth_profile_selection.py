@@ -17,6 +17,7 @@ from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.mcp_server.auth.auth_profile_grants import OmittedCustomAuthGrants
 from litellm.proxy.mcp_server.auth_profile_selection import (
     AmbiguousProfile,
+    GrantOutcome,
     IncompleteProfile,
     MissingProfile,
     RejectedToken,
@@ -612,13 +613,62 @@ async def test_custom_auth_that_states_its_grants_is_served_while_the_database_i
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("supplied_id", "fresh"), [("link", True), ("other", True), ("other", False)])
-async def test_the_stored_grant_beats_a_supplied_one_on_a_fresh_read_or_under_another_id(
-    stored_permissions: RustStoreRows, supplied_id: str, fresh: bool
+@pytest.mark.parametrize("fresh", [False, True])
+async def test_the_stored_grant_beats_one_supplied_under_another_id(
+    stored_permissions: RustStoreRows, fresh: bool
 ) -> None:
     stored_permissions.seed("link", _permission("link", mcp_auth_profiles={"tickets": "Writer"}))
-    caller: Final = _custom_auth_caller(supplied_id=supplied_id, fresh=fresh, mcp_auth_profiles={"tickets": "Reader"})
+    caller: Final = _custom_auth_caller(supplied_id="other", fresh=fresh, mcp_auth_profiles={"tickets": "Reader"})
     assert await resolve_effective_server(_server(profiles=()), caller) == MissingProfile("tickets", "Writer")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fresh", [False, True])
+@pytest.mark.parametrize("saved", ["Writer", "gone"])
+async def test_a_grant_stated_under_the_linked_id_beats_the_stored_one_for_listing_and_calls(
+    stored_permissions: RustStoreRows, saved: str, fresh: bool
+) -> None:
+    stored_permissions.seed("link", _permission("link", mcp_auth_profiles={"tickets": saved}))
+    caller: Final = _custom_auth_caller(fresh=fresh, mcp_auth_profiles={"tickets": "Reader"})
+    assert await resolve_effective_server(_server(profiles=()), caller) == MissingProfile("tickets", "Reader")
+
+
+@dataclass(slots=True)
+class _HeldSource:
+    """A grant read that stays open until ``release`` is set."""
+
+    release: asyncio.Event = field(default_factory=asyncio.Event)
+    finished: asyncio.Event = field(default_factory=asyncio.Event)
+    reads: int = 0
+
+    async def __call__(self, caller: UserAPIKeyAuth | None) -> GrantOutcome:
+        self.reads += 1
+        await self.release.wait()
+        self.finished.set()
+        return (_grants({"tickets": "Build"}),)
+
+
+@pytest.mark.asyncio
+async def test_a_plain_server_stops_waiting_for_a_hanging_read_without_cancelling_it() -> None:
+    source: Final = _HeldSource()
+    plain: Final = _server(profiles=())
+    assert await asyncio.wait_for(resolve_effective_server(plain, None, source), 5) is plain
+    source.release.set()
+    await asyncio.wait_for(source.finished.wait(), 5)
+
+
+@pytest.mark.asyncio
+async def test_a_server_with_profiles_waits_out_the_read_a_plain_server_gave_up_on() -> None:
+    source: Final = _HeldSource()
+    plain: Final = _server("plain", profiles=())
+    with shared_grant_memo():
+        profiled: Final = asyncio.create_task(resolve_effective_server(_server(), None, source, preflight_token=False))
+        assert await asyncio.wait_for(resolve_effective_server(plain, None, source), 5) is plain
+        assert not profiled.done()
+        source.release.set()
+        resolved: Final = await asyncio.wait_for(profiled, 5)
+    assert isinstance(resolved, MCPServer) and resolved.auth_profile_id == "Build"
+    assert source.reads == 1
 
 
 @pytest.mark.asyncio
