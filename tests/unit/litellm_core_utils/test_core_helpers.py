@@ -1364,6 +1364,18 @@ def test_safe_deep_copy_keeps_each_metadata_bucket_s_own_otel_span(buckets: tupl
         assert copied[bucket]["tags"] is not data[bucket]["tags"], f"the copy of {bucket} shares the caller's tags"
 
 
+def test_safe_deep_copy_keeps_the_otel_span_when_both_buckets_are_the_same_dict() -> None:
+    span: Final = threading.Lock()
+    shared: Final = {"litellm_parent_otel_span": span}
+    data: Final = {"metadata": shared, "litellm_metadata": shared}
+
+    copied: Final = safe_deep_copy(data)
+
+    assert copied["metadata"]["litellm_parent_otel_span"] is span
+    assert copied["litellm_metadata"]["litellm_parent_otel_span"] is span
+    assert shared == {"litellm_parent_otel_span": span}
+
+
 def test_safe_deep_copy_leaves_a_missing_otel_span_missing() -> None:
     data: Final = {"metadata": {"litellm_parent_otel_span": None}}
 

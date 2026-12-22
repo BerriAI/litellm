@@ -1099,11 +1099,17 @@ def safe_deep_copy(data):
         return data
 
     # Step 1: Take each bucket's litellm_parent_otel_span out, since a span is not picklable
-    parent_otel_spans: dict[str, object] = {}  # mutable-ok: filled per bucket below
-    if isinstance(data, dict):
-        for bucket in ("metadata", "litellm_metadata"):
-            if isinstance(data.get(bucket), dict) and "litellm_parent_otel_span" in data[bucket]:
-                parent_otel_spans[bucket] = data[bucket].pop("litellm_parent_otel_span")
+    parent_otel_spans: Final[Mapping[str, object]] = (
+        {
+            bucket: data[bucket]["litellm_parent_otel_span"]
+            for bucket in ("metadata", "litellm_metadata")
+            if isinstance(data.get(bucket), dict) and "litellm_parent_otel_span" in data[bucket]
+        }
+        if isinstance(data, dict)
+        else {}
+    )
+    for bucket in parent_otel_spans:
+        data[bucket].pop("litellm_parent_otel_span", None)
 
     # Step 2: Per-key deepcopy with fallback
     if isinstance(data, dict):
