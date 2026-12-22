@@ -2991,6 +2991,7 @@ async def _responses_websocket_session(
             data, user_api_key_dict, proxy_logging_obj, refused_turns.add
         ),
         responses_ws_on_unfinished_turn=unfinished_turn.set,
+        responses_ws_client_model=resolved_model,
         **_routing_hints_from_first_ws_frame(first_message),
     )
 

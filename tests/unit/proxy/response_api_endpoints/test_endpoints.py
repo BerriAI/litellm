@@ -3183,6 +3183,44 @@ def _key() -> UserAPIKeyAuth:
     return UserAPIKeyAuth(api_key="hashed")
 
 
+_ANTHROPIC_TURN_EVENTS: Final = (
+    {
+        "type": "message_start",
+        "message": {
+            "id": "msg_turn",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-5-6",
+            "content": [],
+            "stop_reason": None,
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        },
+    },
+    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}},
+    {"type": "content_block_stop", "index": 0},
+    {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 1}},
+    {"type": "message_stop"},
+)
+
+
+def _anthropic_turn(_request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        text="".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in _ANTHROPIC_TURN_EVENTS),
+    )
+
+
+_TURN_ENDINGS: Final = frozenset({"response.completed", "response.failed", "response.incomplete", "error"})
+
+
+def _turn_ending(websocket: Any, model: str, word: str) -> object:
+    websocket.send_json({"type": "response.create", "model": model, "input": word})
+    return next(kind for kind in iter(lambda: websocket.receive_json()["type"], None) if kind in _TURN_ENDINGS)
+
+
 class TestResponsesWSFirstFrameModelAuth:
     @pytest.mark.parametrize("query_model", [None, "gpt-6.1-sol"])
     @pytest.mark.parametrize("nested", [False, True])
@@ -3289,6 +3327,80 @@ class TestResponsesWSFirstFrameModelAuth:
             response: Final = ResponseCompletedEvent.model_validate_json(websocket.receive_text())
 
         assert ResponsesAPIRequestUtils.get_model_id_from_response_id(response.response.id) == deployment_id
+
+    @pytest.mark.parametrize(
+        ("caller", "client_model", "primary_down"),
+        [
+            (UserAPIKeyAuth(api_key="hashed-fixture-key"), "managed-group", True),
+            (UserAPIKeyAuth(api_key="hashed-fixture-key"), "router-alias", True),
+            (UserAPIKeyAuth(api_key="hashed-fixture-key", aliases={"my-alias": "managed-group"}), "my-alias", True),
+            (UserAPIKeyAuth(api_key="hashed-fixture-key", aliases={"my-alias": "managed-group"}), "my-alias", False),
+            (
+                UserAPIKeyAuth(
+                    api_key="hashed-fixture-key", team_id="alias-team", team_model_aliases={"my-alias": "managed-group"}
+                ),
+                "my-alias",
+                False,
+            ),
+        ],
+        ids=[
+            "requested-group-after-fallback",
+            "router-alias-after-fallback",
+            "key-alias-after-fallback",
+            "key-alias",
+            "team-alias",
+        ],
+    )
+    def test_managed_websocket_turns_naming_the_model_the_socket_opened_with_are_answered(
+        self, monkeypatch: pytest.MonkeyPatch, caller: UserAPIKeyAuth, client_model: str, primary_down: bool
+    ) -> None:
+        import litellm.proxy.proxy_server as ps
+        from litellm.proxy.auth.user_api_key_auth import user_api_key_auth, user_api_key_auth_websocket
+
+        primary_base: Final = "http://primary.example"
+        backup_base: Final = "http://backup.example"
+        monkeypatch.setattr(
+            ps,
+            "llm_router",
+            litellm.Router(
+                model_list=[
+                    {
+                        "model_name": group,
+                        "litellm_params": {
+                            "model": "anthropic/claude-sonnet-5-6",
+                            "api_key": "fixture-key",
+                            "api_base": base,
+                        },
+                    }
+                    for group, base in (("managed-group", primary_base), ("managed-backup", backup_base))
+                ],
+                fallbacks=[{"managed-group": ["managed-backup"]}],
+                model_group_alias={"router-alias": "managed-group"},
+                allowed_fails=0,
+                cooldown_time=3600,
+                num_retries=0,
+            ),
+        )
+        monkeypatch.setattr(ps, "master_key", None)
+        monkeypatch.setattr(ps, "general_settings", {})
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, lambda: caller)
+        monkeypatch.setitem(app.dependency_overrides, user_api_key_auth_websocket, lambda: caller)
+
+        with respx.mock(assert_all_called=False) as transport:
+            transport.post(primary_base + "/v1/messages").mock(
+                side_effect=httpx.ConnectError("primary is down") if primary_down else _anthropic_turn
+            )
+            transport.post(backup_base + "/v1/messages").mock(side_effect=_anthropic_turn)
+            if primary_down:
+                prime: Final = TestClient(app).post(
+                    "/v1/responses", json={"model": client_model, "input": "prime", "stream": True}
+                )
+                assert prime.headers["x-litellm-model-group"] == "managed-backup"
+            with TestClient(app).websocket_connect("/v1/responses") as websocket:
+                turn_endings: Final = tuple(_turn_ending(websocket, client_model, word) for word in ("one", "two"))
+
+        assert turn_endings == ("response.completed", "response.completed")
 
     @pytest.mark.asyncio
     async def test_endpoint_enforces_auth_after_model_from_first_frame(self):
