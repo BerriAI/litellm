@@ -60,6 +60,7 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     native_redacted_thinking_data,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import DroppedThinkingBudget, non_numeric_thinking_budget_error
+from litellm.litellm_core_utils.routing_common_utils import get_request_team_id
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.anthropic.wif import (
     aget_anthropic_wif_token,
@@ -2201,11 +2202,13 @@ def _native_advisor_upstream(model: object, provider: object) -> str | None:
     return model.removeprefix(f"{declared}/") if declared in ADVISOR_NATIVE_PROVIDERS else None
 
 
-def resolve_native_advisor_model(advisor_model: str) -> str:
+def resolve_native_advisor_model(advisor_model: str, request: Mapping[str, object] | None = None) -> str:
     """The upstream model a proxy model group or wildcard route names for a native advisor tool.
 
     Anthropic runs the advisor itself, so it needs its own model id where the caller wrote a proxy model name.
-    Names the proxy router doesn't serve from an Anthropic deployment are returned as written.
+    The name is looked up for the caller of ``request`` the way its ``model`` is, so a team's own deployments win
+    and another team's are never used. Names the proxy router doesn't serve from an Anthropic deployment are
+    returned as written.
     """
     llm_router: Final = attribute_or_none(sys.modules.get("litellm.proxy.proxy_server"), "llm_router")
     if llm_router is None:
@@ -2214,23 +2217,30 @@ def resolve_native_advisor_model(advisor_model: str) -> str:
 
     if not isinstance(llm_router, Router):
         return advisor_model
-    deployments: Final = llm_router.registry().deployments(advisor_model) or ()
+    registry: Final = llm_router.registry()
+    deployments: Final = (
+        registry.deployments(advisor_model, source="for_request", request=request or {})
+        or registry.deployments(advisor_model, team_id=get_request_team_id(request))
+        or ()
+    )
     params: Final = (as_str_mapping(deployment.get("litellm_params")) or {} for deployment in deployments)
     native: Final = (_native_advisor_upstream(entry.get("model"), entry.get("custom_llm_provider")) for entry in params)
     return next((model for model in native if model is not None), advisor_model)
 
 
-def _with_resolved_native_advisor_model(tool: object) -> object:
+def _with_resolved_native_advisor_model(tool: object, request: Mapping[str, object] | None) -> object:
     fields: Final = as_str_mapping(tool)
     if fields is None or fields.get("type") != ANTHROPIC_ADVISOR_TOOL_TYPE:
         return tool
     model: Final = fields.get("model")
-    return {**fields, "model": resolve_native_advisor_model(model)} if isinstance(model, str) else tool
+    return {**fields, "model": resolve_native_advisor_model(model, request)} if isinstance(model, str) else tool
 
 
-def with_resolved_native_advisor_models(tools: object) -> object:
+def with_resolved_native_advisor_models(tools: object, request: Mapping[str, object] | None = None) -> object:
+    """``tools`` with each native advisor tool's proxy model name resolved for the caller of ``request``, whose
+    ``metadata`` or ``litellm_metadata`` carries the team."""
     listed: Final = as_object_list(tools)
-    return tools if listed is None else [_with_resolved_native_advisor_model(tool) for tool in listed]
+    return tools if listed is None else [_with_resolved_native_advisor_model(tool, request) for tool in listed]
 
 
 def strip_advisor_blocks_from_messages(

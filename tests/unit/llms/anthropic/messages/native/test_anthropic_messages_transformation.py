@@ -1098,3 +1098,68 @@ def test_an_advisor_tool_keeps_its_model_when_no_proxy_router_is_running(monkeyp
     )
 
     assert request["tools"] == [advisor_tool]
+
+
+TEAM_ADVISOR_ROUTER_MODELS: Final = (
+    {"model_name": "shared-advisor", "litellm_params": {"model": "anthropic/claude-opus-4-8"}},
+    {
+        "model_name": "model_name_team-a_1",
+        "litellm_params": {"model": "anthropic/claude-opus-4-7"},
+        "model_info": {"team_id": "team-a", "team_public_model_name": "team-advisor"},
+    },
+    {
+        "model_name": "model_name_team-b_1",
+        "litellm_params": {"model": "anthropic/claude-opus-4-6"},
+        "model_info": {"team_id": "team-b", "team_public_model_name": "team-advisor"},
+    },
+    {
+        "model_name": "model_name_team-a_2",
+        "litellm_params": {"model": "anthropic/claude-opus-4-7"},
+        "model_info": {"team_id": "team-a", "team_public_model_name": "shared-advisor"},
+    },
+    {
+        "model_name": "model_name_team-b_2",
+        "litellm_params": {"model": "anthropic/*"},
+        "model_info": {"team_id": "team-b", "team_public_model_name": "team-wild/*"},
+    },
+)
+
+
+@pytest.mark.parametrize("metadata_bucket", ["metadata", "litellm_metadata"])
+@pytest.mark.parametrize(
+    ("team_id", "advisor_model", "sent_model"),
+    [
+        ("team-a", "team-advisor", "claude-opus-4-7"),
+        ("team-b", "team-advisor", "claude-opus-4-6"),
+        ("team-c", "team-advisor", "team-advisor"),
+        (None, "team-advisor", "team-advisor"),
+        ("team-a", "shared-advisor", "claude-opus-4-7"),
+        ("team-a", "shared-alias", "claude-opus-4-7"),
+        ("team-b", "shared-advisor", "claude-opus-4-8"),
+        (None, "shared-advisor", "claude-opus-4-8"),
+        ("team-b", "team-wild/claude-opus-4-8", "claude-opus-4-8"),
+        ("team-a", "team-wild/claude-opus-4-8", "team-wild/claude-opus-4-8"),
+    ],
+)
+def test_an_advisor_tool_reaches_anthropic_with_the_model_the_callers_team_serves_under_that_name(
+    monkeypatch: pytest.MonkeyPatch, metadata_bucket: str, team_id: str | None, advisor_model: str, sent_model: str
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm import Router
+
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(model_list=list(TEAM_ADVISOR_ROUTER_MODELS), model_group_alias={"shared-alias": "shared-advisor"}),
+    )
+    advisor_tool: Final = {"type": "advisor_20260301", "name": "advisor", "model": advisor_model}
+
+    request: Final = AnthropicMessagesConfig().transform_anthropic_messages_request(
+        model="claude-sonnet-5",
+        messages=[{"role": "user", "content": "is 91 prime"}],
+        anthropic_messages_optional_request_params={"max_tokens": 64, "tools": [advisor_tool]},
+        litellm_params=GenericLiteLLMParams(**{metadata_bucket: {"user_api_key_team_id": team_id}}),
+        headers={},
+    )
+
+    assert request["tools"] == [{**advisor_tool, "model": sent_model}]
