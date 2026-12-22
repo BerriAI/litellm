@@ -4,6 +4,8 @@ import re
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from email.parser import BytesParser
+from email.policy import HTTP
 from hashlib import sha256
 from itertools import accumulate, pairwise
 from pathlib import Path
@@ -213,6 +215,16 @@ def _cell(item: str, row: Mapping[str, JsonValue]) -> tuple[str, JsonValue]:
     return name, datetime.fromtimestamp(value / 1000, UTC).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
 
+def _form(request: Request) -> dict[str, str]:
+    """The statement and its parameters, which a read sends as a multipart body."""
+    content_type: Final = next(value for name, value in request.headers.items() if name.lower() == "content-type")
+    body: Final = BytesParser(policy=HTTP).parsebytes(f"Content-Type: {content_type}\r\n\r\n".encode() + request.body)
+    return {
+        str(part.get_param("name", header="content-disposition")): str(part.get_payload(decode=True), "utf-8")
+        for part in body.iter_parts()
+    }
+
+
 @dataclass(frozen=True, slots=True)
 class _Query:
     sql: str
@@ -236,9 +248,12 @@ class _FakeClickHouse:
                 _inserted_row(line) for line in gzip.decompress(request.body).splitlines() if line
             )
             return Reply(body=b"")
-        sql: Final = request.body.decode()
-        self.queries.append(_Query(sql, settings))  # mutable-ok: see above
-        data: Final = self._selected(sql, settings)
+        form: Final = _form(request)
+        sql: Final = form["query"]
+        assert not [name for name in settings if name.startswith("param_")], f"A parameter rode in the URL: {settings}"
+        sent: Final = {**settings, **{name: value for name, value in form.items() if name != "query"}}
+        self.queries.append(_Query(sql, sent))  # mutable-ok: see above
+        data: Final = self._selected(sql, sent)
         return Reply(
             body=json.dumps(
                 {

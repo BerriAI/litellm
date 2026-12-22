@@ -19,7 +19,14 @@ from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.integrations.clickhouse.clickhouse_batch_logger import clickhouse_storage_from_env
 from litellm.litellm_core_utils.secret_redaction import redact_tokens
 from litellm.proxy._types import ProxyException
-from litellm.rust_bridge.clickhouse import SpendLogCount, SpendLogFilter, SpendLogLookup, SpendLogPage
+from litellm.rust_bridge.clickhouse import (
+    SpendLogCount,
+    SpendLogFilter,
+    SpendLogLookup,
+    SpendLogPage,
+    SpendLogSessionRequestCount,
+    SpendLogSessionRequests,
+)
 
 SETTING: Final = "read_spend_logs_from_clickhouse"
 _TOKEN_MASKING_SETTING: Final = "redact_tokens_in_spend_logs"
@@ -39,6 +46,10 @@ class SpendLogReader(Protocol):
 
     async def count_spend_logs(self, params: SpendLogCount) -> Sequence[Mapping[str, object]]: ...
 
+    async def list_session_spend_logs(self, params: SpendLogSessionRequests) -> Sequence[Mapping[str, object]]: ...
+
+    async def count_session_spend_logs(self, params: SpendLogSessionRequestCount) -> Sequence[Mapping[str, object]]: ...
+
     async def spend_log_payload(self, params: SpendLogLookup) -> Sequence[Mapping[str, object]]: ...
 
 
@@ -49,7 +60,7 @@ def process_storage() -> SpendLogReader:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SpendLogListRequest:
-    """One page of spend logs for a proxy admin, as the Logs page or its session drawer asked for it."""
+    """One page of spend logs for a proxy admin, as the Logs page asked for it."""
 
     page: int
     page_size: int
@@ -66,7 +77,6 @@ class SpendLogListRequest:
     end_user: str | None = None
     key_alias: str | None = None
     session_id: str | None = None
-    session_exact: bool = False
     status_filter: str | None = None
     cache_hit_filter: str | None = None
     min_spend: float | None = None
@@ -123,8 +133,8 @@ def refusal(
 
 
 def matches_nothing(request: SpendLogListRequest) -> bool:
-    """A blank ``request_id``, ``status_filter`` or exact session names a value no stored request has."""
-    return "" in (request.request_id, request.status_filter) or (request.session_exact and request.session_id == "")
+    """A blank ``request_id`` or ``status_filter`` names a value no stored request has."""
+    return "" in (request.request_id, request.status_filter)
 
 
 def _unix_ms(moment: datetime) -> int:
@@ -180,7 +190,6 @@ def filter_params(request: SpendLogListRequest, now: datetime) -> SpendLogFilter
         has_key_alias=int(request.key_alias is not None),
         key_alias=request.key_alias or "",
         session_id=request.session_id or "",
-        session_exact=int(request.session_exact),
         status=request.status_filter or "",
         cache_hit=request.cache_hit_filter or "",
         has_error_message=int(request.error_message is not None),
@@ -382,10 +391,9 @@ async def session_spend_logs(
 ) -> Mapping[str, object]:
     """Every request of one session at any time, newest first, in the shape the session drawer pages through.
     ``total_is_capped`` says the session has more requests than ``total``, which stops at ``count_cap``."""
-    request: Final = SpendLogListRequest(
-        session_id=session_id, session_exact=True, page=page, page_size=page_size, count_cap=count_cap
+    rows, counted = await _read_session(
+        session_id, page=page, page_size=page_size, count_cap=count_cap, storage=storage, now=now
     )
-    rows, counted = await _read(request, storage, now)
     total: Final = min(counted, count_cap)
     return {
         "data": [ui_row(row) for row in rows],
@@ -395,6 +403,41 @@ async def session_spend_logs(
         "total_pages": (total + page_size - 1) // page_size,
         "total_is_capped": counted > count_cap,
     }
+
+
+async def _read_session(
+    session_id: str, *, page: int, page_size: int, count_cap: int, storage: SpendLogReader | None, now: datetime | None
+) -> tuple[Sequence[Mapping[str, object]], int]:
+    """A page of the session's requests and how many it has, counted no further than one past ``count_cap``. A
+    blank session names no stored request, so it reads nothing."""
+    if session_id == "":
+        return (), 0
+    start_ms, end_ms = window_ms(None, None, now or datetime.now(timezone.utc))
+    try:
+        reader: Final = storage or process_storage()
+        rows, counts = await asyncio.gather(
+            reader.list_session_spend_logs(
+                SpendLogSessionRequests(
+                    session_id=session_id,
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                    limit=page_size,
+                    offset=(page - 1) * page_size,
+                )
+            ),
+            reader.count_session_spend_logs(
+                SpendLogSessionRequestCount(
+                    session_id=session_id, start_ms=start_ms, end_ms=end_ms, limit=count_cap + 1
+                )
+            ),
+        )
+    except _STORAGE_ERRORS as error:
+        verbose_proxy_logger.exception("Could not read the spend logs of a session from ClickHouse: %s", error)
+        raise _unavailable() from error
+    counted: Final = _counted(counts)
+    if counted is None:
+        raise _unavailable()
+    return rows, counted
 
 
 async def spend_log_payload(
