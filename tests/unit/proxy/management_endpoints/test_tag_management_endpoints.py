@@ -1330,6 +1330,7 @@ async def test_internal_user_list_tags_only_returns_tags_used_by_their_keys():
                 by=["tag"],
                 where={
                     "tag": {"not": None},
+                    "NOT": [{"tag": {"startsWith": "lens:"}}],
                     "api_key": {"in": ["current-owned-key", "owned-key"]},
                 },
                 min={"created_at": True},

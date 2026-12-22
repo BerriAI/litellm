@@ -8,7 +8,12 @@ from typing import Final
 from typing_extensions import assert_never
 
 from litellm import constants
-from litellm.constants import CALLBACK_CONFIG_METADATA_SLOTS, PTU_SENTINEL_API_KEY, UNKNOWN_MODEL_SPEND_LOG_MODEL
+from litellm.constants import (
+    CALLBACK_CONFIG_METADATA_SLOTS,
+    LENS_TAG_PREFIX,
+    PTU_SENTINEL_API_KEY,
+    UNKNOWN_MODEL_SPEND_LOG_MODEL,
+)
 from litellm.repositories.daily_activity_buckets import UNATTRIBUTED_API_KEY, UNKNOWN_MODEL_GROUP
 from litellm.repositories.key_metadata_sql import ACTIVE_TOKEN_DIGEST_SQL, DELETED_TOKEN_DIGEST_SQL
 from litellm.types.proxy.management_endpoints.scim_v2 import SCIM_DIRECTORY_METADATA_KEYS
@@ -103,6 +108,7 @@ def build_where_clause(scope: DailyActivityScope, *, start_index: int = 1) -> tu
             if scope.model
             else ()
         ),
+        *((f"tag NOT LIKE '{LENS_TAG_PREFIX}%'",) if scope.table is DailyActivityTable.TAG else ()),
         *(
             ("FALSE",)
             if scope.api_keys == ()
