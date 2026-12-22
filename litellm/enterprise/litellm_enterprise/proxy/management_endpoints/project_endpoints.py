@@ -92,12 +92,6 @@ def _writer_project_table(
     )
 
 
-def _verification_token_table(
-    prisma_client: PrismaClient,
-) -> TableActions["prisma_models.LiteLLM_VerificationToken"]:
-    return VerificationTokenRepository(prisma_client).table
-
-
 class _WriterVerificationTokenRepository(PrismaTableRepository["prisma_models.LiteLLM_VerificationToken"]):
     table_name = "litellm_verificationtoken"
 
@@ -1263,13 +1257,11 @@ async def delete_project(
                 )
 
             # Check if there are any keys associated with this project
-            associated_keys: Sequence[prisma_models.LiteLLM_VerificationToken] = await _verification_token_table(
-                prisma_client
-            ).find_many(where={"project_id": project_id})
+            associated_keys: int = await VerificationTokenRepository(prisma_client).count_of_project(project_id)
 
-            if len(associated_keys) > 0:
+            if associated_keys > 0:
                 raise ProxyException(
-                    message=f"Cannot delete project {project_id}. {len(associated_keys)} key(s) are associated with it. Please delete or reassign the keys first.",
+                    message=f"Cannot delete project {project_id}. {associated_keys} key(s) are associated with it. Please delete or reassign the keys first.",
                     type="bad_request",
                     code=400,
                     param="project_ids",

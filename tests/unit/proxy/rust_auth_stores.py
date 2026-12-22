@@ -21,6 +21,7 @@ from litellm.proxy._types import (
     LiteLLM_OrganizationTable,
     LiteLLM_TeamMembership,
     LiteLLM_TeamTable,
+    LiteLLM_VerificationToken,
     LiteLLM_VerificationTokenView,
     UserAPIKeyAuth,
 )
@@ -34,6 +35,7 @@ from litellm.rust_bridge._rust import (
     RustDatabaseFailure,
     RustEndUserRepository,
     RustJwtKeyMappingRepository,
+    RustKeyLookupRepository,
     RustKeyOwnersRepository,
     RustKeyRepository,
     RustModelAccessGroupRepository,
@@ -884,6 +886,46 @@ class FakeSpendLogStore:
 
 
 @dataclass
+class FakeKeyLookupStore:
+    """The virtual keys the lookups by alias, user, team and project see, newest first."""
+
+    keys: list[LiteLLM_VerificationToken] = field(default_factory=list)
+    error: Exception | None = None
+
+    def _matching(self, **columns: object) -> list[LiteLLM_VerificationToken]:
+        if self.error is not None:
+            raise self.error
+        return [key for key in self.keys if all(getattr(key, name) == value for name, value in columns.items())]
+
+    async def alias_in_use(self, key_alias: str, *, except_token: str | None = None) -> bool:
+        return any(key.token != except_token for key in self._matching(key_alias=key_alias))
+
+    async def tokens_of_user(self, user_id: str) -> list[str]:
+        return [key.token for key in self._matching(user_id=user_id) if key.token is not None]
+
+    async def count_of_project(self, project_id: str) -> int:
+        return len(self._matching(project_id=project_id))
+
+    async def limits_of_team(self, team_id: str) -> list[str]:
+        return [
+            key.model_dump_json(include={"token", "tpm_limit", "rpm_limit", "metadata"})
+            for key in self._matching(team_id=team_id)
+        ]
+
+    async def newest_reusable_token(self, user_id: str, team_id: str | None, *, ui_session_team_id: str) -> str | None:
+        return next(
+            (
+                key.token
+                for key in self._matching(user_id=user_id, team_id=team_id, expires=None)
+                if key.team_id != ui_session_team_id
+                and key.blocked is not True
+                and key.metadata.get("auto_registered") is not True
+            ),
+            None,
+        )
+
+
+@dataclass
 class FakeKeyOwnersStore:
     """The auth prefetch's one-statement read: answers ``rows`` (a missing key reads as no row) and logs the ids
     each call asked for, in ``(user, team, membership user, organization, project)`` order."""
@@ -932,6 +974,7 @@ def proxy_model_row(
 @dataclass
 class RustAuthStores:
     key: FakeKeyStore = field(default_factory=FakeKeyStore)
+    key_lookup: FakeKeyLookupStore = field(default_factory=FakeKeyLookupStore)
     key_owners: FakeKeyOwnersStore = field(default_factory=FakeKeyOwnersStore)
     jwt_key_mapping: FakeJwtKeyMappingStore = field(default_factory=FakeJwtKeyMappingStore)
     agent_identity: FakeAgentIdentityStore = field(default_factory=FakeAgentIdentityStore)
@@ -954,6 +997,7 @@ class RustAuthStores:
     def by_kind(self) -> Mapping[Callable[..., object], object]:
         return {
             RustKeyRepository: FakeKeyReader(self.key),
+            RustKeyLookupRepository: self.key_lookup,
             RustKeyOwnersRepository: self.key_owners,
             RustJwtKeyMappingRepository: self.jwt_key_mapping,
             RustAgentIdentityRepository: self.agent_identity,

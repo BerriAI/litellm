@@ -22,7 +22,7 @@ from litellm.repositories.base_repository import (
     record_to_dict,
 )
 from litellm.repositories.prisma_protocols import TableActions
-from litellm.rust_bridge._rust import RustKeyRepository
+from litellm.rust_bridge._rust import RustKeyLookupRepository, RustKeyRepository
 
 if TYPE_CHECKING:
     from prisma.models import (
@@ -140,27 +140,32 @@ class VerificationTokenRepository(BaseRepository[LiteLLM_VerificationToken]):
         records: Final[Sequence[PrismaVerificationToken]] = await self.table.find_many(where={"user_id": user_id})
         return self._to_model_list(records)
 
-    async def find_newest_reusable_key(self, user_id: str, team_id: str | None) -> LiteLLM_VerificationToken | None:
-        records: Final[Sequence[PrismaVerificationToken]] = await self.table.find_many(
-            where={
-                "user_id": user_id,
-                "team_id": team_id,
-                "expires": None,
-                "AND": [
-                    {"OR": [{"blocked": False}, {"blocked": None}]},
-                    {
-                        "OR": [
-                            {"team_id": None},
-                            {"team_id": {"not": UI_SESSION_TOKEN_TEAM_ID}},
-                        ]
-                    },
-                ],
-            },
-            order={"created_at": "desc"},
+    @staticmethod
+    def _lookups() -> RustKeyLookupRepository:
+        return rust_database.required_repository(RustKeyLookupRepository)
+
+    async def newest_reusable_token(self, user_id: str, team_id: str | None) -> str | None:
+        """The hash of the newest key of ``user_id`` in ``team_id``, None being no team, that JWT auth may reuse: one
+        that never expires, is not blocked, is not a UI session, and was not registered by JWT auth itself."""
+        return await self._lookups().newest_reusable_token(
+            user_id, team_id, ui_session_team_id=UI_SESSION_TOKEN_TEAM_ID
         )
-        return next(
-            (key for key in self._to_model_list(records) if key.metadata.get("auto_registered") is not True),
-            None,
+
+    async def alias_in_use(self, key_alias: str, *, except_token: str | None = None) -> bool:
+        """Whether a key other than ``except_token`` has the alias."""
+        return await self._lookups().alias_in_use(key_alias, except_token=except_token)
+
+    async def tokens_of_user(self, user_id: str) -> Sequence[str]:
+        """The hash of every key ``user_id`` owns."""
+        return await self._lookups().tokens_of_user(user_id)
+
+    async def count_of_project(self, project_id: str) -> int:
+        return await self._lookups().count_of_project(project_id)
+
+    async def limits_of_team(self, team_id: str) -> Sequence[LiteLLM_VerificationToken]:
+        """Every key of ``team_id``, with only its hash, throughput limits and metadata filled in."""
+        return tuple(
+            LiteLLM_VerificationToken.model_validate_json(row) for row in await self._lookups().limits_of_team(team_id)
         )
 
     async def find_by_team_id(self, team_id: str) -> list[LiteLLM_VerificationToken]:

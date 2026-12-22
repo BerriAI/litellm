@@ -590,6 +590,7 @@ banned-module-level-imports = ["prisma"]
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "litellm.repositories.rust_database".msg = "Use a Python repository in litellm/repositories/; only it may reach a Rust repository."
 "litellm.rust_bridge._rust.RustKeyRepository".msg = "Use a Python repository in litellm/repositories/; only it may reach a Rust repository."
+"litellm.rust_bridge._rust.RustKeyLookupRepository".msg = "Use a Python repository in litellm/repositories/; only it may reach a Rust repository."
 "litellm.rust_bridge._rust.RustJwtKeyMappingRepository".msg = "Use a Python repository in litellm/repositories/; only it may reach a Rust repository."
 "litellm.rust_bridge._rust.RustModelAccessGroupRepository".msg = "Use a Python repository in litellm/repositories/; only it may reach a Rust repository."
 "litellm.rust_bridge._rust.RustBudgetRepository".msg = "Use a Python repository in litellm/repositories/; only it may reach a Rust repository."

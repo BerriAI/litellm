@@ -18,7 +18,14 @@ from prisma.errors import DataError
 from litellm import constants
 from litellm.llms.azure.ptu_capacity import AZURE_PTU_CAPACITY
 from litellm.proxy import proxy_server
-from litellm.proxy._types import LiteLLM_TeamTable, LiteLLM_UserTable, LitellmUserRoles, Member, UserAPIKeyAuth
+from litellm.proxy._types import (
+    LiteLLM_TeamTable,
+    LiteLLM_UserTable,
+    LiteLLM_VerificationToken,
+    LitellmUserRoles,
+    Member,
+    UserAPIKeyAuth,
+)
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.csv_export import csv_cell
 from litellm.proxy.management_endpoints.daily_activity_routes import (
@@ -649,6 +656,7 @@ def daily_activity_client(rust_auth_stores: RustAuthStores) -> Iterator[tuple[Te
     prisma_client: Final = _prisma_client()
     for user in prisma_client.db.litellm_usertable._rows:
         rust_auth_stores.user.rows[user.user_id] = user.model_dump(mode="json")
+    rust_auth_stores.key_lookup.keys.append(LiteLLM_VerificationToken(token="key-alpha", user_id="user-a"))
     with _daily_activity_test_client(repository, prisma_client) as client:
         yield client, repository
 
