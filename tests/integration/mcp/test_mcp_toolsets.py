@@ -597,11 +597,12 @@ def test_a_dead_toolset_key_first_seen_while_its_permission_row_was_unreadable_g
         open_to_all: Final = register_mcp(scenario, peer, "lit12218o" + uuid.uuid4().hex[:6], allow_all_keys=True)
         key: Final = _bearer(scenario.key(team_id=team_id, object_permission={"mcp_toolsets": [str(uuid.uuid4())]}))
         with _table_offline(private.database_url, "LiteLLM_ObjectPermissionTable"):
-            private.client.get("/v1/models", headers=key)
+            first_seen: Final = private.client.get("/v1/models", headers=key)
+        assert first_seen.status_code == 200, first_seen.text
 
         _assert_denied_like_a_team(private, peer, key, first, second)
         reachable: Final = _server_tools(private, key, open_to_all)
-        assert reachable.tools == (), reachable.raw
+        assert reachable.ok and reachable.tools == (), reachable.raw
         peer.drain()
         refused: Final = _rest_call(private, key, "multiply", open_to_all)
         assert not refused.ok and refused.text != "20", refused.raw
