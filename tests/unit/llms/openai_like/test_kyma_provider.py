@@ -227,10 +227,11 @@ def test_unusable_cost_from_kyma_falls_back_to_the_catalog_price(reported_cost: 
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
-def test_deployment_base_model_overrides_the_cost_kyma_reports():
+def test_cost_kyma_reports_is_billed_over_a_deployment_base_model():
+    reported_cost: Final = 0.00721
     with respx.mock() as upstream:
         upstream.post(_CHAT_URL).respond(
-            200, json=_kyma_chat_body({"prompt_tokens": 4, "completion_tokens": 3, "total_tokens": 7, "cost": 0.00721})
+            200, json=_kyma_chat_body({"prompt_tokens": 4, "completion_tokens": 3, "total_tokens": 7, "cost": reported_cost})
         )
         response: Final = litellm.completion(
             model="kyma/sonar",
@@ -239,7 +240,7 @@ def test_deployment_base_model_overrides_the_cost_kyma_reports():
             base_model="kyma/qwen3.7-flash",
         )
 
-    assert response._hidden_params["response_cost"] == pytest.approx(_catalog_price("kyma/qwen3.7-flash", 4, 3))
+    assert response._hidden_params["response_cost"] == pytest.approx(reported_cost)
 
 
 def test_interaction_on_kyma_is_billed_at_the_cost_kyma_reports():
@@ -410,8 +411,12 @@ def test_cost_headers_show_the_discount_and_margin_taken_from_the_cost_kyma_repo
     assert float(headers["x-litellm-response-cost-discount-amount"] or "nan") == pytest.approx(0.004)
     assert float(headers["x-litellm-response-cost-margin-amount"] or "nan") == pytest.approx(0.0004)
     assert float(headers["x-litellm-response-cost"] or "nan") == pytest.approx(0.0044)
-    assert float(headers["x-litellm-response-cost-input"] or "nan") == 0.0
-    assert float(headers["x-litellm-response-cost-output"] or "nan") == pytest.approx(0.0044)
+    row: Final = litellm.get_model_info("sonar", custom_llm_provider="kyma")
+    priced_input: Final = 4 * row["input_cost_per_token"]
+    priced_output: Final = 3 * row["output_cost_per_token"]
+    input_share: Final = priced_input / (priced_input + priced_output)
+    assert float(headers["x-litellm-response-cost-input"] or "nan") == pytest.approx(0.0044 * input_share)
+    assert float(headers["x-litellm-response-cost-output"] or "nan") == pytest.approx(0.0044 * (1 - input_share))
 
 
 @pytest.mark.parametrize("thinking", ({"type": "enabled", "budget_tokens": 1024}, {"type": "adaptive"}))

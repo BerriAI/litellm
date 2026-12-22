@@ -1,10 +1,12 @@
 import asyncio
+import warnings
 from collections.abc import Mapping
 from itertools import chain
 from typing import Final, Optional
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from pydantic import TypeAdapter
 
 import json
 
@@ -12,12 +14,16 @@ import litellm
 from litellm.types.llms.openai import (
     ContentPartDoneEvent,
     ContentPartDonePartOutputText,
+    ContentPartDonePartReasoningText,
     HttpxBinaryResponseContent,
     OpenAIChatCompletionLogprobsContent,
     OpenAIModerationResponse,
     OpenAIVideoObject,
+    OutputTextDeltaEvent,
     ResponseCompletedEvent,
     ResponsesAPIResponse,
+    ResponsesAPIResponseToolChoice,
+    ResponsesAPIStreamEvents,
 )
 
 
@@ -607,6 +613,23 @@ def test_openai_file_object_accepts_pending_status():
     assert file_obj.status == "pending"
 
 
+@pytest.mark.parametrize("object_type", ({}, {"object": None}), ids=["missing", "null"])
+def test_openai_file_object_without_an_object_type_validates_as_a_file(object_type: dict[str, None]) -> None:
+    from litellm.types.llms.openai import OpenAIFileObject
+
+    server_file: Final = {
+        "id": "file-b73f4c",
+        "bytes": 156,
+        "created_at": 1793238707,
+        "filename": "batch_requests.jsonl",
+        "purpose": "batch",
+    }
+
+    file_obj: Final = OpenAIFileObject.model_validate({**server_file, **object_type})
+
+    assert file_obj.model_dump(exclude_none=True) == {**server_file, "object": "file"}
+
+
 class TestOpenAIFileObjectBatchGuardrailSerialization:
     """The proxy-only `litellm_batch_guardrail` key must reach the wire only when something set it."""
 
@@ -799,3 +822,87 @@ def test_rebuilding_a_dumped_responses_answer_keeps_the_tool_search_call_keys(ex
     rebuilt: Final = ResponsesAPIResponse(**answer.model_dump())
 
     assert rebuilt.model_dump()["output"] == [search_call]
+
+
+def test_allowed_tools_tool_choice_echo_survives_every_serialization():
+    choice: Final = {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "get_weather"}]}
+    response: Final = ResponsesAPIResponse.model_validate(
+        {
+            "id": "resp_1",
+            "created_at": 1741476542,
+            "object": "response",
+            "status": "completed",
+            "output": [],
+            "tool_choice": choice,
+        }
+    )
+
+    assert [json.loads(response.model_dump_json())["tool_choice"] for _ in range(2)] == [choice, choice]
+    assert json.loads(json.dumps(response.model_dump()))["tool_choice"] == choice
+
+
+def test_allowed_tools_tool_choice_validates_when_warnings_are_errors():
+    choice: Final = {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "get_weather"}]}
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        validated: Final = TypeAdapter(ResponsesAPIResponseToolChoice).validate_python(choice)
+
+    assert validated == choice
+
+
+def _text_delta() -> OutputTextDeltaEvent:
+    return OutputTextDeltaEvent(
+        type=ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA, item_id="msg_1", output_index=0, content_index=0, delta="hi"
+    )
+
+
+def test_stream_event_dict_reads_see_a_field_set_after_construction():
+    event: Final = _text_delta().model_copy(update={"sequence_number": 3})
+
+    assert event["sequence_number"] == 3
+    assert event.get("sequence_number") == 3
+    assert "sequence_number" in event
+    assert dict(event.items())["sequence_number"] == 3
+    assert event["delta"] == "hi"
+
+
+def test_stream_event_dict_reads_see_an_undeclared_field_named_keys():
+    assert _text_delta().model_copy(update={"keys": "value"})["keys"] == "value"
+
+
+def test_stream_event_dict_reads_still_miss_absent_keys():
+    event: Final = _text_delta()
+
+    assert event.get("sequence_number", "fallback") == "fallback"
+    assert "sequence_number" not in event
+    with pytest.raises(KeyError):
+        event["sequence_number"]
+
+
+def test_unknown_openai_types_attribute_raises_attribute_error() -> None:
+    from litellm.types.llms import openai as openai_types
+
+    with pytest.raises(AttributeError, match="not_an_openai_type"):
+        getattr(openai_types, "not_an_openai_type")
+
+
+def test_a_reasoning_text_part_built_with_the_deprecated_reasoning_field_carries_it_as_text() -> None:
+    part = ContentPartDonePartReasoningText.model_validate({"type": "reasoning_text", "reasoning": "a persimmon"})
+
+    assert (part.model_dump(), part.reasoning) == ({"type": "reasoning_text", "text": "a persimmon"}, "a persimmon")
+
+
+def test_a_reasoning_text_part_keeps_its_text_when_the_deprecated_reasoning_field_is_also_sent() -> None:
+    part = ContentPartDonePartReasoningText.model_validate(
+        {"type": "reasoning_text", "text": "a persimmon", "reasoning": "a quince"}
+    )
+
+    assert (part.model_dump(), part.reasoning) == ({"type": "reasoning_text", "text": "a persimmon"}, "a persimmon")
+
+
+def test_writing_the_deprecated_reasoning_attribute_of_a_reasoning_text_part_rewrites_its_text() -> None:
+    part = ContentPartDonePartReasoningText(type="reasoning_text", text="a persimmon")
+    part.reasoning = "a quince"
+
+    assert part.model_dump() == {"type": "reasoning_text", "text": "a quince"}

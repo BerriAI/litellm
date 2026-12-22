@@ -3,7 +3,7 @@ Test Gemini TTS (Text-to-Speech) functionality
 """
 
 from typing import Final
-from unittest.mock import patch, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -298,11 +298,11 @@ class TestGeminiTTSTransformation:
 
         # Test invalid format
         non_default_params = {
-            "audio": {"voice": "Kore", "format": "wav"}  # Invalid format
+            "audio": {"voice": "Kore", "format": "mp3"}  # Invalid format
         }
         optional_params = {}
 
-        with pytest.raises(ValueError, match="Unsupported audio format for Gemini TTS models"):
+        with pytest.raises(litellm.UnsupportedParamsError, match="audio format 'mp3'"):
             config.map_openai_params(
                 non_default_params=non_default_params,
                 optional_params=optional_params,
@@ -319,26 +319,6 @@ class TestGeminiTTSTransformation:
         # Test non-TTS model
         params_non_tts = get_supported_openai_params("gemini-2.5-flash", "gemini")
         assert "audio" not in params_non_tts
-
-
-def test_gemini_tts_completion_mock():
-    """Test Gemini TTS completion with mocked response"""
-    with patch("litellm.completion") as mock_completion:
-        # Mock a successful TTS response
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "Generated audio response"
-        mock_completion.return_value = mock_response
-
-        # Test completion call with audio parameter
-        response = litellm.completion(
-            model="gemini-2.5-flash-preview-tts",
-            messages=[{"role": "user", "content": "Say hello"}],
-            audio={"voice": "Kore", "format": "pcm16"},
-        )
-
-        assert response is not None
-        assert response.choices[0].message.content is not None
 
 
 def test_gemini_tts_speech_bridge_accepts_multi_speaker_voice_dict():

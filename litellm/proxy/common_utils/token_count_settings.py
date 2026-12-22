@@ -10,7 +10,7 @@ from litellm.anthropic_interface.exceptions.exception_mapping_utils import Anthr
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy._types import ProxyException
 from litellm.types.token_count import TokenCountProvider, TokenCountSourceFields, TokenCountTokenizer
-from litellm.types.utils import TokenCountResponse
+from litellm.types.utils import LlmProviders, TokenCountResponse
 
 CANNOT_COUNT_MODEL_STATUSES: Final = frozenset({400, 404})
 REGION_DENIED_STATUSES: Final = frozenset({401, 403})
@@ -56,6 +56,22 @@ class TokenCountSettings:
     framing: int | None
     count_model: TokenCountModel | None
     tokenizer: TokenCountTokenizer | None = None
+    tool_framing: int | None = None
+    responses_framing: int | None = None
+    responses_tool_framing: int | None = None
+
+    @property
+    def frames_counts(self) -> bool:
+        return any(
+            framing is not None
+            for framing in (self.framing, self.tool_framing, self.responses_framing, self.responses_tool_framing)
+        )
+
+    def hidden_prompt_tokens(self, carries_tools: bool, responses_api: bool) -> int:
+        chat: Final = self.tool_framing if carries_tools else None
+        responses: Final = self.responses_tool_framing if carries_tools else self.responses_framing
+        narrower: Final = responses if responses_api else chat
+        return (narrower if narrower is not None else self.framing) or 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +121,15 @@ def _framing(value: object) -> int | None:
             return None
 
 
+def _first_framing(source: Mapping[str, object], keys: tuple[str, ...]) -> int | None:
+    return next((framing for framing in map(_framing, map(source.get, keys)) if framing is not None), None)
+
+
+def _configured_framing(configured: Mapping[str, object], default: Mapping[str, object], *keys: str) -> int | None:
+    operator_sets_one: Final = _first_framing(configured, (*keys, "token_count_framing")) is not None
+    return _first_framing(configured if operator_sets_one else default, keys)
+
+
 def _non_blank(value: object) -> str | None:
     return value if isinstance(value, str) and value.strip() else None
 
@@ -115,6 +140,8 @@ def _count_provider(value: object) -> TokenCountProvider | None:
             return "bedrock"
         case "bedrock_mantle":
             return "bedrock_mantle"
+        case "xai":
+            return "xai"
         case _:
             return None
 
@@ -127,7 +154,8 @@ def _count_model(value: Mapping[str, object], configured: bool) -> TokenCountMod
         else TokenCountModel(
             model=model,
             region=_non_blank(value.get("region")),
-            litellm_provider=_count_provider(value.get("litellm_provider")),
+            litellm_provider=_count_provider(value.get("litellm_provider"))
+            or ("xai" if model.startswith(f"{LlmProviders.XAI.value}/") else None),
             configured=configured,
         )
     )
@@ -175,13 +203,21 @@ def _tokenizer(value: object) -> TokenCountTokenizer | None:
 def resolve_token_count_settings(
     configured: Mapping[str, object], default: Mapping[str, object], deployment_region: Callable[[], str]
 ) -> TokenCountSettings:
-    framing: Final = _framing(configured.get("token_count_framing"))
     return TokenCountSettings(
-        framing=framing if framing is not None else _framing(default.get("token_count_framing")),
+        framing=_configured_framing(configured, default, "token_count_framing"),
         count_model=_resolved_count_model(
             configured.get("token_count_model"), default.get("token_count_model"), deployment_region
         ),
         tokenizer=_tokenizer(default.get("token_count_tokenizer")),
+        tool_framing=_configured_framing(configured, default, "token_count_tool_framing"),
+        responses_framing=_configured_framing(configured, default, "token_count_responses_framing"),
+        responses_tool_framing=_configured_framing(
+            configured,
+            default,
+            "token_count_responses_tool_framing",
+            "token_count_responses_framing",
+            "token_count_tool_framing",
+        ),
     )
 
 

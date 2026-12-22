@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import json
 import re
 import traceback
-from typing import Final
+from typing import ClassVar, Final
 
 from pydantic import TypeAdapter
+from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import print_verbose, verbose_logger
@@ -23,8 +25,11 @@ from litellm.constants import (
     SQS_API_VERSION,
     SQS_SEND_MESSAGE_ACTION,
 )
+from litellm.integrations.custom_logger_v2.derivations import mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, run_aws_signing
+from litellm.llms.bedrock.web_identity_session_policy import SQS_LOGGING_SESSION_POLICY, WebIdentitySessionPolicy
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -41,8 +46,27 @@ _BASE64_INLINE_PATTERN: Final = re.compile(
 )
 
 
+class _SQSLoggingKwargs(TypedDict, total=False, extra_items=object):
+    standard_logging_object: ReadOnly[StandardLoggingPayload | None]
+
+
+def _messages_detached(payload: StandardLoggingPayload) -> StandardLoggingPayload:
+    detached: Final = copy.copy(payload)
+    messages: Final = as_object_list(payload.get("messages"))
+    if messages is not None:
+        detached["messages"] = [_shallow_copy(message) for message in messages]
+    return detached
+
+
+def _shallow_copy(message: object) -> object:
+    entries: Final = mapping(message)
+    return copy.copy(entries) if entries is not None and isinstance(message, dict) else message
+
+
 class SQSLogger(CustomBatchLogger, BaseAWSLLM):
     """Batching logger that writes logs to an AWS SQS queue, optionally encrypting the payload."""
+
+    _web_identity_session_policy: ClassVar[WebIdentitySessionPolicy] = SQS_LOGGING_SESSION_POLICY
 
     def __init__(
         self,
@@ -63,13 +87,13 @@ class SQSLogger(CustomBatchLogger, BaseAWSLLM):
         sqs_aws_sts_endpoint: str | None = None,
         sqs_flush_interval: int | None = DEFAULT_SQS_FLUSH_INTERVAL_SECONDS,
         sqs_batch_size: int | None = DEFAULT_SQS_BATCH_SIZE,
-        sqs_config=None,
+        sqs_config: object = None,
         sqs_strip_base64_files: bool = False,
         # --- 🔐 Application-level encryption params ---
         sqs_aws_use_application_level_encryption: bool = False,
         sqs_app_encryption_key_b64: str | None = None,
         sqs_app_encryption_aad: str | None = None,
-        **kwargs,
+        **kwargs: object,
     ) -> None:
         try:
             verbose_logger.debug("in init sqs logger - sqs_callback_params %s", litellm.aws_sqs_callback_params)
@@ -140,7 +164,7 @@ class SQSLogger(CustomBatchLogger, BaseAWSLLM):
         sqs_aws_use_application_level_encryption: bool = False,
         sqs_app_encryption_key_b64: str | None = None,
         sqs_app_encryption_aad: str | None = None,
-        sqs_config=None,
+        sqs_config: object = None,
     ) -> None:
         litellm.aws_sqs_callback_params = litellm.aws_sqs_callback_params or {}
 
@@ -203,12 +227,14 @@ class SQSLogger(CustomBatchLogger, BaseAWSLLM):
             verbose_logger.debug("SQSLogger: Application-level encryption enabled.")
         self.sqs_config = litellm.aws_sqs_callback_params.get("sqs_config") or sqs_config
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+    async def async_log_success_event(self, kwargs, response_obj: object, start_time: object, end_time: object) -> None:
         try:
             verbose_logger.debug("SQS Logging - Enters logging function for model %s", kwargs)
             standard_logging_payload = kwargs.get("standard_logging_object")
             if self.sqs_strip_base64_files:
-                standard_logging_payload = await self._strip_base64_from_messages(standard_logging_payload)
+                standard_logging_payload = await self._strip_base64_from_messages(
+                    _messages_detached(standard_logging_payload)
+                )
             if standard_logging_payload is None:
                 raise ValueError("standard_logging_payload is None")
 
@@ -221,13 +247,17 @@ class SQSLogger(CustomBatchLogger, BaseAWSLLM):
         except Exception as e:
             verbose_logger.exception("sqs Layer Error - %s", e)
 
-    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+    async def async_log_failure_event(
+        self, kwargs: _SQSLoggingKwargs, response_obj: object, start_time: object, end_time: object
+    ) -> None:
         try:
             standard_logging_payload = kwargs.get("standard_logging_object")
             if standard_logging_payload is None:
                 raise ValueError("standard_logging_payload is None")
             if self.sqs_strip_base64_files:
-                standard_logging_payload = await self._strip_base64_from_messages(standard_logging_payload)
+                standard_logging_payload = await self._strip_base64_from_messages(
+                    _messages_detached(standard_logging_payload)
+                )
 
             self.log_queue.append(standard_logging_payload)
             verbose_logger.debug(

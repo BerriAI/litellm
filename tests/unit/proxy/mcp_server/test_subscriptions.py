@@ -1,8 +1,10 @@
 import asyncio
+from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Final
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, PropertyMock
 
+import httpx2
 import pytest
 from fastapi import HTTPException
 from mcp import MCPError
@@ -10,14 +12,29 @@ from mcp.server.context import ServerRequestContext
 from mcp.server.session import ServerSession
 from mcp.server.subscriptions import ListenHandler
 from mcp.shared.subscriptions import PromptsListChanged, ToolsListChanged
-from mcp.types import ListToolsRequest, ListToolsResult, SubscriptionFilter, SubscriptionsListenRequestParams
+from mcp.types import (
+    INVALID_REQUEST,
+    REQUEST_TIMEOUT,
+    ListToolsRequest,
+    ListToolsResult,
+    SubscriptionFilter,
+    SubscriptionsListenRequestParams,
+)
 
 from litellm.mcp_client.client import MCPClient
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.mcp_server import subscriptions
 from litellm.proxy.mcp_server.contracts import OperationContext
+from litellm.proxy.mcp_server.operations import prepare_context
 from litellm.types.mcp import MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from tests._support.mcp_auth_profiles import (
+    ProfileUpstream,
+    caller_granted,
+    install_profile_manager,
+    profile_manager,
+    tickets_server,
+)
 
 
 def allow_one_request(monkeypatch: pytest.MonkeyPatch, user_id: str, server_id: str) -> None:
@@ -296,6 +313,46 @@ async def test_partial_legacy_resource_setup_only_unsubscribes_accepted_resource
     ]
 
 
+@pytest.mark.parametrize("code", [INVALID_REQUEST, REQUEST_TIMEOUT])
+@pytest.mark.asyncio
+async def test_idle_legacy_listener_reports_a_forgotten_upstream_session_as_lost(
+    monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    import anyio
+
+    session: Final = Mock()
+    session.server_capabilities = None
+    session.send_ping = AsyncMock(side_effect=MCPError(code=code, message="Ping failed"))
+    deadline: Final = anyio.move_on_after
+    monkeypatch.setattr(subscriptions.anyio, "move_on_after", lambda seconds, **kw: deadline(0.001, **kw))
+    events: Final = subscriptions.LegacyNotifications()
+    with pytest.raises(subscriptions.UpstreamSessionLost, match="Ping failed"):
+        async with events.listen(session, SubscriptionFilter()) as listener:
+            await anext(listener)
+
+
+@pytest.mark.asyncio
+async def test_idle_legacy_listener_keeps_its_own_ping_timeout_fatal(monkeypatch: pytest.MonkeyPatch) -> None:
+    import anyio
+
+    async def time_out() -> None:
+        try:
+            raise TimeoutError
+        except TimeoutError:
+            raise MCPError(code=REQUEST_TIMEOUT, message="Ping timed out")  # noqa: B904  # the SDK raises its timeout with an implicit TimeoutError context
+
+    session: Final = Mock()
+    session.server_capabilities = None
+    session.send_ping = time_out
+    deadline: Final = anyio.move_on_after
+    monkeypatch.setattr(subscriptions.anyio, "move_on_after", lambda seconds, **kw: deadline(0.001, **kw))
+    events: Final = subscriptions.LegacyNotifications()
+    with pytest.raises(MCPError, match="Ping timed out") as raised:
+        async with events.listen(session, SubscriptionFilter()) as listener:
+            await anext(listener)
+    assert not subscriptions._upstream_is_lost(raised.value, session_opened=True)
+
+
 @pytest.mark.asyncio
 async def test_legacy_initialization_waiters_are_session_local_and_released_on_failure() -> None:
     import anyio
@@ -377,7 +434,9 @@ async def test_proxy_route_rejects_legacy_resource_subscription_before_setup(met
 
     from litellm.proxy.mcp_server import server
 
-    params = (SubscribeRequestParams if method == "subscribe_resource" else UnsubscribeRequestParams)(uri="test://value")
+    params = (SubscribeRequestParams if method == "subscribe_resource" else UnsubscribeRequestParams)(
+        uri="test://value"
+    )
     token = server._mcp_proxy_mode.set(True)
     try:
         with pytest.raises(MCPError, match="/mcp/proxy"):
@@ -506,17 +565,13 @@ async def test_all_failed_tools_listing_keeps_empty_catalog_digest(monkeypatch: 
 
     listener_context: Final = OperationContext(_caller=UserAPIKeyAuth(user_id="listener"))
     empty_gateway: Final = _ListingGateway(result=ListToolsResult(tools=[]))
-    monkeypatch.setattr(
-        "litellm.proxy.mcp_server.operations.GatewayOperations", lambda: empty_gateway
-    )
+    monkeypatch.setattr("litellm.proxy.mcp_server.operations.GatewayOperations", lambda: empty_gateway)
     empty_digest: Final = await subscriptions._listing(ToolsListChanged(), listener_context)
 
     failed_gateway: Final = _ListingGateway(
         error=ToolListingFailedOutright(code=-32603, message="Every MCP server in scope failed")
     )
-    monkeypatch.setattr(
-        "litellm.proxy.mcp_server.operations.GatewayOperations", lambda: failed_gateway
-    )
+    monkeypatch.setattr("litellm.proxy.mcp_server.operations.GatewayOperations", lambda: failed_gateway)
     failed_digest: Final = await subscriptions._listing(ToolsListChanged(), listener_context)
 
     assert failed_digest == empty_digest
@@ -534,3 +589,240 @@ async def test_tools_listing_propagates_other_mcp_errors(monkeypatch: pytest.Mon
         await subscriptions._listing(ToolsListChanged(), listener_context)
 
     assert exc_info.value is failure
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("granted", [None, "bots"])
+async def test_a_subscription_target_connects_with_the_callers_selected_credential(
+    monkeypatch: pytest.MonkeyPatch, granted: str | None
+) -> None:
+    install_profile_manager(monkeypatch, profile_manager(tickets_server(), ProfileUpstream()))
+    reference: Final = await subscriptions._targets(prepare_context(caller_granted(None)))
+    selected: Final = await subscriptions._targets(prepare_context(caller_granted(granted)))
+
+    assert (selected[0].credential == reference[0].credential) == (granted is None)
+
+
+@pytest.mark.asyncio
+async def test_an_unusable_profile_on_one_of_two_servers_refuses_subscription_targets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = ProfileUpstream()
+    manager: Final = profile_manager(tickets_server(), upstream)
+    wiki: Final = tickets_server(
+        profiles=(),
+        overrides={"server_id": "wiki", "name": "wiki", "alias": "wiki", "url": "https://wiki.example.com/mcp"},
+    )
+    manager.config_mcp_servers = {**manager.config_mcp_servers, "wiki": wiki}
+    install_profile_manager(monkeypatch, manager)
+
+    with pytest.raises(HTTPException) as refused:
+        await subscriptions._targets(prepare_context(caller_granted("ghost")))
+
+    assert refused.value.status_code == 500
+
+
+@pytest.mark.asyncio
+async def test_openapi_servers_are_not_subscription_targets(monkeypatch: pytest.MonkeyPatch) -> None:
+    manager: Final = profile_manager(tickets_server(), ProfileUpstream())
+    rest_api: Final = tickets_server(
+        profiles=(),
+        overrides={
+            "server_id": "rest_api",
+            "name": "rest_api",
+            "alias": "rest_api",
+            "url": "https://api.example.com",
+            "spec_path": "https://api.example.com/openapi.json",
+        },
+    )
+    manager.config_mcp_servers = {**manager.config_mcp_servers, "rest_api": rest_api}
+    install_profile_manager(monkeypatch, manager)
+
+    targets: Final = await subscriptions._targets(prepare_context(caller_granted(None)))
+
+    assert [target.server.server_id for target in targets] == [tickets_server().server_id]
+
+
+async def _refuse_connection(*_: object, **__: object) -> None:
+    raise ConnectionError("All connection attempts failed")
+
+
+async def _reject_after_connecting(connected: Callable[[Mock], Awaitable[None]], **_: object) -> None:
+    session: Final = Mock()
+    type(session).server_capabilities = PropertyMock(side_effect=MCPError(code=-32001, message="Authorization changed"))
+    await connected(session)
+
+
+async def _lose_connection_while_setting_up(connected: Callable[[Mock], Awaitable[None]], **_: object) -> None:
+    session: Final = Mock()
+    type(session).server_capabilities = PropertyMock(side_effect=ConnectionError("All connection attempts failed"))
+    await connected(session)
+
+
+def _fail_after_setting_up(error: Exception) -> Callable[..., Awaitable[None]]:
+    async def run_with_session(connected: Callable[[Mock], Awaitable[None]], **_: object) -> None:
+        session: Final = Mock()
+        session.server_capabilities = None
+        await connected(session)
+        raise error
+
+    return run_with_session
+
+
+def _fail_before_connecting(error: Exception) -> Callable[..., Awaitable[None]]:
+    async def run_with_session(*_: object, **__: object) -> None:
+        raise error
+
+    return run_with_session
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("revision", "failing_upstream", "healthy_relay_survives"),
+    [
+        ("2025-11-25", _refuse_connection, True),
+        ("2025-11-25", _fail_before_connecting(MCPError(code=-32022, message="Upstream rejected initialize")), True),
+        ("2025-11-25", _lose_connection_while_setting_up, True),
+        ("2025-11-25", _fail_after_setting_up(ConnectionError("All connection attempts failed")), True),
+        ("2025-11-25", _fail_after_setting_up(httpx2.ConnectError("All connection attempts failed")), True),
+        ("2025-11-25", _fail_after_setting_up(httpx2.RemoteProtocolError("Server disconnected")), True),
+        (
+            "2025-11-25",
+            _fail_after_setting_up(subscriptions.UpstreamSessionLost(code=-32600, message="Session not found")),
+            True,
+        ),
+        (
+            "2025-11-25",
+            _fail_after_setting_up(HTTPException(status_code=403, detail="Subscription caller changed")),
+            False,
+        ),
+        ("2025-11-25", _reject_after_connecting, False),
+        ("2025-11-25", _fail_before_connecting(TimeoutError()), False),
+        ("2025-11-25", _fail_before_connecting(httpx2.ReadTimeout("timed out")), False),
+        ("2026-07-28", _refuse_connection, False),
+    ],
+)
+async def test_only_a_lost_upstream_of_a_legacy_client_leaves_sibling_relays_running(
+    revision: str, failing_upstream: Callable[..., Awaitable[None]], healthy_relay_survives: bool
+) -> None:
+    opened: Final = asyncio.Event()
+
+    async def hold_upstream(*_: object, **__: object) -> None:
+        opened.set()
+        await asyncio.Event().wait()
+
+    def target(server_id: str, run_with_session: Callable[..., Awaitable[None]]) -> subscriptions.SubscriptionTarget:
+        client: Final = Mock(spec=MCPClient)
+        client.run_with_session = AsyncMock(side_effect=run_with_session)
+        server: Final = MCPServer(server_id=server_id, name=server_id, url="http://localhost/mcp", transport="http")
+        return subscriptions.SubscriptionTarget(server, client, "synthetic-fingerprint")
+
+    targets: Final = (target("failing", failing_upstream), target("healthy", hold_upstream))
+
+    async def resolve(_: OperationContext) -> tuple[subscriptions.SubscriptionTarget, ...]:
+        return targets
+
+    service: Final = subscriptions.GatewaySubscriptions(resolve_targets=resolve)
+    caller: Final = OperationContext(_caller=UserAPIKeyAuth(user_id="alice"))
+    authorize: Final = AsyncMock(return_value=caller)
+    session: Final = Mock(spec=ServerSession)
+    session.client_params = Mock()
+    listener: Final = asyncio.create_task(
+        service.legacy_session(
+            context(session, revision), subscriptions.SubscriptionAuthorization(caller, authorize, lambda *_: "alice")
+        )
+    )
+    try:
+        if healthy_relay_survives:
+            await asyncio.wait_for(opened.wait(), 1)
+            assert not (await asyncio.wait({listener}, timeout=0.05))[0]
+        else:
+            with pytest.raises(BaseException, match="unhandled errors in a TaskGroup"):
+                await asyncio.wait_for(listener, 1)
+    finally:
+        listener.cancel()
+        await asyncio.gather(listener, return_exceptions=True)
+
+
+async def _offer_no_notifications(connected: Callable[[Mock], Awaitable[None]], **_: object) -> None:
+    session: Final = Mock()
+    session.server_capabilities = None
+    await connected(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "upstreams",
+    [
+        (_refuse_connection, _refuse_connection),
+        (_offer_no_notifications, _refuse_connection),
+        (_refuse_connection, _offer_no_notifications),
+    ],
+)
+async def test_a_legacy_listener_frees_its_caller_slot_once_no_relay_is_left(
+    upstreams: tuple[Callable[..., Awaitable[None]], Callable[..., Awaitable[None]]],
+) -> None:
+    def target(server_id: str, run_with_session: Callable[..., Awaitable[None]]) -> subscriptions.SubscriptionTarget:
+        client: Final = Mock(spec=MCPClient)
+        client.run_with_session = AsyncMock(side_effect=run_with_session)
+        server: Final = MCPServer(server_id=server_id, name=server_id, url="http://localhost/mcp", transport="http")
+        return subscriptions.SubscriptionTarget(server, client, "synthetic-fingerprint")
+
+    targets: Final = (target("first", upstreams[0]), target("second", upstreams[1]))
+
+    async def resolve(_: OperationContext) -> tuple[subscriptions.SubscriptionTarget, ...]:
+        return targets
+
+    service: Final = subscriptions.GatewaySubscriptions(max_per_caller=1, resolve_targets=resolve)
+    caller: Final = OperationContext(_caller=UserAPIKeyAuth(user_id="alice"))
+    authorize: Final = AsyncMock(return_value=caller)
+    for _ in range(2):
+        session = Mock(spec=ServerSession)
+        session.client_params = Mock()
+        with pytest.RaisesGroup(
+            pytest.RaisesExc((ConnectionError, subscriptions.UpstreamSessionLost)), flatten_subgroups=True
+        ):
+            await asyncio.wait_for(
+                service.legacy_session(
+                    context(session, "2025-11-25"),
+                    subscriptions.SubscriptionAuthorization(caller, authorize, lambda *_: "alice"),
+                ),
+                1,
+            )
+    assert [item.client.run_with_session.await_count for item in targets] == [2, 2]
+
+
+@pytest.mark.asyncio
+async def test_legacy_resource_subscribe_reports_an_unreachable_upstream() -> None:
+    client: Final = Mock(spec=MCPClient)
+
+    async def refuse_after_the_session_listener(*_: object, **__: object) -> None:
+        if client.run_with_session.await_count == 1:
+            await asyncio.Event().wait()
+        raise ConnectionError("All connection attempts failed")
+
+    client.run_with_session = AsyncMock(side_effect=refuse_after_the_session_listener)
+    server: Final = MCPServer(server_id="down", name="down", url="http://localhost/mcp", transport="http")
+    target: Final = subscriptions.SubscriptionTarget(server, client, "synthetic-fingerprint")
+
+    async def resolve(_: OperationContext) -> tuple[subscriptions.SubscriptionTarget, ...]:
+        return (target,)
+
+    service: Final = subscriptions.GatewaySubscriptions(resolve_targets=resolve)
+    caller: Final = OperationContext(_caller=UserAPIKeyAuth(user_id="alice"))
+    authorize: Final = AsyncMock(return_value=caller)
+    session: Final = Mock(spec=ServerSession)
+    session.client_params = Mock()
+    legacy: Final = context(session, "2025-11-25")
+    listener: Final = asyncio.create_task(
+        service.legacy_session(legacy, subscriptions.SubscriptionAuthorization(caller, authorize, lambda *_: "alice"))
+    )
+    try:
+        with pytest.RaisesGroup(
+            pytest.RaisesExc(ConnectionError, match="All connection attempts failed"), flatten_subgroups=True
+        ):
+            await asyncio.wait_for(service.legacy_resource(legacy, "test://value", subscribe=True), 1)
+        assert client.run_with_session.await_count == 2
+    finally:
+        listener.cancel()
+        await asyncio.gather(listener, return_exceptions=True)

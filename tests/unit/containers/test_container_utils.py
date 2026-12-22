@@ -12,7 +12,6 @@ from litellm.types.router import GenericLiteLLMParams
 from litellm.llms.openai.containers.transformation import OpenAIContainerConfig
 from litellm.types.containers.main import (
     ContainerCreateOptionalRequestParams,
-    ContainerListOptionalRequestParams,
     DeleteContainerFileResponse,
 )
 
@@ -176,31 +175,6 @@ class TestContainerRequestUtils:
         assert "after" not in result  # Not present in input
         assert "order" not in result  # Not present in input
         assert result["limit"] == 5
-
-    def test_container_create_optional_params_type_validation(self):
-        """Test that ContainerCreateOptionalRequestParams validates types correctly."""
-        # Test with valid expires_after
-        valid_params = ContainerCreateOptionalRequestParams(
-            {
-                "expires_after": {"anchor": "last_active_at", "minutes": 20},
-                "file_ids": ["file_1", "file_2"],
-            }
-        )
-
-        assert valid_params["expires_after"]["anchor"] == "last_active_at"
-        assert valid_params["expires_after"]["minutes"] == 20
-        assert valid_params["file_ids"] == ["file_1", "file_2"]
-
-    def test_container_list_optional_params_type_validation(self):
-        """Test that ContainerListOptionalRequestParams validates types correctly."""
-        # Test with valid parameters
-        valid_params = ContainerListOptionalRequestParams(
-            {"after": "cntr_123", "limit": 10, "order": "desc"}
-        )
-
-        assert valid_params["after"] == "cntr_123"
-        assert valid_params["limit"] == 10
-        assert valid_params["order"] == "desc"
 
     def test_get_optional_params_with_supported_params_check(self):
         """Test that only supported parameters are accepted."""

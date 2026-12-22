@@ -1,4 +1,4 @@
-import asyncio, copy, importlib, litellm, logging, os, pytest, sys, time
+import asyncio, importlib, litellm, logging, os, pytest, sys
 import types
 
 
@@ -7,7 +7,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Final
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
-from litellm.utils import _invalidate_model_cost_lowercase_map
+from litellm.litellm_core_utils.model_cost_table import publish
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 from unittest.mock import MagicMock
 
@@ -17,7 +17,8 @@ def _claude_mapping(messages, response_obj):
     return logger.claude_mapping(model="gpt-5.6", messages=messages, response_obj=response_obj)
 
 
-def test_claude_mapping_serializes_custom_tool_calls(monkeypatch):
+@pytest.fixture()
+def anthropic_prompts(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     Stub the anthropic module unconditionally: the SDK may be absent (it lives in the
     proxy-runtime extra), and the tests/unit/llms/anthropic test package can
@@ -27,6 +28,10 @@ def test_claude_mapping_serializes_custom_tool_calls(monkeypatch):
     stub.HUMAN_PROMPT = "\n\nHuman:"
     stub.AI_PROMPT = "\n\nAssistant:"
     monkeypatch.setitem(sys.modules, "anthropic", stub)
+
+
+@pytest.mark.usefixtures("anthropic_prompts")
+def test_claude_mapping_serializes_custom_tool_calls():
     response_obj = {
         "id": "chatcmpl-1",
         "choices": [
@@ -56,6 +61,44 @@ def test_claude_mapping_serializes_custom_tool_calls(monkeypatch):
     tool_use_blocks = [b for b in mapped["content"] if b["type"] == "tool_use"]
     assert {"type": "tool_use", "id": "call_c", "name": "ApplyPatch", "input": "*** Begin Patch"} in tool_use_blocks
     assert {"type": "tool_use", "id": "call_f", "name": "read_file", "input": '{"path": "a.py"}'} in tool_use_blocks
+
+
+@pytest.mark.usefixtures("anthropic_prompts")
+def test_claude_mapping_puts_server_tool_calls_first_as_tool_use_blocks():
+    response_obj: Final = {
+        "id": "chatcmpl-1",
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_f",
+                            "type": "function",
+                            "function": {"name": "read_file", "arguments": '{"path": "a.py"}'},
+                        },
+                    ],
+                    "provider_specific_fields": {
+                        "server_tool_calls": [
+                            {
+                                "id": "srvtoolu_01",
+                                "type": "function",
+                                "function": {"name": "web_search", "arguments": '{"query": "persimmon"}'},
+                            }
+                        ]
+                    },
+                },
+                "finish_reason": "tool_calls",
+            }
+        ],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 2},
+    }
+    mapped: Final = _claude_mapping([{"role": "user", "content": "hi"}], response_obj)
+    assert mapped["content"] == [
+        {"type": "tool_use", "id": "srvtoolu_01", "name": "web_search", "input": '{"query": "persimmon"}'},
+        {"type": "tool_use", "id": "call_f", "name": "read_file", "input": '{"path": "a.py"}'},
+    ]
 
 
 @pytest.fixture()
@@ -114,7 +157,7 @@ def isolate_litellm_state():
     for attr, original_value in original_state.items():
         if hasattr(litellm, attr):
             setattr(litellm, attr, original_value)
-    _invalidate_model_cost_lowercase_map()
+    publish(litellm.model_cost)
 
 _SCALAR_DEFAULTS = {
     "num_retries": getattr(litellm, "num_retries", None),
@@ -247,40 +290,6 @@ def create_async_task(**completion_kwargs):
     }
     completion_args.update(completion_kwargs)
     return asyncio.create_task(litellm.acompletion(**completion_args))
-
-@pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown", "helicone_global_state")
-@pytest.mark.asyncio
-@pytest.mark.skipif(
-    condition=not os.environ.get("OPENAI_API_KEY", False),
-    reason="Authentication missing for openai",
-)
-async def test_helicone_logging_metadata():
-    from litellm._uuid import uuid
-
-    litellm.success_callback = ["helicone"]
-
-    request_id = str(uuid.uuid4())
-    trace_common_metadata = {"Helicone-Property-Request-Id": request_id}
-
-    metadata = copy.deepcopy(trace_common_metadata)
-    metadata["Helicone-Property-Conversation"] = "support_issue"
-    metadata["Helicone-Auth"] = os.getenv("HELICONE_API_KEY")
-    response = await create_async_task(
-        model="gpt-3.5-turbo",
-        mock_response="Hey! how's it going?",
-        messages=[
-            {
-                "role": "user",
-                "content": f"{request_id}",
-            }
-        ],
-        max_tokens=100,
-        temperature=0.2,
-        metadata=copy.deepcopy(metadata),
-    )
-    print(response)
-
-    time.sleep(3)
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown", "helicone_global_state")
 def test_helicone_removes_otel_span_from_metadata():
