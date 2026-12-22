@@ -37,9 +37,14 @@ def disable_master_key_until_restart() -> None:
     _master_key_disabled_at_load.set()
 
 
+def master_key_disabled_at_load() -> bool:
+    """Whether a config load turned the master key off, which holds until the proxy restarts."""
+    return _master_key_disabled_at_load.is_set()
+
+
 def master_key_is_disabled(general_settings: Mapping[str, object]) -> bool:
     """Whether ``disable_master_key`` is on in ``general_settings`` or was on in a config loaded earlier."""
-    return _master_key_disabled_at_load.is_set() or general_settings.get(DISABLE_MASTER_KEY_SETTING) is True
+    return master_key_disabled_at_load() or general_settings.get(DISABLE_MASTER_KEY_SETTING) is True
 
 
 class UnsafeMasterKeyReason(Enum):

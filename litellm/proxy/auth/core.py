@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Final
 import litellm
 from litellm.proxy.auth.auth_utils import mark_authentication_failure
 from litellm.proxy.auth.host.answer import answer
-from litellm.proxy.auth.master_key_boot_check import master_key_is_disabled
+from litellm.proxy.auth.master_key_boot_check import master_key_disabled_at_load, master_key_is_disabled
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.rust_bridge._rust import (
     RustAuth,
@@ -146,7 +146,7 @@ def proxy_settings() -> RustAuthSettings:
             premium=proxy_server.premium_user,
             has_db=proxy_server.prisma_client is not None,
             db_configured=proxy_server.prisma_client is not None or proxy_server.database_url_configured,
-            ui_login=proxy_server.ui_login_enabled and not master_key_is_disabled(general_settings),
+            ui_login=proxy_server.ui_login_enabled and not master_key_disabled_at_load(),
             proxy_budget=litellm.max_budget > 0,
             metrics_require_auth=litellm.require_auth_for_metrics_endpoint is not False,
         ),

@@ -251,16 +251,20 @@ def _login_token_for_an_unknown_admin() -> str:
     return encrypt_bearer_token(claims.model_dump_json(exclude_none=True), prefix=LITELLM_SESSION_TOKEN_PREFIX)
 
 
-@pytest.mark.parametrize("disabled", [False, True], ids=["master-key-set", "master-key-disabled-after-startup"])
+@pytest.mark.parametrize(
+    ("disabled", "general_settings"),
+    [(False, {}), (False, {"disable_master_key": True}), (True, {})],
+    ids=["master-key-set", "flag-in-a-config-reread-before-the-restart", "master-key-disabled-after-startup"],
+)
 @pytest.mark.asyncio
 async def test_a_login_token_authenticates_only_while_the_master_key_is_on(
-    monkeypatch: pytest.MonkeyPatch, disabled: bool
+    monkeypatch: pytest.MonkeyPatch, disabled: bool, general_settings: dict[str, object]
 ) -> None:
     monkeypatch.setenv("LITELLM_SALT_KEY", "<SALT_KEY>")
     monkeypatch.setattr(master_key_boot_check, "_master_key_disabled_at_load", threading.Event())
     if disabled:
         master_key_boot_check.disable_master_key_until_restart()
-    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "general_settings", general_settings)
     monkeypatch.setattr(proxy_server, "prisma_client", None)
     monkeypatch.setattr(proxy_server, "database_url_configured", False)
     monkeypatch.setattr(proxy_server, "user_custom_auth", None)
