@@ -79,6 +79,15 @@ _ALWAYS_KEYED_PROVIDER_PARAMS: Final = frozenset(
         "generation_config",
     }
 )
+_PROMPT_HOOK_PARAMS: Final = (
+    "prompt_id",
+    "prompt_variables",
+    "prompt_version",
+    "prompt_label",
+    "prompt_environment",
+    "vector_store_ids",
+    "knowledge_bases",
+)
 _DECODED_LITERAL: Final = TypeAdapter(object)
 _REDIS_STARTUP_NODES_ADAPTER: Final = TypeAdapter(
     list[dict[str, object]], config=ConfigDict(strict=True, hide_input_in_errors=True)
@@ -908,6 +917,10 @@ class Cache:
         if is_semantic_cache:
             yield self._get_semantic_cache_tenant_scope(kwargs)
         yield _keyed_provider_params_in_extra_body(kwargs)
+        for param in _PROMPT_HOOK_PARAMS:
+            if kwargs.get(param):
+                yield f"{param}: "
+                yield from _format_fragments(kwargs[param])
         reasoning_summary: Final = peek_reasoning_summary_aliases(kwargs)
         if reasoning_summary is not None:
             yield f"reasoning_summary: {reasoning_summary}"

@@ -32,6 +32,7 @@ from litellm.caching.caching import Cache, CacheMode, enable_cache, response_cac
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.caching.redis_cache import RedisCache, RedisTimeoutLogThrottle
 from litellm.constants import (
     CACHE_WRITE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS,
@@ -41,6 +42,7 @@ from litellm.constants import (
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     SEMANTIC_CACHE_POLICY_KEY,
 )
+from litellm.integrations.custom_prompt_management import CustomPromptManagement
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.types.caching import (
@@ -756,6 +758,76 @@ async def test_embedding_cache_serves_base64_string_embeddings_on_repeat(monkeyp
 
     assert embedder.provider_calls == 1, "a string embedding written to the cache must be served on repeat"
     assert [item["embedding"] for item in second.data] == [item["embedding"] for item in first.data] == ["AACAPwAAAEA="]
+
+
+class _GreetingPrompt(CustomPromptManagement):
+    @property
+    def integration_name(self) -> str:
+        return "greeting-prompt"
+
+    def get_chat_completion_prompt(
+        self, model, messages, non_default_params, prompt_id, prompt_variables, dynamic_callback_params, **kwargs
+    ):
+        return model, [{"role": "user", "content": f"Greet {prompt_variables['name']}"}], non_default_params
+
+
+def _echo_prompt(request: httpx.Request) -> httpx.Response:
+    message: Final = {"role": "assistant", "content": json.loads(request.content)["messages"][0]["content"]}
+    choices: Final = [{"index": 0, "message": message, "finish_reason": "stop"}]
+    return httpx.Response(
+        200, json={"id": "1", "object": "chat.completion", "created": 1, "model": "m", "choices": choices}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
+async def test_a_managed_prompt_answers_each_set_of_prompt_variables_with_its_own_reply(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    monkeypatch.setattr(litellm, "callbacks", [_GreetingPrompt()])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    route: Final = respx_mock.post("http://upstream.test/v1/chat/completions").mock(side_effect=_echo_prompt)
+
+    async def greet(name: str) -> str:
+        request: Final = {
+            "model": "openai/m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "prompt_id": "greeting",
+            "prompt_variables": {"name": name},
+            "api_base": "http://upstream.test/v1",
+            "api_key": "<API_KEY>",
+        }
+        response: Final = await litellm.acompletion(**request) if is_async else litellm.completion(**request)
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        return response.choices[0].message.content
+
+    assert [await greet("alice"), await greet("bob"), await greet("alice")] == [
+        "Greet alice",
+        "Greet bob",
+        "Greet alice",
+    ]
+    assert route.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "param, first, second",
+    [
+        ("prompt_version", 1, 2),
+        ("prompt_label", "staging", "production"),
+        ("prompt_environment", "staging", "production"),
+        ("vector_store_ids", ["kb-a"], ["kb-b"]),
+        ("knowledge_bases", ["kb-a"], ["kb-b"]),
+    ],
+)
+def test_cache_key_tells_apart_requests_whose_prompt_a_hook_fills_differently(
+    param: str, first: object, second: object
+) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    request: Final = {"model": "gpt-4.1-mini", "messages": [{"role": "user", "content": "hi"}]}
+
+    assert cache.get_cache_key(**request, **{param: first}) != cache.get_cache_key(**request, **{param: second})
 
 
 def test_provider_specific_cache_key_ignores_litellm_owned_kwargs(monkeypatch: pytest.MonkeyPatch) -> None:
