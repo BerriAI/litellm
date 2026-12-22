@@ -34,6 +34,7 @@ from litellm.integrations.anthropic_cache_control_hook import (
     configured_injection_points,
     routed_model_info,
 )
+from litellm.litellm_core_utils.agentic_loop_settings import validated_max_agentic_loops
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     allowed_tools_tool_choice_in_effect,
     allowed_tools_tool_choice_with_gateway_tools_as_functions,
@@ -102,11 +103,7 @@ from litellm.responses.litellm_completion_transformation.transformation import (
     with_compaction_items_as_params,
 )
 from litellm.responses.mcp.request_context import MCPRequestContext, resolve_inference_mcp_auth
-from litellm.responses.mcp.round_billing import (
-    billed_for_every_round,
-    first_round_billed_on_failure,
-    summed_cost_breakdown,
-)
+from litellm.responses.mcp.round_billing import first_round_billed_on_failure
 from litellm.responses.mcp.tool_precheck import may_name_litellm_mcp_gateway
 from litellm.responses.utils import (
     RefusedReasoningFields,
@@ -154,6 +151,7 @@ from litellm.types.utils import (
     ADDRESSED_RESPONSE_ID_FIELD,
     AgenticLoopParams,
     CallTypes,
+    CostBreakdown,
     CostPerToken,
     all_litellm_params,
 )
@@ -391,7 +389,9 @@ async def aresponses_api_with_mcp(
     """
     from litellm.responses.mcp.litellm_proxy_mcp_handler import (
         LiteLLM_Proxy_MCP_Handler,
+        MCPToolResult,
     )
+    from litellm.responses.mcp.non_streaming_rounds import RoundSteps, ToolRounds, run_tool_rounds
 
     request_kwargs: Final = _STR_MAPPING.validate_python(kwargs)
     tool_choice_in_effect: Final = allowed_tools_tool_choice_in_effect(
@@ -557,119 +557,99 @@ async def aresponses_api_with_mcp(
                 tool_choice_in_effect,
                 gateway,
             )
+            if not tool_calls:
+                return response
+            # Extract MCP auth headers from the request to pass to MCP server
+            (
+                mcp_auth_header,
+                mcp_server_auth_headers,
+                oauth2_headers,
+                raw_headers_from_request,
+            ) = ResponsesAPIRequestUtils.extract_mcp_headers_from_request(
+                secret_fields=secret_fields if isinstance(secret_fields, dict) else None,
+                tools=tools,
+                mcp_auth=user_api_key_auth,
+            )
 
-            if tool_calls:
-                # Extract MCP auth headers from the request to pass to MCP server
-                (
-                    mcp_auth_header,
-                    mcp_server_auth_headers,
-                    oauth2_headers,
-                    raw_headers_from_request,
-                ) = ResponsesAPIRequestUtils.extract_mcp_headers_from_request(
-                    secret_fields=secret_fields if isinstance(secret_fields, dict) else None,
-                    tools=tools,
-                    mcp_auth=user_api_key_auth,
+        tool_trace_id: Final = _request_trace_id(request_kwargs)
+
+        async def execute_tools(calls: Sequence[object]) -> Sequence[MCPToolResult]:
+            return await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
+                tool_server_map=tool_server_map,
+                served_tools=original_mcp_tools,
+                tool_calls=calls,
+                user_api_key_auth=user_api_key_auth,
+                mcp_auth_header=mcp_auth_header,
+                mcp_server_auth_headers=mcp_server_auth_headers,
+                oauth2_headers=oauth2_headers,
+                raw_headers=raw_headers_from_request,
+                litellm_call_id=_request_call_id(request_kwargs),
+                litellm_trace_id=tool_trace_id,
+                request_tags=LiteLLM_Proxy_MCP_Handler.get_parent_request_tags(kwargs),
+                guardrail_context=MCPRequestContext.resolve_guardrail_context(
+                    MappingProxyType({**kwargs, "metadata": metadata, "model": model})
+                ),
+                request_trace_id=_langfuse_request_trace_id(request_kwargs, tool_trace_id),
+                request_logging_obj=logging_obj,
+            )
+
+        follow_up_call_params: Final = LiteLLM_Proxy_MCP_Handler.prepare_follow_up_call_params(
+            call_params=call_params, original_stream_setting=False
+        )
+        capped_call_params: Final = LiteLLM_Proxy_MCP_Handler.prepare_follow_up_call_params(
+            call_params={key: value for key, value in call_params.items() if key != "tool_choice"},
+            original_stream_setting=False,
+        )
+
+        async def follow_up(
+            follow_up_input: Sequence[object], capped: bool
+        ) -> tuple[ResponsesAPIResponse | BaseResponsesAPIStreamingIterator, CostBreakdown | None]:
+            with internal_sub_call(logging_obj.litellm_call_id if isinstance(logging_obj, LiteLLMLoggingObj) else None):
+                follow_up_response: Final = await LiteLLM_Proxy_MCP_Handler.make_follow_up_call(
+                    follow_up_input=list(follow_up_input),
+                    model=model,
+                    all_tools=None if capped else all_tools,
+                    response_id=previous_response_id,
+                    **(capped_call_params if capped else follow_up_call_params),
                 )
+            return follow_up_response, logging_obj.cost_breakdown if isinstance(
+                logging_obj, LiteLLMLoggingObj
+            ) else None
 
-                tool_trace_id: Final = _request_trace_id(request_kwargs)
-                tool_results: Final = await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
-                    tool_server_map=tool_server_map,
-                    served_tools=original_mcp_tools,
-                    tool_calls=tool_calls,
-                    user_api_key_auth=user_api_key_auth,
-                    mcp_auth_header=mcp_auth_header,
-                    mcp_server_auth_headers=mcp_server_auth_headers,
-                    oauth2_headers=oauth2_headers,
-                    raw_headers=raw_headers_from_request,
-                    litellm_call_id=_request_call_id(request_kwargs),
-                    litellm_trace_id=tool_trace_id,
-                    request_tags=LiteLLM_Proxy_MCP_Handler.get_parent_request_tags(kwargs),
-                    guardrail_context=MCPRequestContext.resolve_guardrail_context(
-                        MappingProxyType({**kwargs, "metadata": metadata, "model": model})
-                    ),
-                    request_trace_id=_langfuse_request_trace_id(request_kwargs, tool_trace_id),
-                    request_logging_obj=logging_obj,
-                )
+        from litellm.responses.mcp.mcp_streaming_iterator import MAX_MCP_TOOL_CALL_ROUNDS
 
-                if tool_results:
-                    chains_on_first_round: Final = not LiteLLM_Proxy_MCP_Handler.is_persistence_disabled(
-                        call_params
-                    ) and provider_stores_the_conversation(
-                        model, custom_llm_provider, {**kwargs, "previous_response_id": previous_response_id}
-                    )
-
-                    follow_up_input: Final = LiteLLM_Proxy_MCP_Handler.create_follow_up_input(
-                        response=response,
-                        tool_results=tool_results,
-                        original_input=input,
-                        preserve_reasoning=not chains_on_first_round,
-                    )
-
-                    # Prepare parameters for follow-up call (restores original stream setting)
-                    follow_up_call_params: Final = LiteLLM_Proxy_MCP_Handler.prepare_follow_up_call_params(
-                        call_params=call_params, original_stream_setting=stream or False
-                    )
-
-                    # Create tool execution events for streaming if needed
-                    tool_execution_events = []
-                    if stream:
-                        tool_execution_events = LiteLLM_Proxy_MCP_Handler.create_tool_execution_events(
-                            tool_calls=tool_calls, tool_results=tool_results
-                        )
-
-                    with internal_sub_call(
-                        logging_obj.litellm_call_id if isinstance(logging_obj, LiteLLMLoggingObj) else None
-                    ):
-                        final_response = await LiteLLM_Proxy_MCP_Handler.make_follow_up_call(
-                            follow_up_input=follow_up_input,
-                            model=model,
-                            all_tools=all_tools,
-                            response_id=response.id if chains_on_first_round else previous_response_id,
-                            **follow_up_call_params,
-                        )
-
-                    # If streaming and we have tool execution events, wrap the response
-                    if (
-                        stream
-                        and tool_execution_events
-                        and (hasattr(final_response, "__aiter__") or hasattr(final_response, "__iter__"))
-                    ):
-                        from litellm.responses.mcp.mcp_streaming_iterator import (
-                            MCPEnhancedStreamingIterator,
-                        )
-
-                        final_response = MCPEnhancedStreamingIterator(
-                            tool_server_map=tool_server_map,
-                            served_tools=original_mcp_tools,
-                            base_iterator=final_response,
-                            mcp_events=tool_execution_events,
-                            user_api_key_auth=user_api_key_auth,
-                        )
-
-                    # Add custom output elements to the final response (for non-streaming)
-                    elif isinstance(final_response, ResponsesAPIResponse):
-                        final_round_breakdown: Final = (
-                            logging_obj.cost_breakdown if isinstance(logging_obj, LiteLLMLoggingObj) else None
-                        )
-                        if isinstance(logging_obj, LiteLLMLoggingObj):
-                            logging_obj.cost_breakdown = summed_cost_breakdown(
-                                first=response,
-                                first_breakdown=first_round_breakdown,
-                                final=final_response,
-                                final_breakdown=final_round_breakdown,
-                            )
-                        return billed_for_every_round(
-                            first=response,
-                            first_breakdown=first_round_breakdown,
-                            final=LiteLLM_Proxy_MCP_Handler.add_mcp_output_elements_to_response(
-                                response=final_response,
-                                mcp_tools_fetched=original_mcp_tools,
-                                tool_results=tool_results,
-                            ),
-                            final_breakdown=final_round_breakdown,
-                        )
-                    return final_response
-
+        configured_rounds: Final = validated_max_agentic_loops(
+            call_params.get("max_agentic_loops"), field="litellm_params.max_agentic_loops"
+        )
+        rounds: Final = await run_tool_rounds(
+            first=response,
+            first_breakdown=first_round_breakdown,
+            tool_calls=tool_calls,
+            original_input=input,
+            steps=RoundSteps(
+                execute_tools=execute_tools,
+                follow_up=follow_up,
+                tool_calls_of=lambda round_response: LiteLLM_Proxy_MCP_Handler.tool_calls_to_run(
+                    LiteLLM_Proxy_MCP_Handler.extract_tool_calls_from_response(response=round_response),
+                    tool_choice_in_effect,
+                    gateway,
+                ),
+                max_rounds=MAX_MCP_TOOL_CALL_ROUNDS if configured_rounds is None else configured_rounds,
+                preserve_reasoning=True,
+                logging_obj=logging_obj,
+            ),
+        )
+        if rounds is None:
+            return response
+        if not isinstance(rounds, ToolRounds):
+            return rounds
+        if isinstance(logging_obj, LiteLLMLoggingObj):
+            logging_obj.cost_breakdown = rounds.breakdown
+        return LiteLLM_Proxy_MCP_Handler.add_mcp_output_elements_to_response(
+            response=rounds.billed,
+            mcp_tools_fetched=original_mcp_tools,
+            tool_results=rounds.tool_results,
+        )
     return response
 
 

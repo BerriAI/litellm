@@ -3712,3 +3712,91 @@ async def test_bridged_stream_auto_execute_bills_nothing_for_a_round_served_from
     assert [(row["response_cost"], row["cache_hit"]) for row in both_cached.logged] == [(0.0, True)]
     assert client.usage is not None
     assert client.usage.cost == pytest.approx(_bridged_round_cost(470, 4))
+
+
+def _tool_round_body(response_id: str, call_id: str) -> Mapping[str, object]:
+    return MappingProxyType(
+        {
+            **_ROUND_ONE_BODY,
+            "id": response_id,
+            "output": (
+                MappingProxyType(
+                    {
+                        "type": "function_call",
+                        "id": f"fc_{call_id}",
+                        "call_id": call_id,
+                        "name": "echo",
+                        "arguments": '{"value": "PING"}',
+                        "status": "completed",
+                    }
+                ),
+            ),
+        }
+    )
+
+
+async def _echo_results(**kwargs: object) -> list[dict[str, object]]:
+    tool_calls: Final = kwargs["tool_calls"]
+    assert isinstance(tool_calls, Sequence)
+    return [
+        {"tool_call_id": LiteLLM_Proxy_MCP_Handler.extract_tool_call_details(call)[2], "result": "PING", "name": "echo"}
+        for call in tool_calls
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("max_agentic_loops", "provider_calls", "tool_rounds"), ((None, 3, 2), (1, 2, 1)))
+async def test_non_streamed_auto_execute_runs_every_tool_round_and_sends_the_capped_round_without_tools(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    max_agentic_loops: int | None,
+    provider_calls: int,
+    tool_rounds: int,
+):
+    """A non-streamed turn used to stop after one follow-up and hand back the model's next call unexecuted."""
+    route: Final = _serve_rounds(
+        respx_mock,
+        monkeypatch,
+        (_ROUND_ONE_BODY, _ROUND_TWO_BODY)
+        if max_agentic_loops == 1
+        else (_ROUND_ONE_BODY, _tool_round_body("resp_round_two_tools", "call_echo_two"), _ROUND_TWO_BODY),
+    )
+    echo_tool: Final = MCPTool.model_validate(
+        {"name": "echo", "inputSchema": {"type": "object", "properties": {"value": {"type": "string"}}}},
+        by_name=False,
+    )
+    execute: Final = AsyncMock(side_effect=_echo_results)
+
+    with (
+        patch.object(
+            LiteLLM_Proxy_MCP_Handler,
+            "process_mcp_tools_without_openai_transform",
+            AsyncMock(return_value=([echo_tool], {"echo": "demo"})),
+        ),
+        patch.object(LiteLLM_Proxy_MCP_Handler, "execute_tool_calls", execute),
+    ):
+        response: Final = await litellm.aresponses(
+            model="openai/gpt-5.6",
+            input="Call echo with PING",
+            tools=[dict(_ECHO_MCP_TOOL)],
+            tool_choice="auto",
+            api_key="sk-mcp-rounds",
+            api_base="https://mcp-rounds.example.com/v1",
+            **({} if max_agentic_loops is None else {"max_agentic_loops": max_agentic_loops}),
+        )
+
+    assert isinstance(response, ResponsesAPIResponse)
+    assert route.call_count == provider_calls
+    assert execute.await_count == tool_rounds
+    sent: Final = [json.loads(call.request.content) for call in route.calls]
+    expected_tools_on_follow_ups: Final = [True, True] if max_agentic_loops is None else [False]
+    assert ["tools" in body for body in sent[1:]] == expected_tools_on_follow_ups, "only a capped follow-up drops tools"
+    assert "tool_choice" not in sent[-1]
+    output_types: Final = [getattr(item, "type", None) or item.get("type") for item in response.output]
+    assert "function_call" not in output_types, output_types
+    executed: Final = json.loads(
+        next(item for item in response.output if (getattr(item, "type", None) or item.get("type")) == "tool_execution_results")[
+            "content"
+        ][0]["text"]
+    )
+    assert [result["tool_call_id"] for result in executed] == ["call_echo", "call_echo_two"][:tool_rounds]

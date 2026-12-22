@@ -2241,8 +2241,8 @@ def test_is_persistence_disabled(call_params: dict[str, Any], expected: bool):
     [
         (False, None, None),
         (False, "resp_caller", "resp_caller"),
-        (True, None, "resp_first"),
-        (True, "resp_caller", "resp_first"),
+        (True, None, None),
+        (True, "resp_caller", "resp_caller"),
     ],
 )
 @pytest.mark.asyncio
@@ -2311,7 +2311,7 @@ async def test_mcp_follow_up_call_is_stateless_when_store_is_false(
     reasoning_items = [
         item for item in follow_up_call["input"] if isinstance(item, dict) and item.get("type") == "reasoning"
     ]
-    assert bool(reasoning_items) is (store is False)
+    assert reasoning_items, "every follow-up resends the round's reasoning, since it no longer chains on the round's id"
 
 
 @pytest.mark.asyncio

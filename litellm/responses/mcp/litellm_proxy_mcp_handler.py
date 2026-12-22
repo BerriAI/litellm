@@ -1431,7 +1431,7 @@ class LiteLLM_Proxy_MCP_Handler:
     def create_follow_up_input(
         response: ResponsesAPIResponse,
         tool_results: Sequence[Mapping[str, object]],
-        original_input: str | ResponseInputParam | None = None,
+        original_input: str | Sequence[object] | None = None,
         preserve_reasoning: bool = False,
     ) -> list[object]:
         """Create follow-up input with tool results in proper format."""
@@ -1441,7 +1441,7 @@ class LiteLLM_Proxy_MCP_Handler:
         if original_input:
             if isinstance(original_input, str):
                 follow_up_input.append({"type": "message", "role": "user", "content": original_input})
-            elif isinstance(original_input, list):
+            elif isinstance(original_input, (list, tuple)):
                 follow_up_input.extend(original_input)
             else:
                 follow_up_input.append(original_input)
