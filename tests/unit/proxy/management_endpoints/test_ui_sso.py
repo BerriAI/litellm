@@ -5,6 +5,7 @@ import os
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import ExitStack, asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Final, Literal
 from urllib.parse import parse_qs, urlparse
@@ -16,6 +17,7 @@ import jwt
 import pytest
 import respx
 from fastapi import HTTPException, Request, Response
+from fastapi_sso.sso.base import SSOLoginError
 from pydantic import SecretStr, ValidationError
 
 import litellm
@@ -7284,6 +7286,27 @@ class TestSSOReadinessEndpoint:
                 [],
             ),
             (
+                {
+                    "MICROSOFT_CLIENT_ID": "sso-app",
+                    "MICROSOFT_TENANT": "tenant",
+                    "MICROSOFT_CLIENT_AUTH_METHOD": "managed_identity",
+                    "MICROSOFT_MANAGED_IDENTITY_CLIENT_ID": "worker",
+                },
+                200,
+                "microsoft",
+                [],
+            ),
+            (
+                {
+                    "MICROSOFT_CLIENT_ID": "sso-app",
+                    "MICROSOFT_TENANT": "tenant",
+                    "MICROSOFT_CLIENT_AUTH_METHOD": "projected_token",
+                },
+                503,
+                "microsoft",
+                ["AZURE_FEDERATED_TOKEN_FILE"],
+            ),
+            (
                 {"MICROSOFT_CLIENT_ID": "test-microsoft-client-id"},
                 503,
                 "microsoft",
@@ -9659,6 +9682,94 @@ async def test_non_pkce_generic_login_exchanges_tokens_on_litellm_sso_client():
     assert "authorization" not in handler.client.headers
 
 
+@pytest.mark.parametrize(
+    ("entra_reply", "logged_codes"),
+    [
+        (
+            httpx.Response(
+                400,
+                json={
+                    "error": "invalid_client",
+                    "error_description": "AADSTS700212: no federated identity record matches workload.jwt",
+                    "error_codes": [700212, "workload.jwt"],
+                },
+            ),
+            "(700212,)",
+        ),
+        (httpx.Response(200, json={"error": "invalid_client", "error_description": "workload.jwt"}), "()"),
+        (httpx.Response(502, text="workload.jwt"), "()"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_rejected_microsoft_client_assertion_logs_entra_error_codes_without_the_assertion(
+    entra_reply: httpx.Response,
+    logged_codes: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    token_file: Final = tmp_path / "projected"
+    token_file.write_text("workload.jwt")
+    monkeypatch.delenv("MICROSOFT_TOKEN_ENDPOINT", raising=False)
+    monkeypatch.setenv("MICROSOFT_CLIENT_AUTH_METHOD", "projected_token")
+    monkeypatch.setenv("AZURE_FEDERATED_TOKEN_FILE", str(token_file))
+    monkeypatch.setenv("MICROSOFT_TENANT", "tenant")
+    monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
+    caplog.set_level(logging.DEBUG)
+
+    with (
+        patch(_SSO_HTTP_CLIENT_FACTORY, return_value=_sso_http_handler(lambda _request: entra_reply)),
+        pytest.raises(SSOLoginError) as rejected,
+    ):
+        await MicrosoftSSOHandler.get_microsoft_callback_response(
+            _generic_sso_callback_request(), "sso-app", "https://proxy.example.com/sso/callback"
+        )
+
+    assert rejected.value.status_code == 401
+    assert rejected.value.detail == "Microsoft SSO token exchange failed"
+    assert f"HTTP {entra_reply.status_code}, AADSTS error codes {logged_codes}" in caplog.text
+    assert "workload.jwt" not in caplog.text
+
+
+def _assertion_provider_that_leaks_a_secret() -> str:
+    raise PermissionError("IMDS answered with fake-secret-workload.jwt")
+
+
+@pytest.mark.parametrize(
+    ("assertion_provider", "logged_reason"),
+    [
+        (_assertion_provider_that_leaks_a_secret, "raised PermissionError"),
+        (lambda: " \n", "returned an empty assertion"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_unavailable_microsoft_client_assertion_logs_why_without_the_provider_error(
+    assertion_provider: Callable[[], str],
+    logged_reason: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from litellm.proxy.auth.microsoft_sso_credentials import MicrosoftSSOCredential
+
+    monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
+    caplog.set_level(logging.DEBUG)
+    provider: Final = CustomMicrosoftSSO.with_credential(
+        client_id="sso-app",
+        tenant="tenant",
+        redirect_uri="https://proxy.example.com/sso/callback",
+        credential=MicrosoftSSOCredential(assertion_provider=assertion_provider),
+    )
+
+    with pytest.raises(SSOLoginError) as unavailable:
+        await provider.process_login("abc", _generic_sso_callback_request())
+
+    assert unavailable.value.status_code == 401
+    assert unavailable.value.detail == "Could not obtain the Microsoft SSO client assertion"
+    errors: Final = [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
+    assert errors == [f"Microsoft SSO client assertion provider failed: {logged_reason}"]
+    assert "fake-secret" not in caplog.text
+
+
 @pytest.mark.asyncio
 async def test_non_json_userinfo_falls_back_to_id_token_claims():
     """A userinfo endpoint answering with a non-JSON body (ADFS 401, Content-Length 0)
@@ -10063,6 +10174,102 @@ async def test_microsoft_login_asks_for_offline_access_only_while_an_id_jag_serv
     assert response is not None
     assert all(default in seen["scope"] for default in MicrosoftSSO.scope), seen["scope"]
     assert ("offline_access" in seen["scope"]) is asks_offline_access, seen["scope"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("environment", "asks_offline_access"),
+    [
+        ({"MICROSOFT_CLIENT_SECRET": "ms-secret"}, True),
+        ({"MICROSOFT_CLIENT_AUTH_METHOD": "managed_identity", "MICROSOFT_MANAGED_IDENTITY_CLIENT_ID": "worker"}, False),
+        (
+            {
+                "MICROSOFT_CLIENT_SECRET": "left-over-secret",
+                "MICROSOFT_CLIENT_AUTH_METHOD": "managed_identity",
+                "MICROSOFT_MANAGED_IDENTITY_CLIENT_ID": "worker",
+            },
+            False,
+        ),
+    ],
+)
+async def test_microsoft_login_asks_for_offline_access_only_when_the_refresher_can_use_it(
+    environment: Mapping[str, str], asks_offline_access: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The delegated MCP refresher renews with the client secret only, so a federated sign-in must not
+    cost the employee an offline-access consent for a refresh token the proxy cannot redeem."""
+    from litellm.proxy.management_endpoints.ui_sso import SSOAuthenticationHandler
+
+    for name in ("MICROSOFT_CLIENT_SECRET", "MICROSOFT_CLIENT_AUTH_METHOD", "MICROSOFT_AUTHORIZATION_ENDPOINT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("MICROSOFT_TENANT", "tenant")
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+
+    response: Final = await SSOAuthenticationHandler.get_sso_login_redirect(
+        redirect_url="http://localhost:4000/sso/callback",
+        microsoft_client_id="ms-cid",
+        retention_enabled=AsyncMock(return_value=True),
+    )
+
+    assert response is not None
+    scope: Final = parse_qs(urlparse(response.headers["location"]).query)["scope"][0].split()
+    assert "openid" in scope
+    assert ("offline_access" in scope) is asks_offline_access
+
+
+@pytest.mark.asyncio
+async def test_empty_microsoft_auth_method_keeps_secret_based_sign_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Deployment templates render an unset value as an empty string, and an empty method means the default one."""
+    from litellm.proxy.management_endpoints.ui_sso import SSOAuthenticationHandler, sso_readiness
+
+    for name in ("GOOGLE_CLIENT_ID", "GENERIC_CLIENT_ID", "MICROSOFT_AUTHORIZATION_ENDPOINT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("MICROSOFT_CLIENT_ID", "ms-cid")
+    monkeypatch.setenv("MICROSOFT_TENANT", "tenant")
+    monkeypatch.setenv("MICROSOFT_CLIENT_AUTH_METHOD", "")
+    monkeypatch.setenv("MICROSOFT_CLIENT_SECRET", "ms-secret")
+
+    assert (await sso_readiness())["status"] == "healthy"
+    response: Final = await SSOAuthenticationHandler.get_sso_login_redirect(
+        redirect_url="http://localhost:4000/sso/callback",
+        microsoft_client_id="ms-cid",
+        retention_enabled=AsyncMock(return_value=False),
+    )
+    assert response is not None
+    assert response.headers["location"].startswith("https://login.microsoftonline.com/tenant/oauth2/v2.0/authorize")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("token", "usable"), [("", False), (" \n\t", False), ("workload.jwt", True)])
+async def test_sso_readiness_agrees_with_sign_in_gate_on_projected_token_content(
+    token: str, usable: bool, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from litellm.proxy.auth.auth_utils import is_sso_provider_fully_configured
+    from litellm.proxy.management_endpoints.ui_sso import sso_readiness
+
+    token_file: Final = tmp_path / "projected"
+    token_file.write_text(token)
+    for name in ("GOOGLE_CLIENT_ID", "GENERIC_CLIENT_ID", "MICROSOFT_CLIENT_SECRET"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("MICROSOFT_CLIENT_ID", "ms-cid")
+    monkeypatch.setenv("MICROSOFT_TENANT", "tenant")
+    monkeypatch.setenv("MICROSOFT_CLIENT_AUTH_METHOD", "projected_token")
+    monkeypatch.setenv("AZURE_FEDERATED_TOKEN_FILE", str(token_file))
+
+    assert is_sso_provider_fully_configured() is usable
+    if usable:
+        assert (await sso_readiness())["status"] == "healthy"
+        return
+    with pytest.raises(HTTPException) as unhealthy:
+        await sso_readiness()
+    assert unhealthy.value.status_code == 503
+    assert unhealthy.value.detail == {
+        "status": "unhealthy",
+        "sso_configured": True,
+        "provider": "microsoft",
+        "missing_environment_variables": ["AZURE_FEDERATED_TOKEN_FILE"],
+        "message": "Microsoft SSO is configured but missing required environment variables: AZURE_FEDERATED_TOKEN_FILE",
+    }
 
 
 @pytest.mark.asyncio
@@ -12067,7 +12274,9 @@ async def test_microsoft_sso_rejects_an_empty_environment_secret(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("auth_method_env", [{}, {"MICROSOFT_CLIENT_AUTH_METHOD": "client_secret"}])
 async def test_microsoft_sso_readiness_login_and_callback_read_secret_from_secret_manager_without_env(
+    auth_method_env: Mapping[str, str],
     monkeypatch: pytest.MonkeyPatch,
     httpx_transport: object,
 ) -> None:
@@ -12114,7 +12323,7 @@ async def test_microsoft_sso_readiness_login_and_callback_read_secret_from_secre
         KeyManagementSettings(access_mode="read_only", hosted_keys=["MICROSOFT_CLIENT_SECRET"]),
     )
 
-    base_env: Final = {"MICROSOFT_CLIENT_ID": "ms-cid", "MICROSOFT_TENANT": "ms-tenant"}
+    base_env: Final = {"MICROSOFT_CLIENT_ID": "ms-cid", "MICROSOFT_TENANT": "ms-tenant", **auth_method_env}
     admin_auth: Final = UserAPIKeyAuth(user_id="admin-1", user_role=LitellmUserRoles.PROXY_ADMIN)
     app.dependency_overrides[user_api_key_auth] = lambda: admin_auth
     try:
