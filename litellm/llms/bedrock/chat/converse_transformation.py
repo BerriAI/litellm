@@ -175,6 +175,7 @@ from ..common_utils import (
     bedrock_cache_point_ttl_supported,
     bedrock_capability_model,
     bedrock_converse_rejects_streamed_tools,
+    bedrock_converse_replays_empty_tool_list,
     bedrock_converse_supports_parallel_tool_use_config,
     bedrock_converse_takes_reasoning_effort_block,
     bedrock_model_accepts_cache_points,
@@ -1858,8 +1859,10 @@ class AmazonConverseConfig(BaseConfig):
     ):
         optional_params = self._add_tools_to_optional_params(optional_params=optional_params, tools=tools)
 
-        streams_tools: Final = non_default_params.get("stream", False) is True and len(tools) > 0
-        if streams_tools and bedrock_converse_rejects_streamed_tools(model):
+        replays: Final = (
+            bedrock_converse_rejects_streamed_tools if len(tools) > 0 else bedrock_converse_replays_empty_tool_list
+        )
+        if non_default_params.get("stream", False) is True and replays(model):
             optional_params["fake_stream"] = True
 
     def hosted_mcp_tool_handling(self, model: str) -> HostedMcpToolHandling:

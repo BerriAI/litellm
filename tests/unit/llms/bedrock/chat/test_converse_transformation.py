@@ -623,6 +623,39 @@ def test_bedrock_converse_extra_body_field_wins_over_the_same_top_level_field() 
     assert body["additionalModelRequestFields"]["instructions"] == "from extra_body"
 
 
+@pytest.mark.usefixtures("fake_provider_credentials", "local_model_cost_map")
+@pytest.mark.respx(assert_all_called=True)
+def test_streamed_llama_3_3_request_with_empty_tool_list_is_still_replayed_from_converse(
+    respx_mock: respx.Router,
+) -> None:
+    route: Final = respx_mock.post(
+        "https://bedrock-runtime.us-west-2.amazonaws.com/model/us.meta.llama3-3-70b-instruct-v1%3A0/converse"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "output": {"message": {"role": "assistant", "content": [{"text": "Hello there"}]}},
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+            },
+        )
+    )
+
+    chunks: Final = list(
+        litellm.completion(
+            model="bedrock/us.meta.llama3-3-70b-instruct-v1:0",
+            messages=[{"role": "user", "content": "Say hi"}],
+            tools=[],
+            stream=True,
+            aws_region_name="us-west-2",
+            client=HTTPHandler(),
+        )
+    )
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks if chunk.choices) == "Hello there"
+    assert route.call_count == 1
+
+
 _WEATHER_TOOL: Final = {
     "type": "function",
     "function": {
@@ -1823,7 +1856,6 @@ _WEATHER_TOOL: Final = {
     [
         pytest.param("us.meta.llama4-maverick-17b-instruct-v1:0", None, id="no_tools_on_model_without_tool_streaming"),
         pytest.param("us.meta.llama4-maverick-17b-instruct-v1:0", [], id="empty_tools_on_model_without_tool_streaming"),
-        pytest.param("us.meta.llama3-3-70b-instruct-v1:0", [], id="empty_tools_on_llama_3_3"),
         pytest.param("us.amazon.nova-pro-v1:0", [_WEATHER_TOOL], id="tools_on_model_with_tool_streaming"),
     ],
 )

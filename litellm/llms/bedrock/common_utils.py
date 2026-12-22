@@ -2741,6 +2741,9 @@ def _model_cost_row_with_configs(key: str) -> Mapping[str, object] | None:
     return with_row_configs(row, registered=registered)
 
 
+_REPLAYED_BY_NAME_BEFORE_THE_FLAG: Final = "meta.llama3-3-70b-instruct-v1:0"
+
+
 def bedrock_converse_rejects_streamed_tools(
     model: str, model_cost_entry: Callable[[str], Mapping[str, object] | None] = _model_cost_row_with_configs
 ) -> bool:
@@ -2751,7 +2754,20 @@ def bedrock_converse_rejects_streamed_tools(
     still gets the replay for Llama 3.3 70B, the one model that had it by name.
     """
     flag: Final = _bedrock_cost_map_flag(model, "bedrock_supports_tool_call_streaming", model_cost_entry)
-    return "meta.llama3-3-70b-instruct-v1:0" in model if flag is None else flag is False
+    return _REPLAYED_BY_NAME_BEFORE_THE_FLAG in model if flag is None else flag is False
+
+
+def bedrock_converse_replays_empty_tool_list(
+    model: str, model_cost_entry: Callable[[str], Mapping[str, object] | None] = _model_cost_row_with_configs
+) -> bool:
+    """Whether a streamed request with ``tools: []`` is replayed from Converse.
+
+    Llama 3.3 70B was replayed whenever the request had a ``tools`` key, even an empty one, and keeps that.
+    Every other model streams an empty list from ConverseStream, which accepts it.
+    """
+    return _REPLAYED_BY_NAME_BEFORE_THE_FLAG in model and bedrock_converse_rejects_streamed_tools(
+        model, model_cost_entry
+    )
 
 
 def bedrock_refuses_logit_bias(
