@@ -23,6 +23,7 @@ from litellm.proxy.agent_endpoints.managed_identity import (
     raise_identity_failure,
 )
 from litellm.proxy.agent_endpoints.okta_identity import okta_issuers
+from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
 from litellm.proxy.management_helpers.access_group_member_sync import drop_agent_from_access_groups
 from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
 from litellm.proxy.management_helpers.object_permission_utils import (
@@ -260,6 +261,12 @@ async def _evict_cached_bindings(*identities: _BoundIdentity | None) -> None:
         chain.from_iterable(_binding_cache_keys(identity) for identity in identities if identity is not None)
     )
     await evict_cached_bindings(user_api_key_cache, keys)
+
+
+async def announce_committed_save(*identities: _BoundIdentity | None) -> None:
+    """Repeats what a save tells the other servers, for one whose transaction has only now committed."""
+    await publish_config_change_for_object_type(AgentsRepository.table_name)
+    await _evict_cached_bindings(*identities)
 
 
 def _registration_conflict(agent: Mapping[str, object], existing_identity: object = None) -> HTTPException:

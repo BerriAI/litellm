@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
+from collections.abc import AsyncGenerator
 from datetime import timedelta
-from types import TracebackType
+from types import SimpleNamespace, TracebackType
 from typing import TYPE_CHECKING, Final, cast
 
 import pytest
 from prisma.errors import TransactionError
 
+from litellm.proxy.agent_endpoints import agent_transaction
 from litellm.proxy.agent_endpoints.agent_transaction import transaction
 from litellm.proxy.agent_endpoints.change_refusal import Refused
 
@@ -49,3 +53,34 @@ async def test_a_transaction_that_cannot_start_is_refused_after_waiting_ten_seco
 
     assert answer == Refused("store_unavailable", "The database is unavailable. Try again.")
     assert client.max_waits == [timedelta(seconds=10)]
+
+
+@pytest.mark.asyncio
+async def test_a_fifth_save_waits_for_one_of_four_to_finish(monkeypatch: pytest.MonkeyPatch) -> None:
+    fresh: Final = asyncio.Semaphore(
+        agent_transaction._SLOTS._value
+    )  # a semaphore binds to the loop it first blocks on
+    monkeypatch.setattr(agent_transaction, "_SLOTS", fresh)
+    opened: Final[list[int]] = []
+    release: Final = asyncio.Event()
+
+    async def execute_raw(query: str) -> int:
+        return 0
+
+    @contextlib.asynccontextmanager
+    async def tx(*, max_wait: timedelta, timeout: timedelta) -> AsyncGenerator[PrismaTransaction]:
+        yield cast("PrismaTransaction", SimpleNamespace(execute_raw=execute_raw))
+
+    client: Final = cast("PrismaClient", SimpleNamespace(writer_db=SimpleNamespace(tx=tx)))
+
+    async def work(_: PrismaTransaction) -> int:
+        opened.append(len(opened))
+        await release.wait()
+        return 1
+
+    saves: Final = [asyncio.create_task(transaction(client, work)) for _ in range(6)]
+    for _ in range(50):
+        await asyncio.sleep(0)
+    assert len(opened) == 4
+    release.set()
+    assert await asyncio.gather(*saves) == [1] * 6
