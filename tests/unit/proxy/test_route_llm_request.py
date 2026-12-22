@@ -1706,6 +1706,25 @@ def test_wrong_typed_conversation_field_is_a_400_naming_it(
         ),
         (
             "acompletion",
+            {"messages": [{"role": "user", "content": "Hello"}], "user_config": {"model_list": ["gpt-4o"]}},
+            "user_config.model_list[0]",
+            "/chat/completions: Invalid type for 'user_config.model_list[0]': expected an object, but got a string "
+            "instead.",
+        ),
+        (
+            "aembedding",
+            {"input": "Hello", "user_config": {"model_list": [{"model_name": "gpt-4o"}, None]}},
+            "user_config.model_list[1]",
+            "/embeddings: Invalid type for 'user_config.model_list[1]': expected an object, but got null instead.",
+        ),
+        (
+            "anthropic_messages",
+            {"messages": [], "max_tokens": 16, "user_config": {"model_list": {"model_name": "gpt-4o"}}},
+            "user_config.model_list",
+            "/v1/messages: Invalid type for 'user_config.model_list': expected an array, but got an object instead.",
+        ),
+        (
+            "acompletion",
             {"messages": [{"role": "user", "content": "Hello"}], "extra_body": ["x"]},
             "extra_body",
             "/chat/completions: Invalid type for 'extra_body': expected an object, but got an array instead.",
@@ -1803,6 +1822,8 @@ def test_mistyped_item_or_object_param_is_a_400_naming_where_it_is(
         ("atext_completion", {"messages": 123}),
         ("acompletion", {"user_config": None}),
         ("acompletion", {"user_config": {"model_list": []}}),
+        ("acompletion", {"user_config": {"model_list": None}}),
+        ("aembedding", {"user_config": {"model_list": [{"model_name": "gpt-4o", "litellm_params": {}}]}}),
         ("aembedding", {"extra_body": {"input_type": "query"}}),
         ("acompletion", {"extra_body": None}),
         ("acompletion", {"cache": None}),

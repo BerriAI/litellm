@@ -761,6 +761,10 @@ def test_chat_completion_malformed_messages_returns_400(client_no_auth):
 
 _LEAKED_INTERNALS: Final = ("Traceback", 'File "', "/litellm/")
 _USER_HI: Final = ({"role": "user", "content": "hi"},)
+_USER_CONFIG_DEPLOYMENT: Final = {
+    "model_name": "test_openai_models",
+    "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-test"},
+}
 
 
 @pytest.fixture
@@ -1029,6 +1033,24 @@ def client_side_credentials_client(
         ),
         pytest.param(
             "/v1/chat/completions",
+            {"messages": list(_USER_HI), "user_config": {"model_list": ["test_openai_models"]}},
+            "Invalid type for 'user_config.model_list[0]'",
+            id="chat-user-config-string-deployment",
+        ),
+        pytest.param(
+            "/v1/embeddings",
+            {"input": "hi", "user_config": {"model_list": [_USER_CONFIG_DEPLOYMENT, None]}},
+            "Invalid type for 'user_config.model_list[1]'",
+            id="embeddings-user-config-null-deployment",
+        ),
+        pytest.param(
+            "/v1/responses",
+            {"input": "hi", "user_config": {"model_list": "test_openai_models"}},
+            "Invalid type for 'user_config.model_list'",
+            id="responses-user-config-string-model-list",
+        ),
+        pytest.param(
+            "/v1/chat/completions",
             {"messages": list(_USER_HI), "extra_body": ["x"]},
             "Invalid type for 'extra_body'",
             id="extra-body",
@@ -1060,6 +1082,12 @@ def test_mistyped_caller_input_is_a_400_naming_the_field_before_any_provider_cal
             {"messages": list(_USER_HI), "user_config": None, "extra_body": {}},
             _OPENAI_CHAT_COMPLETION,
             id="chat-object-messages-null-user-config",
+        ),
+        pytest.param(
+            "/v1/chat/completions",
+            {"messages": list(_USER_HI), "user_config": {"model_list": [_USER_CONFIG_DEPLOYMENT]}},
+            _OPENAI_CHAT_COMPLETION,
+            id="chat-user-config-object-deployment",
         ),
         pytest.param("/v1/responses", {"input": "hi"}, _OPENAI_RESPONSE, id="responses-string-input"),
         pytest.param("/v1/responses", {"input": _USER_HI[0]}, _OPENAI_RESPONSE, id="responses-single-input-object"),

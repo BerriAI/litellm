@@ -475,8 +475,21 @@ _ANTHROPIC_MESSAGES: Final = BodyParamShape(
 _RESPONSES_INPUT: Final = BodyParamShape(
     accepted=(str, list, Mapping), description="a string or an array", items=_MESSAGE, fields=_CONTENT_ITEMS
 )
+_USER_CONFIG: Final = BodyParamShape(
+    accepted=(Mapping,),
+    description="an object",
+    fields=MappingProxyType(
+        {
+            "model_list": BodyParamShape(
+                accepted=(list,),
+                description="an array",
+                items=BodyParamShape(accepted=(Mapping,), description="an object", null_allowed=False),
+            )
+        }
+    ),
+)
 _LLM_CALL_BODY_PARAM_SHAPES: Final[Mapping[str, BodyParamShape]] = MappingProxyType(
-    {"user_config": _OBJECT, "extra_body": _OBJECT, "cache": _OBJECT}
+    {"user_config": _USER_CONFIG, "extra_body": _OBJECT, "cache": _OBJECT}
 )
 _ROUTES_WITHOUT_LLM_CALL_PARAMS: Final = frozenset({"call_mcp_tool", "asend_message", "apply_guardrail"})
 _FORM_BODY_PARAM_SHAPES: Final[Mapping[str, BodyParamShape]] = MappingProxyType(
