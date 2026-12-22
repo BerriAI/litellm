@@ -579,6 +579,26 @@ def _run_named_request(
     return _root_attrs(exporter), dict(generation.attributes or {})
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_reply_restored_from_a_token_map_keeps_the_real_value_off_the_root_observation(stream: bool) -> None:
+    logger, exporter = _logger()
+    data: Final = _chat_data({})
+    token_maps: Final = data["litellm_logging_obj"].guardrail_token_maps
+    token_maps.open_slot("pii")
+    assert token_maps.park("pii", {"<EMAIL_1>": "jane.doe@example.com"}) is None
+    token_maps.drop("pii")
+
+    if stream:
+        _run_stream(logger, data, (_chat_chunk("jane.doe@"), _chat_chunk("example.com"), _chat_chunk(None, "stop")))
+    else:
+        restored: Final = Message(role="assistant", content="jane.doe@example.com")
+        _run_request(logger, data, "acompletion", ModelResponse(choices=[Choices(message=restored)]))
+
+    attrs: Final = _root_attrs(exporter)
+    assert attrs[OUTPUT_ATTR] == REDACTED_BY_LITELLM
+    assert "ping" in attrs[INPUT_ATTR]
+
+
 def _langfuse_and_collector_logger() -> tuple[OpenTelemetryV2, InMemorySpanExporter, InMemorySpanExporter]:
     exporters: Final = {}
     providers.register_exporter_factory(

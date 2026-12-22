@@ -24,14 +24,7 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
-from litellm.litellm_core_utils.guardrail_token_map import (
-    TokenMap,
-    drop_token_maps,
-    park_token_map,
-    parked_token_map,
-    restored_text,
-    token_map_values,
-)
+from litellm.litellm_core_utils.guardrail_token_map import TokenMap, restored_text, token_maps_of
 from litellm.litellm_core_utils.url_utils import (
     BlockedAddressError,
     SSRFError,
@@ -55,7 +48,7 @@ from litellm.types.proxy.guardrails.guardrail_hooks.generic_guardrail_api import
     structured_messages_from_response,
     tool_calls_to_write_back,
 )
-from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs
+from litellm.types.utils import GenericGuardrailAPIInputs
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -321,12 +314,6 @@ def _structured_rows_to_write_back(
 
 
 _JSON_REPLY_FORMATS: Final = frozenset({"json_object", "json_schema"})
-UNRESTORABLE_TOKEN_MAP: Final = (
-    "the guardrail returned a token_map, which is only restored on proxy /chat/completions requests that run the "
-    "guardrail in pre_call and post_call mode (not in a policy pipeline, with run_in_parallel or with "
-    "scan_raw_request), do not use the legacy functions parameter, and set streaming_transform_mode: "
-    "incremental_diff when they stream. The request was refused so that no placeholder reaches the caller unrestored"
-)
 
 
 def _asks_for_a_json_reply(request_data: Mapping[str, object]) -> bool:
@@ -723,7 +710,7 @@ class GenericGuardrailAPI(CustomGuardrail):
         """
         verbose_proxy_logger.debug("Generic Guardrail API: Applying guardrail to text")
 
-        parked: Final = parked_token_map(logging_obj, self.guardrail_name) if input_type == "response" else None
+        parked: Final = token_maps_of(logging_obj).parked(self.guardrail_name) if input_type == "response" else None
         if parked is not None:
             return _restored_reply(inputs, parked, as_json=_asks_for_a_json_reply(request_data or {}))
 
@@ -796,7 +783,12 @@ class GenericGuardrailAPI(CustomGuardrail):
                     blocked_content=True,
                 )
 
-            return_inputs: Final = self._build_guardrail_return_inputs(
+            if input_type == "request" and guardrail_response.token_map is not None:
+                refusal: Final = token_maps_of(logging_obj).park(self.guardrail_name, guardrail_response.token_map)
+                if refusal is not None:
+                    raise GuardrailRaisedException(guardrail_name=self.guardrail_name, message=refusal)
+
+            return self._build_guardrail_return_inputs(
                 texts=texts,
                 images=images,
                 tools=tools,
@@ -805,8 +797,6 @@ class GenericGuardrailAPI(CustomGuardrail):
                 sent_tool_calls=_SENT_TOOL_CALLS.validate_python(guardrail_request_body.get("tool_calls")),
                 guardrail_response=guardrail_response,
             )
-            self._park_token_map(guardrail_response.token_map, input_type, logging_obj)
-            return return_inputs
 
         except GuardrailRaisedException:
             raise
@@ -823,33 +813,15 @@ class GenericGuardrailAPI(CustomGuardrail):
         except Exception as e:
             return self._handle_guardrail_request_error(e, inputs, input_type, logging_obj, is_unreachable=False)
 
-    def _park_token_map(
-        self, returned: object, input_type: Literal["request", "response"], logging_obj: object
-    ) -> None:
-        values: Final = token_map_values(returned) if input_type == "request" else None
-        if values is not None and not park_token_map(logging_obj, self.guardrail_name, values):
-            raise self._unrestorable_token_map()
-
-    def _unrestorable_token_map(self) -> GuardrailRaisedException:
-        return GuardrailRaisedException(guardrail_name=self.guardrail_name, message=UNRESTORABLE_TOKEN_MAP)
+    def supports_token_map(self) -> bool:
+        return True
 
     def runs_post_call_deployment_hook(self, request_data: Mapping[str, object]) -> bool:
         """A reply this request restores from a token_map is restored by the proxy after the response is cached
         and handed to logging, never by the deployment-level hook that runs before both."""
-        if parked_token_map(request_data.get("litellm_logging_obj"), self.guardrail_name) is not None:
+        if token_maps_of(request_data.get("litellm_logging_obj")).parked(self.guardrail_name) is not None:
             return False
         return super().runs_post_call_deployment_hook(request_data)
-
-    async def async_pre_call_deployment_hook(
-        self, kwargs: dict[str, object], call_type: CallTypes | None
-    ) -> dict[str, object] | None:
-        logging_obj: Final = kwargs.get("litellm_logging_obj")
-        parked_by_the_proxy: Final = parked_token_map(logging_obj, self.guardrail_name)
-        scanned: Final = await super().async_pre_call_deployment_hook(kwargs, call_type)
-        if parked_token_map(logging_obj, self.guardrail_name) is not parked_by_the_proxy:
-            drop_token_maps(logging_obj, self.guardrail_name)
-            raise self._unrestorable_token_map()
-        return scanned
 
     @staticmethod
     def get_config_model() -> type["GuardrailConfigModel"] | None:

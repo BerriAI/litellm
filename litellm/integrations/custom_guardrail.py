@@ -1639,6 +1639,9 @@ class CustomGuardrail(CustomLogger):
     def supports_scan_tool_calls_as_text(self) -> bool:
         return False
 
+    def supports_token_map(self) -> bool:
+        return False
+
     def supports_scan_only_tool_results(self) -> bool:
         """Whether this guardrail can scan tool-result content.
 

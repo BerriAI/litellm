@@ -3852,7 +3852,6 @@ async def test_record_served_stream_output_lets_the_event_loop_run_while_assembl
 async def test_the_log_takes_the_served_stream_text_unless_the_reply_was_restored_from_a_token_map(
     restored_from_a_token_map: bool,
 ) -> None:
-    from litellm.litellm_core_utils.guardrail_token_map import open_token_map_slot, park_token_map
     from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, ServedChoiceText
     from litellm.proxy.utils import ProxyLogging
@@ -3867,9 +3866,9 @@ async def test_the_log_takes_the_served_stream_text_unless_the_reply_was_restore
         litellm_call_id="served-output",
         function_id="served-output",
     )
-    open_token_map_slot(logging_obj, "pii")
+    logging_obj.guardrail_token_maps.open_slot("pii")
     if restored_from_a_token_map:
-        park_token_map(logging_obj, "pii", {"<EMAIL_k7f>": "jane.doe@example.com"})
+        logging_obj.guardrail_token_maps.park("pii", {"<EMAIL_k7f>": "jane.doe@example.com"})
     served: Final = [
         ModelResponseStream(
             choices=[StreamingChoices(index=0, delta=Delta(content="Your email is jane.doe@example.com"))]

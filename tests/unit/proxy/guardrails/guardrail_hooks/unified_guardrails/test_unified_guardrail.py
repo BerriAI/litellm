@@ -26,7 +26,7 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
-from litellm.litellm_core_utils.guardrail_token_map import open_token_map_slot, park_token_map, parked_token_map
+from litellm.litellm_core_utils.guardrail_token_map import token_maps_of
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.served_output_texts import served_stream_output_texts
 from litellm.llms import discover_guardrail_translation_mappings, load_guardrail_translation_mappings
@@ -48,6 +48,7 @@ from litellm.llms.openai.responses.guardrail_translation.handler import (
 )
 from litellm.llms.pass_through.guardrail_translation.handler import PassThroughEndpointHandler
 from litellm.proxy._types import LiteLLMRoutes, UserAPIKeyAuth
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.guardrails.guardrail_hooks.generic_guardrail_api import GenericGuardrailAPI
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail import (
     unified_guardrail as unified_module,
@@ -58,6 +59,7 @@ from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrai
 from litellm.proxy.mcp_server.guardrail_translation.handler import (
     MCPGuardrailTranslationHandler,
 )
+from litellm.proxy.utils import ProxyLogging
 from litellm.router_strategy.tag_based_routing import get_tags_from_request_kwargs
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.openai import ResponsesAPIResponse
@@ -3649,7 +3651,9 @@ QUOTED_NAME: Final = 'Jane "JD" Doe\nActing\\CFO'
 CHAT_KEY: Final = UserAPIKeyAuth(api_key="test-key", request_route="/v1/chat/completions")
 
 
-def _pii_guardrail(received: SimpleQueue[str], *, returns_token_map: bool = True, **params: object) -> GenericGuardrailAPI:
+def _pii_guardrail(
+    received: SimpleQueue[str], *, returns_token_map: bool = True, **params: object
+) -> GenericGuardrailAPI:
     """A guardrail whose service swaps the email for a placeholder on every text it is sent."""
 
     def answer(request: httpx.Request) -> httpx.Response:
@@ -3696,16 +3700,51 @@ def _chat_request(guardrail: GenericGuardrailAPI, log: Logging, **fields: object
     }
 
 
-def _restoring_request(values: Mapping[str, str], **fields: object) -> tuple[GenericGuardrailAPI, Logging, dict[str, object]]:
+def _policy_pipeline(mode: Literal["pre_call", "post_call"]) -> dict[str, object]:
+    pipeline: Final = GuardrailPipeline(mode=mode, steps=[PipelineStep(guardrail="pii", on_error="block")])
+    return {"metadata": {"_guardrail_pipelines": [("policy", pipeline)], "_pipeline_managed_guardrails": {"pii"}}}
+
+
+async def _through_the_proxy(
+    *guardrails: GenericGuardrailAPI,
+    log: Logging | None,
+    call_type: CallTypesLiteral = "acompletion",
+    key: UserAPIKeyAuth | None = None,
+    **fields: object,
+) -> dict[str, object]:
+    """The request as the proxy sends it on, after its own pre-call pass ran ``guardrails`` over it."""
+    data: Final = {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": f"My email is {EMAIL}"}],
+        "metadata": {},
+        **({} if log is None else {"litellm_logging_obj": log}),
+        **fields,
+    }
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(litellm, "callbacks", list(guardrails))
+        sent: Final = await ProxyLogging(user_api_key_cache=UserApiKeyCache()).pre_call_hook(
+            user_api_key_dict=key or CHAT_KEY, data=data, call_type=call_type
+        )
+    assert isinstance(sent, dict)
+    return sent
+
+
+def _restoring_request(
+    values: Mapping[str, str], **fields: object
+) -> tuple[GenericGuardrailAPI, Logging, dict[str, object]]:
     """A chat request whose guardrail already answered the request side with ``values`` as its token_map."""
-    guardrail: Final = _pii_guardrail(SimpleQueue(), streaming_transform_mode="incremental_diff", streaming_sampling_rate=1)
+    guardrail: Final = _pii_guardrail(
+        SimpleQueue(), streaming_transform_mode="incremental_diff", streaming_sampling_rate=1
+    )
     log: Final = _request_log()
-    open_token_map_slot(log, "pii")
-    park_token_map(log, "pii", values)
+    log.guardrail_token_maps.open_slot("pii")
+    assert log.guardrail_token_maps.park("pii", values) is None
     return guardrail, log, _chat_request(guardrail, log, **fields)
 
 
-def _tool_call_chunk(index: int, *, call_id: str | None = None, name: str | None = None, arguments: str = "") -> ModelResponseStream:
+def _tool_call_chunk(
+    index: int, *, call_id: str | None = None, name: str | None = None, arguments: str = ""
+) -> ModelResponseStream:
     return ModelResponseStream(
         choices=[
             StreamingChoices(
@@ -3713,7 +3752,12 @@ def _tool_call_chunk(index: int, *, call_id: str | None = None, name: str | None
                 delta=Delta(
                     content=None,
                     tool_calls=[
-                        {"index": index, "id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
+                        {
+                            "index": index,
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": name, "arguments": arguments},
+                        }
                     ],
                 ),
             )
@@ -3768,15 +3812,10 @@ class TestTokenMapReplies:
         guardrail: Final = _pii_guardrail(SimpleQueue(), **params)
         log: Final = _request_log()
 
-        sent: Final = await UnifiedLLMGuardrails().async_pre_call_hook(
-            user_api_key_dict=CHAT_KEY,
-            cache=DualCache(),
-            data=_chat_request(guardrail, log, **fields),
-            call_type="acompletion",
-        )
+        sent: Final = await _through_the_proxy(guardrail, log=log, **fields)
 
-        kept: Final = parked_token_map(log, "pii")
-        assert isinstance(sent, dict) and sent["messages"] == [{"role": "user", "content": f"My email is {PLACEHOLDER}"}]
+        kept: Final = token_maps_of(log).parked("pii")
+        assert sent["messages"] == [{"role": "user", "content": f"My email is {PLACEHOLDER}"}]
         assert kept is not None and kept.values == {PLACEHOLDER: EMAIL}
 
     @pytest.mark.asyncio
@@ -3792,21 +3831,18 @@ class TestTokenMapReplies:
             ),
             ({}, {"functions": [{"name": "lookup_profile", "parameters": {}}]}, "acompletion", CHAT_KEY),
             ({}, {"function_call": "auto"}, "acompletion", CHAT_KEY),
+            ({}, {"tools": [{"type": "custom", "custom": {"name": "shell"}}]}, "acompletion", CHAT_KEY),
+            ({}, {}, "acompletion", UserAPIKeyAuth(api_key="test-key")),
             ({"event_hook": "pre_call"}, {}, "acompletion", CHAT_KEY),
             ({"run_in_parallel": True}, {}, "acompletion", CHAT_KEY),
             ({"scan_raw_request": True}, {}, "acompletion", CHAT_KEY),
             (
                 {},
-                {
-                    "metadata": {
-                        "_guardrail_pipelines": [
-                            ("policy", GuardrailPipeline(mode="post_call", steps=[PipelineStep(guardrail="pii")]))
-                        ]
-                    }
-                },
+                _policy_pipeline("post_call"),
                 "acompletion",
                 CHAT_KEY,
             ),
+            ({}, _policy_pipeline("pre_call"), "acompletion", CHAT_KEY),
             (
                 {},
                 {"input": f"My email is {EMAIL}"},
@@ -3819,10 +3855,13 @@ class TestTokenMapReplies:
             "stream_on_an_unknown_route",
             "legacy_functions",
             "legacy_function_call",
+            "custom_tool",
+            "unknown_route",
             "no_post_call_mode",
             "run_in_parallel",
             "scan_raw_request",
-            "policy_pipeline_step",
+            "post_call_policy_pipeline_step",
+            "pre_call_policy_pipeline_step",
             "responses_api",
         ],
     )
@@ -3833,18 +3872,17 @@ class TestTokenMapReplies:
         log: Final = _request_log()
 
         with pytest.raises(GuardrailRaisedException, match="returned a token_map") as refused:
-            await UnifiedLLMGuardrails().async_pre_call_hook(
-                user_api_key_dict=key, cache=DualCache(), data=_chat_request(guardrail, log, **fields), call_type=call_type
-            )
+            await _through_the_proxy(guardrail, log=log, call_type=call_type, key=key, **fields)
 
         assert refused.value.status_code == 400
         assert EMAIL not in str(refused.value)
-        assert parked_token_map(log, "pii") is None
+        assert token_maps_of(log).parked("pii") is None
 
     @pytest.mark.asyncio
     async def test_a_guardrail_that_only_runs_during_the_call_cannot_keep_a_token_map(self) -> None:
         guardrail: Final = _pii_guardrail(SimpleQueue(), event_hook=["during_call", "post_call"])
         log: Final = _request_log()
+        _ = await _through_the_proxy(guardrail, log=log)
 
         with pytest.raises(GuardrailRaisedException, match="returned a token_map"):
             await UnifiedLLMGuardrails().async_moderation_hook(
@@ -3857,10 +3895,7 @@ class TestTokenMapReplies:
         guardrail: Final = _pii_guardrail(received)
         log: Final = _request_log()
         unified: Final = UnifiedLLMGuardrails()
-        request: Final = await unified.async_pre_call_hook(
-            user_api_key_dict=CHAT_KEY, cache=DualCache(), data=_chat_request(guardrail, log, n=2), call_type="acompletion"
-        )
-        assert isinstance(request, dict)
+        request: Final = await _through_the_proxy(guardrail, log=log, n=2)
         arguments: Final = json.dumps({"email": PLACEHOLDER})
         from_provider: Final = ModelResponse(
             choices=[
@@ -3894,7 +3929,9 @@ class TestTokenMapReplies:
         assert received.qsize() == 1
 
     @pytest.mark.asyncio
-    async def test_the_token_map_is_gone_once_the_reply_is_restored_and_the_request_keeps_no_restored_reply(self) -> None:
+    async def test_the_token_map_is_gone_once_the_reply_is_restored_and_the_request_keeps_no_restored_reply(
+        self,
+    ) -> None:
         guardrail, log, request = _restoring_request({PLACEHOLDER: EMAIL})
         from_provider: Final = ModelResponse(
             choices=[Choices(index=0, message=Message(role="assistant", content=f"Hello {PLACEHOLDER}"))]
@@ -3904,7 +3941,7 @@ class TestTokenMapReplies:
             data=request, user_api_key_dict=CHAT_KEY, response=from_provider
         )
 
-        kept: Final = parked_token_map(log, "pii")
+        kept: Final = token_maps_of(log).parked("pii")
         assert kept is not None and kept.values == {}
         assert "response" not in request
 
@@ -3914,10 +3951,7 @@ class TestTokenMapReplies:
         guardrail: Final = _pii_guardrail(received, returns_token_map=False)
         log: Final = _request_log()
         unified: Final = UnifiedLLMGuardrails()
-        request: Final = await unified.async_pre_call_hook(
-            user_api_key_dict=CHAT_KEY, cache=DualCache(), data=_chat_request(guardrail, log), call_type="acompletion"
-        )
-        assert isinstance(request, dict)
+        request: Final = await _through_the_proxy(guardrail, log=log)
         from_provider: Final = ModelResponse(
             choices=[Choices(index=0, message=Message(role="assistant", content=f"Hello {EMAIL}"))]
         )
@@ -3931,7 +3965,9 @@ class TestTokenMapReplies:
         assert received.qsize() == 2
 
     @pytest.mark.asyncio
-    async def test_streamed_text_is_restored_and_a_placeholder_cut_between_chunks_never_reaches_the_client(self) -> None:
+    async def test_streamed_text_is_restored_and_a_placeholder_cut_between_chunks_never_reaches_the_client(
+        self,
+    ) -> None:
         guardrail, log, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True)
         chunks: Final = [
             _stream_chunk("Your email is <EM"),
@@ -3949,11 +3985,24 @@ class TestTokenMapReplies:
         assert out[-1].choices[0].finish_reason == "stop"
 
     @pytest.mark.asyncio
+    async def test_a_reply_that_streams_although_the_request_did_not_ask_for_it_is_still_restored(self) -> None:
+        guardrail: Final = _pii_guardrail(SimpleQueue(), streaming_transform_mode="block_only")
+        request: Final = await _through_the_proxy(guardrail, log=_request_log())
+
+        out: Final = await _served_stream(
+            {**request, "guardrail_to_apply": guardrail},
+            [_stream_chunk("Your email is <EMAIL"), _stream_chunk("_k7f>"), _stream_chunk("", finish_reason="stop")],
+        )
+
+        assert "".join(_delta_text(item) for item in out) == f"Your email is {EMAIL}"
+
+    @pytest.mark.asyncio
     async def test_a_stream_that_ends_on_a_placeholder_another_one_starts_with_restores_the_shorter_one(self) -> None:
         guardrail, log, request = _restoring_request({"PERSON_1": "Ann", "PERSON_10": "Bob"}, stream=True)
 
         out: Final = await _served_stream(
-            request, [_stream_chunk("PERSON_10 asked PERSON_"), _stream_chunk("1"), _stream_chunk("", finish_reason="stop")]
+            request,
+            [_stream_chunk("PERSON_10 asked PERSON_"), _stream_chunk("1"), _stream_chunk("", finish_reason="stop")],
         )
 
         assert "".join(_delta_text(item) for item in out) == "Bob asked Ann"
@@ -3987,7 +4036,8 @@ class TestTokenMapReplies:
         )
 
         out: Final = await _served_stream(
-            request, [_stream_chunk('{"name": "<EMAIL'), _stream_chunk('_k7f>"}'), _stream_chunk("", finish_reason="stop")]
+            request,
+            [_stream_chunk('{"name": "<EMAIL'), _stream_chunk('_k7f>"}'), _stream_chunk("", finish_reason="stop")],
         )
 
         assert json.loads("".join(_delta_text(item) for item in out)) == {"name": QUOTED_NAME}
@@ -4011,16 +4061,23 @@ class TestTokenMapReplies:
         assert json.loads(_streamed_tool_call_arguments(out)) == {"name": QUOTED_NAME}
         assert (calls[0].id, calls[0].function.name) == ("call_1", "lookup_profile")
         assert "".join(_delta_text(item) for item in out) == "Looking that up."
-        assert [choice.finish_reason for item in out for choice in item.choices if choice.finish_reason] == ["tool_calls"]
+        assert [choice.finish_reason for item in out for choice in item.choices if choice.finish_reason] == [
+            "tool_calls"
+        ]
         assert _streamed_tool_call_arguments(chunks) == '{"name": "<EMAIL_k7f>"}'
 
     @pytest.mark.asyncio
-    async def test_a_guardrail_without_a_token_map_still_passes_streamed_tool_calls_through_as_they_arrive(self) -> None:
+    async def test_a_guardrail_without_a_token_map_still_passes_streamed_tool_calls_through_as_they_arrive(
+        self,
+    ) -> None:
         guardrail: Final = _pii_guardrail(
-            SimpleQueue(), returns_token_map=False, streaming_transform_mode="incremental_diff", streaming_sampling_rate=1
+            SimpleQueue(),
+            returns_token_map=False,
+            streaming_transform_mode="incremental_diff",
+            streaming_sampling_rate=1,
         )
         log: Final = _request_log()
-        open_token_map_slot(log, "pii")
+        log.guardrail_token_maps.open_slot("pii")
         first_fragment: Final = _tool_call_chunk(0, call_id="call_1", name="lookup_profile", arguments="{}")
         seen_before_the_stream_ends: Final[list[bool]] = []  # mutable-ok: filled as the stream is consumed
 
@@ -4053,12 +4110,12 @@ class TestTokenMapReplies:
             user_api_key_dict=CHAT_KEY, response=provider(), request_data=request
         )
         first: Final = await stream.__anext__()
-        kept_while_streaming: Final = parked_token_map(log, "pii")
+        kept_while_streaming: Final = token_maps_of(log).parked("pii")
         if read_to_the_end:
             _ = [item async for item in stream]
         await stream.aclose()
 
-        kept_after: Final = parked_token_map(log, "pii")
+        kept_after: Final = token_maps_of(log).parked("pii")
         assert EMAIL in _delta_text(first)
         assert kept_while_streaming is not None and kept_while_streaming.values == {PLACEHOLDER: EMAIL}
         assert kept_after is not None and kept_after.values == {}

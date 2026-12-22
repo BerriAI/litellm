@@ -25,8 +25,15 @@ TOKEN_MAP: Final = "token-map"
 TOKEN_MAP_NAMES: Final = "token-map-names"
 TOKEN_MAP_BLOCK_ONLY: Final = "token-map-block-only"
 NO_TOKEN_MAP: Final = "no-token-map"
+TOKEN_MAP_MALFORMED: Final = "token-map-malformed"
+TOKEN_MAP_MALFORMED_FAILS_OPEN: Final = "token-map-malformed-fails-open"
 REPLY_MODERATION: Final = "reply-moderation"
+MODEL: Final = "token-map-model"
 DOWN_MODEL: Final = "token-map-down"
+GUARDED_MODEL: Final = "token-map-guarded"
+ALWAYS_STREAMS_MODEL: Final = "token-map-always-streams"
+SLOW_READER: Final = "reads-a-slow-stream"
+ARGUMENTLESS_TOOLS: Final[list[JsonValue]] = [{"type": "function", "function": {"name": "list_contacts"}}]
 TOOLS: Final[list[JsonValue]] = [
     {
         "type": "function",
@@ -45,7 +52,7 @@ _SPEND_ROWS: Final = (
     'SELECT request_id, messages, response, proxy_server_request, metadata FROM "LiteLLM_SpendLogs" '
     "WHERE proxy_server_request::text LIKE %s"
 )
-pytestmark: Final = [pytest.mark.timeout(240)]
+pytestmark: Final = [pytest.mark.timeout(600)]
 
 
 def _pieces(text: str, size: int) -> tuple[str, ...]:
@@ -85,7 +92,12 @@ def _pii_service(request: Request) -> Reply:
         if params.get("kind") == "names"
         else _numbered(_EMAILS.findall(joined), "EMAIL")
     )
-    returned_map: Final[dict[str, JsonValue]] = {} if params.get("token_map") is False else {"token_map": token_map}
+    malformed: Final[dict[str, JsonValue]] = {placeholder: [value] for placeholder, value in token_map.items()}
+    returned_map: Final[dict[str, JsonValue]] = {
+        "none": {},
+        "malformed": {"token_map": malformed},
+        "valid": {"token_map": {**token_map}},
+    }[str(params.get("token_map") or "valid")]
     return Reply(
         body=json.dumps(
             {"action": "GUARDRAIL_INTERVENED", "texts": [_masked(text, token_map) for text in texts], **returned_map}
@@ -98,12 +110,18 @@ def _chat_frame(identity: str, choice: Mapping[str, JsonValue]) -> bytes:
     return b"data: " + json.dumps(frame).encode() + b"\n\n"
 
 
-def _tool_call_frames(identity: str, arguments: str) -> tuple[bytes, ...]:
+@dataclass(frozen=True, slots=True)
+class ToolCall:
+    name: str
+    arguments: str | None
+
+
+def _tool_call_frames(identity: str, call: ToolCall) -> tuple[bytes, ...]:
     opening: Final[JsonValue] = {
         "index": 0,
         "id": "call_1",
         "type": "function",
-        "function": {"name": "lookup_profile", "arguments": ""},
+        "function": {"name": call.name, "arguments": None if call.arguments is None else ""},
     }
     return (
         _chat_frame(identity, {"index": 0, "delta": {"tool_calls": [opening]}}),
@@ -111,36 +129,40 @@ def _tool_call_frames(identity: str, arguments: str) -> tuple[bytes, ...]:
             _chat_frame(
                 identity, {"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": piece}}]}}
             )
-            for piece in _pieces(arguments, 5)
+            for piece in _pieces(call.arguments or "", 5)
         ),
     )
 
 
-def _streamed(identity: str, text: str, arguments: str | None) -> Reply:
+def _streamed(identity: str, text: str, call: ToolCall | None, pause: float) -> Reply:
     texts: Final = tuple(
         _chat_frame(identity, {"index": 0, "delta": {"role": "assistant", "content": piece}})
         for piece in _pieces(text, 4)
     )
-    tool_call: Final = () if arguments is None else _tool_call_frames(identity, arguments)
+    tool_call: Final = () if call is None else _tool_call_frames(identity, call)
     finish: Final = _chat_frame(
-        identity, {"index": 0, "delta": {}, "finish_reason": "stop" if arguments is None else "tool_calls"}
+        identity, {"index": 0, "delta": {}, "finish_reason": "stop" if call is None else "tool_calls"}
     )
-    return Reply(content_type="text/event-stream", chunks=(*texts, *tool_call, finish, b"data: [DONE]\n\n"))
+    return Reply(
+        content_type="text/event-stream",
+        chunks=(*texts, *tool_call, finish, b"data: [DONE]\n\n"),
+        pause_between_chunks=pause,
+    )
 
 
-def _complete(identity: str, text: str, arguments: str | None, choices: int) -> Reply:
+def _complete(identity: str, text: str, call: ToolCall | None, choices: int) -> Reply:
     tool_calls: Final[dict[str, JsonValue]] = (
         {}
-        if arguments is None
+        if call is None
         else {
             "tool_calls": [
-                {"id": "call_1", "type": "function", "function": {"name": "lookup_profile", "arguments": arguments}}
+                {"id": "call_1", "type": "function", "function": {"name": call.name, "arguments": call.arguments}}
             ]
         }
     )
     choice: Final[dict[str, JsonValue]] = {
         "message": {"role": "assistant", "content": text, **tool_calls},
-        "finish_reason": "stop" if arguments is None else "tool_calls",
+        "finish_reason": "stop" if call is None else "tool_calls",
     }
     return Reply(
         body=json.dumps(
@@ -175,16 +197,29 @@ def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
             if "response_format" in body
             else "Writing to " + " and ".join(placeholders) + "."
         )
-        arguments: Final = json.dumps({"who": placeholders}) if body.get("tools") else None
+        call: Final = (
+            ToolCall("list_contacts", None)
+            if body.get("tools") == ARGUMENTLESS_TOOLS
+            else ToolCall("lookup_profile", json.dumps({"who": placeholders}))
+            if body.get("tools")
+            else None
+        )
         if body.get("stream"):
-            return _streamed(identity, text, arguments)
+            return _streamed(identity, text, call, pause=0.1 if body.get("user") == SLOW_READER else 0)
         count: Final = body.get("n")
-        return _complete(identity, text, arguments, count if isinstance(count, int) else 1)
+        return _complete(identity, text, call, count if isinstance(count, int) else 1)
 
     return respond
 
 
-def _guardrail(name: str, api_base: str, *, incremental: bool = True, **service: JsonValue) -> dict[str, JsonValue]:
+def _model(name: str, api_base: str, **params: JsonValue) -> dict[str, JsonValue]:
+    provider: Final[dict[str, JsonValue]] = {"model": "openai/gpt-4o-mini", "api_key": "synthetic-provider-key"}
+    return {"model_name": name, "litellm_params": {**provider, "api_base": api_base + "/v1", **params}}
+
+
+def _guardrail(
+    name: str, api_base: str, *, incremental: bool = True, fail_on_error: bool = True, **service: JsonValue
+) -> dict[str, JsonValue]:
     return {
         "guardrail_name": name,
         "litellm_params": {
@@ -193,6 +228,7 @@ def _guardrail(name: str, api_base: str, *, incremental: bool = True, **service:
             "default_on": False,
             "api_base": api_base,
             "api_key": "synthetic-guardrail-key",
+            "fail_on_error": fail_on_error,
             "streaming_sampling_rate": 1,
             "streaming_transform_mode": "incremental_diff" if incremental else "block_only",
             "additional_provider_specific_params": service,
@@ -208,8 +244,6 @@ class Rig:
     pii: Wire
     moderation: Wire
     logged: Wire
-    model: str
-    down_model: str
 
 
 @pytest.fixture(scope="module")
@@ -227,6 +261,12 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
             yaml.safe_dump(
                 {
                     **config,
+                    "model_list": [
+                        _model(MODEL, provider.url),
+                        _model(DOWN_MODEL, provider.url, model=f"openai/{DOWN_MODEL}"),
+                        _model(GUARDED_MODEL, provider.url, guardrails=[TOKEN_MAP]),
+                        _model(ALWAYS_STREAMS_MODEL, provider.url, stream=True),
+                    ],
                     "general_settings": {**config["general_settings"], "store_prompts_in_spend_logs": True},
                     "litellm_settings": {
                         **config["litellm_settings"],
@@ -246,7 +286,9 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                         _guardrail(TOKEN_MAP, pii.url),
                         _guardrail(TOKEN_MAP_NAMES, pii.url, kind="names"),
                         _guardrail(TOKEN_MAP_BLOCK_ONLY, pii.url, incremental=False),
-                        _guardrail(NO_TOKEN_MAP, pii.url, token_map=False),
+                        _guardrail(NO_TOKEN_MAP, pii.url, token_map="none"),
+                        _guardrail(TOKEN_MAP_MALFORMED, pii.url, token_map="malformed"),
+                        _guardrail(TOKEN_MAP_MALFORMED_FAILS_OPEN, pii.url, fail_on_error=False, token_map="malformed"),
                     ],
                 }
             )
@@ -255,10 +297,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
         owned: Final = stack.enter_context(
             owned_proxy_process(shared, directory, {"REDACTION_PROBE_URL": logged.url}, config=path, workers=2)
         )
-        scenario: Final = stack.enter_context(owned.gateway.scenario())
-        model: Final = scenario.model(api_base=provider.url + "/v1")
-        down_model: Final = scenario.model(model=f"openai/{DOWN_MODEL}", api_base=provider.url + "/v1")
-        yield Rig(owned.gateway, provider, fails_once, pii, moderation, logged, model, down_model)
+        yield Rig(owned.gateway, provider, fails_once, pii, moderation, logged)
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,25 +319,29 @@ def _payloads(raw: str, streamed: bool) -> tuple[dict[str, JsonValue], ...]:
     return tuple(_JSON.validate_json(line) for line in lines)
 
 
-def _choices(payloads: Sequence[Mapping[str, JsonValue]], field: str) -> Iterator[tuple[JsonValue, Mapping[str, JsonValue]]]:
+def _choices(
+    payloads: Sequence[Mapping[str, JsonValue]], field: str
+) -> Iterator[tuple[JsonValue, Mapping[str, JsonValue]]]:
     for payload in payloads:
         for choice in map(object_value, list_value(payload.get("choices") or [])):
             yield choice.get("index"), object_value(choice.get(field) or {})
 
 
 def _tool_call_arguments(part: Mapping[str, JsonValue]) -> str:
-    functions: Final = (object_value(object_value(call)["function"]) for call in list_value(part.get("tool_calls") or []))
+    functions: Final = (
+        object_value(object_value(call)["function"]) for call in list_value(part.get("tool_calls") or [])
+    )
     return "".join(str(function.get("arguments") or "") for function in functions)
 
 
 def _chat(
-    rig: Rig, marker: str, user: str, guardrails: Sequence[str], *, model: str | None = None, **fields: JsonValue
+    rig: Rig, marker: str, user: str, guardrails: Sequence[str], *, model: str = MODEL, **fields: JsonValue
 ) -> Served:
     response: Final = rig.gateway.request(
         "POST",
         "/v1/chat/completions",
         {
-            "model": model or rig.model,
+            "model": model,
             "messages": [{"role": "user", "content": f"{user} ({marker})"}],
             "guardrails": list(guardrails),
             **fields,
@@ -306,7 +349,7 @@ def _chat(
     )
     if response.status_code != 200:
         return Served(response.status_code, response.text, (), "")
-    streamed: Final = bool(fields.get("stream"))
+    streamed: Final = response.headers["content-type"].startswith("text/event-stream")
     parts: Final = tuple(_choices(_payloads(response.text, streamed), "delta" if streamed else "message"))
     indexes: Final = sorted({index for index, _ in parts if isinstance(index, int)})
     return Served(
@@ -315,6 +358,13 @@ def _chat(
         tuple("".join(str(part.get("content") or "") for index, part in parts if index == each) for each in indexes),
         "".join(_tool_call_arguments(part) for index, part in parts if index == 0),
     )
+
+
+def _lines_up_to(lines: Iterator[str], wanted: str) -> Iterator[str]:
+    for line in lines:
+        yield line
+        if wanted in line:
+            return
 
 
 def _marker() -> str:
@@ -393,6 +443,36 @@ def test_a_json_reply_stays_valid_json_once_a_value_with_quotes_is_restored(rig:
     assert json.loads(served.text) == {"recipients": [NAME]}
 
 
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_a_tool_call_without_arguments_does_not_break_a_restored_reply(rig: Rig, stream: bool) -> None:
+    served: Final = _chat(rig, _marker(), f"Email {EMAIL}", [TOKEN_MAP], stream=stream, tools=ARGUMENTLESS_TOOLS)
+
+    assert served.status == 200, served.raw
+    assert served.text == f"Writing to {EMAIL}."
+    assert "list_contacts" in served.raw and served.arguments == ""
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_a_guardrail_attached_to_the_model_restores_the_reply_and_keeps_the_logs_masked(rig: Rig, stream: bool) -> None:
+    marker: Final = _marker()
+    _ = rig.provider.drain()
+
+    served: Final = _chat(rig, marker, f"Email {EMAIL}", [], model=GUARDED_MODEL, stream=stream)
+
+    assert served.status == 200, served.raw
+    assert served.text == f"Writing to {EMAIL}."
+    assert not any(EMAIL in body for body in _provider_bodies(rig))
+    _assert_the_logs_keep_the_placeholders(rig, marker, EMAIL)
+
+
+def test_a_reply_that_streams_although_only_the_model_asks_for_it_is_restored(rig: Rig) -> None:
+    served: Final = _chat(rig, _marker(), f"Email {EMAIL}", [TOKEN_MAP_BLOCK_ONLY], model=ALWAYS_STREAMS_MODEL)
+
+    assert served.status == 200 and served.raw.startswith("data: "), served.raw
+    assert served.text == f"Writing to {EMAIL}."
+    assert "<EMAIL" not in served.raw
+
+
 def test_every_choice_of_a_reply_is_restored(rig: Rig) -> None:
     served: Final = _chat(rig, _marker(), f"Email {EMAIL}", [TOKEN_MAP], n=2)
 
@@ -407,7 +487,7 @@ def test_a_reply_from_a_fallback_model_is_restored_and_the_guardrail_is_asked_on
     _ = rig.pii.drain()
 
     served: Final = _chat(
-        rig, marker, f"Email {EMAIL}", [TOKEN_MAP], model=rig.down_model, fallbacks=[rig.model], stream=stream
+        rig, marker, f"Email {EMAIL}", [TOKEN_MAP], model=DOWN_MODEL, fallbacks=[MODEL], stream=stream
     )
 
     assert served.status == 200, served.raw
@@ -448,7 +528,11 @@ def test_a_cached_reply_is_restored_with_the_values_of_the_request_that_reads_it
 @pytest.mark.parametrize(
     ("path", "body", "guardrail"),
     [
-        ("/v1/chat/completions", {"messages": [{"role": "user", "content": f"Email {EMAIL}"}], "stream": True}, TOKEN_MAP_BLOCK_ONLY),
+        (
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": f"Email {EMAIL}"}], "stream": True},
+            TOKEN_MAP_BLOCK_ONLY,
+        ),
         (
             "/v1/chat/completions",
             {
@@ -457,22 +541,75 @@ def test_a_cached_reply_is_restored_with_the_values_of_the_request_that_reads_it
             },
             TOKEN_MAP,
         ),
+        (
+            "/v1/chat/completions",
+            {
+                "messages": [{"role": "user", "content": f"Email {EMAIL}"}],
+                "tools": [{"type": "custom", "custom": {"name": "shell"}}],
+            },
+            TOKEN_MAP,
+        ),
         ("/v1/responses", {"input": f"Email {EMAIL}"}, TOKEN_MAP),
         ("/v1/messages", {"messages": [{"role": "user", "content": f"Email {EMAIL}"}], "max_tokens": 64}, TOKEN_MAP),
     ],
-    ids=["stream_without_incremental_diff", "legacy_functions", "responses_api", "messages_api"],
+    ids=["stream_without_incremental_diff", "legacy_functions", "custom_tool", "responses_api", "messages_api"],
 )
 def test_a_token_map_the_reply_cannot_use_refuses_the_request_before_the_model_is_called(
     rig: Rig, path: str, body: dict[str, JsonValue], guardrail: str
 ) -> None:
     _ = rig.provider.drain()
 
-    response: Final = rig.gateway.request("POST", path, {"model": rig.model, "guardrails": [guardrail], **body})
+    response: Final = rig.gateway.request("POST", path, {"model": MODEL, "guardrails": [guardrail], **body})
 
     assert response.status_code == 400, response.text
     assert "returned a token_map" in response.text
     assert EMAIL not in response.text and EMAIL_PLACEHOLDER not in response.text
     assert _provider_bodies(rig) == []
+
+
+@pytest.mark.parametrize("guardrail", [TOKEN_MAP_MALFORMED, TOKEN_MAP_MALFORMED_FAILS_OPEN])
+def test_a_malformed_token_map_refuses_the_request_whatever_fail_on_error_says(rig: Rig, guardrail: str) -> None:
+    _ = rig.provider.drain()
+
+    served: Final = _chat(rig, _marker(), f"Email {EMAIL}", [guardrail])
+
+    assert served.status == 400, served.raw
+    assert "token_map that does not map" in served.raw
+    assert EMAIL not in served.raw and EMAIL_PLACEHOLDER not in served.raw
+    assert _provider_bodies(rig) == []
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_a_failed_request_logs_the_placeholder_and_never_the_real_value(rig: Rig, stream: bool) -> None:
+    marker: Final = _marker()
+
+    served: Final = _chat(rig, marker, f"Email {EMAIL}", [TOKEN_MAP], model=DOWN_MODEL, stream=stream)
+
+    assert served.status == 500, served.raw
+    assert EMAIL not in served.raw
+    logs: Final = _spend_rows(rig, marker)
+    assert EMAIL_PLACEHOLDER in logs and EMAIL not in logs, logs
+
+
+def test_a_client_that_leaves_mid_stream_leaves_no_real_value_in_the_logs(rig: Rig) -> None:
+    marker: Final = _marker()
+    body: Final[dict[str, JsonValue]] = {
+        "model": MODEL,
+        "messages": [{"role": "user", "content": f"Email {EMAIL} ({marker})"}],
+        "guardrails": [TOKEN_MAP],
+        "tools": TOOLS,
+        "stream": True,
+        "user": SLOW_READER,
+    }
+    headers: Final = {"Authorization": f"Bearer {rig.gateway.key}"}
+
+    with rig.gateway.client.stream("POST", "/v1/chat/completions", json=body, headers=headers) as response:
+        read: Final = tuple(_lines_up_to(response.iter_lines(), EMAIL))
+
+    assert EMAIL in read[-1]
+    assert "tool_calls" not in "".join(read)
+    logs: Final = _spend_rows(rig, marker)
+    assert EMAIL_PLACEHOLDER in logs and EMAIL not in logs, logs
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])

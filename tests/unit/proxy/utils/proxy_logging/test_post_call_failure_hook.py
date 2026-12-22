@@ -21,7 +21,6 @@ from litellm.cost.shared.guardrail_cost import proxy_recorded
 from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException, ModifyResponseException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.guardrail_token_map import open_token_map_slot, park_token_map, parked_token_map
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
@@ -218,8 +217,8 @@ async def test_a_failed_request_keeps_no_token_map_values(
         litellm_call_id="failed-call",
         function_id="failed-call",
     )
-    open_token_map_slot(logging_obj, "pii")
-    park_token_map(logging_obj, "pii", {"<EMAIL_k7f>": "jane.doe@example.com"})
+    logging_obj.guardrail_token_maps.open_slot("pii")
+    logging_obj.guardrail_token_maps.park("pii", {"<EMAIL_k7f>": "jane.doe@example.com"})
 
     await proxy_logging.post_call_failure_hook(
         request_data={"litellm_call_id": "failed-call", "model": "gpt-4o", "litellm_logging_obj": logging_obj},
@@ -227,7 +226,7 @@ async def test_a_failed_request_keeps_no_token_map_values(
         user_api_key_dict=make_user_api_key_auth(),
     )
 
-    kept: Final = parked_token_map(logging_obj, "pii")
+    kept: Final = logging_obj.guardrail_token_maps.parked("pii")
     assert kept is not None and kept.values == {}
 
 

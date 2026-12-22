@@ -25,7 +25,7 @@ import litellm
 from litellm import ModelResponse
 from litellm._version import version as litellm_version
 from litellm.exceptions import GuardrailRaisedException, Timeout
-from litellm.litellm_core_utils.guardrail_token_map import open_token_map_slot, parked_token_map
+from litellm.litellm_core_utils.guardrail_token_map import MAX_TOKEN_MAP_ENTRIES, token_maps_of
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
@@ -3266,7 +3266,7 @@ class TestTokenMap:
         received: Final[SimpleQueue[str]] = SimpleQueue()
         guardrail: Final = _pii_guardrail(received)
         log: Final = _request_log()
-        open_token_map_slot(log, "pii")
+        log.guardrail_token_maps.open_slot("pii")
 
         masked: Final = await _masked_request(guardrail, log)
         reply: Final = await guardrail.apply_guardrail(
@@ -3292,7 +3292,7 @@ class TestTokenMap:
         received: Final[SimpleQueue[str]] = SimpleQueue()
         guardrail: Final = _pii_guardrail(received, token_map=token_map)
         log: Final = _request_log()
-        open_token_map_slot(log, "pii")
+        log.guardrail_token_maps.open_slot("pii")
 
         await _masked_request(guardrail, log)
         await guardrail.apply_guardrail(
@@ -3306,7 +3306,7 @@ class TestTokenMap:
         received: Final[SimpleQueue[str]] = SimpleQueue()
         guardrail: Final = _pii_guardrail(received, token_map=None)
         log: Final = _request_log()
-        open_token_map_slot(log, "pii")
+        log.guardrail_token_maps.open_slot("pii")
 
         await _masked_request(guardrail, log)
         reply: Final = await guardrail.apply_guardrail(
@@ -3315,7 +3315,7 @@ class TestTokenMap:
 
         assert reply["texts"] == [f"write to {PLACEHOLDER}"]
         assert received.qsize() == 2
-        assert parked_token_map(log, "pii") is None
+        assert token_maps_of(log).parked("pii") is None
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("response_format", [{"type": "json_object"}, {"type": "json_schema", "json_schema": {}}])
@@ -3324,7 +3324,7 @@ class TestTokenMap:
     ) -> None:
         guardrail: Final = _pii_guardrail(SimpleQueue(), token_map={PLACEHOLDER: QUOTED_NAME})
         log: Final = _request_log()
-        open_token_map_slot(log, "pii")
+        log.guardrail_token_maps.open_slot("pii")
         await _masked_request(guardrail, log)
 
         reply: Final = await guardrail.apply_guardrail(
@@ -3340,7 +3340,7 @@ class TestTokenMap:
     async def test_tool_call_arguments_are_restored_as_json_and_plain_text_as_written(self) -> None:
         guardrail: Final = _pii_guardrail(SimpleQueue(), token_map={PLACEHOLDER: QUOTED_NAME})
         log: Final = _request_log()
-        open_token_map_slot(log, "pii")
+        log.guardrail_token_maps.open_slot("pii")
         await _masked_request(guardrail, log)
 
         reply: Final = await guardrail.apply_guardrail(
@@ -3368,27 +3368,54 @@ class TestTokenMap:
 
         assert EMAIL not in str(refused.value)
         assert refused.value.status_code == 400
-        assert parked_token_map(log, "pii") is None
+        assert token_maps_of(log).parked("pii") is None
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("fail_on_error", [True, False])
     @pytest.mark.parametrize(
         "token_map",
-        [{PLACEHOLDER: 4111111111111111}, [[PLACEHOLDER, EMAIL]], {"": EMAIL}],
-        ids=["number_value", "list", "empty_placeholder"],
+        [
+            {PLACEHOLDER: 4111111111111111},
+            [[PLACEHOLDER, EMAIL]],
+            {"": EMAIL},
+            {f"<EMAIL_{number}>": EMAIL for number in range(MAX_TOKEN_MAP_ENTRIES + 1)},
+        ],
+        ids=["number_value", "list", "empty_placeholder", "too_many"],
     )
-    async def test_a_malformed_token_map_fails_the_guardrail_without_repeating_what_it_held(
-        self, token_map: object
+    async def test_a_malformed_token_map_refuses_the_request_even_when_failing_open(
+        self, token_map: object, fail_on_error: bool
     ) -> None:
-        guardrail: Final = _pii_guardrail(SimpleQueue(), token_map=token_map)
+        guardrail: Final = _pii_guardrail(SimpleQueue(), token_map=token_map, fail_on_error=fail_on_error)
         log: Final = _request_log()
-        open_token_map_slot(log, "pii")
+        log.guardrail_token_maps.open_slot("pii")
 
-        with pytest.raises(Exception, match="Generic Guardrail API failed: token_map must map") as failed:
+        with pytest.raises(GuardrailRaisedException, match="does not map up to 1000 non-empty") as refused:
             await _masked_request(guardrail, log)
 
-        assert EMAIL not in str(failed.value)
-        assert "4111111111111111" not in str(failed.value)
-        assert parked_token_map(log, "pii") is None
+        assert refused.value.status_code == 400
+        assert not any(held in str(refused.value) for held in (EMAIL, "4111111111111111", "<EMAIL_"))
+        assert token_maps_of(log).parked("pii") is None
+
+    @pytest.mark.asyncio
+    async def test_a_malformed_token_map_refuses_the_request_even_when_the_rest_of_the_answer_is_unusable(self) -> None:
+        def answer(request: httpx.Request) -> httpx.Response:
+            answered: Final = {
+                "action": "GUARDRAIL_INTERVENED",
+                "texts": [f"My email is {PLACEHOLDER}"],
+                "tool_calls": [{"function": "not a function"}],
+                "token_map": "not a map",
+            }
+            return httpx.Response(200, json=answered, request=request)
+
+        guardrail: Final = GenericGuardrailAPI(
+            api_base="https://pii.test.guardrail.com",
+            guardrail_name="pii",
+            fail_on_error=False,
+            async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(answer)),
+        )
+
+        with pytest.raises(GuardrailRaisedException, match="token_map"):
+            await _masked_request(guardrail, _request_log())
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("fail_on_error", [True, False])
@@ -3397,7 +3424,7 @@ class TestTokenMap:
             SimpleQueue(), token_map="not a map", action="BLOCKED", fail_on_error=fail_on_error
         )
         log: Final = _request_log()
-        open_token_map_slot(log, "pii")
+        log.guardrail_token_maps.open_slot("pii")
 
         with pytest.raises(GuardrailRaisedException, match="no personal data here"):
             await _masked_request(guardrail, log)
@@ -3406,13 +3433,13 @@ class TestTokenMap:
     async def test_a_token_map_on_a_reply_answer_is_not_kept(self) -> None:
         guardrail: Final = _pii_guardrail(SimpleQueue())
         log: Final = _request_log()
-        open_token_map_slot(log, "pii")
+        log.guardrail_token_maps.open_slot("pii")
 
         await guardrail.apply_guardrail(
             inputs={"texts": ["a reply"]}, request_data={}, input_type="response", logging_obj=log
         )
 
-        assert parked_token_map(log, "pii") is None
+        assert token_maps_of(log).parked("pii") is None
 
     @pytest.mark.asyncio
     async def test_the_debug_log_of_the_guardrail_answer_leaves_the_token_map_out(
@@ -3422,7 +3449,7 @@ class TestTokenMap:
 
         guardrail: Final = _pii_guardrail(SimpleQueue())
         log: Final = _request_log()
-        open_token_map_slot(log, "pii")
+        log.guardrail_token_maps.open_slot("pii")
 
         verbose_proxy_logger.addHandler(caplog.handler)
         try:
@@ -3442,7 +3469,7 @@ class TestTokenMap:
         guardrail: Final = _pii_guardrail(SimpleQueue())
         log: Final = _request_log()
         request: Final[dict[str, object]] = {"guardrails": ["pii"], "litellm_logging_obj": log}
-        open_token_map_slot(log, "pii")
+        log.guardrail_token_maps.open_slot("pii")
         ran_before: Final = guardrail.runs_post_call_deployment_hook(request)
 
         await _masked_request(guardrail, log)
@@ -3465,7 +3492,7 @@ class TestTokenMap:
         with pytest.raises(GuardrailRaisedException, match="returned a token_map"):
             await guardrail.async_pre_call_deployment_hook(kwargs, CallTypes.acompletion)
 
-        kept: Final = parked_token_map(log, "pii")
+        kept: Final = token_maps_of(log).parked("pii")
         assert kept is None or kept.values == {}
 
     @pytest.mark.asyncio
@@ -3480,12 +3507,12 @@ class TestTokenMap:
             "litellm_logging_obj": log,
             "metadata": {"user_api_key_request_route": "/v1/chat/completions"},
         }
-        open_token_map_slot(log, "pii")
+        log.guardrail_token_maps.open_slot("pii")
         await _masked_request(guardrail, log)
         guardrail.mark_pre_call_hook_ran(kwargs)
 
         await guardrail.async_pre_call_deployment_hook(kwargs, CallTypes.acompletion)
 
-        kept: Final = parked_token_map(log, "pii")
+        kept: Final = token_maps_of(log).parked("pii")
         assert kept is not None and kept.values == {PLACEHOLDER: EMAIL}
         assert received.qsize() == 1
