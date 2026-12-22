@@ -2110,14 +2110,44 @@ def configured_proxy_auth_header(headers: Headers, configured: object) -> str | 
     return configured.lower() if isinstance(configured, str) and configured in headers else None
 
 
-def litellm_auth_header_name(headers: Headers, configured: object = None) -> str:
-    if (selected := configured_proxy_auth_header(headers, configured)) is not None:
-        return selected
-    if "x-litellm-api-key" in headers:
-        return "x-litellm-api-key"
-    if "authorization" in headers:
-        return "authorization"
-    return "x-api-key"
+# Mirrors user_api_key_auth.get_api_key header precedence.
+_PROXY_AUTH_HEADER_PRECEDENCE: Final = tuple(
+    header.value.lower()
+    for header in (
+        SpecialHeaders.custom_litellm_api_key,
+        SpecialHeaders.openai_authorization,
+        SpecialHeaders.azure_authorization,
+        SpecialHeaders.anthropic_authorization,
+        SpecialHeaders.google_ai_studio_authorization,
+        SpecialHeaders.azure_apim_authorization,
+    )
+)
+_ALWAYS_STRIPPED_PROVIDER_HEADERS: Final = frozenset({"authorization", "x-litellm-api-key"})
+
+
+def _strip_bearer(value: str) -> str:
+    stripped: Final = value.strip()
+    parts: Final = stripped.split(None, 1)
+    if parts and parts[0].lower() == "bearer":
+        return parts[1].strip() if len(parts) == 2 else ""
+    return stripped
+
+
+def _matches_proxy_credential(value: str, proxy_credential: str) -> bool:
+    if not proxy_credential:
+        return False
+    candidate: Final = _strip_bearer(value)
+    return bool(candidate) and secrets.compare_digest(candidate.encode(), proxy_credential.encode())
+
+
+def litellm_auth_header_name(headers: Mapping[str, str], configured: object = None) -> str:
+    first_values: Final[dict[str, str]] = {}
+    for name, value in headers.items():
+        first_values.setdefault(name.lower(), value)
+    present: Final = {name for name, value in first_values.items() if value.strip()}
+    if isinstance(configured, str) and configured.lower() in present:
+        return configured.lower()
+    return next((name for name in _PROXY_AUTH_HEADER_PRECEDENCE if name in present), "x-api-key")
 
 
 def forwarded_anthropic_oauth_token(
@@ -2128,9 +2158,8 @@ def forwarded_anthropic_oauth_token(
     forwarded: Final = clean_headers(
         headers,
         litellm_key_header_name=litellm_key_header_name,
-        authenticated_with_header=litellm_auth_header_name(
-            headers, litellm_key_header_name if iap_authenticated else None
-        ),
+        authenticated_with_header=litellm_auth_header_name(headers, litellm_key_header_name),
+        iap_authenticated=iap_authenticated,
     )
     return next(
         (
@@ -2242,22 +2271,22 @@ class _SupportsLower(Protocol):
 
 
 def clean_headers(
-    headers: Headers,
+    headers: Mapping[str, str],
     litellm_key_header_name: object = None,
     forward_llm_provider_auth_headers: bool = False,
     authenticated_with_header: str | None = None,
     *,
     iap_authenticated: bool = False,
-) -> dict[str, str]:
+) -> dict[str, str]:  # mutable-ok: downstream callers mutate returned headers dict
     """
-    Removes litellm api key from headers
+    Removes proxy authentication headers and duplicate proxy credentials from headers.
 
     Args:
         headers: Request headers
         litellm_key_header_name: Custom header name for LiteLLM API key
-        forward_llm_provider_auth_headers: Whether to forward provider auth headers
-        authenticated_with_header: Which header was used for LiteLLM authentication
-            (e.g., "x-litellm-api-key", "authorization", "x-api-key")
+        forward_llm_provider_auth_headers: Whether to forward separate provider auth headers
+        authenticated_with_header: Header used for LiteLLM proxy authentication
+            (resolved via ``litellm_auth_header_name``)
         iap_authenticated: Whether the configured header supplied the IAP JWT.
 
     Returns:
@@ -2266,46 +2295,37 @@ def clean_headers(
     from litellm.llms.anthropic.common_utils import is_anthropic_oauth_key
     from litellm.llms.chatgpt.common_utils import is_chatgpt_oauth_key
 
-    clean_headers: Final = {}
     litellm_key_lower: Final = (
         require_attributes(litellm_key_header_name, _SupportsLower, "lower").lower()
         if litellm_key_header_name is not None
         else None
     )
+    auth_header_lower: Final = authenticated_with_header.lower() if authenticated_with_header is not None else None
     separate_configured_credential: Final = (
-        iap_authenticated
-        and authenticated_with_header is not None
-        and authenticated_with_header.lower() == litellm_key_lower
+        iap_authenticated and auth_header_lower is not None and auth_header_lower == litellm_key_lower
     )
-    for header, value in headers.items():
-        header_lower = header.lower()
-        if matches_proxy_key_header(header, litellm_key_lower):
-            continue
+    raw_proxy_credential: Final = (
+        next((raw for name, raw in headers.items() if name.lower() == auth_header_lower), None)
+        if auth_header_lower is not None
+        else None
+    )
+    proxy_auth_credential: Final = _strip_bearer(raw_proxy_credential) if raw_proxy_credential is not None else ""
 
+    def _keep(header: str, value: str) -> bool:
+        header_lower: Final = header.lower()
+        if matches_proxy_key_header(header, litellm_key_lower) or header_lower == auth_header_lower:
+            return False
         if header_lower == "authorization" and forward_llm_provider_auth_headers and separate_configured_credential:
-            clean_headers[header] = value
-            continue
-
+            return not _matches_proxy_credential(value, proxy_auth_credential)
         if header_lower == "authorization" and (is_anthropic_oauth_key(value) or is_chatgpt_oauth_key(value)):
-            if authenticated_with_header is None or authenticated_with_header.lower() != "authorization":
-                clean_headers[header] = value
-            continue
-        # Special handling for x-api-key: forward it based on authenticated_with_header
-        elif header_lower == "x-api-key":
-            if forward_llm_provider_auth_headers and (
-                authenticated_with_header is None or authenticated_with_header.lower() != "x-api-key"
-            ):
-                clean_headers[header] = value
-        elif forward_llm_provider_auth_headers and header_lower in _SPECIAL_HEADERS_CACHE:
-            if header_lower == "authorization":
-                continue
-            # Never forward x-litellm-api-key (it's for proxy auth only)
-            if header_lower == "x-litellm-api-key":
-                continue
-            clean_headers[header] = value
-        elif header_lower not in _SPECIAL_HEADERS_CACHE:
-            clean_headers[header] = value
-    return clean_headers
+            return not _matches_proxy_credential(value, proxy_auth_credential)
+        if forward_llm_provider_auth_headers and header_lower in _SPECIAL_HEADERS_CACHE:
+            if header_lower in _ALWAYS_STRIPPED_PROVIDER_HEADERS:
+                return False
+            return bool(_strip_bearer(value)) and not _matches_proxy_credential(value, proxy_auth_credential)
+        return header_lower not in _SPECIAL_HEADERS_CACHE
+
+    return {header: value for header, value in headers.items() if _keep(header, value)}
 
 
 def _request_fields(value: object) -> Mapping[str, object]:
@@ -3634,9 +3654,7 @@ def _cleaned_request_headers(
         request.headers,
         litellm_key_header_name=custom_header,
         forward_llm_provider_auth_headers=_forwards_llm_provider_auth_headers(general_settings),
-        authenticated_with_header=litellm_auth_header_name(
-            request.headers, custom_header if iap_authenticated else None
-        ),
+        authenticated_with_header=litellm_auth_header_name(request.headers, custom_header),
         iap_authenticated=iap_authenticated,
     )
     _strip_untrusted_request_header_controls(
