@@ -31818,6 +31818,15 @@
             "notes": "Serper Google Search API. Pricing: $1.00/1k queries (Starter), $0.75/1k (Standard), $0.50/1k (Scale), $0.30/1k (Ultimate)."
         }
     },
+    "gainflow/search": {
+        "input_cost_per_query": 0.002533,
+        "litellm_provider": "gainflow",
+        "mode": "search",
+        "source": "https://gainflow.ai/pricing",
+        "metadata": {
+            "notes": "Gainflow POST /v1/search costs 2 credits. Starter plan is $19 for 15,000 credits, so $0.001267 a credit and $0.002533 a search. Larger plans cost less per credit, and scrape_options adds 1 credit per scraped page. https://gainflow.ai/pricing"
+        }
+    },
     "apiserpent/search": {
         "input_cost_per_query": 0.0006,
         "litellm_provider": "apiserpent",
