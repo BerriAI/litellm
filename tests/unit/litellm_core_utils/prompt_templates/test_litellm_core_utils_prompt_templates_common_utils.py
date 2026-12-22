@@ -27,7 +27,9 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     merge_consecutive_system_messages,
     strip_litellm_internal_message_fields,
     strip_litellm_response_only_fields,
+    defs_expand_past,
     system_messages_first,
+    unpack_defs,
 )
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     flatten_combinators_and_drop_non_python_regex_patterns,
@@ -1574,3 +1576,43 @@ def test_defs_unpacked_counts_the_annotations_next_to_a_ref_against_the_inlining
     }
     with pytest.raises(ValueError, match="byte budget"):
         defs_unpacked(schema, keep_ref_siblings=True)
+
+
+def test_unpack_defs_accepts_a_schema_whose_copies_come_to_exactly_the_budget() -> None:
+    schema: Final = {
+        "type": "object",
+        "properties": {"a": {"$ref": "#/$defs/Outer"}, "b": {"$ref": "#/$defs/Inner"}},
+        "$defs": {
+            "Outer": {"type": "object", "properties": {"inner": {"$ref": "#/$defs/Inner"}}},
+            "Inner": {"type": "array", "items": {"$ref": "#/$defs/Leaf"}},
+            "Leaf": {"type": "string"},
+        },
+    }
+    copied_bytes: Final = unpack_defs(copy.deepcopy(schema), {}, max_inlined_bytes=1_000_000)
+    unpacked: Final = copy.deepcopy(schema)
+
+    unpack_defs(unpacked, {}, max_inlined_bytes=copied_bytes)
+
+    assert unpacked["properties"]["a"] == {
+        "type": "object",
+        "properties": {"inner": {"type": "array", "items": {"type": "string"}}},
+    }
+
+
+def test_defs_expand_past_counts_only_the_definitions_the_schema_body_reaches() -> None:
+    doubling: Final = {
+        **{
+            f"Level{index}": {
+                "type": "object",
+                "properties": {
+                    "left": {"$ref": f"#/$defs/Level{index + 1}"},
+                    "right": {"$ref": f"#/$defs/Level{index + 1}"},
+                },
+            }
+            for index in range(30)
+        },
+        "Level30": {"type": "string"},
+    }
+
+    assert defs_expand_past({"anyOf": [{"$ref": "#/$defs/Level0"}, {"type": "null"}], "$defs": doubling}, 10_000_000)
+    assert not defs_expand_past({"anyOf": [{"type": "string"}, {"type": "null"}], "$defs": doubling}, 10_000_000)

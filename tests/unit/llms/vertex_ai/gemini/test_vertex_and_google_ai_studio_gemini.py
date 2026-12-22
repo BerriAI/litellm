@@ -9,6 +9,7 @@ import re
 import struct
 import tempfile
 import threading
+import tracemalloc
 import uuid
 import wave
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
@@ -600,6 +601,7 @@ def test_tools_whose_defs_inline_past_the_shared_budget_get_a_context_window_err
     assert raised.value.llm_provider == provider
     assert raised.value.status_code == 400
     assert "tool 'second'" in raised.value.message
+    assert "definitions copied for this request" in raised.value.message
 
 
 def test_a_response_schema_whose_defs_inline_past_the_budget_gets_a_context_window_error() -> None:
@@ -639,19 +641,73 @@ def _defs_doubling_at_every_level(depth: int) -> dict[str, object]:
 @pytest.mark.parametrize(
     ("config", "provider"), [(GoogleAIStudioGeminiConfig(), "gemini"), (VertexGeminiConfig(), "vertex_ai")]
 )
-def test_a_small_tool_whose_defs_double_at_every_level_gets_a_context_window_error_naming_the_tool(
+def test_a_small_tool_whose_defs_double_at_every_level_gets_a_context_window_error_without_copying_them(
     config: VertexGeminiConfig, provider: str
 ) -> None:
+    tracemalloc.start()
+    try:
+        with pytest.raises(litellm.ContextWindowExceededError) as raised:
+            config.map_openai_params(
+                non_default_params={"tools": [_function_tool("walk_tree", _defs_doubling_at_every_level(30))]},
+                optional_params={},
+                model="gemini-2.5-flash",
+                drop_params=False,
+            )
+        peak_bytes: Final = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert peak_bytes < 50_000_000
+    assert raised.value.llm_provider == provider
+    assert "tool 'walk_tree'" in raised.value.message
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    ("config", "provider"), [(GoogleAIStudioGeminiConfig(), "gemini"), (VertexGeminiConfig(), "vertex_ai")]
+)
+def test_a_union_root_tool_whose_defs_double_at_every_level_gets_a_context_window_error_before_it_is_sent(
+    config: VertexGeminiConfig, provider: str
+) -> None:
+    tree: Final = _defs_doubling_at_every_level(30)
+    union_root: Final = {"anyOf": [{"$ref": "#/$defs/Level0"}, {"type": "null"}], "$defs": tree["$defs"]}
+
     with pytest.raises(litellm.ContextWindowExceededError) as raised:
         config.map_openai_params(
-            non_default_params={"tools": [_function_tool("walk_tree", _defs_doubling_at_every_level(30))]},
+            non_default_params={"tools": [_function_tool("walk_tree", union_root)]},
             optional_params={},
             model="gemini-2.5-flash",
             drop_params=False,
         )
 
     assert raised.value.llm_provider == provider
+    assert raised.value.status_code == 400
     assert "tool 'walk_tree'" in raised.value.message
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    ("config", "provider"), [(GoogleAIStudioGeminiConfig(), "gemini"), (VertexGeminiConfig(), "vertex_ai")]
+)
+def test_a_response_json_schema_whose_defs_double_at_every_level_gets_a_context_window_error_before_it_is_sent(
+    config: VertexGeminiConfig, provider: str
+) -> None:
+    with pytest.raises(litellm.ContextWindowExceededError) as raised:
+        config.map_openai_params(
+            non_default_params={
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": "tree", "schema": _defs_doubling_at_every_level(30)},
+                }
+            },
+            optional_params={},
+            model="gemini-2.5-flash",
+            drop_params=False,
+        )
+
+    assert raised.value.llm_provider == provider
+    assert raised.value.status_code == 400
+    assert "the response schema" in raised.value.message
 
 
 def test_vertex_ai_response_json_schema_preserves_refs_for_gemini_2():

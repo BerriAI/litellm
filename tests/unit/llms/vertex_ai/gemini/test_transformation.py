@@ -1204,13 +1204,13 @@ def test_a_tool_call_forced_through_extra_body_keeps_a_bare_root_union_tool_as_t
     assert weather == forced_weather
 
 
-def test_a_forced_bare_root_union_tool_whose_defs_inline_past_the_budget_gets_a_context_window_error() -> None:
-    note_bytes: Final = 1_000_000
-    notes: Final = {f"note_{index}": {"$ref": "#/$defs/Note"} for index in range(DEFS_MAX_INLINED_BYTES // note_bytes + 1)}
-    union_tool: Final = {
+def _union_tool_inlining_past_half_the_budget(name: str, note_bytes: int) -> dict[str, object]:
+    note_count: Final = DEFS_MAX_INLINED_BYTES // 2 // note_bytes + 1
+    notes: Final = {f"note_{index}": {"$ref": "#/$defs/Note"} for index in range(note_count)}
+    return {
         "type": "function",
         "function": {
-            "name": "lookup",
+            "name": name,
             "parameters": {
                 "anyOf": [
                     {"type": "object", "properties": notes},
@@ -1220,14 +1220,18 @@ def test_a_forced_bare_root_union_tool_whose_defs_inline_past_the_budget_gets_a_
             },
         },
     }
+
+
+def test_forced_bare_root_union_tools_whose_defs_inline_past_the_shared_budget_get_a_context_window_error() -> None:
+    union_tools: Final = [_union_tool_inlining_past_half_the_budget(name, 1_000_000) for name in ("lookup", "second")]
     optional_params: Final = VertexGeminiConfig().map_openai_params(
-        non_default_params={"tools": [union_tool], "tool_choice": "auto"},
+        non_default_params={"tools": union_tools, "tool_choice": "auto"},
         optional_params={},
         model="gemini-2.5-flash",
         drop_params=False,
     )
 
-    with pytest.raises(litellm.ContextWindowExceededError, match="tool 'lookup'") as raised:
+    with pytest.raises(litellm.ContextWindowExceededError, match="tool 'second'") as raised:
         transformation.transform_request_body(
             messages=[{"role": "user", "content": "Find the record named Atlas"}],
             model="gemini-2.5-flash",
@@ -1245,26 +1249,12 @@ def test_a_forced_bare_root_union_tool_whose_defs_inline_past_the_budget_gets_a_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider", ["gemini", "vertex_ai"])
-async def test_async_builder_refuses_a_forced_union_tool_past_the_defs_budget_without_blocking_the_event_loop(
+async def test_async_builder_refuses_forced_union_tools_past_the_defs_budget_without_blocking_the_event_loop(
     provider: Literal["gemini", "vertex_ai"],
 ) -> None:
-    note_bytes: Final = 500
-    notes: Final = {f"note_{index}": {"$ref": "#/$defs/Note"} for index in range(DEFS_MAX_INLINED_BYTES // note_bytes + 1)}
-    union_tool: Final = {
-        "type": "function",
-        "function": {
-            "name": "lookup",
-            "parameters": {
-                "anyOf": [
-                    {"type": "object", "properties": notes},
-                    {"type": "object", "properties": {"b": {"type": "string"}}},
-                ],
-                "$defs": {"Note": {"type": "string", "description": "x" * note_bytes}},
-            },
-        },
-    }
+    union_tools: Final = [_union_tool_inlining_past_half_the_budget(name, 500) for name in ("lookup", "second")]
     optional_params: Final = VertexGeminiConfig().map_openai_params(
-        non_default_params={"tools": [union_tool], "tool_choice": "auto"},
+        non_default_params={"tools": union_tools, "tool_choice": "auto"},
         optional_params={},
         model="gemini-2.5-flash",
         drop_params=False,
@@ -1298,7 +1288,7 @@ async def test_async_builder_refuses_a_forced_union_tool_past_the_defs_budget_wi
     beats: Final = tuple([beat async for beat in event_loop_beats_until_done_with_gc_paused(build)])
     finished: Final = time.perf_counter()
 
-    with pytest.raises(litellm.ContextWindowExceededError, match="tool 'lookup'"):
+    with pytest.raises(litellm.ContextWindowExceededError, match="tool 'second'"):
         await build
     assert max(later - earlier for earlier, later in pairwise((started, *beats, finished))) < (finished - started) / 2
 

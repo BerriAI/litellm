@@ -334,7 +334,8 @@ def test_normalize_response_schema_drops_integer_enums_past_the_enum_budget(
     )
 
 
-def test_normalize_response_schema_answers_a_context_window_error_when_defs_inline_past_the_budget() -> None:
+@pytest.mark.parametrize("model", ["gemini-1.5-flash", "gemini-2.5-flash"])
+def test_normalize_response_schema_answers_a_context_window_error_when_defs_inline_past_the_budget(model: str) -> None:
     note_bytes: Final = 1_000_000
     notes: Final = {f"note_{index}": {"$ref": "#/$defs/Note"} for index in range(DEFS_MAX_INLINED_BYTES // note_bytes + 1)}
     config_dict: Final = {
@@ -346,6 +347,6 @@ def test_normalize_response_schema_answers_a_context_window_error_when_defs_inli
     }
 
     with pytest.raises(litellm.ContextWindowExceededError, match="the response schema") as raised:
-        GoogleGenAIConfig._normalize_response_schema(config_dict, "gemini-1.5-flash")
+        GoogleGenAIConfig._normalize_response_schema(config_dict, model)
 
     assert raised.value.llm_provider == "gemini"

@@ -136,6 +136,7 @@ from ..common_utils import (
     has_bare_root_union,
     has_const,
     parameters_json_schema_for,
+    raise_if_defs_expand_past_the_limit,
     supports_response_json_schema,
     with_enums_that_fit,
     with_merges_that_fit,
@@ -903,9 +904,13 @@ def _parameters_json_schema(
 ) -> Mapping[str, JsonValue] | None:
     parameters: Final = _caller_parameters(tool)
     json_schema: Final = None if parameters is None else parameters_json_schema_for(parameters, pin_consts)
-    if json_schema is None or declared_function_name(tool) not in forced_function_names:
-        return json_schema
-    return None if has_bare_root_union(json_schema) else json_schema
+    if json_schema is None:
+        return None
+    name: Final = declared_function_name(tool)
+    if name in forced_function_names and has_bare_root_union(json_schema):
+        return None
+    raise_if_defs_expand_past_the_limit(json_schema, f"tool '{name}'")
+    return json_schema
 
 
 def _parameters_json_schemas(
@@ -1788,9 +1793,9 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     built_parameters, merge_budget = build_vertex_schema_within(
                         _openai_function_object["parameters"],
                         merge_budget,
-                        f"tool '{_openai_function_object['name']}'",
                         send_integer_enums=send_integer_enums,
                         pin_consts=pin_consts,
+                        schema_name=f"tool '{_openai_function_object['name']}'",
                     )
                     _openai_function_object["parameters"] = built_parameters
 

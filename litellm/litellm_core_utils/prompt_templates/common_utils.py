@@ -8,6 +8,7 @@ import sys
 import warnings
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from graphlib import CycleError, TopologicalSorter
 from itertools import chain, groupby
 from types import MappingProxyType, ModuleType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar, cast
@@ -1145,6 +1146,89 @@ def _keeps_no_ref(_ref: str, _scope: _DefsScope) -> bool:
     return False
 
 
+def _defs_budget_exceeded(max_inlined_bytes: int) -> DefsInliningBudgetExceededError:
+    return DefsInliningBudgetExceededError(
+        f"unpack_defs: inlined schema exceeded the {max_inlined_bytes:,}-byte budget. Refusing to "
+        f"deep-copy further to prevent schema-bomb resource exhaustion."
+    )
+
+
+def _refs_inlined_under(
+    nodes: Iterable[object], scope: _DefsScope, keeps_ref: Callable[[str, _DefsScope], bool]
+) -> tuple[tuple[str, Mapping[str, object], int], ...] | None:
+    pending: Final[list[object]] = list(nodes)  # mutable-ok: an explicit stack keeps deep nesting off the call stack
+    found: Final[list[tuple[str, Mapping[str, object], int]]] = []  # mutable-ok: filled by the same stack walk
+    while pending:
+        node = pending.pop()
+        if isinstance(node, list):
+            pending.extend(cast("list[object]", node))  # cast-ok: a JSON array
+            continue
+        if not isinstance(node, dict):
+            continue
+        mapping = cast("Mapping[str, object]", node)  # cast-ok: a JSON object
+        ref = mapping.get("$ref")
+        if isinstance(ref, str) and not keeps_ref(ref, scope):
+            resolved = _resolve_in_scope(scope, ref)
+            if resolved is None:
+                continue
+            ref_key, definition = resolved
+            if not isinstance(definition, (dict, bool)):
+                return None
+            target = cast("Mapping[str, object] | bool", definition)  # cast-ok: an object or boolean JSON schema
+            found.append((ref_key, _definition_schema(target), _estimate_json_bytes(mapping)))
+            continue
+        if _local_defs(mapping):
+            return None
+        pending.extend(mapping.values())
+    return tuple(found)
+
+
+def _inlined_bytes_without_copying(
+    schema: Mapping[str, object],
+    root_scope: _DefsScope,
+    keeps_ref: Callable[[str, _DefsScope], bool],
+    cap: int,
+) -> int | None:
+    root_ref: Final = schema.get("$ref")
+    inlines_root: Final = isinstance(root_ref, str) and not keeps_ref(root_ref, root_scope)
+    scope: Final = root_scope if inlines_root else _scope_with_local_defs(root_scope, _local_defs(schema))
+    root_refs: Final = _refs_inlined_under((schema,) if inlines_root else schema.values(), scope, keeps_ref)
+    if root_refs is None:
+        return None
+    own_bytes: Final[dict[str, int]] = {}  # mutable-ok: filled by the walk over reachable definitions
+    refs_by_target: Final[dict[str, tuple[str, ...]]] = {}  # mutable-ok: filled by the same walk
+    pending: Final = list(root_refs)
+    while pending:
+        ref_key, target, _ = pending.pop()
+        if ref_key in own_bytes:
+            continue
+        target_refs = _refs_inlined_under((target,), scope, keeps_ref)
+        if target_refs is None:
+            return None
+        own_bytes[ref_key] = _estimate_json_bytes(target) - sum(ref_bytes for _, _, ref_bytes in target_refs)
+        refs_by_target[ref_key] = tuple(key for key, _, _ in target_refs)
+        pending.extend(target_refs)
+    try:
+        order: Final = tuple(TopologicalSorter(refs_by_target).static_order())
+    except CycleError:
+        return None
+    bytes_per_copy: Final[dict[str, int]] = {}  # mutable-ok: filled in topological order from entries already filled
+    for ref_key in order:
+        bytes_per_copy[ref_key] = min(
+            cap, own_bytes[ref_key] + sum(bytes_per_copy[key] for key in refs_by_target[ref_key])
+        )
+    return min(cap, sum(bytes_per_copy[key] for key, _, _ in root_refs))
+
+
+def defs_expand_past(schema: Mapping[str, object], max_inlined_bytes: int) -> bool:
+    root_defs: Final = _local_defs(schema)
+    if not root_defs:
+        return False
+    body: Final = {key: value for key, value in schema.items() if key not in _DEFS_KEYS}
+    inlined: Final = _inlined_bytes_without_copying(body, (root_defs,), _keeps_no_ref, max_inlined_bytes + 1)
+    return inlined is not None and inlined > max_inlined_bytes
+
+
 def unpack_defs(
     schema: dict,
     defs: dict,
@@ -1187,7 +1271,15 @@ def unpack_defs(
     # Combine the defs handed down by the caller with defs/definitions found on
     # the current node.  Local keys shadow parent keys to match JSON-schema
     # scoping rules.
-    root_defs: Final[_DefsScope] = ({**defs, **_local_defs(schema)},)
+    json_schema: Final = cast("Mapping[str, object]", schema)  # cast-ok: unpack_defs takes untyped JSON
+    caller_defs: Final = cast("Mapping[str, object]", defs)  # cast-ok: unpack_defs takes untyped JSON
+    root_defs: Final[_DefsScope] = ({**caller_defs, **_local_defs(json_schema)},)
+    if max_inlined_bytes is not None and not keep_ref_siblings:
+        inlined_without_copying: Final = _inlined_bytes_without_copying(
+            json_schema, root_defs, keeps_ref, max_inlined_bytes + 1
+        )
+        if inlined_without_copying is not None and inlined_without_copying > max_inlined_bytes:
+            raise _defs_budget_exceeded(max_inlined_bytes)
 
     # Use iterative approach with queue to avoid recursion
     # Each item in queue is (node, parent_container, key/index, active_defs, ref_chain)
@@ -1225,12 +1317,7 @@ def unpack_defs(
                 if max_inlined_bytes is not None:
                     inlined_bytes += _estimate_json_bytes(replacement)
                     if inlined_bytes > max_inlined_bytes:
-                        raise DefsInliningBudgetExceededError(
-                            f"unpack_defs: inlined schema exceeded the "
-                            f"{max_inlined_bytes:,}-byte budget. Refusing to "
-                            f"deep-copy further to prevent schema-bomb "
-                            f"resource exhaustion."
-                        )
+                        raise _defs_budget_exceeded(max_inlined_bytes)
 
                 # Merge defs from the target to capture nested definitions
                 child_defs = _scope_with_local_defs(active_defs, _local_defs(target_schema))

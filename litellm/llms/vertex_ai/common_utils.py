@@ -29,6 +29,7 @@ from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     DEFS_MAX_INLINED_BYTES,
     DefsInliningBudgetExceededError,
+    defs_expand_past,
     unpack_defs,
 )
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo, BaseTokenCounter
@@ -935,6 +936,18 @@ class AnyOfMergeBudget:
 _FULL_MERGE_BUDGET: Final = AnyOfMergeBudget()
 
 
+def _defs_past_limit_error(what_goes_past: str) -> DefsInliningBudgetExceededError:
+    return DefsInliningBudgetExceededError(
+        f"{what_goes_past} past the {DEFS_MAX_INLINED_BYTES:,} byte limit, more than a model context window holds. "
+        "Reference shared $defs less often or flatten the schema."
+    )
+
+
+def raise_if_defs_expand_past_the_limit(json_schema: Mapping[str, object], schema_name: str) -> None:
+    if defs_expand_past(json_schema, DEFS_MAX_INLINED_BYTES):
+        raise _defs_past_limit_error(f"Expanding the $ref definitions of {schema_name} takes it")
+
+
 @contextmanager
 def defs_inlining_errors_as_context_window_errors(model: str, llm_provider: str) -> Generator[None, None, None]:
     try:
@@ -1276,7 +1289,7 @@ def build_vertex_schema(
         lambda may_copy_enums: build_vertex_schema_within(
             deepcopy(parameters),
             AnyOfMergeBudget(may_copy_enums=may_copy_enums),
-            "the response schema",
+            schema_name="the response schema",
             add_property_ordering=add_property_ordering,
             send_integer_enums=send_integer_enums,
             pin_consts=pin_consts,
@@ -1287,10 +1300,11 @@ def build_vertex_schema(
 def build_vertex_schema_within(
     parameters: dict[str, object],
     merge_budget: AnyOfMergeBudget,
-    schema_name: str,
     add_property_ordering: bool = False,
     send_integer_enums: bool = False,
     pin_consts: bool = True,
+    *,
+    schema_name: str,
 ) -> tuple[dict[str, object], AnyOfMergeBudget]:
     # Get valid fields from Schema TypedDict
     valid_schema_fields: Final = set(get_type_hints(Schema).keys())
@@ -1307,10 +1321,8 @@ def build_vertex_schema_within(
             max_inlined_bytes=merge_budget.inlined_defs_bytes_left,
         )
     except DefsInliningBudgetExceededError as error:
-        raise DefsInliningBudgetExceededError(
-            f"Inlining the $ref definitions of {schema_name} goes past the {DEFS_MAX_INLINED_BYTES:,} byte limit on "
-            "copied definitions, more than a model context window holds. "
-            "Reference shared $defs less often or flatten the schema."
+        raise _defs_past_limit_error(
+            f"Inlining the $ref definitions of {schema_name} takes the definitions copied for this request"
         ) from error
     _replace_boolean_subschemas(
         cast(JsonValue, parameters),  # cast-ok: tool and response schemas are JSON request data
@@ -1437,7 +1449,7 @@ def _vertex_parameters(
 ) -> tuple[Mapping[str, JsonValue], AnyOfMergeBudget]:
     stripped: Final = remove_strict_from_schema(remove_additional_properties(deepcopy(dict(json_schema))))
     built, budget_left = build_vertex_schema_within(
-        {**stripped}, merge_budget, schema_name, send_integer_enums=send_integer_enums, pin_consts=False
+        {**stripped}, merge_budget, send_integer_enums=send_integer_enums, pin_consts=False, schema_name=schema_name
     )
     return _JSON_SCHEMA.validate_python(built), budget_left
 
@@ -1538,6 +1550,7 @@ def build_json_schema(parameters: Mapping[str, object], pin_consts: bool = True)
     # are only required for responseSchema (Gemini 1.5) and can break valid
     # JSON Schema by adding conflicting fields to $ref nodes.
     # See: https://blog.google/technology/developers/gemini-api-structured-outputs/
+    raise_if_defs_expand_past_the_limit(parameters, "the response schema")
     schema: Final = deepcopy(dict(parameters))
     if pin_consts:
         _pin_scalar_consts(
