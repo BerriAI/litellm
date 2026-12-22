@@ -597,7 +597,7 @@ class DatabaseURLSettings(BaseSettings):
         Parity with ``construct_database_url_from_env_vars`` in
         ``proxy/utils.py``; ``password`` may be empty for a passwordless URL.
         """
-        quote: Final = urllib.parse.quote_plus
+        quote: Final = partial(urllib.parse.quote, safe="")
         user_p: Final = quote(user)
         name_p: Final = quote(name)
         if password:

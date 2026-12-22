@@ -150,22 +150,11 @@ def test_construct_database_url_from_env_vars_happy_path_no_password(monkeypatch
 def test_construct_database_url_from_env_vars_special_chars_encoded(monkeypatch):
     monkeypatch.setenv("DATABASE_HOST", "db.example.com")
     monkeypatch.setenv("DATABASE_USERNAME", "us er@x")
-    monkeypatch.setenv("DATABASE_PASSWORD", "p@ss/word")
-    monkeypatch.setenv("DATABASE_NAME", "lite/llm")
+    monkeypatch.setenv("DATABASE_PASSWORD", "p@ss/w rd+1")
+    monkeypatch.setenv("DATABASE_NAME", "lite/llm db")
     monkeypatch.delenv("DATABASE_SCHEMA", raising=False)
     result = construct_database_url_from_env_vars()
-    summary = {
-        "result": result,
-        "username_encoded": "us+er%40x" in result,
-        "password_encoded": "p%40ss%2Fword" in result,
-        "name_encoded": "lite%2Fllm" in result,
-    }
-    assert summary == {
-        "result": "postgresql://us+er%40x:p%40ss%2Fword@db.example.com/lite%2Fllm",
-        "username_encoded": True,
-        "password_encoded": True,
-        "name_encoded": True,
-    }
+    assert result == "postgresql://us%20er%40x:p%40ss%2Fw%20rd%2B1@db.example.com/lite%2Fllm%20db"
 
 
 def test_construct_database_url_from_env_vars_with_schema(monkeypatch):
