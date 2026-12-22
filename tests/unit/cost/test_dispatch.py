@@ -17628,3 +17628,41 @@ def test_claude_subscription_prices_cached_input_once() -> None:
         cache_creation_input_tokens=8,
         custom_cost_per_token={"input_cost_per_token": 0.001, "output_cost_per_token": 0.001},
     ) == pytest.approx((1.517, 0.011))
+
+
+@pytest.mark.parametrize("model", ["claude-opus-5-6", "claude-sonnet-5-6"])
+def test_anthropic_google_cloud_claude_5_6_is_priced_at_the_anthropic_rate(
+    _local_model_cost_map: None, model: str
+) -> None:
+    from litellm.types.utils import Usage
+
+    usage: Final = Usage(prompt_tokens=10_000, completion_tokens=500, total_tokens=10_500)
+
+    google_cloud_cost: Final = litellm.cost_per_token(
+        model=model, custom_llm_provider="anthropic_google_cloud", usage_object=usage
+    )
+
+    assert sum(google_cloud_cost) > 0
+    assert google_cloud_cost == pytest.approx(
+        litellm.cost_per_token(model=model, custom_llm_provider="anthropic", usage_object=usage)
+    )
+
+
+def test_anthropic_google_cloud_claude_opus_5_6_fast_mode_is_priced_like_opus_5_5_fast_mode(
+    _local_model_cost_map: None,
+) -> None:
+    from litellm.types.utils import Usage
+
+    standard_usage: Final = Usage(prompt_tokens=10_000, completion_tokens=500, total_tokens=10_500)
+    fast_usage: Final = Usage(prompt_tokens=10_000, completion_tokens=500, total_tokens=10_500)
+    fast_usage.speed = "fast"
+
+    def _cost(model: str, usage: Usage) -> float:
+        return sum(litellm.cost_per_token(model=model, custom_llm_provider="anthropic_google_cloud", usage_object=usage))
+
+    fast_premium: Final = _cost("claude-opus-5-6", fast_usage) / _cost("claude-opus-5-6", standard_usage)
+
+    assert fast_premium > 1
+    assert fast_premium == pytest.approx(
+        _cost("claude-opus-5-5", fast_usage) / _cost("claude-opus-5-5", standard_usage)
+    )

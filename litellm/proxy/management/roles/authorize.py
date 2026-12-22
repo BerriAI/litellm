@@ -64,11 +64,13 @@ def _granted(role: HeldRole) -> frozenset[Permission]:
 
 
 def _is_the_person(caller: UserAPIKeyAuth) -> bool:
-    """An agent's key acts for the agent. A team's admins can reissue its keys, whoever a key names."""
+    """Someone who signed in, or whom an admin's key acts for. No other virtual key carries a person's roles."""
     if caller.agent_id is not None:
         return False
-    signed_in: Final = caller.is_session_token or caller.via_oauth2_introspection
-    return signed_in or caller.token is None or caller.team_id in (None, UI_TEAM_ID)
+    signed_in: Final = caller.is_session_token or caller.via_oauth2_introspection or caller.team_id == UI_TEAM_ID
+    if signed_in or caller.impersonated_by is not None:
+        return True
+    return caller.token is None and caller.jwt_claims is not None
 
 
 async def permissions_from_roles(request: Request, caller: UserAPIKeyAuth) -> frozenset[Permission]:

@@ -601,6 +601,7 @@ _FINISH_REASON_MAP: Final[Mapping[str, OpenAIChatCompletionFinishReason]] = {
     "max_tokens": "length",
     "tool_use": "tool_calls",
     "refusal": "content_filter",
+    "schema_enforcement_failed": "length",
     "compaction": "length",
     "pause_turn": "length",
     "model_context_window_exceeded": "length",

@@ -131,6 +131,7 @@ from litellm.utils import (
     get_valid_models,
     is_cached_message,
     is_prompt_caching_valid_prompt,
+    remove_strict_from_schema,
     trim_messages,
     validate_and_fix_openai_messages,
     validate_chat_completion_tool_choice,
@@ -14042,3 +14043,19 @@ def test_the_error_tracker_breadcrumb_for_a_call_does_not_print_the_caller_s_ote
     assert "'litellm_parent_otel_span': 'placeholder'" in breadcrumbs[0]
     assert repr(span) not in breadcrumbs[0]
     assert metadata["litellm_parent_otel_span"] is span
+
+
+@pytest.mark.parametrize("name_map", ["properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies"])
+def test_remove_strict_from_schema_keeps_a_schema_named_strict_and_drops_the_keyword(name_map: str) -> None:
+    schema: Final = {
+        "type": "object",
+        "strict": True,
+        name_map: {"strict": {"type": "object", "strict": True}, "query": {"type": "string"}},
+        "required": ["strict", "query"],
+    }
+
+    assert remove_strict_from_schema(schema) == {
+        "type": "object",
+        name_map: {"strict": {"type": "object"}, "query": {"type": "string"}},
+        "required": ["strict", "query"],
+    }
