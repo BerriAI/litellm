@@ -17,6 +17,10 @@ _SECONDS: Final = TypeAdapter(float)
 _NO_PARAMS: Final[Mapping[str, object]] = MappingProxyType({})
 
 
+def _is_blank(value: object) -> bool:
+    return isinstance(value, str) and not value.strip()
+
+
 def resolve_pass_through_request_timeout(
     endpoint_timeout: float | None = None,
 ) -> float:
@@ -88,5 +92,5 @@ def resolve_llm_passthrough_timeout(
         router_timeout,
         get_configured_request_timeout(),
     )
-    winner: Final = next((val for val in candidates if val is not None), None)
+    winner: Final = next((val for val in candidates if val is not None and not _is_blank(val)), None)
     return resolve_pass_through_request_timeout() if winner is None else _SECONDS.validate_python(winner)

@@ -330,6 +330,7 @@ async def test_opt_out_is_shared_and_config_false_cannot_be_overridden(fixture: 
     assert response.json() == {
         "enabled": True,
         "model_deprecations_enabled": True,
+        "prompt_cache_alerts_enabled": False,
         "alerts_used": 0,
         "alert_limit": None if os.environ.get("LITELLM_LICENSE") else FREE_ALERT_LIMIT,
         "disabled_by_config": False,

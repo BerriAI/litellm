@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 import re
 import sys
@@ -86,6 +87,55 @@ from litellm.types.utils import (
     oauth_token_exchange_litellm_params,
 )
 from litellm.types.videos.main import DecodedVideoId
+
+_PASS_THROUGH_AUTH_FLAG: Final = TypeAdapter(bool)
+
+
+# interface-ok: registration and request checks must agree on explicit auth values
+def pass_through_auth_enabled(endpoint: Mapping[str, object], *, default: bool) -> bool:
+    try:
+        return _PASS_THROUGH_AUTH_FLAG.validate_python(endpoint.get("auth", default))
+    except ValidationError:
+        # Legacy raw YAML treats unrecognized values as public.
+        return False
+
+
+def pass_through_entry_serves(endpoint: Mapping[str, object], route: str, request: Request) -> bool:
+    if endpoint.get("path", "") != route:
+        return False
+    methods: Final = endpoint.get("methods")
+    if not isinstance(methods, (list, tuple)) or not methods:
+        return True
+    method: Final = request.scope.get("method")
+    return isinstance(method, str) and method.upper() in (
+        str(m).upper() for m in _LIST_ENTRIES.validate_python(methods)
+    )
+
+
+def pass_through_serving_entries(
+    endpoints: Sequence[object], route: str, request: Request
+) -> tuple[Mapping[str, object], ...]:
+    """The proxy falls back to GET when no route handles HEAD directly."""
+    entries: Final = tuple(
+        cast(Mapping[str, object], endpoint)  # cast-ok: pass-through config keys are field names
+        for endpoint in endpoints
+        if isinstance(endpoint, dict)
+    )
+    serving: Final = tuple(endpoint for endpoint in entries if pass_through_entry_serves(endpoint, route, request))
+    if not entries or serving:
+        return serving
+    method: Final[object] = request.scope.get("method")
+    if not isinstance(method, str) or method.upper() != "HEAD":
+        return serving
+    as_get: Final = Request(scope={**request.scope, "method": "GET"})
+    return tuple(endpoint for endpoint in entries if pass_through_entry_serves(endpoint, route, as_get))
+
+
+def pass_through_request_is_open(
+    endpoints: Sequence[object], route: str, request: Request, *, default_auth: bool
+) -> bool:
+    serving: Final = pass_through_serving_entries(endpoints, route, request)
+    return bool(serving) and not any(pass_through_auth_enabled(endpoint, default=default_auth) for endpoint in serving)
 
 
 def is_unauthorized_error(exception: BaseException | None) -> bool:
@@ -342,7 +392,13 @@ def _model_group_deployments(
 
 
 _VERTEX_TARGET_READING_PROVIDERS: Final[frozenset[str]] = frozenset(
-    (LlmProviders.VERTEX_AI.value, LlmProviders.VERTEX_AI_BETA.value, LlmProviders.GEMINI.value, LlmProviders.GDC.value)
+    (
+        LlmProviders.VERTEX_AI.value,
+        LlmProviders.VERTEX_AI_BETA.value,
+        LlmProviders.GEMINI.value,
+        LlmProviders.GDC.value,
+        LlmProviders.ANTHROPIC_GOOGLE_CLOUD.value,
+    )
 )
 
 
@@ -659,6 +715,8 @@ _BANNED_REQUEST_BODY_PARAMS: Final[tuple[str, ...]] = (
     # SDK-only field; also rejected outright in is_request_body_safe.
     "model_list",
     "vertex_ai_credentials",
+    # The deployment or saved credential determines subscription billing.
+    "anthropic_auth_type",
     # Per-user GitHub Copilot connection slots: the mode is decided by the
     # stored credential's values and the caller's connection by the proxy's own
     # secret_fields, so a body-supplied value could only spoof either.
@@ -860,6 +918,32 @@ def _banned_param_error(param: str) -> ValueError:
     )
 
 
+def _is_credential_document(api_key: object) -> bool:
+    """Recognize objects, including the two JSON layers accepted by SAP service keys."""
+    if isinstance(api_key, str) and not api_key.lstrip().startswith(("{", '"')):
+        return False
+    if not isinstance(api_key, (str, bytes, bytearray)):
+        return isinstance(api_key, Mapping)
+    try:
+        decoded: Final = _DECODED_JSON.validate_python(json.loads(api_key))
+        return isinstance(decoded, dict) or (isinstance(decoded, str) and isinstance(json.loads(decoded), dict))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return False
+    except (RecursionError, ValueError):
+        # Fail closed when the JSON decoder hits its nesting or integer limit.
+        return True
+
+
+def reject_unopted_credential_document(api_key: object, general_settings: Mapping[str, object]) -> None:
+    """A fallback may use a different provider, so a model group's permission cannot authorize a document."""
+    if general_settings.get("allow_client_side_credentials") is not True and _is_credential_document(api_key):
+        raise ValueError(
+            "Rejected Request: api_key is not allowed in request body or forwarded x-api-key headers as a JSON object. "
+            "Set `general_settings.allow_client_side_credentials: true` in config.yaml to allow credential documents. "
+            "This proxy-wide setting also permits other credential and endpoint overrides."
+        )
+
+
 def _check_banned_params(
     body: Mapping[str, object],
     general_settings: Mapping[str, object],
@@ -890,6 +974,8 @@ def _check_banned_params(
         reject_federated_credential_reference(body)
         if rejects_secret_references:
             _reject_secret_references(body)
+    if "api_key" in body:
+        reject_unopted_credential_document(body["api_key"], general_settings)
     for param in banned_params:
         if param not in body:
             continue

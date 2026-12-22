@@ -452,6 +452,10 @@ func createOrUpdateModel(d *schema.ResourceData, m interface{}, isUpdate bool) e
 		},
 		Additional: make(map[string]interface{}),
 	}
+	// On update, access_groups goes only through the PATCH below so an omitted attribute never resends stale state.
+	if !isUpdate {
+		modelReq.ModelInfo.AccessGroups = expandStringList(d.Get("access_groups").(*schema.Set).List())
+	}
 
 	endpoint := endpointModelNew
 	if limit, ok := d.GetOk("batch_enqueued_token_limit"); ok && (!isUpdate || d.HasChange("batch_enqueued_token_limit")) {
@@ -488,6 +492,12 @@ func createOrUpdateModel(d *schema.ResourceData, m interface{}, isUpdate bool) e
 		}
 	}
 
+	if isUpdate && d.HasChange("access_groups") {
+		if err := patchModelAccessGroups(client, modelID, expandStringList(d.Get("access_groups").(*schema.Set).List())); err != nil {
+			return fmt.Errorf("failed to update model access_groups: %w", err)
+		}
+	}
+
 	d.SetId(modelID)
 
 	log.Printf("[INFO] Model created with ID %s. Starting retry mechanism to read the model...", modelID)
@@ -515,6 +525,21 @@ func patchModelClearedLiteLLMParams(client *Client, modelID string, keys []strin
 func patchModelDisplayName(client *Client, modelID, displayName string) error {
 	resp, err := MakeRequest(client, "PATCH", fmt.Sprintf(endpointModelPatch, url.PathEscape(modelID)), ModelInfoPatch{
 		ModelInfo: ModelInfoPatchFields{ID: modelID, DisplayName: displayName},
+	})
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, err = handleAPIResponse(resp, nil, client)
+	return err
+}
+
+func patchModelAccessGroups(client *Client, modelID string, groups []string) error {
+	if groups == nil {
+		groups = []string{}
+	}
+	resp, err := MakeRequest(client, "PATCH", fmt.Sprintf(endpointModelPatch, url.PathEscape(modelID)), ModelAccessGroupsPatch{
+		ModelInfo: ModelAccessGroupsPatchFields{ID: modelID, AccessGroups: groups},
 	})
 	if err != nil {
 		return err
@@ -580,6 +605,7 @@ func resourceLiteLLMModelRead(d *schema.ResourceData, m interface{}) error {
 	if err := d.Set("batch_enqueued_token_limit", modelResp.ModelInfo.BatchEnqueuedTokenLimit); err != nil {
 		return err
 	}
+	d.Set("access_groups", modelResp.ModelInfo.AccessGroups)
 
 	// Preserve credential name from state since it might not be returned by API
 	d.Set("litellm_credential_name", d.Get("litellm_credential_name").(string))

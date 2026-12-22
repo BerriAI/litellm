@@ -130,6 +130,8 @@ The following arguments are supported:
 
 * `display_name` - (Optional) string. Human-readable name stored in `model_info.display_name` and returned as `display_name` by `/v1/models`, so clients such as Claude Code and Claude Desktop show it in their model picker instead of `model_name`. When unset, clients fall back to `model_name`.
 
+* `access_groups` - (Optional, Computed) set of strings. Model access groups stored in `model_info.access_groups`. A key or team whose `models` list contains a group name can use every model tagged with it. When set, it is the model's full list of groups, so groups added to the model any other way are removed on the next apply, and `[]` removes them all. When omitted, Terraform leaves the model's groups alone and shows no diff for them, so removing the attribute from configuration does not remove the groups from the model. Do not combine this attribute with a `litellm_access_group` that targets this model or manages a group named here. Each resource treats its own list as complete, so the access group removes the model from the group on its apply, the model adds itself back on its own apply, and keys scoped to that group lose access in between. A `litellm_access_group` created after the model also fails with 409 when its name is already on a model.
+
 * `mode` - (Optional) string. The intended use of the model. Valid values are:
   * `completion`
   * `embedding`
@@ -145,7 +147,6 @@ The following arguments are supported:
   * `ocr`
   * `search`
   * `video_generation`
-  * `evaluation`
   * `decisions`
   * `extraction`
 

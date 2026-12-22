@@ -282,6 +282,7 @@ describe("provider_info_helpers", () => {
       const knownLogolessProviders = [
         Providers.AUTO_ROUTER,
         Providers.Bespoke,
+        Providers.Bivia,
         Providers.BYTEZ,
         Providers.CLARIFAI,
         Providers.Cognition,
@@ -327,6 +328,16 @@ describe("provider_info_helpers", () => {
     it("should resolve the Tencent provider to its bundled logo", () => {
       const { logo } = getProviderLogoAndName("tencent");
       expect(logo).toContain("tencent");
+    });
+
+    it("should resolve the eevo slug and Eevo enum key to the Eevo name and bundled logo", () => {
+      const fromSlug = getProviderLogoAndName("eevo");
+      expect(fromSlug.displayName).toBe(Providers.Eevo);
+      expect(fromSlug.logo).toContain("eevo");
+
+      const fromEnumKey = getProviderLogoAndName("Eevo");
+      expect(fromEnumKey.displayName).toBe(Providers.Eevo);
+      expect(fromEnumKey.logo).toBe(fromSlug.logo);
     });
 
     it("should resolve the typesafe slug and TypeSafe enum key to the TypeSafe name and bundled logo", () => {
@@ -474,6 +485,8 @@ describe("provider_info_helpers", () => {
     it.each([
       [Providers.Laya, "laya/english"],
       [Providers.Bespoke, "bespoke/nimble"],
+      [Providers.Eevo, "eevo/eevo-1"],
+      [Providers.Bivia, "bivia/dec-1"],
     ])("should return the %s decisions model placeholder", (provider, placeholder) => {
       expect(getPlaceholder(provider)).toBe(placeholder);
     });
@@ -630,7 +643,7 @@ describe("provider_info_helpers", () => {
 
     it("lists Parallel decision models with their provider and model placeholder", () => {
       const modelMap = {
-        "parallel_ai/decision": { litellm_provider: "parallel_ai", mode: "evaluation" },
+        "parallel_ai/decision": { litellm_provider: "parallel_ai", mode: "decisions" },
       };
 
       expect(getProviderModels("PARALLEL_AI", modelMap)).toEqual(["parallel_ai/decision"]);
@@ -640,8 +653,8 @@ describe("provider_info_helpers", () => {
 
     it("lists Nace decision models and resolves the provider name and model placeholder", () => {
       const modelMap = {
-        "nace/drex-latest": { litellm_provider: "nace", mode: "evaluation" },
-        "typesafe/jev-latest": { litellm_provider: "typesafe", mode: "evaluation" },
+        "nace/drex-latest": { litellm_provider: "nace", mode: "decisions" },
+        "typesafe/jev-latest": { litellm_provider: "typesafe", mode: "decisions" },
       };
       expect(getProviderModels(Providers.Nace, modelMap)).toEqual(["nace/drex-latest"]);
       expect(getProviderLogoAndName("nace").displayName).toBe("Nace");
@@ -650,9 +663,9 @@ describe("provider_info_helpers", () => {
 
     it("should list only typesafe decision models for the 'TypeSafe' provider key, not the OpenRouter-hosted one", () => {
       const modelMap = {
-        "typesafe/jev-latest": { litellm_provider: "typesafe", mode: "evaluation" },
+        "typesafe/jev-latest": { litellm_provider: "typesafe", mode: "decisions" },
         "typesafe/jev-preview": { litellm_provider: "typesafe", mode: "decisions" },
-        "openrouter/typesafe/jev-1.13": { litellm_provider: "openrouter", mode: "evaluation" },
+        "openrouter/typesafe/jev-1.13": { litellm_provider: "openrouter", mode: "decisions" },
         "strands_decider/strands-decider-2B-hobson-v19": { litellm_provider: "strands_decider", mode: "decisions" },
       };
       expect(getProviderModels("TypeSafe" as Providers, modelMap)).toEqual([
@@ -669,7 +682,7 @@ describe("provider_info_helpers", () => {
           supported_endpoints: ["/v1/chat/completions", "/v1/decisions"],
         },
         "empiriolabs/qwen3-7-plus": { litellm_provider: "empiriolabs", mode: "chat" },
-        "typesafe/jev-latest": { litellm_provider: "typesafe", mode: "evaluation" },
+        "typesafe/jev-latest": { litellm_provider: "typesafe", mode: "decisions" },
       };
       expect(getProviderModels("EMPIRIOLABS" as Providers, modelMap)).toEqual([
         "empiriolabs/aplomb-1",
@@ -682,8 +695,8 @@ describe("provider_info_helpers", () => {
     it("should list only strands_decider models for the 'StrandsDecider' provider key", () => {
       const modelMap = {
         "strands_decider/strands-decider-2B-hobson-v19": { litellm_provider: "strands_decider", mode: "decisions" },
-        "typesafe/jev-latest": { litellm_provider: "typesafe", mode: "evaluation" },
-        "openrouter/typesafe/jev-1.13": { litellm_provider: "openrouter", mode: "evaluation" },
+        "typesafe/jev-latest": { litellm_provider: "typesafe", mode: "decisions" },
+        "openrouter/typesafe/jev-1.13": { litellm_provider: "openrouter", mode: "decisions" },
       };
       expect(getProviderModels("StrandsDecider" as Providers, modelMap)).toEqual([
         "strands_decider/strands-decider-2B-hobson-v19",
@@ -719,6 +732,17 @@ describe("provider_info_helpers", () => {
       expect(result).toContain("bedrock_mantle/openai.gpt-5.5");
       expect(result).not.toContain("bedrock-base");
       expect(result).not.toContain("bedrock-converse-model");
+    });
+
+    it("should keep Anthropic and Anthropic on Google Cloud models in separate lists", () => {
+      const modelMap = {
+        "claude-opus-5-5": { litellm_provider: "anthropic" },
+        "anthropic_google_cloud/claude-opus-5-5": { litellm_provider: "anthropic_google_cloud" },
+      };
+      expect(getProviderModels("Anthropic" as Providers, modelMap)).toEqual(["claude-opus-5-5"]);
+      expect(getProviderModels("ANTHROPIC_GOOGLE_CLOUD" as Providers, modelMap)).toEqual([
+        "anthropic_google_cloud/claude-opus-5-5",
+      ]);
     });
 
     it("should include fireworks_ai-embedding-models when called with 'FireworksAI' provider key", () => {

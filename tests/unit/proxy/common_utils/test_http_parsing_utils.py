@@ -14,6 +14,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi import Request as Request_http_parsing
 from fastapi.testclient import TestClient
+from python_multipart.multipart import parse_options_header
 from starlette.datastructures import FormData, Headers, UploadFile
 from starlette.requests import Request
 from starlette.types import Message
@@ -34,6 +35,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     is_form_content_type,
     numeric_form_fields,
     populate_request_with_path_params,
+    read_json_route_body,
     read_raw_json_body,
     read_request_body,
     read_request_path_params,
@@ -135,8 +137,8 @@ async def test_read_request_body_rejects_non_objects_from_json_fallback(body: by
 async def test_pass_through_body_validation_preserves_bytes(dispatch: str, body: bytes, invalid_unicode: bool) -> None:
     from fastapi.routing import APIRoute
 
-    from litellm.integrations.lens.proxy.pages import lens_request
     from litellm.integrations.lens.proxy.buffering import LensRoute
+    from litellm.integrations.lens.proxy.pages import lens_request
     from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import vertex_proxy_route
     from litellm.proxy.pass_through_endpoints.pass_through_endpoints import create_pass_through_route
 
@@ -437,6 +439,37 @@ async def test_form_data_with_invalid_json_metadata() -> None:
         await read_request_body(mock_request)
     assert exc_info.value.code == "400"
     assert exc_info.value.param == "metadata"
+
+
+def _multipart_request(fields: Mapping[str, str]) -> MagicMock:
+    request: Final = MagicMock()
+    request.form = AsyncMock(return_value=FormData(fields))
+    request.headers = {"content-type": "multipart/form-data"}
+    request.scope = {}
+    request.state._cached_headers = None
+    return request
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field", "raw", "expected"),
+    [
+        ("fallbacks", '["backup"]', ["backup"]),
+        ("fallbacks", '[{"primary": ["backup"]}]', [{"primary": ["backup"]}]),
+        ("context_window_fallbacks", '[{"primary": ["backup"]}]', [{"primary": ["backup"]}]),
+        ("content_policy_fallbacks", '[{"primary": ["backup"]}]', [{"primary": ["backup"]}]),
+    ],
+)
+async def test_form_data_fallback_fields_are_decoded_to_lists(field: str, raw: str, expected: list[object]) -> None:
+    result: Final = await read_request_body(_multipart_request({"model": "primary", field: raw}))
+    assert result == {"model": "primary", field: expected}, result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw", ["backup", '"backup"', '{"primary": ["backup"]}', '["backup"', "null", ""])
+async def test_form_data_fallbacks_that_are_not_a_json_array_stay_as_sent(raw: str) -> None:
+    result: Final = await read_request_body(_multipart_request({"model": "primary", "fallbacks": raw}))
+    assert result == {"model": "primary", "fallbacks": raw}, result
 
 
 @pytest.mark.asyncio
@@ -836,12 +869,11 @@ async def test_json_numbers_keep_the_digits_and_type_the_client_sent(body: bytes
     "body",
     [pytest.param(b'{"n":12345678901234567890123,"text":"\\ud800"}', id="lone-surrogate")],
 )
-async def test_invalid_json_holding_a_large_integer_is_still_rejected(body: bytes):
+@pytest.mark.parametrize("content_type", ["application/json", "application/x-protobuf"])
+async def test_invalid_json_holding_a_large_integer_is_still_rejected(body: bytes, content_type: str):
     with pytest.raises(ProxyException) as exc_info:
-        await read_request_body(_starlette_request(body, "application/json"))
+        await read_request_body(_starlette_request(body, content_type))
     assert exc_info.value.code == "400"
-
-    assert await read_request_body(_starlette_request(body, "application/x-protobuf")) == {}
 
 
 @pytest.mark.asyncio
@@ -1947,3 +1979,623 @@ def test_read_request_path_params_returns_mappings_and_drops_non_mapping_metadat
 
 def test_read_request_path_params_without_request_is_none() -> None:
     assert read_request_path_params(None) is None
+
+
+@pytest.mark.asyncio
+async def test_a_json_route_body_read_that_fails_under_a_json_label_keeps_its_own_error() -> None:
+    request: Final = _starlette_request(b'{"model": "m"}', "application/json")
+    async for _ in request.stream():
+        pass
+
+    with pytest.raises(RuntimeError, match="Stream consumed"):
+        await read_json_route_body(request)
+
+
+@pytest.mark.asyncio
+async def test_a_form_labelled_json_route_body_auth_did_not_read_is_returned_as_sent() -> None:
+    body: Final = b'{"model": "m"}'
+
+    assert await read_json_route_body(_starlette_request(body, "application/x-www-form-urlencoded")) == body
+
+
+_CHECKED_FIELDS: Final = {"model": "model-a", "api_base": "http://other-host"}
+_CHECKED_JSON: Final = json.dumps(_CHECKED_FIELDS)
+_CHECKED_BOUNDARY: Final = "checked-boundary"
+_REFUSED: Final = "400"
+_STARLETTE_FORM_TYPES: Final = (b"multipart/form-data", b"application/x-www-form-urlencoded")
+
+
+def _multipart_body(boundary: str) -> bytes:
+    fields: Final = "".join(
+        f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'
+        for name, value in _CHECKED_FIELDS.items()
+    )
+    return f"{fields}--{boundary}--\r\n".encode()
+
+
+_FORM_BODY: Final = _multipart_body(_CHECKED_BOUNDARY)
+_JSON_WITH_NAN: Final = b'{"model": "model-a", "api_base": "http://other-host", "score": NaN}'
+_JSON_WITH_ENCODED_SURROGATE: Final = b'{"model": "model-a", "api_base": "http://other-host", "note": "x\xed\xa0\x80y"}'
+_JSON_WITH_ESCAPED_SURROGATE: Final = b'{"model": "model-a", "api_base": "http://other-host", "note": "x\\ud800y"}'
+_JSON_WITH_ENCODED_SURROGATE_PAIR: Final = (
+    b'{"model": "model-a", "api_base": "http://other-host", "note": "\xed\xa0\xbd\xed\xb8\x80"}'
+)
+_JSON_WITH_COLLIDING_KEYS: Final = b'{"model": "model-a", "mo\xed\xa0\x80del": "model-b"}'
+_MISLABELLED_BINARY: Final = b"\x00\x01\x00\x00\x00\x0a\x00\x80\x00\x03\xff\xfe\x80\x81"
+_OVER_THE_REPAIR_LIMIT_MB: Final = 100 / (1024 * 1024)
+_PADDING: Final = b"x" * 100
+_PADDED_NAN_JSON: Final = _JSON_WITH_NAN.replace(b"NaN", b'NaN, "pad": "' + _PADDING + b'"')
+_PADDED_JSON: Final = _CHECKED_JSON.replace("}", f', "pad": "{_PADDING.decode()}"' + "}")
+_UNDECLARED_ENCODINGS: Final = {
+    "utf-8-bom": b"\xef\xbb\xbf" + _CHECKED_JSON.encode(),
+    "utf-16-le-without-bom": _CHECKED_JSON.encode("utf-16-le"),
+    "utf-32-le-without-bom": _CHECKED_JSON.encode("utf-32-le"),
+}
+
+
+def _undeclared_encoding_rows(label: str, label_id: str) -> tuple[object, ...]:
+    return tuple(
+        pytest.param(label, body, _CHECKED_FIELDS, None, id=f"{name}-under-{label_id}")
+        for name, body in _UNDECLARED_ENCODINGS.items()
+    )
+
+
+def _request_with(body: bytes, content_type: str | None) -> Request:
+    headers: Final = [] if content_type is None else [(b"content-type", content_type.encode())]
+    chunks: Final = iter((body,))
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": next(chunks, b""), "more_body": False}
+
+    scope: Final = {
+        "type": "http",
+        "method": "POST",
+        "path": "/v1/rerank",
+        "headers": headers,
+        "query_string": b"",
+    }
+    return Request(scope, receive)
+
+
+async def _form_values(body: bytes, content_type: str | None) -> object:
+    try:
+        return dict(await _request_with(body, content_type).form())
+    except Exception:
+        return None
+
+
+def _json_values(reader: Callable[[bytes], object], body: bytes) -> object:
+    try:
+        return reader(body)
+    except (ValueError, RecursionError):
+        return None
+
+
+async def _handler_values(body: bytes, content_type: str | None) -> Mapping[str, object]:
+    raw_bytes_survive_sign_in: Final = parse_options_header(content_type)[0] not in _STARLETTE_FORM_TYPES
+    raw_readers: Final = {"meteorjson.loads": meteorjson.loads, "json.loads": json.loads}
+    readings: Final = {
+        "request.form": await _form_values(body, content_type),
+        **{name: _json_values(reader, body) for name, reader in raw_readers.items() if raw_bytes_survive_sign_in},
+    }
+    return {name: value for name, value in readings.items() if isinstance(value, dict) and value}
+
+
+async def _signed_in(request: Request) -> Mapping[str, object] | str:
+    try:
+        return await read_request_body(request)
+    except ProxyException as refused:
+        return str(refused.code)
+
+
+def _stable(parsed: object) -> str:
+    return json.dumps(parsed, sort_keys=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content_type, body, expected, repair_limit_mb",
+    [
+        pytest.param(
+            "Multipart/Form-data; boundary=x",
+            _CHECKED_JSON.encode(),
+            _CHECKED_FIELDS,
+            None,
+            id="mixed-case-form-label-with-parameter",
+        ),
+        pytest.param(
+            "application/json",
+            _CHECKED_JSON.encode("utf-16"),
+            _CHECKED_FIELDS,
+            None,
+            id="utf-16-with-bom",
+        ),
+        pytest.param(
+            "application/json",
+            _CHECKED_JSON.encode("utf-16-le"),
+            _REFUSED,
+            None,
+            id="utf-16-le-without-bom",
+        ),
+        pytest.param(
+            "application/json",
+            _CHECKED_JSON.encode("utf-32"),
+            _CHECKED_FIELDS,
+            None,
+            id="utf-32-with-bom",
+        ),
+        pytest.param(
+            "application/json",
+            b"\xef\xbb\xbf" + _CHECKED_JSON.encode(),
+            _REFUSED,
+            None,
+            id="utf-8-with-bom",
+        ),
+        pytest.param(
+            "application/json",
+            _JSON_WITH_ENCODED_SURROGATE,
+            _REFUSED,
+            None,
+            id="utf-8-with-encoded-lone-surrogate",
+        ),
+        pytest.param(
+            "application/x-protobuf",
+            _JSON_WITH_ENCODED_SURROGATE,
+            _REFUSED,
+            None,
+            id="encoded-lone-surrogate-under-x-protobuf",
+        ),
+        pytest.param(
+            "application/x-protobuf",
+            _JSON_WITH_ESCAPED_SURROGATE,
+            _REFUSED,
+            None,
+            id="escaped-lone-surrogate-under-x-protobuf",
+        ),
+        pytest.param(
+            "application/json",
+            _JSON_WITH_ENCODED_SURROGATE_PAIR,
+            _REFUSED,
+            None,
+            id="encoded-surrogate-pair-under-json",
+        ),
+        pytest.param(
+            "application/json",
+            _JSON_WITH_ESCAPED_SURROGATE.decode().encode("utf-16"),
+            _REFUSED,
+            None,
+            id="utf-16-escaped-lone-surrogate-under-json",
+        ),
+        pytest.param(
+            "application/json",
+            _JSON_WITH_COLLIDING_KEYS,
+            _REFUSED,
+            None,
+            id="key-colliding-after-surrogate-removal",
+        ),
+        *_undeclared_encoding_rows("application/x-protobuf", "x-protobuf"),
+        *_undeclared_encoding_rows("Multipart/Form-Data; boundary=x", "unparsed-form-label"),
+        pytest.param("application/json", _MISLABELLED_BINARY, {}, None, id="mislabelled-binary-under-json"),
+        pytest.param(
+            "Application/X-WWW-Form-Urlencoded; charset=UTF-8",
+            _CHECKED_JSON.encode(),
+            _CHECKED_FIELDS,
+            None,
+            id="mixed-case-urlencoded-label-with-parameter",
+        ),
+        pytest.param(
+            "Multipart/Form-data; boundary=x",
+            _multipart_body("x"),
+            {},
+            None,
+            id="mixed-case-form-label-with-parameter-real-multipart",
+        ),
+        pytest.param(
+            "application/x-protobuf",
+            _JSON_WITH_NAN,
+            {**_CHECKED_FIELDS, "score": float("nan")},
+            None,
+            id="nan-json-under-x-protobuf",
+        ),
+        pytest.param(
+            "application/protobuf",
+            _CHECKED_JSON.encode("utf-16"),
+            _CHECKED_FIELDS,
+            None,
+            id="utf-16-json-under-protobuf",
+        ),
+        pytest.param(
+            f"multipart/form-data; boundary={_CHECKED_BOUNDARY}",
+            _FORM_BODY,
+            _CHECKED_FIELDS,
+            None,
+            id="lowercase-form-label-real-multipart",
+        ),
+        pytest.param(
+            "application/x-www-form-urlencoded",
+            b"model=model-a&api_base=http%3A%2F%2Fother-host",
+            _CHECKED_FIELDS,
+            None,
+            id="urlencoded-form",
+        ),
+        pytest.param(
+            "Multipart/Form-Data",
+            _FORM_BODY,
+            _REFUSED,
+            None,
+            id="mixed-case-form-label-without-parameter",
+        ),
+        pytest.param(
+            "application/json",
+            _CHECKED_JSON.encode(),
+            _CHECKED_FIELDS,
+            None,
+            id="utf-8-json",
+        ),
+        pytest.param(
+            "text/plain",
+            _CHECKED_JSON.encode(),
+            _CHECKED_FIELDS,
+            None,
+            id="utf-8-json-as-text",
+        ),
+        pytest.param(
+            None,
+            _CHECKED_JSON.encode(),
+            _CHECKED_FIELDS,
+            None,
+            id="utf-8-json-without-content-type",
+        ),
+        pytest.param(
+            "application/x-protobuf",
+            b"\x0a\x05hello\x10\x96\x01",
+            {},
+            None,
+            id="real-protobuf-bytes",
+        ),
+        pytest.param(
+            "application/x-protobuf",
+            _CHECKED_JSON.encode(),
+            _CHECKED_FIELDS,
+            None,
+            id="strict-json-under-x-protobuf",
+        ),
+        pytest.param(
+            "application/json",
+            _PADDED_NAN_JSON,
+            _REFUSED,
+            _OVER_THE_REPAIR_LIMIT_MB,
+            id="rejected-body-over-the-repair-limit",
+        ),
+        pytest.param(
+            "application/x-protobuf",
+            _PADDED_NAN_JSON,
+            _REFUSED,
+            _OVER_THE_REPAIR_LIMIT_MB,
+            id="nan-json-over-the-limit-under-x-protobuf",
+        ),
+        pytest.param(
+            "application/x-protobuf",
+            b" " * 80 + _PADDED_NAN_JSON,
+            _REFUSED,
+            _OVER_THE_REPAIR_LIMIT_MB,
+            id="leading-whitespace-nan-json-over-the-limit-under-x-protobuf",
+        ),
+        pytest.param(
+            "application/x-protobuf",
+            b"\xef\xbb\xbf" + b" " * 80 + _PADDED_JSON.encode(),
+            _REFUSED,
+            _OVER_THE_REPAIR_LIMIT_MB,
+            id="leading-whitespace-utf-8-bom-over-the-limit-under-x-protobuf",
+        ),
+        pytest.param(
+            "Multipart/Form-Data; boundary=x",
+            _PADDED_JSON.encode("utf-16"),
+            _REFUSED,
+            _OVER_THE_REPAIR_LIMIT_MB,
+            id="utf-16-json-over-the-limit-under-unparsed-form-label",
+        ),
+        pytest.param(
+            "Multipart/Form-Data; boundary=x",
+            (" " * 40 + _PADDED_JSON).encode("utf-16"),
+            _REFUSED,
+            _OVER_THE_REPAIR_LIMIT_MB,
+            id="leading-whitespace-utf-16-over-the-limit-under-unparsed-form-label",
+        ),
+        pytest.param(
+            "application/x-protobuf",
+            b"\x0a\x08\x08\x96\x01\x12\x03abc" + _PADDING,
+            {},
+            _OVER_THE_REPAIR_LIMIT_MB,
+            id="binary-protobuf-over-the-limit",
+        ),
+        pytest.param(
+            "application/x-protobuf",
+            _PADDED_JSON.encode(),
+            {**_CHECKED_FIELDS, "pad": _PADDING.decode()},
+            _OVER_THE_REPAIR_LIMIT_MB,
+            id="strict-json-over-the-limit-under-x-protobuf",
+        ),
+        pytest.param("application/json", b"\x80\x81\x82{", {}, None, id="undecodable-bytes"),
+    ],
+)
+async def test_sign_in_reads_a_body_with_the_fields_its_handler_reads(
+    content_type: str | None,
+    body: bytes,
+    expected: Mapping[str, object] | str,
+    repair_limit_mb: float | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if repair_limit_mb is not None:
+        monkeypatch.setattr(http_parsing_utils, "MAX_REQUEST_BODY_SIZE_TO_REPAIR_MB", repair_limit_mb)
+
+    signed_in: Final = await _signed_in(_request_with(body, content_type))
+
+    assert _stable(signed_in) == _stable(expected), f"{content_type!r} {body!r}"
+    if signed_in == _REFUSED:
+        return
+    for reader_name, handler_value in (await _handler_values(body, content_type)).items():
+        assert _stable(handler_value) == _stable(signed_in), f"{reader_name} reads a body that differs from sign-in's"
+
+
+async def test_get_request_body_keeps_the_empty_form_for_a_mixed_case_form_label() -> None:
+    request: Final = _request_with(_CHECKED_JSON.encode(), "Multipart/Form-Data; boundary=x")
+    assert await get_request_body(request) == {}
+
+
+@pytest.mark.parametrize(
+    "content_type, body, expected",
+    [
+        pytest.param(
+            "Multipart/Form-Data; boundary=x", _CHECKED_JSON.encode(), _CHECKED_JSON.encode(), id="unparsed-form-label"
+        ),
+        pytest.param(f"multipart/form-data; boundary={_CHECKED_BOUNDARY}", _FORM_BODY, None, id="parsed-form-label"),
+    ],
+)
+async def test_read_raw_json_body_returns_the_body_unless_starlette_parses_the_form(
+    content_type: str, body: bytes, expected: bytes | None
+) -> None:
+    request: Final = _request_with(body, content_type)
+    await read_request_body(request)
+    assert await read_raw_json_body(request) == expected
+
+
+@pytest.mark.parametrize(
+    "content_type, body, repair_limit_mb, expected_read, expected_cached, expected_raw",
+    [
+        pytest.param(
+            "Multipart/Form-data; boundary=x", _CHECKED_JSON.encode(), None, {}, True, None, id="mixed-case-form-label"
+        ),
+        pytest.param("application/json", _CHECKED_JSON.encode("utf-16"), None, {}, False, None, id="utf-16-json"),
+        pytest.param(
+            "application/json",
+            _JSON_WITH_ESCAPED_SURROGATE.decode().encode("utf-16"),
+            None,
+            {},
+            False,
+            None,
+            id="utf-16-escaped-lone-surrogate-under-json",
+        ),
+        pytest.param(
+            "application/x-protobuf", _JSON_WITH_NAN, None, {}, True, _JSON_WITH_NAN, id="nan-json-under-x-protobuf"
+        ),
+        pytest.param(
+            "application/x-protobuf",
+            _PADDED_NAN_JSON,
+            _OVER_THE_REPAIR_LIMIT_MB,
+            {},
+            True,
+            _PADDED_NAN_JSON,
+            id="nan-json-over-the-limit-under-x-protobuf",
+        ),
+    ],
+)
+async def test_parse_request_body_like_route_false_keeps_the_previous_sign_in_read(
+    content_type: str,
+    body: bytes,
+    repair_limit_mb: float | None,
+    expected_read: dict[str, object],
+    expected_cached: bool,
+    expected_raw: bytes | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"parse_request_body_like_route": False})
+    if repair_limit_mb is not None:
+        monkeypatch.setattr(http_parsing_utils, "MAX_REQUEST_BODY_SIZE_TO_REPAIR_MB", repair_limit_mb)
+    request: Final = _request_with(body, content_type)
+
+    assert await read_request_body(request) == expected_read
+    assert (_safe_get_request_parsed_body(request) is not None) == expected_cached
+    assert await read_raw_json_body(request) == expected_raw
+
+
+_CHUNK: Final = 4096
+_OVER_THE_DEFAULT_LIMIT: Final = 1024 * 1024 + 1
+
+
+def _over_the_default_limit(text: str, encoding: str = "utf-8") -> bytes:
+    """A meteorjson-rejected JSON object larger than the default repair limit."""
+    padded: Final = f'{text}"pad": "{"x" * _OVER_THE_DEFAULT_LIMIT}", "score": NaN}}'
+    return padded.encode(encoding)
+
+
+_BINARY_TAIL: Final = b"\xff\xfe\x80\x81\x00\x01" * (_OVER_THE_DEFAULT_LIMIT // 6 + 1)
+_BOUNDARY_PADDING: Final = " " * (_CHUNK - 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        pytest.param(b"\x0a\x7b" + _BINARY_TAIL, {}, id="protobuf-length-123-prefix"),
+        pytest.param(
+            b"\x0a\x7b\x08\x96\x01" + b"x" * _OVER_THE_DEFAULT_LIMIT,
+            {},
+            id="protobuf-prefix-then-varint",
+        ),
+        pytest.param(b"{\x08" + _BINARY_TAIL, {}, id="brace-then-control-byte"),
+        pytest.param(
+            b"{'a': 1, 'pad': '" + b"x" * _OVER_THE_DEFAULT_LIMIT + b"'}",
+            {},
+            id="brace-then-single-quote",
+        ),
+        pytest.param(
+            b"{ \n\t\x08" + _BINARY_TAIL, {}, id="brace-whitespace-then-control-byte"
+        ),
+        pytest.param(b"{" + _BINARY_TAIL, {}, id="brace-then-binary"),
+        pytest.param(_over_the_default_limit('{"a": NaN, '), _REFUSED, id="nan-utf-8"),
+        pytest.param(
+            _over_the_default_limit('{"a": 1, '),
+            _REFUSED,
+            id="object-key-directly-after-brace",
+        ),
+        pytest.param(
+            _over_the_default_limit('{\n  \t\r "a": 1, '),
+            _REFUSED,
+            id="whitespace-between-brace-and-key",
+        ),
+        pytest.param(
+            _over_the_default_limit(' \n\t\r{"a": 1, '),
+            _REFUSED,
+            id="whitespace-before-brace",
+        ),
+        pytest.param(
+            b"{ \n " + b"x" * _OVER_THE_DEFAULT_LIMIT + b"}",
+            {},
+            id="brace-whitespace-then-non-key-text",
+        ),
+        pytest.param(
+            b"{ }" + b"x" * _OVER_THE_DEFAULT_LIMIT,
+            _REFUSED,
+            id="brace-whitespace-close-brace",
+        ),
+        pytest.param(
+            b"{}" + b"x" * _OVER_THE_DEFAULT_LIMIT,
+            _REFUSED,
+            id="empty-object-then-trailing-bytes",
+        ),
+        pytest.param(
+            b"\xef\xbb\xbf" + _over_the_default_limit('{"a": 1, '),
+            _REFUSED,
+            id="utf-8-bom",
+        ),
+        pytest.param(
+            _over_the_default_limit('{"a": 1, ', "utf-16-le"),
+            _REFUSED,
+            id="utf-16-le-without-bom",
+        ),
+        pytest.param(
+            _over_the_default_limit('{"a": 1, ', "utf-16-be"),
+            _REFUSED,
+            id="utf-16-be-without-bom",
+        ),
+        pytest.param(
+            _over_the_default_limit('{"a": 1, ', "utf-16"),
+            _REFUSED,
+            id="utf-16-le-with-bom",
+        ),
+        pytest.param(
+            b"\xfe\xff" + _over_the_default_limit('{"a": 1, ', "utf-16-be"),
+            _REFUSED,
+            id="utf-16-be-with-bom",
+        ),
+        pytest.param(
+            _over_the_default_limit('{"a": 1, ', "utf-32-le"),
+            _REFUSED,
+            id="utf-32-le-without-bom",
+        ),
+        pytest.param(
+            _over_the_default_limit('{"a": 1, ', "utf-32"),
+            _REFUSED,
+            id="utf-32-with-bom",
+        ),
+        pytest.param(
+            _over_the_default_limit(f'{" " * (_CHUNK + 10)}{{"a": 1, '),
+            _REFUSED,
+            id="whitespace-longer-than-a-chunk",
+        ),
+        pytest.param(
+            _over_the_default_limit(f'{_BOUNDARY_PADDING}{{"a": 1, '),
+            _REFUSED,
+            id="brace-last-byte-of-a-chunk",
+        ),
+        pytest.param(
+            _over_the_default_limit(
+                f'{_BOUNDARY_PADDING[:-5]}{{{" " * _CHUNK}"a": 1, '
+            ),
+            _REFUSED,
+            id="whitespace-run-after-brace-spans-a-chunk",
+        ),
+        pytest.param(
+            _over_the_default_limit(
+                f'{" " * (_CHUNK // 2 - 1)}{{"a": 1, ', "utf-16-le"
+            ),
+            _REFUSED,
+            id="utf-16-brace-last-code-unit-of-a-chunk",
+        ),
+        pytest.param(
+            _BOUNDARY_PADDING.encode() + b"{\x08" + _BINARY_TAIL,
+            {},
+            id="brace-last-byte-of-a-chunk-then-control-byte",
+        ),
+    ],
+)
+async def test_sign_in_over_the_default_repair_limit_refuses_only_what_json_loads_could_read_as_an_object(
+    body: bytes, expected: Mapping[str, object] | str
+) -> None:
+    assert len(body) > 1024 * 1024
+    assert _stable(
+        await _signed_in(_request_with(body, "application/x-protobuf"))
+    ) == _stable(expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content_type",
+    [
+        "application/x-protobuf",
+        "application/protobuf",
+        "Multipart/Form-Data; boundary=x",
+    ],
+)
+async def test_large_binary_body_starting_like_a_json_object_is_not_refused(
+    content_type: str,
+) -> None:
+    body: Final = b"\x0a\x7b" + _BINARY_TAIL
+    request: Final = _request_with(body, content_type)
+    assert await read_request_body(request) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        pytest.param(
+            b"\x0a\x7b" + b"\xff\xfe\x80" * 40, {}, id="binary-prefix-at-the-limit"
+        ),
+        pytest.param(
+            b'{"a": NaN, "pad": "' + b"x" * 80 + b'"}',
+            {"a": float("nan"), "pad": "x" * 80},
+            id="nan-at-the-limit",
+        ),
+    ],
+)
+async def test_body_at_the_repair_limit_takes_the_json_read(
+    body: bytes, expected: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        http_parsing_utils,
+        "MAX_REQUEST_BODY_SIZE_TO_REPAIR_MB",
+        len(body) / (1024 * 1024),
+    )
+    assert _stable(
+        await _signed_in(_request_with(body, "application/x-protobuf"))
+    ) == _stable(expected)
+
+    monkeypatch.setattr(
+        http_parsing_utils,
+        "MAX_REQUEST_BODY_SIZE_TO_REPAIR_MB",
+        (len(body) - 1) / (1024 * 1024),
+    )
+    over_by_one: Final = await _signed_in(_request_with(body, "application/x-protobuf"))
+    assert over_by_one == (_REFUSED if body.startswith(b'{"') else {})
