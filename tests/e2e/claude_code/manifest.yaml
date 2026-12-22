@@ -116,7 +116,7 @@ features:
     # deployment, which therefore needs `use_in_pass_through: true`);
     # azure uses CLAUDE_CODE_USE_FOUNDRY=1 against {proxy}/azure and
     # needs AZURE_API_BASE/AZURE_API_KEY on the proxy (see
-    # passthrough/test_azure.py and the cron env example).
+    # passthrough/test_azure.py).
     # bedrock_converse is structurally not_applicable: Claude Code
     # has no Converse-wire client.
   - id: long_context_1m
@@ -126,6 +126,6 @@ features:
     # 200k context window so the request can only succeed when the
     # beta header makes it all the way through the proxy to the
     # upstream. Haiku is intentionally omitted from this row's
-    # model list; Sonnet 5.5, Opus 5.5 and Fable 5.2 are the tiers
+    # model list; Sonnet 5.6, Opus 5.6 and Fable 5.2 are the tiers
     # exercised (Fable on Anthropic and Azure only). Costs roughly $4/cell/run --
     # tighten the prompt-token target if pricing changes meaningfully.

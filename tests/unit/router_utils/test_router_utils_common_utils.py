@@ -63,7 +63,9 @@ class TestFilterTeamBasedModels:
             "metadata": {"user_api_key_auth": UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)},
         }
 
-        with pytest.raises(litellm.BadRequestError, match="'shared-gpt' matches deployments from multiple teams") as error:
+        with pytest.raises(
+            litellm.BadRequestError, match="'shared-gpt' matches deployments from multiple teams"
+        ) as error:
             filter_team_based_models(deployments, request_kwargs)
 
         assert error.value.model == "shared-gpt"
@@ -979,3 +981,63 @@ def test_router_warns_once_and_serves_no_flag_for_a_deployment_synced_from_the_d
     assert len(capability_warnings) == 1, capability_warnings
     assert "db-model" in capability_warnings[0]
     assert "supports_max_reasoning_effort" not in router.get_model_list()[0]["litellm_params"]
+
+
+_PRICING: Final = {"input_cost_per_token": 7.2e-08, "output_cost_per_token": 1.44e-07}
+
+
+def _nested_model_info_warnings(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if "model_info under litellm_params" in r.getMessage()]
+
+
+def test_router_warns_only_for_model_info_nested_under_litellm_params(caplog):
+    model: Final = "deepinfra/example-org/house-model"
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        Router(
+            model_list=[
+                {"model_name": "pricing-nested", "litellm_params": {"model": model, "model_info": _PRICING}},
+                {"model_name": "pricing-beside", "litellm_params": {"model": model}, "model_info": _PRICING},
+                {"model_name": "empty-nested", "litellm_params": {"model": model, "model_info": {}}},
+            ]
+        )
+
+    warnings: Final = _nested_model_info_warnings(caplog)
+    assert len(warnings) == 1, warnings
+    assert "'pricing-nested'" in warnings[0]
+    assert str(sorted(_PRICING)) in warnings[0]
+
+
+def test_router_warns_once_for_nested_model_info_on_a_deployment_synced_from_the_db(caplog):
+    router: Final = Router(model_list=[])
+    db_deployment: Final = Deployment(
+        model_name="db-model",
+        litellm_params=LiteLLM_Params(model="deepinfra/example-org/house-model", model_info=_PRICING),
+        model_info=ModelInfo(id="db-model-nested-pricing"),
+    )
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        router.upsert_deployment(db_deployment)
+        router.upsert_deployment(db_deployment)
+
+    warnings: Final = _nested_model_info_warnings(caplog)
+    assert len(warnings) == 1, warnings
+    assert "'db-model'" in warnings[0]
+
+
+def test_router_registers_a_deployment_whose_nested_model_info_has_mixed_key_types(caplog):
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "mixed-keys",
+                    "litellm_params": {
+                        "model": "deepinfra/example-org/house-model",
+                        "model_info": {1: "one", "mode": "chat"},
+                    },
+                }
+            ]
+        )
+
+    assert router.get_model_names() == ["mixed-keys"]
+    warnings: Final = _nested_model_info_warnings(caplog)
+    assert len(warnings) == 1, warnings
+    assert "['1', 'mode']" in warnings[0]

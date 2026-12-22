@@ -549,6 +549,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         prometheus_exclude_labels: _,
         enable_redis_auth_cache: _,
         store_audit_logs: _,
+        strip_base64_files_from_logs,
         use_chat_completions_url_for_anthropic_messages: _,
         route_all_chat_openai_to_responses: _,
         gemini_live_defer_setup: _,
@@ -588,6 +589,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             prometheus_initialize_budget_metrics => |flag: &Option<Lenient<bool>>| {
                 flag.as_ref().is_some_and(|value| value.valid() != Some(&false))
             },
+            strip_base64_files_from_logs => |flag: &bool| *flag,
             prometheus_emit_stream_label => |flag: &Option<IsTrueFlag>| {
                 flag.is_some_and(IsTrueFlag::is_on_only_by_lax_bool)
             },
@@ -867,6 +869,14 @@ mod tests {
         "litellm_settings:\n  prometheus_emit_stream_label: 1\n",
         "litellm_settings.prometheus_emit_stream_label"
     )]
+    #[case::metrics_pushed_over_otlp(
+        "litellm_settings:\n  prometheus_metrics_export_mode: otlp\n",
+        "litellm_settings.prometheus_metrics_export_mode"
+    )]
+    #[case::metrics_pushed_and_scraped(
+        "litellm_settings:\n  prometheus_metrics_export_mode: both\n",
+        "litellm_settings.prometheus_metrics_export_mode"
+    )]
     #[case::use_redis_transaction_buffer_is_false(
         "general_settings:\n  use_redis_transaction_buffer: false\n",
         "general_settings.use_redis_transaction_buffer"
@@ -910,6 +920,10 @@ mod tests {
     #[case::the_raw_model_name_opt_out(
         "general_settings:\n  return_raw_model_name: true\n",
         "general_settings.return_raw_model_name"
+    )]
+    #[case::files_stripped_from_the_logging_payload(
+        "litellm_settings:\n  strip_base64_files_from_logs: true\n",
+        "litellm_settings.strip_base64_files_from_logs"
     )]
     #[case::a_flag_the_config_spells_as_text(
         "litellm_settings:\n  modify_params: \"true\"\n",
@@ -1037,7 +1051,7 @@ mod tests {
 
     #[rstest]
     fn a_flag_written_off_is_not_named() {
-        let yaml = "litellm_settings:\n  cache: false\n  modify_params: false\n  use_chat_completions_url_for_anthropic_messages: false\n  prometheus_emit_stream_label: \"false\"\ngeneral_settings:\n  enable_oauth2_auth: false\n  enforce_rbac: false\n  cancel_on_disconnect: false\n  return_raw_model_name: false\n";
+        let yaml = "litellm_settings:\n  cache: false\n  modify_params: false\n  strip_base64_files_from_logs: false\n  use_chat_completions_url_for_anthropic_messages: false\n  prometheus_emit_stream_label: \"false\"\ngeneral_settings:\n  enable_oauth2_auth: false\n  enforce_rbac: false\n  cancel_on_disconnect: false\n  return_raw_model_name: false\n";
 
         assert_eq!(
             (
