@@ -7,6 +7,7 @@ from typing import Final
 import httpx
 from pydantic import BaseModel, ConfigDict
 
+from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.audio_utils.utils import process_audio_file
 from litellm.rust_bridge import runtime
 from litellm.rust_bridge.catalog import Route, RouteContext
@@ -87,7 +88,7 @@ def _transcription_response(
 
 class BedrockAudioTranscriptionRustDispatch:
     @staticmethod
-    def _audio_payload(audio_file: FileTypes) -> dict[str, object]:
+    def _audio_payload(audio_file: FileTypes, model: str) -> dict[str, object]:
         processed_audio: Final = process_audio_file(audio_file)
         formats: Final = {
             "audio/flac": "flac",
@@ -101,7 +102,11 @@ class BedrockAudioTranscriptionRustDispatch:
             processed_audio.filename.rsplit(".", 1)[-1].lower() if "." in processed_audio.filename else ""
         )
         if audio_format not in {"wav", "mp3", "flac", "ogg"}:
-            raise ValueError(f"Unsupported Bedrock audio format for file {processed_audio.filename!r}")
+            raise BadRequestError(
+                message=f"Unsupported Bedrock audio format for file {processed_audio.filename!r}",
+                model=model,
+                llm_provider="bedrock",
+            )
         return {
             "data": base64.b64encode(processed_audio.file_content).decode("ascii"),
             "format": audio_format,
@@ -123,7 +128,7 @@ class BedrockAudioTranscriptionRustDispatch:
         def native(rust: RustTranscription) -> TranscriptionResponse:
             fields: Final = {
                 "model": model,
-                "audio": self._audio_payload(audio_file),
+                "audio": self._audio_payload(audio_file, model),
                 "api_key": api_key,
                 "api_base": api_base,
                 "custom_llm_provider": custom_llm_provider,
@@ -156,7 +161,7 @@ class BedrockAudioTranscriptionRustDispatch:
         async def native(rust: RustAtranscription) -> TranscriptionResponse:
             fields: Final = {
                 "model": model,
-                "audio": self._audio_payload(audio_file),
+                "audio": self._audio_payload(audio_file, model),
                 "api_key": api_key,
                 "api_base": api_base,
                 "custom_llm_provider": custom_llm_provider,

@@ -301,3 +301,22 @@ def test_bedrock_transcription_rejects_params_it_cannot_honor(unsupported: dict[
     forwarded: Final = bridge.calls[0].resolved["optional_params"]
     assert forwarded["language"] == "fr"
     assert forwarded.keys().isdisjoint(unsupported)
+
+
+@pytest.mark.asyncio
+async def test_an_audio_file_bedrock_cannot_take_is_a_bad_request_and_is_not_retried() -> None:
+    bridge: Final = AsyncBridge()
+    NATIVE_ATRANSCRIPTION.override(bridge)
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "voxtral", "litellm_params": {"model": MODEL}}],
+        num_retries=2,
+        retry_after=0,
+    )
+
+    with pytest.raises(litellm.BadRequestError, match=r"voice\.m4a") as raised:
+        await router.atranscription(model="voxtral", file=("voice.m4a", b"audio"))
+
+    assert raised.value.status_code == 400
+    assert "Traceback" not in str(raised.value)
+    assert getattr(raised.value, "num_retries", None) in (None, 0)
+    assert bridge.calls == ()
