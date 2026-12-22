@@ -25,7 +25,7 @@ export function TeamsCard({
 }: {
   report: InsightsReport;
   isDemo: boolean;
-  row: ResolvedRow;
+  row: ResolvedRow | null;
   selectedTask: string | null;
   onSelectRow: (row: RowSelection) => void;
   onSelectTask: (task: string) => void;
@@ -72,10 +72,12 @@ export function TeamsCard({
           },
         ]}
       />
-      <CardColumns
-        main={<TeamTable teams={report.teams} isDemo={isDemo} row={row} onSelectRow={onSelectRow} />}
-        side={<RowDetail row={row.person ?? row.team} selectedTask={selectedTask} onSelectTask={onSelectTask} />}
-      />
+      {row && (
+        <CardColumns
+          main={<TeamTable teams={report.teams} isDemo={isDemo} row={row} onSelectRow={onSelectRow} />}
+          side={<RowDetail row={row.person ?? row.team} selectedTask={selectedTask} onSelectTask={onSelectTask} />}
+        />
+      )}
       <CacheFooter cache={company.cache} />
     </InsightsCard>
   );

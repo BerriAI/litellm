@@ -162,6 +162,7 @@ describe("Lens route", () => {
   it("keeps real totals on the page when no team has spend", () => {
     renderWithProviders(<LensPage />);
     expect(kpi("AI spend")).toHaveTextContent("$1,000");
+    expect(kpi("Cost per session")).toHaveTextContent("$100.00");
     expect(screen.queryByText("Nothing matches these filters")).not.toBeInTheDocument();
   });
 
@@ -214,6 +215,16 @@ describe("Lens route", () => {
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "Operations" })).toHaveAttribute("aria-expanded", "true"),
     );
+  });
+
+  it("shows real spend for older dates when the last six months have none", () => {
+    insights.mockImplementation(({ start }: { start: string }, enabled: boolean) => ({
+      data: enabled ? { ...DATA, total_spend: start === "2025-01-01" ? 1000 : 0 } : undefined,
+      isError: false,
+    }));
+    renderWithProviders(<LensPage />, { searchParams: "?date_from=2025-01-01&date_to=2025-01-31" });
+    expect(kpi("AI spend")).toHaveTextContent("$1,000");
+    expect(screen.queryByText("Demo data")).not.toBeInTheDocument();
   });
 
   it("asks to retry, never showing demo numbers, when a refresh of real spend fails", () => {

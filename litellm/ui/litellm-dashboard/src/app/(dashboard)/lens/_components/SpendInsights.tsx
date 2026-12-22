@@ -84,9 +84,9 @@ function InsightsPage({
           </p>
         )}
       </div>
-      {hasSpend && <OutcomesCard report={report} selectedTask={selection.task} onSelectTask={showTask} />}
-      {row && (
+      {hasSpend && (
         <>
+          <OutcomesCard report={report} selectedTask={selection.task} onSelectTask={showTask} />
           <TeamsCard
             report={report}
             isDemo={source.isDemo}
@@ -95,15 +95,17 @@ function InsightsPage({
             onSelectRow={selection.selectRow}
             onSelectTask={showTask}
           />
-          <ActivityCards
-            name={(row.person ?? row.team).name}
-            period={report.period}
-            days={source.activity({ teamId: row.team.id, personId: row.person?.id ?? null })}
-            selectedTask={selection.task}
-            onSelectTask={toggleTask}
-            sectionRef={activityRef}
-          />
         </>
+      )}
+      {row && (
+        <ActivityCards
+          name={(row.person ?? row.team).name}
+          period={report.period}
+          days={source.activity({ teamId: row.team.id, personId: row.person?.id ?? null })}
+          selectedTask={selection.task}
+          onSelectTask={toggleTask}
+          sectionRef={activityRef}
+        />
       )}
       {!hasSpend && (
         <div className="flex flex-col items-center gap-3 rounded-xl border bg-card px-5 py-16 text-center">

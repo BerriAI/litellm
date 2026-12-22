@@ -306,7 +306,8 @@ it("shows real spend without the demo badge once the proxy returns labeled spend
       : Response.json({ detail: "Invalid bearer" }, { status: 401 }),
   );
   renderWithProviders(dashboard());
-  expect(await screen.findByRole("group", { name: "AI spend" })).toHaveTextContent("$1,235");
+  const totals = await screen.findAllByRole("group", { name: "AI spend" });
+  expect(totals.map(({ textContent }) => textContent)).toEqual(["AI spend$1,235", "AI spend$1,235"]);
   expect(screen.queryByText("Demo data")).not.toBeInTheDocument();
   expect(screen.getByRole("group", { name: "Merged PRs" })).toHaveTextContent("Not available");
 });
