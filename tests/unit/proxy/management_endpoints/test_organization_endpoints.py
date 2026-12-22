@@ -2419,10 +2419,13 @@ class _OrgMemberTables:
     def __init__(self, users: tuple[LiteLLM_UserTable, ...]) -> None:
         self.users = users
         self.budgets: tuple[tuple[str | None, float | None], ...] = ()
+        self.memberships: tuple[LiteLLM_OrganizationMembershipTable, ...] = ()
         self.db = SimpleNamespace(
             litellm_organizationtable=SimpleNamespace(find_unique=self._organization),
             litellm_usertable=SimpleNamespace(find_unique=self._user_by_id, find_many=self._users_by_email),
-            litellm_organizationmembership=SimpleNamespace(create=self._create_membership),
+            litellm_organizationmembership=SimpleNamespace(
+                create=self._create_membership, find_unique=self._membership
+            ),
         )
 
     async def _organization(self, where: dict[str, str]) -> SimpleNamespace:
@@ -2440,7 +2443,13 @@ class _OrgMemberTables:
 
     async def _create_membership(self, data: dict[str, str]) -> LiteLLM_OrganizationMembershipTable:
         now: Final = datetime(2024, 1, 1, tzinfo=timezone.utc)
-        return LiteLLM_OrganizationMembershipTable(**data, created_at=now, updated_at=now)
+        membership: Final = LiteLLM_OrganizationMembershipTable(**data, created_at=now, updated_at=now)
+        self.memberships = (*self.memberships, membership)
+        return membership
+
+    async def _membership(self, where: dict[str, dict[str, str]]) -> LiteLLM_OrganizationMembershipTable | None:
+        user_id: Final = where["user_id_organization_id"]["user_id"]
+        return next((membership for membership in self.memberships if membership.user_id == user_id), None)
 
     async def insert_data(self, data: dict[str, object], table_name: str) -> LiteLLM_UserTable:
         user: Final = LiteLLM_UserTable.model_validate(data)
@@ -2483,7 +2492,9 @@ async def test_organization_member_add_gives_each_member_their_own_budget(monkey
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("requested_email", ["known_user@example.com", "Known_User@Example.com"])
+@pytest.mark.parametrize(
+    "requested_email", ["known_user@example.com", "Known_User@Example.com", " known_user@example.com "]
+)
 async def test_organization_member_add_by_email_uses_the_existing_user(
     monkeypatch: pytest.MonkeyPatch, requested_email: str
 ) -> None:
@@ -2510,7 +2521,10 @@ async def test_organization_member_add_by_unknown_email_creates_the_user(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_organization_member_add_with_a_blank_member_changes_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("blank", ["", " "])
+async def test_organization_member_add_with_a_blank_member_changes_nothing(
+    monkeypatch: pytest.MonkeyPatch, blank: str
+) -> None:
     tables: Final = _OrgMemberTables(users=())
 
     with pytest.raises(ProxyException) as exc_info:
@@ -2519,13 +2533,61 @@ async def test_organization_member_add_with_a_blank_member_changes_nothing(monke
             tables,
             member=[
                 {"role": "internal_user", "user_email": "new@example.com"},
-                {"role": "internal_user", "user_email": ""},
+                {"role": "internal_user", "user_email": blank},
             ],
             max_budget_in_organization=7.0,
         )
 
     assert str(exc_info.value.code) == "400"
     assert (tables.users, tables.budgets) == ((), ())
+
+
+@pytest.mark.asyncio
+async def test_a_blank_email_never_picks_the_user_who_has_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.management_endpoints.organization_endpoints import find_member_if_email
+
+    tables: Final = _OrgMemberTables(users=(LiteLLM_UserTable(user_id="blank", user_email=""),))
+
+    response: Final = await _add_org_members(
+        monkeypatch, tables, member={"role": "internal_user", "user_id": "newcomer", "user_email": ""}
+    )
+
+    assert [membership.user_id for membership in response.updated_organization_memberships] == ["newcomer"]
+    with pytest.raises(HTTPException) as exc_info:
+        await find_member_if_email("", tables)
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("member", "code"),
+    [
+        ({"user_id": "u1"}, "500"),
+        ({"user_id": "mallory", "user_email": "known@example.com"}, "400"),
+        ({"user_email": "shared@example.com"}, "400"),
+    ],
+    ids=["already a member", "unknown id with the email of another user", "shared email"],
+)
+async def test_a_refused_member_leaves_no_budget_or_membership(
+    monkeypatch: pytest.MonkeyPatch, member: dict[str, str], code: str
+) -> None:
+    tables: Final = _OrgMemberTables(
+        users=(
+            LiteLLM_UserTable(user_id="u1", user_email="known@example.com"),
+            LiteLLM_UserTable(user_id="u2", user_email="shared@example.com"),
+            LiteLLM_UserTable(user_id="u3", user_email="shared@example.com"),
+        )
+    )
+    await _add_org_members(monkeypatch, tables, member={"role": "internal_user", "user_id": "u1"})
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _add_org_members(
+            monkeypatch, tables, member={"role": "org_admin", **member}, max_budget_in_organization=7.0
+        )
+
+    assert str(exc_info.value.code) == code
+    assert tables.budgets == ()
+    assert [(row.user_id, row.user_role) for row in tables.memberships] == [("u1", "internal_user")]
 
 
 _TWO_USERS_ONE_EMAIL: Final = (
