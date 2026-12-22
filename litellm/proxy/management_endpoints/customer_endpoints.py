@@ -70,7 +70,7 @@ def _listed_entries() -> Sequence[object]:
 def _should_update_field(field: str, value: object, sent_fields: AbstractSet[str]) -> bool:
     if value is None:
         return False
-    if field in sent_fields and (isinstance(value, bool) or field in _CLEARABLE_LIST_FIELDS):
+    if field in sent_fields and (isinstance(value, (int, float)) or field in _CLEARABLE_LIST_FIELDS):
         return True
     if isinstance(value, (list, dict)) and not value:
         return False
