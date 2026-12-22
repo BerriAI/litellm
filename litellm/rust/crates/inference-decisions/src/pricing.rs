@@ -10,25 +10,32 @@ use litellm_host::interceptors::{Cost, PricedCost};
 use litellm_inference::pricing::PricingIdentity;
 use litellm_llms_types::formats::decisions::DecisionsIRUsage;
 
-use crate::prepare::{self, CallerFormat};
+use crate::{
+    prepare::{self, CallerFormat},
+    provider::DecisionsProvider,
+};
 
 /// One finished call to price
 pub(crate) struct PricedDecision<'a> {
-    pub(crate) provider: &'a str,
+    pub(crate) provider: DecisionsProvider,
     /// The model the route sent
     pub(crate) request_model: &'a str,
     /// The model the provider's answer names
     pub(crate) response_model: Option<&'a str>,
     pub(crate) identity: &'a PricingIdentity,
-    pub(crate) usage: &'a DecisionsIRUsage,
+    /// The usage the provider reported, if it did
+    pub(crate) usage: Option<&'a DecisionsIRUsage>,
     pub(crate) format: CallerFormat,
 }
 
 impl PricedDecision<'_> {
     /// What the call cost, `Deferred` when nothing here prices it
     pub(crate) fn cost(&self, pricing: &dyn TokenPricing, at: jiff::Timestamp) -> Cost {
+        let Some(usage) = billed_usage(self.provider, self.usage, self.format) else {
+            return Cost::Deferred;
+        };
         pricing
-            .price(self.token_call(at))
+            .price(self.token_call(usage, at))
             .map_or(Cost::Deferred, |receipt| {
                 Cost::Priced(Box::new(PricedCost {
                     receipt,
@@ -39,25 +46,26 @@ impl PricedDecision<'_> {
             })
     }
 
-    fn token_call(&self, at: jiff::Timestamp) -> TokenCall {
+    fn token_call(&self, usage: TokenUsage, at: jiff::Timestamp) -> TokenCall {
         let identity = self.identity;
+        let provider: &'static str = self.provider.into();
         TokenCall {
             named: Named::Call(CallIdentity {
-                provider: self.provider.to_owned(),
+                provider: provider.to_owned(),
                 request_model: Some(self.request_model.to_owned()),
                 response_model: self.response_model.map(str::to_owned),
                 base_model: identity.base_model.clone(),
                 deployment_id: identity.deployment_id.clone(),
                 ..CallIdentity::default()
             }),
-            usage: token_usage(self.usage, self.format),
+            usage,
             requested_model: Some(self.request_model.into()),
             service_tier: None,
             data_residency: identity.data_residency.clone(),
             vertex_location: None,
             at,
             adjust: Some(AdjustFacts {
-                provider: Some(self.provider.into()),
+                provider: Some(provider.into()),
                 model: None,
                 region: None,
             }),
@@ -77,7 +85,10 @@ pub fn has_price(
     let Ok((provider, upstream_model)) = prepare::ported(model, custom_llm_provider) else {
         return false;
     };
-    let Ok(model) = provider.config().canonical_model(upstream_model) else {
+    let Ok(model) = provider
+        .config(upstream_model)
+        .canonical_model(upstream_model)
+    else {
         return false;
     };
     let usage = DecisionsIRUsage {
@@ -86,17 +97,33 @@ pub fn has_price(
         ..DecisionsIRUsage::default()
     };
     let priced = PricedDecision {
-        provider: provider.into(),
+        provider,
         request_model: &model,
         response_model: None,
         identity,
-        usage: &usage,
+        usage: Some(&usage),
         format: CallerFormat::OpenAi,
     };
     matches!(
         priced.cost(pricing, jiff::Timestamp::now()),
         Cost::Priced(_)
     )
+}
+
+/// What the call bills: one query for a provider Python prices per query (`QUERY_PRICED_DECISIONS_PROVIDERS`),
+/// whatever its usage, and otherwise the tokens of the usage it reported
+fn billed_usage(
+    provider: DecisionsProvider,
+    usage: Option<&DecisionsIRUsage>,
+    format: CallerFormat,
+) -> Option<TokenUsage> {
+    if provider == DecisionsProvider::ParallelAi {
+        return Some(TokenUsage {
+            queries: 1,
+            ..TokenUsage::default()
+        });
+    }
+    usage.map(|usage| token_usage(usage, format))
 }
 
 /// The billed quantities of `usage`, as `billed_usage` reads the `Usage` that `decisions_usage` builds: the input
