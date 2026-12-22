@@ -194,8 +194,9 @@ def _forced_tool_call_params(model: str) -> dict[str, object]:
 
 
 @pytest.mark.parametrize("model", ["gpt-5.9-preview", "gpt-6.7", "my-gpt-5-finetune"])
-def test_gpt5_name_without_a_cost_map_row_keeps_tool_choice(model: str):
-    assert model not in litellm.model_cost, f"{model} gained a cost map row, pick an unlisted name"
+def test_gpt5_name_without_a_cost_map_row_keeps_tool_choice(model: str, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delitem(litellm.model_cost, model, raising=False)
+    monkeypatch.delitem(litellm.model_cost, f"openai/{model}", raising=False)
     assert _forced_tool_call_params(model)["tool_choice"] == "required"
 
 
