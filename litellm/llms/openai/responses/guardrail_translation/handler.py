@@ -1480,8 +1480,12 @@ def _with_mcp_rewrites(item: object, call_id: str | None, rewrites: _McpRewrites
     if call_id is None:
         return item
     fields: Final = _item_fields_adapter.validate_python(item)
-    arguments: Final = rewrites.returned_arguments.get(call_id)
-    arguments_changed: Final = arguments is not None and arguments != rewrites.sent_arguments.get(call_id)
+    sent_arguments: Final = rewrites.sent_arguments.get(call_id)
+    returned_arguments: Final = rewrites.returned_arguments.get(call_id)
+    arguments: Final = (
+        None if returned_arguments is None else _returned_arguments_text(returned_arguments, sent_arguments)
+    )
+    arguments_changed: Final = arguments is not None and arguments != sent_arguments
     if arguments_changed and not isinstance(arguments, str):
         return None
     with_arguments: Final = {**fields, "arguments": arguments} if arguments_changed else fields

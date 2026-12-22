@@ -4246,6 +4246,29 @@ class TestStructuredMessagesWriteBack:
         assert result["input"][1] == {**call, "arguments": '{"q": "[MASKED]"}'}
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("arguments", "written"),
+        [('{"q": "look"}', '{"q": "look"}'), ('{"q": "persimmon"}', '{"q": "[MASKED]"}')],
+        ids=["unchanged", "masked"],
+    )
+    async def test_mcp_call_arguments_handed_back_in_rows_as_an_object_are_written_as_text(
+        self, arguments: str, written: str
+    ) -> None:
+        call: Final = {"type": "mcp_call", "id": "mcp_1", "server_label": "docs", "name": "search", "output": "ok"}
+        data: Final = {
+            "model": "gpt-5.6",
+            "input": [
+                {"role": "user", "content": "look it up"},
+                {**call, "arguments": arguments},
+                {"role": "user", "content": "thanks"},
+            ],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, RowArgumentsAsObjectsGuardrail())
+
+        assert result["input"][1] == {**call, "arguments": written}
+
+    @pytest.mark.asyncio
     async def test_a_function_call_keyed_by_the_id_of_an_mcp_call_keeps_its_own_masking(self) -> None:
         data: Final = {
             "model": "gpt-5.6",
@@ -4698,6 +4721,22 @@ class RowArgumentsMaskingGuardrail(CustomGuardrail):
     ) -> GenericGuardrailAPIInputs:
         rows: Final = json.dumps(list(inputs.get("structured_messages") or []))
         return {**inputs, "structured_messages": json.loads(rows.replace("persimmon", "[MASKED]"))}
+
+
+class RowArgumentsAsObjectsGuardrail(CustomGuardrail):
+    """Guardrail that hands back the rows with each tool call's arguments parsed to an object, masking persimmon."""
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        rows: Final = json.loads(json.dumps(list(inputs.get("structured_messages") or [])).replace("persimmon", "[MASKED]"))
+        for call in chain.from_iterable(row.get("tool_calls") or [] for row in rows):
+            call["function"]["arguments"] = json.loads(call["function"]["arguments"])
+        return {**inputs, "structured_messages": rows}
 
 
 class FlaggedCallRemovingGuardrail(CustomGuardrail):
