@@ -191,6 +191,7 @@ from litellm.router_rust.steps.precall import (
     refuses_decisions_media,
     request_carries_image,
     request_carries_json_input,
+    routed_decision_input,
     serves_route_capability,
 )
 from litellm.router_rust.steps.prerouting import PreRouter, PreRoutingStrategies, picks_async
@@ -3713,8 +3714,6 @@ class RustCore(
         self, step: Mapping[str, object], request: Mapping[str, object]
     ) -> list[str]:  # mutable-ok: the step's answer
         """The candidates that refuse the audio, videos or JSON input a Decisions call carries."""
-        from litellm.decisions.call import routed_decision_input
-
         group: Final = str(step.get("model_group"))
         defaults: Final = {k: v for k, v in self._resolved.default_litellm_params.items() if v is not None}
         sent: Final = {**defaults, **request}

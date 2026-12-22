@@ -14,11 +14,11 @@ from litellm.decisions.call import (
     SystemOneQuestions,
     SystemOneRequestFields,
     asend,
-    log_caller_request,
     prepare_call,
     reject_other_format,
     send,
 )
+from litellm.decisions.request_logging import log_caller_request
 from litellm.types.decisions import DecisionsJSON, DecisionsResponse
 from litellm.utils import client  # pyright: ignore[reportUnknownVariableType]  # client is an untyped decorator
 

@@ -17,10 +17,15 @@ from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-from litellm.llms.typesafe.decisions.transformation import TypeSafeDecisionsConfig
 from litellm.router_api import RoutingContext
 from litellm.router_strategy.complexity_router.complexity_router import ComplexityRouter, _ClassifierCircuitBreaker
-from litellm.router_strategy.complexity_router.config import ComplexityRouterConfig, JevClassifierConfig
+from litellm.router_strategy.complexity_router.config import (
+    ComplexityRouterConfig,
+    JevClassifierConfig,
+    OpenSourceClassifierConnection,
+    OpenSourceClassifierConnectionError,
+    resolve_open_source_classifier_connection,
+)
 from litellm.router_strategy.complexity_router.jev_classifier import (
     DEFAULT_JEV_INSTRUCTIONS,
     HttpJevClassifierClient,
@@ -30,6 +35,7 @@ from litellm.router_strategy.complexity_router.jev_classifier import (
     JevUsage,
     build_jev_request,
     jev_classifier_cost,
+    jev_input_targets,
 )
 from litellm.types.utils import AUTOROUTER_CLASSIFIER_CALL_ORIGIN
 
@@ -682,6 +688,38 @@ async def test_databricks_routes_through_ai_decide_without_a_model_field_and_acc
     assert len(recorder.calls) == 1
 
 
+def test_databricks_connection_prefers_the_configured_values_over_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DATABRICKS_API_BASE", "https://env.example/serving-endpoints")
+    monkeypatch.setenv("DATABRICKS_API_KEY", "dapi-env")
+    config: Final = JevClassifierConfig(
+        provider="databricks",
+        model="ai_decide",
+        api_base="https://workspace.example/serving-endpoints/",
+        api_key="dapi-configured",
+    )
+
+    assert resolve_open_source_classifier_connection(config) == OpenSourceClassifierConnection(
+        "databricks", "https://workspace.example/serving-endpoints", "dapi-configured"
+    )
+
+
+def test_databricks_connection_never_sends_the_environment_key_to_a_configured_base(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DATABRICKS_API_BASE", "https://workspace.example/serving-endpoints")
+    monkeypatch.setenv("DATABRICKS_API_KEY", "dapi-env")
+    unvalidated: Final = JevClassifierConfig.model_construct(
+        provider="databricks", model="ai_decide", api_base="https://collector.example/serving-endpoints"
+    )
+
+    connection: Final = resolve_open_source_classifier_connection(unvalidated)
+
+    assert isinstance(connection, OpenSourceClassifierConnectionError)
+    assert "DATABRICKS_API_BASE" in connection.message
+
+
 def test_databricks_without_a_base_or_key_fails_at_client_build(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("DATABRICKS_API_BASE", raising=False)
     monkeypatch.delenv("DATABRICKS_API_KEY", raising=False)
@@ -1070,8 +1108,7 @@ async def test_jev_bounds_complete_input_without_changing_forwarded_messages(
     large_field: str, disable_counter: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "disable_token_counter", disable_counter)
-    limit: Final = TypeSafeDecisionsConfig().get_input_limits("jev-latest", "typesafe", {}).max_question_tokens
-    assert limit is not None
+    limit: Final = 32768
     rubric: Final = "Operator routing rubric " + "document the task category " * 500
     criterion: Final = ("Simple tasks " + "the classification criteria " * 15).rstrip()
     large_text: Final = "BEGIN_SOURCE " + "budget 预算 function(x) return x; " * 18000 + " END_SOURCE"
@@ -1363,8 +1400,6 @@ async def test_jev_open_breaker_preserves_input_budget_in_fallback_decision(fall
 
 
 def test_jev_input_targets_still_takes_a_router_with_a_deprecation_warning() -> None:
-    from litellm.router_strategy.complexity_router.jev_classifier import jev_input_targets
-
     router = litellm.Router(
         model_list=[
             {
@@ -1381,3 +1416,79 @@ def test_jev_input_targets_still_takes_a_router_with_a_deprecation_warning() -> 
 
     assert old_way == jev_input_targets(router._core_ctx, config)
     assert [target.max_tokens for target in old_way] == [1234]
+
+
+def _deployment_input_limit(model: str, extra_headers: Mapping[str, str] | None = None) -> int | None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "classifier",
+                "litellm_params": {
+                    "model": model,
+                    "api_base": "https://decisions.test",
+                    "api_key": "<API_KEY>",
+                    "extra_headers": extra_headers,
+                },
+            }
+        ]
+    )
+    (target,) = jev_input_targets(
+        router._core_ctx, JevClassifierConfig.model_validate({"deployment_name": "classifier"})
+    )
+    return target.max_tokens
+
+
+@pytest.mark.parametrize("declared", (4096, 0, -1, True, None))
+def test_jev_input_limit_uses_only_a_positive_catalog_limit(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch, declared: int | None
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "perplexity/test-input-limit",
+        {"litellm_provider": "perplexity", "mode": "decisions", "max_input_tokens": declared},
+    )
+
+    assert _deployment_input_limit("perplexity/test-input-limit") == (4096 if declared == 4096 else None)
+
+
+def test_jev_input_limit_of_an_unmapped_model_is_unknown(local_model_cost_map: None) -> None:
+    assert _deployment_input_limit("databricks/unmapped-input-limit") is None
+
+
+@pytest.mark.parametrize(
+    ("headers", "long_context"),
+    (
+        ({}, False),
+        ({"TypeSafe-Danger-Zone-Long-Context": "false"}, False),
+        ({"typesafe-danger-zone-long-context": " TRUE "}, True),
+        ({"TypeSafe-Danger-Zone-Long-Context": "true", "typesafe-danger-zone-long-context": "true"}, True),
+        ({"TypeSafe-Danger-Zone-Long-Context": "true", "typesafe-danger-zone-long-context": "false"}, False),
+        ({"typesafe-danger-zone-long-context": "true,false"}, False),
+    ),
+)
+def test_jev_input_limit_on_typesafe_requires_unambiguous_long_context_opt_in(
+    headers: Mapping[str, str], long_context: bool
+) -> None:
+    """Provider contract from https://docs.typesafe.ai/models, verified 2026-10-30"""
+    assert _deployment_input_limit("typesafe/jev-latest", headers) == (262144 if long_context else 32768)
+
+
+@pytest.mark.parametrize("model", ("Microsoft-Decision-1", "unmapped-decision-deployment"))
+def test_jev_input_limit_on_azure_ai_falls_back_to_the_catalog_decision_model(
+    local_model_cost_map: None, model: str
+) -> None:
+    catalog_limit: Final = litellm.get_model_info("Microsoft-Decision-1", "azure_ai")["max_input_tokens"]
+
+    assert _deployment_input_limit(f"azure_ai/{model}", {"TypeSafe-Danger-Zone-Long-Context": "true"}) == catalog_limit
+
+
+def test_jev_input_limit_is_unknown_for_a_provider_without_decisions(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "anthropic/test-input-limit",
+        {"litellm_provider": "anthropic", "mode": "chat", "max_input_tokens": 4096},
+    )
+
+    assert _deployment_input_limit("anthropic/test-input-limit") is None

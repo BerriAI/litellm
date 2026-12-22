@@ -20,6 +20,8 @@ from itertools import accumulate, chain, groupby
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol
 
+from pydantic import TypeAdapter, ValidationError
+
 from litellm._logging import verbose_router_logger
 from litellm.constants import PDF_DATA_URL_PREFIX
 from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping
@@ -47,8 +49,10 @@ from litellm.rust_bridge.tokenizer import get_encoding, native_encoding
 from litellm.types.decisions import (
     DecisionsIRMessages,
     DecisionsIRState,
+    OpenAIDecisionInput,
     OpenAIDecisionInputJSON,
     OpenAIDecisionInputMessage,
+    openai_input_to_ir,
 )
 from litellm.types.router import LiteLLM_Params
 from litellm.types.utils import SelectTokenizerResponse
@@ -62,6 +66,7 @@ _FILTERED_PARAMS: Final = frozenset({"response_format"})
 _CHARS_PER_OFFLOADED_COUNT: Final = 1 << 16
 _STAND_IN_ENCODING: Final = "o200k_base"
 STAND_IN_OVERCOUNT_MARGIN: Final = 2
+_OPENAI_INPUT_ADAPTER: Final[TypeAdapter[OpenAIDecisionInput]] = TypeAdapter(OpenAIDecisionInput)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1024,6 +1029,17 @@ def request_carries_json_input(request_input: object) -> bool:
     """A Decisions ``input`` holding an ``input_json`` part, as sent or as validated messages."""
     messages: Final = parts_of(request_input)
     return any(map(_is_json_input_part, chain.from_iterable(map(_content_parts, messages))))
+
+
+def routed_decision_input(request_input: object) -> DecisionsIRState | DecisionsIRMessages | None:
+    from litellm.decisions.request_fields import without_raw_prompt_cache_breakpoints
+
+    try:
+        return openai_input_to_ir(
+            _OPENAI_INPUT_ADAPTER.validate_python(without_raw_prompt_cache_breakpoints(request_input))
+        )
+    except ValidationError:
+        return None
 
 
 def refuses_decisions_media(
