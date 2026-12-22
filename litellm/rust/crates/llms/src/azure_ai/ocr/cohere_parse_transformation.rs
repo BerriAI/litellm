@@ -15,7 +15,7 @@ use crate::{
 use litellm_llms_types::formats::ocr::{LiteLLMOcrResponse, OcrDocument, OcrResponseFormat};
 
 pub const AZURE_COHERE_PARSE_PATH: [&str; 4] = ["providers", "cohere", "v2", "parse"];
-const AZURE_COHERE_DEDICATED_PARSE_PATH: [&str; 2] = ["v2", "parse"];
+pub const AZURE_COHERE_DEDICATED_PARSE_PATH: [&str; 2] = ["v2", "parse"];
 
 fn is_dedicated_host(host: &str) -> bool {
     let host = host.trim_end_matches('.');
