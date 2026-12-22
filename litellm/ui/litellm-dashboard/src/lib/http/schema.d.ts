@@ -11914,6 +11914,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/model/provider_plugins": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Provider Plugins
+         * @description List enabled provider plugins and their Add Model fields.
+         */
+        get: operations["get_provider_plugins_model_provider_plugins_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/model/settings": {
         parameters: {
             query?: never;
@@ -47038,6 +47058,23 @@ export interface components {
             /** Version */
             version: string | null;
         };
+        /** PluginProviderInfo */
+        PluginProviderInfo: {
+            /** Credential Fields */
+            credential_fields: components["schemas"]["ProviderCredentialField"][];
+            /** Default Model Placeholder */
+            default_model_placeholder?: string | null;
+            /** Litellm Provider */
+            litellm_provider: string;
+            /** Logo */
+            logo: string | null;
+            /** Models */
+            models: string[];
+            /** Provider */
+            provider: string;
+            /** Provider Display Name */
+            provider_display_name: string;
+        };
         /**
          * PluginResponse
          * @description Plugin information in API responses.
@@ -77534,6 +77571,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_provider_plugins_model_provider_plugins_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PluginProviderInfo"][];
                 };
             };
         };

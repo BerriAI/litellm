@@ -4870,6 +4870,39 @@ def _is_remote_module_url(value: object) -> bool:
     return isinstance(value, str) and (value.startswith("s3://") or value.startswith("gcs://"))
 
 
+def _restricted_provider_handler(value: object) -> bool:
+    return _is_remote_module_url(value) or (isinstance(value, str) and value.startswith("plugin:"))
+
+
+class _ProviderEntry(TypedDict):
+    provider: ReadOnly[str]
+    custom_handler: ReadOnly[str]
+
+
+def _load_provider_map(value: object, config_file_path: str | None) -> tuple[litellm.CustomLLMItem, ...]:
+    from collections import Counter
+
+    from litellm.provider_plugins import load_provider_plugin
+
+    entries: Final = TypeAdapter(tuple[_ProviderEntry, ...]).validate_python(value)
+    counts: Final = Counter(entry["provider"] for entry in entries)
+    for entry in entries:
+        if entry["custom_handler"].startswith("plugin:") and counts[entry["provider"]] > 1:
+            raise ValueError(f"Duplicate plugin provider {entry['provider']!r}")
+    return tuple(
+        {
+            "provider": item["provider"],
+            "is_plugin": item["custom_handler"].startswith("plugin:"),
+            "custom_handler": (
+                load_provider_plugin(item["provider"], item["custom_handler"].removeprefix("plugin:"))
+                if item["custom_handler"].startswith("plugin:")
+                else get_instance_fn(value=item["custom_handler"], config_file_path=config_file_path)
+            ),
+        }
+        for item in entries
+    )
+
+
 def sentry_is_configured(general_settings: Mapping[str, object]) -> bool:
     alerting: Final = general_settings.get("alerting")
     return (
@@ -4944,9 +4977,9 @@ def _scrub_db_overlay_remote_module_loads(section: str, db_value: object) -> obj
         cpm: Final = sanitized.get("custom_provider_map")
         if isinstance(cpm, list):
             for item in cpm:
-                if isinstance(item, dict) and _is_remote_module_url(item.get("custom_handler")):
+                if isinstance(item, dict) and _restricted_provider_handler(item.get("custom_handler")):
                     verbose_proxy_logger.warning(
-                        "Refused remote-URL custom_handler from DB-overlay litellm_settings.custom_provider_map: %r",
+                        "Refused remote or plugin custom_handler from DB-overlay litellm_settings.custom_provider_map: %r",
                         item.get("custom_handler"),
                     )
                     item["custom_handler"] = None
@@ -7047,17 +7080,7 @@ class ProxyConfig:
                 elif key == "custom_provider_map":
                     from litellm.utils import custom_llm_setup
 
-                    litellm.custom_provider_map = [
-                        {
-                            "provider": item["provider"],
-                            "custom_handler": get_instance_fn(
-                                value=item["custom_handler"],
-                                config_file_path=config_file_path,
-                            ),
-                        }
-                        for item in value
-                    ]
-
+                    litellm.custom_provider_map = list(_load_provider_map(value, config_file_path))
                     custom_llm_setup()
                 elif key == "success_callback":
                     litellm.success_callback = []
