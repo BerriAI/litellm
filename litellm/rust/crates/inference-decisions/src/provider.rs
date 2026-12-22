@@ -5,6 +5,7 @@ use litellm_llms::{
     azure_ai::decisions::transformation::AZURE_AI_DECISIONS_CONFIG,
     base_llm::decisions::transformation::BaseDecisionsConfig,
     bespoke::decisions::transformation::BESPOKE_DECISIONS_CONFIG,
+    bivia::decisions::transformation::BIVIA_DECISIONS_CONFIG,
     cloudflare::decisions::transformation::CLOUDFLARE_DECISIONS_CONFIG,
     databricks::decisions::transformation::DATABRICKS_DECISIONS_CONFIG,
     empiriolabs::decisions::transformation::EMPIRIOLABS_DECISIONS_CONFIG,
@@ -36,6 +37,8 @@ pub enum DecisionsProvider {
     AzureAi,
     #[strum(serialize = "bespoke")]
     Bespoke,
+    #[strum(serialize = "bivia")]
+    Bivia,
     #[strum(serialize = "cloudflare")]
     Cloudflare,
     #[strum(serialize = "databricks")]
@@ -103,6 +106,7 @@ impl DecisionsProvider {
             Self::Azure => &AZURE_DECISIONS_CONFIG,
             Self::AzureAi => &AZURE_AI_DECISIONS_CONFIG,
             Self::Bespoke => &BESPOKE_DECISIONS_CONFIG,
+            Self::Bivia => &BIVIA_DECISIONS_CONFIG,
             Self::Cloudflare => &CLOUDFLARE_DECISIONS_CONFIG,
             Self::Databricks => &DATABRICKS_DECISIONS_CONFIG,
             Self::EmpirioLabs => &EMPIRIOLABS_DECISIONS_CONFIG,

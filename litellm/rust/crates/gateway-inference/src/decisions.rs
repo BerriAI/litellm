@@ -63,6 +63,9 @@ pub const SYSTEMONE_FIELDS: [&str; 7] = [
     "videos",
 ];
 
+/// The request options some providers read and the others are not sent
+pub use litellm_llms::bivia::decisions::transformation::PROVIDER_REQUEST_FIELDS;
+
 /// The client headers the proxy forwards to TypeSafe alone
 const TYPESAFE_DANGER_ZONE_HEADER_PREFIX: &str = "typesafe-danger-zone-";
 
