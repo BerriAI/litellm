@@ -75,3 +75,37 @@ def test_previous_models_names_the_provider_error_behind_a_stream_fallback(error
     assert record["model_group"] == "primary"
     assert record["exception_type"] == expected_type
     assert record["exception_string"] == str(error)
+
+
+def test_attempted_fallbacks_counts_every_hop_across_sibling_fallback_chain() -> None:
+    """Regression test for #58485: all siblings in primary -> [hop-a, hop-b, hop-c] share
+    depth=1, so attempted_fallbacks must count each fallback hop rather than copying depth."""
+    walk = WalkMetadata({"model": "primary"}, "metadata", _no_base_model)
+    for scope, target in enumerate(("hop-a", "hop-b", "hop-c"), start=1):
+        walk.hop({"parent": 0, "scope": scope, "from": "primary", "to": target, "depth": 1, "max_fallbacks": 5})
+
+    assert walk.attempted_fallbacks == 3
+    kwargs = walk.hop_kwargs({"scope": 3, "to": "hop-c"})
+    assert kwargs["fallback_depth"] == 1
+    assert isinstance(kwargs["metadata"], dict)
+    assert kwargs["metadata"]["attempted_fallbacks"] == 3
+    assert kwargs["metadata"]["model_group"] == "hop-c"
+    assert kwargs["metadata"]["original_model_group"] == "primary"
+
+
+def test_attempted_fallbacks_accumulates_from_reentrant_hop_metadata() -> None:
+    from litellm.router_utils.fallback_event_handlers import AttemptedFallbackTargets
+
+    request = {
+        "model": "hop-b",
+        "attempted_targets": AttemptedFallbackTargets(),
+        "metadata": {"attempted_fallbacks": 2, "original_model_group": "primary"},
+    }
+    walk = WalkMetadata(request, "metadata", _no_base_model)
+    walk.hop({"parent": 0, "scope": 1, "from": "hop-b", "to": "hop-c", "depth": 1, "max_fallbacks": 5})
+
+    assert walk.attempted_fallbacks == 3
+    metadata = walk.hop_kwargs({"scope": 1, "to": "hop-c"})["metadata"]
+    assert isinstance(metadata, dict)
+    assert metadata["attempted_fallbacks"] == 3
+    assert metadata["original_model_group"] == "primary"
