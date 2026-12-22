@@ -8,6 +8,7 @@ mod base_model_billing;
 mod caching;
 mod checked;
 pub mod client_headers;
+mod deployment_slots;
 mod error;
 mod group_usage;
 mod headers;
@@ -46,6 +47,7 @@ use litellm_secrets::source::SecretSource;
 
 pub use caching::ResponseCaching;
 pub use checked::{BodyCheck, Checked};
+pub use deployment_slots::SlotsTaken;
 pub use error::{BodyError, Ended, Error};
 pub use group_usage::{GroupLimits, group_limits};
 pub use headers::ExposedHeader;
