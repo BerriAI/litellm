@@ -14,6 +14,7 @@ import itertools
 import json
 import re
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol, TypeAlias, cast, runtime_checkable
 
@@ -42,6 +43,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     choice_refusal,
     chunk_notes,
     content_is_commentary,
+    drop_commentary_annotations,
     message_commentary,
     stream_item_field,
     write_message_commentary,
@@ -538,16 +540,35 @@ def _write_note_once(deltas: Iterable[object], note: str) -> None:
         write_message_commentary(delta, note if position == 0 else "")
 
 
+@dataclass(frozen=True, slots=True)
+class _ReleasedNotes:
+    scanned: Mapping[object, str] = field(default_factory=lambda: MappingProxyType({}))
+    rewritten: frozenset[object] = frozenset()
+
+
+def _drop_citations_of_rewritten_notes(items: Sequence[object], rewritten: frozenset[object]) -> None:
+    for index in rewritten:
+        for delta in _noted_deltas(items, index):
+            drop_commentary_annotations(delta)
+
+
 def _release_scanned_notes(
-    held: Sequence[object], scanned: Sequence[object], released_notes: Mapping[object, str]
-) -> Mapping[object, str]:
+    held: Sequence[object], scanned: Sequence[object], released: _ReleasedNotes
+) -> _ReleasedNotes:
     scanned_notes: Final = _joined_notes(scanned)
-    for index, note in _joined_notes(held).items():
-        _write_note_once(
-            _noted_deltas(held, index),
-            _unsent_note(scanned_notes.get(index, ""), released_notes.get(index, ""), note),
-        )
-    return scanned_notes
+    held_notes: Final = _joined_notes(held)
+    unsent_notes: Final = MappingProxyType(
+        {
+            index: _unsent_note(scanned_notes.get(index, ""), released.scanned.get(index, ""), note)
+            for index, note in held_notes.items()
+        }
+    )
+    for index, note in unsent_notes.items():
+        _write_note_once(_noted_deltas(held, index), note)
+    rewritten: Final = released.rewritten | frozenset(
+        index for index, note in held_notes.items() if unsent_notes[index] != note
+    )
+    return _ReleasedNotes(scanned_notes, rewritten)
 
 
 class UnifiedLLMGuardrails(CustomLogger):
@@ -1676,7 +1697,7 @@ class UnifiedLLMGuardrails(CustomLogger):
         verdict_settled = False  # rebind-ok: set once the end-of-stream scan or a block owns the verdict
         reported_dropped_rewrite = False  # rebind-ok: the dropped-rewrite warning is logged once per stream
         pending_scan: asyncio.Task[object] | None = None  # rebind-ok: the one background scan in flight
-        released_notes: Mapping[object, str] = MappingProxyType({})  # rebind-ok: the newest released scan's notes
+        released_notes = _ReleasedNotes()  # rebind-ok: the newest released scan's notes
         noted_responses: Final[list[object]] = []  # mutable-ok: grows with the stream's noted chunks
         # Background scans read copies, because the translation rewrites the chunks it scans in place.
         # Each chunk is copied once, when a scan first covers it.
@@ -1723,6 +1744,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                 if any(note is not None for note in chunk_notes(whole_frames).values()):
                     noted_responses.append(whole_frames)
                 item = whole_frames  # the rest of this round reads the item in whole frames
+                _drop_citations_of_rewritten_notes((whole_frames,), released_notes.rewritten)
                 chunk_counter += 1
 
                 # If end_of_stream_only mode, yield chunks without processing.

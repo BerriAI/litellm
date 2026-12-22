@@ -3903,6 +3903,70 @@ class TestStreamingScanDedup:
         ]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("note", "citations_sent"),
+        [("Checking the forecast.", True), ("Checking the BLOCKME forecast.", False)],
+        ids=["unchanged-note", "masked-note"],
+    )
+    @pytest.mark.parametrize("cited_with_the_note", [False, True], ids=["cited-at-the-end", "cited-with-the-note"])
+    @pytest.mark.parametrize(
+        ("buffer_until_moderated", "release_on_scan"),
+        [(False, False), (True, True)],
+        ids=["sampled", "block-only"],
+    )
+    async def test_chat_note_citations_reach_the_client_only_when_the_guardrail_kept_the_note(
+        self,
+        note: str,
+        citations_sent: bool,
+        cited_with_the_note: bool,
+        buffer_until_moderated: bool,
+        release_on_scan: bool,
+    ):
+        citation: Final = {
+            "type": "url_citation",
+            "start_index": 13,
+            "end_index": 21,
+            "url": "https://example.com/forecast",
+            "title": "Forecast",
+        }
+        citation_fields: Final = {"commentary_annotations": [citation]}
+        chunks: Final = [
+            ModelResponseStream(
+                choices=[
+                    StreamingChoices(
+                        index=0,
+                        delta=Delta(
+                            content="{",
+                            role="assistant",
+                            provider_specific_fields={"commentary": note, **(citation_fields if cited_with_the_note else {})},
+                        ),
+                    )
+                ]
+            ),
+            *(_stream_chunk(piece) for piece in ('"a"', ":", "1", "}", "")),
+            ModelResponseStream(
+                choices=[
+                    StreamingChoices(
+                        index=0,
+                        finish_reason="stop",
+                        delta=Delta(content=None, provider_specific_fields=None if cited_with_the_note else citation_fields),
+                    )
+                ]
+            ),
+        ]
+        guardrail: Final = _NewestMarkerMaskingGuardrail(sampling_rate=5, buffer_until_moderated=buffer_until_moderated)
+        guardrail.streaming_buffer_release_on_scan = release_on_scan
+
+        out: Final = await _drive_stream(UnifiedLLMGuardrails(), guardrail, chunks, as_sent=True)
+
+        sent_fields: Final = [item.choices[0].delta.provider_specific_fields or {} for item in out]
+        assert not any("BLOCKME" in item.model_dump_json() for item in out)
+        assert "".join(_delta_text(item) for item in out) == '{"a":1}'
+        assert [fields["commentary_annotations"] for fields in sent_fields if "commentary_annotations" in fields] == (
+            [[citation]] if citations_sent else []
+        )
+
+    @pytest.mark.asyncio
     async def test_chat_tool_turn_chunk_releasing_a_note_as_content_is_scanned_before_the_client_gets_it(self):
         from litellm.types.utils import ChatCompletionDeltaToolCall, Function
 
