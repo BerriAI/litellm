@@ -21,6 +21,7 @@ from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse, OCRUs
 from litellm.llms.bedrock.common_utils import BedrockModelInfo
 from litellm.llms.openai.chat.gpt_reasoning_transformation import is_gpt_reasoning_series_name
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+from litellm.proxy.common_utils.token_count_settings import resolve_token_count_settings
 from litellm.types.utils import (
     CacheCreationTokenDetails,
     CompletionTokensDetailsWrapper,
@@ -470,6 +471,34 @@ def test_xai_latest_aliases_carry_the_token_count_framing_of_the_model_they_name
     assert {alias: framing[alias] for alias in aliases} == {
         alias: framing[alias.removesuffix("-latest")] for alias in aliases
     }
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+@pytest.mark.parametrize("prefix", ("", "us.", "global."))
+@pytest.mark.parametrize(
+    ("model", "counted_like"),
+    (
+        ("anthropic.claude-opus-5-6", "anthropic.claude-sonnet-5-5"),
+        ("anthropic.claude-sonnet-5-6", "anthropic.claude-sonnet-5-5"),
+        ("anthropic.claude-fable-5-1", "anthropic.claude-fable-5"),
+        ("anthropic.claude-fable-5-2", "anthropic.claude-fable-5"),
+    ),
+)
+def test_bedrock_claude_rows_missing_from_mantle_count_with_the_model_their_predecessor_counts_with(
+    path: Path, prefix: str, model: str, counted_like: str
+) -> None:
+    prices: Final[CostMap] = json.loads(path.read_text())
+    row: Final = prices[f"{prefix}{model}"]
+    count_model: Final = resolve_token_count_settings({}, row, lambda: "us-east-1").count_model
+
+    assert count_model is not None
+    assert (
+        count_model
+        == resolve_token_count_settings({}, prices[f"{prefix}{counted_like}"], lambda: "us-east-1").count_model
+    )
+    provider_config: Final = row["bedrock_provider_config"]
+    assert isinstance(provider_config, Mapping)
+    assert provider_config.get("token_count_model") == row["token_count_model"]
 
 
 def test_github_copilot_rows_resolve_through_get_model_info() -> None:
