@@ -27,8 +27,9 @@ from litellm.integrations.langsmith_mock_client import (
 from litellm.litellm_core_utils.core_helpers import SupportsGet, require_get
 from litellm.litellm_core_utils.redact_messages import redact_user_api_key_info
 from litellm.llms.custom_httpx.http_handler import (
-    AsyncHTTPHandler,
+    HTTPHandler,
     get_async_httpx_client,
+    get_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # its params argument is a bare dict
     httpxSpecialProvider,
 )
 from litellm.types.integrations.langsmith import *
@@ -418,14 +419,14 @@ class LangsmithLogger(CustomBatchLogger):
         await self._send_queue_objects(self._take_queue_objects())
 
     async def _send_queue_objects(
-        self, queue_objects: Sequence[LangsmithQueueObject], client: AsyncHTTPHandler | None = None
+        self, queue_objects: Sequence[LangsmithQueueObject], sync_client: HTTPHandler | None = None
     ) -> None:
         batch_groups: Final = self._group_batches_by_credentials(queue_objects)
         for batch_group in batch_groups.values():
             await self._log_batch_on_langsmith(
                 credentials=batch_group.credentials,
                 queue_objects=batch_group.queue_objects,
-                client=client,
+                sync_client=sync_client,
             )
 
     def _add_endpoint_to_url(self, url: str, endpoint: str, api_version: str = "/api/v1") -> str:
@@ -440,7 +441,7 @@ class LangsmithLogger(CustomBatchLogger):
         self,
         credentials: LangsmithCredentialsObject,
         queue_objects: list[LangsmithQueueObject],
-        client: AsyncHTTPHandler | None = None,
+        sync_client: HTTPHandler | None = None,
     ):
         """
         Logs a batch of runs to Langsmith
@@ -449,7 +450,7 @@ class LangsmithLogger(CustomBatchLogger):
         Args:
             credentials: LangsmithCredentialsObject
             queue_objects: List[LangsmithQueueObject]
-            client: HTTP client to send with, the logger's shared one by default
+            sync_client: Thread-safe client to send with, the logger's async one by default
 
         Returns: None
 
@@ -468,10 +469,13 @@ class LangsmithLogger(CustomBatchLogger):
             verbose_logger.debug("Sending batch of %s runs to Langsmith", len(elements_to_log))
             if self.is_mock_mode:
                 verbose_logger.debug("[LANGSMITH MOCK] Mock mode enabled - API calls will be intercepted")
-            response: Final = await (client or self.async_httpx_client).post(
-                url=url,
-                content=json.dumps({"post": elements_to_log}, default=str, allow_nan=False),
-                headers=headers,
+            content: Final = json.dumps({"post": elements_to_log}, default=str, allow_nan=False)
+            response: Final = (
+                sync_client.post(  # pyright: ignore[reportUnknownMemberType]  # its headers argument is a bare dict
+                    url=url, content=content, headers=headers
+                )
+                if sync_client is not None
+                else await self.async_httpx_client.post(url=url, content=content, headers=headers)
             )
             response.raise_for_status()
 
@@ -566,14 +570,7 @@ class LangsmithLogger(CustomBatchLogger):
         try:
             asyncio.get_running_loop().create_task(self.flush_queue())
         except RuntimeError:
-            asyncio.run(self._send_batch_with_own_client())
-
-    async def _send_batch_with_own_client(self) -> None:
-        client: Final = AsyncHTTPHandler()
-        try:
-            await self._send_queue_objects(self._take_queue_objects(), client)
-        finally:
-            await client.close()
+            asyncio.run(self._send_queue_objects(self._take_queue_objects(), get_httpx_client()))
 
     async def flush_queue(self) -> None:
         async with self.flush_lock:
