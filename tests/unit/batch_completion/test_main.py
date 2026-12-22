@@ -286,19 +286,32 @@ def test_a_deployment_without_an_api_key_does_not_borrow_another_deployments_key
     assert second.calls[0].request.headers["authorization"] == "Bearer env-key"
 
 
-def _join(workers: list[threading.Thread]) -> None:
-    for worker in workers:
-        worker.join(timeout=30)
+class _ModelCalls:
+    """The worker threads of the model calls that reached the mocked provider."""
+
+    def __init__(self) -> None:
+        self._arrived: Final = threading.Semaphore(0)
+        self._workers: Final[list[threading.Thread]] = []
+
+    def record(self) -> None:
+        self._workers.append(threading.current_thread())
+        self._arrived.release()
+
+    def join(self, expected: int) -> None:
+        for _ in range(expected):
+            self._arrived.acquire(timeout=30)
+        for worker in list(self._workers):
+            worker.join(timeout=30)
 
 
 def _reply_once_released(
     slow_model: str,
     release: threading.Event,
     slow_model_answered: threading.Event,
-    workers: list[threading.Thread],
+    calls: _ModelCalls,
 ):
     def reply(request: httpx.Request) -> httpx.Response:
-        workers.append(threading.current_thread())
+        calls.record()
         model: Final = json.loads(request.content)["model"]
         if model == slow_model:
             release.wait(timeout=30)
@@ -315,9 +328,9 @@ def test_batch_completion_models_returns_the_first_model_to_answer_without_waiti
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     release_slow_model: Final = threading.Event()
     slow_model_answered: Final = threading.Event()
-    workers: Final[list[threading.Thread]] = []
+    calls: Final = _ModelCalls()
     respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
-        side_effect=_reply_once_released("slow-model", release_slow_model, slow_model_answered, workers)
+        side_effect=_reply_once_released("slow-model", release_slow_model, slow_model_answered, calls)
     )
 
     try:
@@ -333,7 +346,7 @@ def test_batch_completion_models_returns_the_first_model_to_answer_without_waiti
         slow_model_had_answered: Final = slow_model_answered.is_set()
     finally:
         release_slow_model.set()
-        _join(workers)
+        calls.join(expected=2)
 
     assert response.choices[0].message.content == "from fast-model"
     assert not slow_model_had_answered, "the call returned only after the slower model answered"
@@ -344,10 +357,10 @@ def test_batch_completion_models_skips_a_failed_model_when_another_answers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    workers: Final[list[threading.Thread]] = []
+    calls: Final = _ModelCalls()
 
     def reply(request: httpx.Request) -> httpx.Response:
-        workers.append(threading.current_thread())
+        calls.record()
         model: Final = json.loads(request.content)["model"]
         if model == "failing-model":
             return httpx.Response(401, json={"error": {"message": "bad key", "type": "invalid_request_error"}})
@@ -366,7 +379,7 @@ def test_batch_completion_models_skips_a_failed_model_when_another_answers(
             ),
         )
     finally:
-        _join(workers)
+        calls.join(expected=2)
 
     assert response.choices[0].message.content == "from healthy-model"
 
