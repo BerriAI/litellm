@@ -234,8 +234,8 @@ class lakeraAI_Moderation(CustomGuardrail):
                 return
             _json_data = json.dumps(
                 {
-                    "input": lakera_input,
                     **self.get_guardrail_dynamic_request_body_params(request_data=data),
+                    "input": lakera_input,
                 }
             )
         elif "input" in data and isinstance(data["input"], str):

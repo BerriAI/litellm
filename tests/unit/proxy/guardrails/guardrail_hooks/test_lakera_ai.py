@@ -269,7 +269,7 @@ def test_check_response_flagged_applies_flag_for_categories_without_a_threshold(
 
 
 @pytest.mark.asyncio
-async def test_prompt_check_adds_the_request_extra_body_to_a_chat_check(
+async def test_prompt_check_adds_extra_body_to_a_chat_check_without_replacing_the_messages(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
@@ -284,7 +284,7 @@ async def test_prompt_check_adds_the_request_extra_body_to_a_chat_check(
     await moderation._check(
         data={
             "messages": [{"role": "user", "content": "hello"}],
-            "guardrails": [{"lakera-guard": {"extra_body": {"project_id": "support"}}}],
+            "guardrails": [{"lakera-guard": {"extra_body": {"project_id": "support", "input": "something else"}}}],
         },
         user_api_key_dict=UserAPIKeyAuth(),
         call_type="completion",
