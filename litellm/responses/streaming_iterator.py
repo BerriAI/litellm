@@ -51,6 +51,7 @@ from litellm.exceptions import (
 from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.core_helpers import (
     UPSTREAM_USAGE_COST,
+    as_object_list,
     as_str_mapping,
     attribute_or_none,
     callable_of,
@@ -78,6 +79,7 @@ from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
     update_response_metadata,
 )
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import instruction_text
+from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_deadline_items
 from litellm.litellm_core_utils.service_tier_utils import usage_with_service_tier
 from litellm.litellm_core_utils.socket_logging import (
     forget_turn_give_backs,
@@ -3292,6 +3294,7 @@ class ResponsesWebSocketStreaming:
         self.turn_usage_recorder: ResponsesWsTurnUsageRecorder | None = turn_usage_recorder
         self.token_limits: ResponsesWsTokenLimits | None = token_limits
         self._served_histories: Mapping[str, ResponsesWsTurnHistory] = MappingProxyType({})
+        self._connection_timing: tuple[Mapping[str, object], ...] = ()
 
     def _start_turn(
         self,
@@ -3396,6 +3399,10 @@ class ResponsesWebSocketStreaming:
             return
         if event_obj.get("type") in _HISTORY_TERMINAL_EVENT_TYPES:
             self._served_histories = _with_served_history(self._served_histories, event_obj)
+            served_response: Final = event_obj.get("response")
+            self._remember_connection_timing(
+                served_response.get("output") if _is_json_object(served_response) else None
+            )
             await self._record_turn_usage(turn)
         self._open_turns = self._open_turns[1:]
         self._log_turn(turn)
@@ -3548,9 +3555,18 @@ class ResponsesWebSocketStreaming:
         if self.request_defaults is None:
             return msg_obj
         nested: Final = msg_obj.get("response")
+        turn: Final = self.request_defaults.merged_into(
+            nested if _is_json_object(nested) else msg_obj, self._connection_timing
+        )
+        self._remember_connection_timing(turn.get("input"))
         if _is_json_object(nested):
-            return {**msg_obj, "response": self.request_defaults.merged_into(nested)}
-        return {**self.request_defaults.merged_into(msg_obj), "type": msg_obj["type"]}
+            return {**msg_obj, "response": turn}
+        return {**turn, "type": msg_obj["type"]}
+
+    def _remember_connection_timing(self, items: object) -> None:
+        if self.request_defaults is None or self._connection_timing:
+            return
+        self._connection_timing = reasoning_deadline_items(as_object_list(items) or ())
 
     async def _mask_response_create(self, message: str) -> str:
         """

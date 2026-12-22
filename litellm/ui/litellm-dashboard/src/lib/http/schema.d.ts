@@ -54819,6 +54819,7 @@ export interface components {
             }[] | null;
             /** Drop Params */
             drop_params?: boolean | null;
+            extra_body?: components["schemas"]["JsonValue"];
             instructions?: components["schemas"]["JsonValue"];
             /** Messages */
             messages?: {
@@ -70522,7 +70523,7 @@ export interface operations {
         parameters: {
             query?: {
                 /** @description Number of keys to get. Will return Top 'n' keys. */
-                limit?: number;
+                limit?: number | null;
             };
             header?: never;
             path?: never;

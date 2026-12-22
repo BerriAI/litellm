@@ -726,6 +726,11 @@ def _bounded_requested_model_label(requested_model: object, router_originated: b
 _PAYLOADLESS_SUCCESS_CALL_TYPES: Final[frozenset[str]] = frozenset(
     (
         "_arealtime",
+        "acreate_realtime_client_secret",
+        "acreate_realtime_transcription_session",
+        "arealtime_calls",
+        "acreate_realtime_translation_client_secret",
+        "arealtime_translation_calls",
         "aget_interaction",
         "adelete_interaction",
         "acancel_interaction",

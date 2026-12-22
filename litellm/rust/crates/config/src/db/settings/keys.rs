@@ -223,6 +223,7 @@ pub(super) const STORED_LITELLM_SETTINGS: &[&str] = &[
     "public_model_groups",
     "public_model_groups_links",
     "responses",
+    "strip_base64_files_from_logs",
     "success_callback",
     "turn_off_message_logging",
 ];

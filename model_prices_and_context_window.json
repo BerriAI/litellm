@@ -32696,10 +32696,12 @@
     },
     "fal_ai/bytedance/seedance-2.5/text-to-video": {
         "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate"},
         "mode": "video_generation",
         "output_cost_per_second": 0.473,
         "output_cost_per_second_1080p": 1.164,
         "output_cost_per_second_480p": 0.2205,
+        "output_cost_per_second_4k": 1.84,
         "output_cost_per_second_720p": 0.473,
         "source": "https://fal.ai/models/bytedance/seedance-2.5/text-to-video",
         "supported_endpoints": [
@@ -32717,10 +32719,12 @@
     },
     "fal_ai/bytedance/seedance-2.5/image-to-video": {
         "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate"},
         "mode": "video_generation",
         "output_cost_per_second": 0.473,
         "output_cost_per_second_1080p": 1.164,
         "output_cost_per_second_480p": 0.2205,
+        "output_cost_per_second_4k": 1.84,
         "output_cost_per_second_720p": 0.473,
         "source": "https://fal.ai/models/bytedance/seedance-2.5/image-to-video",
         "supported_endpoints": [
@@ -32739,10 +32743,12 @@
     },
     "fal_ai/bytedance/seedance-2.5/reference-to-video": {
         "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate; with video references fal bills input and output duration at $0.0128 per 1,000 tokens at 480p and 720p, $0.0140 at 1080p, and $0.0058 at 4k, not modeled"},
         "mode": "video_generation",
         "output_cost_per_second": 0.473,
         "output_cost_per_second_1080p": 1.164,
         "output_cost_per_second_480p": 0.2205,
+        "output_cost_per_second_4k": 1.84,
         "output_cost_per_second_720p": 0.473,
         "source": "https://fal.ai/models/bytedance/seedance-2.5/reference-to-video",
         "supported_endpoints": [
@@ -42705,7 +42711,7 @@
         "thinking_always_on": true
     },
     "github_copilot/claude-opus-latest": {
-        "alias_of": "github_copilot/claude-opus-5.5"
+        "alias_of": "github_copilot/claude-opus-5.6"
     },
     "github_copilot/claude-sonnet-5": {
         "cache_creation_input_token_cost": 2.5e-06,
@@ -42752,7 +42758,7 @@
         "thinking_always_on": true
     },
     "github_copilot/claude-sonnet-latest": {
-        "alias_of": "github_copilot/claude-sonnet-5.5"
+        "alias_of": "github_copilot/claude-sonnet-5.6"
     },
     "github_copilot/gemini-3.7-flash": {
         "cache_read_input_token_cost": 7.5e-08,
@@ -93807,7 +93813,10 @@
             "supports_converse_cache_point": false,
             "supports_regex_lookaround": false,
             "token_count_tokenizer": "kimi_k3"
-        }
+        },
+        "deprecation_date": "2027-01-30",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k3.md",
+        "successor_model": "moonshotai.kimi-k3.1"
     },
     "global.moonshotai.kimi-k3": {
         "supports_regex_lookaround": false,
@@ -93848,7 +93857,10 @@
             "supports_converse_cache_point": false,
             "supports_regex_lookaround": false,
             "token_count_tokenizer": "kimi_k3"
-        }
+        },
+        "deprecation_date": "2027-01-30",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k3.md",
+        "successor_model": "global.moonshotai.kimi-k3.1"
     },
     "bedrock/kimi-latest": {
         "alias_of": "global.moonshotai.kimi-k3"
@@ -93892,7 +93904,10 @@
             "supports_converse_cache_point": false,
             "supports_regex_lookaround": false,
             "token_count_tokenizer": "kimi_k3"
-        }
+        },
+        "deprecation_date": "2027-01-30",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k3.md",
+        "successor_model": "us.moonshotai.kimi-k3.1"
     },
     "xiaomi_mimo/mimo-v2.6-pro": {
         "cache_read_input_token_cost": 3.6e-09,
@@ -98947,6 +98962,8 @@
         "cache_read_input_token_cost_batches": 1.56e-07,
         "cache_read_input_token_cost_flex": 1.56e-07,
         "cache_read_input_token_cost_priority": 5.46e-07,
+        "deprecation_date": "2027-01-30",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5-3.md",
         "input_cost_per_token": 1.68e-06,
         "input_cost_per_token_batches": 8.4e-07,
         "input_cost_per_token_flex": 8.4e-07,
@@ -98960,6 +98977,7 @@
         "output_cost_per_token_flex": 2.64e-06,
         "output_cost_per_token_priority": 9.24e-06,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5-3.html",
+        "successor_model": "global.zai.glm-5.4",
         "supports_audio_input": false,
         "supports_function_calling": true,
         "supports_native_structured_output": true,
@@ -98982,6 +99000,8 @@
         "cache_read_input_token_cost_batches": 1.716e-07,
         "cache_read_input_token_cost_flex": 1.716e-07,
         "cache_read_input_token_cost_priority": 6.006e-07,
+        "deprecation_date": "2027-01-30",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5-3.md",
         "input_cost_per_token": 1.848e-06,
         "input_cost_per_token_batches": 9.24e-07,
         "input_cost_per_token_flex": 9.24e-07,
@@ -98995,6 +99015,7 @@
         "output_cost_per_token_flex": 2.904e-06,
         "output_cost_per_token_priority": 1.0164e-05,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5-3.html",
+        "successor_model": "us.zai.glm-5.4",
         "supports_audio_input": false,
         "supports_function_calling": true,
         "supports_native_structured_output": true,
@@ -99288,7 +99309,10 @@
             "supports_converse_cache_point": false,
             "supports_regex_lookaround": false,
             "token_count_tokenizer": "kimi_k3"
-        }
+        },
+        "deprecation_date": "2027-01-30",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k3.md",
+        "successor_model": "in.moonshotai.kimi-k3.1"
     },
     "claude-haiku-5-5": {
         "supports_low_reasoning_effort": true,
@@ -112840,8 +112864,11 @@
     },
     "fal_ai/bytedance/seedance-2.5/us/draft/complete": {
         "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 1080p rate; billed in addition to the 480p draft"},
         "mode": "video_generation",
         "output_cost_per_second": 1.164,
+        "output_cost_per_second_1080p": 1.164,
+        "output_cost_per_second_4k": 1.84,
         "source": "https://fal.ai/models/bytedance/seedance-2.5/us/draft/complete",
         "supported_endpoints": [
             "/v1/videos"
@@ -112861,6 +112888,7 @@
         "output_cost_per_second": 0.473,
         "output_cost_per_second_1080p": 1.164,
         "output_cost_per_second_480p": 0.2205,
+        "output_cost_per_second_4k": 1.84,
         "output_cost_per_second_720p": 0.473,
         "source": "https://fal.ai/models/bytedance/seedance-2.5/us/image-to-video",
         "supported_endpoints": [
@@ -112881,6 +112909,7 @@
         "output_cost_per_second": 0.473,
         "output_cost_per_second_1080p": 1.164,
         "output_cost_per_second_480p": 0.2205,
+        "output_cost_per_second_4k": 1.84,
         "output_cost_per_second_720p": 0.473,
         "source": "https://fal.ai/models/bytedance/seedance-2.5/us/text-to-video",
         "supported_endpoints": [
@@ -120508,13 +120537,13 @@
     },
     "fal_ai/heygen/heygen-video/image-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 768p rate; regular rate; the page's 50% promotion ended October 31, 2026 (ruling fal-ai-promotional-rates-apply-until-promotion-ends, 2026-11-10)"},
+        "metadata": {"comment":"per second of generated video by resolution, $0.02 at 480p, $0.035 at 768p and $0.075 at 1080p and 2K; output_cost_per_second is the default resolution 768p rate; a 5 second 768p job returned x-fal-billable-units 8.75 at the pricing API unit price $0.02 ($0.175), measured 2026-12-22"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.02,
-        "output_cost_per_second_1080p": 0.06,
-        "output_cost_per_second_2k": 0.06,
+        "output_cost_per_second": 0.035,
+        "output_cost_per_second_1080p": 0.075,
+        "output_cost_per_second_2k": 0.075,
         "output_cost_per_second_480p": 0.02,
-        "output_cost_per_second_768p": 0.02,
+        "output_cost_per_second_768p": 0.035,
         "source": "https://fal.ai/models/heygen/heygen-video/image-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -120529,13 +120558,13 @@
     },
     "fal_ai/heygen/heygen-video/reference-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 768p rate; regular rate; the page's 50% promotion ended October 31, 2026 (ruling fal-ai-promotional-rates-apply-until-promotion-ends, 2026-11-10)"},
+        "metadata": {"comment":"per second of generated video by resolution, $0.025 at 480p, $0.05 at 768p, $0.08 at 1080p and $0.095 at 2K; output_cost_per_second is the default resolution 768p rate; fal also bills reference videos at the same per second rate (up to 15 seconds in total) and $0.02 for each reference image after the first 2, which this row does not price, so a request with a reference video or more than 2 reference images is tracked low"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.02,
-        "output_cost_per_second_1080p": 0.06,
-        "output_cost_per_second_2k": 0.06,
-        "output_cost_per_second_480p": 0.02,
-        "output_cost_per_second_768p": 0.02,
+        "output_cost_per_second": 0.05,
+        "output_cost_per_second_1080p": 0.08,
+        "output_cost_per_second_2k": 0.095,
+        "output_cost_per_second_480p": 0.025,
+        "output_cost_per_second_768p": 0.05,
         "source": "https://fal.ai/models/heygen/heygen-video/reference-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -120550,13 +120579,13 @@
     },
     "fal_ai/heygen/heygen-video/text-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 768p rate; regular rate; the page's 50% promotion ended October 31, 2026 (ruling fal-ai-promotional-rates-apply-until-promotion-ends, 2026-11-10)"},
+        "metadata": {"comment":"per second of generated video by resolution, $0.02 at 480p, $0.035 at 768p and $0.075 at 1080p and 2K; output_cost_per_second is the default resolution 768p rate; a 5 second 768p job returned x-fal-billable-units 8.75 at the pricing API unit price $0.02 ($0.175), measured 2026-12-22"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.02,
-        "output_cost_per_second_1080p": 0.06,
-        "output_cost_per_second_2k": 0.06,
+        "output_cost_per_second": 0.035,
+        "output_cost_per_second_1080p": 0.075,
+        "output_cost_per_second_2k": 0.075,
         "output_cost_per_second_480p": 0.02,
-        "output_cost_per_second_768p": 0.02,
+        "output_cost_per_second_768p": 0.035,
         "source": "https://fal.ai/models/heygen/heygen-video/text-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -122758,11 +122787,12 @@
     },
     "fal_ai/bytedance/seedance-2.5/us/reference-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate; with video references fal bills input and output duration and multiplies by 0.6"},
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate; with video references fal bills input and output duration at $0.0128 per 1,000 tokens at 480p and 720p, $0.0140 at 1080p, and $0.0058 at 4k, not modeled"},
         "mode": "video_generation",
         "output_cost_per_second": 0.473,
         "output_cost_per_second_1080p": 1.164,
         "output_cost_per_second_480p": 0.2205,
+        "output_cost_per_second_4k": 1.84,
         "output_cost_per_second_720p": 0.473,
         "source": "https://fal.ai/models/bytedance/seedance-2.5/us/reference-to-video",
         "supported_endpoints": [
@@ -123348,11 +123378,11 @@
     },
     "fal_ai/kling/v4.5-preview/text-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution, $0.197 at 1080p and $0.049 at 480p Draft Mode; output_cost_per_second is the default resolution 1080p rate; converting a 480p draft to 1080p with kling/v4.5-preview/draft-to-video is billed separately at $0.197 per second"},
+        "metadata": {"comment":"per second of generated video by resolution, $0.246 at 1080p and $0.066 at 480p Draft Mode; output_cost_per_second is the default resolution 1080p rate; converting a 480p draft to 1080p with kling/v4.5-preview/draft-to-video is billed separately at $0.246 per second"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.197,
-        "output_cost_per_second_1080p": 0.197,
-        "output_cost_per_second_480p": 0.049,
+        "output_cost_per_second": 0.246,
+        "output_cost_per_second_1080p": 0.246,
+        "output_cost_per_second_480p": 0.066,
         "source": "https://fal.ai/models/kling/v4.5-preview/text-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -123366,11 +123396,11 @@
     },
     "fal_ai/kling/v4.5-preview/image-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution, $0.197 at 1080p and $0.049 at 480p Draft Mode; output_cost_per_second is the default resolution 1080p rate; converting a 480p draft to 1080p with kling/v4.5-preview/draft-to-video is billed separately at $0.197 per second"},
+        "metadata": {"comment":"per second of generated video by resolution, $0.246 at 1080p and $0.066 at 480p Draft Mode; output_cost_per_second is the default resolution 1080p rate; converting a 480p draft to 1080p with kling/v4.5-preview/draft-to-video is billed separately at $0.246 per second"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.197,
-        "output_cost_per_second_1080p": 0.197,
-        "output_cost_per_second_480p": 0.049,
+        "output_cost_per_second": 0.246,
+        "output_cost_per_second_1080p": 0.246,
+        "output_cost_per_second_480p": 0.066,
         "source": "https://fal.ai/models/kling/v4.5-preview/image-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -126642,6 +126672,7 @@
         "supports_native_streaming": true,
         "supports_none_reasoning_effort": false,
         "supports_parallel_function_calling": true,
+        "supports_persistent_reasoning": true,
         "supports_pdf_input": true,
         "supports_prompt_cache_breakpoint": true,
         "supports_prompt_caching": true,
@@ -147201,11 +147232,12 @@
     },
     "fal_ai/fal-ai/veo3.1/fast/reference-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {
-            "comment": "per second of generated video with the default generate_audio=true ($0.15); videos without audio are $0.10 per second, which has no catalog field"
-        },
+        "metadata": {"comment":"per second of generated video by resolution with the default generate_audio=true; output_cost_per_second is the default resolution 720p rate; without audio the rates are $0.10 per second at 720p and 1080p and $0.30 at 4k, which have no catalog field"},
         "mode": "video_generation",
         "output_cost_per_second": 0.15,
+        "output_cost_per_second_1080p": 0.15,
+        "output_cost_per_second_4k": 0.35,
+        "output_cost_per_second_720p": 0.15,
         "source": "https://fal.ai/models/fal-ai/veo3.1/fast/reference-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -149161,17 +149193,17 @@
             "supports_stop_sequences": false
         },
         "cache_creation_input_token_cost": 1.25e-06,
-        "cache_creation_input_token_cost_batches": 6.25e-07,
+        "cache_creation_input_token_cost_batches": 1.25e-06,
         "cache_read_input_token_cost": 3e-08,
-        "cache_read_input_token_cost_batches": 1.5e-08,
+        "cache_read_input_token_cost_batches": 3e-08,
         "input_cost_per_token": 1e-06,
-        "input_cost_per_token_batches": 5e-07,
+        "input_cost_per_token_batches": 1e-06,
         "litellm_provider": "bedrock_converse",
         "max_input_tokens": 868928,
         "max_output_tokens": 131072,
         "mode": "chat",
         "output_cost_per_token": 3e-06,
-        "output_cost_per_token_batches": 1.5e-06,
+        "output_cost_per_token_batches": 3e-06,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html",
         "supports_audio_input": false,
         "supports_bedrock_converse_reasoning_effort_block": true,
@@ -149196,17 +149228,17 @@
             "supports_stop_sequences": false
         },
         "cache_creation_input_token_cost": 1.375e-06,
-        "cache_creation_input_token_cost_batches": 6.875e-07,
+        "cache_creation_input_token_cost_batches": 1.375e-06,
         "cache_read_input_token_cost": 3.3e-08,
-        "cache_read_input_token_cost_batches": 1.65e-08,
+        "cache_read_input_token_cost_batches": 3.3e-08,
         "input_cost_per_token": 1.1e-06,
-        "input_cost_per_token_batches": 5.5e-07,
+        "input_cost_per_token_batches": 1.1e-06,
         "litellm_provider": "bedrock_converse",
         "max_input_tokens": 868928,
         "max_output_tokens": 131072,
         "mode": "chat",
         "output_cost_per_token": 3.3e-06,
-        "output_cost_per_token_batches": 1.65e-06,
+        "output_cost_per_token_batches": 3.3e-06,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html",
         "supports_audio_input": false,
         "supports_bedrock_converse_reasoning_effort_block": true,
@@ -149255,8 +149287,7 @@
             "/v1/responses"
         ],
         "supported_modalities": [
-            "text",
-            "image"
+            "text"
         ],
         "supported_output_modalities": [
             "text"
@@ -149269,7 +149300,7 @@
         "supports_reasoning": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
-        "supports_vision": true,
+        "supports_vision": false,
         "supports_xhigh_reasoning_effort": true
     },
     "global.openai.gpt-6-cyber": {
@@ -149302,8 +149333,7 @@
             "/v1/responses"
         ],
         "supported_modalities": [
-            "text",
-            "image"
+            "text"
         ],
         "supported_output_modalities": [
             "text"
@@ -149316,7 +149346,7 @@
         "supports_reasoning": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
-        "supports_vision": true,
+        "supports_vision": false,
         "supports_xhigh_reasoning_effort": true
     },
     "bedrock_mantle/openai.gpt-6-cyber": {
@@ -149338,8 +149368,7 @@
             "/v1/responses"
         ],
         "supported_modalities": [
-            "text",
-            "image"
+            "text"
         ],
         "supported_output_modalities": [
             "text"
@@ -149351,7 +149380,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true,
+        "supports_vision": false,
         "supports_xhigh_reasoning_effort": true,
         "use_openai_responses_path": true
     },
@@ -153464,13 +153493,13 @@
         "supports_vision": true
     },
     "fireworks_ai/accounts/fireworks/routers/glm-5p3-flash-ultrafast": {
-        "cache_read_input_token_cost": 3e-08,
-        "input_cost_per_token": 1.5e-07,
+        "cache_read_input_token_cost": 7.5e-08,
+        "input_cost_per_token": 3.75e-07,
         "litellm_provider": "fireworks_ai",
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 5e-07,
+        "output_cost_per_token": 1.25e-06,
         "source": "https://api.fireworks.ai/v1/serverless/models?format=nested",
         "supports_function_calling": true,
         "supports_mid_conversation_system": true,
@@ -154442,6 +154471,37 @@
         "supports_xhigh_reasoning_effort": true,
         "thinking_always_on": true
     },
+    "fal_ai/speridlabs/iris360-dev": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per image, one 3200 x 1600 equirectangular panorama per request"},
+        "mode": "image_generation",
+        "output_cost_per_image": 0.15,
+        "source": "https://fal.ai/models/speridlabs/iris360-dev",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "fal_ai/speridlabs/iris360-dev/fast": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per image, one 3200 x 1600 equirectangular panorama per request"},
+        "mode": "image_generation",
+        "output_cost_per_image": 0.05,
+        "source": "https://fal.ai/models/speridlabs/iris360-dev/fast",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "fal_ai/speridlabs/iris360-pro": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"fal bills $0.006 per unit and reports the unit count for each request in the x-fal-billable-units response header, priced at output_cost_per_billable_unit dollars per unit. With no reference photos a 2048 px panorama is 10 units ($0.06) and a 3200 px one is 31 units ($0.186), both measured 2026-12-22; the page prices 4096 px at $0.324 (54 units) and 8192 px at $0.348 (58 units), and each reference photo adds units ($0.078 for the first photo at 4096 px). The per-image price is the default 4096 px width with no photos and is used when the header is absent"},
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.006,
+        "output_cost_per_image": 0.324,
+        "source": "https://fal.ai/models/speridlabs/iris360-pro",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
     "runwayml/muse_video_2": {
         "litellm_provider": "runwayml",
         "metadata": {"comment":"8 credits per second of output at 720p (the only output resolution) @ $0.01 per credit = $0.08 per second; image, video, and audio references add no charge"},
@@ -154456,5 +154516,347 @@
         "supported_output_modalities": [
             "video"
         ]
+    },
+    "github_copilot/claude-opus-5.6": {
+        "cache_creation_input_token_cost": 5e-06,
+        "cache_creation_input_token_cost_above_1hr": 8e-06,
+        "cache_read_input_token_cost": 2e-07,
+        "default_reasoning_effort": "medium",
+        "input_cost_per_token": 4e-06,
+        "litellm_provider": "github_copilot",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 2e-05,
+        "source": "https://raw.githubusercontent.com/github/docs/main/data/tables/copilot/models-and-pricing.yml",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/messages"
+        ],
+        "supports_adaptive_thinking": true,
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_vision": true,
+        "thinking_always_on": true
+    },
+    "github_copilot/claude-sonnet-5.6": {
+        "cache_creation_input_token_cost": 2.5e-06,
+        "cache_creation_input_token_cost_above_1hr": 4e-06,
+        "cache_read_input_token_cost": 1e-07,
+        "default_reasoning_effort": "medium",
+        "input_cost_per_token": 2e-06,
+        "litellm_provider": "github_copilot",
+        "max_input_tokens": 936000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 1e-05,
+        "source": "https://raw.githubusercontent.com/github/docs/main/data/tables/copilot/models-and-pricing.yml",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/messages"
+        ],
+        "supports_adaptive_thinking": true,
+        "supports_between_tools_thinking": false,
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_vision": true,
+        "thinking_always_on": true
+    },
+    "mistral/voxtral-mini-transcribe-3-1": {
+        "input_cost_per_second": 5.83333e-05,
+        "litellm_provider": "mistral",
+        "max_input_tokens": 65536,
+        "mode": "audio_transcription",
+        "source": "https://docs.mistral.ai/models/voxtral-mini-transcribe-3-1",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ],
+        "supported_modalities": [
+            "audio"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_audio_input": true
+    },
+    "mistral/voxtral-mini-transcribe-realtime-3-1": {
+        "input_cost_per_second": 0.000133333,
+        "litellm_provider": "mistral",
+        "max_input_tokens": 65536,
+        "mode": "audio_transcription",
+        "source": "https://docs.mistral.ai/models/voxtral-mini-transcribe-realtime-3-1",
+        "supported_modalities": [
+            "audio"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_audio_input": true
+    },
+    "mistral/voxtral-small-transcribe-3-1": {
+        "input_cost_per_second": 6.66667e-05,
+        "litellm_provider": "mistral",
+        "max_input_tokens": 65536,
+        "mode": "audio_transcription",
+        "source": "https://docs.mistral.ai/models/voxtral-small-transcribe-3-1",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ],
+        "supported_modalities": [
+            "audio"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_audio_input": true
+    },
+    "mistral/voxtral-mini-tts-3-1": {
+        "input_cost_per_character": 1.3e-05,
+        "litellm_provider": "mistral",
+        "max_input_tokens": 4096,
+        "mode": "audio_speech",
+        "source": "https://docs.mistral.ai/models/voxtral-mini-tts-3-1",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ],
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "audio"
+        ],
+        "supports_audio_output": true
+    },
+    "bedrock_mantle/openai.gpt-6.2-cyber": {
+        "cache_creation_input_token_cost": 5.5e-05,
+        "cache_creation_input_token_cost_above_272k_tokens": 0.00011,
+        "cache_read_input_token_cost": 2.2e-06,
+        "cache_read_input_token_cost_above_272k_tokens": 4.4e-06,
+        "input_cost_per_token": 4.4e-05,
+        "input_cost_per_token_above_272k_tokens": 8.8e-05,
+        "litellm_provider": "bedrock_mantle",
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "mode": "responses",
+        "output_cost_per_token": 0.00022,
+        "output_cost_per_token_above_272k_tokens": 0.00033,
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-cyber.html",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses"
+        ],
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_max_reasoning_effort": true,
+        "supports_minimal_reasoning_effort": false,
+        "supports_none_reasoning_effort": false,
+        "supports_prompt_cache_breakpoint": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": false,
+        "supports_xhigh_reasoning_effort": true,
+        "use_openai_responses_path": true
+    },
+    "us.openai.gpt-6.2-cyber": {
+        "bedrock_provider_config": {"supports_converse_tool_result_images":false,"supports_openai_prompt_cache_breakpoint":true,"supports_runtime_chat_completions_response_format":true},
+        "cache_creation_input_token_cost": 5.5e-05,
+        "cache_creation_input_token_cost_above_272k_tokens": 0.00011,
+        "cache_read_input_token_cost": 2.2e-06,
+        "cache_read_input_token_cost_above_272k_tokens": 4.4e-06,
+        "input_cost_per_token": 4.4e-05,
+        "input_cost_per_token_above_272k_tokens": 8.8e-05,
+        "litellm_provider": "bedrock_converse",
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "openai_chat_model_config": {"cache_creation_input_token_cost_above_272k_tokens":0.00011,"cache_read_input_token_cost_above_272k_tokens":0.0000044,"input_cost_per_token_above_272k_tokens":0.000088,"output_cost_per_token_above_272k_tokens":0.00033},
+        "output_cost_per_token": 0.00022,
+        "output_cost_per_token_above_272k_tokens": 0.00033,
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-cyber.html",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses"
+        ],
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_bedrock_converse_tool_result_images": false,
+        "supports_bedrock_runtime_chat_completions_response_format": true,
+        "supports_function_calling": true,
+        "supports_max_reasoning_effort": true,
+        "supports_minimal_reasoning_effort": false,
+        "supports_none_reasoning_effort": false,
+        "supports_openai_prompt_cache_breakpoint": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_sampling_params": false,
+        "supports_tool_choice": true,
+        "supports_vision": false,
+        "supports_xhigh_reasoning_effort": true
+    },
+    "global.openai.gpt-6.2-cyber": {
+        "bedrock_provider_config": {"supports_converse_tool_result_images":false,"supports_openai_prompt_cache_breakpoint":true,"supports_runtime_chat_completions_response_format":true},
+        "cache_creation_input_token_cost": 5e-05,
+        "cache_creation_input_token_cost_above_272k_tokens": 0.0001,
+        "cache_read_input_token_cost": 2e-06,
+        "cache_read_input_token_cost_above_272k_tokens": 4e-06,
+        "input_cost_per_token": 4e-05,
+        "input_cost_per_token_above_272k_tokens": 8e-05,
+        "litellm_provider": "bedrock_converse",
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "openai_chat_model_config": {"cache_creation_input_token_cost_above_272k_tokens":0.0001,"cache_read_input_token_cost_above_272k_tokens":0.000004,"input_cost_per_token_above_272k_tokens":0.00008,"output_cost_per_token_above_272k_tokens":0.0003},
+        "output_cost_per_token": 0.0002,
+        "output_cost_per_token_above_272k_tokens": 0.0003,
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-cyber.html",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses"
+        ],
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_bedrock_converse_tool_result_images": false,
+        "supports_bedrock_runtime_chat_completions_response_format": true,
+        "supports_function_calling": true,
+        "supports_max_reasoning_effort": true,
+        "supports_minimal_reasoning_effort": false,
+        "supports_none_reasoning_effort": false,
+        "supports_openai_prompt_cache_breakpoint": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_sampling_params": false,
+        "supports_tool_choice": true,
+        "supports_vision": false,
+        "supports_xhigh_reasoning_effort": true
+    },
+    "fireworks_ai/accounts/fireworks/routers/minimax-m3p1-flash-spot": {
+        "cache_read_input_token_cost": 7.5e-09,
+        "input_cost_per_token": 7.5e-08,
+        "litellm_provider": "fireworks_ai",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 3e-07,
+        "source": "https://docs.fireworks.ai/guides/spot-serverless",
+        "supports_function_calling": true,
+        "supports_mid_conversation_system": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "databricks/system.ai.claude-opus-5-6": {
+        "cache_creation_input_token_cost": 4e-06,
+        "cache_creation_input_token_cost_above_1hr": 4e-06,
+        "cache_read_input_token_cost": 2e-07,
+        "default_reasoning_effort": "medium",
+        "input_cost_per_token": 4e-06,
+        "litellm_provider": "databricks",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "metadata": {"notes":"Claude Opus 5.6 on Databricks is available only through Unity Gateway with the model service name system.ai.claude-opus-5-6, hosted through Amazon Bedrock. The Databricks pricing pages list no rate for it yet, so the costs per token are Anthropic's own rates for the model, which equal the Amazon Bedrock Global rates. Cache writes bill at the input rate until Databricks publishes a cache write rate."},
+        "mode": "chat",
+        "output_cost_per_token": 2e-05,
+        "prompt_cache_min_tokens": 512.0,
+        "source": "https://docs.databricks.com/aws/en/machine-learning/foundation-model-apis/supported-models",
+        "supports_adaptive_thinking": true,
+        "supports_anthropic_thinking_payload": true,
+        "supports_assistant_prefill": false,
+        "supports_between_tools_thinking": false,
+        "supports_forced_tool_use": false,
+        "supports_function_calling": true,
+        "supports_max_reasoning_effort": true,
+        "supports_mid_conversation_system": true,
+        "supports_minimal_reasoning_effort": false,
+        "supports_none_reasoning_effort": false,
+        "supports_output_config": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_sampling_params": false,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "supports_xhigh_reasoning_effort": true,
+        "thinking_always_on": true
+    },
+    "databricks/system.ai.claude-sonnet-5-6": {
+        "cache_creation_input_token_cost": 2e-06,
+        "cache_creation_input_token_cost_above_1hr": 2e-06,
+        "cache_read_input_token_cost": 1e-07,
+        "default_reasoning_effort": "medium",
+        "input_cost_per_token": 2e-06,
+        "litellm_provider": "databricks",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "metadata": {"notes":"Claude Sonnet 5.6 on Databricks is available only through Unity Gateway with the model service name system.ai.claude-sonnet-5-6, hosted through Amazon Bedrock. The Databricks pricing pages list no rate for it yet, so the costs per token are Anthropic's own rates for the model, which equal the Amazon Bedrock Global rates. Cache writes bill at the input rate until Databricks publishes a cache write rate."},
+        "mode": "chat",
+        "output_cost_per_token": 1e-05,
+        "prompt_cache_min_tokens": 512.0,
+        "source": "https://docs.databricks.com/aws/en/machine-learning/foundation-model-apis/supported-models",
+        "supports_adaptive_thinking": true,
+        "supports_anthropic_thinking_payload": true,
+        "supports_assistant_prefill": false,
+        "supports_between_tools_thinking": false,
+        "supports_forced_tool_use": false,
+        "supports_function_calling": true,
+        "supports_max_reasoning_effort": true,
+        "supports_mid_conversation_system": true,
+        "supports_minimal_reasoning_effort": false,
+        "supports_none_reasoning_effort": false,
+        "supports_output_config": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_sampling_params": false,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "supports_xhigh_reasoning_effort": true,
+        "thinking_always_on": true
+    },
+    "databricks/system.ai.gemini-helium": {
+        "cache_creation_input_token_cost": 1.5e-06,
+        "cache_read_input_token_cost": 7.5e-08,
+        "input_cost_per_token": 1.5e-06,
+        "litellm_provider": "databricks",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 1048576,
+        "metadata": {"notes":"Gemini Helium on Databricks is available only through Unity Gateway with the model service name system.ai.gemini-helium, on a global endpoint, and Databricks accepts text, image, video, and audio inputs. The Databricks pricing pages list no rate for it yet, so the costs per token are the Vertex AI Global rates for gemini-helium. Cache writes bill at the input rate until Databricks publishes a cache write rate."},
+        "mode": "chat",
+        "output_cost_per_token": 7.5e-06,
+        "source": "https://docs.databricks.com/aws/en/machine-learning/foundation-model-apis/supported-models",
+        "supported_modalities": [
+            "text",
+            "image",
+            "audio",
+            "video"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_audio_input": true,
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_video_input": true,
+        "supports_vision": true
     }
 }
