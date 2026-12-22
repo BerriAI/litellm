@@ -154529,9 +154529,6 @@
         "max_input_tokens": 65536,
         "mode": "audio_transcription",
         "source": "https://docs.mistral.ai/models/voxtral-mini-transcribe-realtime-3-1",
-        "supported_endpoints": [
-            "/v1/audio/transcriptions"
-        ],
         "supported_modalities": [
             "audio"
         ],
