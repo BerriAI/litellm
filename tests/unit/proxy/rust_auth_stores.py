@@ -29,6 +29,7 @@ from litellm.rust_bridge._rust import (
     RustAgentIdentityRepository,
     RustAuditLogRepository,
     RustBudgetRepository,
+    RustCredentialRepository,
     RustDatabaseFailure,
     RustEndUserRepository,
     RustJwtKeyMappingRepository,
@@ -275,6 +276,28 @@ class FakeBudgetStore:
             self.lookups.append(budget_id)
             return _json(self.writer.get(budget_id))
         return await self.find_end_user_default_budget(budget_id)
+
+
+@dataclass
+class FakeCredentialStore:
+    """``LiteLLM_CredentialsTable`` rows. A read that prefers the writer sees ``writer`` when it is set, and logs
+    its name with True."""
+
+    rows: list[Mapping[str, object]] = field(default_factory=list)
+    writer: list[Mapping[str, object]] | None = None
+    lookups: list[tuple[str, bool]] = field(default_factory=list)
+
+    def _side(self, prefer_writer: bool) -> list[Mapping[str, object]]:
+        return self.writer if prefer_writer and self.writer is not None else self.rows
+
+    async def find_all(self) -> list[str]:
+        return [to_json(row).decode() for row in self._side(True)]
+
+    async def find_by_name(self, credential_name: str, *, prefer_writer: bool = False) -> str | None:
+        self.lookups.append((credential_name, prefer_writer))
+        return _json(
+            next((row for row in self._side(prefer_writer) if row["credential_name"] == credential_name), None)
+        )
 
 
 _END_USER_RESTRICTIONS: Sequence[str] = (
@@ -767,6 +790,7 @@ class RustAuthStores:
     audit_log: FakeAuditLogStore = field(default_factory=FakeAuditLogStore)
     model_access_group: FakeModelAccessGroupStore = field(default_factory=FakeModelAccessGroupStore)
     budget: FakeBudgetStore = field(default_factory=FakeBudgetStore)
+    credential: FakeCredentialStore = field(default_factory=FakeCredentialStore)
     end_user: FakeEndUserStore = field(default_factory=FakeEndUserStore)
     user: FakeUserStore = field(default_factory=FakeUserStore)
     team: FakeTeamStore = field(default_factory=FakeTeamStore)
@@ -787,6 +811,7 @@ class RustAuthStores:
             RustAuditLogRepository: self.audit_log,
             RustModelAccessGroupRepository: self.model_access_group,
             RustBudgetRepository: self.budget,
+            RustCredentialRepository: self.credential,
             RustEndUserRepository: self.end_user,
             RustUserRepository: self.user,
             RustTeamRepository: self.team,

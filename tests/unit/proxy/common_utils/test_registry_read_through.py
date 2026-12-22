@@ -7,12 +7,12 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from litellm.proxy.common_utils.registry_read_through import RegistryReadThrough, ThrottledTableReload
+from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
 if TYPE_CHECKING:
     from litellm import Router
     from litellm.proxy._types import LiteLLM_ProxyModelTable
     from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry
-    from litellm.types.utils import CredentialItem
     from tests.unit.proxy.conftest import FakeVectorStoreRow
 
 
@@ -587,20 +587,9 @@ class _ProxyModelTable:
         raise AssertionError(f"a model load wrote a row: {data}")
 
 
-class _CredentialsTable:
-    def __init__(self, rows: "tuple[CredentialItem, ...]") -> None:
-        self.rows = rows
-
-    async def find_many(self) -> "tuple[CredentialItem, ...]":
-        return self.rows
-
-
 class _Db:
-    def __init__(
-        self, litellm_proxymodeltable: _ProxyModelTable, litellm_credentialstable: _CredentialsTable | None = None
-    ) -> None:
+    def __init__(self, litellm_proxymodeltable: _ProxyModelTable) -> None:
         self.litellm_proxymodeltable = litellm_proxymodeltable
-        self.litellm_credentialstable = litellm_credentialstable or _CredentialsTable(())
         self.other_tables_read: list[str] = []
 
     def __getattr__(self, table_name: str) -> object:
@@ -1636,6 +1625,7 @@ async def test_resync_model_deployments_by_ids_installs_the_row_a_concurrent_rel
 )
 async def test_resync_model_deployments_by_ids_reloads_credentials_only_for_one_this_worker_lacks(
     monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
     stored_credential_name: str | None,
     credentials_on_this_worker: tuple[str, ...],
     api_key_this_worker_uses: str | None,
@@ -1651,10 +1641,12 @@ async def test_resync_model_deployments_by_ids_reloads_credentials_only_for_one_
         "backup-id",
         model_params if stored_credential_name is None else model_params | {"litellm_credential_name": stored_credential_name},
     )
-    stored_credential: Final = CredentialItem(
-        credential_name="shared-openai",
-        credential_values={"api_key": encrypt_value_helper("sk-from-db")},
-        credential_info={},
+    rust_auth_stores.credential.rows.append(
+        {
+            "credential_name": "shared-openai",
+            "credential_values": {"api_key": encrypt_value_helper("sk-from-db")},
+            "credential_info": {},
+        }
     )
     router: Final = _router_serving("primary-id")
     monkeypatch.setattr(
@@ -1665,7 +1657,7 @@ async def test_resync_model_deployments_by_ids_reloads_credentials_only_for_one_
             for name in credentials_on_this_worker
         ],
     )
-    _serve_db_models(monkeypatch, _Db(_ProxyModelTable((row,)), _CredentialsTable((stored_credential,))), router)
+    _serve_db_models(monkeypatch, _Db(_ProxyModelTable((row,))), router)
 
     await resync_model_deployments_by_ids(("backup-id",))
 
