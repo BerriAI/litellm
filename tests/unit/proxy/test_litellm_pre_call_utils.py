@@ -627,6 +627,32 @@ async def test_add_litellm_data_to_request_strips_all_user_api_key_prefix_keys()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("auth_end_user", [None, "alice"])
+async def test_batch_create_body_key_never_sets_the_cost_tracked_end_user(auth_end_user: str | None) -> None:
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+    from litellm.utils import get_end_user_id_for_cost_tracking
+
+    updated: Final = await add_litellm_data_to_request(
+        data={
+            "input_file_id": "file-abc",
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h",
+            "user_api_key_end_user_id": "body-end-user",
+            "user_api_key_team_id": "body-team",
+        },
+        request=_batches_request_mock(),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", team_id="real-team", end_user_id=auth_end_user),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    assert get_end_user_id_for_cost_tracking(updated) == auth_end_user
+    assert updated["litellm_metadata"]["user_api_key_team_id"] == "real-team"
+    assert [key for key in updated["proxy_server_request"]["body"] if key.startswith("user_api_key_")] == []
+
+
+@pytest.mark.asyncio
 async def test_add_litellm_data_to_request_string_metadata_does_not_crash():
     """Regression: pre-strip code that pre-populated data['metadata'][k]=v
     before the string-to-dict parse would crash on JSON-string metadata.
