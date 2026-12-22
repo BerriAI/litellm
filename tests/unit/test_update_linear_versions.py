@@ -56,6 +56,8 @@ class FakeServices:
         self.writes: list[str] = []
         self.fail_on: str | None = None
         self.page_size = 50
+        self.branches = ["rc/1.117.0"]
+        self.more_links = False
 
     def ticket(self, parent: str, states: dict[str, str], pulls: tuple[int, ...] = (), state: str = "started") -> None:
         self.parents[parent] = {"state": state, "assignee": {"id": "lead"}, "cycle": {"id": "cycle-1"}}
@@ -91,6 +93,10 @@ class FakeServices:
 
     def _github(self, url: str) -> dict[str, Any]:
         kind, _, rest = url.removeprefix(f"https://api.github.com/repos/{_REPO}/").partition("/")
+        if kind == "git":
+            if rest.removeprefix("ref/heads/") not in self.branches:
+                raise _http_error(url, 404)
+            return {}
         if kind == "pulls":
             if rest not in self.pulls:
                 raise _http_error(url, 404)
@@ -123,7 +129,7 @@ class FakeServices:
                 "id": i["id"],
                 "state": {"type": i["state"]},
                 "labels": {"nodes": [{"id": label} for label in i["labels"]]},
-                "attachments": {"nodes": i["links"]},
+                "attachments": {"nodes": i["links"], "pageInfo": {"hasNextPage": self.more_links}},
                 "parent": {"id": i["parent"], **self.parents[i["parent"]]},
             }
             for i in found[start:end]
@@ -149,6 +155,10 @@ class FakeServices:
         added: Final = self._add(fields["parentId"], fields["labelIds"], "unstarted", [])
         added.update(title=fields["title"], assignee=fields["assigneeId"], cycle=fields["cycleId"])
         return {"issueCreate": {"success": True}}
+
+    def _state(self, variables: dict[str, Any]) -> dict[str, Any]:
+        issue: Final = next(i for i in self.issues if i["id"] == variables["id"])
+        return {"issue": {"state": {"type": issue["state"]}}}
 
     def _cancel(self, variables: dict[str, Any]) -> dict[str, Any]:
         self.writes.append("cancel")
@@ -306,12 +316,13 @@ def test_a_missing_key_is_named(services: FakeServices, capsys: pytest.CaptureFi
     assert capsys.readouterr().err == f"::error::{name} not set\n"
 
 
-def test_a_github_outage_stops_the_run_instead_of_guessing(services: FakeServices) -> None:
+@pytest.mark.parametrize("lookup", ["/git/ref/", "/pulls/", "/compare/"])
+def test_a_github_outage_is_reported_instead_of_guessing(services: FakeServices, lookup: str) -> None:
     services.ticket("bug", {"main": "completed"}, (1,))
     services.pulls = {"1": (True, "main", "ahead")}
 
     def broken(url: str, headers: dict[str, str], body: dict[str, Any] | None) -> dict[str, Any]:
-        if body is None:
+        if lookup in url:
             raise _http_error(url, 502)
         return services(url, headers, body)
 
@@ -404,3 +415,33 @@ def test_a_failure_is_reported_without_its_private_detail(
 
 def test_a_key_pasted_with_a_newline_works(services: FakeServices) -> None:
     assert _run(services, LINEAR_VERSIONS_API_KEY="<API_KEY>\n") == 0
+
+
+def test_a_version_without_an_rc_branch_changes_nothing(
+    services: FakeServices, capsys: pytest.CaptureFixture[str]
+) -> None:
+    services.ticket("bug", {"main": "started", "1.113": "unstarted"})
+    assert _run(services, RC_VERSION="1.171.0") == 1
+    assert services.writes == []
+    assert "no rc branch" in capsys.readouterr().err
+
+
+def test_work_started_while_the_script_runs_is_not_canceled(services: FakeServices) -> None:
+    services.ticket("bug", {"main": "started", "1.113": "unstarted"})
+
+    def started_after_the_list(url: str, headers: dict[str, str], body: dict[str, Any] | None) -> dict[str, Any]:
+        reply: Final = services(url, headers, body)
+        if body is not None and body["query"].startswith("query Issues"):
+            services.issues[1]["state"] = "started"
+        return reply
+
+    assert versions_script.main(_ENV, started_after_the_list) == 0
+    assert services.states_of("bug") == {"main": "started", "1.113": "started", "1.117": "unstarted"}
+
+
+def test_a_fix_with_more_links_than_were_read_still_gets_the_backport(services: FakeServices) -> None:
+    services.pulls = {"1": (True, "main", "ahead")}
+    services.more_links = True
+    services.ticket("bug", {"main": "completed"}, (1,))
+    assert _run(services) == 0
+    assert "1.117" in services.states_of("bug")
