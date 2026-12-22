@@ -96,6 +96,7 @@ pub struct DecisionsIRRequest {
     pub assets: IndexMap<String, DecisionsAsset>,
     pub audio: Vec<DecisionsMedia>,
     pub videos: Vec<DecisionsMedia>,
+    pub documents: Vec<DecisionsMedia>,
     pub drop_params: bool,
     /// Where among the caller's images, counted from 1, `drop_params` left one out
     pub dropped_image_positions: BTreeSet<usize>,

@@ -13,10 +13,11 @@ use crate::Gateway;
 const MESSAGES_REQUIRED: [&str; 2] = ["model", "messages"];
 /// The params beyond the typed ones that the router reads for every API.
 const ROUTER_PARAMS: [&str; 2] = ["weight", "request_timeout"];
-const DECISIONS_MODEL_INFO: [&str; 3] = [
+const DECISIONS_MODEL_INFO: [&str; 4] = [
     "supports_box_questions",
     "supports_audio_input",
     "supports_video_input",
+    "supports_pdf_input",
 ];
 
 /// The API a request is written in.

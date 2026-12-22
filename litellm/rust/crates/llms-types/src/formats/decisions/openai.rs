@@ -53,6 +53,18 @@ pub struct OpenAIDecisionInputJson {
     pub data: OpenAIDecisionJsonData,
 }
 
+/// A PDF, as a data URL in `file_data` or an `http(s)` URL in `file_url`
+#[macro_rules_attribute::apply(crate::wire_type)]
+#[serde(deny_unknown_fields)]
+pub struct OpenAIDecisionInputFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_data: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+}
+
 /// An object, or a list of objects
 #[macro_rules_attribute::apply(crate::wire_type)]
 #[serde(untagged)]
@@ -66,6 +78,7 @@ pub enum OpenAIDecisionJsonData {
 pub enum OpenAIDecisionContentPart {
     InputText(OpenAIDecisionInputText),
     InputImage(OpenAIDecisionInputImage),
+    InputFile(OpenAIDecisionInputFile),
     InputJson(OpenAIDecisionInputJson),
 }
 
@@ -228,6 +241,8 @@ pub struct OpenAIDecisionRequest {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub videos: Vec<DecisionsMedia>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub documents: Option<Value>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -443,6 +458,7 @@ mod tests {
     #[rstest]
     #[case::unknown_part_key(json!({"content": [{"type": "input_text", "text": "a", "extra": 1}]}))]
     #[case::unknown_message_key(json!({"content": "a", "extra": 1}))]
+    #[case::file_breakpoint(json!({"content": [{"type": "input_file", "file_url": "u", "prompt_cache_breakpoint": {"mode": "explicit"}}]}))]
     #[case::json_scalar(json!({"content": [{"type": "input_json", "data": 1}]}))]
     #[case::unknown_role(json!({"role": "assistant", "content": "a"}))]
     fn a_message_python_forbids_is_refused(#[case] message: Value) {
@@ -454,6 +470,7 @@ mod tests {
     #[case::system_text(json!({"role": "system", "content": [{"type": "input_text", "text": "a"}]}), true)]
     #[case::developer_string(json!({"role": "developer", "content": "a"}), true)]
     #[case::developer_image(json!({"role": "developer", "content": [{"type": "input_image", "image_url": "u"}]}), false)]
+    #[case::system_file(json!({"role": "system", "content": [{"type": "input_file", "file_url": "u"}]}), false)]
     #[case::system_json(json!({"role": "system", "content": [{"type": "input_json", "data": {}}]}), false)]
     fn developer_and_system_messages_hold_only_text(#[case] message: Value, #[case] allowed: bool) {
         let read: OpenAIDecisionInputMessage = serde_json::from_value(message).unwrap();

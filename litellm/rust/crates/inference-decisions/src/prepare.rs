@@ -11,9 +11,9 @@ use litellm_env::Lookup;
 use litellm_llms::base_llm::decisions::{
     error::{DecisionsRefusal, RequestFault},
     transformation::{
-        BaseDecisionsConfig, has_json_input, image_param, input_images, systemone_request_to_ir,
-        with_images_where, with_request_images_where, without_json_input,
-        without_prompt_cache_breakpoints,
+        BaseDecisionsConfig, has_file_input, has_json_input, image_param, input_images,
+        systemone_request_to_ir, with_images_where, with_request_images_where, without_file_input,
+        without_json_input, without_prompt_cache_breakpoints,
     },
 };
 use litellm_llms::openai::decisions::transformation::openai_request_to_ir;
@@ -34,6 +34,8 @@ use crate::{
     validate::{self, unless_dropped},
     vertex::VertexTarget,
 };
+
+const DOCUMENTS: &str = "documents";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CallerFormat {
@@ -263,6 +265,7 @@ pub(crate) struct Support {
     pub box_questions: bool,
     pub audio: bool,
     pub videos: bool,
+    pub pdf: bool,
 }
 
 impl Support {
@@ -292,6 +295,10 @@ impl Support {
                 media_flag(deployment.supports_video_input),
                 catalog.supports_video_input,
             ),
+            pdf: config.supports_pdf_input(
+                media_flag(deployment.supports_pdf_input),
+                catalog.supports_pdf_input,
+            ),
         }
     }
 }
@@ -314,12 +321,16 @@ struct Settings<'a> {
 }
 
 fn caller(
-    body: DecisionsBody,
+    mut body: DecisionsBody,
     provider_config: &'static dyn BaseDecisionsConfig,
     settings: &Settings<'_>,
 ) -> Result<Caller, RequestFault> {
     let drop_params = settings.drop_params;
     let support = |config| Support::resolve(config, settings);
+    let documents = match &mut body {
+        DecisionsBody::SystemOne(body) => body.documents.take(),
+        DecisionsBody::OpenAi(body) => body.documents.take(),
+    };
     let (format, config, support, ir) = match body {
         DecisionsBody::SystemOne(body) => {
             let config = provider_config
@@ -346,12 +357,14 @@ fn caller(
             )
         }
     };
+    let documents = Documents::read(documents, config, &support, drop_params)?;
     let ir = DecisionsIRRequest {
         input: if config.supports_prompt_cache() {
             ir.input
         } else {
             without_prompt_cache_breakpoints(&ir.input)
         },
+        documents: documents.pdfs,
         drop_params: settings.caller_drop_params,
         provider_fields: ir
             .provider_fields
@@ -359,6 +372,11 @@ fn caller(
             .filter(|(name, value)| {
                 config.provider_request_fields().contains(&name.as_str()) && !value.is_null()
             })
+            .chain(
+                documents
+                    .provider_field
+                    .map(|documents| (DOCUMENTS.to_owned(), documents)),
+            )
             .collect(),
         ..ir
     };
@@ -367,6 +385,62 @@ fn caller(
         config,
         support,
         request: without_malformed_images(ir, drop_params)?,
+    })
+}
+
+/// The caller's `documents`, as PDFs for a deployment that takes them and as they were sent for a
+/// provider that gives the field a meaning of its own
+#[derive(Default)]
+struct Documents {
+    pdfs: Vec<DecisionsMedia>,
+    provider_field: Option<Value>,
+}
+
+impl Documents {
+    fn read(
+        sent: Option<Value>,
+        config: &dyn BaseDecisionsConfig,
+        support: &Support,
+        drop_params: bool,
+    ) -> Result<Self, RequestFault> {
+        let Some(sent) = sent else {
+            return Ok(Self::default());
+        };
+        let is_provider_field = has_documents_of_its_own(config);
+        if !support.pdf && drop_params && !is_provider_field {
+            return Ok(Self::default());
+        }
+        match validate::documents(&sent) {
+            Ok(pdfs) if support.pdf || !is_provider_field => Ok(Self {
+                pdfs,
+                provider_field: None,
+            }),
+            Err(fault) if !is_provider_field => Err(fault),
+            _ => Ok(Self {
+                pdfs: Vec::new(),
+                provider_field: Some(sent),
+            }),
+        }
+    }
+}
+
+fn has_documents_of_its_own(config: &dyn BaseDecisionsConfig) -> bool {
+    config.provider_request_fields().contains(&DOCUMENTS)
+}
+
+/// Whether the route reads `documents` as Python does for a call to `model`: PDFs, or whatever a
+/// provider that gives the field its own meaning takes
+pub fn reads_documents(
+    model: &str,
+    custom_llm_provider: Option<&str>,
+    documents: Option<&Value>,
+) -> bool {
+    let is_provider_field = || {
+        ported(model, custom_llm_provider)
+            .is_ok_and(|(provider, model)| has_documents_of_its_own(provider.config(model)))
+    };
+    documents.is_none_or(|documents| {
+        documents.is_null() || validate::documents(documents).is_ok() || is_provider_field()
     })
 }
 
@@ -439,7 +513,7 @@ fn without_malformed_images(
         return Ok(request);
     }
     let well_formed = with_request_images_where(&request, validate::is_well_formed_image);
-    if !drop_params || leaves_no_input(&well_formed.input) {
+    if !drop_params || leaves_no_input_or_media(&well_formed) {
         return Err(RequestFault::MalformedImages { count: malformed });
     }
     Ok(well_formed)
@@ -447,6 +521,13 @@ fn without_malformed_images(
 
 pub(crate) fn leaves_no_input(input: &DecisionsIRInput) -> bool {
     matches!(input, DecisionsIRInput::Messages(messages) if messages.is_empty())
+}
+
+fn leaves_no_input_or_media(request: &DecisionsIRRequest) -> bool {
+    leaves_no_input(&request.input)
+        && request.audio.is_empty()
+        && request.videos.is_empty()
+        && request.documents.is_empty()
 }
 
 fn has_developer_or_system_message(input: &DecisionsIRInput) -> bool {
@@ -485,6 +566,8 @@ fn unsupported_params(
         (has_box_question && !support.box_questions, "box questions"),
         (!request.audio.is_empty() && !support.audio, "audio"),
         (!request.videos.is_empty() && !support.videos, "videos"),
+        (!request.documents.is_empty() && !support.pdf, DOCUMENTS),
+        (has_file_input(&request.input) && !support.pdf, "input_file"),
         (
             has_developer_or_system_message(&request.input)
                 && !config.supports_developer_and_system_messages(),
@@ -512,6 +595,7 @@ pub(crate) fn supported_input(
     input: &DecisionsIRInput,
     config: &dyn BaseDecisionsConfig,
     headers: &[(String, String)],
+    takes_pdf: bool,
 ) -> DecisionsIRInput {
     let messages = match input {
         DecisionsIRInput::Messages(messages)
@@ -531,6 +615,11 @@ pub(crate) fn supported_input(
         messages
     } else {
         without_json_input(&messages)
+    };
+    let supported = if takes_pdf {
+        supported
+    } else {
+        without_file_input(&supported)
     };
     if config.supports_images_in(&supported, headers) {
         supported
@@ -560,7 +649,7 @@ fn provider_ir(
         });
     }
     let supported = DecisionsIRRequest {
-        input: supported_input(&request.input, config, headers),
+        input: supported_input(&request.input, config, headers, support.pdf),
         safety_identifier: request
             .safety_identifier
             .filter(|_| config.supports_safety_identifier()),
@@ -590,7 +679,7 @@ fn provider_ir(
         names: names.clone(),
         missing,
     };
-    if leaves_no_input(&supported.input) {
+    if leaves_no_input_or_media(&supported) {
         return Err(nothing_left("input to decide on"));
     }
     if supported.questions.is_empty() {
@@ -703,6 +792,132 @@ mod tests {
             (call.request.audio.len(), call.request.videos.len()),
             (0, 0)
         );
+    }
+
+    const PDF: &str = "data:application/pdf;base64,JVBERi0=";
+
+    fn messages(part: serde_json::Value, documents: serde_json::Value) -> DecisionsBody {
+        openai(json!({
+            "model": "judge",
+            "input": [{"role": "user", "content": [part]}],
+            "questions": [{"type": "predicate", "instructions": "Invoice?"}],
+            "documents": documents,
+        }))
+    }
+
+    #[rstest]
+    #[case::documents(json!({"type": "input_text", "text": "a"}), json!([PDF]), vec!["documents"])]
+    #[case::input_file(json!({"type": "input_file", "file_data": PDF}), json!(null), vec!["input_file"])]
+    #[case::both(json!({"type": "input_file", "file_data": PDF}), json!([PDF]), vec!["documents", "input_file"])]
+    fn a_deployment_that_takes_no_pdf_refuses_it_by_name(
+        #[case] part: serde_json::Value,
+        #[case] documents: serde_json::Value,
+        #[case] names: Vec<&'static str>,
+    ) {
+        let result = prepared(request("openai/gpt-6-luna", messages(part, documents)));
+
+        assert_eq!(
+            refusal(result.err().unwrap()),
+            DecisionsRefusal::UnsupportedParams {
+                provider: "openai".to_owned(),
+                model: "openai/gpt-6-luna".to_owned(),
+                names,
+            }
+        );
+    }
+
+    #[rstest]
+    #[case::deployment_says_yes(Some(true), false, true)]
+    #[case::deployment_says_no(Some(false), true, false)]
+    #[case::catalog_says_yes(None, true, true)]
+    #[case::nobody_says(None, false, false)]
+    fn pdf_support_comes_from_the_deployment_then_the_catalog(
+        #[case] deployment: Option<bool>,
+        #[case] catalog: bool,
+        #[case] accepted: bool,
+    ) {
+        let result = prepared(DecisionsRequest {
+            deployment: DeploymentCapabilities {
+                supports_pdf_input: deployment,
+                ..DeploymentCapabilities::default()
+            },
+            catalog: CatalogFacts {
+                supports_pdf_input: catalog,
+                ..CatalogFacts::default()
+            },
+            ..request("hosted_vllm/judge-1", noul(json!({"documents": [PDF]})))
+        });
+
+        assert_eq!(result.is_ok(), accepted);
+    }
+
+    #[rstest]
+    fn a_dropped_file_leaves_no_input() {
+        let result = prepared(DecisionsRequest {
+            drop_params: true,
+            ..request(
+                "openai/gpt-6-luna",
+                messages(
+                    json!({"type": "input_file", "file_data": PDF}),
+                    json!([PDF]),
+                ),
+            )
+        });
+
+        assert!(matches!(
+            refusal(result.err().unwrap()),
+            DecisionsRefusal::NothingLeftAfterDrop {
+                missing: "input to decide on",
+                ..
+            }
+        ));
+    }
+
+    #[rstest]
+    #[case::pdfs_for_a_deployment_that_takes_them(Some(true), json!([PDF]), 1, None)]
+    #[case::none_for_a_deployment_that_takes_them(Some(true), json!([]), 0, None)]
+    #[case::its_own_shape(Some(true), json!([{"id": "d1"}]), 0, Some(json!([{"id": "d1"}])))]
+    #[case::pdfs_for_one_that_does_not(None, json!([PDF]), 0, Some(json!([PDF])))]
+    #[case::none_for_one_that_does_not(None, json!([]), 0, Some(json!([])))]
+    #[case::null(None, json!(null), 0, None)]
+    fn bivia_documents_are_pdfs_only_for_a_deployment_that_takes_them(
+        #[case] supports_pdf_input: Option<bool>,
+        #[case] documents: serde_json::Value,
+        #[case] pdfs: usize,
+        #[case] provider_field: Option<serde_json::Value>,
+    ) {
+        let call = prepared(DecisionsRequest {
+            deployment: DeploymentCapabilities {
+                supports_pdf_input,
+                ..DeploymentCapabilities::default()
+            },
+            ..request("bivia/bivia-1", noul(json!({"documents": documents})))
+        })
+        .unwrap();
+
+        assert_eq!(
+            (
+                call.request.documents.len(),
+                call.request.provider_fields.get("documents")
+            ),
+            (pdfs, provider_field.as_ref())
+        );
+    }
+
+    #[rstest]
+    #[case::none("gemini/gemini-decision-2", None, true)]
+    #[case::null("gemini/gemini-decision-2", Some(json!(null)), true)]
+    #[case::pdfs("gemini/gemini-decision-2", Some(json!([PDF])), true)]
+    #[case::another_shape("gemini/gemini-decision-2", Some(json!([{"id": "d1"}])), false)]
+    #[case::bivia_shape("bivia/bivia-1", Some(json!([{"id": "d1"}])), true)]
+    #[case::bivia_shape_through_a_hop("litellm_proxy/judge", Some(json!("d1")), true)]
+    #[case::bivia_shape_elsewhere("typesafe/jev-latest", Some(json!("d1")), false)]
+    fn documents_of_another_shape_are_read_only_for_a_provider_with_its_own(
+        #[case] model: &str,
+        #[case] documents: Option<serde_json::Value>,
+        #[case] read: bool,
+    ) {
+        assert_eq!(reads_documents(model, None, documents.as_ref()), read);
     }
 
     #[rstest]
