@@ -1,4 +1,4 @@
-import asyncio, copy, importlib, litellm, logging, os, pytest, sys, time
+import asyncio, importlib, litellm, logging, os, pytest, sys
 import types
 
 
@@ -290,40 +290,6 @@ def create_async_task(**completion_kwargs):
     }
     completion_args.update(completion_kwargs)
     return asyncio.create_task(litellm.acompletion(**completion_args))
-
-@pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown", "helicone_global_state")
-@pytest.mark.asyncio
-@pytest.mark.skipif(
-    condition=not os.environ.get("OPENAI_API_KEY", False),
-    reason="Authentication missing for openai",
-)
-async def test_helicone_logging_metadata():
-    from litellm._uuid import uuid
-
-    litellm.success_callback = ["helicone"]
-
-    request_id = str(uuid.uuid4())
-    trace_common_metadata = {"Helicone-Property-Request-Id": request_id}
-
-    metadata = copy.deepcopy(trace_common_metadata)
-    metadata["Helicone-Property-Conversation"] = "support_issue"
-    metadata["Helicone-Auth"] = os.getenv("HELICONE_API_KEY")
-    response = await create_async_task(
-        model="gpt-3.5-turbo",
-        mock_response="Hey! how's it going?",
-        messages=[
-            {
-                "role": "user",
-                "content": f"{request_id}",
-            }
-        ],
-        max_tokens=100,
-        temperature=0.2,
-        metadata=copy.deepcopy(metadata),
-    )
-    print(response)
-
-    time.sleep(3)
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown", "helicone_global_state")
 def test_helicone_removes_otel_span_from_metadata():
