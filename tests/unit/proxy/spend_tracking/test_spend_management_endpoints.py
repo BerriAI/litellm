@@ -4979,7 +4979,7 @@ async def test_view_spend_logs_summarize_groups_by_day_in_sql(client, monkeypatc
         assert not hasattr(mock_prisma_client.db, "group_by")
         assert mock_prisma_client.db.captured_params == (
             "2024-01-01T00:00:00+00:00",
-            "2024-01-04T00:00:00+00:00",
+            "2024-01-03T23:59:59.999999+00:00",
             "hashed::sk-abc",
             "req-123",
             "u1",
@@ -5077,7 +5077,7 @@ async def test_view_spend_logs_summarize_unhashed_api_key_without_padding(client
         data = response.json()
         assert mock_prisma_client.db.captured_params == (
             "2024-01-01T00:00:00+00:00",
-            "2024-01-02T00:00:00+00:00",
+            "2024-01-01T23:59:59.999999+00:00",
             "plain-key",
         )
         assert data == [
@@ -5106,7 +5106,7 @@ def test_view_spend_logs_unsummarized_returns_rows_from_the_whole_end_date(
         "before-start": "2024-01-01T23:59:59.999+00:00",
         "start-of-range": "2024-01-02T00:00:00+00:00",
         "end-date-morning": "2024-01-03T09:30:00+00:00",
-        "end-date-last-ms": "2024-01-03T23:59:59.999+00:00",
+        "end-date-last-instant": "2024-01-03T23:59:59.999999+00:00",
         "day-after-end": "2024-01-04T00:00:00+00:00",
     }
 
@@ -5139,8 +5139,44 @@ def test_view_spend_logs_unsummarized_returns_rows_from_the_whole_end_date(
         assert [row["request_id"] for row in response.json()] == [
             "start-of-range",
             "end-date-morning",
-            "end-date-last-ms",
+            "end-date-last-instant",
         ], response.text
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+
+
+def test_view_spend_logs_accepts_the_last_representable_end_date(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stored_start_times: Final = {"last-day-evening": "9999-12-31T18:00:00+00:00"}
+
+    class SpendLogsOnTheLastDay:
+        def __init__(self) -> None:
+            self.litellm_spendlogs: Final = self
+
+        async def find_many(self, *, where: Mapping[str, Mapping[str, str]], **_: object) -> list[dict[str, str]]:
+            return [
+                {"request_id": request_id}
+                for request_id, start_time in stored_start_times.items()
+                if _spend_log_start_is_inside(start_time, where["startTime"])
+            ]
+
+    class MockPrismaClient:
+        read_db = property(lambda self: ReadTargetOf(self.db))
+
+        def __init__(self) -> None:
+            self.db: Final = SpendLogsOnTheLastDay()
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MockPrismaClient())
+    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    try:
+        response: Final = client.get(
+            "/spend/logs",
+            params={"start_date": "9999-12-30", "end_date": "9999-12-31", "summarize": "false"},
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.json() == [{"request_id": "last-day-evening"}], response.text
     finally:
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
@@ -6274,7 +6310,7 @@ def test_view_spend_logs_deleted_key_filter_preserves_user_scope(
         assert mock_client.db.captured_where == {
             "api_key": deleted_hash,
             "user": "internal-user-1",
-            "startTime": {"gte": "2024-01-01T00:00:00+00:00", "lt": "2025-01-01T00:00:00+00:00"},
+            "startTime": {"gte": "2024-01-01T00:00:00+00:00", "lte": "2024-12-31T23:59:59.999999+00:00"},
         }
         assert rust_auth_stores.key.lookups == [(deleted_hash, False)]
     finally:
