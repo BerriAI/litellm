@@ -180,3 +180,13 @@ def test_a_failure_is_reported_without_its_private_detail(
 
 def test_a_key_pasted_with_a_newline_works(services: FakeServices) -> None:
     assert _run(services, LINEAR_VERSIONS_API_KEY="<API_KEY>\n") == 0
+
+
+def test_a_second_sub_issue_for_the_same_version_is_kept(services: FakeServices) -> None:
+    extra: Final = {**_row("1.116"), "title": "Release notes for 1.116", "localId": "notes"}
+    services.template["children"].append(extra)
+    assert _run(services) == 0
+    titles: Final = [row["title"] for row in services.template["children"]]
+    assert "Release notes for 1.116" in titles
+    assert "Backport to 1.116" in titles
+    assert titles.count("Backport to 1.117") == 1

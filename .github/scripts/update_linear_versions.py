@@ -9,6 +9,7 @@ Safe to rerun: every step only fills in what is missing. Issue contents never re
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import re
@@ -116,20 +117,23 @@ def row_version(row: Json, labels: Mapping[str, Version]) -> Version | None:
 
 def updated_template(data: Json, board: Board, versions: list[Version]) -> Json | Failure:
     children: Final[list[Json]] = data.get("children") or []
-    rows: Final = {version: row for row in children if (version := row_version(row, board.labels))}
-    if not rows:
+    backports: Final = [row for row in children if row_version(row, board.labels)]
+    if not backports:
         return Failure("The template has no sub-issue with a version label, so its layout may have changed")
     ids: Final = {version: label for label, version in board.labels.items()}
+    newest: Final = max(backports, key=lambda row: row_version(row, board.labels) or (0, 0))
 
     def new_row(version: Version) -> Json:
         name: Final = name_of(version)
-        newest: Final = rows[max(rows)]
         kept: Final = [label for label in newest["labelIds"] if label not in board.labels]
         fresh: Final = {"title": f"Backport to {name}", "labelIds": [ids[version], *kept]}
         return {**newest, **fresh, "localId": f"backport-{name}"}
 
+    def rows_for(version: Version) -> list[Json]:
+        return [row for row in backports if row_version(row, board.labels) == version] or [new_row(version)]
+
     others: Final = [row for row in children if row_version(row, board.labels) is None]
-    return {**data, "children": [*others, *(rows.get(version) or new_row(version) for version in versions)]}
+    return {**data, "children": [*others, *itertools.chain.from_iterable(map(rows_for, versions))]}
 
 
 def version_label(new: Version, board: Board, linear: Linear) -> str | Failure:
