@@ -2590,31 +2590,39 @@ def _count_tool_reference_block(c: Mapping[str, object], count_function: TokenCo
     return count_function(tool_name) if tool_name else 0
 
 
-_REASONING_ITEM_TEXT_FIELDS: Final = ("text", "summary", "content")
-_REASONING_ITEM_UNCOUNTED_FIELDS: Final = frozenset({"type", "id", "status"})
+_REASONING_ITEM_TEXT_FIELDS: Final = ("id", "status", "text", "summary", "content")
+_REASONING_PART_TYPES: Final = frozenset({"summary_text", "reasoning_text"})
+
+
+def _filled_fields(fields: Mapping[str, object]) -> Mapping[str, object]:
+    return {name: value for name, value in fields.items() if value not in (None, "", [], ())}
 
 
 def _reasoning_part_text(part: object) -> str:
-    text: Final = part if isinstance(part, str) else (as_str_mapping(part) or {}).get("text")
-    if not isinstance(text, str):
-        raise UnsupportedContentTypeError("The token counter can't read a reasoning block part that has no text")
+    if isinstance(part, str):
+        return part
+    fields: Final = _filled_fields(as_str_mapping(part) or {"unreadable": part})
+    text: Final = fields.get("text", "")
+    if fields.keys() - {"type", "text"} or not isinstance(text, str) or fields.get("type") not in _REASONING_PART_TYPES:
+        raise UnsupportedContentTypeError("The token counter can't read a part of a reasoning block")
     return text
 
 
 def _reasoning_item_texts(item: Mapping[str, object]) -> Iterator[str]:
-    fields: Final = {name: value for name, value in item.items() if value not in (None, "", [], ())}
-    unreadable: Final = fields.keys() - _REASONING_ITEM_UNCOUNTED_FIELDS - frozenset(_REASONING_ITEM_TEXT_FIELDS)
+    fields: Final = _filled_fields(item)
+    unreadable: Final = fields.keys() - {"type", *_REASONING_ITEM_TEXT_FIELDS}
     if unreadable:
         raise UnsupportedContentTypeError(
             f"The token counter can't count the {', '.join(sorted(unreadable))} of a reasoning block"
         )
-    for value in map(fields.get, _REASONING_ITEM_TEXT_FIELDS):
+    for name in _REASONING_ITEM_TEXT_FIELDS:
+        value = fields.get(name)
         if isinstance(value, str):
             yield value
-        elif isinstance(value, (list, tuple)):
+        elif isinstance(value, (list, tuple)) and name not in ("id", "status"):
             yield from filter(None, map(_reasoning_part_text, _OBJECT_LIST.validate_python(value)))
         elif value is not None:
-            raise UnsupportedContentTypeError("The token counter can't read the text of a reasoning block")
+            raise UnsupportedContentTypeError(f"The token counter can't read the {name} of a reasoning block")
 
 
 def _count_reasoning_item(item: Mapping[str, object], count_function: TokenCounterFunction) -> int:

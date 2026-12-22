@@ -2661,7 +2661,7 @@ def _history_with_assistant_parts(*parts: Mapping[str, object]) -> list[dict[str
                 "encrypted_content": None,
                 "status": "completed",
             },
-            ["Compare both prices first.", "The second option costs less per unit."],
+            ["completed", "Compare both prices first.", "The second option costs less per unit."],
         ),
         (
             {"summary": "Compare both prices first.", "content": ["The second option costs less per unit."]},
@@ -2677,7 +2677,8 @@ def test_reasoning_item_counts_its_readable_text(
 ) -> None:
     with_reasoning: Final = _history_with_assistant_parts({"type": "reasoning", "id": "rs_1", **reasoning_fields})
     as_text: Final = token_counter_new(
-        model=model, messages=_history_with_assistant_parts(*({"type": "text", "text": text} for text in readable_texts))
+        model=model,
+        messages=_history_with_assistant_parts(*({"type": "text", "text": text} for text in ("rs_1", *readable_texts))),
     )
 
     assert token_counter_new(model=model, messages=with_reasoning) == as_text
@@ -2690,9 +2691,14 @@ def test_reasoning_item_counts_its_readable_text(
     [
         {"summary": [{"type": "summary_text", "text": "Compare both prices first."}], "encrypted_content": "opaque"},
         {"summary": [], "replayed_prompt": "Compare both prices first."},
-        {"summary": [{"type": "summary_text"}]},
         {"summary": {"text": "Compare both prices first."}},
+        {"summary": [{"text": "Compare both prices first."}]},
+        {"summary": [{"type": "input_text", "text": "Compare both prices first."}]},
+        {"summary": [{"type": "summary_text", "text": "Compare.", "annotations": "Compare both prices first."}]},
+        {"summary": [{"type": "summary_text", "text": ["Compare both prices first."]}]},
         {"content": [7]},
+        {"id": ["Compare both prices first."]},
+        {"status": {"text": "Compare both prices first."}},
     ],
 )
 def test_reasoning_item_with_a_field_the_counter_cannot_read_stays_uncountable(
