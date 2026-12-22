@@ -6,7 +6,7 @@ import asyncio
 import math
 import time
 import types
-from collections.abc import Awaitable, Coroutine, Generator, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterator, Mapping, Sequence
 from itertools import chain
 from typing import Final, TypeVar
 
@@ -59,10 +59,10 @@ class CallBeside:
         if self._collecting:
             self._during_runs.append(record)
 
-    def hold(self, records: Sequence[object], seconds: float) -> None:
-        """Note how long the guardrail run that logged ``records`` held the event loop."""
+    def hold(self, record: Mapping[str, object], seconds: float) -> None:
+        """Note how long the guardrail run that logged ``record`` held the event loop while it was being timed."""
         if self._collecting:
-            self._held.update(dict.fromkeys(map(id, records), seconds))
+            self._held[id(record)] = seconds
 
     def start_during(self, during: Coroutine[object, object, _T]) -> "asyncio.Task[_T]":
         """Start the during hook in a task whose guardrail runs report their records here; the call itself is
@@ -110,16 +110,18 @@ class CallBeside:
 
 
 class GuardrailRun:
-    """One during guardrail run beside a call: the records it logs, and how long its own steps held the event loop.
-    A run that never yields holds the loop, and the call beside it, for its whole run."""
+    """One during guardrail run beside a call: the records it logs, and when its own steps held the event loop. Each
+    record is charged the loop time inside its own start and end, so scans logged by one run do not count each other's
+    work. A run that never yields holds the loop, and the call beside it, for its whole run."""
 
-    __slots__ = ("_beside", "_collecting", "_records", "held", "yielded")
+    __slots__ = ("_beside", "_clock", "_collecting", "_records", "_steps", "yielded")
 
-    def __init__(self, beside: CallBeside) -> None:
+    def __init__(self, beside: CallBeside, clock: Callable[[], float] = time.time) -> None:
         self._beside: Final = beside
+        self._clock: Final = clock
         self._collecting: bool = True
         self._records: Final[list[object]] = []  # mutable-ok: the records this run logs
-        self.held: float = 0.0
+        self._steps: Final[list[tuple[float, float]]] = []  # mutable-ok: when each step began and ended
         self.yielded: bool = False
 
     @classmethod
@@ -139,23 +141,31 @@ class GuardrailRun:
         finally:
             during_records.reset(collecting)
             self._collecting = False
-            self._beside.hold(self._records, self.held if self.yielded else math.inf)
+            for record in _records(self._records):
+                self._beside.hold(record, self._held_within(record) if self.yielded else math.inf)
+
+    def _held_within(self, record: Mapping[str, object]) -> float:
+        start: Final = record.get("start_time")
+        end: Final = record.get("end_time")
+        if not isinstance(start, float) or not isinstance(end, float):
+            return sum(ended - began for began, ended in self._steps)
+        return sum(max(0.0, min(ended, end) - max(began, start)) for began, ended in self._steps)
 
     @types.coroutine
     def _timed_steps(self, run: Awaitable[_T]) -> Generator[object, object, _T]:
-        """Drive ``run`` one step at a time, adding the time each step kept the event loop to ``held``."""
+        """Drive ``run`` one step at a time, noting when each step kept the event loop."""
         steps: Final[Generator[object, object, _T]] = run.__await__()
         reply: object = None  # rebind-ok: what the task sends back into each step
         error: BaseException | None = None  # rebind-ok: what the task throws into the next step
         while True:
-            started = time.perf_counter()
+            began = self._clock()
             try:
                 yielded = steps.send(reply) if error is None else steps.throw(error)
             except StopIteration as finished:
                 result: _T = finished.value
                 return result
             finally:
-                self.held += time.perf_counter() - started
+                self._steps.append((began, self._clock()))
             self.yielded = True
             try:
                 reply, error = (yield yielded), None

@@ -1,5 +1,4 @@
 import asyncio
-import time
 from collections.abc import Awaitable, Callable
 from typing import Final
 
@@ -34,12 +33,6 @@ def _runs(request: dict[str, object]) -> list[dict[str, object]]:
     metadata: Final = request["metadata"]
     assert isinstance(metadata, dict)
     return metadata["standard_logging_guardrail_information"]
-
-
-def _seconds_added(request: dict[str, object]) -> float:
-    added: Final = _runs(request)[0]["latency_added"]
-    assert isinstance(added, float)
-    return added
 
 
 def _ended_call() -> CallBeside:
@@ -180,19 +173,35 @@ async def test_a_task_the_during_hook_left_running_adds_nothing_once_the_runs_ar
     assert _runs(request)[0].get("latency_added") is None
 
 
-def _hold_loop(seconds: float) -> None:
-    deadline: Final = time.perf_counter() + seconds
-    while time.perf_counter() < deadline:
-        pass
+class _Clock:
+    """Moves only when the test says so: inside a guardrail step for work that holds the event loop, or from another
+    task while the guardrail waits on its vendor."""
+
+    def __init__(self, now: float) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
 
 
-async def _timed(beside: CallBeside, guardrail: Callable[[], Awaitable[None]]) -> None:
+async def _timed(beside: CallBeside, guardrail: Callable[[], Awaitable[None]], clock: _Clock | None = None) -> None:
     async def hook() -> None:
         run: Final = GuardrailRun.beside_a_call()
         assert run is not None
-        await run.timed(guardrail())
+        await (run.timed(guardrail()) if clock is None else GuardrailRun(beside, clock).timed(guardrail()))
 
     await beside.start_during(hook())
+
+
+async def _vendor_reply(clock: _Clock, seconds: float) -> None:
+    replied: Final = asyncio.Event()
+
+    def reply() -> None:
+        clock.now += seconds
+        replied.set()
+
+    _ = asyncio.get_running_loop().call_soon(reply)
+    await replied.wait()
 
 
 @pytest.mark.asyncio
@@ -213,46 +222,74 @@ async def test_a_run_that_never_yields_counts_its_whole_run() -> None:
 async def test_a_run_that_pauses_then_holds_the_loop_counts_the_time_it_held_it() -> None:
     request: Final[dict[str, object]] = {}
     beside: Final = _ended_call()
+    clock: Final = _Clock(_CALL_END - 2.0)
 
     async def guardrail() -> None:
-        await asyncio.sleep(0)
-        _hold_loop(0.0625)
-        _log(request, GuardrailEventHooks.during_call, _CALL_END - 1.0, duration=0.8)
+        started: Final = clock.now
+        await _vendor_reply(clock, 0.5)
+        clock.now += 0.25
+        _log(request, GuardrailEventHooks.during_call, clock.now, start_time=started, duration=0.75)
 
-    await _timed(beside, guardrail)
+    await _timed(beside, guardrail, clock)
     beside.record_latency_added()
 
-    assert 0.0625 <= _seconds_added(request) < 0.8
+    assert _runs(request)[0]["latency_added"] == 0.25
 
 
 @pytest.mark.asyncio
-async def test_a_run_that_only_waits_on_io_counts_almost_nothing() -> None:
+async def test_a_run_that_only_waits_on_its_vendor_counts_nothing() -> None:
     request: Final[dict[str, object]] = {}
     beside: Final = _ended_call()
+    clock: Final = _Clock(_CALL_END - 2.0)
 
     async def guardrail() -> None:
-        await asyncio.sleep(0.0625)
-        _log(request, GuardrailEventHooks.during_call, _CALL_END - 1.0, duration=0.8)
+        started: Final = clock.now
+        await _vendor_reply(clock, 0.5)
+        _log(request, GuardrailEventHooks.during_call, clock.now, start_time=started, duration=0.5)
 
-    await _timed(beside, guardrail)
+    await _timed(beside, guardrail, clock)
     beside.record_latency_added()
 
-    assert _seconds_added(request) < 0.0625
+    assert _runs(request)[0]["latency_added"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_each_record_of_one_run_counts_only_the_loop_time_inside_it() -> None:
+    request: Final[dict[str, object]] = {}
+    beside: Final = _ended_call()
+    clock: Final = _Clock(_CALL_END - 4.0)
+
+    async def guardrail() -> None:
+        document_started: Final = clock.now
+        clock.now += 0.25
+        _log(request, GuardrailEventHooks.during_call, clock.now, start_time=document_started, duration=0.25)
+        await _vendor_reply(clock, 0.5)
+        text_started: Final = clock.now
+        clock.now += 0.125
+        _log(request, GuardrailEventHooks.during_call, clock.now, start_time=text_started, duration=0.125)
+
+    await _timed(beside, guardrail, clock)
+    beside.record_latency_added()
+
+    assert [run["latency_added"] for run in _runs(request)] == [0.25, 0.125]
 
 
 @pytest.mark.asyncio
 async def test_a_run_that_outlasts_the_call_counts_the_wait_when_it_held_the_loop_less() -> None:
     request: Final[dict[str, object]] = {}
     beside: Final = _ended_call()
+    clock: Final = _Clock(_CALL_END - 1.0)
 
     async def guardrail() -> None:
-        await asyncio.sleep(0)
-        _log(request, GuardrailEventHooks.during_call, _CALL_END + 0.5, start_time=_CALL_END - 1.0, duration=1.5)
+        started: Final = clock.now
+        await _vendor_reply(clock, 1.375)
+        clock.now += 0.125
+        _log(request, GuardrailEventHooks.during_call, clock.now, start_time=started, duration=1.5)
 
-    await _timed(beside, guardrail)
+    await _timed(beside, guardrail, clock)
     beside.record_latency_added()
 
-    assert _seconds_added(request) == 0.5
+    assert _runs(request)[0]["latency_added"] == 0.5
 
 
 @pytest.mark.asyncio
