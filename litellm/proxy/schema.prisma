@@ -268,6 +268,7 @@ model LiteLLM_ProxyModelTable {
 // Agents on proxy
 model LiteLLM_AgentsTable {
   agent_id String @id @default(uuid())
+  version Int @default(0) @ignore
   agent_name String @unique
   litellm_params Json?
   agent_card_params Json
@@ -292,6 +293,32 @@ model LiteLLM_AgentsTable {
   created_by String
   updated_at    DateTime               @default(now()) @updatedAt @map("updated_at")
   updated_by String
+}
+
+model LiteLLM_AgentRevision {
+  id              String    @id @default(uuid())
+  resource_type   String    @default("agent")
+  resource_id     String
+  team_id         String?
+  team_created_at DateTime? @client.Timestamptz(3)
+  kind            String
+  made_from       Int?
+  version         Int?
+  restored_from   Int?
+  status          String
+  created_by      String
+  created_at      DateTime  @default(now()) @client.Timestamptz(3)
+  decided_by      String?
+  decided_at      DateTime? @client.Timestamptz(3)
+  note            String?   @client.VarChar(2000)
+  config          String?
+
+  @@unique([resource_type, resource_id, version])
+  @@index([kind, created_at, id])
+  @@index([kind, status, created_at, id])
+  @@index([kind, created_by, created_at, id])
+  @@index([kind, created_by, status, created_at, id])
+  @@index([kind, resource_id, created_at, id])
 }
 
 model LiteLLM_AgentIdentity {
@@ -545,6 +572,32 @@ model LiteLLM_UserTable {
     artifact_shares LiteLLM_ArtifactShareTable[]
     artifact_comments LiteLLM_ArtifactCommentTable[]
     object_permission LiteLLM_ObjectPermissionTable?   @relation(fields: [object_permission_id], references: [object_permission_id])
+    role_assignments LiteLLM_RoleAssignment[] @ignore
+}
+
+// Roles an admin defines. The built-in roles live in code and have no row here.
+model LiteLLM_Role {
+  role_id     String   @id @default(uuid())
+  name        String   @unique
+  description String   @default("")
+  permissions String[] @default([])
+  version     Int      @default(1)
+  created_at  DateTime @default(now())
+  created_by  String
+  updated_at  DateTime @default(now())
+  updated_by  String
+}
+
+// role_id may name a built-in role, so it has no foreign key to LiteLLM_Role.
+model LiteLLM_RoleAssignment {
+  user_id     String
+  role_id     String
+  assigned_by String
+  created_at  DateTime          @default(now())
+  user        LiteLLM_UserTable @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
+
+  @@id([user_id, role_id])
+  @@index([role_id])
 }
 
 model LiteLLM_ObjectPermissionTable {

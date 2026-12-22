@@ -669,6 +669,7 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
 )
 
 _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
+    "user_api_key",
     "used_client_oauth_token",
     "claude_subscription_usage",
     "disable_global_guardrails",
@@ -991,6 +992,22 @@ def _key_or_team_allows_client_mock_response(
         user_api_key_dict=user_api_key_dict,
         metadata_key=_ALLOW_CLIENT_MOCK_RESPONSE_METADATA_KEY,
     )
+
+
+def drop_client_set_user_api_key_fields(
+    fields: MutableMapping[str, object],  # mutable-ok: strips the request dict later hooks and logging share
+) -> None:
+    user_api_key_fields: Final = tuple(key for key in fields if key.startswith("user_api_key_"))
+    for key in user_api_key_fields:
+        fields.pop(key)
+
+
+def drop_client_set_user_api_key_metadata_fields(
+    data: MutableMapping[str, object],  # mutable-ok: strips the metadata the request carries on
+) -> None:
+    for slot in ("metadata", "litellm_metadata"):
+        if (raw := data.get(slot)) is not None and _holds_metadata_object(raw):
+            drop_client_set_user_api_key_fields(normalized_metadata_slot(data, slot))
 
 
 def _key_or_team_allows_client_message_redaction_opt_out(
@@ -3703,12 +3720,14 @@ async def add_litellm_data_to_request(
     from litellm.proxy.proxy_server import llm_router, premium_user
     from litellm.types.proxy.litellm_pre_call_utils import RedactedDict, SecretFields
 
-    apply_best_effort_alias(cast("dict[str, object]", data))  # cast-ok: JSON request keys are strings
+    _body: Final = cast("dict[str, object]", data)  # cast-ok: JSON request keys are strings
+    apply_best_effort_alias(_body)
     # Strip internal-only keys from user input before the proxy sets its own.
     # These keys are injected by the proxy itself below — user-supplied values
     # must not be trusted.
     _allow_client_mock_response: Final = _key_or_team_allows_client_mock_response(user_api_key_dict)
     _allow_client_message_redaction_opt_out = _key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict)
+    drop_client_set_user_api_key_fields(_body)
     for _internal_key in _UNTRUSTED_ROOT_CONTROL_FIELDS:
         if _allow_client_mock_response and _internal_key in _CLIENT_MOCK_CONTROL_FIELDS:
             continue
