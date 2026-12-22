@@ -106,6 +106,8 @@ attributes! {
     metadata: BTreeMap<String, Value>,
     /// Input tokens billed per request even when the prompt is shorter.
     min_billed_input_tokens: u64 as Count,
+    mistral_supports_expressiveness: bool,
+    mistral_supports_phoneme_hints: bool,
     /// Primary API surface / task type of the model.
     mode: Mode,
     /// What an OpenAI model does on every API that serves it.
@@ -663,6 +665,8 @@ mod tests {
     #[case::invoke_chat_body_not_a_flag("bedrock_invoke_takes_openai_chat_body", json!("yes"), false)]
     #[case::gemini_thinking_level("gemini_uses_thinking_level", json!(false), true)]
     #[case::gemini_thinking_level_not_a_flag("gemini_uses_thinking_level", json!("yes"), false)]
+    #[case::mistral_expressiveness("mistral_supports_expressiveness", json!(false), true)]
+    #[case::mistral_phoneme_hints_not_a_flag("mistral_supports_phoneme_hints", json!("yes"), false)]
     #[case::gemini_max_image_size("gemini_max_image_size", json!("8K"), true)]
     #[case::gemini_max_image_size_unknown_tier("gemini_max_image_size", json!("16K"), false)]
     #[case::anthropic_chat_model_config("anthropic_chat_model_config", json!({"supports_adaptive_thinking": true, "thinking_always_on": false}), true)]
