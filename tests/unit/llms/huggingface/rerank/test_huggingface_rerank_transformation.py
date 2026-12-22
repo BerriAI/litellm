@@ -517,3 +517,91 @@ def test_huggingface_rerank_without_api_base_keeps_the_model_inside_its_path(
         )
 
     assert requested_paths == expected_paths
+
+
+@pytest.mark.parametrize("top_n", [1.5, "abc", -1, 0])
+def test_huggingface_rerank_with_api_base_returns_the_endpoint_ranking_for_any_top_n(
+    monkeypatch: pytest.MonkeyPatch, top_n: object
+) -> None:
+    monkeypatch.delenv("HF_API_BASE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_API_BASE", raising=False)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[{"index": 1, "score": 0.9}, {"index": 0, "score": 0.1}])
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http_client:
+        response: Final = litellm.rerank(
+            model="huggingface/BAAI/bge-reranker-base",
+            query="hello",
+            documents=["world", "hello"],
+            api_key="test_api_key",
+            api_base="https://tei.example.com",
+            top_n=top_n,
+            return_documents=False,
+            client=HTTPHandler(client=http_client),
+        )
+
+    assert response.results == [{"index": 1, "relevance_score": 0.9}, {"index": 0, "relevance_score": 0.1}]
+
+
+@pytest.mark.parametrize(
+    ("model", "documents", "top_n"),
+    [
+        ("BAAI/bge-reranker-base", ["hello"], 1.5),
+        ("BAAI/bge-reranker-base", ["hello"], "abc"),
+        ("BAAI/bge-reranker-base", ["hello"], -1),
+        ("BAAI/bge-reranker-base", ["hello"], 0),
+        ("BAAI/bge-reranker-base", [{"title": "no text"}], None),
+        ("BAAI/bge-reranker-base", ["hello", ""], None),
+        ("BAAI/../other-org/other-model", ["hello"], None),
+    ],
+)
+def test_huggingface_rerank_without_api_base_rejects_a_bad_request_before_sending_it(
+    monkeypatch: pytest.MonkeyPatch, model: str, documents: list[str | dict[str, object]], top_n: object
+) -> None:
+    monkeypatch.delenv("HF_API_BASE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_API_BASE", raising=False)
+    requested_paths: Final[list[str]] = []  # mutable-ok: records what the transport saw
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requested_paths.append(request.url.raw_path.decode())
+        return httpx.Response(200, json=[{"index": 0, "score": 0.9}])
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http_client, pytest.raises(litellm.BadRequestError):
+        litellm.rerank(
+            model=f"huggingface/{model}",
+            query="hello",
+            documents=documents,
+            api_key="test_api_key",
+            top_n=top_n,
+            client=HTTPHandler(client=http_client),
+        )
+
+    assert requested_paths == []
+
+
+def test_huggingface_rerank_without_api_base_sends_the_text_of_object_documents(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("HF_API_BASE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_API_BASE", raising=False)
+    sent_inputs: Final[list[object]] = []  # mutable-ok: records what the transport saw
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent_inputs.append(json.loads(request.content)["inputs"])
+        return httpx.Response(200, json=[{"index": 1, "score": 0.9}, {"index": 0, "score": 0.1}])
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http_client:
+        response: Final = litellm.rerank(
+            model="huggingface/BAAI/bge-reranker-base",
+            query="hello",
+            documents=[{"text": "world"}, "hello"],
+            api_key="test_api_key",
+            client=HTTPHandler(client=http_client),
+        )
+
+    assert sent_inputs == [{"query": "hello", "texts": ["world", "hello"]}]
+    assert response.results == [
+        {"index": 1, "relevance_score": 0.9, "document": {"text": "hello"}},
+        {"index": 0, "relevance_score": 0.1, "document": {"text": "world"}},
+    ]

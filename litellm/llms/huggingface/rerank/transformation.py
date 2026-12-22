@@ -49,11 +49,11 @@ class _HFInferenceRerankBody(BaseModel, frozen=True):
 
 
 class _SentRerankRequest(BaseModel, frozen=True):
-    query: str = ""
-    texts: tuple[str | Mapping[str, object], ...] = ()
-    return_text: bool | None = None
-    return_documents: bool | None = None
-    top_n: int | None = None
+    query: object = ""
+    texts: object = ()
+    return_text: object = None
+    return_documents: object = None
+    top_n: object = None
 
 
 def _sent_rerank_request(request_data: Mapping[str, object]) -> _SentRerankRequest:
@@ -63,11 +63,30 @@ def _sent_rerank_request(request_data: Mapping[str, object]) -> _SentRerankReque
     return _SentRerankRequest.model_validate({**body.inputs, **body.parameters})
 
 
-def _document_text(document: str | Mapping[str, object]) -> str | None:
+def _document_text(document: object) -> str | None:
     if isinstance(document, str):
         return document
-    text: Final = document.get("text")
+    text: Final = document.get("text") if isinstance(document, Mapping) else None
     return text if isinstance(text, str) else None
+
+
+def _hf_inference_texts(documents: object) -> tuple[str, ...]:
+    texts: Final = tuple(_document_text(document) for document in documents) if isinstance(documents, list) else ()
+    sendable_texts: Final = tuple(text for text in texts if text)
+    if not texts or len(sendable_texts) != len(texts):
+        raise HuggingFaceError(
+            status_code=400,
+            message="HuggingFace rerank without an api_base needs every document to be a non-empty string"
+            ' or a {"text": ...} object',
+        )
+    return sendable_texts
+
+
+def _require_positive_top_n(top_n: object) -> None:
+    if top_n is None:
+        return
+    if isinstance(top_n, bool) or not isinstance(top_n, int) or top_n < 1:
+        raise HuggingFaceError(status_code=400, message=f"top_n must be a positive integer, got {top_n!r}")
 
 
 class HuggingFaceRerankResponseItem(TypedDict):
@@ -101,7 +120,10 @@ class HuggingFaceRerankConfig(BaseRerankConfig):
         """
         configured_api_base: Final = _configured_api_base(api_base)
         if configured_api_base is None:
-            return f"{HF_INFERENCE_MODELS_URL}/{encode_url_path_segments(model, field_name='model')}"
+            try:
+                return f"{HF_INFERENCE_MODELS_URL}/{encode_url_path_segments(model, field_name='model')}"
+            except ValueError as error:
+                raise HuggingFaceError(status_code=400, message=str(error)) from error
         return ensure_api_route(configured_api_base, "rerank")
 
     def get_supported_cohere_rerank_params(self, model: str) -> list[str]:
@@ -184,8 +206,12 @@ class HuggingFaceRerankConfig(BaseRerankConfig):
         if "texts" not in optional_rerank_params:
             raise ValueError("Cohere 'documents' param is required for HuggingFace rerank")
         if _configured_api_base((litellm_params or {}).get("api_base")) is None:
+            _require_positive_top_n(optional_rerank_params.get("top_n"))
             return {
-                "inputs": {"query": optional_rerank_params["query"], "texts": optional_rerank_params["texts"]},
+                "inputs": {
+                    "query": optional_rerank_params["query"],
+                    "texts": _hf_inference_texts(optional_rerank_params["texts"]),
+                },
                 "parameters": {k: v for k, v in optional_rerank_params.items() if k not in ("query", "texts")},
             }
 
@@ -219,9 +245,11 @@ class HuggingFaceRerankConfig(BaseRerankConfig):
 
         sent: Final = _sent_rerank_request(request_data)
         is_hf_inference_request: Final = "inputs" in request_data
-        document_texts: Final = tuple(_document_text(document) for document in sent.texts)
+        sent_texts: Final = sent.texts if isinstance(sent.texts, (list, tuple)) else ()
+        document_texts: Final = tuple(_document_text(document) for document in sent_texts)
 
-        input_text: Final = sent.query + " " + "".join(f"{text} " for text in document_texts if text is not None)
+        query: Final = sent.query if isinstance(sent.query, str) else ""
+        input_text: Final = query + " " + "".join(f"{text} " for text in document_texts if text is not None)
         try:
             estimated_output_tokens = token_counter(model=model, text=str(raw_response_json))
             estimated_input_tokens = token_counter(model=model, text=input_text)
@@ -264,7 +292,7 @@ class HuggingFaceRerankConfig(BaseRerankConfig):
 
             results.append(result)
 
-        top_n: Final = sent.top_n if is_hf_inference_request else None
+        top_n: Final = sent.top_n if is_hf_inference_request and isinstance(sent.top_n, int) else None
         return RerankResponse(
             id=str(uuid.uuid4()),
             results=results if top_n is None else results[:top_n],
