@@ -3,6 +3,7 @@ Unit tests for OpenAI Image Generation Guardrail Translation Handler
 """
 
 import json
+from collections import UserString
 from enum import Enum, IntEnum
 from collections.abc import Mapping, Sequence
 from typing import Final, List, Optional, Tuple
@@ -415,7 +416,7 @@ async def test_a_guardrail_reads_each_hook_message_role_by_its_plain_name() -> N
         {"role": _HookRole.SYSTEM, "content": "a"},
         {"role": Role.SYSTEM, "content": "b"},
         {"role": "user", "content": "c"},
-        {"role": "assistant", "content": "d"},
+        {"role": UserString("assistant"), "content": "d"},
     ]
 
     result: Final = await OpenAIImageGenerationHandler().process_input_messages(
@@ -429,7 +430,7 @@ class _IntRole(IntEnum):
     USER = 1
 
 
-@pytest.mark.parametrize("role", [None, "System", "User", " user", "model", 7, _IntRole.USER])
+@pytest.mark.parametrize("role", [None, "System", "User", " user", "model", 7, _IntRole.USER, UserString("System")])
 @pytest.mark.asyncio
 async def test_a_role_the_handler_cannot_place_sends_the_guardrail_the_whole_prompt_as_one_user_message(
     role: object,

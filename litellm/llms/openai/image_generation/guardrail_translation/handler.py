@@ -22,15 +22,13 @@ if TYPE_CHECKING:
     from litellm.utils import ImageResponse
 
 
-_ROLES: Final = frozenset({"assistant", "developer", "function", "system", "tool", "user"})
+_ROLES: Final = ("assistant", "developer", "function", "system", "tool", "user")
 
 
 def _role(message: AllMessageValues) -> str | None:
     match dict(message).get("role"):
-        case Enum(value=str() as role) | (str() as role) if role in _ROLES:
-            return role
-        case _:
-            return None
+        case Enum(value=str() as role) | role:
+            return next((name for name in _ROLES if name == role), None)
 
 
 def _text_messages(messages: Sequence[AllMessageValues]) -> Sequence[Mapping[str, str]]:
