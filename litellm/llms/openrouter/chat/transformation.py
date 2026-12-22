@@ -22,7 +22,10 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
     declared_reasoning_efforts,
     declared_reasoning_efforts_for_map_key,
 )
-from litellm.litellm_core_utils.reasoning_effort_strength import nearest_declared_reasoning_effort
+from litellm.litellm_core_utils.reasoning_effort_strength import (
+    REASONING_EFFORT_STRENGTH_RANK,
+    nearest_declared_reasoning_effort,
+)
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget, with_class_defaults
 from litellm.secret_managers.main import get_secret_str
@@ -96,17 +99,23 @@ def _declared_efforts(model: str) -> tuple[str, ...]:
 
 
 def _effort_every_routed_model_accepts(request: Mapping[str, object]) -> Mapping[str, object]:
-    if request.get("reasoning_effort") != "max":
+    requested: Final = request.get("reasoning_effort")
+    model: Final = request.get("model")
+    if not isinstance(requested, str) or not isinstance(model, str):
         return {}
-    fallbacks: Final = request.get("models")
-    routed: Final = (
-        request.get("model"),
-        *(_MODEL_LIST.validate_python(fallbacks) if isinstance(fallbacks, (list, tuple)) else ()),
+    accepted: Final = nearest_declared_reasoning_effort(requested, _declared_efforts(model))
+    listed: Final = request.get("models")
+    fallbacks: Final = _MODEL_LIST.validate_python(listed) if isinstance(listed, (list, tuple)) else ()
+    fallback_efforts: Final = (
+        nearest_declared_reasoning_effort(accepted, _declared_efforts(name))
+        for name in fallbacks
+        if isinstance(name, str)
     )
-    efforts: Final = (
-        nearest_declared_reasoning_effort("max", _declared_efforts(name)) for name in routed if isinstance(name, str)
-    )
-    return {"reasoning_effort": next((effort for effort in efforts if effort != "max"), "max")}
+    return {
+        "reasoning_effort": min(
+            (accepted, *fallback_efforts), key=lambda effort: REASONING_EFFORT_STRENGTH_RANK.get(effort, 0)
+        )
+    }
 
 
 class OpenrouterConfig(OpenAIGPTConfig):

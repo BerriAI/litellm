@@ -647,10 +647,12 @@ def _effort_sent_to_openrouter(model: str, requested: str, stream: bool, **param
         ("elorian/glimpse-20261016", "max", "xhigh"),
         ("Elorian/Glimpse", "max", "xhigh"),
         ("ELORIAN/GLIMPSE:nitro", "max", "xhigh"),
+        ("elorian/glimpse", "high", "xhigh"),
         ("elorian/glimpse", "medium", "medium"),
+        ("elorian/glimpse", "none", "none"),
     ],
 )
-def test_openrouter_lowers_max_only_for_a_model_whose_catalog_levels_leave_it_out(
+def test_openrouter_rounds_effort_only_for_a_model_whose_catalog_levels_leave_it_out(
     model: str, requested: str, sent: str, stream: bool
 ):
     assert _effort_sent_to_openrouter(model, requested, stream) == sent
@@ -659,18 +661,19 @@ def test_openrouter_lowers_max_only_for_a_model_whose_catalog_levels_leave_it_ou
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("nested_in_extra_body", [False, True])
 @pytest.mark.parametrize(
-    ("fallbacks", "sent"),
+    ("fallbacks", "requested", "sent"),
     [
-        (["z-ai/glm-5.4", "elorian/glimpse"], "xhigh"),
-        (["z-ai/glm-5.4", "openai/gpt-5"], "max"),
+        (["z-ai/glm-5.4", "elorian/glimpse"], "max", "xhigh"),
+        (["z-ai/glm-5.4", "elorian/glimpse"], "high", "high"),
+        (["z-ai/glm-5.4", "openai/gpt-5"], "max", "max"),
     ],
 )
-def test_openrouter_lowers_max_when_a_fallback_model_would_reject_it(
-    fallbacks: list[str], sent: str, nested_in_extra_body: bool, stream: bool
+def test_openrouter_fallback_models_lower_effort_but_never_raise_it(
+    fallbacks: list[str], requested: str, sent: str, nested_in_extra_body: bool, stream: bool
 ):
     params: Final = {"extra_body": {"models": fallbacks}} if nested_in_extra_body else {"models": fallbacks}
 
-    assert _effort_sent_to_openrouter("z-ai/glm-5.4", "max", stream, **params) == sent
+    assert _effort_sent_to_openrouter("z-ai/glm-5.4", requested, stream, **params) == sent
 
 
 def test_openrouter_lowers_max_when_the_hosted_cost_map_has_no_row_for_the_model():
