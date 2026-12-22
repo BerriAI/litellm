@@ -175,6 +175,16 @@ def test_in_memory_cache_max_size_per_item_defaults_to_the_environment_setting(
     assert in_memory_cache.get_cache(key="oversized") is None
 
 
+def test_in_memory_cache_max_size_per_item_counts_string_bytes_not_characters() -> None:
+    in_memory_cache: Final = InMemoryCache(max_size_per_item=8)
+
+    in_memory_cache.set_cache(key="within_limit", value="\u754c" * 2000)
+    in_memory_cache.set_cache(key="oversized", value="\u754c" * 5000)
+
+    assert in_memory_cache.get_cache(key="within_limit") is not None
+    assert in_memory_cache.get_cache(key="oversized") is None
+
+
 def test_in_memory_cache_raised_environment_limit_still_rejects_an_oversized_string(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -188,7 +198,7 @@ def test_in_memory_cache_raised_environment_limit_still_rejects_an_oversized_str
     assert in_memory_cache.get_cache(key="oversized") is None
 
 
-class _Reply(BaseModel):
+class _Reply(BaseModel, frozen=True):
     content: str
 
 

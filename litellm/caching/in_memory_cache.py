@@ -85,17 +85,14 @@ class InMemoryCache(BaseCache):
         Returns True if value size is acceptable, False otherwise
         """
         try:
-            # Fast path for common primitive types that are typically small
-            if (
-                isinstance(value, (bool, int, float, str)) and len(str(value)) < self.max_size_per_item * 1024
-            ):  # Conservative estimate
+            if isinstance(value, str):
+                return len(value.encode("utf-8", errors="replace")) / 1024 <= self.max_size_per_item
+
+            if isinstance(value, (bool, int, float)) and len(str(value)) < self.max_size_per_item * 1024:
                 return True
 
             # Direct size check for bytes objects
             if isinstance(value, bytes):
-                return sys.getsizeof(value) / 1024 <= self.max_size_per_item
-
-            if isinstance(value, str):
                 return sys.getsizeof(value) / 1024 <= self.max_size_per_item
 
             if hasattr(value, "isoformat"):  # datetime objects
