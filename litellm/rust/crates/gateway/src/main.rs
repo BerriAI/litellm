@@ -1,6 +1,7 @@
 use std::{
     convert::Infallible,
     error::Error,
+    io::Write,
     net::SocketAddr,
     path::Path,
     sync::Arc,
@@ -21,7 +22,8 @@ use litellm_gateway::{
     Resources, Served, Source, StoredConfig, middleware::InFlight,
 };
 use litellm_tracing::{KeyLength, Level, Logger, Metadata, Record, Scrubbed, Sink};
-use serde_json::json;
+use serde::Serialize;
+use serde_json::{Map, Value, json};
 use tower::{Layer, Service};
 
 mod process;
@@ -42,17 +44,28 @@ impl Sink for StderrSink {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
-        eprintln!(
-            "{}",
-            json!({
-                "timestamp_ms": timestamp_ms,
-                "level": record.metadata.level().as_str(),
-                "target": record.metadata.target(),
-                "message": record.message,
-                "fields": record.fields,
-            })
-        );
+        let line = LogLine {
+            timestamp_ms,
+            level: record.metadata.level().as_str(),
+            target: record.metadata.target(),
+            message: &record.message,
+            fields: &record.fields,
+        };
+        let Ok(mut line) = serde_json::to_vec(&line) else {
+            return;
+        };
+        line.push(b'\n');
+        let _ = std::io::stderr().write_all(&line);
     }
+}
+
+#[derive(Serialize)]
+struct LogLine<'a> {
+    timestamp_ms: u128,
+    level: &'static str,
+    target: &'static str,
+    message: &'a str,
+    fields: &'a Map<String, Value>,
 }
 
 #[tokio::main]
