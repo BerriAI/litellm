@@ -9616,10 +9616,10 @@ def test_global_spend_keys_honors_limit_for_internal_users(
     )
     try:
         response: Final = client.get(f"/global/spend/keys{query}")
-        invalid: Final = client.get("/global/spend/keys?limit=0")
+        invalid: Final = [client.get(f"/global/spend/keys?limit={limit}") for limit in (0, 2**63)]
     finally:
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
     assert response.status_code == 200, response.text
     assert prisma.db.query_raw.await_args.args[1:] == ("user-1", expected_limit)
-    assert invalid.status_code == 422
+    assert [refused.status_code for refused in invalid] == [422, 422]
