@@ -38,6 +38,7 @@ import litellm
 from litellm import verbose_logger
 from litellm.constants import DROP_UNSUPPORTED_PARAMS_HINT
 from litellm.cost.row_configs import with_row_configs
+from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.aws_partition import (
     get_aws_dns_suffix,
     get_bedrock_arn_region,
@@ -55,6 +56,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_values
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     schema_property_count,
@@ -2730,20 +2732,26 @@ def _bedrock_cost_map_flag(
     return next((value for value in values if isinstance(value, bool)), None)
 
 
+def _model_cost_row_with_configs(key: str) -> Mapping[str, object] | None:
+    row: Final = _model_cost_entry(key)
+    if row is None:
+        return None
+    stored: Final = model_cost_table.published().get(key)
+    registered: Final = stored.registered_fields if isinstance(stored, AliasedCostEntry) else frozenset[str]()
+    return with_row_configs(row, registered=registered)
+
+
 def bedrock_converse_rejects_streamed_tools(
-    model: str, model_cost_entry: Callable[[str], Mapping[str, object] | None] = _model_cost_entry
+    model: str, model_cost_entry: Callable[[str], Mapping[str, object] | None] = _model_cost_row_with_configs
 ) -> bool:
     """Whether the model's cost map row sets ``bedrock_supports_tool_call_streaming: false``, flat or in its config object.
 
     ConverseStream answers these models with ``This model doesn't support tool use in streaming mode`` when the
-    request carries ``toolConfig``, while Converse accepts the same request.
+    request carries ``toolConfig``, while Converse accepts the same request. A cost map from before the flag existed
+    still gets the replay for Llama 3.3 70B, the one model that had it by name.
     """
-
-    def row_with_configs(key: str) -> Mapping[str, object] | None:
-        row: Final = model_cost_entry(key)
-        return None if row is None else with_row_configs(row)
-
-    return _bedrock_cost_map_flag(model, "bedrock_supports_tool_call_streaming", row_with_configs) is False
+    flag: Final = _bedrock_cost_map_flag(model, "bedrock_supports_tool_call_streaming", model_cost_entry)
+    return "meta.llama3-3-70b-instruct-v1:0" in model if flag is None else flag is False
 
 
 def bedrock_refuses_logit_bias(
