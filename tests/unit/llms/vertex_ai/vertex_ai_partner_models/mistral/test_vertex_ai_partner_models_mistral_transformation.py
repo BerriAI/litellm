@@ -336,7 +336,7 @@ def test_mistral_chat_sends_penalties_and_n_to_every_vertex_mistral_name(
     ],
 )
 def test_mistral_chat_sends_the_token_limit_as_max_tokens_and_max_completion_tokens_wins(
-    token_params: dict[str, int], sent_max_tokens: int, local_model_cost_map, monkeypatch: pytest.MonkeyPatch
+    token_params: dict[str, int], sent_max_tokens: int, local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
 ):
     def send(transport: httpx.MockTransport, _: pytest.MonkeyPatch) -> None:
         litellm.completion(
