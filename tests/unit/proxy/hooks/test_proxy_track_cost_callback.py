@@ -16,6 +16,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.caching.redis_batch import request_redis_batch_scope
 from litellm.litellm_core_utils.batch_utils import POLLED_BATCH_COST_IS_FINAL_KWARG, POLLED_BATCH_ID_KWARG
 from litellm.litellm_core_utils.health_check_helpers import HealthCheckHelpers
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
@@ -84,6 +85,12 @@ from litellm.types.utils import (
     Usage,
 )
 from litellm.types.videos.main import VideoObject
+from tests.unit.proxy.spend_tracking.native_budgets_replica import (
+    RespRedis,
+    install_native_owner,
+    native_reservation,
+    resp_store,
+)
 
 
 @pytest.mark.asyncio
@@ -3828,6 +3835,37 @@ async def test_a_completed_cost_failure_raises_the_live_spend_counters_once(live
     assert await _counter_values(live_spend_counters) == pytest.approx(
         {key: spend + 0.125 for key, spend in _LIVE_COUNTERS.items()}
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ledger", [False, True])
+async def test_a_blocked_billed_answer_leaves_no_hold_on_the_budget_once_the_caller_has_the_error(
+    monkeypatch: pytest.MonkeyPatch, ledger: bool
+):
+    counter: Final = "spend:key:hashed-key"
+    redis: Final = RespRedis({counter: 0.25})
+    auth: Final = UserAPIKeyAuth(api_key="hashed-key")
+    with resp_store(redis) as store:
+        monkeypatch.setattr("litellm.proxy.proxy_server.spend_counter_store", store)
+        monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+        monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
+        monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"use_spend_logs_ledger": ledger})
+        install_native_owner(store)
+        with request_redis_batch_scope():
+            _ = await native_reservation(
+                store, auth, [{"counter_key": counter, "entity_type": "Key", "entity_id": "hashed-key"}], 16.0
+            )
+            assert redis.get(counter) == pytest.approx(16.25)
+            await ProxyDBLogger().async_post_call_failure_hook(
+                request_data={
+                    "model": "gpt-4.1",
+                    "metadata": {},
+                    "standard_logging_object": {"cost_finalized": True, "response_cost": 0.125},
+                },
+                original_exception=HTTPException(status_code=400, detail="blocked by a post-call guardrail"),
+                user_api_key_dict=auth,
+            )
+            assert redis.get(counter) == pytest.approx(0.375)
 
 
 @pytest.mark.asyncio

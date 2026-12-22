@@ -1096,6 +1096,7 @@ class _ProxyDBLogger(CustomLogger):
                         router=get_llm_router(),
                     ),
                 )
+            await flush_post_call_redis_batches()
             return
 
         token: Final = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
