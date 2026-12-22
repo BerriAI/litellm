@@ -1068,17 +1068,24 @@ class Cache:
 
     def forget_entries(self, keys: Iterable[str], dynamic_cache_object: BaseCache | None = None) -> None:
         backend: Final = self.cache if dynamic_cache_object is None else dynamic_cache_object
-        if has_attributes(backend, _SupportsDeleteCache, "delete_cache"):
+        if not has_attributes(backend, _SupportsDeleteCache, "delete_cache"):
+            return
+        try:
             for key in keys:
                 backend.delete_cache(key)
+        except Exception as e:  # noqa: BLE001  # like add_cache, a cache failure never fails the request
+            verbose_logger.exception("LiteLLM Cache: could not delete a replaced entry: %s", e)
 
     async def async_forget_entries(self, keys: Iterable[str], dynamic_cache_object: BaseCache | None = None) -> None:
         backend: Final = self.cache if dynamic_cache_object is None else dynamic_cache_object
         if not has_attributes(backend, _SupportsAsyncDeleteCache, "async_delete_cache"):
             self.forget_entries(keys, dynamic_cache_object)
             return
-        for key in keys:
-            await backend.async_delete_cache(key)
+        try:
+            for key in keys:
+                await backend.async_delete_cache(key)
+        except Exception as e:  # noqa: BLE001  # like async_add_cache, a cache failure never fails the request
+            verbose_logger.exception("LiteLLM Cache: could not delete a replaced entry: %s", e)
 
     def _builds_its_own_cache_key(self) -> bool:
         return (

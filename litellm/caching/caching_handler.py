@@ -399,7 +399,11 @@ def _request_cache_key(request_kwargs: Mapping[str, object]) -> object:
 
 
 def _pre_sort_key_kwargs(call_kwargs: Mapping[str, object]) -> Mapping[str, PreSortKeyRequest]:
-    return {} if "cache_key" in call_kwargs else {PRE_SORT_CACHE_KEY_KWARG: PreSortKeyRequest(dict(call_kwargs))}
+    return (
+        {}
+        if "cache_key" in call_kwargs
+        else {PRE_SORT_CACHE_KEY_KWARG: PreSortKeyRequest(_drop_logging_obj_from_kwargs(dict(call_kwargs)))}
+    )
 
 
 def _is_cache_miss(cached_result: object) -> bool:

@@ -4964,3 +4964,18 @@ def test_an_answer_saved_before_cache_keys_were_sorted_reports_the_key_that_dele
     served: Final = completion(**_UNSORTED_CHAT_REQUEST, caching=True, mock_response="billed again")
 
     assert served.choices[0].message.content == "billed again"
+
+
+def test_a_refresh_still_answers_when_the_entry_saved_before_cache_keys_were_sorted_cannot_be_deleted(
+    upgraded_local_cache: Cache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unreachable_cache(key: str) -> None:
+        raise ConnectionError(f"cache unreachable while deleting {key}")
+
+    monkeypatch.setattr(upgraded_local_cache.cache, "delete_cache", unreachable_cache)
+
+    refreshed: Final = completion(
+        **_UNSORTED_CHAT_REQUEST, caching=True, cache={"no-cache": True}, mock_response="refreshed"
+    )
+
+    assert refreshed.choices[0].message.content == "refreshed"
