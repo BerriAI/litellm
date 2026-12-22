@@ -1,3 +1,4 @@
+import hashlib
 import json
 import queue
 import threading
@@ -9,7 +10,8 @@ from typing import Final
 
 import httpx
 import pytest
-from integration._support.client import Gateway, Scenario
+from integration._support.client import Gateway, Scenario, eventually
+from integration._support.database import read_rows
 from integration._support.mcp import McpPeer, register_mcp
 from integration._support.wire import Reply, Request, wire_server
 
@@ -119,6 +121,15 @@ def _assert_challenge(response: httpx.Response, alias: str) -> None:
     ), challenge
 
 
+def _assert_failure_logged(key: str) -> None:
+    hashed: Final = hashlib.sha256(key.encode()).hexdigest()
+    eventually(
+        lambda: read_rows('SELECT status FROM "LiteLLM_SpendLogs" WHERE api_key = %s', (hashed,)),
+        lambda rows: any(row["status"] == "failure" for row in rows),
+        seconds=70,
+    )
+
+
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("stateful", (False, True), ids=("sessionless", "session"))
 def test_a_token_revoked_after_listing_challenges_the_tool_call(gateway: Gateway, mode: str, stateful: bool) -> None:
@@ -134,6 +145,7 @@ def test_a_token_revoked_after_listing_challenges_the_tool_call(gateway: Gateway
 
         upstream.revoked.set()
         _assert_challenge(_call(gateway, path, headers, f"{alias}-whoami"), alias)
+        _assert_failure_logged(key)
 
         renewed: Final = _headers(key, RENEWED, _session(gateway, path, key, RENEWED) if stateful else None)
         recovered: Final = _call(gateway, path, renewed, f"{alias}-whoami")
@@ -148,6 +160,7 @@ def test_a_first_call_with_a_rejected_token_is_challenged(gateway: Gateway, mode
         key: Final = scenario.key()
         upstream.revoked.set()
         _assert_challenge(_call(gateway, f"/{alias}/mcp", _headers(key, "stale"), f"{alias}-whoami"), alias)
+        _assert_failure_logged(key)
 
 
 def test_an_upstream_403_stays_a_tool_error(gateway: Gateway) -> None:

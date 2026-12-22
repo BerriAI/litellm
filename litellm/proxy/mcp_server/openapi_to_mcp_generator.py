@@ -677,7 +677,7 @@ def _raise_for_upstream_failure(
             status_code=response.status_code,
             www_authenticate=header_value(response.headers, "www-authenticate"),
             server_name=upstream,
-            client_reauth=True,
+            client_reauth="authorization" in response.request.headers,
         )
     raise MCPOpenApiUpstreamError(response.status_code, upstream)
 
