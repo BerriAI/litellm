@@ -178,6 +178,7 @@ pub struct ModelInfoFields {
     pub supports_low_reasoning_effort: Option<bool>,
     pub supports_xhigh_reasoning_effort: Option<bool>,
     pub supports_max_reasoning_effort: Option<bool>,
+    pub supports_persistent_reasoning: Option<bool>,
     pub reasoning_effort_levels: Option<Value>,
     pub default_reasoning_effort: Option<Value>,
     pub bedrock_output_config_effort_ceiling: Option<Value>,
