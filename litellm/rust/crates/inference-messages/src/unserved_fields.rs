@@ -1,12 +1,16 @@
-//! The Messages fields only some providers serve, a message `thread` and `diagnostics`. A call that
-//! sends one to a provider that does not is refused, or sent without it under `drop_params`.
+//! What a Messages call or its deployment asks for that only some routes serve: a message `thread`,
+//! `diagnostics` and `model_info.deferred_tools`. A call that asks where it is not served is refused,
+//! or sent without it under `drop_params`.
 
 use litellm_inference::Error;
 use litellm_llms::{ErrorDetail, anthropic::messages::transformation::continues_message_thread};
 use litellm_llms_types::formats::messages::{MessagesOptionalParams, MessagesRequest};
-use serde_json::json;
+use serde_json::{Value, json};
 
-use crate::{MessagesCall, MessagesRoute, ResolvedProvider, common_utils::MessagesProvider};
+use crate::{
+    MessagesCall, MessagesRoute, MessagesSettings, MessagesShaping, ResolvedProvider,
+    common_utils::MessagesProvider,
+};
 
 const DIAGNOSTICS: &str = "diagnostics";
 /// The `error_code` clients read to resend the whole conversation.
@@ -28,6 +32,9 @@ pub(super) fn settle(call: MessagesCall) -> Result<MessagesCall, Error> {
         .iter()
         .any(|path| path == DIAGNOSTICS)
         && refused_diagnostics(config, &call.body, drops)?;
+    if let Some(setting) = &settings.deferred_tools {
+        refuse_deferred_tools(config, setting, drops)?;
+    }
     let params = call.body.params;
     Ok(MessagesCall {
         body: MessagesRequest {
@@ -37,6 +44,13 @@ pub(super) fn settle(call: MessagesCall) -> Result<MessagesCall, Error> {
                 ..params
             },
             ..call.body
+        },
+        shaping: MessagesShaping {
+            settings: MessagesSettings {
+                deferred_tools: None,
+                ..call.shaping.settings
+            },
+            ..call.shaping
         },
         ..call
     })
@@ -108,13 +122,37 @@ fn refused_diagnostics(
     Ok(true)
 }
 
+/// Every provider here takes `/v1/messages` natively and gets deferred tools as the caller sent them,
+/// which only `passthrough` asks for.
+fn refuse_deferred_tools(
+    provider: MessagesProvider,
+    setting: &Value,
+    drops: bool,
+) -> Result<(), Error> {
+    let name = provider.as_str();
+    let refusal = match setting.as_str() {
+        Some("passthrough") => return Ok(()),
+        Some(mode @ ("native" | "emulate" | "drop")) => format!(
+            "model_info.deferred_tools {mode} applies only where LiteLLM translates /v1/messages to another API. Provider {name} takes /v1/messages natively and gets deferred tools as sent, so remove the setting or set it to passthrough, or set drop_params to ignore it"
+        ),
+        _ => format!(
+            "model_info.deferred_tools must be one of passthrough, native, emulate, drop, got {}. Fix the deployment, or set drop_params to send deferred tools the default drop way",
+            litellm_python_compat::json::loaded_repr(setting)
+        ),
+    };
+    if !drops {
+        return Err(litellm_http::Error::upstream(400, refusal).into());
+    }
+    tracing::warn!("drop_params is on, so LiteLLM falls back instead of answering 400: {refusal}");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::{fixture, rstest};
     use serde_json::{Map, Value, json};
 
     use super::*;
-    use crate::{MessagesSettings, MessagesShaping};
 
     #[fixture]
     fn call() -> MessagesCall {
@@ -280,5 +318,44 @@ mod tests {
         };
 
         assert!(settle(under(call, settings)).is_ok());
+    }
+    fn deploying(setting: Value, settings: MessagesSettings) -> MessagesSettings {
+        MessagesSettings {
+            deferred_tools: Some(setting),
+            ..settings
+        }
+    }
+
+    #[rstest]
+    #[case::native(json!("native"), "model_info.deferred_tools native applies only")]
+    #[case::drop(json!("drop"), "model_info.deferred_tools drop applies only")]
+    #[case::unknown(json!("lazy"), "got 'lazy'")]
+    #[case::not_a_string(json!(true), "got True")]
+    fn a_deferred_tools_setting_the_route_cannot_apply_is_refused_by_name(
+        call: MessagesCall,
+        #[case] setting: Value,
+        #[case] named: &str,
+    ) {
+        let call = sent(call, "anthropic/claude-opus-5-5", Value::Null, Value::Null);
+
+        let refusal = settle(under(call, deploying(setting, MessagesSettings::default())))
+            .err()
+            .unwrap();
+        let (status, text) = refusal.upstream_response().unwrap();
+        assert_eq!(status, 400);
+        assert!(text.contains(named), "{text}");
+    }
+
+    #[rstest]
+    #[case::passthrough(json!("passthrough"), MessagesSettings::default())]
+    #[case::native_under_drop_params(json!("native"), dropping())]
+    #[case::unknown_under_drop_params(json!("lazy"), dropping())]
+    #[case::mocked(json!("native"), MessagesSettings { mock_response: Some(Map::new()), ..Default::default() })]
+    fn a_deferred_tools_setting_that_changes_nothing_lets_the_call_through(
+        call: MessagesCall,
+        #[case] setting: Value,
+        #[case] settings: MessagesSettings,
+    ) {
+        assert!(settle(under(call, deploying(setting, settings))).is_ok());
     }
 }

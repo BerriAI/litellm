@@ -855,6 +855,9 @@ impl MessagesPythonHost {
                 module_api_key: azure.as_ref().and_then(|azure| azure.api_key.clone()),
                 global_drop_params: global_drop_params(py)?,
                 base_model,
+                deferred_tools: super::model_catalog::declared_deferred_tools(argument(
+                    "model_info",
+                )?)?,
                 ..settings.settings
             },
         };
