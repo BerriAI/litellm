@@ -876,6 +876,30 @@ class _DataLakeOverRest:
         )
 
 
+class _DataLakeRefusingOneFile(_DataLakeOverRest):
+    async def put(self, url: str, headers: dict[str, str]) -> httpx.Response:
+        status: Final = 503 if _file_a_url_names(url) == "refused.json" else 201
+        return httpx.Response(status, request=httpx.Request("PUT", url))
+
+
+@pytest.mark.asyncio
+async def test_one_refused_upload_does_not_lose_the_rest_of_the_batch(mock_env_vars, monkeypatch):
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    lake: Final = _DataLakeRefusingOneFile()
+    monkeypatch.setattr(azure_storage_module, "get_async_httpx_client", lambda **_: lake)
+    logger: Final = AzureBlobStorageLogger()
+    logger.azure_auth_token = "mock-azure-ad-token"
+    logger.token_expiry = datetime.now() + timedelta(hours=1)
+    for payload_id in ("first", "refused", "third", "fourth"):
+        await logger.async_log_success_event(
+            {"standard_logging_object": StandardLoggingPayload(id=payload_id)}, None, None, None
+        )
+
+    await logger.flush_queue()
+
+    assert set(lake.files) == {"first.json", "third.json", "fourth.json"}
+
+
 class _DataLakeOverSdk:
     """The SDK surface the account key paths use: one file system that keeps what is appended"""
 
