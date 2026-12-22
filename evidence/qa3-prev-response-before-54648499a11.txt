@@ -1,0 +1,9 @@
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\"}" | jq -r .key)
+
+$ FIRST=$(curl -s localhost:$PORT/v1/responses -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -d "{\"model\": \"haiku\", \"input\": \"Remember the code word teal-kite. Reply with one short sentence.\", \"no-log\": true}" | jq -r .id); echo "$FIRST" | cut -c1-24
+resp_cOLcljYGaxQsHJiupfc
+
+$ curl -s -w "\nHTTP %{http_code}\n" localhost:$PORT/v1/responses -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -d "{\"model\": \"haiku\", \"input\": \"What was the code word?\", \"previous_response_id\": \"$FIRST\", \"no-log\": true}" | sed -E "s/resp_[A-Za-z0-9_-]+/resp_<id>/g"
+{"error":{"message":"litellm.BadRequestError: Previous response with id 'resp_<id>' not found. LiteLLM rebuilds this model's conversation from the LiteLLM proxy's spend logs, so the id must be a response this proxy served and already logged, with a database, `disable_spend_logs` left off, and `store_prompts_in_spend_logs: true` in general_settings and not turned off in the key's or team's metadata.","type":"invalid_request_error","param":"previous_response_id","code":"400","provider_specific_fields":{"code":"previous_response_not_found"}}}
+HTTP 400
+
