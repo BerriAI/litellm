@@ -144139,6 +144139,20 @@
         "supports_reasoning": true,
         "supports_vision": false
     },
+    "lebrel/z-ai/glm-5.4": {
+        "cache_read_input_token_cost": 2.34e-07,
+        "input_cost_per_token": 1.26e-06,
+        "litellm_provider": "lebrel",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 3.96e-06,
+        "source": "https://lebrel.ai/pricing",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_vision": true
+    },
     "lebrel/lebrel/chroma1-hd": {
         "litellm_provider": "lebrel",
         "mode": "image_generation",
