@@ -41,6 +41,7 @@ export type SkillImport = Omit<components["schemas"]["ImportSkillRequest"], "ref
   Partial<Pick<components["schemas"]["ImportSkillRequest"], "ref">> & {
     metadata?: SkillUploadMetadata | null;
   };
+export type SkillRefreshRequest = components["schemas"]["RefreshSkillRequest"];
 export type SkillMutationResponse = SkillHubSkill | components["schemas"]["SkillHubPendingSkill"];
 export type SkillSubmission = components["schemas"]["SkillHubSubmission"];
 

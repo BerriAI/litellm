@@ -95,7 +95,6 @@ fn observed_retries(host: &RecordingCall<Messages>) -> Vec<RetriedRequest> {
     "messages.1.content.0.thinking.signature.str: Input should be a valid string"
 )]
 #[case::empty_thinking("messages.1.content.0.thinking: each thinking block must contain thinking")]
-#[case::unpinned_binding_mismatch(BOUND_ELSEWHERE)]
 #[tokio::test]
 async fn a_rejected_thinking_replay_is_sent_once_more_without_thinking(
     call: MessagesCall,
@@ -209,6 +208,7 @@ async fn a_second_rejection_is_the_error_the_caller_sees(
 #[case::not_a_400(429, INVALID_SIGNATURE, json!({"type": "adaptive"}))]
 #[case::unrelated_400(400, "max_tokens: 4096 > 64000", json!({"type": "adaptive"}))]
 #[case::signature_without_thinking(400, "Invalid `signature` in `tool_use` block", json!({"type": "adaptive"}))]
+#[case::unpinned_binding_mismatch(400, BOUND_ELSEWHERE, json!({"type": "adaptive"}))]
 #[case::caller_pinned_binding(
     400,
     BOUND_ELSEWHERE,
@@ -245,6 +245,185 @@ async fn other_failures_reach_the_caller_without_a_retry(
     assert_eq!(sent.json()["thinking"], thinking);
     assert_eq!(error.upstream_response().unwrap().0, status);
     assert!(host.retried.lock().unwrap().is_empty());
+    assert!(observed_retries(&host).is_empty());
+}
+
+const MUST_START_WITH_THINKING: &str = "messages.1.content.0.type: Expected `thinking` or `redacted_thinking`, but found `tool_use`. When `thinking` is enabled, a final `assistant` message must start with a thinking block (preceeding the lastmost set of `tool_use` and `tool_result` blocks). We recommend you include thinking blocks from previous turns. To avoid this requirement, disable `thinking`.";
+
+fn weather_round(thinking: Option<Value>) -> Value {
+    let tool_use = json!({"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}});
+    json!([
+        {"role": "user", "content": "What is the weather in Paris?"},
+        {"role": "assistant", "content": thinking.into_iter().chain([tool_use]).collect::<Vec<_>>()},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C and sunny"}]}
+    ])
+}
+
+fn thinking_on(call: MessagesCall, api_base: String, messages: Value) -> MessagesCall {
+    MessagesCall {
+        api_key: Some("<API_KEY>".into()),
+        api_base: Some(api_base),
+        ..with_fields(
+            call,
+            json!({"max_tokens": 4096, "thinking": enabled(), "messages": messages}),
+        )
+    }
+}
+
+const BEDROCK_OPUS_4_1: &str =
+    "bedrock/invoke/us-east-1/us.anthropic.claude-opus-4-1-20250805-v1:0";
+
+fn on_anthropic(call: MessagesCall) -> MessagesCall {
+    call
+}
+
+fn on_bedrock_invoke(call: MessagesCall) -> MessagesCall {
+    MessagesCall {
+        api_key: None,
+        custom_llm_provider: None,
+        litellm_params: serde_json::from_value(json!({
+            "model": BEDROCK_OPUS_4_1,
+            "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+            "aws_secret_access_key": "retry-test-secret",
+        }))
+        .unwrap(),
+        ..with_model(call, BEDROCK_OPUS_4_1)
+    }
+}
+
+fn ends_on_the_tool_result(round: Value) -> Value {
+    round
+}
+
+fn prefilled(round: Value) -> Value {
+    let prefill = json!({"role": "assistant", "content": "Paris is"});
+    Value::Array([round.as_array().unwrap().as_slice(), &[prefill]].concat())
+}
+
+#[rstest]
+#[case::empty_signature(json!({"type": "thinking", "thinking": "Look up Paris.", "signature": ""}))]
+#[case::no_signature(json!({"type": "thinking", "thinking": "Look up Paris."}))]
+#[tokio::test]
+async fn a_tool_turn_left_without_thinking_by_the_unsigned_strip_is_sent_once_more_without_thinking(
+    call: MessagesCall,
+    #[case] unsigned: Value,
+    #[values(ends_on_the_tool_result, prefilled)] ending: fn(Value) -> Value,
+    #[values(on_anthropic, on_bedrock_invoke)] route: fn(MessagesCall) -> MessagesCall,
+) {
+    let upstream = upstream([rejection(400, MUST_START_WITH_THINKING), message_response()]).await;
+    let host = RecordingCall::<Messages>::new(route(thinking_on(
+        call,
+        upstream.uri(),
+        ending(weather_round(Some(unsigned))),
+    )));
+
+    execute(&host).await.expect("the retry succeeds");
+
+    let [first, second] = <[_; 2]>::try_from(received(&upstream).await).unwrap();
+    assert_eq!(first.json()["messages"], ending(weather_round(None)));
+    assert_eq!(first.json()["thinking"], enabled());
+    let mut expected = first.json();
+    expected.as_object_mut().unwrap().shift_remove("thinking");
+    assert_eq!(second.json(), expected);
+    assert_eq!(
+        observed_retries(&host),
+        vec![RetriedRequest {
+            reasons: vec![RetryReason::ThinkingSignature],
+            body: second.json(),
+            recovered_error: Some(RecoveredProviderError {
+                attempt: 1,
+                status_code: 400,
+                trigger: "thinking_strip".to_owned(),
+                error_type: Some("invalid_request_error".to_owned()),
+                error_message: MUST_START_WITH_THINKING.to_owned(),
+            }),
+        }]
+    );
+}
+
+#[rstest]
+#[case::tool_turn_that_never_had_thinking(weather_round(None), weather_round(None))]
+#[case::prefill(
+    json!([{"role": "user", "content": "What color is the sky?"}, {"role": "assistant", "content": "The color is"}]),
+    json!([{"role": "user", "content": "What color is the sky?"}, {"role": "assistant", "content": "The color is"}])
+)]
+#[case::prefill_after_an_earlier_turn_lost_unsigned_thinking(
+    json!([
+        {"role": "user", "content": "Say hi."},
+        {"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "The user wants a greeting.", "signature": ""},
+            {"type": "text", "text": "Hi!"}
+        ]},
+        {"role": "user", "content": "What color is the sky?"},
+        {"role": "assistant", "content": "The color is"}
+    ]),
+    json!([
+        {"role": "user", "content": "Say hi."},
+        {"role": "assistant", "content": [{"type": "text", "text": "Hi!"}]},
+        {"role": "user", "content": "What color is the sky?"},
+        {"role": "assistant", "content": "The color is"}
+    ])
+)]
+#[case::text_before_the_unsigned_thinking(
+    json!([
+        {"role": "user", "content": "What is the weather in Paris?"},
+        {"role": "assistant", "content": [
+            {"type": "text", "text": "Let me check."},
+            {"type": "thinking", "thinking": "Look up Paris.", "signature": ""},
+            {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}}
+        ]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C and sunny"}]}
+    ]),
+    json!([
+        {"role": "user", "content": "What is the weather in Paris?"},
+        {"role": "assistant", "content": [
+            {"type": "text", "text": "Let me check."},
+            {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}}
+        ]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C and sunny"}]}
+    ])
+)]
+#[case::unsigned_thinking_only_on_a_later_tool_step(
+    json!([
+        {"role": "user", "content": "What is the weather in Paris and Rome?"},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}}
+        ]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C and sunny"}]},
+        {"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "Now Rome.", "signature": ""},
+            {"type": "tool_use", "id": "toolu_2", "name": "get_weather", "input": {"city": "Rome"}}
+        ]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_2", "content": "22 C and clear"}]}
+    ]),
+    json!([
+        {"role": "user", "content": "What is the weather in Paris and Rome?"},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}}
+        ]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C and sunny"}]},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_2", "name": "get_weather", "input": {"city": "Rome"}}
+        ]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_2", "content": "22 C and clear"}]}
+    ])
+)]
+#[tokio::test]
+async fn a_final_turn_that_did_not_open_with_unsigned_thinking_reaches_the_caller_without_a_retry(
+    call: MessagesCall,
+    #[case] messages: Value,
+    #[case] sent_messages: Value,
+    #[values(on_anthropic, on_bedrock_invoke)] route: fn(MessagesCall) -> MessagesCall,
+) {
+    let upstream = upstream([rejection(400, MUST_START_WITH_THINKING), message_response()]).await;
+    let host = RecordingCall::<Messages>::new(route(thinking_on(call, upstream.uri(), messages)));
+
+    let error = execute(&host).await.err().expect("the call fails");
+
+    let sent = only_request(&upstream).await.json();
+    assert_eq!(sent["messages"], sent_messages);
+    assert_eq!(sent["thinking"], enabled());
+    assert_eq!(error.upstream_response().unwrap().0, 400);
     assert!(observed_retries(&host).is_empty());
 }
 
