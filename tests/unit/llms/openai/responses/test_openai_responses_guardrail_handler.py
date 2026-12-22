@@ -445,6 +445,31 @@ async def test_history_tool_call_object_answer_with_text_utf8_cannot_hold_is_wri
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("arguments", "written"),
+    [
+        ('{"note":"persimmon","note":"plain"}', '{"note": "plain"}'),
+        ('{"pay":{"to":"persimmon","to":"plain"}}', '{"pay": {"to": "plain"}}'),
+    ],
+    ids=["top-level", "nested"],
+)
+async def test_history_tool_call_object_answer_equal_to_text_with_a_repeated_key_is_written_back(
+    arguments: str, written: str
+) -> None:
+    data: Final = {
+        "model": "gpt-4o",
+        "input": [
+            {"type": "message", "role": "user", "content": "pay the invoice"},
+            {"type": "function_call", "call_id": "call_1", "name": "pay", "arguments": arguments},
+        ],
+    }
+
+    await OpenAIResponsesHandler().process_input_messages(data, ObjectArgumentsMaskingGuardrail(guardrail_name="mask"))
+
+    assert data["input"][1]["arguments"] == written
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("arguments", "nesting"),
     [({"note": "plain"}, 0), ('{"note":"plain"}', 0), ('{"note":"plain"}', 20000)],
     ids=["object-sent-back-unchanged", "text-sent-back-as-an-equal-object", "object-too-deep-to-write"],
