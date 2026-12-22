@@ -4875,6 +4875,8 @@ _OVERSIZED_TOOL_CHOICE_TYPE = "x" * 5000
         ({"type": _OVERSIZED_TOOL_CHOICE_TYPE}, "Input tag <str> found using 'type'"),
         ({"type": ["tool"]}, "Input tag <list> found using 'type'"),
         ("auto", "tool_choice: Input should be a valid dictionary"),
+        ({"type": "tool", "name": 5}, "tool_choice.tool.name: Input should be a valid string"),
+        ({"type": "tool", "name": None}, "tool_choice.tool.name: Input should be a valid string"),
     ],
 )
 def test_translate_anthropic_tool_choice_rejects_malformed_choice_with_400(tool_choice, expected_message):

@@ -31,6 +31,7 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
 from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level
 from litellm.litellm_core_utils.tool_fields import (
     ROUTES_WITHOUT_MCP_SERVERS,
+    drop_policy,
     drops_mcp_servers,
     tools_without_mcp_servers,
 )
@@ -943,8 +944,11 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             request_data["temperature"] = temperature
         if thinking:
             request_data["thinking"] = thinking
-        if tool_choice and (request_tools or not tools):
-            request_data["tool_choice"] = tool_choice
+        sent_tool_choice: Final = (
+            None if "tool_choice" in drop_policy(provider_kwargs).additional_drop_params else tool_choice
+        )
+        if sent_tool_choice and (request_tools or not tools):
+            request_data["tool_choice"] = sent_tool_choice
         if request_tools:
             request_data["tools"] = request_tools
         if top_k is not None:

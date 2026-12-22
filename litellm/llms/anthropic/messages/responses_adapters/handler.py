@@ -709,8 +709,9 @@ def _build_responses_kwargs(
         request_data["temperature"] = temperature
     if thinking:
         request_data["thinking"] = thinking
-    if tool_choice and (request_tools or not tools):
-        request_data["tool_choice"] = tool_choice
+    sent_tool_choice: Final = None if "tool_choice" in explicitly_dropped else tool_choice
+    if sent_tool_choice and (request_tools or not tools):
+        request_data["tool_choice"] = sent_tool_choice
     if request_tools:
         request_data["tools"] = (
             [dict(tool) for tool in _rewritten_blocks(request_tools, block_rewrite)] or list(request_tools)

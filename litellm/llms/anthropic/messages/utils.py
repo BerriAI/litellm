@@ -69,6 +69,8 @@ def reject_malformed_anthropic_tool_choice(tool_choice: object) -> None:
         raise _malformed_tool_choice("tool_choice.type: Field required")
     choice_type: Final = choice["type"]
     if isinstance(choice_type, str) and choice_type in _ANTHROPIC_TOOL_CHOICE_TYPES:
+        if choice_type == "tool" and not isinstance(choice.get("name", ""), str):
+            raise _malformed_tool_choice("tool_choice.tool.name: Input should be a valid string")
         return
     echoed: Final = (
         repr(choice_type)

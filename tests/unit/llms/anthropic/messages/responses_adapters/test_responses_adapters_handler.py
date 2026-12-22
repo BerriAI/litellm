@@ -1907,6 +1907,21 @@ def test_additional_drop_params_leaves_out_a_listed_speed_and_container(
     assert {"service_tier", "speed", "container", "top_k", "inference_geo"}.isdisjoint(responses_kwargs)
 
 
+@pytest.mark.parametrize("tool_choice", [{"type": "any"}, {"type": "web_search"}, {"name": "lookup"}])
+def test_additional_drop_params_leaves_out_a_listed_tool_choice(tool_choice: dict[str, object]) -> None:
+    responses_kwargs: Final = _build_responses_kwargs(
+        model="openai/gpt-5.6",
+        max_tokens=1024,
+        messages=MESSAGES,
+        tools=[LOOKUP_TOOL],
+        tool_choice=tool_choice,
+        extra_kwargs={**OPENAI_API, "additional_drop_params": ["tool_choice"]},
+    )
+
+    assert "tool_choice" not in responses_kwargs
+    assert responses_kwargs["tools"]
+
+
 WIRE_RESPONSE: Final = {
     "id": "resp_fields",
     "object": "response",
