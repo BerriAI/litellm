@@ -21934,6 +21934,13 @@ _GENERAL_SETTINGS_UI_LITELLM_FIELDS: Final[dict[str, GeneralSettingsUILiteLLMFie
             "forgiving it. Applies to key, user, team, team member, org, tag and end-user budgets."
         ),
     },
+    "strip_base64_files_from_logs": {
+        "type": "Boolean",
+        "description": (
+            "Drops file, image, audio, and video parts from the request messages that logging callbacks receive, "
+            "keeping the text parts. The request sent to the provider is unchanged."
+        ),
+    },
     "personal_key_model_access_from_teams": {
         "type": "Boolean",
         "description": (

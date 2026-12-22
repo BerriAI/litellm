@@ -203,6 +203,11 @@ from litellm.litellm_core_utils.internal_call_metadata import (
 )
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import LiteLLMResponseObjectHandler
 from litellm.litellm_core_utils.logging_utils import (
+    logged_call_details,
+    logged_call_input,
+    logged_request_body,
+    logged_request_messages,
+    logs_provider_request,
     truncate_base64_in_messages,
     truncate_base64_in_messages_async,
 )
@@ -2642,7 +2647,7 @@ class Logging(LiteLLMLoggingBaseClass):
                         ),
                         error=None,
                     )
-                    if should_redact_message_logging(self.model_call_details):
+                    if should_redact_message_logging(self.model_call_details) or not logs_provider_request():
                         if not has_attributes(_metadata, _MetadataSlot, "__setitem__"):
                             raise TypeError(f"'{type(_metadata).__name__}' object does not support item assignment")
                         _metadata["raw_request"] = REDACTED_BY_LITELLM
@@ -2705,9 +2710,9 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def _breadcrumb_details(self) -> dict[str, object]:  # mutable-ok: the breadcrumb pops message keys from it
         try:
-            return copy.deepcopy(self.model_call_details)
+            return logged_call_details(copy.deepcopy(self.model_call_details))
         except Exception:
-            return self.model_call_details
+            return logged_call_details(self.model_call_details)
 
     def _log_provider_request_sent(self, callback: object, _kwargs: object) -> None:
         try:
@@ -5681,7 +5686,7 @@ class Logging(LiteLLMLoggingBaseClass):
             if callback == "helicone" and heliconeLogger is not None:
                 print_verbose("reaches helicone for logging!")
                 model = self.model  # rebind-ok: each integration branch binds its own
-                messages = call_details_view["input"]  # rebind-ok: each integration branch binds its own
+                messages = logged_call_input(call_details)  # rebind-ok: each integration branch binds its own
                 kwargs = call_details  # rebind-ok: later callbacks see these kwargs
 
                 # this only logs streaming once, complete_streaming_response exists i.e when stream ends
@@ -6022,9 +6027,11 @@ class Logging(LiteLLMLoggingBaseClass):
                     cost_for_built_in_tools_cost_usd_dollar=0.0,
                 )
 
-        self.truncated_messages_for_logging = await truncate_base64_in_messages_async(
-            StandardLoggingPayloadSetup.append_system_prompt_messages(
-                kwargs=self.model_call_details, messages=self.model_call_details.get("messages")
+        self.truncated_messages_for_logging = logged_request_messages(
+            await truncate_base64_in_messages_async(
+                StandardLoggingPayloadSetup.append_system_prompt_messages(
+                    kwargs=self.model_call_details, messages=self.model_call_details.get("messages")
+                )
             )
         )
         provider_transcription: Final = result if isinstance(result, TranscriptionResponse) else None
@@ -6768,7 +6775,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
                 model: Final = self.model
 
-                input: Final = self._model_call_details_view["input"]
+                input: Final = logged_call_input(self.model_call_details)
 
                 _type: Final = "embed" if self.call_type == CallTypes.embedding.value else "llm"
 
@@ -10327,8 +10334,10 @@ def get_standard_logging_object_payload(
                 classifier_audit_fields(
                     MappingProxyType(
                         {
-                            "classifier_input": logging_obj.classifier_input,
-                            "originating_request_masked": proxy_server_request.get("originating_request_masked"),
+                            "classifier_input": logging_obj.classifier_input if logs_provider_request() else None,
+                            "originating_request_masked": logged_request_body(
+                                proxy_server_request.get("originating_request_masked")
+                            ),
                         }
                     )
                 )
@@ -10401,9 +10410,11 @@ def get_standard_logging_object_payload(
             messages=(
                 logging_obj.truncated_messages_for_logging
                 if logging_obj.truncated_messages_for_logging is not None
-                else truncate_base64_in_messages(
-                    StandardLoggingPayloadSetup.append_system_prompt_messages(
-                        kwargs=kwargs, messages=kwargs.get("messages")
+                else logged_request_messages(
+                    truncate_base64_in_messages(
+                        StandardLoggingPayloadSetup.append_system_prompt_messages(
+                            kwargs=kwargs, messages=kwargs.get("messages")
+                        )
                     )
                 )
             ),

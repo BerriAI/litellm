@@ -52,6 +52,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.dot_notation_indexing import get_nested_value
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
+from litellm.litellm_core_utils.logging_utils import logged_request_messages, logs_provider_request
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.secret_redaction import redact_string
 from litellm.litellm_core_utils.service_tier_utils import (
@@ -2166,7 +2167,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             return
 
         # per-message events
-        for msg in kwargs.get("messages", []):
+        for msg in logged_request_messages(kwargs.get("messages", [])):  # pyright: ignore[reportUnknownArgumentType]  # kwargs is an untyped dict
             role = msg.get("role", "user")
             attrs = {
                 "event_name": "gen_ai.content.prompt",
@@ -2925,7 +2926,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 self.set_tools_attributes(span, tools)
 
             if kwargs.get("messages") and standard_logging_payload["call_type"] not in _A2A_MESSAGE_CALL_TYPES:
-                transformed_messages = self._transform_messages_to_otel_semantic_conventions(kwargs.get("messages"))
+                transformed_messages = self._transform_messages_to_otel_semantic_conventions(
+                    logged_request_messages(kwargs.get("messages"))  # pyright: ignore[reportUnknownArgumentType]  # kwargs is an untyped dict
+                )
                 self.safe_set_attribute(
                     span=span,
                     key=SpanAttributes.GEN_AI_INPUT_MESSAGES.value,
@@ -3272,7 +3275,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             #############################################
 
             # OTEL Attributes for the RAW Request to https://docs.anthropic.com/en/api/messages
-            if complete_input_dict and isinstance(complete_input_dict, dict):
+            if complete_input_dict and isinstance(complete_input_dict, dict) and logs_provider_request():
                 for param, val in complete_input_dict.items():
                     self.safe_set_attribute(
                         span=span,

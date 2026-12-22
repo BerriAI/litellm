@@ -8740,6 +8740,137 @@ def test_successful_span_reports_provider_usage_without_failure_usage_flags(
     assert not any(ESTIMATED_INPUT_TOKENS_ATTRIBUTE in attrs for attrs in span_attributes)
 
 
+_CHART_QUESTION: Final = {"type": "text", "text": "What does this chart show?"}
+_CHART_IMAGE: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}
+_CHART_TOOL_NOTE: Final = {"type": "text", "text": "Rendered the chart."}
+_CHART_TOOL_IMAGE: Final = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}
+_MESSAGES_WITH_ATTACHMENTS: Final = [
+    {
+        "role": "user",
+        "content": [
+            _CHART_QUESTION,
+            _CHART_IMAGE,
+            {"type": "tool_result", "tool_use_id": "toolu_chart", "content": [_CHART_TOOL_NOTE, _CHART_TOOL_IMAGE]},
+        ],
+    }
+]
+_MESSAGES_WITHOUT_ATTACHMENTS: Final = [
+    {
+        "role": "user",
+        "content": [
+            _CHART_QUESTION,
+            {"type": "tool_result", "tool_use_id": "toolu_chart", "content": [_CHART_TOOL_NOTE]},
+        ],
+    }
+]
+_STRIP_SETTING_CASES: Final = pytest.mark.parametrize(
+    ("strip", "exported_messages"),
+    [(True, _MESSAGES_WITHOUT_ATTACHMENTS), (False, _MESSAGES_WITH_ATTACHMENTS)],
+    ids=["strip_on", "strip_off"],
+)
+
+
+def _semantic_log_records(config: OpenTelemetryConfig) -> tuple[ReadableLogRecord, ...]:
+    log_exporter: Final = InMemoryLogExporter()
+    logger_provider: Final = OTLoggerProvider()
+    logger_provider.add_log_record_processor(SimpleLogRecordProcessor(log_exporter))
+    otel: Final = OpenTelemetry(config=config, tracer_provider=TracerProvider(), logger_provider=logger_provider)
+    span: Final = otel.tracer.start_span("inference")
+    otel._emit_semantic_logs(
+        {"messages": _MESSAGES_WITH_ATTACHMENTS, "litellm_params": {"custom_llm_provider": "anthropic"}},
+        {"choices": []},
+        span,
+    )
+    span.end()
+    return tuple(log_exporter.get_finished_logs())
+
+
+@_STRIP_SETTING_CASES
+def test_v1_gen_ai_input_messages_drop_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip: bool, exported_messages: list[dict[str, object]]
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    otel: Final = OpenTelemetry(tracer_provider=provider)
+    with provider.get_tracer(__name__).start_as_current_span("inference") as span:
+        otel.set_attributes(
+            span,
+            {
+                "model": "claude-opus-5-5",
+                "messages": _MESSAGES_WITH_ATTACHMENTS,
+                "standard_logging_object": {"id": "chart-call", "call_type": "acompletion", "metadata": {}},
+            },
+            {"model": "claude-opus-5-5", "choices": [], "usage": {}},
+        )
+
+    (finished,) = exporter.get_finished_spans()
+    assert json.loads(finished.attributes[SpanAttributes.GEN_AI_INPUT_MESSAGES.value]) == [
+        {"role": "user", "parts": exported_messages[0]["content"]}
+    ]
+
+
+@_STRIP_SETTING_CASES
+def test_prompt_events_drop_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip: bool, exported_messages: list[dict[str, object]]
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    monkeypatch.delenv("OTEL_SEMCONV_STABILITY_OPT_IN", raising=False)
+
+    records: Final = _semantic_log_records(OpenTelemetryConfig(exporter="console", enable_events=True))
+
+    assert [
+        record.log_record.body
+        for record in records
+        if (record.log_record.attributes or {}).get("event_name") == "gen_ai.content.prompt"
+    ] == exported_messages
+
+
+@_STRIP_SETTING_CASES
+def test_semconv_inference_event_drops_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip: bool, exported_messages: list[dict[str, object]]
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+
+    (record,) = _semantic_log_records(
+        OpenTelemetryConfig(
+            exporter="console",
+            enable_events=True,
+            semconv_stability_opt_in={OTELSemconvCategory.GEN_AI_LATEST_EXPERIMENTAL},
+        )
+    )
+
+    assert json.loads(str((record.log_record.attributes or {})["gen_ai.input.messages"])) == [
+        {"role": "user", "parts": exported_messages[0]["content"]}
+    ]
+
+
+@pytest.mark.parametrize("strip", [True, False])
+def test_raw_request_span_leaves_out_the_provider_body_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip: bool
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    contents: Final = [{"role": "user", "parts": [{"inline_data": {"mime_type": "image/png", "data": "QUJD"}}]}]
+
+    with provider.get_tracer(__name__).start_as_current_span("raw_gen_ai_request") as span:
+        OpenTelemetry(tracer_provider=provider).set_raw_request_attributes(
+            span,
+            {
+                "litellm_params": {"custom_llm_provider": "gemini"},
+                "additional_args": {"complete_input_dict": {"contents": contents}},
+                "original_response": '{"responseId": "r1"}',
+            },
+            None,
+        )
+
+    (raw,) = exporter.get_finished_spans()
+    assert set(raw.attributes or {}) == {"llm.gemini.responseId"} | (set() if strip else {"llm.gemini.contents"})
+
+
 class _ErrorLogRecorder(logging.Handler):
     def __init__(self) -> None:
         super().__init__(level=logging.ERROR)
