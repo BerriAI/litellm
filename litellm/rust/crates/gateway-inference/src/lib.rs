@@ -8,6 +8,7 @@ mod base_model_billing;
 mod caching;
 mod checked;
 pub mod client_headers;
+mod deployment_shaping;
 mod error;
 mod group_usage;
 mod headers;
@@ -46,6 +47,7 @@ use litellm_secrets::source::SecretSource;
 
 pub use caching::ResponseCaching;
 pub use checked::{BodyCheck, Checked};
+use deployment_shaping::DeploymentShapings;
 pub use error::{BodyError, Ended, Error};
 pub use group_usage::{GroupLimits, group_limits};
 pub use headers::ExposedHeader;
@@ -69,6 +71,7 @@ pub struct Gateway<H> {
     pricing: Arc<pricing::CostMapPricing>,
     /// What `litellm_settings` sets for a messages call to any deployment.
     messages_settings: MessagesSettings,
+    messages_shapings: DeploymentShapings,
     pub messages: MessagesRoute,
     pub ocr: OcrRoute,
     pub router: litellm_router_core::Router,
@@ -225,6 +228,7 @@ impl<H: Host> Gateway<H> {
             cache: None,
             routing: routing.into(),
             messages_settings,
+            messages_shapings: DeploymentShapings::default(),
             messages: MessagesRoute::new(provider, auth.clone(), secrets.clone())
                 .with_pricing(pricing.clone()),
             cost_map,

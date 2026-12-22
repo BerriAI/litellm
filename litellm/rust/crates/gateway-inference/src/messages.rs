@@ -187,11 +187,17 @@ impl<H: Host> RouteAttempt for MessagesAttempt<'_, H> {
     async fn run(&self, attempt: &Attempt) -> Result<Self::Output, Error> {
         let deployment = &attempt.deployment;
         let cost_map = self.gateway.cost_map();
-        let mut shaping = shaping(
+        let mut shaping = MessagesShaping::clone(&self.gateway.messages_shapings.get_or_read(
             deployment,
-            cost_map.catalog(),
-            &self.gateway.messages_settings,
-        );
+            &cost_map,
+            |deployment, cost_map| {
+                shaping(
+                    deployment,
+                    cost_map.catalog(),
+                    &self.gateway.messages_settings,
+                )
+            },
+        ));
         shaping.settings.pricing = pricing::priced_as(
             deployment,
             cost_map.catalog(),
