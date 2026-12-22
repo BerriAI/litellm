@@ -3256,16 +3256,17 @@ def test_stream_chunk_builder_counts_a_custom_named_deployments_missing_usage_wi
 
 
 @pytest.mark.parametrize(
-    ("streamed_model", "provider", "counted_as"),
+    ("streamed_model", "provider", "dispatched_model", "counted_as"),
     [
-        ("deepseek-r1", "kyma", "kyma/deepseek-r1"),
-        ("deepseek-r1", "hosted_vllm", "deepseek-r1"),
-        ("r1-alias", "kyma", "kyma/deepseek-r1"),
-        ("r1-alias", "hosted_vllm", "r1-alias"),
+        ("deepseek-r1", "kyma", "deepseek-r1", "kyma/deepseek-r1"),
+        ("deepseek-r1", "hosted_vllm", "deepseek-r1", "deepseek-r1"),
+        ("r1-alias", "kyma", "deepseek-r1", "kyma/deepseek-r1"),
+        ("r1-alias", "hosted_vllm", "deepseek-r1", "r1-alias"),
+        ("deepseek-r1-0528", "ollama", "deepseek-r1:8b", "deepseek-r1:8b"),
     ],
 )
 def test_stream_chunk_builder_counts_a_bare_deepseek_r1_with_the_tokenizer_its_provider_serves(
-    streamed_model: str, provider: str, counted_as: str
+    streamed_model: str, provider: str, dispatched_model: str, counted_as: str
 ) -> None:
     from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
@@ -3287,13 +3288,13 @@ def test_stream_chunk_builder_counts_a_bare_deepseek_r1_with_the_tokenizer_its_p
         function_id="fn",
     )
     logging_obj.model_call_details["custom_llm_provider"] = provider
-    logging_obj.model_call_details["model"] = "deepseek-r1"
+    logging_obj.model_call_details["model"] = dispatched_model
 
     built: Final = stream_chunk_builder(chunks=chunks, messages=messages, logging_obj=logging_obj)
 
     assert built is not None
     assert litellm.token_counter(model="kyma/deepseek-r1", messages=messages) != litellm.token_counter(
-        model=streamed_model, messages=messages
+        model="deepseek-r1:8b", messages=messages
     )
     assert built.usage.prompt_tokens == litellm.token_counter(model=counted_as, messages=messages)
 

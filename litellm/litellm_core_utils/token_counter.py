@@ -1742,18 +1742,19 @@ def unresolved_tokenizer_model(model: str) -> str:
 
 def usage_tokenizer_model(model: str, base_model: str | None, provider: object, dispatched_model: object = None) -> str:
     """The model to estimate missing usage with: a deployment's `base_model` when it names an OpenAI or DeepSeek
-    model, since a custom deployment name says nothing about its tokenizer, else the first of `model` and the model
-    the call was dispatched with that names a full DeepSeek model when read with its provider, since hosts report
-    the full R1 by the same bare name as its distills and a stream can carry the client's alias, else `model`."""
+    model, since a custom deployment name says nothing about its tokenizer, else the model the call was dispatched
+    with (`model` when unknown) when it names a full DeepSeek model read with its provider, since hosts report the
+    full R1 by the same bare name as its distills, else `model`, unless that is a client's alias naming DeepSeek for
+    a deployment that is not."""
     if base_model is not None and (
         is_openai_model(base_model) or litellm.utils.huggingface_tokenizer_kind(base_model) == "deepseek"
     ):
         return base_model
-    names: Final = (model, dispatched_model) if isinstance(dispatched_model, str) and dispatched_model else (model,)
-    deepseek_names: Final = (tokenizer_choice_model(_provider_qualified_model(name, provider), name) for name in names)
-    return next(
-        (name for name in deepseek_names if litellm.utils.huggingface_tokenizer_kind(name) == "deepseek"), model
-    )
+    sent_as: Final = dispatched_model if isinstance(dispatched_model, str) and dispatched_model else model
+    chosen: Final = tokenizer_choice_model(_provider_qualified_model(sent_as, provider), sent_as)
+    if litellm.utils.huggingface_tokenizer_kind(chosen) == "deepseek":
+        return chosen
+    return sent_as if litellm.utils.huggingface_tokenizer_kind(model) == "deepseek" else model
 
 
 def tokenizer_choice_model(qualified: str | None, stripped: str) -> str:

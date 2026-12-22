@@ -1657,6 +1657,9 @@ def _deepseek_token_count(text: str) -> int:
         "azure_ai/MAI-DS-R1",
         "hosted_vllm/microsoft/MAI-DS-R1",
         "hosted_vllm/microsoft/MAI-DS-R1-FP8",
+        "openrouter/tngtech/deepseek-r1t2-chimera",
+        "hosted_vllm/tngtech/DeepSeek-TNG-R1T2-Chimera",
+        "hosted_vllm/tngtech/DeepSeek-R1T-Chimera",
     ],
 )
 def test_token_counter_counts_deepseek_v3_v4_and_r1_with_the_packaged_deepseek_tokenizer(model: str):
