@@ -1,6 +1,7 @@
 import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -9,6 +10,16 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from litellm.proxy._types import (
+    BudgetNewRequest,
+    LiteLLM_OrganizationMembershipTable,
+    LiteLLM_UserTable,
+    LitellmUserRoles,
+    OrganizationAddMemberResponse,
+    OrganizationMemberAddRequest,
+    ProxyException,
+    UserAPIKeyAuth,
+)
 from tests.unit.proxy.management_endpoints.jwt_key_mapping_doubles import (
     CascadingJWTMappingTable,
     JWTMappingRow,
@@ -16,7 +27,7 @@ from tests.unit.proxy.management_endpoints.jwt_key_mapping_doubles import (
 from tests.unit.proxy.rust_auth_stores import RustAuthStores, install_rust_auth_stores
 
 if TYPE_CHECKING:
-    from litellm.proxy._types import LiteLLM_VerificationToken, UserAPIKeyAuth
+    from litellm.proxy._types import LiteLLM_VerificationToken
 
 
 @pytest.fixture
@@ -1350,17 +1361,13 @@ async def test_get_organization_daily_activity_non_admin_without_org_admin_role_
 
 @pytest.mark.asyncio
 async def test_find_member_if_email_missing_row_raises_documented_400():
-    """A user_email lookup that matches nothing returns None instead of raising, so the
-    only failure the surrounding try/except models is never entered. Without an explicit
-    None guard the next line dereferences None and /organization/member_add answers with
-    an AttributeError-driven 500 rather than the documented 400.
-    """
+    """A user_email lookup that matches nothing answers with the documented 400."""
     from litellm.proxy.management_endpoints.organization_endpoints import (
         find_member_if_email,
     )
 
     prisma_client = AsyncMock()
-    prisma_client.db.litellm_usertable.find_unique = AsyncMock(return_value=None)
+    prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=[])
 
     with pytest.raises(HTTPException) as exc_info:
         await find_member_if_email("missing@example.com", prisma_client)
@@ -1888,13 +1895,13 @@ class _UserRows:
         self.rows: dict[str, dict[str, object]] = {str(row["user_id"]): dict(row) for row in rows}
 
     async def find_many(self, where: Mapping[str, Mapping[str, Sequence[str]]]) -> list[_Row]:
+        if "user_email" in where:
+            return [_Row(**row) for row in self.rows.values() if row["user_email"] == where["user_email"]]
         return [_Row(**row) for user_id, row in self.rows.items() if user_id in where["user_id"]["in"]]
 
     async def find_unique(self, where: Mapping[str, str]) -> _Row | None:
-        if "user_id" in where:
-            row: Final = self.rows.get(where["user_id"])
-            return _Row(**row) if row is not None else None
-        return next((_Row(**row) for row in self.rows.values() if row["user_email"] == where["user_email"]), None)
+        row: Final = self.rows.get(where["user_id"])
+        return _Row(**row) if row is not None else None
 
     async def update(self, where: Mapping[str, str], data: Mapping[str, Mapping[str, Sequence[str]]]) -> _Row:
         self.rows[where["user_id"]]["teams"] = list(data["teams"]["set"])
@@ -2380,6 +2387,8 @@ async def test_organization_member_delete_of_a_non_member_returns_the_same_resul
     assert removed is None
     assert prisma.writer_db.litellm_organizationmembership.rows == set()
     assert prisma.writer_db.litellm_usertable.rows["global-admin"]["user_role"] == "proxy_admin"
+
+
 async def test_new_organization_writes_tool_permissions_as_one_json_string() -> None:
     """mcp_tool_permissions is keyed by server ids, which aren't GraphQL names, so it goes in as JSON text."""
     from litellm.proxy._types import LiteLLM_ObjectPermissionBase, NewOrganizationRequest
@@ -2399,3 +2408,127 @@ async def test_new_organization_writes_tool_permissions_as_one_json_string() -> 
     written: Final = prisma_client.db.litellm_objectpermissiontable.create.await_args.kwargs["data"]
     assert isinstance(written["mcp_tool_permissions"], str)
     assert json.loads(written["mcp_tool_permissions"]) == {server_id: ["search"]}
+
+
+class _OrgMemberTables:
+    """Serves the tables behind the organization member endpoints from rows held in memory.
+
+    Email is not a unique column, so a find_unique by email is refused the way Prisma refuses it."""
+
+    def __init__(self, users: tuple[LiteLLM_UserTable, ...]) -> None:
+        self.users = users
+        self.budgets: tuple[tuple[str | None, float | None], ...] = ()
+        self.db = SimpleNamespace(
+            litellm_organizationtable=SimpleNamespace(find_unique=self._organization),
+            litellm_usertable=SimpleNamespace(find_unique=self._user_by_id, find_many=self._users_by_email),
+            litellm_organizationmembership=SimpleNamespace(create=self._create_membership),
+        )
+
+    async def _organization(self, where: dict[str, str]) -> SimpleNamespace:
+        return SimpleNamespace(**where)
+
+    async def _user_by_id(self, where: dict[str, str]) -> LiteLLM_UserTable | None:
+        user_id: Final = where["user_id"]
+        return next((user for user in self.users if user.user_id == user_id), None)
+
+    async def _users_by_email(self, where: dict[str, str]) -> list[LiteLLM_UserTable]:
+        return [user for user in self.users if user.user_email == where["user_email"]]
+
+    async def _create_membership(self, data: dict[str, str]) -> LiteLLM_OrganizationMembershipTable:
+        now: Final = datetime(2024, 1, 1, tzinfo=timezone.utc)
+        return LiteLLM_OrganizationMembershipTable(**data, created_at=now, updated_at=now)
+
+    async def insert_data(self, data: dict[str, object], table_name: str) -> LiteLLM_UserTable:
+        user: Final = LiteLLM_UserTable.model_validate(data)
+        self.users = (*self.users, user)
+        return user
+
+    async def new_budget(self, *, budget_obj: BudgetNewRequest, user_api_key_dict: UserAPIKeyAuth) -> None:
+        self.budgets = (*self.budgets, (budget_obj.budget_id, budget_obj.max_budget))
+
+
+async def _add_org_members(
+    monkeypatch: pytest.MonkeyPatch, tables: _OrgMemberTables, **request: object
+) -> OrganizationAddMemberResponse:
+    from litellm.proxy.management_endpoints import organization_endpoints
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", tables)
+    monkeypatch.setattr(organization_endpoints, "new_budget", tables.new_budget)
+    return await organization_endpoints.organization_member_add(
+        data=OrganizationMemberAddRequest(organization_id="org-1", **request),
+        http_request=MagicMock(),
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+
+
+@pytest.mark.asyncio
+async def test_organization_member_add_gives_each_member_their_own_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    tables: Final = _OrgMemberTables(users=(LiteLLM_UserTable(user_id="u1"), LiteLLM_UserTable(user_id="u2")))
+
+    response: Final = await _add_org_members(
+        monkeypatch,
+        tables,
+        member=[{"role": "internal_user", "user_id": "u1"}, {"role": "internal_user", "user_id": "u2"}],
+        max_budget_in_organization=100.0,
+    )
+
+    linked: Final = [membership.budget_id for membership in response.updated_organization_memberships]
+    assert None not in linked
+    assert len(set(linked)) == 2
+    assert tables.budgets == tuple((budget_id, 100.0) for budget_id in linked)
+
+
+@pytest.mark.asyncio
+async def test_organization_member_add_by_email_uses_the_existing_user(monkeypatch: pytest.MonkeyPatch) -> None:
+    tables: Final = _OrgMemberTables(users=(LiteLLM_UserTable(user_id="u1", user_email="known@example.com"),))
+
+    response: Final = await _add_org_members(
+        monkeypatch, tables, member={"role": "internal_user", "user_email": "known@example.com"}
+    )
+
+    assert [membership.user_id for membership in response.updated_organization_memberships] == ["u1"]
+    assert len(tables.users) == 1
+
+
+@pytest.mark.asyncio
+async def test_organization_member_add_by_unknown_email_creates_the_user(monkeypatch: pytest.MonkeyPatch) -> None:
+    tables: Final = _OrgMemberTables(users=())
+
+    response: Final = await _add_org_members(
+        monkeypatch, tables, member={"role": "internal_user", "user_email": "new@example.com"}
+    )
+
+    assert [user.user_email for user in tables.users] == ["new@example.com"]
+    assert [m.user_id for m in response.updated_organization_memberships] == [tables.users[0].user_id]
+
+
+_TWO_USERS_ONE_EMAIL: Final = (
+    LiteLLM_UserTable(user_id="u1", user_email="shared@example.com"),
+    LiteLLM_UserTable(user_id="u2", user_email="shared@example.com"),
+)
+
+
+@pytest.mark.asyncio
+async def test_organization_member_add_by_an_email_two_users_share_is_a_400(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(ProxyException) as exc_info:
+        await _add_org_members(
+            monkeypatch,
+            _OrgMemberTables(users=_TWO_USERS_ONE_EMAIL),
+            member={"role": "internal_user", "user_email": "shared@example.com"},
+        )
+
+    assert str(exc_info.value.code) == "400"
+    assert "Multiple users with this email" in exc_info.value.message
+
+
+@pytest.mark.asyncio
+async def test_find_member_if_email_returns_the_only_match_and_refuses_a_shared_email() -> None:
+    from litellm.proxy.management_endpoints.organization_endpoints import find_member_if_email
+
+    only: Final = LiteLLM_UserTable(user_id="u3", user_email="only@example.com")
+    tables: Final = _OrgMemberTables(users=(*_TWO_USERS_ONE_EMAIL, only))
+
+    assert (await find_member_if_email("only@example.com", tables)).user_id == "u3"
+    with pytest.raises(HTTPException) as exc_info:
+        await find_member_if_email("shared@example.com", tables)
+    assert exc_info.value.status_code == 400
