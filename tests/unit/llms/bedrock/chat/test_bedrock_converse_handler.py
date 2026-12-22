@@ -1126,3 +1126,185 @@ def test_converse_fallback_on_a_full_route_url_api_base_calls_converse_on_that_h
     assert [call.request.url for call in gateway.calls] == [
         httpx.URL("https://gateway.example.com/model/us.openai.gpt-6.1-sol/converse")
     ]
+
+
+_THINKING_SIGNATURE_REJECTION: Final = {"message": "messages.1.content.0: Invalid `signature` in `thinking` block"}
+_VALIDATION_REJECTION: Final = {"message": "messages.0.content.0: Input should be a valid string"}
+_REPLAYED_THINKING: Final = [{"type": "thinking", "thinking": "plan", "signature": "foreign-signature"}]
+_SIGNED_THINKING_MODEL: Final = "bedrock/converse/anthropic.claude-sonnet-4-5-20250929-v1:0"
+
+
+def _thinking_history() -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello", "thinking_blocks": [dict(block) for block in _REPLAYED_THINKING]},
+        {"role": "user", "content": "and now?"},
+    ]
+
+
+def _replay_kwargs(messages: list[dict[str, object]], *, with_thinking: bool = True) -> dict[str, object]:
+    return {
+        "model": _SIGNED_THINKING_MODEL,
+        "messages": messages,
+        "max_tokens": 2048,
+        "num_retries": 0,
+        "aws_access_key_id": "test-key-id",
+        "aws_secret_access_key": "test-secret",
+        "aws_region_name": "us-east-1",
+        **({"thinking": {"type": "enabled", "budget_tokens": 1024}} if with_thinking else {}),
+    }
+
+
+def _recorded_bodies(route: respx.Route) -> list[dict[str, object]]:
+    return [json.loads(call.request.content) for call in route.calls]
+
+
+def _carries_thinking(body: dict[str, object]) -> bool:
+    replayed: Final = any("reasoningContent" in block for message in body["messages"] for block in message["content"])
+    return replayed or "thinking" in body.get("additionalModelRequestFields", {})
+
+
+@pytest.fixture
+def python_converse_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_RUST", "0")
+    configuration.rust(False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+
+def _complete(kwargs: dict[str, object], *, is_async: bool) -> ModelResponse:
+    return asyncio.run(litellm.acompletion(**kwargs)) if is_async else litellm.completion(**kwargs)
+
+
+def _rejecting_then(second: httpx.Response, first_body: dict[str, object] = _THINKING_SIGNATURE_REJECTION):
+    return [httpx.Response(400, json=first_body), second]
+
+
+@pytest.mark.usefixtures("python_converse_path")
+@pytest.mark.parametrize("is_async", (False, True), ids=("sync", "async"))
+def test_converse_replayed_thinking_rejected_by_bedrock_is_sent_again_without_thinking(
+    respx_mock: respx.MockRouter, is_async: bool
+) -> None:
+    route: Final = respx_mock.post(url__regex=_BEDROCK_RUNTIME_URL).mock(
+        side_effect=_rejecting_then(httpx.Response(200, json=CONVERSE_RESPONSE))
+    )
+    kwargs: Final = _replay_kwargs(_thinking_history())
+
+    response: Final = _complete(kwargs, is_async=is_async)
+
+    first, second = _recorded_bodies(route)
+    assert [_carries_thinking(first), _carries_thinking(second)] == [True, False]
+    assert second["messages"] == [
+        {"role": "user", "content": [{"text": "hi"}]},
+        {"role": "assistant", "content": [{"text": "hello"}]},
+        {"role": "user", "content": [{"text": "and now?"}]},
+    ]
+    assert {key: value for key, value in first.items() if key not in ("messages", "additionalModelRequestFields")} == {
+        key: value for key, value in second.items() if key != "messages"
+    }
+    assert response.choices[0].message.content == "hi"
+
+
+@pytest.mark.usefixtures("python_converse_path")
+@pytest.mark.parametrize("is_async", (False, True), ids=("sync", "async"))
+def test_converse_stream_rejected_for_replayed_thinking_is_sent_again_once_without_thinking(
+    respx_mock: respx.MockRouter, is_async: bool
+) -> None:
+    route: Final = respx_mock.post(url__regex=_BEDROCK_RUNTIME_URL).mock(
+        side_effect=[httpx.Response(400, json=_THINKING_SIGNATURE_REJECTION)] * 2
+    )
+    kwargs: Final = _replay_kwargs(_thinking_history()) | {"stream": True}
+
+    with pytest.raises(litellm.BadRequestError):
+        _complete(kwargs, is_async=is_async)
+
+    first, second = _recorded_bodies(route)
+    assert [call.request.url.path.rsplit("/", 1)[-1] for call in route.calls] == ["converse-stream"] * 2
+    assert [_carries_thinking(first), _carries_thinking(second)] == [True, False]
+
+
+@pytest.mark.usefixtures("python_converse_path")
+@pytest.mark.parametrize("is_async", (False, True), ids=("sync", "async"))
+def test_converse_rejection_unrelated_to_thinking_is_not_sent_again(
+    respx_mock: respx.MockRouter, is_async: bool
+) -> None:
+    route: Final = respx_mock.post(url__regex=_BEDROCK_RUNTIME_URL).mock(
+        side_effect=[httpx.Response(400, json=_VALIDATION_REJECTION)] * 2
+    )
+    kwargs: Final = _replay_kwargs(_thinking_history())
+
+    with pytest.raises(litellm.BadRequestError):
+        _complete(kwargs, is_async=is_async)
+
+    assert route.call_count == 1
+
+
+@pytest.mark.usefixtures("python_converse_path")
+@pytest.mark.parametrize("is_async", (False, True), ids=("sync", "async"))
+def test_converse_thinking_rejection_without_thinking_in_the_request_is_not_sent_again(
+    respx_mock: respx.MockRouter, is_async: bool
+) -> None:
+    route: Final = respx_mock.post(url__regex=_BEDROCK_RUNTIME_URL).mock(
+        side_effect=[httpx.Response(400, json=_THINKING_SIGNATURE_REJECTION)] * 2
+    )
+    kwargs: Final = _replay_kwargs([{"role": "user", "content": "hi"}], with_thinking=False)
+
+    with pytest.raises(litellm.BadRequestError):
+        _complete(kwargs, is_async=is_async)
+
+    assert route.call_count == 1
+
+
+@pytest.mark.usefixtures("python_converse_path")
+@pytest.mark.parametrize("is_async", (False, True), ids=("sync", "async"))
+def test_converse_rejection_that_repeats_after_the_retry_is_sent_only_twice(
+    respx_mock: respx.MockRouter, is_async: bool
+) -> None:
+    route: Final = respx_mock.post(url__regex=_BEDROCK_RUNTIME_URL).mock(
+        side_effect=[httpx.Response(400, json=_THINKING_SIGNATURE_REJECTION)] * 3
+    )
+    kwargs: Final = _replay_kwargs(_thinking_history())
+
+    with pytest.raises(litellm.BadRequestError):
+        _complete(kwargs, is_async=is_async)
+
+    assert route.call_count == 2
+
+
+@pytest.mark.usefixtures("python_converse_path")
+def test_converse_retry_without_thinking_leaves_the_callers_messages_unchanged(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post(url__regex=_BEDROCK_RUNTIME_URL).mock(
+        side_effect=_rejecting_then(httpx.Response(200, json=CONVERSE_RESPONSE))
+    )
+    messages: Final = _thinking_history()
+
+    litellm.completion(**_replay_kwargs(messages))
+
+    assert messages == _thinking_history()
+
+
+@pytest.mark.usefixtures("python_converse_path")
+def test_converse_binding_mismatch_the_caller_asked_to_surface_is_not_sent_again(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(url__regex=_BEDROCK_RUNTIME_URL).mock(
+        side_effect=[
+            httpx.Response(
+                400,
+                json={
+                    "message": "messages.1.content.0: Invalid `signature` in `thinking` block. "
+                    "The block is bound to a different conversation."
+                },
+            )
+        ]
+        * 2
+    )
+    kwargs: Final = _replay_kwargs(_thinking_history()) | {
+        "thinking": {
+            "type": "enabled",
+            "budget_tokens": 1024,
+            "block_binding": {"prefix_mismatch_behavior": "error"},
+        }
+    }
+
+    with pytest.raises(litellm.BadRequestError):
+        litellm.completion(**kwargs)
+
+    assert route.call_count == 1
