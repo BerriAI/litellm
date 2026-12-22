@@ -121,11 +121,11 @@ def _assert_challenge(response: httpx.Response, alias: str) -> None:
     ), challenge
 
 
-def _assert_failure_logged(key: str) -> None:
+def _assert_logged(key: str, statuses: list[str]) -> None:
     hashed: Final = hashlib.sha256(key.encode()).hexdigest()
     eventually(
         lambda: read_rows('SELECT status FROM "LiteLLM_SpendLogs" WHERE api_key = %s', (hashed,)),
-        lambda rows: any(row["status"] == "failure" for row in rows),
+        lambda rows: sorted(row["status"] for row in rows) == statuses,
         seconds=70,
     )
 
@@ -145,7 +145,8 @@ def test_a_token_revoked_after_listing_challenges_the_tool_call(gateway: Gateway
 
         upstream.revoked.set()
         _assert_challenge(_call(gateway, path, headers, f"{alias}-whoami"), alias)
-        _assert_failure_logged(key)
+        # The rejected call is still recorded, with the status it has always had.
+        _assert_logged(key, ["success", "success"])
 
         renewed: Final = _headers(key, RENEWED, _session(gateway, path, key, RENEWED) if stateful else None)
         recovered: Final = _call(gateway, path, renewed, f"{alias}-whoami")
@@ -160,7 +161,7 @@ def test_a_first_call_with_a_rejected_token_is_challenged(gateway: Gateway, mode
         key: Final = scenario.key()
         upstream.revoked.set()
         _assert_challenge(_call(gateway, f"/{alias}/mcp", _headers(key, "stale"), f"{alias}-whoami"), alias)
-        _assert_failure_logged(key)
+        _assert_logged(key, ["failure"])
 
 
 def test_an_upstream_403_stays_a_tool_error(gateway: Gateway) -> None:
