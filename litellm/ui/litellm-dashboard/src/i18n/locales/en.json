@@ -591,6 +591,21 @@
     "numericDateTime": "{{val, numericdatetime}}"
   },
   "agents": {
+    "changes": {
+      "differences": "What would change",
+      "previous": "Before",
+      "notSet": "Not set",
+      "proposedValue": "Proposed",
+      "destination": "Destination",
+      "headers": "Header names",
+      "protected": "Protected values",
+      "unchanged": "No protected values changed.",
+      "protection": {
+        "added": "Added",
+        "removed": "Removed",
+        "modified": "Changed"
+      }
+    },
     "killSwitchConfig": {
       "authTypes": {
         "none": "None",
@@ -5146,7 +5161,7 @@
         "unattributed": "Per-router records differ from recorded savings by {{amount}}, for example history from before per-router tracking, so the baseline comparison is unavailable",
         "actualSpend": {
           "label": "Actual auto-router spend",
-          "tooltip": "Auto-routed spend in the range, including classification costs, for complexity routers. Adaptive and quality routers are excluded. Baseline is this spend plus recorded savings."
+          "tooltip": "Auto-routed spend in the range, including classification costs, for complexity and Switchyard routers. Adaptive and quality routers are excluded. Baseline is this spend plus recorded savings."
         },
         "llmSpend": "LLM spend",
         "classificationCost": "Classification cost",
@@ -5176,7 +5191,7 @@
         "loading": "Loading auto-router usage...",
         "forbidden": "Auto-router usage is visible to proxy admin roles only",
         "unavailable": "Auto-router usage is unavailable right now",
-        "savingsNote": "Savings and spend count requests on the selected UTC days. Actual spend covers every request on complexity routers, including LLM classification cost. Baseline is actual spend plus recorded savings, so savings can be zero or negative.",
+        "savingsNote": "Savings and spend count requests on the selected UTC days. Actual spend covers every request on complexity and Switchyard routers, including LLM classification cost. Baseline is actual spend plus recorded savings, so savings can be zero or negative.",
         "sessionNote": "Session metrics cover every session that overlaps the range, including its turns outside the range."
       },
       "metrics": {
@@ -7825,6 +7840,8 @@
       },
       "labels": {
         "llmExceptions": "LLM Exceptions",
+        "agentChangeProposed": "Agent change proposed",
+        "agentChangeDecided": "Agent change decided",
         "llmTooSlow": "LLM Responses Too Slow",
         "llmRequestsHanging": "LLM Requests Hanging",
         "budgetAlerts": "Budget Alerts (API Keys, Users)",
@@ -11941,6 +11958,7 @@
         "percentYes": "{{percentage}}% yes",
         "yes": "Yes",
         "selectedChoice": "Selected choice",
+        "selectedChoices": "Selected choices",
         "confidence": "{{percentage}}% confidence",
         "score": "Score",
         "refused": "Model refused to answer",
@@ -13741,7 +13759,7 @@
         "blockedCount": "{{value}} blocked",
         "avgLatency": "Avg. latency added",
         "latencyValue": "{{value}}ms",
-        "perRequest": "Per request (avg)",
+        "perRequest": "Per run (avg)",
         "noData": "No data"
       }
     },
@@ -22140,6 +22158,8 @@
         "maxBudgetDescription": "Default maximum budget for new users",
         "resetBudget": "Reset Budget",
         "resetBudgetDescription": "How often the default budget resets",
+        "tpmLimitDescription": "Default tokens per minute limit for new users",
+        "rpmLimitDescription": "Default requests per minute limit for new users",
         "maxParallelRequestsDescription": "Default maximum parallel requests for new users",
         "models": "Default Models",
         "modelsDescription": "Models new users can access",

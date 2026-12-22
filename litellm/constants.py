@@ -2260,6 +2260,7 @@ LITELLM_SETTINGS_SAFE_DB_OVERRIDES: Final = [
     "max_ui_session_budget",
     "budget_rollover",
     "personal_key_model_access_from_teams",
+    "strip_base64_files_from_logs",
     "mcp_tool_search",
     "turn_off_message_logging",
     "datadog_params",
@@ -2616,12 +2617,6 @@ SPEND_CAPTURE_RATE_MAX_RANGE_DAYS: Final[int] = 180
 SPEND_CAPTURE_RATE_MAX_SETTLE_DAYS: Final[int] = 30
 SPEND_CAPTURE_RATE_DOCS_URL: Final[str] = "https://docs.litellm.ai/docs/proxy/spend_capture_rate"
 OPENAI_ADMIN_API_DEFAULT_BASE: Final[str] = "https://api.openai.com/v1"
-AZURE_COST_MANAGEMENT_DEFAULT_ENDPOINT: Final[str] = "https://management.azure.com"
-AZURE_COST_MANAGEMENT_API_VERSION: Final[str] = "2025-03-01"
-AZURE_COST_MANAGEMENT_MAX_DAILY_QUERY_DAYS: Final[int] = 31
-GCP_BILLING_BIGQUERY_DEFAULT_ENDPOINT: Final[str] = "https://bigquery.googleapis.com"
-GCP_BILLING_DEFAULT_SERVICES: Final[tuple[str, ...]] = ("Vertex AI",)
-GCP_BILLING_QUERY_TIMEOUT_MS: Final[int] = 25_000
 AWS_COST_EXPLORER_DEFAULT_ENDPOINT: Final[str] = "https://ce.us-east-1.amazonaws.com"
 AWS_COST_EXPLORER_SIGNING_REGION: Final[str] = "us-east-1"
 BEDROCK_COST_EXPLORER_SERVICE_NAMES: Final[frozenset[str]] = frozenset({"Amazon Bedrock", "Amazon Bedrock Service"})

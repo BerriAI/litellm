@@ -51,6 +51,7 @@ from litellm.proxy.agent_endpoints.agent_search import (
     global_agent_search_index,
     search_agents,
 )
+from litellm.proxy.agent_endpoints.agent_versions import save_version
 from litellm.proxy.agent_endpoints.auth.agent_permission_handler import (
     AgentRequestHandler,
     UnrestrictedAgentAccess,
@@ -737,11 +738,13 @@ async def create_agent(
             )
             agent_to_create = {**request, "agent_card_params": merged_card}
 
-        result: Final = await AGENT_REGISTRY.add_agent_to_db(
-            agent=agent_to_create,
-            prisma_client=prisma_client,
-            created_by=created_by,
-            agent_id=new_agent_id,
+        result: Final = await save_version(
+            prisma_client,
+            new_agent_id,
+            created_by,
+            lambda client: AGENT_REGISTRY.add_agent_to_db(
+                agent=agent_to_create, prisma_client=client, created_by=created_by, agent_id=new_agent_id
+            ),
         )
 
         agent_name: Final = result.agent_name
@@ -961,11 +964,13 @@ async def update_agent(
             )
             agent_to_update = {**request, "agent_card_params": merged_card}
 
-        result: Final = await AGENT_REGISTRY.update_agent_in_db(
-            agent_id=agent_id,
-            agent=agent_to_update,
-            prisma_client=prisma_client,
-            updated_by=updated_by,
+        result: Final = await save_version(
+            prisma_client,
+            agent_id,
+            updated_by,
+            lambda client: AGENT_REGISTRY.update_agent_in_db(
+                agent_id=agent_id, agent=agent_to_update, prisma_client=client, updated_by=updated_by
+            ),
         )
 
         # deregister in memory
@@ -1073,11 +1078,13 @@ async def patch_agent(
             )
             patch_payload = {**request, "agent_card_params": merged_card}
 
-        result: Final = await AGENT_REGISTRY.patch_agent_in_db(
-            agent_id=agent_id,
-            agent=patch_payload,
-            prisma_client=prisma_client,
-            updated_by=updated_by,
+        result: Final = await save_version(
+            prisma_client,
+            agent_id,
+            updated_by,
+            lambda client: AGENT_REGISTRY.patch_agent_in_db(
+                agent_id=agent_id, agent=patch_payload, prisma_client=client, updated_by=updated_by
+            ),
         )
 
         # deregister in memory
@@ -1146,7 +1153,12 @@ async def delete_agent(
         if existing_agent is None:
             raise HTTPException(status_code=404, detail=f"Agent with ID {agent_id} not found in DB.")
 
-        await AGENT_REGISTRY.delete_agent_from_db(agent_id=agent_id, prisma_client=prisma_client)
+        await save_version(
+            prisma_client,
+            agent_id,
+            user_api_key_dict.user_id or "unknown",
+            lambda client: AGENT_REGISTRY.delete_agent_from_db(agent_id=agent_id, prisma_client=client),
+        )
 
         AGENT_REGISTRY.deregister_agent(agent_name=existing_agent.get("agent_name"))
 

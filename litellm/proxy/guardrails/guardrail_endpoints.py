@@ -63,6 +63,8 @@ from litellm.proxy.guardrails.response_handlers import (
     StandardGuardrailResponseHandler,
 )
 from litellm.proxy.guardrails.usage_endpoints import router as guardrails_usage_router
+from litellm.proxy.management.roles.authorize import may, role_route
+from litellm.proxy.management.roles.permissions import Permission
 from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # legacy module exports
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     user_api_key_has_admin_view,
@@ -2369,6 +2371,7 @@ class TestCustomCodeGuardrailResponse(LiteLLMBaseModel):
     tags=["Guardrails"],
     response_model=TestCustomCodeGuardrailResponse,
 )
+@role_route(Permission.GUARDRAIL_TEST)
 async def test_custom_code_guardrail(
     request: TestCustomCodeGuardrailRequest,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
@@ -2446,7 +2449,7 @@ async def test_custom_code_guardrail(
     ```
     """
 
-    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+    if not may(user_api_key_dict, Permission.GUARDRAIL_TEST):
         raise HTTPException(
             status_code=403,
             detail="Admin access required to test custom code guardrails",
@@ -2720,6 +2723,7 @@ async def _emit_guardrail_success_logs(
     openapi_extra=route_category(RouteCategory.RUNS_CALLER_INPUT),
     response_model=GuardrailEndpointResponse,
 )
+@role_route(Permission.GUARDRAIL_TEST)
 async def apply_guardrail(
     fastapi_request: Request,
     request: ApplyGuardrailRequest,
@@ -2768,8 +2772,7 @@ async def apply_guardrail(
         )
         caller_team: Final = {"metadata": {"user_api_key_team_id": user_api_key_dict.team_id}}
         if active_guardrail is None or not (
-            user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
-            or active_guardrail.team_scope_allows(caller_team)
+            may(user_api_key_dict, Permission.GUARDRAIL_TEST) or active_guardrail.team_scope_allows(caller_team)
         ):
             raise HTTPException(
                 status_code=404,

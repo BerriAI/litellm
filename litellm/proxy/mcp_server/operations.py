@@ -56,6 +56,7 @@ from typing_extensions import ReadOnly, TypedDict, Unpack, assert_never
 from litellm._logging import verbose_logger
 from litellm.constants import (
     MAXIMUM_TRACEBACK_LINES_TO_LOG,
+    MCP_SPEND_LOG_MODEL_PREFIX,
     MCP_TOOL_LISTING_TIMEOUT,
 )
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
@@ -2291,6 +2292,15 @@ async def _list_tools_before_first_call(
     return listing.outcomes.get(_aggregate_server_key(server))
 
 
+def _challenge_rejected_forwarded_token(server: MCPServer | None, outcome: ServerOutcome | None) -> None:
+    """Ask the client to sign in again when the listing before its first call rejected its own token."""
+    if server is None or not server.is_client_forwarded_token:
+        return
+    response: Final = get_scope_response()
+    if response is not None and isinstance(outcome, ServerListFault) and outcome.tag == "auth_required":
+        response.deny(MCPUpstreamAuthError(401, None, server.name, client_reauth=True))
+
+
 async def execute_mcp_tool(
     name: str,
     arguments: Mapping[str, object],
@@ -2335,7 +2345,10 @@ async def execute_mcp_tool(
         request_state=request_state,
         flatten_url_elicitation=flatten_url_elicitation,
     )
-    return await GatewayOperations().execute(operation, context)
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    async with proxy_logging_obj.alert_if_hanging(f"{MCP_SPEND_LOG_MODEL_PREFIX}{name}", user_api_key_auth):
+        return await GatewayOperations().execute(operation, context)
 
 
 async def _execute_mcp_tool(
@@ -2436,6 +2449,7 @@ async def _execute_mcp_tool(
         raw_headers=raw_headers,
         client_ip=client_ip,
     )
+    _challenge_rejected_forwarded_token(first_call_target, first_call_outcome)
 
     if requested_server is not None and not name_is_prefixed:
         # REST callers may pass server_id with the upstream tool name (no
@@ -3131,7 +3145,7 @@ async def _fire_mcp_tool_call_logging(
     callbacks.
     """
     checked: Final = await _apply_mcp_result_callbacks(logging_obj, result, start_time, end_time)
-    return await _log_mcp_tool_result(logging_obj, checked, start_time, end_time, user_api_key_auth, request_data)
+    return await log_mcp_tool_result(logging_obj, checked, start_time, end_time, user_api_key_auth, request_data)
 
 
 async def _apply_mcp_result_callbacks(
@@ -3146,14 +3160,19 @@ async def _apply_mcp_result_callbacks(
     )
 
 
-async def _log_mcp_tool_result(
+async def log_mcp_tool_result(
     logging_obj: LiteLLMLoggingObj,
     result: CallToolResult,
     start_time: datetime,
     end_time: datetime,
     user_api_key_auth: UserAPIKeyAuth | None,
     request_data: Mapping[str, object] | None,
+    *,
+    error_in_place_of_result_text: str | None = None,
+    redact_result: bool = False,
 ) -> CallToolResult:
+    """``error_in_place_of_result_text``: log this as the error, and keep the result as the failed call's
+    logged response, where content and redaction settings apply to it. ``redact_result`` redacts that log."""
     from litellm.proxy.proxy_server import proxy_logging_obj
 
     logging_obj.call_type = CallTypes.call_mcp_tool.value
@@ -3164,7 +3183,12 @@ async def _log_mcp_tool_result(
 
     logging_obj.mark_logging_complete(event_type="sync_success")
     logging_obj.mark_logging_complete(event_type="async_success")
-    tool_error: Final = MCPToolResultError(error_message)
+    if error_in_place_of_result_text is not None:
+        logging_obj.failed_call_response = result  # rebind-ok: the failure handlers read it off this call's log
+    if error_in_place_of_result_text is not None and redact_result:
+        redacting: Final = {**logging_obj.standard_callback_dynamic_params, "turn_off_message_logging": True}
+        logging_obj.model_call_details["standard_callback_dynamic_params"] = redacting  # rebind-ok: this call's log
+    tool_error: Final = MCPToolResultError(error_in_place_of_result_text or error_message)
     logging_obj.failure_handler(tool_error, "", start_time, end_time, async_handler_follows=True)
     await logging_obj.async_failure_handler(tool_error, "", start_time, end_time)
 
@@ -3239,6 +3263,7 @@ async def call_gateway_native_tool(
         name=name,
         arguments=dict(logged_arguments),
         mcp_server_name=server_name,
+        mcp_server_id=rate_limit_server.server_id if rate_limit_server is not None else None,
         namespaced_tool_name=f"{server_name}/{name}",
         mcp_session_id=_mcp_session_id_from_headers(dict(raw_headers) if raw_headers is not None else None),
     )
@@ -3307,7 +3332,7 @@ async def call_gateway_native_tool(
     except Exception as error:
         await fire_mcp_tool_call_failure_logging(logging_obj, error, start_time, user_api_key_auth, request_data)
         raise
-    return await _log_mcp_tool_result(
+    return await log_mcp_tool_result(
         logging_obj, refused or checked, start_time, end_time, user_api_key_auth, request_data
     )
 
@@ -3738,6 +3763,7 @@ def _get_standard_logging_mcp_tool_call(
             name=name,
             arguments=arguments,
             mcp_server_name=mcp_info.get("server_name"),
+            mcp_server_id=mcp_server.server_id,
             mcp_server_logo_url=mcp_info.get("logo_url"),
             namespaced_tool_name=namespaced_tool_name,
             mcp_session_id=session_id,

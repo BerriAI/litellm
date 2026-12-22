@@ -266,6 +266,19 @@ def test_jwt_user_takes_its_role_and_limits_from_its_user_row(
     )
 
 
+@pytest.mark.parametrize(("is_proxy_admin", "expected"), [(False, 2), (True, None)])
+def test_jwt_user_carries_its_parallel_request_cap_unless_it_is_a_proxy_admin(
+    jwt_identity: Callable[..., RustIdentity.Jwt], is_proxy_admin: bool, expected: int | None
+) -> None:
+    user: Final = LiteLLM_UserTable(user_id="u", user_role="internal_user", max_parallel_requests=2)
+
+    token: Final = proxy_jwt.auth_from_result(
+        proxy_jwt.jwt_result(jwt_identity(user=user, is_proxy_admin=is_proxy_admin), "jwt")
+    )
+
+    assert token.user_max_parallel_requests == expected
+
+
 def test_jwt_result_carries_every_row_the_identity_names(
     jwt_identity: Callable[..., RustIdentity.Jwt],
 ) -> None:

@@ -679,6 +679,8 @@ def pricing_entry_for_cost_calc(
     region_name: str | None,
     litellm_logging_obj: LitellmLoggingObject | None,
     invoked_model_id: str | None = None,
+    api_base: str | None = None,
+    api_key: str | None = None,
 ) -> tuple[str, Mapping[str, object]] | None:
     invoked: Final = invoked_model_id or invoked_model_id_for_cost(None, litellm_logging_obj)
     deployment_entry: Final = deployment_model_info(litellm_logging_obj, custom_pricing, router_model_id)
@@ -711,9 +713,11 @@ def pricing_entry_for_cost_calc(
         selected_entry: Final[Mapping[str, object]] = bedrock_model_info
         return key, MappingProxyType({name: value for name, value in selected_entry.items() if name in declared_keys})
     candidates: Final = (selected_model, _get_response_model(completion_response), model)
-    api_base: Final = request_api_base(litellm_logging_obj, response_api_base(completion_response))
-    api_key: Final = request_api_key(litellm_logging_obj)
-    lookups: Final = (cost_map_model_info(name, custom_llm_provider, api_base, api_key) for name in candidates if name)
+    served_from: Final = request_api_base(litellm_logging_obj, response_api_base(completion_response)) or api_base
+    served_with: Final = request_api_key(litellm_logging_obj) or api_key
+    lookups: Final = (
+        cost_map_model_info(name, custom_llm_provider, served_from, served_with) for name in candidates if name
+    )
     resolved: Final = next(
         (info for info in lookups if info),
         None,

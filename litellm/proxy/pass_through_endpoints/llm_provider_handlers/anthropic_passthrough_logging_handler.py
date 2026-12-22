@@ -152,8 +152,8 @@ def _stamp_refusal_billing(
     response: ModelResponse | TextCompletionResponse, logging_obj: LiteLLMLoggingObj, url_route: str | None
 ) -> None:
     """Only Anthropic's own API is known to leave a refusal unbilled, so one from any other upstream host keeps its
-    charge."""
-    if not url_route or urlparse(url_route).hostname == ANTHROPIC_API_HOST:
+    charge. A route with no host is LiteLLM's own Messages route, which names no upstream."""
+    if not url_route or urlparse(url_route).hostname in (None, ANTHROPIC_API_HOST):
         return
     provider: Final = logging_obj.model_call_details.get("custom_llm_provider")
     if isinstance(response, ModelResponse) and provider in (None, "", litellm.LlmProviders.ANTHROPIC.value):
