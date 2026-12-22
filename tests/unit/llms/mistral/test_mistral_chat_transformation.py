@@ -344,6 +344,13 @@ class TestMistralReasoningSupport:
 
 
 @pytest.mark.parametrize(
+    ("model", "api_base"),
+    [
+        ("mistral/mistral-medium-latest", "https://api.mistral.ai/v1"),
+        ("codestral/codestral-latest", "https://codestral.mistral.ai/v1"),
+    ],
+)
+@pytest.mark.parametrize(
     ("token_params", "sent_max_tokens"),
     [
         ({"max_completion_tokens": 100}, 100),
@@ -352,17 +359,23 @@ class TestMistralReasoningSupport:
     ],
 )
 def test_token_limit_is_sent_as_max_tokens_and_max_completion_tokens_wins(
-    token_params: dict[str, int], sent_max_tokens: int
+    respx_mock: respx.MockRouter, model: str, api_base: str, token_params: dict[str, int], sent_max_tokens: int
 ) -> None:
     import litellm
 
-    optional_params: Final = litellm.get_optional_params(
-        model="mistral-medium-latest",
-        custom_llm_provider="mistral",
+    route: Final = respx_mock.post(f"{api_base}/chat/completions").mock(return_value=_chat_completion_reply())
+
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        api_key="mistral-key",
+        max_retries=0,
         **token_params,
     )
 
-    assert optional_params["max_tokens"] == sent_max_tokens
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert sent["max_tokens"] == sent_max_tokens
+    assert "max_completion_tokens" not in sent
 
 
 def test_mistral_streaming_chunk_preserves_thinking_blocks():

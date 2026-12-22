@@ -327,6 +327,32 @@ def test_mistral_chat_sends_penalties_and_n_to_every_vertex_mistral_name(
     }
 
 
+@pytest.mark.parametrize(
+    ("token_params", "sent_max_tokens"),
+    [
+        ({"max_completion_tokens": 100}, 100),
+        ({"max_tokens": 50}, 50),
+        ({"max_tokens": 50, "max_completion_tokens": 100}, 100),
+    ],
+)
+def test_mistral_chat_sends_the_token_limit_as_max_tokens_and_max_completion_tokens_wins(
+    token_params: dict[str, int], sent_max_tokens: int, local_model_cost_map, monkeypatch: pytest.MonkeyPatch
+):
+    def send(transport: httpx.MockTransport, _: pytest.MonkeyPatch) -> None:
+        litellm.completion(
+            model="vertex_ai/mistral-medium-3",
+            messages=[{"role": "user", "content": "hi"}],
+            vertex_location="us-central1",
+            client=HTTPHandler(client=httpx.Client(transport=transport)),
+            **token_params,
+        )
+
+    sent: Final = SENT_BODY.validate_json(_sent_mistral_request(send, monkeypatch).content)
+
+    assert sent.get("max_tokens") == sent_max_tokens
+    assert "max_completion_tokens" not in sent
+
+
 @pytest.mark.parametrize("model", ["vertex_ai/mistral-medium-3", "vertex_ai/mistral-ocr-2505"])
 def test_mistral_chat_sends_several_text_parts_as_separate_parts(
     model: str, local_model_cost_map, monkeypatch: pytest.MonkeyPatch
