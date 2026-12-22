@@ -40,6 +40,7 @@ from tests.unit.proxy.guardrails.guardrail_hooks._cisco_ai_defense_test_utils im
     patch,
     pytest,
 )
+import copy
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Final
 
@@ -3564,46 +3565,58 @@ class TestCiscoAIDefenseTrailingAssistantTurn:
         assert data[field] == expected
 
     @pytest.mark.parametrize(
-        "messages",
+        "body",
         [
             pytest.param(
-                [
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": f"My card is {_CARD}"},
-                            {"type": "image_url", "image_url": {"url": "https://example.com/card.png"}},
-                        ],
-                    },
-                    {"role": "assistant", "content": "Sure"},
-                ],
+                {
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": f"My card is {_CARD}"},
+                                {"type": "image_url", "image_url": {"url": "https://example.com/card.png"}},
+                            ],
+                        },
+                        {"role": "assistant", "content": "Sure"},
+                    ]
+                },
                 id="text_and_image_message",
             ),
             pytest.param(
-                [
-                    {"role": "user", "content": "Look up my card."},
-                    {
-                        "role": "assistant",
-                        "content": "Sure",
-                        "tool_calls": [
-                            {
-                                "id": "call_1",
-                                "type": "function",
-                                "function": {"name": "lookup", "arguments": f'{{"card": "{_CARD}"}}'},
-                            }
-                        ],
-                    },
-                ],
+                {
+                    "messages": [
+                        {"role": "user", "content": "Look up my card."},
+                        {
+                            "role": "assistant",
+                            "content": "Sure",
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {"name": "lookup", "arguments": f'{{"card": "{_CARD}"}}'},
+                                }
+                            ],
+                        },
+                    ]
+                },
                 id="tool_call_arguments",
+            ),
+            pytest.param(
+                {
+                    "instructions": [{"type": "input_text", "text": f"The card on file is {_CARD}."}],
+                    "input": [
+                        {"role": "user", "content": [{"type": "input_text", "text": f"My card is {_CARD}"}]},
+                        {"role": "assistant", "content": [{"type": "output_text", "text": "Sure"}]},
+                    ],
+                },
+                id="non_string_instructions",
             ),
         ],
     )
     @pytest.mark.asyncio
-    async def test_mask_on_trailing_assistant_turn_never_drops_request_content(
-        self, messages: list[dict[str, object]]
-    ) -> None:
+    async def test_mask_on_trailing_assistant_turn_never_drops_request_content(self, body: dict[str, object]) -> None:
         g = _make_guardrail()
-        data = {"messages": [dict(message) for message in messages]}
+        data = copy.deepcopy(body)
         with _patch_inspection_post(g, _fake_ai_defense(redact=True)):
             with pytest.raises(HTTPException) as exc:
                 await g.async_pre_call_hook(
@@ -3613,7 +3626,7 @@ class TestCiscoAIDefenseTrailingAssistantTurn:
                     call_type="completion",
                 )
         assert exc.value.status_code == 400
-        assert data["messages"] == messages
+        assert {field: data[field] for field in body} == body
 
     @pytest.mark.asyncio
     async def test_monitor_mode_keeps_each_check_verdict_in_request_metadata(self) -> None:
