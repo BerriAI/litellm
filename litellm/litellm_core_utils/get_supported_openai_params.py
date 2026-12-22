@@ -115,6 +115,8 @@ def get_supported_openai_params(
         return bedrock_mantle_chat_config(model).get_supported_openai_params(model=model)
     elif custom_llm_provider == "hosted_vllm":
         return litellm.HostedVLLMChatConfig().get_supported_openai_params(model=model)
+    elif custom_llm_provider == "sglang":
+        return litellm.SGLangChatConfig().get_supported_openai_params(model=model)
     elif custom_llm_provider == "vllm":
         return litellm.VLLMConfig().get_supported_openai_params(model=model)
     elif custom_llm_provider == "deepseek":

@@ -786,6 +786,11 @@ def _get_openai_compatible_provider_info(
             api_base,
             dynamic_api_key,
         ) = litellm.HostedVLLMChatConfig().get_openai_compatible_provider_info(api_base, api_key)
+    elif custom_llm_provider == "sglang":
+        sglang_api_base, sglang_api_key = litellm.SGLangChatConfig().get_openai_compatible_provider_info(
+            api_base, api_key
+        )
+        return model, custom_llm_provider, sglang_api_key, sglang_api_base
     elif custom_llm_provider == "llamafile":
         # llamafile is OpenAI compatible.
         (
