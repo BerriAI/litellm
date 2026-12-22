@@ -28,16 +28,26 @@ _LISTED_ITEMS: Final = TypeAdapter(list[dict[str, object]])
 
 @dataclass(frozen=True, slots=True)
 class HiddenPrefix:
-    """A server prefix the gateway uses and the client never sees, except on ``exempt_names``."""
+    """A server prefix the gateway uses and the client never sees, except on a taken name.
+
+    A name is taken when it is one of ``exempt_names``, behind any number of prefixes. It reads the same on both
+    sides, so a tool whose short name is taken keeps its prefix.
+    """
 
     prefix: str
     exempt_names: frozenset[str]
 
     def add_to(self, name: str) -> str:
-        return name if name in self.exempt_names else self.prefix + name
+        return name if self._is_taken(name) else self.prefix + name
 
     def strip_from(self, name: str) -> str:
-        return name if name in self.exempt_names else name.removeprefix(self.prefix)
+        return name if self._is_taken(name) else name.removeprefix(self.prefix)
+
+    def _is_taken(self, name: str) -> bool:
+        return any(
+            name == self.prefix * ((len(name) - len(exempt)) // len(self.prefix)) + exempt
+            for exempt in self.exempt_names
+        )
 
 
 def hidden_prefix(scope: Scope, method: str) -> HiddenPrefix | None:

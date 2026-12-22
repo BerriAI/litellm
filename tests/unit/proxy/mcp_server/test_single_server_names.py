@@ -279,6 +279,41 @@ async def test_single_server_endpoint_passes_display_names_and_virtual_tools_thr
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "listed",
+    [
+        pytest.param(
+            {"demo-skill_search": "skill_search", "demo-demo-skill_search": "demo-skill_search", "free": "free"},
+            id="beside-the-built-in-name",
+        ),
+        pytest.param({"demo-demo-skill_search": "demo-skill_search"}, id="prefixed-built-in-name-alone"),
+    ],
+)
+async def test_single_server_endpoint_keeps_the_prefix_on_a_tool_named_like_a_built_in(
+    listed: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    upstream: Final = _FakeUpstream({"demo": tuple(listed.values())})
+    async with _single_server_gateway(monkeypatch, upstream, [_http_server("demo")]) as client:
+        assert await client.names("/mcp/demo") == sorted(listed)
+        for name in listed:
+            await client.call("/mcp/demo", name)
+        assert upstream.ran == [("demo", tool) for tool in listed.values()]
+
+
+@pytest.mark.asyncio
+async def test_single_server_endpoint_keeps_the_prefix_on_a_tool_whose_name_another_tool_displays(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = _FakeUpstream({"demo": ("echo", "add")})
+    server: Final = _http_server("demo", tool_name_to_display_name={"echo": "add"})
+    async with _single_server_gateway(monkeypatch, upstream, [server]) as client:
+        assert await client.names("/mcp/demo") == ["add", "demo-add"]
+        for tool in ("add", "demo-add"):
+            await client.call("/mcp/demo", tool)
+        assert upstream.ran == [("demo", "echo"), ("demo", "add")]
+
+
+@pytest.mark.asyncio
 async def test_single_server_endpoint_applies_a_keys_tool_allow_list(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy._types import LiteLLM_ObjectPermissionTable
 
@@ -347,7 +382,8 @@ async def test_single_server_endpoint_pages_through_a_listing(monkeypatch: pytes
         assert "nextCursor" not in rest
 
 
-_TOOL_NAMES: Final = st.lists(st.sampled_from(["acme", "a_b", "slack", "free"]), min_size=1, max_size=3).map("-".join)
+_NAME_PARTS: Final = st.sampled_from(["acme", "a_b", "slack", "free", "skill_search"])
+_TOOL_NAMES: Final = st.lists(_NAME_PARTS, min_size=1, max_size=3).map("-".join)
 
 
 @pytest.mark.asyncio
@@ -357,24 +393,41 @@ _TOOL_NAMES: Final = st.lists(st.sampled_from(["acme", "a_b", "slack", "free"]),
     alias=st.sampled_from([None, "slack-alias"]),
     short_prefix=st.booleans(),
     tools=st.lists(_TOOL_NAMES, min_size=1, max_size=5, unique=True),
-    display_names=st.dictionaries(st.integers(0, 4), _TOOL_NAMES, max_size=2),
+    display_names=st.dictionaries(st.integers(0, 4), st.one_of(st.integers(0, 4), _TOOL_NAMES), max_size=2),
 )
 async def test_every_listed_name_runs_the_tool_it_was_listed_for(
     server_name: str,
     alias: str | None,
     short_prefix: bool,
     tools: list[str],
-    display_names: dict[int, str],
+    display_names: dict[int, int | str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from litellm.proxy.mcp_server.tool_search import VIRTUAL_TOOL_NAMES
     from litellm.proxy.mcp_server.utils import add_server_prefix_to_name, get_server_prefix
 
     monkeypatch.setenv("LITELLM_USE_SHORT_MCP_TOOL_PREFIX", str(short_prefix))
-    shown_as: Final = {tools[i]: shown for i, shown in display_names.items() if i < len(tools)}
+    # a number stands for the name of one of the tools
+    shown_as: Final = {
+        tools[i]: shown if isinstance(shown, str) else tools[shown % len(tools)]
+        for i, shown in display_names.items()
+        if i < len(tools)
+    }
     server: Final = _http_server(server_name, alias=alias, tool_name_to_display_name=shown_as)
-    prefixed: Final = {add_server_prefix_to_name(tool, get_server_prefix(server)) for tool in tools}
-    names: Final = [shown_as.get(tool, tool) for tool in tools]
-    assume(len({*names}) == len(names) and prefixed.isdisjoint(shown_as.values()))
+    prefix: Final = add_server_prefix_to_name("", get_server_prefix(server))
+    taken: Final = VIRTUAL_TOOL_NAMES.union(shown_as.values())
+    keeps_prefix: Final = {prefix * depth + name for depth in range(4) for name in taken}
+    names: Final = [shown_as.get(tool, prefix + tool if tool in keeps_prefix else tool) for tool in tools]
+    # the cases where one name means two things
+    assume(len({*shown_as.values()}) == len(shown_as) and VIRTUAL_TOOL_NAMES.isdisjoint(shown_as.values()))
+    assume(
+        all(
+            shown != prefix + other
+            for tool, shown in shown_as.items()
+            for other in tools
+            if other != tool and other not in shown_as
+        )
+    )
     upstream: Final = _FakeUpstream({server_name.replace(" ", "_"): tools, "slack": ("free",)})
     async with _single_server_gateway(monkeypatch, upstream, [server, _http_server("slack")]) as client:
         path: Final = f"/mcp/{alias or server_name}"
