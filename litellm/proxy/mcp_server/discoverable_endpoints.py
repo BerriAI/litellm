@@ -74,6 +74,7 @@ from litellm.proxy.mcp_server.bridge_token_flow import (  # noqa: F401  # legacy
     oauth_authorization_uses_gateway_credential,
     prepare_bridge_mint,
     prepare_bridge_refresh,
+    reload_active_user_by_id,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
     reload_active_user_created_at,
 )
 from litellm.proxy.mcp_server.catalog import public_catalog_operation
