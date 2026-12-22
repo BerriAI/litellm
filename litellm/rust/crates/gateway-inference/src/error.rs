@@ -5,14 +5,14 @@ use axum::{
 };
 use litellm_gateway_auth_core::AuthzDenial;
 use litellm_inference::Error as InferenceError;
-use litellm_llms::base_llm::{decisions::error::DecisionsRefusal, ocr::error::Error as OcrError};
-use litellm_llms::{Error as LlmError, ErrorDetail};
+use litellm_llms::base_llm::ocr::error::Error as OcrError;
 use litellm_llms_types::formats::messages::MessagesErrorType;
 use litellm_python_compat::{Value as PyValue, repr::repr};
 use litellm_router_core::FailureKind;
 use serde_json::{Map, Value, json};
 
 use crate::{
+    decisions_error::DecisionsFailure,
     headers::Routing,
     hooks::{HookError, Refusal},
 };
@@ -128,7 +128,9 @@ pub struct Ended {
     /// The deployment whose attempt raised `error`, which names its timeout as Python's
     /// `failure.timeout` does. It differs from `routing` when a retry that took over a failed
     /// stream raised the error, since the call keeps the routing of the stream that failed.
-    pub raised_on: Option<String>,
+    pub raised_on: Option<Box<str>>,
+    /// What the Decisions routes answer the client.
+    pub(crate) decisions: Option<Box<DecisionsFailure>>,
 }
 
 impl<E: Into<Error>> From<E> for Ended {
@@ -137,6 +139,7 @@ impl<E: Into<Error>> From<E> for Ended {
             error: Box::new(error.into()),
             routing: None,
             raised_on: None,
+            decisions: None,
         }
     }
 }
@@ -146,20 +149,19 @@ impl<E: Into<Error>> From<E> for Ended {
 pub(crate) enum ErrorFormat {
     Anthropic,
     OpenAi,
-    /// The OpenAI envelope, with a request the Decisions route refused before the send answered
-    /// as the proxy answers the litellm exception Python raises for it.
+    /// The OpenAI envelope with what [`DecisionsFailure`] reads of the error.
     Decisions,
 }
 
 impl Ended {
     pub(crate) fn response(self, format: ErrorFormat, request_id: Option<&str>) -> Response {
         match format {
-            ErrorFormat::Decisions
-                if let Some(refusal) = self.error.decisions_refusal()
-                    && self.error.status() == StatusCode::BAD_REQUEST =>
-            {
-                (StatusCode::BAD_REQUEST, Json(decisions_body(refusal))).into_response()
-            }
+            ErrorFormat::Decisions if let Some(failure) = self.decisions => (
+                failure.status,
+                AppendHeaders(self.error.retry_after()),
+                Json(failure.body()),
+            )
+                .into_response(),
             ErrorFormat::OpenAi | ErrorFormat::Decisions => (*self.error).into_response(),
             ErrorFormat::Anthropic => (
                 self.error.status(),
@@ -211,19 +213,10 @@ impl Error {
     /// the proxy's error headers. A model the caller may not reach and a body that cannot be read
     /// are refused before the handler runs.
     pub(crate) fn in_handler(&self) -> bool {
-        !matches!(
-            self,
-            Self::ModelAccess(_) | Self::InvalidBody(_) | Self::BodyTooLarge
-        )
-    }
-
-    /// The Decisions request the route refused before the send, as each such refusal is a 400.
-    fn decisions_refusal(&self) -> Option<&DecisionsRefusal> {
         match self {
-            Self::Route(InferenceError::Llm(LlmError::InvalidRequest(ErrorDetail::Decisions(
-                refusal,
-            )))) => Some(refusal),
-            _ => None,
+            Self::ModelAccess(_) | Self::InvalidBody(_) | Self::BodyTooLarge => false,
+            Self::Refused(refusal) => !refusal.at_authentication,
+            _ => true,
         }
     }
 
@@ -319,7 +312,7 @@ impl Error {
         format!("event: error\ndata: {}\n\n", self.body(None))
     }
 
-    fn message(&self) -> String {
+    pub(crate) fn message(&self) -> String {
         match self {
             Self::Refused(refusal) => refusal.message.clone(),
             Self::ModelAccess(_) | Self::BodyRejected(_) => self.to_string(),
@@ -336,22 +329,6 @@ impl Error {
             | Self::Internal => litellm_error::Report::new(self).to_string(),
         }
     }
-}
-
-/// The body the proxy answers a refused Decisions request with: the message of the litellm
-/// exception Python raises for it, `UnsupportedParamsError` for parameters the provider does not
-/// take and `BadRequestError` for any other, with the code as the proxy writes it, in text.
-fn decisions_body(refusal: &DecisionsRefusal) -> Value {
-    let exception = match refusal {
-        DecisionsRefusal::UnsupportedParams { .. } => "UnsupportedParamsError",
-        _ => "BadRequestError",
-    };
-    json!({"error": {
-        "message": format!("litellm.{exception}: {refusal}"),
-        "type": "invalid_request_error",
-        "param": null,
-        "code": "400",
-    }})
 }
 
 /// The message Python's proxy answers a pre-call check's `RateLimitError` with.
@@ -449,7 +426,7 @@ fn proxy_error_type(status: u16) -> &'static str {
 }
 
 /// `openai_error_type_for_status`.
-fn openai_error_type(status: u16) -> &'static str {
+pub(crate) fn openai_error_type(status: u16) -> &'static str {
     match status {
         401 => "authentication_error",
         403 => "permission_error",

@@ -10,13 +10,13 @@ use indexmap::IndexSet;
 use litellm_error::Source;
 use litellm_http::media::{DownloadPolicy, MediaFetcher};
 use litellm_llms::base_llm::decisions::{
-    error::DecisionsRefusal,
+    error::{DecisionsRefusal, ImageFetchFault},
     transformation::{
         image_media_type, input_images, remote_image_urls, with_images_where, with_inlined_images,
     },
 };
 use litellm_llms_types::formats::decisions::DecisionsMedia;
-use url::Url;
+use url::{Position, Url};
 
 use crate::{
     Error,
@@ -200,11 +200,17 @@ async fn budgeted_data_urls(
 async fn data_url(fetcher: &MediaFetcher, url: &str, max_bytes: u64) -> Result<String, Error> {
     let parsed = Url::parse(url).map_err(|error| {
         unfetchable(
+            ImageFetchFault::Rejected,
             url.split(['?', '#']).next().unwrap_or_default().to_owned(),
             Some(Source::new(error)),
         )
     })?;
-    let location = format!("{}{}", parsed.host_str().unwrap_or_default(), parsed.path());
+    let location = format!(
+        "{}://{}{}",
+        parsed.scheme(),
+        &parsed[Position::BeforeHost..Position::AfterPort],
+        parsed.path()
+    );
     let path = parsed.path().to_owned();
     let downloaded = fetcher
         .fetch(
@@ -216,17 +222,28 @@ async fn data_url(fetcher: &MediaFetcher, url: &str, max_bytes: u64) -> Result<S
             },
         )
         .await
-        .map_err(|error| unfetchable(location.clone(), Some(Source::new(error))))?;
+        .map_err(|error| {
+            let fault = match error.download_status() {
+                Some(status) => ImageFetchFault::Status(status),
+                None if error.is_rejected_media() => ImageFetchFault::Rejected,
+                None => ImageFetchFault::Unread,
+            };
+            unfetchable(fault, location.clone(), Some(Source::new(error)))
+        })?;
     let content_type = image_content_type(&path, &downloaded.content_type, &downloaded.bytes)
-        .ok_or_else(|| unfetchable(location, None))?;
+        .ok_or_else(|| unfetchable(ImageFetchFault::Unread, location, None))?;
     Ok(format!(
         "data:{content_type}{BASE64_MARKER}{}",
         STANDARD.encode(&downloaded.bytes)
     ))
 }
 
-fn unfetchable(location: String, cause: Option<Source>) -> Error {
-    refuse(DecisionsRefusal::ImageFetch { location, cause })
+fn unfetchable(fault: ImageFetchFault, location: String, cause: Option<Source>) -> Error {
+    refuse(DecisionsRefusal::ImageFetch {
+        fault,
+        location,
+        cause,
+    })
 }
 
 /// The server's image type, else the URL path's extension, else the bytes' signature

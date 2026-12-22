@@ -4457,6 +4457,7 @@ dependencies = [
  "litellm-llms-types",
  "litellm-model-catalog",
  "litellm-python-compat",
+ "litellm-redaction",
  "litellm-redis-client",
  "litellm-redis-store",
  "litellm-redis-testing",

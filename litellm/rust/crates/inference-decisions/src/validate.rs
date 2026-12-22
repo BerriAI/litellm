@@ -9,6 +9,8 @@ use litellm_llms_types::formats::decisions::{
     OpenAIDecisionQuestion, OpenAIDecisionRequest, SystemOneQuestion, SystemOneRequest,
 };
 
+use crate::types::DecisionsBody;
+
 const MAX_QUESTIONS: usize = 128;
 const MAX_ASSET_REFERENCE_BYTES: usize = 1024;
 const MAX_AUDIO: usize = 4;
@@ -26,6 +28,14 @@ pub(crate) fn unless_dropped<T>(
         Ok(value) => Ok(Some(value)),
         Err(_) if drop_params => Ok(None),
         Err(fault) => Err(fault),
+    }
+}
+
+/// Whether `body` keeps the rules its format sets every request, whatever the deployment takes
+pub fn keeps_its_formats_rules(body: &DecisionsBody) -> bool {
+    match body {
+        DecisionsBody::SystemOne(body) => systemone_request(body).is_ok(),
+        DecisionsBody::OpenAi(body) => openai_request(body).is_ok(),
     }
 }
 

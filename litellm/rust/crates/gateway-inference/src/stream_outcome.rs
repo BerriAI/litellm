@@ -228,11 +228,12 @@ async fn record_failure<C: RouterCache>(
 
 /// The stage that reports the outcome of a stream `deployment` serves to the router. `cost` is
 /// what the attempt settled the stream's cost as, whose meter may count the output of a stream
-/// that ended before its final usage.
+/// that ended before its final usage. `tracks_usage` is the one its attempt was served with.
 pub(crate) fn reporting_outcome<H: routing::Host>(
     gateway: &Gateway<H>,
     deployment: &Arc<Deployment>,
     cost: Option<Cost>,
+    tracks_usage: Option<bool>,
 ) -> impl Stage<litellm_host_http::Error<InferenceError>> {
     let router = gateway.router.clone();
     let routing = gateway.routing.clone();
@@ -263,7 +264,10 @@ pub(crate) fn reporting_outcome<H: routing::Host>(
                         &deployment.id,
                         total_tokens as f64,
                         0.0,
-                        SuccessReport::default(),
+                        SuccessReport {
+                            tracks_usage,
+                            ..SuccessReport::default()
+                        },
                     )
                     .await;
                 if let Err(error) = recorded {

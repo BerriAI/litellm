@@ -320,13 +320,19 @@ fn timing(entries: &CallState) -> AttemptTiming {
     }
 }
 
-/// What a served call is charged, as its `Charge` holds it. A cache hit cost nothing. `None` for
-/// a call the route left unpriced.
+/// What a served call is charged, as its `Charge` holds it. A cache hit cost nothing. A call the
+/// route left unpriced costs 0 on the Decisions routes, whose calls Python logs either way, and
+/// has no cost on the others.
 fn cost(entries: &CallState) -> Option<Cost> {
+    let logs_unpriced = matches!(
+        entries.call_type,
+        Some(CallType::Adecisions | CallType::Asystemone)
+    );
     let amount = match entries.served_call()?.charge.cost.as_ref()? {
         Settled::Reported { amount } => Scalar::Float(amount.as_f64()?),
         Settled::Priced(priced) => Scalar::Float(priced.receipt.total),
         Settled::CacheHit => Scalar::Float(0.0),
+        Settled::Deferred if logs_unpriced => Scalar::Float(0.0),
         Settled::Metered(_) | Settled::Deferred => return None,
     };
     Some(Cost {
@@ -578,6 +584,32 @@ mod tests {
                 charge: Charge {
                     usage: None,
                     cost: settled,
+                },
+                ..served(None)
+            });
+            read(entries, Field::Cost)
+        });
+        assert_eq!(
+            read.as_ref()
+                .and_then(|cost| cost["response_cost"].as_f64()),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::decisions(CallType::Adecisions, Some(0.0))]
+    #[case::systemone(CallType::Asystemone, Some(0.0))]
+    #[case::messages(CallType::AnthropicMessages, None)]
+    fn an_unpriced_decisions_call_is_logged_at_no_cost(
+        #[case] call_type: CallType,
+        #[case] expected: Option<f64>,
+    ) {
+        let read = on_a_call(|entries| {
+            entries.call_type = Some(call_type);
+            entries.serve(ServedCall {
+                charge: Charge {
+                    usage: None,
+                    cost: Some(Settled::Deferred),
                 },
                 ..served(None)
             });

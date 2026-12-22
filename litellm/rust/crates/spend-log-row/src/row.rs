@@ -619,7 +619,13 @@ pub(crate) fn build(
         "guardrail_information",
         builder.sanitize_guardrail_information(&guardrail_information, input),
     );
-    clean.set("usage_object", attribution.metadata("usage_object").clone());
+    clean.set(
+        "usage_object",
+        match payload {
+            Some(payload) => payload.metadata("usage_object").clone(),
+            None => input.snapshotless_usage_object.clone(),
+        },
+    );
     clean.set("model_map_information", model_map_information);
     clean.set(
         "cold_storage_object_key",

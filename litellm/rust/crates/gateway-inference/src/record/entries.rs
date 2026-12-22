@@ -88,6 +88,8 @@ pub struct ErrorResponse {
     /// The timeout of the provider attempt the call ended on, `None` when no provider attempt
     /// raised the error.
     pub timeout: Option<Duration>,
+    /// The model of the deployment a Decisions call ended on.
+    pub model: Option<String>,
     /// The provider's response headers on the error the call ended on.
     pub provider_headers: Vec<(String, String)>,
 }
