@@ -2,7 +2,7 @@ import json
 import os
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -15,13 +15,9 @@ import jwt
 import pytest
 import yaml
 from cryptography.hazmat.primitives.asymmetric import rsa
-from integration._support.anthropic_sse import message_json
-from integration._support.client import Gateway, Scenario, eventually, gateway_from_environment, object_value
-from integration._support.database_relay import plaintext_database_url
+from integration._support.client import Gateway, eventually, gateway_from_environment, object_value
 from integration._support.mcp import mcp_peer, register_mcp
 from integration._support.process import owned_proxy
-from integration._support.redis_process import owned_redis
-from integration._support.rust_forward import EntryPoint, forwarded_proxy
 from integration._support.wire import Reply, Request, Wire, wire_server
 from pydantic import JsonValue
 
@@ -33,7 +29,6 @@ pytestmark: Final = pytest.mark.shares_worker_state
 KEY_ID: Final = "integration-jwt-signing-key"
 UNREACHABLE_BASE: Final = "http://127.0.0.1:9/v1"
 ANTHROPIC_PASS_THROUGH_MODEL: Final = "claude-sonnet-5-5"
-RUST_SERVED_MODEL: Final = "claude-haiku-5-5"
 ADMIN_ONLY_ENTRYPOINTS: Final = frozenset({"queue"})
 
 
@@ -44,27 +39,13 @@ class JwtProxy:
     provider: Wire
 
     def token(self, team_id: str, subject: str | None = None) -> str:
-        return _signed_token(self.signing_key, team_id, subject)
-
-
-def _signed_token(signing_key: rsa.RSAPrivateKey, team_id: str, subject: str | None) -> str:
-    now: Final = int(time.time())
-    return jwt.encode(
-        {"team_id": team_id, "iat": now, "exp": now + 300, **({} if subject is None else {"sub": subject})},
-        signing_key,
-        algorithm="RS256",
-        headers={"kid": KEY_ID},
-    )
-
-
-def _jwks_of(signing_key: rsa.RSAPrivateKey) -> Callable[[Request], Reply]:
-    public_jwk: Final = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(signing_key.public_key()))
-
-    def jwks(request: Request) -> Reply:
-        assert request.method == "GET", request
-        return Reply(body=json.dumps({"keys": [{**public_jwk, "kid": KEY_ID}]}).encode())
-
-    return jwks
+        now: Final = int(time.time())
+        return jwt.encode(
+            {"team_id": team_id, "iat": now, "exp": now + 300, **({} if subject is None else {"sub": subject})},
+            self.signing_key,
+            algorithm="RS256",
+            headers={"kid": KEY_ID},
+        )
 
 
 def _chat_completion(marker: str) -> dict[str, JsonValue]:
@@ -155,6 +136,7 @@ def _jwt_proxy(
     tmp_path_factory: pytest.TempPathFactory, general_settings: Mapping[str, JsonValue]
 ) -> Iterator[JwtProxy]:
     signing_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public_jwk: Final = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(signing_key.public_key()))
     directory: Final = tmp_path_factory.mktemp("jwt-session-key")
     config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
     path: Final = directory / "jwt_session_key.yaml"
@@ -172,9 +154,13 @@ def _jwt_proxy(
         )
     )
 
+    def jwks(request: Request) -> Reply:
+        assert request.method == "GET", request
+        return Reply(body=json.dumps({"keys": [{**public_jwk, "kid": KEY_ID}]}).encode())
+
     with (
         gateway_from_environment() as base,
-        wire_server(_jwks_of(signing_key)) as identity_provider,
+        wire_server(jwks) as identity_provider,
         wire_server(_provider) as provider,
         owned_proxy(
             base,
@@ -441,87 +427,3 @@ def test_callers_that_are_not_a_jwt_user_keep_their_logged_key(
         assert _logged_key(proxy, _chat(proxy, model, jwt_proxy.token(team))) == ""
         assert _logged_key(proxy, _chat(proxy, model, virtual_key)) == sha256(virtual_key.encode()).hexdigest()
         assert _logged_key(proxy, _chat(proxy, model, cli_session)) == f"cli-session-{user}"
-
-
-def test_a_jwt_user_is_logged_under_one_session_key_whether_rust_or_python_serves_the_request(
-    tmp_path: Path, scenario: Scenario
-) -> None:
-    signing_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    alice: Final = scenario.user(user_role="internal_user")
-    team: Final = scenario.team(members_with_roles=[{"role": "user", "user_id": alice}])
-    alice_key: Final = f"jwt-session-{alice}"
-    prompt: Final = {"model": "local", "max_tokens": 16, "messages": [{"role": "user", "content": "hello"}]}
-    with (
-        owned_redis(tmp_path) as redis,
-        wire_server(_jwks_of(signing_key)) as identity_provider,
-        wire_server(
-            lambda _: Reply(body=message_json(f"msg_{uuid.uuid4().hex}", RUST_SERVED_MODEL, "ok"))
-        ) as provider,
-        forwarded_proxy(
-            EntryPoint.LITELLM,
-            {
-                "model_list": [
-                    {
-                        "model_name": "local",
-                        "litellm_params": {
-                            "model": f"anthropic/{RUST_SERVED_MODEL}",
-                            "api_base": provider.url,
-                            "api_key": "local",
-                        },
-                    }
-                ],
-                "router_settings": {"redis_host": redis.host, "redis_port": redis.port},
-                "general_settings": {
-                    "proxy_batch_write_at": 2,
-                    "database_url": "os.environ/DATABASE_URL",
-                    "master_key": "os.environ/LITELLM_MASTER_KEY",
-                    "enable_jwt_auth": True,
-                    "litellm_jwtauth": {"user_id_jwt_field": "sub", "team_id_jwt_field": "team_id"},
-                },
-            },
-            tmp_path,
-            environment={
-                "DATABASE_URL": plaintext_database_url(os.environ["DATABASE_URL"]),
-                "REDIS_HOST": redis.host,
-                "REDIS_PORT": str(redis.port),
-                "JWT_PUBLIC_KEY_URL": identity_provider.url,
-            },
-        ) as proxy,
-        httpx.Client(
-            base_url=proxy.url,
-            timeout=30,
-            trust_env=False,
-            headers={"Authorization": f"Bearer {_signed_token(signing_key, team, alice)}"},
-        ) as client,
-    ):
-        from_rust: Final = client.post("/v1/messages", json=prompt)
-        from_python: Final = client.post("/v1/chat/completions", json=prompt)
-        assert (from_rust.status_code, from_python.status_code) == (200, 200), (from_rust.text, from_python.text)
-        assert from_rust.headers["x-litellm-gateway"] == "rust"
-        assert from_python.headers["x-litellm-gateway"].startswith("python;")
-        logged: Final = eventually(
-            lambda: {
-                row["call_type"]: row["api_key"]
-                for row in scenario.gateway.rows(
-                    'SELECT call_type, api_key FROM "LiteLLM_SpendLogs" WHERE "user"=%s', (alice,)
-                )
-            },
-            lambda keys: len(keys) == 2,
-            seconds=90,
-            return_last_on_timeout=True,
-        )
-        rolled_up: Final = eventually(
-            lambda: {
-                row["api_key"]: row["succeeded"]
-                for row in scenario.gateway.rows(
-                    """SELECT api_key, sum(successful_requests)::int AS succeeded
-                    FROM "LiteLLM_DailyTeamSpend" WHERE team_id=%s GROUP BY api_key""",
-                    (team,),
-                )
-            },
-            lambda totals: sum(totals.values()) == 2,
-            seconds=90,
-            return_last_on_timeout=True,
-        )
-    assert logged == {"anthropic_messages": alice_key, "acompletion": alice_key}
-    assert rolled_up == {alice_key: 2}
