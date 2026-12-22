@@ -1,6 +1,7 @@
 import json
 import threading
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -273,5 +274,10 @@ def test_a_scan_presidio_drops_without_answering_is_sent_once_more_and_the_reque
         mark: Final = uuid.uuid4().hex
         response: Final = _chat(gateway, scenario.model(), guardrail, f"{mark} card {CARD}")
         assert response.status_code == 200, response.text
-        assert (len(analyzer.drain()), len(anonymizer.drain())) == (2, 2), "each scan was dropped once and sent again"
+        analyzed: Final = Counter(json.loads(request.body)["text"] for request in analyzer.drain())
+        anonymized: Final = Counter(json.loads(request.body)["text"] for request in anonymizer.drain())
+        assert f"{mark} card {CARD}" in analyzed and f"{mark} card {CARD}" in anonymized, (analyzed, anonymized)
+        assert set(analyzed.values()) | set(anonymized.values()) == {2}, (
+            f"each text should reach Presidio twice, dropped once and sent again: {analyzed} {anonymized}"
+        )
         assert _forwarded_user_texts(gateway) == [[f"{mark} card <CREDIT_CARD>"]]

@@ -8,6 +8,8 @@ import copy
 import json
 import os
 import re
+import socket
+import struct
 import tracemalloc
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -8076,7 +8078,6 @@ async def test_cancelling_a_numbered_scan_that_waits_its_turn_leaves_the_scan_ah
 
     assert masked == ("first: call <PHONE_NUMBER_1>", "third: call <PHONE_NUMBER_2>")
 
-
 async def _http_request(reader: asyncio.StreamReader) -> tuple[str, bytes]:
     head: Final = await reader.readuntil(b"\r\n\r\n")
     length: Final = re.search(rb"(?i)\r\ncontent-length: *(\d+)", head)
@@ -8085,32 +8086,38 @@ async def _http_request(reader: asyncio.StreamReader) -> tuple[str, bytes]:
 
 
 @asynccontextmanager
-async def _presidio_answering_once_per_connection(held_until: int) -> AsyncIterator[tuple[str, list[str]]]:
-    """A local Presidio that answers the first request on each connection and drops the connection on the next one.
+async def _presidio_dropping_one_reused_connection_per_path(
+    resets: bool,
+) -> AsyncIterator[tuple[str, list[str]]]:
+    """A local Presidio that drops the connection, without answering, the first time each path arrives on a
+    connection it already answered on, and answers every other request. It closes the connection, or resets it.
 
-    It holds the first `held_until` requests until all of them are in, so they arrive on that many connections.
     Yields its base URL and the paths of the requests it dropped."""
     dropped: Final[list[str]] = []
-    arrived: Final[list[str]] = []
-    all_in: Final = asyncio.Event()
 
     async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        answered: Final[list[str]] = []
         try:
-            path, body = await _http_request(reader)
-            arrived.append(path)
-            if len(arrived) >= held_until:
-                all_in.set()
-            await all_in.wait()
-            text: Final = json.loads(body)["text"]
-            reply: Final = json.dumps(
-                _phone_and_card_findings(text) if path == "/analyze" else _phones_masked(text)
-            ).encode()
-            writer.write(
-                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(reply)
-            )
-            writer.write(reply)
-            await writer.drain()
-            dropped.append((await _http_request(reader))[0])
+            while True:
+                path, body = await _http_request(reader)
+                if answered and path not in dropped:
+                    dropped.append(path)
+                    if resets:
+                        writer.get_extra_info("socket").setsockopt(
+                            socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                        )
+                        writer.transport.abort()
+                    return
+                text: Final = json.loads(body)["text"]
+                reply: Final = json.dumps(
+                    _phone_and_card_findings(text) if path == "/analyze" else _phones_masked(text)
+                ).encode()
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(reply)
+                )
+                writer.write(reply)
+                await writer.drain()
+                answered.append(path)
         except asyncio.IncompleteReadError:
             pass
         finally:
@@ -8124,10 +8131,11 @@ async def _presidio_answering_once_per_connection(held_until: int) -> AsyncItera
 
 
 @pytest.mark.asyncio
-async def test_a_scan_presidio_drops_on_a_pooled_connection_is_sent_again_on_a_new_connection(
-    mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
+@pytest.mark.parametrize("resets", [False, True], ids=["closed", "reset"])
+async def test_a_scan_is_sent_once_more_when_presidio_drops_its_pooled_connection(
+    resets: bool, mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
 ) -> None:
-    async with _presidio_answering_once_per_connection(held_until=3) as (base, dropped):
+    async with _presidio_dropping_one_reused_connection_per_path(resets) as (base, dropped):
         guardrail: Final = OPTIONAL_PresidioPIIMasking(
             presidio_analyzer_api_base=base,
             presidio_anonymizer_api_base=base,
@@ -8144,10 +8152,9 @@ async def test_a_scan_presidio_drops_on_a_pooled_connection_is_sent_again_on_a_n
             return result["messages"][0]["content"]
 
         try:
-            warmed: Final = await asyncio.gather(*(masked(f"warm-up {index}") for index in range(3)))
-            scanned: Final = await masked(f"call {_PHONE}")
+            scanned: Final = (await masked(f"first {_PHONE}"), await masked(f"second {_PHONE}"))
         finally:
             await guardrail._close_http_session()
 
-    assert (warmed, scanned) == (["warm-up 0", "warm-up 1", "warm-up 2"], "call <PHONE_NUMBER>")
-    assert dropped == ["/analyze", "/anonymize"], "both calls of the scan went out on a pooled connection first"
+    assert scanned == ("first <PHONE_NUMBER>", "second <PHONE_NUMBER>")
+    assert sorted(dropped) == ["/analyze", "/anonymize"], "both calls should have gone out on a dropped connection"

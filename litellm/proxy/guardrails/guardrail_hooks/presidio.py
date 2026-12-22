@@ -585,18 +585,14 @@ async def _pooled_response(
 async def _posted_to_presidio(
     session: aiohttp.ClientSession, url: str, payload: Mapping[str, object], timeout: aiohttp.ClientTimeout
 ) -> AsyncGenerator[aiohttp.ClientResponse, None]:
-    """The response to the POST, sent once more on a new connection when Presidio drops the pooled one."""
+    """The response to the POST, sent once more when Presidio drops the pooled connection it went out on."""
+
+    def post() -> AbstractAsyncContextManager[aiohttp.ClientResponse]:
+        return session.post(url, json=payload, headers=_ACCEPT_JSON, timeout=timeout)
+
     async with AsyncExitStack() as stack:
-        pooled: Final = await _pooled_response(
-            stack, session.post(url, json=payload, headers=_ACCEPT_JSON, timeout=timeout)
-        )
-        yield (
-            pooled
-            if pooled is not None
-            else await stack.enter_async_context(
-                aiohttp.request("POST", url, json=payload, headers=_ACCEPT_JSON, timeout=timeout)
-            )
-        )
+        pooled: Final = await _pooled_response(stack, post())
+        yield pooled if pooled is not None else await stack.enter_async_context(post())
 
 
 async def _with_cut_keys_detected(
