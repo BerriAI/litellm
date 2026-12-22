@@ -3,7 +3,7 @@ import json
 import os
 import re
 import secrets
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from datetime import datetime as dt
 from functools import reduce
@@ -532,9 +532,16 @@ def _scrub_raw_model_from_error_information(
     return cast(
         StandardLoggingPayloadErrorInformation,
         {
-            key: _scrub_raw_model_from_error_text(value, spellings)
-            if key in _SCRUBBED_ERROR_TEXT_FIELDS and isinstance(value, str)
-            else value
+            key: (
+                _scrub_raw_model_from_error_text(value, spellings)
+                if key in _SCRUBBED_ERROR_TEXT_FIELDS and isinstance(value, str)
+                else _map_nested_error_strings(
+                    _OBJECT_MAPPING.validate_python(value),
+                    lambda text: _scrub_raw_model_from_error_text(text, spellings),
+                )
+                if key == "provider_specific_fields" and isinstance(value, Mapping)
+                else value
+            )
             for key, value in error_information.items()
         },
     )
@@ -805,6 +812,10 @@ def get_logging_payload(
             if isinstance(cache_write_tokens, int) and cache_write_tokens > 0:
                 additional_usage_values["cache_creation_input_tokens"] = cache_write_tokens
     clean_metadata["additional_usage_values"] = additional_usage_values
+    clean_metadata["error_information"] = _stored_error_information_with_requested_redaction(
+        clean_metadata["error_information"],
+        kwargs,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback kwargs, validated inside
+    )
     drop_requester_ip_address: Final = requester_ip_address_logging_disabled()
     error_information: Final = clean_metadata["error_information"]
     if drop_requester_ip_address:
@@ -1503,6 +1514,11 @@ def sanitize_error_information_for_spend_logs(
             value = sanitized.get(field)
             if isinstance(value, str):
                 sanitized[field] = _redact_prompt_leaks_in_error_string(value)
+        provider_fields: Final[object] = persisted.get("provider_specific_fields")
+        if isinstance(provider_fields, Mapping):
+            sanitized["provider_specific_fields"] = _redacted_provider_fields(
+                _OBJECT_MAPPING.validate_python(provider_fields)
+            )
 
     sanitized = _sanitize_request_body_for_spend_logs_payload(sanitized)
     return cast(
@@ -1514,6 +1530,74 @@ def sanitize_error_information_for_spend_logs(
 
 
 _sanitize_error_information_for_spend_logs: Final = sanitize_error_information_for_spend_logs
+
+
+def _redacted_provider_fields(provider_fields: Mapping[object, object]) -> object:
+    from litellm.litellm_core_utils.provider_error_fields import (
+        PROMPT_BEARING_PROVIDER_ERROR_KEYS,
+        redact_prompt_fields_from_provider_error,
+    )
+
+    return _map_nested_error_strings(
+        _OBJECT_MAPPING.validate_python(redact_prompt_fields_from_provider_error(provider_fields)),
+        _redact_prompt_leaks_in_error_string,
+        redacted_keys=PROMPT_BEARING_PROVIDER_ERROR_KEYS,
+    )
+
+
+def _stored_error_information_with_requested_redaction(
+    error_information: StandardLoggingPayloadErrorInformation | None,
+    kwargs: object,
+) -> StandardLoggingPayloadErrorInformation | None:
+    if error_information is None or not should_store_prompts_and_responses_in_spend_logs():
+        return error_information
+    provider_fields: Final[object] = error_information.get("provider_specific_fields")
+    if not isinstance(provider_fields, Mapping):
+        return error_information
+    from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
+
+    fields: Final = _OBJECT_MAPPING.validate_python(kwargs)
+    if not should_redact_message_logging(
+        model_call_details={
+            "litellm_params": fields.get("litellm_params", {}),
+            "standard_callback_dynamic_params": fields.get("standard_callback_dynamic_params"),
+        }
+    ):
+        return error_information
+    return cast(  # cast-ok: same keys, only provider_specific_fields values are redacted
+        StandardLoggingPayloadErrorInformation,
+        {
+            **error_information,
+            "provider_specific_fields": _redacted_provider_fields(_OBJECT_MAPPING.validate_python(provider_fields)),
+        },
+    )
+
+
+def _request_body_with_requested_provider_redaction(
+    request_body: Mapping[str, object], kwargs: object
+) -> Mapping[str, object]:
+    body_metadata: Final = request_body.get("metadata")
+    if not isinstance(body_metadata, Mapping):
+        return request_body
+    error_information: Final = _OBJECT_MAPPING.validate_python(body_metadata).get("error_information")
+    if not isinstance(error_information, Mapping):
+        return request_body
+    return MappingProxyType(
+        {
+            **request_body,
+            "metadata": MappingProxyType(
+                {
+                    **_OBJECT_MAPPING.validate_python(body_metadata),
+                    "error_information": _stored_error_information_with_requested_redaction(
+                        cast(  # cast-ok: the stored body keeps the error_information the failure hook wrote
+                            StandardLoggingPayloadErrorInformation, error_information
+                        ),
+                        kwargs,
+                    ),
+                }
+            ),
+        }
+    )
 
 
 def _convert_to_json_serializable_dict(obj: object, visited: set[int] | None = None, max_depth: int = 20) -> object:
@@ -1719,10 +1803,67 @@ def _masked_ip_text(text: str) -> str:
     )
 
 
+def _map_nested_error_strings(
+    value: object,
+    transform: Callable[[str], str],
+    *,
+    redacted_keys: frozenset[str] = frozenset(),
+) -> object:
+    if isinstance(value, str):
+        return transform(value)
+    if not isinstance(value, (Mapping, list)):
+        return value
+    root: Final[dict[object, object] | list[object]] = (  # mutable-ok: iterative tree copy avoids recursion limit
+        {} if isinstance(value, Mapping) else []
+    )
+    stack: Final[list[tuple[object, dict[object, object] | list[object]]]] = [  # mutable-ok: explicit DFS work stack
+        (value, root)
+    ]
+    while stack:
+        current, target = stack.pop()
+        if isinstance(current, Mapping) and isinstance(target, dict):
+            for key, item in _OBJECT_MAPPING.validate_python(current).items():
+                if isinstance(key, str) and key.lower() in redacted_keys:
+                    target[key] = REDACTED_BY_LITELM_STRING
+                elif isinstance(item, str):
+                    target[key] = transform(item)
+                elif isinstance(item, Mapping):
+                    child_dict: dict[object, object] = {}  # mutable-ok: populated iteratively from work stack
+                    target[key] = child_dict
+                    stack.append((_OBJECT_MAPPING.validate_python(item), child_dict))
+                elif isinstance(item, list):
+                    child_list: list[object] = []  # mutable-ok: populated iteratively from work stack
+                    target[key] = child_list
+                    stack.append((_OBJECT_LIST.validate_python(item), child_list))
+                else:
+                    target[key] = item
+        elif isinstance(current, list) and isinstance(target, list):
+            for item in _OBJECT_LIST.validate_python(current):
+                if isinstance(item, str):
+                    target.append(transform(item))
+                elif isinstance(item, Mapping):
+                    child_dict_item: dict[object, object] = {}  # mutable-ok: populated iteratively from work stack
+                    target.append(child_dict_item)
+                    stack.append((_OBJECT_MAPPING.validate_python(item), child_dict_item))
+                elif isinstance(item, list):
+                    child_list_item: list[object] = []  # mutable-ok: populated iteratively from work stack
+                    target.append(child_list_item)
+                    stack.append((_OBJECT_LIST.validate_python(item), child_list_item))
+                else:
+                    target.append(item)
+    return root
+
+
 def _error_information_without_ip_addresses(error_information: Mapping[object, object]) -> Mapping[object, object]:
-    """The error information with every IP address in its error message and traceback masked."""
+    """The error information with every IP address in its error message, traceback, and provider fields masked."""
     return {
-        key: _masked_ip_text(value) if key in _SCRUBBED_ERROR_TEXT_FIELDS and isinstance(value, str) else value
+        key: (
+            _masked_ip_text(value)
+            if key in _SCRUBBED_ERROR_TEXT_FIELDS and isinstance(value, str)
+            else _map_nested_error_strings(_OBJECT_MAPPING.validate_python(value), _masked_ip_text)
+            if key == "provider_specific_fields" and isinstance(value, Mapping)
+            else value
+        )
         for key, value in error_information.items()
     }
 
@@ -1812,7 +1953,14 @@ def _get_proxy_server_request_for_spend_logs_payload(
                     _request_body = _convert_mapping_to_json_serializable(without_classifier_audit(_request_body))
                     perform_redaction(model_call_details=_request_body, result=None)
 
-            _request_body = _sanitize_request_body_for_spend_logs_payload(_request_body)
+            _request_body = _sanitize_request_body_for_spend_logs_payload(
+                _request_body
+                if kwargs is None
+                else _request_body_with_requested_provider_redaction(
+                    _request_body,  # pyright: ignore[reportUnknownArgumentType]  # untyped legacy request body
+                    kwargs,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback kwargs, validated inside
+                )
+            )
             stored_request_body: Final = _OBJECT_MAPPING.validate_python(_request_body)
             _request_body_json_str: Final = safe_dumps(
                 _stored_request_without_requester_ip_address(stored_request_body)

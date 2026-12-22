@@ -5350,6 +5350,75 @@ class TestOpenTelemetryFailureHookStampsServerSpan(unittest.TestCase):
         assert "http.response.status_code" not in span.attributes
         assert span.attributes["error.code"] == "ContextWindowExceeded"
 
+    def _exception_echoing_prompt(self):
+        from litellm.proxy._types import ProxyException
+
+        return ProxyException(
+            message="Filtered",
+            type="invalid_request_error",
+            param=None,
+            code=400,
+            provider_specific_fields={
+                "innererror": {"code": "ContentFiltered"},
+                "input": [{"content": "secret prompt"}],
+            },
+        )
+
+    def _stored_provider_fields(self, span):
+        from litellm.integrations._types.open_inference import ErrorAttributes
+
+        return json.loads(span.attributes[ErrorAttributes.ERROR_PROVIDER_SPECIFIC_FIELDS])
+
+    def test_server_span_redacts_prompts_in_provider_fields_while_spans_capture_content(self):
+        stored: Final = self._stored_provider_fields(self._run_hook(self._exception_echoing_prompt()))
+        assert stored == {"innererror": {"code": "ContentFiltered"}, "input": "REDACTED_BY_LITELM"}
+
+    def test_client_exception_stamp_redacts_prompts_in_provider_fields(self):
+        exporter: Final = InMemorySpanExporter()
+        provider: Final = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        server_span: Final = provider.get_tracer(__name__).start_span("Received Proxy Server Request")
+
+        OpenTelemetry().record_error_attributes_on_span(server_span, self._exception_echoing_prompt(), 400)
+        server_span.end()
+
+        (span,) = exporter.get_finished_spans()
+        assert self._stored_provider_fields(span) == {
+            "innererror": {"code": "ContentFiltered"},
+            "input": "REDACTED_BY_LITELM",
+        }
+
+    def test_management_endpoint_failure_redacts_prompts_in_server_span_provider_fields(self):
+        from litellm.proxy._types import ManagementEndpointLoggingPayload
+
+        exporter: Final = InMemorySpanExporter()
+        provider: Final = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        tracer: Final = provider.get_tracer(__name__)
+        otel: Final = OpenTelemetry()
+        otel.tracer = tracer
+        server_span: Final = tracer.start_span("Received Proxy Server Request")
+        now: Final = datetime.now()
+
+        asyncio.run(
+            otel.async_management_endpoint_failure_hook(
+                logging_payload=ManagementEndpointLoggingPayload(
+                    route="/key/generate",
+                    request_data={},
+                    exception=self._exception_echoing_prompt(),
+                    start_time=now,
+                    end_time=now,
+                ),
+                parent_otel_span=server_span,
+            )
+        )
+
+        finished: Final = {s.name: s for s in exporter.get_finished_spans()}
+        assert self._stored_provider_fields(finished["Received Proxy Server Request"]) == {
+            "innererror": {"code": "ContentFiltered"},
+            "input": "REDACTED_BY_LITELM",
+        }
+
     def test_no_parent_span_is_noop(self):
         otel = OpenTelemetry()
         otel.tracer = MagicMock()
@@ -7324,6 +7393,42 @@ class TestOpentelemetryUnitTests:
             assert expected_call in actual_calls, (
                 f"Expected set_attribute call {expected_call} not found in actual calls: {actual_calls}"
             )
+
+    def test_record_exception_on_span_sets_provider_specific_fields(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from litellm.integrations._types.open_inference import ErrorAttributes
+        from litellm.integrations.opentelemetry import OpenTelemetry
+
+        otel_integration: Final = OpenTelemetry()
+        error_info: Final = {
+            "error_code": "400",
+            "error_class": "ContentPolicyViolationError",
+            "llm_provider": "azure",
+            "traceback": "",
+            "error_message": "Filtered",
+            "provider_specific_fields": {
+                "innererror": {"code": "ContentFiltered"},
+                "input": [{"content": "secret user prompt"}],
+            },
+        }
+        kwargs: Final = {
+            "exception": ValueError("Filtered"),
+            "standard_logging_object": {"error_information": error_info, "error_str": "Filtered"},
+        }
+
+        monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+        redacted_span: Final = MagicMock()
+        otel_integration._record_exception_on_span(span=redacted_span, kwargs=kwargs)
+        redacted_attrs: Final = {call.args[0]: call.args[1] for call in redacted_span.set_attribute.call_args_list}
+        redacted_payload: Final = json.loads(redacted_attrs[ErrorAttributes.ERROR_PROVIDER_SPECIFIC_FIELDS])
+        assert redacted_payload["innererror"] == {"code": "ContentFiltered"}
+        assert redacted_payload["input"] == "REDACTED_BY_LITELM"
+
+        monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+        full_span: Final = MagicMock()
+        otel_integration._record_exception_on_span(span=full_span, kwargs=kwargs)
+        full_attrs: Final = {call.args[0]: call.args[1] for call in full_span.set_attribute.call_args_list}
+        full_payload: Final = json.loads(full_attrs[ErrorAttributes.ERROR_PROVIDER_SPECIFIC_FIELDS])
+        assert full_payload["input"] == [{"content": "secret user prompt"}]
 
     def test_record_exception_on_span_with_fallback(self):
         """

@@ -2840,3 +2840,114 @@ async def test_redaction_with_metadata_completion_api():
     assert response["choices"][0]["message"]["content"] == "redacted-by-litellm"
     assert standard_logging_payload["messages"][0]["content"] == "redacted-by-litellm"
 
+
+def test_redact_standard_logging_payload_redacts_error_provider_specific_fields() -> None:
+    from typing import Final
+
+    from litellm.litellm_core_utils.redact_messages import redacted_standard_logging_payload
+
+    payload: Final[dict[str, object]] = {
+        "messages": [{"role": "user", "content": "secret prompt"}],
+        "error_information": {
+            "error_code": "400",
+            "error_class": "ContentPolicyViolationError",
+            "error_message": "Filtered",
+            "provider_specific_fields": {
+                "innererror": {"code": "ContentFiltered"},
+                "input": [{"content": "secret prompt"}],
+                "request": json.dumps({"messages": [{"role": "user", "content": "encoded prompt"}]}),
+            },
+        },
+    }
+    redacted: Final = redacted_standard_logging_payload(payload)
+    error_info: Final = redacted["error_information"]
+    assert isinstance(error_info, dict)
+    provider_fields: Final = error_info["provider_specific_fields"]
+    assert isinstance(provider_fields, dict)
+    assert provider_fields["innererror"] == {"code": "ContentFiltered"}
+    assert provider_fields["input"] == "REDACTED_BY_LITELM"
+    assert "encoded prompt" not in str(provider_fields["request"])
+    assert json.loads(str(provider_fields["request"]))["messages"] == "REDACTED_BY_LITELM"
+
+
+
+def _failure_payload_with_provider_fields(provider_fields: dict[str, object]) -> dict[str, object]:
+    return {
+        "messages": [{"role": "user", "content": "secret prompt"}],
+        "error_information": {
+            "error_code": "403",
+            "error_class": "PermissionDeniedError",
+            "error_message": "Input was flagged",
+            "provider_specific_fields": provider_fields,
+        },
+    }
+
+
+def test_redact_standard_logging_payload_redacts_moderation_flagged_input() -> None:
+    from typing import Final
+
+    from litellm.litellm_core_utils.redact_messages import redacted_standard_logging_payload
+
+    redacted: Final = redacted_standard_logging_payload(
+        _failure_payload_with_provider_fields(
+            {"metadata": {"reasons": ["harassment"], "flagged_input": "secret prompt", "model_slug": "m"}}
+        )
+    )
+    error_info: Final = redacted["error_information"]
+    assert isinstance(error_info, dict)
+    assert error_info["provider_specific_fields"] == {
+        "metadata": {"reasons": ["harassment"], "flagged_input": "REDACTED_BY_LITELM", "model_slug": "m"}
+    }
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"detail":[{"type":"enum","msg":"Rôle invalide","input":"secret prompt"}]}',
+        '{"detail": [{"type": "enum", "msg": "R\\u00f4le invalide", "input": "secret prompt"}]}',
+    ],
+)
+def test_redact_standard_logging_payload_keeps_provider_json_string_format(raw: str) -> None:
+    from typing import Final
+
+    from litellm.litellm_core_utils.redact_messages import redacted_standard_logging_payload
+
+    redacted: Final = redacted_standard_logging_payload(_failure_payload_with_provider_fields({"metadata": {"raw": raw}}))
+    error_info: Final = redacted["error_information"]
+    assert isinstance(error_info, dict)
+    assert error_info["provider_specific_fields"] == {
+        "metadata": {"raw": raw.replace('"secret prompt"', '"REDACTED_BY_LITELM"')}
+    }
+
+
+@pytest.mark.parametrize(
+    ("provider_fields", "expected"),
+    [
+        ({"errors": ['{"input":"secret prompt"}']}, {"errors": ['{"input":"REDACTED_BY_LITELM"}']}),
+        ({"metadata": {"raw": '[{"input":"secret prompt"}]'}}, {"metadata": {"raw": '[{"input":"REDACTED_BY_LITELM"}]'}}),
+    ],
+    ids=["json-string-in-list", "top-level-json-array-string"],
+)
+def test_redact_standard_logging_payload_redacts_prompts_in_json_strings(
+    provider_fields: dict[str, object], expected: dict[str, object]
+) -> None:
+    from typing import Final
+
+    from litellm.litellm_core_utils.redact_messages import redacted_standard_logging_payload
+
+    redacted: Final = redacted_standard_logging_payload(_failure_payload_with_provider_fields(provider_fields))
+    error_info: Final = redacted["error_information"]
+    assert isinstance(error_info, dict)
+    assert error_info["provider_specific_fields"] == expected
+
+
+def test_redact_standard_logging_payload_keeps_json_string_without_prompt_unchanged() -> None:
+    from typing import Final
+
+    from litellm.litellm_core_utils.redact_messages import redacted_standard_logging_payload
+
+    raw: Final = '{\n  "detail": "bad role",\n  "temperature": 1e-7\n}'
+    redacted: Final = redacted_standard_logging_payload(_failure_payload_with_provider_fields({"metadata": {"raw": raw}}))
+    error_info: Final = redacted["error_information"]
+    assert isinstance(error_info, dict)
+    assert error_info["provider_specific_fields"] == {"metadata": {"raw": raw}}

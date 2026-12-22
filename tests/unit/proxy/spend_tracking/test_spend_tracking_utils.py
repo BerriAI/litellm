@@ -7144,3 +7144,140 @@ async def test_the_row_posted_to_spend_logs_url_has_its_agent_id_column_held_to_
 
     (posted,) = writer.posted
     assert [row["agent_id"] for row in json.loads(posted)] == [None, "agent-1"]
+
+
+def test_sanitize_error_information_preserves_and_scrubs_provider_specific_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.spend_tracking.spend_tracking_utils import sanitize_error_information_for_spend_logs
+
+    error_info: Final[StandardLoggingPayloadErrorInformation] = {
+        "error_code": "400",
+        "error_class": "ContentPolicyViolationError",
+        "llm_provider": "azure",
+        "traceback": "",
+        "error_message": "The response was filtered due to Azure content management policy.",
+        "provider_specific_fields": {
+            "innererror": {
+                "code": "ContentFiltered",
+                "origin": "client 203.0.113.42 blocked",
+                "content_filter_result": {"jailbreak": {"filtered": True, "detected": True}},
+                "events": [
+                    "peer 198.51.100.7 rejected",
+                    {"detail": "node 192.0.2.9 failed", "severity": 2},
+                    ["hop 198.51.100.8"],
+                    42,
+                ],
+            },
+            "input": [{"content": "private user prompt"}],
+            "request": json.dumps({"instructions": "secret system instruction", "content": "encoded user text"}),
+        },
+    }
+    monkeypatch.setattr(
+        proxy_server,
+        "general_settings",
+        {"disable_requester_ip_address_logging": True, "store_prompts_in_spend_logs": False},
+    )
+    sanitized: Final = sanitize_error_information_for_spend_logs(error_information=error_info)
+    assert sanitized is not None
+    provider_fields: Final = sanitized.get("provider_specific_fields")
+    assert isinstance(provider_fields, Mapping)
+    innererror: Final = provider_fields["innererror"]
+    assert isinstance(innererror, Mapping)
+    assert innererror["code"] == "ContentFiltered"
+    assert innererror["content_filter_result"] == {"jailbreak": {"filtered": True, "detected": True}}
+    assert "203.0.113.42" not in str(innererror["origin"])
+    events: Final = innererror["events"]
+    assert isinstance(events, list)
+    assert "198.51.100.7" not in str(events[0])
+    assert isinstance(events[1], Mapping)
+    assert "192.0.2.9" not in str(events[1]["detail"])
+    assert events[1]["severity"] == 2
+    assert isinstance(events[2], list)
+    assert "198.51.100.8" not in str(events[2][0])
+    assert events[3] == 42
+    assert provider_fields["input"] == "REDACTED_BY_LITELM"
+    assert "secret system instruction" not in str(provider_fields["request"])
+    assert "encoded user text" not in str(provider_fields["request"])
+
+
+def test_scrub_raw_model_from_error_information_scrubs_nested_provider_specific_fields() -> None:
+    from litellm.proxy.spend_tracking.spend_tracking_utils import _scrub_raw_model_from_error_information
+
+    error_info: Final[StandardLoggingPayloadErrorInformation] = {
+        "error_code": "400",
+        "error_class": "BadRequestError",
+        "llm_provider": "azure",
+        "traceback": "",
+        "error_message": "Upstream error for azure/private-deploy-42",
+        "provider_specific_fields": {
+            "innererror": {
+                "code": "ContentFiltered",
+                "deployment": "azure/private-deploy-42",
+                "details": ["failed on azure/private-deploy-42", {"target": "azure/private-deploy-42"}],
+            },
+        },
+    }
+    scrubbed: Final = _scrub_raw_model_from_error_information(error_info, "azure/private-deploy-42")
+    assert scrubbed is not None
+    assert "private-deploy-42" not in scrubbed["error_message"]
+    provider_fields: Final = scrubbed.get("provider_specific_fields")
+    assert isinstance(provider_fields, Mapping)
+    innererror: Final = provider_fields["innererror"]
+    assert isinstance(innererror, Mapping)
+    assert innererror["code"] == "ContentFiltered"
+    assert "private-deploy-42" not in str(innererror["deployment"])
+    assert "private-deploy-42" not in str(innererror["details"])
+
+
+@pytest.mark.parametrize(
+    "headers,turn_off_globally,expected_input",
+    [
+        ({"x-litellm-enable-message-redaction": "true"}, False, "REDACTED_BY_LITELM"),
+        ({}, True, "REDACTED_BY_LITELM"),
+        ({}, False, [{"content": "private user prompt"}]),
+    ],
+)
+def test_get_logging_payload_redacts_stored_provider_prompts_when_redaction_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+    headers: dict[str, str],
+    turn_off_globally: bool,
+    expected_input: object,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
+    monkeypatch.setattr(litellm, "turn_off_message_logging", turn_off_globally)
+    error_information: Final = {
+        "error_class": "BadRequestError",
+        "error_message": "Provider returned error",
+        "provider_specific_fields": {
+            "metadata": {"raw": {"detail": [{"type": "literal_error", "input": [{"content": "private user prompt"}]}]}},
+        },
+    }
+    kwargs: Final = {
+        "call_type": "acompletion",
+        "litellm_params": {
+            "metadata": {"headers": headers, "error_information": error_information},
+            "proxy_server_request": {
+                "body": {
+                    "model": "gpt-4o",
+                    "messages": [{"role": "user", "content": "private user prompt"}],
+                    "metadata": {"error_information": error_information},
+                }
+            },
+        },
+    }
+
+    payload: Final = get_logging_payload(
+        kwargs=kwargs,
+        response_obj=None,
+        start_time=datetime.datetime.now(timezone.utc),
+        end_time=datetime.datetime.now(timezone.utc),
+    )
+
+    expected: Final = {"metadata": {"raw": {"detail": [{"type": "literal_error", "input": expected_input}]}}}
+    stored_row: Final = json.loads(payload["metadata"])["error_information"]["provider_specific_fields"]
+    stored_request: Final = json.loads(payload["proxy_server_request"])["metadata"]["error_information"]
+    assert (stored_row, stored_request["provider_specific_fields"]) == (expected, expected)

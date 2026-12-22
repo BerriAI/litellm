@@ -385,6 +385,18 @@ def _redact_standard_logging_object(payload: Mapping[str, object]) -> dict[str, 
         else:
             # For other formats (empty dict, None, etc.), use simple text format
             standard_logging_object["response"] = {"text": redacted_str}
+
+    error_information: Final = _as_mapping(standard_logging_object.get("error_information"))
+    if (
+        error_information is not None
+        and (provider_fields := _as_mapping(error_information.get("provider_specific_fields"))) is not None
+    ):
+        from litellm.litellm_core_utils.provider_error_fields import redact_prompt_fields_from_provider_error
+
+        standard_logging_object["error_information"] = {
+            **error_information,
+            "provider_specific_fields": redact_prompt_fields_from_provider_error(provider_fields),
+        }
     return standard_logging_object
 
 

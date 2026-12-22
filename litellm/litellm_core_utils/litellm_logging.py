@@ -118,6 +118,10 @@ from litellm.litellm_core_utils.logging_utils import (
     truncate_base64_in_messages_async,
 )
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
+from litellm.litellm_core_utils.provider_error_fields import (
+    redact_prompt_fields_from_provider_mapping,
+    relayed_provider_specific_fields,
+)
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
     opted_out_of_message_logging,
@@ -7177,8 +7181,11 @@ class StandardLoggingPayloadSetup:
         rate_limit_type: Final = validate_rate_limit_type(getattr(original_exception, "rate_limit_type", None))
         budget_error: Final = original_exception if isinstance(original_exception, BudgetExceededError) else None
         provider_request_id: Final = _get_provider_request_id(original_exception) if original_exception else None
+        provider_specific_fields: Final = (
+            relayed_provider_specific_fields(original_exception) if original_exception else None
+        )
 
-        return StandardLoggingPayloadErrorInformation(
+        error_information: Final = StandardLoggingPayloadErrorInformation(
             error_code=error_status,
             error_class=error_class,
             llm_provider=_llm_provider_in_exception,
@@ -7193,6 +7200,9 @@ class StandardLoggingPayloadSetup:
             error_budget_spend=budget_error.current_cost if budget_error else None,
             normalized_error=normalize_error(original_exception, error_status, error_message),
         )
+        if provider_specific_fields:
+            return {**error_information, "provider_specific_fields": provider_specific_fields}
+        return error_information
 
     @staticmethod
     def get_error_information_for_logging_payload(
@@ -7657,10 +7667,19 @@ def get_standard_logging_object_payload(
             requested_model=logging_obj.model,
         )
 
-        error_information, error_str = StandardLoggingPayloadSetup.get_error_information_for_logging_payload(
+        raw_error_information, error_str = StandardLoggingPayloadSetup.get_error_information_for_logging_payload(
             metadata=metadata,
             original_exception=original_exception,
             error_str=error_str,
+        )
+        raw_provider_fields: Final = raw_error_information.get("provider_specific_fields")
+        error_information: Final[StandardLoggingPayloadErrorInformation] = (
+            {
+                **raw_error_information,
+                "provider_specific_fields": redact_prompt_fields_from_provider_mapping(raw_provider_fields),
+            }
+            if should_redact_message_logging(kwargs) and isinstance(raw_provider_fields, Mapping)
+            else raw_error_information
         )
 
         ## get final response object ##
