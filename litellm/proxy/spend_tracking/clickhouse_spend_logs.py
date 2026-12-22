@@ -48,6 +48,7 @@ _SLICE_GROWTH: Final = 4
 _SLICE_GROWTHS: Final = 7
 _SLICE_MARGIN: Final = 2
 _PICKED_BYTES: Final = 96 * 1024
+_ESCAPED: Final = ("\\", "'", "\t", "\n", "\r", "\0")
 _Read = TypeVar("_Read")
 _DATETIME64_MS: Final = (-2_208_988_800_000, 10_413_791_999_999)
 _INT64_MAX: Final = 2**63 - 1
@@ -553,16 +554,15 @@ async def _grown(
 
 
 async def _first_in_full(sliced: asyncio.Future[tuple[_Read] | tuple[()]], whole: asyncio.Future[_Read]) -> _Read:
-    """The slices' answer when it comes before the whole window's and holds all it looks for, else the whole
-    window's. A failed read fails the whole read, as it would have alone."""
+    """The first full answer of the slices and the whole window. A read that fails or that does not hold all it
+    looks for leaves the answer to the other, and the whole window's error is raised when neither answers."""
     try:
-        answered, _ = await asyncio.wait((sliced, whole), return_when=asyncio.FIRST_COMPLETED)
-        early: Final = sliced.result() if sliced in answered and sliced.exception() is None else ()
-        if early:
-            return early[0]
-        if whole in answered:
+        await asyncio.wait((sliced, whole), return_when=asyncio.FIRST_COMPLETED)
+        if whole.done() and whole.exception() is None:
             return whole.result()
-        settled: Final = sliced.result()
+        if not sliced.done() and whole.done():
+            await asyncio.wait((sliced,))
+        settled: Final = sliced.result() if sliced.exception() is None else ()
         return settled[0] if settled else await whole
     finally:
         whole.cancel()
@@ -680,13 +680,21 @@ def _filled(run: tuple[int, int], size: int) -> tuple[int, int]:
     return (number, filled + size) if filled + size <= _PICKED_BYTES else (number + 1, size)
 
 
+def _sent_bytes(name: str) -> int:
+    """How many bytes ``name`` takes in an array parameter: quoted, with a backslash before each character
+    ClickHouse escapes, and a comma."""
+    return len(name.encode()) + sum(name.count(character) for character in _ESCAPED) + 3
+
+
 def _batches(pairs: Sequence[tuple[str, str]]) -> tuple[Sequence[tuple[str, str]], ...]:
-    """``pairs`` cut into runs that name at most ``_PICKED_BYTES`` each, so ClickHouse takes each run's names as
-    one form field. A pair longer than that alone is a run of its own."""
-    sizes: Final = (len(session.encode()) + len(key.encode()) + 8 for session, key in pairs)
+    """``pairs`` cut into runs whose sessions and whose keys each take at most ``_PICKED_BYTES`` as sent, so
+    ClickHouse takes each as one form field. A pair that cannot fit a field alone cannot be read by name, so it
+    is left out."""
+    fitting: Final = tuple(pair for pair in pairs if _sent_bytes(pair[0]) + _sent_bytes(pair[1]) <= _PICKED_BYTES)
+    sizes: Final = (_sent_bytes(session) + _sent_bytes(key) for session, key in fitting)
     runs: Final = tuple(number for number, _ in accumulate(sizes, _filled, initial=(0, 0)))[1:]
     return tuple(
-        tuple(pair for pair, run in zip(pairs, runs, strict=True) if run == number) for number in dict.fromkeys(runs)
+        tuple(pair for pair, run in zip(fitting, runs, strict=True) if run == number) for number in dict.fromkeys(runs)
     )
 
 
@@ -696,20 +704,26 @@ async def _picked_sessions(
     """The named ``(session, api key)`` sessions read whole over the window of ``sessions``, in the order named.
     ``session_total_count`` counts every request of a session inside the window, and every other total adds up
     the requests the filter keeps. A session with no such request left is left out."""
-    if not pairs:
-        return ()
-    read: Final = await asyncio.gather(
-        *(
+    runs: Final = _batches(pairs)
+    if sum(map(len, runs)) < len(pairs):
+        verbose_proxy_logger.warning("A session id too long to read from ClickHouse by name was left off the Logs page")
+    batches: Final = tuple(
+        asyncio.ensure_future(
             reader.list_picked_spend_log_sessions(
                 SpendLogPickedSessions(
                     **sessions,
-                    picked_sessions=tuple(session for session, _ in batch),
-                    picked_api_keys=tuple(api_key for _, api_key in batch),
+                    picked_sessions=tuple(session for session, _ in run),
+                    picked_api_keys=tuple(api_key for _, api_key in run),
                 )
             )
-            for batch in _batches(pairs)
         )
+        for run in runs
     )
+    try:
+        read: Final = await asyncio.gather(*batches)
+    finally:
+        for batch in batches:
+            batch.cancel()
     by_pair: Final = {_session_pair(row): row for row in chain.from_iterable(read)}
     return tuple(by_pair[pair] for pair in pairs if pair in by_pair)
 
@@ -822,7 +836,7 @@ async def _read_sessions(
     try:
         reader: Final = storage or process_storage()
         picked, counted = await asyncio.wait_for(
-            asyncio.gather(
+            _both(
                 page(),
                 _grown(
                     slices(start_ms, end_ms, reach_ms, newest_first=True) if sliced else whole,

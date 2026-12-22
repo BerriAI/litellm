@@ -2087,6 +2087,72 @@ def test_sessions_named_past_what_one_statement_takes_are_read_in_batches(
     ]
 
 
+@dataclass
+class Racing(StoredLogs):
+    """Answers or fails a statement over part of the window after ``slice_seconds``, and one over the whole window
+    after ``whole_seconds``."""
+
+    slice_seconds: float = 0.05
+    whole_seconds: float = 0.05
+    slice_fails: bool = False
+    whole_fails: bool = False
+
+    async def _raced(self, params: Mapping[str, object]) -> None:
+        whole: Final = _window(params) == _WHOLE
+        await asyncio.sleep(self.whole_seconds if whole else self.slice_seconds)
+        if self.whole_fails if whole else self.slice_fails:
+            raise RuntimeError("ClickHouse query failed with HTTP status 500")
+
+    async def list_spend_logs(
+        self, params: Mapping[str, object], *, descending: bool
+    ) -> Sequence[Mapping[str, object]]:
+        await self._raced(params)
+        return await super().list_spend_logs(params, descending=descending)
+
+    async def count_spend_logs(self, params: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
+        await self._raced(params)
+        return await super().count_spend_logs(params)
+
+
+_RACED_LOGS: Final = (*(_log(f"new-{index}", _END_MS - index) for index in range(6)), _log("old", _SLICED_START_MS))
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        pytest.param(Racing(_RACED_LOGS, slice_seconds=0.02, whole_seconds=0.08, slice_fails=True), id="slices-fail"),
+        pytest.param(Racing(_RACED_LOGS, slice_seconds=0.08, whole_seconds=0.02, whole_fails=True), id="whole-fails"),
+    ],
+)
+def test_race_answers_from_the_read_that_does_not_fail(monkeypatch: pytest.MonkeyPatch, stored: Racing) -> None:
+    monkeypatch.setattr(clickhouse_spend_logs, "_SLICING_SECONDS", 0.01)
+    body: Final = _read(stored, _request())
+    assert (_ids(body), body["total"], body["total_is_capped"]) == (["new-0", "new-1", "new-2"], 5, True)
+
+
+def test_race_that_both_reads_fail_is_a_503(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(clickhouse_spend_logs, "_SLICING_SECONDS", 0.01)
+    with pytest.raises(ProxyException) as raised:
+        _read(Racing(_RACED_LOGS, slice_seconds=0.02, slice_fails=True, whole_fails=True), _request())
+    assert raised.value.code == "503"
+
+
+def test_names_are_measured_as_they_are_sent_and_a_name_no_field_holds_is_left_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(clickhouse_spend_logs, "_PICKED_BYTES", 44)
+    quoted: Final = [f"'''{index}'''" for index in range(3)]
+    stored: Final = StoredLogs(
+        [
+            *(_log(f"new-{index}", _END_MS - index, session) for index, session in enumerate(quoted)),
+            _log("too-long", _END_MS - 3, "x" * 40),
+        ]
+    )
+    body: Final = _read(stored, _request(group_by_session=True, page_size=4))
+    assert _ids(body) == ["new-0", "new-1", "new-2"]
+    assert [pairs for _, pairs in stored.picked_reads] == [((session, "key-1"),) for session in quoted]
+
+
 def _moment(rng: random.Random) -> int:
     edge: Final = rng.choice((*(start for start, _ in _NEWEST), *(end for _, end in _OLDEST)))
     return rng.choice(
