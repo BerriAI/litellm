@@ -987,6 +987,20 @@ def test_vertex_reported_api_base_names_the_called_url_when_it_left_the_deployme
     assert reported == logged == called_url
 
 
+def test_vertex_reported_api_base_drops_the_username_and_password_of_a_proxy_wide_api_base() -> None:
+    userinfo: Final = ":".join(("gateway-user", "gateway-" + "secret"))
+    called_path: Final = (
+        "/v1/projects/proj/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent"
+    )
+    called_url: Final = f"https://{userinfo}@vertex-gateway.example.com:8443{called_path}"
+    deployment: Final = {"vertex_project": "proj", "vertex_location": "us-central1"}
+
+    reported, logged = _call_reported_api_base("vertex_ai/gemini-2.5-flash", "acompletion", deployment, called_url)
+
+    assert logged == called_url
+    assert reported == f"https://vertex-gateway.example.com:8443{called_path}"
+
+
 def test_vertex_reported_api_base_keeps_the_guess_when_the_call_logged_no_url() -> None:
     deployment: Final = {"vertex_project": "proj", "vertex_location": "us-central1"}
 

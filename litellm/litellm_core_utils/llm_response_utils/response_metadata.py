@@ -2,7 +2,7 @@ import datetime
 from collections.abc import Mapping
 from functools import reduce
 from typing import Final
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
@@ -157,6 +157,11 @@ def _origin(url: str) -> str:
     return f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}"
 
 
+def _without_userinfo(url: str) -> str:
+    parts: Final = urlsplit(url)
+    return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, parts.query, parts.fragment))
+
+
 def _called_url(logging_obj: LiteLLMLoggingObject) -> str | None:
     litellm_params: Final[object] = logging_obj.model_call_details.get("litellm_params")
     called: Final[object] = _hidden_params_mapping(litellm_params).get("api_base")
@@ -192,7 +197,7 @@ def _reported_api_base(
         case "vertex_ai" | "vertex_ai_beta" if cache_hit is True or racing:
             return configured
         case "vertex_ai" | "vertex_ai_beta" if called is not None and not _is_under(called, configured):
-            return called
+            return _without_userinfo(called)
         case "bedrock" if configured is not None:
             return _configured_or_called_origin(configured, called)
         case _:
