@@ -58,6 +58,7 @@ _NON_TEXT_FIELDS: Final = frozenset(
         "status",
         "detail",
         "image_url",
+        "url",
         "file_id",
         "file_url",
         "file_data",
@@ -66,6 +67,7 @@ _NON_TEXT_FIELDS: Final = frozenset(
         "encrypted_content",
     }
 )
+_IMAGE_CALL_NON_TEXT_FIELDS: Final = _NON_TEXT_FIELDS | {"result"}
 
 
 def _iter_input_text(value: object) -> Iterator[str]:
@@ -73,7 +75,7 @@ def _iter_input_text(value: object) -> Iterator[str]:
     while pending:
         current = pending.pop()
         if isinstance(current, str):
-            if current:
+            if current and not current.startswith("data:"):
                 yield current
             continue
         fields = object_mapping(current)
@@ -82,7 +84,8 @@ def _iter_input_text(value: object) -> Iterator[str]:
         elif fields.get("type") == "input_json" and "data" in fields:
             yield json.dumps(fields["data"], ensure_ascii=False)
         else:
-            pending.extend(reversed([field for name, field in fields.items() if name not in _NON_TEXT_FIELDS]))
+            skipped = _IMAGE_CALL_NON_TEXT_FIELDS if fields.get("type") == "image_generation_call" else _NON_TEXT_FIELDS
+            pending.extend(reversed([field for name, field in fields.items() if name not in skipped]))
             yield from filter(None, (compaction_summary(fields),))
 
 
