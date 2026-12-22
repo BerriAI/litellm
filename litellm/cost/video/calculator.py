@@ -61,6 +61,28 @@ class ProviderVideoGenerationCostCalculator:
         ) * _video_count(request.usage)
 
 
+def billable_units_cost(request: VideoGenerationCostRequest) -> float | None:
+    """The cost of a finished video whose provider reports what it billed, in the row's billable unit.
+
+    None when the poll reports no units or the row sets no ``output_cost_per_billable_unit``, so every other row keeps
+    charging at create alone.
+    """
+    units: Final = _VIDEO_USAGE_NUMBER.validate_python(_video_usage_value(request.usage, "billable_units"))
+    if units is None:
+        return None
+    cost_info: Final = (
+        _VIDEO_COST_INFO.validate_python(request.model_info)
+        if request.model_info is not None
+        else _video_cost_info(request.model, request.custom_llm_provider)
+    )
+    rate: Final = (
+        _VIDEO_USAGE_NUMBER.validate_python(cost_info.get("output_cost_per_billable_unit"))
+        if cost_info is not None
+        else None
+    )
+    return rate * units if rate is not None else None
+
+
 def _video_usage_value(usage: object, field: str) -> object:
     fields: Final = as_str_mapping(usage)
     return fields.get(field) if fields is not None else attribute_or_none(usage, field)

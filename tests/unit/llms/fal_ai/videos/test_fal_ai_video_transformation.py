@@ -20,10 +20,161 @@ from litellm.llms.fal_ai.videos.transformation import (
 )
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
+from litellm.types.videos.main import VideoObject
 from litellm.types.videos.utils import decode_video_id_with_provider
 from litellm.utils import ProviderConfigManager
 
+UNIT_PRICED_MODEL: Final = "acme/unit-priced-video"
 MODEL = "bytedance/seedance-2.5/text-to-video"
+
+
+def _completed_poll(model: str, billable_units: float | None) -> VideoObject:
+    polled: Final = VideoObject(id="video_abc", object="video", status="completed", created_at=0, model=model)
+    if billable_units is not None:
+        polled.usage = {"billable_units": billable_units}
+    return polled
+
+
+def _completed_status_with_result(result_response: httpx.Response) -> VideoObject:
+    status_url: Final = f"https://queue.fal.run/{UNIT_PRICED_MODEL}/requests/abc/status"
+    client: Final = Mock()
+    client.get.return_value = result_response
+    return FalAIVideoConfig(sync_client_factory=lambda: client).transform_video_status_retrieve_response(
+        raw_response=httpx.Response(
+            200, json={"request_id": "abc", "status": "COMPLETED"}, request=httpx.Request("GET", status_url)
+        ),
+        logging_obj=Mock(),
+        custom_llm_provider="fal_ai",
+    )
+
+
+def _result_response(status_code: int, headers: dict[str, str]) -> httpx.Response:
+    return httpx.Response(
+        status_code,
+        json={"video": {"url": "https://example.com/video.mp4"}},
+        headers=headers,
+        request=httpx.Request("GET", f"https://queue.fal.run/{UNIT_PRICED_MODEL}/requests/abc"),
+    )
+
+
+def test_completed_status_reports_the_units_fal_billed() -> None:
+    video: Final = _completed_status_with_result(_result_response(200, {"x-fal-billable-units": "8"}))
+
+    assert (video.status, video.usage) == ("completed", {"billable_units": 8.0})
+
+
+@pytest.mark.parametrize(
+    "result_response",
+    [
+        pytest.param(_result_response(200, {}), id="no_header"),
+        pytest.param(_result_response(200, {"x-fal-billable-units": "many"}), id="unparseable_header"),
+        pytest.param(_result_response(200, {"x-fal-billable-units": "0"}), id="zero_units"),
+        pytest.param(_result_response(200, {"x-fal-billable-units": "nan"}), id="not_finite"),
+        pytest.param(_result_response(503, {"x-fal-billable-units": "8"}), id="transient_result_failure"),
+        pytest.param(_result_response(422, {"x-fal-billable-units": "8"}), id="failed_result"),
+    ],
+)
+def test_completed_status_reports_no_units_fal_did_not_state(result_response: httpx.Response) -> None:
+    video: Final = _completed_status_with_result(result_response)
+
+    assert video.usage is None
+
+
+@pytest.mark.asyncio
+async def test_async_completed_status_reports_the_units_fal_billed() -> None:
+    status_url: Final = f"https://queue.fal.run/{UNIT_PRICED_MODEL}/requests/abc/status"
+    client: Final = Mock()
+    client.get = AsyncMock(return_value=_result_response(200, {"x-fal-billable-units": "4"}))
+
+    video: Final = await FalAIVideoConfig(
+        async_client_factory=lambda: client
+    ).async_transform_video_status_retrieve_response(
+        raw_response=httpx.Response(
+            200, json={"request_id": "abc", "status": "COMPLETED"}, request=httpx.Request("GET", status_url)
+        ),
+        logging_obj=Mock(),
+        custom_llm_provider="fal_ai",
+    )
+
+    assert video.usage == {"billable_units": 4.0}
+
+
+@pytest.fixture
+def unit_priced_model(local_model_cost_map: None) -> tuple[str, float]:
+    unit_rate: Final = 0.08
+    litellm.register_model(
+        {
+            f"fal_ai/{UNIT_PRICED_MODEL}": {
+                "litellm_provider": "fal_ai",
+                "mode": "video_generation",
+                "output_cost_per_billable_unit": unit_rate,
+            }
+        }
+    )
+    return UNIT_PRICED_MODEL, unit_rate
+
+
+@pytest.mark.parametrize("call_type", ["avideo_status", "video_status", "avideo_retrieve", "video_retrieve"])
+def test_completed_poll_of_a_unit_priced_row_charges_the_billed_units(
+    call_type: str, unit_priced_model: tuple[str, float]
+) -> None:
+    model, unit_rate = unit_priced_model
+
+    cost: Final = litellm.completion_cost(
+        completion_response=_completed_poll(model, 8),
+        model=f"fal_ai/{model}",
+        custom_llm_provider="fal_ai",
+        call_type=call_type,
+    )
+
+    assert cost == pytest.approx(8 * unit_rate)
+
+
+def test_completed_poll_without_billed_units_charges_nothing(unit_priced_model: tuple[str, float]) -> None:
+    model, _ = unit_priced_model
+
+    cost: Final = litellm.completion_cost(
+        completion_response=_completed_poll(model, None),
+        model=f"fal_ai/{model}",
+        custom_llm_provider="fal_ai",
+        call_type="avideo_status",
+    )
+
+    assert cost == 0
+
+
+def test_completed_poll_of_a_row_priced_per_second_charges_nothing(local_model_cost_map: None) -> None:
+    cost: Final = litellm.completion_cost(
+        completion_response=_completed_poll(MODEL, 8),
+        model=f"fal_ai/{MODEL}",
+        custom_llm_provider="fal_ai",
+        call_type="avideo_status",
+    )
+
+    assert "output_cost_per_billable_unit" not in litellm.model_cost[f"fal_ai/{MODEL}"]
+    assert cost == 0
+
+
+def test_unit_priced_row_charges_nothing_at_create_even_with_seconds(unit_priced_model: tuple[str, float]) -> None:
+    model, _ = unit_priced_model
+    created: Final = FalAIVideoConfig().transform_video_create_response(
+        model=model,
+        raw_response=httpx.Response(200, json={"request_id": "abc"}),
+        logging_obj=Mock(),
+        custom_llm_provider="fal_ai",
+        request_data={"duration": "5", "resolution": "480p"},
+    )
+
+    cost: Final = litellm.completion_cost(
+        completion_response=created,
+        model=f"fal_ai/{model}",
+        custom_llm_provider="fal_ai",
+        call_type="acreate_video",
+    )
+
+    assert cost == 0
+
+
 H3_TEXT_MODEL = "minimax/h3/text-to-video"
 H3_REFERENCE_MODEL = "minimax/h3/reference-to-video"
 H3_MAX_TEXT_MODEL = "minimax/h3-max/text-to-video"

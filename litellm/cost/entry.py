@@ -29,6 +29,7 @@ from litellm.cost.routes import (
     SpeechRoute,
     TokenRoute,
     TranscriptionRoute,
+    VideoPollRoute,
     VideoRoute,
     cost_route,
 )
@@ -80,7 +81,7 @@ from litellm.cost.speech.route import speech_cost
 from litellm.cost.tools.a2a import A2ACostCalculator
 from litellm.cost.tools.mcp import MCPCostCalculator
 from litellm.cost.transcription.route import transcription_cost
-from litellm.cost.video.route import video_cost
+from litellm.cost.video.route import video_cost, video_poll_cost
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     attribute_or_none,
@@ -528,6 +529,8 @@ def completion_cost(
             return _candidate_cost(request, image_cost)
         case VideoRoute():
             return _candidate_cost(request, video_cost)
+        case VideoPollRoute():
+            return _candidate_cost(request, video_poll_cost)
         case RealtimeRoute():
             return _candidate_cost(request, realtime_cost)
         case TokenRoute():

@@ -10,6 +10,7 @@ import httpx
 from httpx._types import FileContent, RequestFiles
 from pydantic import TypeAdapter
 
+from litellm.cost.image.providers.fal_ai import FAL_BILLABLE_UNITS_HEADER
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.videos.async_task_utils import unsupported_video_fields
@@ -232,6 +233,19 @@ def _billed_video_count(model: str, request_params: Mapping[str, object]) -> int
     return num_samples if type(num_samples) is int and num_samples > 1 else None
 
 
+def _billable_units(result_response: httpx.Response | None) -> float | None:
+    """What fal billed the finished request, in the endpoint's own billing unit."""
+    if result_response is None or not result_response.is_success:
+        return None
+    if FAL_BILLABLE_UNITS_HEADER not in result_response.headers:
+        return None
+    try:
+        units: Final = float(result_response.headers[FAL_BILLABLE_UNITS_HEADER])
+    except ValueError:
+        return None
+    return units if math.isfinite(units) and units > 0 else None
+
+
 def _response_data(raw_response: httpx.Response) -> Mapping[str, object]:
     return TypeAdapter(Mapping[str, object]).validate_python(raw_response.json())
 
@@ -325,8 +339,9 @@ def _status_video_object(
     response_data: Mapping[str, object],
     raw_response: httpx.Response,
     custom_llm_provider: str | None,
-    result_error: str | None,
+    result_response: httpx.Response | None,
 ) -> VideoObject:
+    result_error: Final[str | None] = _terminal_result_error(result_response) if result_response is not None else None
     raw_status: Final[str] = _response_string(response_data, "status", "IN_QUEUE")
     status: Final[str] = _STATUS_MAP.get(raw_status, "queued")
     status_error: Final[str | None] = _error_text(response_data)
@@ -336,7 +351,7 @@ def _status_video_object(
     request_id: Final[str] = _response_string(response_data, "request_id") or (
         _request_id_from_request_url(raw_response) or ""
     )
-    return VideoObject(
+    video_object: Final[VideoObject] = VideoObject(
         id=encode_video_id_with_provider(request_id, provider, model_path),
         object="video",
         status="failed" if error else status,
@@ -344,6 +359,10 @@ def _status_video_object(
         model=model_path,
         error=({"code": "fal_error", "message": error} if error else None),
     )
+    billable_units: Final[float | None] = None if error else _billable_units(result_response)
+    if billable_units is not None:
+        video_object.usage = {"billable_units": billable_units}
+    return video_object
 
 
 class FalAIVideoConfig(BaseVideoConfig):
@@ -536,33 +555,28 @@ class FalAIVideoConfig(BaseVideoConfig):
         client: HTTPHandler | None = None,
     ) -> VideoObject:
         response_data: Final[Mapping[str, object]] = _response_data(raw_response)
-        result_error: Final[str | None] = self._fetch_result_error(raw_response, response_data, client)
         return _status_video_object(
             response_data=response_data,
             raw_response=raw_response,
             custom_llm_provider=custom_llm_provider,
-            result_error=result_error,
+            result_response=self._fetch_result(raw_response, response_data, client),
         )
 
-    def _fetch_result_error(
+    def _fetch_result(
         self,
         raw_response: httpx.Response,
         response_data: Mapping[str, object],
         client: HTTPHandler | None,
-    ) -> str | None:
+    ) -> httpx.Response | None:
         result_request: Final[tuple[str, Mapping[str, str]] | None] = _result_request(raw_response, response_data)
         if result_request is None:
             return None
         result_url, result_headers = result_request
         result_client: Final[HTTPHandler] = client if client is not None else self._sync_client_factory()
         try:
-            result_response: Final[httpx.Response] = result_client.get(
-                url=result_url,
-                headers=dict(result_headers),
-            )
+            return result_client.get(url=result_url, headers=dict(result_headers))
         except httpx.TransportError:
             return None
-        return _terminal_result_error(result_response)
 
     async def async_transform_video_status_retrieve_response(
         self,
@@ -572,33 +586,28 @@ class FalAIVideoConfig(BaseVideoConfig):
         client: AsyncHTTPHandler | None = None,
     ) -> VideoObject:
         response_data: Final[Mapping[str, object]] = _response_data(raw_response)
-        result_error: Final[str | None] = await self._fetch_result_error_async(raw_response, response_data, client)
         return _status_video_object(
             response_data=response_data,
             raw_response=raw_response,
             custom_llm_provider=custom_llm_provider,
-            result_error=result_error,
+            result_response=await self._fetch_result_async(raw_response, response_data, client),
         )
 
-    async def _fetch_result_error_async(
+    async def _fetch_result_async(
         self,
         raw_response: httpx.Response,
         response_data: Mapping[str, object],
         client: AsyncHTTPHandler | None,
-    ) -> str | None:
+    ) -> httpx.Response | None:
         result_request: Final[tuple[str, Mapping[str, str]] | None] = _result_request(raw_response, response_data)
         if result_request is None:
             return None
         result_url, result_headers = result_request
         result_client: Final[AsyncHTTPHandler] = client if client is not None else self._async_client_factory()
         try:
-            result_response: Final[httpx.Response] = await result_client.get(
-                url=result_url,
-                headers=dict(result_headers),
-            )
+            return await result_client.get(url=result_url, headers=dict(result_headers))
         except httpx.TransportError:
             return None
-        return _terminal_result_error(result_response)
 
     @staticmethod
     def _decode_video_id(video_id: str) -> tuple[str, str]:
