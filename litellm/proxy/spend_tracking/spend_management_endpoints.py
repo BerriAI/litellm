@@ -24,6 +24,7 @@ from typing import (
 
 import fastapi
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.responses import RedirectResponse
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict, assert_never
 
@@ -3439,7 +3440,8 @@ def _parse_spend_log_ui_date(value: str | None) -> datetime | None:
     include_in_schema=False,
 )
 async def ui_view_request_response_for_request_id(
-    request_id: Annotated[str, fastapi.Path(min_length=1)],
+    request: Request,
+    request_id: str,
     log_team_lookup: LogTeamLookupDependency,
     start_date: str | None = fastapi.Query(
         default=None,
@@ -3458,6 +3460,9 @@ async def ui_view_request_response_for_request_id(
     - if so, it will return the request and response payload
     """
     from litellm.proxy.proxy_server import prisma_client
+
+    if request_id == "" or request_id.endswith("/"):
+        return RedirectResponse(url=str(request.url.replace(path=request.url.path.rstrip("/"))))
 
     window: Final = _SpendLogWindow(start=_parse_spend_log_ui_date(start_date), end=_parse_spend_log_ui_date(end_date))
     caller_is_admin: Final = is_admin_view_safe(user_api_key_dict=user_api_key_dict)

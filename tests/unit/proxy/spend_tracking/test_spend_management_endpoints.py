@@ -8714,12 +8714,24 @@ def test_ui_view_request_response_opens_request_id_containing_slashes(
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
 
-def test_ui_view_request_response_rejects_empty_request_id(client: TestClient) -> None:
+@pytest.mark.parametrize(
+    ("path", "redirect_target"),
+    [
+        ("/spend/logs/ui/?start_date=2026-01-01", "/spend/logs/ui?start_date=2026-01-01"),
+        ("/spend/logs/ui/call-1/", "/spend/logs/ui/call-1"),
+        ("/spend/logs/ui/resp/3fef/e14e/", "/spend/logs/ui/resp/3fef/e14e"),
+    ],
+)
+def test_ui_view_request_response_still_redirects_trailing_slash(
+    client: TestClient, path: str, redirect_target: str
+) -> None:
     app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
         user_role=LitellmUserRoles.PROXY_ADMIN, user_id="user_a"
     )
     try:
-        assert client.get("/spend/logs/ui/").status_code == 422
+        response: Final = client.get(path, follow_redirects=False)
+        assert response.status_code == 307
+        assert response.headers["location"].endswith(redirect_target)
     finally:
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
