@@ -492,7 +492,6 @@ async def test_delete_project_invalidates_cached_project_object(monkeypatch):
     )
     assert seeded is not None
 
-    mock_prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
     mock_prisma.db.litellm_projecttable.delete = AsyncMock(return_value=row)
 
     monkeypatch.setattr(litellm.proxy.proxy_server, "premium_user", True)

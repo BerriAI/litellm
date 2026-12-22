@@ -1,0 +1,59 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT token,\n       tpm_limit,\n       rpm_limit,\n       CASE jsonb_typeof(decoded.metadata)\n           WHEN 'object' THEN decoded.metadata\n           ELSE '{}'::jsonb\n       END AS \"metadata!: RawJson\"\nFROM \"LiteLLM_VerificationToken\" AS key\nCROSS JOIN LATERAL (\n    SELECT CASE jsonb_typeof(key.metadata)\n        WHEN 'string' THEN (key.metadata #>> '{}')::jsonb\n        ELSE key.metadata\n    END AS metadata\n) AS decoded\nWHERE team_id = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "token",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_VerificationToken\"",
+            "name": "token"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tpm_limit",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_VerificationToken\"",
+            "name": "tpm_limit"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "rpm_limit",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_VerificationToken\"",
+            "name": "rpm_limit"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "metadata!: RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "b5dfa61ce6e2624e2333c99d4b9c9279f30fa0081b4ceb7e7866952106b0213a"
+}

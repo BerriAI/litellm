@@ -2467,9 +2467,7 @@ async def _check_team_key_limits(
     # calculate allocated tpm/rpm limit
     # check if specified tpm/rpm limit is greater than allocated tpm/rpm limit
 
-    keys = await _prisma_table(VerificationTokenRepository(prisma_client)).find_many(
-        where={"team_id": team_table.team_id},
-    )
+    keys = await VerificationTokenRepository(prisma_client).limits_of_team(team_table.team_id)
     # Exclude the key being updated to avoid double-counting its limits.
     # data.key may be a raw key (sk-...) or a pre-hashed token_id.
     if isinstance(data, UpdateKeyRequest) and data.key is not None:
@@ -9625,20 +9623,17 @@ async def _enforce_unique_key_alias(
     Raises:
         ProxyException: If key alias already exists on a different key
     """
-    if key_alias is not None and prisma_client is not None:
-        where_clause: Final[dict[str, object]] = {"key_alias": key_alias}
-        if existing_key_token:
-            # Exclude the current key from the uniqueness check
-            where_clause["NOT"] = {"token": existing_key_token}
-
-        existing_key = await _prisma_table(VerificationTokenRepository(prisma_client)).find_first(where=where_clause)
-        if existing_key is not None:
-            raise KeyAliasConflictError(
-                message=f"Key with alias '{key_alias}' already exists. Unique key aliases across all keys are required.",
-                type=ProxyErrorTypes.bad_request_error,
-                param="key_alias",
-                code=status.HTTP_400_BAD_REQUEST,
-            )
+    if key_alias is None or prisma_client is None:
+        return
+    if await VerificationTokenRepository(prisma_client).alias_in_use(
+        key_alias, except_token=existing_key_token or None
+    ):
+        raise KeyAliasConflictError(
+            message=f"Key with alias '{key_alias}' already exists. Unique key aliases across all keys are required.",
+            type=ProxyErrorTypes.bad_request_error,
+            param="key_alias",
+            code=status.HTTP_400_BAD_REQUEST,
+        )
 
 
 def require_model_max_budget_license(model_max_budget: object) -> None:

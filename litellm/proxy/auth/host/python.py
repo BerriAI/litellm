@@ -799,8 +799,7 @@ class PythonAuthHost:
         return IdentityStore.key_from_principal(await self._store().resolve(hashed_token=hash))
 
     async def reusable_key_hash(self, user_id: str, team_id: str | None) -> str | None:
-        key: Final = await VerificationTokenRepository(self._db()).find_newest_reusable_key(user_id, team_id)
-        return None if key is None else key.token
+        return await VerificationTokenRepository(self._db()).newest_reusable_token(user_id, team_id)
 
     async def create_key_mapping(
         self,

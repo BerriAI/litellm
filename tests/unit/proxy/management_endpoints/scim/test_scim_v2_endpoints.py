@@ -6,7 +6,6 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from http import HTTPStatus
 from itertools import chain
-from types import MappingProxyType
 from typing import Final, assert_never
 from unittest.mock import ANY, AsyncMock, MagicMock, call
 
@@ -20,6 +19,7 @@ import litellm.proxy.management_endpoints.scim.scim_v2 as scim_v2_module
 from litellm.proxy._types import (
     LiteLLM_TeamTable,
     LiteLLM_UserTable,
+    LiteLLM_VerificationToken,
     LitellmUserRoles,
     Member,
     NewTeamRequest,
@@ -6878,7 +6878,6 @@ def _shadow_tenant_prisma(
     mocker: MockerFixture,
     *,
     rows: Sequence[LiteLLM_UserTable],
-    keys_owned_by: Mapping[str, int] = MappingProxyType({}),
 ) -> MagicMock:
     """Prisma fake whose user rows are live: deleting one removes it from every later lookup."""
     users: Final[dict[str, LiteLLM_UserTable]] = {row.user_id: row for row in rows}
@@ -6936,9 +6935,6 @@ def _shadow_tenant_prisma(
     async def delete(where: Mapping[str, str]) -> LiteLLM_UserTable | None:
         return users.pop(where["user_id"], None)
 
-    async def keys_for(where: Mapping[str, object]) -> tuple[MagicMock, ...]:
-        return tuple(mocker.MagicMock() for _ in range(keys_owned_by.get(str(where["user_id"]), 0)))
-
     async def team_lookup(where: Mapping[str, str]) -> LiteLLM_TeamTable | None:
         return team if where["team_id"] == team.team_id else None
 
@@ -6962,7 +6958,7 @@ def _shadow_tenant_prisma(
     prisma_client.db.litellm_teamtable.find_many = AsyncMock(side_effect=team_rows)
     prisma_client.db.litellm_teamtable.update = AsyncMock(return_value=team)
     prisma_client.db.litellm_verificationtoken = mocker.MagicMock()
-    prisma_client.db.litellm_verificationtoken.find_many = AsyncMock(side_effect=keys_for)
+    prisma_client.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
     prisma_client.db.litellm_invitationlink = mocker.MagicMock(delete_many=AsyncMock(return_value=0))
     prisma_client.db.litellm_organizationmembership = mocker.MagicMock(delete_many=AsyncMock(return_value=0))
     prisma_client.db.litellm_teammembership = mocker.MagicMock(delete_many=AsyncMock(return_value=0))
@@ -6996,7 +6992,7 @@ async def _push_shadow_member(prisma_client: MagicMock):
 
 
 @pytest.mark.asyncio
-async def test_merge_placeholder_hands_the_group_to_the_shadowed_account(mocker, shadowed_tenant):
+async def test_merge_placeholder_hands_the_group_to_the_shadowed_account(mocker, shadowed_tenant, rust_auth_stores):
     """Every group push of the shadowing value is refused until the placeholder is folded into
     the real account; after the merge the same push resolves to that account."""
     team_member_add_mock = (
@@ -7073,13 +7069,18 @@ async def test_merge_placeholder_keeps_the_placeholder_when_the_roster_write_fai
 )
 @pytest.mark.asyncio
 async def test_merge_placeholder_refuses_rows_that_are_not_a_lone_placeholder(
-    mocker, monkeypatch, scim_upsert_user_enabled, rows, keys_owned_by, merged, reason
+    mocker, monkeypatch, scim_upsert_user_enabled, rust_auth_stores, rows, keys_owned_by, merged, reason
 ):
     """Only a row with no SSO identity and no keys whose id names exactly one other account is folded;
     anything else could move memberships to the wrong person, so nothing is written."""
     from litellm.proxy import proxy_server
 
-    prisma_client: Final = _shadow_tenant_prisma(mocker, rows=rows, keys_owned_by=keys_owned_by)
+    rust_auth_stores.key_lookup.keys.extend(
+        LiteLLM_VerificationToken(token=f"{user_id}-{index}", user_id=user_id)
+        for user_id, count in keys_owned_by.items()
+        for index in range(count)
+    )
+    prisma_client: Final = _shadow_tenant_prisma(mocker, rows=rows)
     monkeypatch.setattr(proxy_server, "prisma_client", prisma_client)
     team_member_add_mock = (
         mocker.patch(  # test-quality-ok: roster helpers are module-level, not injectable into the endpoint

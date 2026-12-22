@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n    SELECT 1\n    FROM \"LiteLLM_VerificationToken\"\n    WHERE key_alias = $1\n      AND ($2::text IS NULL OR token <> $2)\n) AS \"in_use!\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "in_use!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b771b07d87567e68fdd6fdaaf36ad805ff8971658451dd51de2387c6de2b1a33"
+}
