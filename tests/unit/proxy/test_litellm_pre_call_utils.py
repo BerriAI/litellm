@@ -5549,6 +5549,38 @@ async def test_add_litellm_data_to_request_defaults_trace_id_to_otel_server_span
     assert "litellm_session_id" not in data
 
 
+@pytest.mark.parametrize(
+    "otel_v2, setting, follows_the_caller",
+    [(True, "true", False), (True, "TRUE", False), (True, "false", True), (True, "1", True), (False, "true", True)],
+    indirect=["otel_v2"],
+)
+@pytest.mark.asyncio
+async def test_a_caller_traceparent_names_the_litellm_trace_only_while_the_proxy_honours_context_propagation(
+    monkeypatch: pytest.MonkeyPatch, otel_v2: None, setting: str, follows_the_caller: bool
+):
+    caller_trace_id: Final = "4bf92f3577b34da6a3ce929d0e0e4736"
+    proxy_trace_id: Final = 0x0AF7651916CD43DD8448EB211C80319C
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", setting)
+    request_mock: Final = _request_mock_without_trace_headers()
+    request_mock.headers = {
+        "Content-Type": "application/json",
+        "traceparent": f"00-{caller_trace_id}-00f067aa0ba902b7-01",
+    }
+
+    data: Final = await add_litellm_data_to_request(
+        data={"model": "gpt-5.6", "messages": [{"role": "user", "content": "hi"}]},
+        request=request_mock,
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key="hashed-key", parent_otel_span=_otel_span_with_trace_id(proxy_trace_id)
+        ),
+        proxy_config=MagicMock(),
+        general_settings={},
+    )
+
+    expected: Final = caller_trace_id if follows_the_caller else format(proxy_trace_id, "032x")
+    assert (data["litellm_trace_id"], data["metadata"]["trace_id"]) == (expected, expected), data
+
+
 @pytest.mark.asyncio
 async def test_add_litellm_data_to_request_falls_back_to_request_state_otel_span():
     """Custom auth hooks return a UserAPIKeyAuth without parent_otel_span even
