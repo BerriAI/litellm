@@ -445,3 +445,11 @@ def test_a_fix_with_more_links_than_were_read_still_gets_the_backport(services: 
     services.ticket("bug", {"main": "completed"}, (1,))
     assert _run(services) == 0
     assert "1.117" in services.states_of("bug")
+
+
+def test_a_fix_linked_with_other_capitals_is_recognized(services: FakeServices) -> None:
+    services.pulls = {"1": (True, "main", "ahead")}
+    services.ticket("bug", {"main": "completed"})
+    services.issues[0]["links"] = [{"url": f"https://github.com/{_REPO.lower()}/pull/1"}]
+    assert _run(services) == 0
+    assert "1.117" not in services.states_of("bug")

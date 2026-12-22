@@ -122,7 +122,8 @@ class GitHub:
 
     def contains_pull_request(self, branch: str, url: str) -> bool | Failure:
         """False whenever the answer isn't a clear yes, so that an unclear fix still gets a sub-issue."""
-        match: Final = re.match(rf"https://github\.com/{re.escape(self.repository)}/pull/(\d+)", url)
+        pattern: Final = rf"https://github\.com/{re.escape(self.repository)}/pull/(\d+)"
+        match: Final = re.match(pattern, url, re.IGNORECASE)
         pull: Final = self._get(f"pulls/{match[1]}") if match else None
         if isinstance(pull, Failure):
             return pull
