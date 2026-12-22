@@ -119,12 +119,56 @@ def test_reload_model_cost_map_happy(client, auth_as, monkeypatch, mock_prisma):
         "status": "success",
         "models_count": 2,
         "timestamp": "<VOLATILE>",
+        "source": "remote",
+        "is_env_forced": False,
         **get_model_cost_map_provenance(),
     }
     assert table.upsert.await_count == 1
     update_payload = table.upsert.await_args.kwargs["data"]["update"]
     assert set(update_payload) == {"last_run_at", "reload_revision"}
     assert update_payload["reload_revision"] == {"increment": 1}
+
+
+@pytest.mark.parametrize(
+    "bundled_only_env",
+    [{"LITELLM_LOCAL_MODEL_COST_MAP": "True"}, {"LITELLM_OFFLINE_MODE": "true"}],
+    ids=["local_model_cost_map", "offline_mode"],
+)
+def test_reload_model_cost_map_says_nothing_was_fetched_when_the_bundled_map_is_forced(
+    client, auth_as, monkeypatch, mock_prisma, bundled_only_env
+):
+    import litellm
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    table = _attach_litellm_config(mock_prisma)
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    monkeypatch.delenv("LITELLM_LOCAL_MODEL_COST_MAP", raising=False)
+    monkeypatch.delenv("LITELLM_OFFLINE_MODE", raising=False)
+    for name, value in bundled_only_env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr("litellm.add_known_models", lambda model_cost_map=None: None)
+    monkeypatch.setattr("litellm.model_cost", {}, raising=False)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.post("/reload/model_cost_map")
+
+    assert response.status_code == 200, response.text
+    assert normalize(response.json(), volatile=_VOLATILE) == {
+        "message": (
+            f"Reinstalled the bundled price data ({len(litellm.model_cost)} models). Nothing was fetched from "
+            f"{litellm.model_cost_map_url} because this proxy serves the bundled model cost map only "
+            "(LITELLM_LOCAL_MODEL_COST_MAP=True or LITELLM_OFFLINE_MODE=true)."
+        ),
+        "status": "success",
+        "models_count": len(litellm.model_cost),
+        "timestamp": "<VOLATILE>",
+        "source": "local",
+        "is_env_forced": True,
+        **get_model_cost_map_provenance(),
+    }
+    assert "gpt-4o" in litellm.model_cost
+    assert table.upsert.await_count == 1, "other workers reinstall the bundled map too"
 
 
 def test_reload_model_cost_map_surfaces_the_blob_id_of_the_bytes_served_on_every_status_surface(
@@ -157,6 +201,7 @@ def test_reload_model_cost_map_surfaces_the_blob_id_of_the_bytes_served_on_every
     assert reload_response.status_code == 200
     reload_body = reload_response.json()
     assert {key: reload_body[key] for key in expected} == expected
+    assert (reload_body["status"], reload_body["source"], reload_body["is_env_forced"]) == ("success", "remote", False)
     assert source_response.status_code == 200
     source_body = source_response.json()
     assert {key: source_body[key] for key in expected} == expected
