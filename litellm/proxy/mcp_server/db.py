@@ -14,6 +14,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.constants import MCP_PER_USER_TOKEN_EXPIRY_BUFFER_SECONDS
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.proxy._types import (
     LiteLLM_MCPServerTable,
@@ -25,6 +26,7 @@ from litellm.proxy._types import (
     NewMCPServerRequest,
     UpdateMCPServerRequest,
 )
+from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (  # noqa: F401  # legacy module exports
     SecretMapDecodeError,
     _get_salt_key,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -43,6 +45,10 @@ from litellm.proxy.mcp_server.oauth_identity_binding import (
 )
 from litellm.proxy.mcp_server.oauth_utils import (
     build_upstream_oauth2_token_request,
+    post_mcp_oauth_endpoint,
+    should_follow_mcp_oauth_redirects,
+    stamp_admin_oauth_url_trust,
+    validate_mcp_oauth_endpoint,
 )
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories.chunked_in import find_many_in
@@ -64,6 +70,7 @@ from litellm.types.mcp import MCPCredentials, MCPTransportType, MCPUpstreamProto
 from litellm.types.mcp_server.mcp_server_manager import MCPInfo, PinnedMCPTool, resolve_configured_oauth2_flow
 
 if TYPE_CHECKING:
+    from prisma import Prisma
     from prisma import models as prisma_db_models
     from prisma import types as prisma_db_types
 
@@ -629,9 +636,11 @@ def _credentials_blob(value: object) -> str | Mapping[str, object]:
 
 
 def _mcp_server_table_actions(
-    prisma_client: PrismaClient,
+    prisma_client: PrismaClient, *, use_writer: bool = False
 ) -> "TableActions[prisma_db_models.LiteLLM_MCPServerTable]":
-    table: Final[TableActions[prisma_db_models.LiteLLM_MCPServerTable]] = MCPServerRepository(prisma_client).table
+    table: Final[TableActions[prisma_db_models.LiteLLM_MCPServerTable]] = MCPServerRepository(
+        prisma_client, use_writer=use_writer
+    ).table
     return table
 
 
@@ -652,16 +661,28 @@ def _team_table_actions(
 
 
 def _oauth_client_table_actions(
-    prisma_client: PrismaClient,
+    prisma_client: PrismaClient, *, use_writer: bool = False
 ) -> "TableActions[prisma_db_models.LiteLLM_MCPServerOAuthClient]":
     table: Final[TableActions[prisma_db_models.LiteLLM_MCPServerOAuthClient]] = MCPServerOAuthClientRepository(
-        prisma_client
+        prisma_client, use_writer=use_writer
     ).table
     return table
 
 
 def _db_transaction_manager(prisma_client: PrismaClient) -> _UserEnvVarsTransaction:
     manager: Final[_UserEnvVarsTransaction] = prisma_client.db.tx()
+    return manager
+
+
+_CONDITIONAL_WRITE_TX_LIMIT: Final = timedelta(seconds=60)
+
+
+def _conditional_write_transaction(prisma_client: PrismaClient) -> _UserEnvVarsTransaction:
+    """A transaction for a write that otherwise needs none, so it waits on a busy row or pool instead of
+    failing at the client's default limits."""
+    manager: Final[_UserEnvVarsTransaction] = prisma_client.db.tx(
+        max_wait=_CONDITIONAL_WRITE_TX_LIMIT, timeout=_CONDITIONAL_WRITE_TX_LIMIT
+    )
     return manager
 
 
@@ -801,9 +822,10 @@ async def _db_find_mcp_server_rows(
 
 
 async def _db_find_mcp_server_row(
-    prisma_client: PrismaClient, server_id: str
+    prisma_client: PrismaClient, server_id: str, *, use_writer: bool = False
 ) -> "prisma_db_models.LiteLLM_MCPServerTable | None":
-    return await _mcp_server_table_actions(prisma_client).find_unique(where={"server_id": server_id})
+    table: Final = _mcp_server_table_actions(prisma_client, use_writer=use_writer)
+    return await table.find_unique(where={"server_id": server_id})
 
 
 MCP_CATALOG_REVISION_PARAM_NAME: Final = "mcp_catalog"
@@ -1084,13 +1106,35 @@ async def delete_mcp_server_from_virtualkey():
     """
 
 
+async def _delete_server_row(
+    prisma_client: PrismaClient,
+    server_id: str,
+    drop_grants: "Callable[[Prisma, prisma_db_models.LiteLLM_MCPServerTable], Awaitable[None]] | None",
+) -> "prisma_db_models.LiteLLM_MCPServerTable | None":
+    if drop_grants is None:
+        return await MCPServerRepository(prisma_client).table.delete(where={"server_id": server_id})
+    async with prisma_client.tx() as tx:
+        rows: Final[TableActions[prisma_db_models.LiteLLM_MCPServerTable]] = getattr(tx, MCPServerRepository.table_name)
+        deleted_server: Final = await rows.delete(where={"server_id": server_id})
+        if deleted_server is not None:
+            await drop_grants(tx, deleted_server)
+    if deleted_server is not None:
+        await publish_config_change_for_object_type(MCPServerRepository.table_name)
+    return deleted_server
+
+
 async def delete_mcp_server(
     prisma_client: PrismaClient,
     server_id: str,
     invalidate_token_cache: Callable[[str, str], Awaitable[None]] | None = None,
+    *,
+    drop_grants: "Callable[[Prisma, prisma_db_models.LiteLLM_MCPServerTable], Awaitable[None]] | None" = None,
 ) -> LiteLLM_MCPServerTable | None:
     """
     Delete the mcp server from the db by server_id
+
+    drop_grants runs on the transaction that deletes the row, with the row as deleted, so grants
+    that name the server by id, alias or name go away with it or not at all.
 
     The server-row delete is the commit point. Per-user credential and env var
     rows have no FK cascade, so they are cleaned up afterwards on a best-effort
@@ -1107,11 +1151,7 @@ async def delete_mcp_server(
 
     Returns the deleted mcp server record if it exists, otherwise None
     """
-    deleted_server: Final = await MCPServerRepository(prisma_client).table.delete(
-        where={
-            "server_id": server_id,
-        },
-    )
+    deleted_server: Final = await _delete_server_row(prisma_client, server_id, drop_grants)
     if deleted_server is not None:
         credential_user_ids: list[str] = []
         try:
@@ -1362,42 +1402,79 @@ def _validate_mcp_protocol_write(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+async def _update_matching_revision(
+    table: "TableActions[prisma_db_models.LiteLLM_MCPServerTable]",
+    server_id: str,
+    expected_updated_at: datetime,
+    data: Mapping[str, object],
+) -> "prisma_db_models.LiteLLM_MCPServerTable | None":
+    """Write only if the row is still at ``expected_updated_at``. ``table`` must belong to a transaction,
+    so the saved row is read back from the primary."""
+    changed: Final = await table.update_many(
+        where={"server_id": server_id, "updated_at": expected_updated_at}, data=data
+    )
+    if not changed:
+        return None
+    saved: Final = await table.find_unique(where={"server_id": server_id})
+    if saved is None:
+        raise RuntimeError("Could not read back the updated MCP server inside its write transaction")
+    return saved
+
+
 async def _update_mcp_server_row(
     prisma_client: PrismaClient,
     *,
     server_id: str,
     data_dict: Mapping[str, object],
     expected_updated_at: datetime | None = None,
+    stamp_oauth_urls: Callable[[MCPInfo | None, "prisma_db_models.LiteLLM_MCPServerTable"], MCPInfo | None]
+    | None = None,
 ) -> "prisma_db_models.LiteLLM_MCPServerTable | McpServerWriteFailure | None":
     identifier_write: Final = any(field in data_dict for field in ("server_name", "alias"))
-    protocol_write: Final = bool({"transport", "mcp_info"}.intersection(data_dict))
+    protocol_write: Final = stamp_oauth_urls is not None or bool({"transport", "mcp_info"}.intersection(data_dict))
+
+    def _stamped_data(stored: "prisma_db_models.LiteLLM_MCPServerTable") -> Mapping[str, object]:
+        if stamp_oauth_urls is None:
+            return data_dict
+        raw_info: Final = stored.mcp_info
+        adapter: Final = TypeAdapter[dict[str, object] | None](dict[str, object] | None)
+        current_info: Final = (
+            adapter.validate_json(raw_info) if isinstance(raw_info, str) else adapter.validate_python(raw_info)
+        )
+        stamped: Final = stamp_oauth_urls(current_info, stored)
+        if stamped is not None and ("mcp_info" in data_dict or stamped != current_info):
+            return {**data_dict, "mcp_info": safe_dumps(stamped)}
+        return data_dict
 
     async def _update(
         table: "TableActions[prisma_db_models.LiteLLM_MCPServerTable]",
     ) -> "prisma_db_models.LiteLLM_MCPServerTable | None":
-        if protocol_write:
-            stored: Final = await table.find_unique(where={"server_id": server_id})
-            if stored is None:
-                return None
-            _validate_mcp_protocol_write(stored, data_dict)
+        stored: Final = await table.find_unique(where={"server_id": server_id}) if protocol_write else None
+        if protocol_write and stored is None:
+            return None
+        update_data: Final = _stamped_data(stored) if stored is not None else data_dict
+        if stored is not None:
+            _validate_mcp_protocol_write(stored, update_data)
         if expected_updated_at is not None:
-            changed: Final = await table.update_many(
-                where={"server_id": server_id, "updated_at": expected_updated_at}, data=data_dict
-            )
-            return await table.find_unique(where={"server_id": server_id}) if changed else None
+            return await _update_matching_revision(table, server_id, expected_updated_at, update_data)
         return await table.update(
             where={"server_id": server_id},
-            data=data_dict,
+            data=update_data,
         )
 
     binding_write: Final = not _BINDING_FLOW_FIELDS.isdisjoint(data_dict)
 
     if not identifier_write and not protocol_write and not binding_write:
-        return await _update(_mcp_server_table_actions(prisma_client))
+        if expected_updated_at is None:
+            return await _update(_mcp_server_table_actions(prisma_client))
+        async with _conditional_write_transaction(prisma_client) as tx:
+            return await _update(tx.litellm_mcpservertable)
     if "alias" in data_dict and not data_dict["alias"] and "server_name" not in data_dict:
         # Clearing the alias drops the prefix to the stored server_name, which
         # may already belong to another row, so that name needs the check too.
-        existing: Final = await _db_find_mcp_server_row(prisma_client, server_id)
+        existing: Final = await _db_find_mcp_server_row(
+            prisma_client, server_id, use_writer=expected_updated_at is not None
+        )
         if existing is None:
             return None
         return await _mcp_server_write_if_identifier_free(
@@ -1426,6 +1503,8 @@ async def update_mcp_server(
     touched_by: str,
     fields_set: set[str] | None = None,
     expected_updated_at: datetime | None = None,
+    *,
+    stamp_oauth_urls: bool = False,
 ) -> LiteLLM_MCPServerTable | McpServerWriteFailure | None:
     """
     Update a new mcp server record in the db
@@ -1450,7 +1529,9 @@ async def update_mcp_server(
     url_provided: Final = "url" in prepared_data and prepared_data["url"] is not None
     issuer_provided: Final = "issuer" in prepared_data
     if data.auth_type or has_credentials or explicit_te_write or url_provided or issuer_provided:
-        existing = await _db_find_mcp_server_row(prisma_client, data.server_id)
+        existing = await _db_find_mcp_server_row(
+            prisma_client, data.server_id, use_writer=expected_updated_at is not None
+        )
 
     auth_type_changed: Final = bool(
         data.auth_type
@@ -1576,11 +1657,21 @@ async def update_mcp_server(
 
         data_dict["credentials"] = Json(None)
 
+    def _stamp_oauth_urls(info: MCPInfo | None, stored: object) -> MCPInfo | None:
+        return stamp_admin_oauth_url_trust(
+            data.mcp_info if "mcp_info" in prepared_data else info,
+            payload=data,
+            existing_mcp_info=info,
+            existing_record=stored,
+            fields_set=data.model_fields_set if fields_set is None else fields_set,
+        )
+
     updated_mcp_server: Final = await _update_mcp_server_row(
         prisma_client,
         server_id=data.server_id,
         data_dict=data_dict,
         expected_updated_at=expected_updated_at,
+        stamp_oauth_urls=_stamp_oauth_urls if stamp_oauth_urls else None,
     )
 
     if isinstance(updated_mcp_server, McpServerWriteFailure):
@@ -1589,14 +1680,16 @@ async def update_mcp_server(
     return LiteLLM_MCPServerTable.model_validate(updated_mcp_server.model_dump()) if updated_mcp_server else None
 
 
-async def get_mcp_server_oauth_client_credentials(prisma_client: PrismaClient, server_id: str) -> object | None:
+async def get_mcp_server_oauth_client_credentials(
+    prisma_client: PrismaClient, server_id: str, *, use_writer: bool = False
+) -> object | None:
     """Read the persisted (encrypted) DCR OAuth client blob for a server from the
     server-scoped store, or None. Config.yaml-declared servers have no
     LiteLLM_MCPServerTable row, so their dynamically registered client lives here keyed
     by server_id. The returned value is the raw credentials blob for
     ``_get_persisted_dcr_credentials`` to parse."""
     row: Final[prisma_db_models.LiteLLM_MCPServerOAuthClient | None] = await _oauth_client_table_actions(
-        prisma_client
+        prisma_client, use_writer=use_writer
     ).find_unique(where={"server_id": server_id})
     if row is None:
         return None
@@ -2410,11 +2503,15 @@ async def refresh_user_oauth_token(
             "refresh_token": refresh_token,
             **token_request.body,
         }
+        pinned_ips: Final = await validate_mcp_oauth_endpoint(token_url, server, "token")
         async_client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.Oauth2Check)
-        response: Final = await async_client.post(
+        response: Final = await post_mcp_oauth_endpoint(
+            async_client,
             token_url,
+            pinned_ips=pinned_ips,
             headers={"Accept": "application/json", **token_request.headers},
             data=token_data,
+            follow_redirects=should_follow_mcp_oauth_redirects(),
         )
         response.raise_for_status()
         body: Final[_OAuthTokenRefreshResponse] = response.json()

@@ -39,6 +39,7 @@ from litellm.integrations.otel.model.utils import (
 )
 from litellm.integrations.otel.routing import RoutingAttributeValue, routing_decision_attributes
 from litellm.litellm_core_utils.core_helpers import SupportsGet, as_object_list, iter_items, json_contains, require_get
+from litellm.litellm_core_utils.provider_error_fields import redact_prompt_fields_from_provider_error
 from litellm.types.llms.anthropic import claude_hosted_web_tool_call
 from litellm.types.logged_response import (
     LoggedChatResponse,
@@ -237,6 +238,7 @@ class SpanError:
     code: str | None = None
     stack_trace: str | None = None
     llm_provider: str | None = None
+    provider_specific_fields: str | None = None
 
 
 @dataclass(frozen=True)
@@ -522,7 +524,7 @@ class LLMCallSpanData:
             request_params=LLMRequestParams.from_model_parameters(params),
             usage=LLMUsage.from_standard_logging_payload(payload),
             finish_reasons=finish_reasons,
-            error=_parse_error(payload),
+            error=_parse_error(payload, capture_content=capture_content),
             response_cost=None if cost_lookup_failed else as_float(payload.get("response_cost")),
             cost=LLMCost.from_breakdown(cast("Mapping[str, object] | None", payload.get("cost_breakdown"))),
             server=None if cache_hit else ServerInfo.from_api_base(context.api_base),
@@ -632,7 +634,7 @@ class MCPToolCallSpanData:
             result_json=(
                 _json_or_none(meta.get("result")) if capture_content and meta.get("result") is not None else None
             ),
-            error=_parse_error(payload),
+            error=_parse_error(payload, capture_content=capture_content),
             response_cost=as_float(payload.get("response_cost")),
             identity=RequestContext.from_standard_logging_payload(payload).identity,
         )
@@ -695,7 +697,7 @@ class MCPListToolsSpanData:
         return cls(
             method=MCPMethod.TOOLS_LIST.value,
             session_id=None,
-            error=_parse_error(payload),
+            error=_parse_error(payload, capture_content=capture_content),
             identity=RequestContext.from_standard_logging_payload(payload).identity,
         )
 
@@ -1074,17 +1076,27 @@ def _responses_finish_reason(response: Mapping[str, object], has_tool_calls: boo
     return "content_filter" if reason == "content_filter" else "length"
 
 
-def _parse_error(payload: StandardLoggingPayload) -> SpanError | None:
+def _parse_error(payload: StandardLoggingPayload, *, capture_content: bool = False) -> SpanError | None:
     """A ``SpanError`` for a failed request, or ``None`` on success."""
     if payload.get("status") != "failure":
         return None
     info: Final = cast(Mapping[str, object], payload.get("error_information") or {})
+    provider_fields: Final = info.get("provider_specific_fields")
+    serialized_provider_fields: Final = (
+        json.dumps(
+            provider_fields if capture_content else redact_prompt_fields_from_provider_error(provider_fields),
+            default=str,
+        )
+        if provider_fields
+        else None
+    )
     return SpanError(
         error_type=as_str(info.get("error_class")) or as_str(info.get("error_code")),
         message=as_str(info.get("error_message")) or as_str(payload.get("error_str")),
         code=as_str(info.get("error_code")),
         stack_trace=as_str(info.get("traceback")),
         llm_provider=as_str(info.get("llm_provider")),
+        provider_specific_fields=serialized_provider_fields,
     )
 
 

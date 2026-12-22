@@ -19,6 +19,7 @@ import deepinfraLogo from "../../public/assets/logos/deepinfra.png";
 import opencodeLogo from "../../public/assets/moyai/logos/opencode.svg";
 import deepseekLogo from "../../public/assets/logos/deepseek.svg";
 import edenaiLogo from "../../public/assets/logos/edenai.svg";
+import eevoLogo from "../../public/assets/logos/eevo.png";
 import elevenlabsLogo from "../../public/assets/logos/elevenlabs.png";
 import falAiLogo from "../../public/assets/logos/fal_ai.jpg";
 import featherlessLogo from "../../public/assets/logos/featherless.svg";
@@ -86,6 +87,7 @@ export enum Providers {
   AIOHTTP_OPENAI = "Aiohttp Openai",
   Anthropic = "Anthropic",
   ANTHROPIC_TEXT = "Anthropic Text",
+  ANTHROPIC_GOOGLE_CLOUD = "Anthropic on Google Cloud",
   AssemblyAI = "AssemblyAI",
   AUTO_ROUTER = "Auto Router",
   Bedrock = "Amazon Bedrock",
@@ -97,6 +99,7 @@ export enum Providers {
   AZURE_TEXT = "Azure Text",
   BASETEN = "Baseten",
   Bespoke = "Bespoke Nimble",
+  Bivia = "Bivia (Articul8)",
   BYTEZ = "Bytez",
   Cerebras = "Cerebras",
   CHATGPT = "ChatGPT Subscription",
@@ -119,6 +122,7 @@ export enum Providers {
   DOCKER_MODEL_RUNNER = "Docker Model Runner",
   DOTPROMPT = "Dotprompt",
   EDENAI = "Eden AI",
+  Eevo = "Eevo",
   ElevenLabs = "ElevenLabs",
   EMPIRIOLABS = "EmpirioLabs AI",
   EMPOWER = "Empower",
@@ -225,6 +229,7 @@ export const provider_map: Record<string, string> = {
   AIOHTTP_OPENAI: "aiohttp_openai",
   Anthropic: "anthropic",
   ANTHROPIC_TEXT: "anthropic_text",
+  ANTHROPIC_GOOGLE_CLOUD: "anthropic_google_cloud",
   AssemblyAI: "assemblyai",
   AUTO_ROUTER: "auto_router",
   Azure: "azure",
@@ -235,6 +240,7 @@ export const provider_map: Record<string, string> = {
   Bedrock: "bedrock",
   BedrockMantle: "bedrock_mantle",
   Bespoke: "bespoke",
+  Bivia: "bivia",
   BYTEZ: "bytez",
   Cerebras: "cerebras",
   CHATGPT: "chatgpt",
@@ -257,6 +263,7 @@ export const provider_map: Record<string, string> = {
   DOCKER_MODEL_RUNNER: "docker_model_runner",
   DOTPROMPT: "dotprompt",
   EDENAI: "edenai",
+  Eevo: "eevo",
   ElevenLabs: "elevenlabs",
   EMPIRIOLABS: "empiriolabs",
   EMPOWER: "empower",
@@ -355,7 +362,12 @@ export const provider_map: Record<string, string> = {
   ZeroGPU: "zerogpu",
 };
 
-const standaloneSubproviderSlugs = new Set<string>(["bedrock_mantle", "meta_llama", "perplexity_orchestrator"]);
+const standaloneSubproviderSlugs = new Set<string>([
+  "anthropic_google_cloud",
+  "bedrock_mantle",
+  "meta_llama",
+  "perplexity_orchestrator",
+]);
 
 export const resolveLitellmProviderSlug = (provider: string): string =>
   provider_map[provider] ?? provider.toLowerCase();
@@ -370,6 +382,7 @@ export const providerLogoMap: Partial<Record<Providers, string>> = {
   [Providers.AIOHTTP_OPENAI]: openaiSmallLogo.src,
   [Providers.Anthropic]: anthropicLogo.src,
   [Providers.ANTHROPIC_TEXT]: anthropicLogo.src,
+  [Providers.ANTHROPIC_GOOGLE_CLOUD]: anthropicLogo.src,
   [Providers.AssemblyAI]: assemblyaiSmallLogo.src,
   [Providers.Azure]: microsoftAzureLogo.src,
   [Providers.Azure_AI_Studio]: microsoftAzureLogo.src,
@@ -393,6 +406,7 @@ export const providerLogoMap: Partial<Record<Providers, string>> = {
   [Providers.Deepgram]: deepgramLogo.src,
   [Providers.DeepInfra]: deepinfraLogo.src,
   [Providers.EDENAI]: edenaiLogo.src,
+  [Providers.Eevo]: eevoLogo.src,
   [Providers.ElevenLabs]: elevenlabsLogo.src,
   [Providers.FalAI]: falAiLogo.src,
   [Providers.FEATHERLESS_AI]: featherlessLogo.src,
@@ -502,6 +516,7 @@ const providerPlaceholderMap: Partial<Record<Providers, string>> = {
   [Providers.AIML]: "aiml/flux-pro/v1.1",
   [Providers.AIAND]: "aiand/openai/gpt-oss-120b",
   [Providers.Anthropic]: "claude-3-opus",
+  [Providers.ANTHROPIC_GOOGLE_CLOUD]: "anthropic_google_cloud/claude-opus-5-5",
   [Providers.Azure]: "my-deployment",
   [Providers.Azure_AI_Studio]: "azure_ai/command-r-plus",
   [Providers.Azure_Speech]: "azure_speech/short-audio",
@@ -512,6 +527,7 @@ const providerPlaceholderMap: Partial<Record<Providers, string>> = {
   [Providers.Cursor]: "cursor/claude-4-sonnet",
   [Providers.DeepInfra]: "deepinfra/<any-model-on-deepinfra>",
   [Providers.EDENAI]: "edenai/openai/gpt-mini-latest",
+  [Providers.Eevo]: "eevo/eevo-1",
   [Providers.EMPIRIOLABS]: "empiriolabs/aplomb-1",
   [Providers.FalAI]: "fal_ai/fal-ai/flux-pro/v1.1-ultra",
   [Providers.Google_AI_Studio]: "gemini-pro",
@@ -527,6 +543,7 @@ const providerPlaceholderMap: Partial<Record<Providers, string>> = {
   [Providers.Sail]: "sail/openai/gpt-oss-120b",
   [Providers.SCX_AI]: "scx-ai/GLM-5.2",
   [Providers.Bespoke]: "bespoke/nimble",
+  [Providers.Bivia]: "bivia/dec-1",
   [Providers.Laya]: "laya/english",
   [Providers.Snowflake]: "snowflake/mistral-7b",
   [Providers.StrandsDecider]: "strands_decider/strands-decider-2B-hobson-v19",
