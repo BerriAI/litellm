@@ -84,6 +84,8 @@ class AzureFoundryFluxImageGenerationConfig(GPTImageGenerationConfig):
     def raise_if_flux2_refused(model: str | None, raw_response: httpx.Response) -> None:
         if model is None or not AzureFoundryFluxImageGenerationConfig.is_flux2_model(model):
             return
+        if b"refusal" not in raw_response.content:
+            return
         try:
             body: Final = _JSON_OBJECT.validate_json(raw_response.content)
         except ValueError:
