@@ -41,6 +41,7 @@ from litellm.integrations.otel.model.semconv import (
     resolve_provider,
 )
 from litellm.integrations.otel.model.utils import to_seconds
+from litellm.litellm_core_utils.batch_utils import defers_batch_cost
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, require_attributes
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
@@ -108,10 +109,8 @@ def create_genai_metrics(meter: Meter) -> GenAIMetrics:
     )
 
 
-# A metric datapoint's attributes. Values are the strings the recorder builds, except
-# the request model, which is whatever the caller passed and may be absent.
-MetricAttributes: TypeAlias = Mapping[str, "str | None"]
-_LabelSet: TypeAlias = tuple[tuple[str, "str | None"], ...]
+MetricAttributes: TypeAlias = Mapping[str, str]
+_LabelSet: TypeAlias = tuple[tuple[str, str], ...]
 
 ERROR_TYPE_FALLBACK: Final = "_OTHER"
 
@@ -194,6 +193,7 @@ class _MetricKwargs(TypedDict, total=False):
     call_type: ReadOnly[str | None]
     litellm_params: ReadOnly[Mapping[str, object] | None]
     response_cost: ReadOnly[float | None]
+    response_price_is_known: ReadOnly[bool]
     completion_start_time: ReadOnly[datetime | float | str | None]
     api_call_start_time: ReadOnly[datetime | float | str | None]
     end_time: ReadOnly[datetime | float | str | None]
@@ -293,7 +293,12 @@ class GenAIMetricRecorder:
             self._record_token_usage(response_obj, common_attrs)
 
         cost: Final = kwargs.get("response_cost")
-        if cost:
+        cost_is_not_this_calls: Final = (
+            usage_is_replayed
+            or defers_batch_cost(kwargs, response_obj)
+            or kwargs.get("response_price_is_known") is False
+        )
+        if cost is not None and not cost_is_not_this_calls:
             self._metrics.token_cost.record(cost, attributes=common_attrs)
 
         self._record_time_to_first_token(kwargs, common_attrs)
@@ -415,7 +420,9 @@ class GenAIMetricRecorder:
         only narrow it. An operator who names an excluded attribute in an include
         list gets nothing for it rather than reintroducing an unbounded label.
         """
-        return {k: v for k, v in self._common_attributes(kwargs).items() if k in METRIC_ATTRIBUTE_CEILING}
+        return {
+            k: v for k, v in self._common_attributes(kwargs).items() if k in METRIC_ATTRIBUTE_CEILING and v is not None
+        }
 
     def _ensure_filter(self) -> None:
         if self._filter_resolved:

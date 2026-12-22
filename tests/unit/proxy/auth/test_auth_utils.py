@@ -3,6 +3,7 @@ Unit tests for auth_utils functions related to rate limiting and customer ID ext
 """
 
 import base64
+import json
 import traceback
 import logging
 import time
@@ -6211,6 +6212,25 @@ class TestIsRequestBodySafeBlocksVertexTargetOverrides:
         with pytest.raises(ValueError, match=r"vertex_location|api_base"):
             is_request_body_safe(request_body, {}, router, model, route="/v1/chat/completions")
 
+    def test_claude_on_google_cloud_needs_the_vertex_opt_in(self) -> None:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "claude-gcp",
+                    "litellm_params": {"model": "anthropic_google_cloud/claude-haiku-5-5", "workspace_id": "wrkspc_1"},
+                }
+            ]
+        )
+
+        with pytest.raises(ValueError, match="vertex_project"):
+            is_request_body_safe(
+                {"model": "claude-gcp", "vertex_project": "other-project"},
+                {},
+                router,
+                "claude-gcp",
+                route="/v1/chat/completions",
+            )
+
     def test_many_fallback_entries_on_one_wildcard_are_checked_in_linear_time(self) -> None:
         router: Final = Router(
             model_list=[{"model_name": "*", "litellm_params": {"model": "openai/*", "api_key": "k"}}]
@@ -6533,6 +6553,16 @@ def test_get_model_from_request_vertex_ai_passthrough(request_data, route, expec
 
     model = get_model_from_request(request_data, route)
     assert model == expected_model
+
+
+def test_request_cannot_select_subscription_billing() -> None:
+    with pytest.raises(ValueError, match="anthropic_auth_type"):
+        is_request_body_safe(
+            request_body={"model": "anthropic/claude-sonnet-5-5", "anthropic_auth_type": "claude_subscription"},
+            general_settings={},
+            llm_router=None,
+            model="anthropic/claude-sonnet-5-5",
+        )
 
 
 @pytest.mark.parametrize(
@@ -7631,3 +7661,268 @@ async def test_per_request_group_alias_accepts_grant_for_the_group_served_by_the
         llm_router=router,
     )
     assert target == "regional"
+
+
+_SAP_KEY: Final = {
+    "url": "http://auth.invalid",
+    "clientid": "c",
+    "clientsecret": "s",
+    "serviceurls": {"AI_API_URL": "http://api.invalid"},
+}
+_SAP_KEY_TEXT: Final = json.dumps(_SAP_KEY)
+_GDC_KEY_TEXT: Final = json.dumps({"type": "gdch_service_account", "project": "p", "private_key": "k"})
+_OTHER_GOOGLE_KEY_TEXT: Final = json.dumps({"type": "service_account", "project": "p", "private_key": "k"})
+_CUSTOM_KEY_TEXT: Final = json.dumps({"project": "p", "region": "r"})
+_DOCUMENT_REFUSAL: Final = "api_key is not allowed in request body.*allow_client_side_credentials: true"
+_DOCUMENTS: Final = {
+    "sap-text": _SAP_KEY_TEXT,
+    "sap-dict": _SAP_KEY,
+    "sap-wrapped": json.dumps({"credentials": _SAP_KEY}),
+    "sap-double-encoded": json.dumps(_SAP_KEY_TEXT),
+    "sap-resource-group-only": json.dumps({"resource_group": "rg-other"}),
+    "gdc-text": _GDC_KEY_TEXT,
+    "google-service-account": _OTHER_GOOGLE_KEY_TEXT,
+    "custom": _CUSTOM_KEY_TEXT,
+    "empty-object": {},
+    "whitespace": '  {"project": "p"}  ',
+    "custom-double-encoded": json.dumps(_CUSTOM_KEY_TEXT),
+    "binary": _CUSTOM_KEY_TEXT.encode(),
+}
+_OPERATOR_KEY: Final = "operator-key"
+_DOCUMENT_DEPLOYMENTS: Final = (
+    {"model_name": "sap-grp", "litellm_params": {"model": "sap/gpt-4o", "api_key": _OPERATOR_KEY}},
+    {"model_name": "gdc-grp", "litellm_params": {"model": "gdc/model-a", "api_key": _OPERATOR_KEY}},
+    {"model_name": "openai-grp", "litellm_params": {"model": "openai/gpt-4o", "api_key": _OPERATOR_KEY}},
+    {
+        "model_name": "sap-opt-in",
+        "litellm_params": {"model": "sap/gpt-4o", "api_key": "k", "configurable_clientside_auth_params": ["api_key"]},
+    },
+    {
+        "model_name": "gdc-opt-in",
+        "litellm_params": {"model": "gdc/model-a", "api_key": "k", "configurable_clientside_auth_params": ["api_key"]},
+    },
+    {
+        "model_name": "openai-opt-in",
+        "litellm_params": {
+            "model": "openai/gpt-4o",
+            "api_key": "k",
+            "configurable_clientside_auth_params": ["api_key"],
+        },
+    },
+    {
+        "model_name": "openai-base-only",
+        "litellm_params": {
+            "model": "openai/gpt-4o",
+            "api_key": "k",
+            "configurable_clientside_auth_params": [{"api_base": ".*"}],
+        },
+    },
+)
+_NO_FALLBACKS: Final = "no-fallbacks"
+_OPT_IN_FALLS_BACK_TO_SAP: Final = "opt-in-falls-back-to-sap"
+_OPT_IN_FALLS_BACK_TO_OPTED_IN: Final = "opt-in-falls-back-to-opted-in"
+_OPT_IN_CONTEXT_WINDOW_FALLS_BACK_TO_SAP: Final = "opt-in-context-window-falls-back-to-sap"
+_OPT_IN_CONTENT_POLICY_FALLS_BACK_TO_SAP: Final = "opt-in-content-policy-falls-back-to-sap"
+_ROUTER_FALLBACKS: Final[dict[str, dict[str, object]]] = {
+    _OPT_IN_FALLS_BACK_TO_SAP: {"fallbacks": [{"openai-opt-in": ["sap-grp"]}]},
+    _OPT_IN_FALLS_BACK_TO_OPTED_IN: {"fallbacks": [{"openai-opt-in": ["sap-opt-in", "gdc-opt-in"]}]},
+    _OPT_IN_CONTEXT_WINDOW_FALLS_BACK_TO_SAP: {"context_window_fallbacks": [{"openai-opt-in": ["sap-grp"]}]},
+    _OPT_IN_CONTENT_POLICY_FALLS_BACK_TO_SAP: {"content_policy_fallbacks": [{"openai-opt-in": ["sap-grp"]}]},
+}
+_PROXY_WIDE_OPT_IN: Final = {"allow_client_side_credentials": True}
+
+
+def _document_router(kind: str | None) -> Router | None:
+    if kind is None:
+        return None
+    return Router(model_list=list(_DOCUMENT_DEPLOYMENTS), **_ROUTER_FALLBACKS.get(kind, {}))
+
+
+def _is_safe(body: Mapping[str, object], router: str | None, settings: Mapping[str, object]) -> bool:
+    return is_request_body_safe(
+        request_body=dict(body),
+        general_settings=dict(settings),
+        llm_router=_document_router(router),
+        model=str(body.get("model") or ""),
+    )
+
+
+def _assert_refused(body: Mapping[str, object], router: str | None, settings: Mapping[str, object]) -> None:
+    with pytest.raises(ValueError, match=_DOCUMENT_REFUSAL):
+        _is_safe(body, router, settings)
+
+
+_OTHER_MODEL_FALLBACK: Final = [{"model": "openai-grp", "custom_llm_provider": "openai"}]
+
+
+@pytest.mark.parametrize("document", _DOCUMENTS.values(), ids=_DOCUMENTS.keys())
+@pytest.mark.parametrize("router", [_NO_FALLBACKS, None])
+@pytest.mark.parametrize(
+    "routing",
+    [
+        {"model": "openai-grp"},
+        {"model": "sap-grp"},
+        {"model": "gdc-grp"},
+        {"model": "sap/gpt-4o"},
+        {"model": "model-a"},
+        {"model": ""},
+        {"model": None},
+        {},
+        {"model": "openai-grp", "fallbacks": _OTHER_MODEL_FALLBACK},
+        {"model": "openai-grp", "context_window_fallbacks": _OTHER_MODEL_FALLBACK},
+        {"model": "openai-grp", "content_policy_fallbacks": _OTHER_MODEL_FALLBACK},
+        {"model": "openai-grp", "router_settings_override": {"fallbacks": _OTHER_MODEL_FALLBACK}},
+    ],
+    ids=[
+        "non-provider-group",
+        "sap-group",
+        "gdc-group",
+        "sap-model-name",
+        "unknown-model",
+        "empty-model",
+        "null-model",
+        "no-model",
+        "fallbacks",
+        "context-window-fallbacks",
+        "content-policy-fallbacks",
+        "router-override-fallbacks",
+    ],
+)
+def test_a_credential_document_in_api_key_is_refused_whatever_the_model(
+    document: object, router: str | None, routing: Mapping[str, object]
+) -> None:
+    _assert_refused({**routing, "api_key": document}, router, {})
+
+
+@pytest.mark.parametrize("document", _DOCUMENTS.values(), ids=_DOCUMENTS.keys())
+@pytest.mark.parametrize(
+    ("routing", "router"),
+    [
+        ({"model": "openai-grp"}, _NO_FALLBACKS),
+        ({"model": "model-a"}, None),
+        ({}, _NO_FALLBACKS),
+        ({"model": None}, None),
+    ],
+)
+def test_a_credential_document_in_api_key_is_accepted_with_proxy_opt_in(
+    document: object, routing: Mapping[str, object], router: str | None
+) -> None:
+    assert _is_safe({**routing, "api_key": document}, router, _PROXY_WIDE_OPT_IN) is True
+
+
+@pytest.mark.parametrize("document", [_SAP_KEY_TEXT, _GDC_KEY_TEXT, _CUSTOM_KEY_TEXT], ids=["sap", "gdc", "custom"])
+@pytest.mark.parametrize(
+    ("routing", "router"),
+    [
+        ({"model": "openai-grp"}, _NO_FALLBACKS),
+        ({"model": "openai-opt-in"}, _NO_FALLBACKS),
+        ({"model": "sap-opt-in"}, _NO_FALLBACKS),
+        ({"model": "gdc-opt-in"}, _NO_FALLBACKS),
+        ({"model": "openai-opt-in", "fallbacks": ["sap-opt-in"]}, _NO_FALLBACKS),
+        ({"model": "openai-base-only"}, _NO_FALLBACKS),
+        ({"model": "model-a"}, _NO_FALLBACKS),
+        ({"model": None}, _NO_FALLBACKS),
+        ({}, _NO_FALLBACKS),
+        ({"model": "openai-opt-in"}, _OPT_IN_FALLS_BACK_TO_SAP),
+        ({"model": "openai-opt-in"}, _OPT_IN_FALLS_BACK_TO_OPTED_IN),
+        ({"model": "openai-opt-in", "fallbacks": ["sap-grp"]}, _NO_FALLBACKS),
+        ({"model": "openai-opt-in", "context_window_fallbacks": ["sap-grp"]}, _NO_FALLBACKS),
+        ({"model": "openai-opt-in", "content_policy_fallbacks": ["sap-grp"]}, _NO_FALLBACKS),
+        ({"model": "openai-opt-in", "fallbacks": [{"model": "gdc-grp"}]}, _NO_FALLBACKS),
+        ({"model": "openai-opt-in"}, _OPT_IN_CONTEXT_WINDOW_FALLS_BACK_TO_SAP),
+        ({"model": "openai-opt-in"}, _OPT_IN_CONTENT_POLICY_FALLS_BACK_TO_SAP),
+    ],
+    ids=[
+        "no-opt-in",
+        "opt-in-on-a-non-provider-group",
+        "opt-in-on-the-sap-group",
+        "opt-in-on-the-gdc-group",
+        "opt-in-on-the-group-and-its-fallback",
+        "opt-in-for-api-base-only",
+        "unknown-model",
+        "null-model",
+        "no-model",
+        "opt-in-does-not-cover-a-router-fallback-group",
+        "opt-in-on-all-router-groups",
+        "opt-in-does-not-cover-a-request-fallback-group",
+        "opt-in-does-not-cover-a-context-window-fallback-group",
+        "opt-in-does-not-cover-a-content-policy-fallback-group",
+        "opt-in-does-not-cover-a-fallback-target-group",
+        "opt-in-does-not-cover-a-router-context-window-fallback-group",
+        "opt-in-does-not-cover-a-router-content-policy-fallback-group",
+    ],
+)
+def test_the_per_group_opt_in_does_not_accept_a_credential_document(
+    document: str, routing: Mapping[str, object], router: str
+) -> None:
+    _assert_refused({**routing, "api_key": document}, router, {})
+
+
+@pytest.mark.parametrize("document", [_SAP_KEY_TEXT, _GDC_KEY_TEXT, _CUSTOM_KEY_TEXT], ids=["sap", "gdc", "custom"])
+def test_a_credential_document_with_a_null_body_model_is_refused_as_a_rejected_request(document: str) -> None:
+    with pytest.raises(ValueError, match=_DOCUMENT_REFUSAL):
+        is_request_body_safe(
+            request_body={"model": None, "api_key": document},
+            general_settings={},
+            llm_router=_document_router(_NO_FALLBACKS),
+            model=None,  # type: ignore[arg-type]  # the proxy passes the body's model as sent
+        )
+
+
+@pytest.mark.parametrize("document", [_SAP_KEY_TEXT, _GDC_KEY_TEXT, _CUSTOM_KEY_TEXT], ids=["sap", "gdc", "custom"])
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"allow_client_side_credentials": "true"},
+        {"allow_client_side_credentials": 1},
+        {"allow_client_side_credentials": False},
+        {},
+    ],
+    ids=["quoted-true", "integer", "false", "no-setting"],
+)
+def test_an_opt_in_setting_must_be_true_to_accept_a_credential_document(
+    document: str, settings: Mapping[str, object]
+) -> None:
+    _assert_refused({"model": "openai-grp", "api_key": document}, _NO_FALLBACKS, settings)
+
+
+@pytest.mark.parametrize("document", [_SAP_KEY_TEXT, _GDC_KEY_TEXT, _CUSTOM_KEY_TEXT], ids=["sap", "gdc", "custom"])
+@pytest.mark.parametrize(
+    "nest",
+    [
+        lambda document: {"metadata": {"api_key": document}},
+        lambda document: {"extra_body": {"api_key": document}},
+        lambda document: {"fallbacks": [{"model": "openai-grp", "api_key": document}]},
+        lambda document: {"router_settings_override": {"fallbacks": [{"model": "openai-grp", "api_key": document}]}},
+    ],
+    ids=["metadata", "extra-body", "fallback-target", "router-override-fallback-target"],
+)
+def test_a_credential_document_nested_in_the_request_is_refused_whatever_the_model(
+    document: str, nest: Callable[[str], dict[str, object]]
+) -> None:
+    _assert_refused({"model": "openai-grp", **nest(document)}, _NO_FALLBACKS, {})
+
+
+@pytest.mark.parametrize(
+    "api_key",
+    ["PLAIN_KEY_STUB", "1234", '"token"', "[]", "{opaque}", "", None, 7],
+    ids=["plain-key", "numeric-string", "quoted-token", "array", "malformed-json", "empty", "null", "number"],
+)
+@pytest.mark.parametrize("routing", [{"model": "sap-grp"}, {"model": "gdc-grp"}, {"model": None}, {}])
+def test_an_api_key_that_is_not_a_credential_document_is_accepted_for_any_model(
+    api_key: object, routing: Mapping[str, object]
+) -> None:
+    assert _is_safe({**routing, "api_key": api_key}, _NO_FALLBACKS, {"allow_client_side_credentials": False}) is True
+
+
+def test_a_request_without_an_api_key_is_accepted() -> None:
+    assert _is_safe({"model": "sap-grp", "messages": []}, _NO_FALLBACKS, {}) is True
+
+
+def test_is_request_body_safe_does_not_judge_the_deployment_params_an_admin_stores() -> None:
+    body: Final = {"model_name": "sap-new", "litellm_params": {"model": "sap/gpt-4o", "api_key": _SAP_KEY_TEXT}}
+
+    assert (
+        is_request_body_safe(request_body=body, general_settings={}, llm_router=None, model="", route="/model/new")
+        is True
+    )

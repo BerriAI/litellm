@@ -32,6 +32,7 @@ import { getRequestBaseUrl } from "@/lib/http/runtime";
 import { toast } from "@/lib/toast";
 import { clearTokenCookies } from "@/utils/cookieUtils";
 import { uiHref } from "@/utils/uiHref";
+import { Comments, CommentsButton } from "./Comments";
 import { MarkdownReader } from "./MarkdownReader";
 
 function Message({ title, body }: { title: string; body?: string }) {
@@ -110,11 +111,34 @@ function ArtifactFrameView({
     return () => window.removeEventListener("message", receive);
   }, [artifact.source.format, policy, requestLink]);
 
-  const share = artifact.can_edit && (
-    <Button variant="outline" size="xs" onClick={() => setShareOpen(true)}>
-      <Share2 />
-      {t("artifacts.table.actions.share")}
-    </Button>
+  const article = useRef<HTMLElement>(null);
+  const [discussion, setDiscussion] = useState<{ selection: string; article: HTMLElement | null }>();
+  const [commentsOpen, setCommentsOpen] = useState(false);
+  const openDiscussion = useCallback((selection: string) => {
+    setDiscussion({ selection, article: article.current });
+    setCommentsOpen(true);
+  }, []);
+  const showComments = signedIn && commentsOpen;
+  const share = (
+    <>
+      {signedIn && (
+        <CommentsButton
+          id={artifact.artifact_id}
+          scope={scope}
+          article={article}
+          fingerprint={artifact.content_hash}
+          markdown={artifact.source.format === "markdown"}
+          open={showComments}
+          toggle={() => (discussion ? setCommentsOpen(!showComments) : openDiscussion(""))}
+        />
+      )}
+      {artifact.can_edit && (
+        <Button variant="outline" size="xs" onClick={() => setShareOpen(true)}>
+          <Share2 />
+          {t("artifacts.table.actions.share")}
+        </Button>
+      )}
+    </>
   );
   const owner = artifact.owner_user_email || artifact.owner_user_id;
   const viewers: Record<OpenedArtifact["source"]["format"], (content: string) => ReactNode> = {
@@ -125,6 +149,8 @@ function ArtifactFrameView({
         fingerprint={artifact.content_hash}
         title={artifact.title}
         notice={t("artifacts.reader.author", { owner })}
+        article={article}
+        onComment={signedIn ? openDiscussion : undefined}
         share={share}
         policy={policy}
         requestLink={requestLink}
@@ -136,7 +162,7 @@ function ArtifactFrameView({
           role="note"
           className="flex flex-none items-center justify-between gap-3 border-b bg-muted px-3 py-1.5 text-xs text-foreground"
         >
-          <span>{t("artifacts.viewer.notice", { owner })}</span>
+          <span className="me-auto">{t("artifacts.viewer.notice", { owner })}</span>
           {share}
         </div>
         <iframe
@@ -152,7 +178,19 @@ function ArtifactFrameView({
   };
   return (
     <>
-      {viewers[artifact.source.format](artifact.source.content)}
+      <div className={showComments ? "md:me-96" : undefined}>
+        {viewers[artifact.source.format](artifact.source.content)}
+      </div>
+      {signedIn && discussion && (
+        <Comments
+          open={showComments}
+          id={artifact.artifact_id}
+          fingerprint={artifact.content_hash}
+          scope={scope}
+          discussion={discussion}
+          close={() => setCommentsOpen(false)}
+        />
+      )}
       {destination && (
         <Dialog
           open

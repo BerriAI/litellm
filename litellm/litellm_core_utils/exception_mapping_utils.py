@@ -152,7 +152,7 @@ class ExceptionCheckers:
         """
         Check if an error string indicates a content policy violation error.
         """
-        _lower: Final = error_str.lower()
+        _lower: Final = error_str.lower().replace("\u2019", "'").replace("\\u2019", "'")
         known_exception_substrings: Final = [
             "content_policy_violation",
             "responsibleaipolicyviolation",
@@ -2340,6 +2340,34 @@ def _map_vllm_exception(
             )
 
 
+_AZURE_CONTENT_POLICY_ERROR_CODES: Final = frozenset({"content_policy_violation", "content_filter"})
+_AZURE_CONTENT_POLICY_INNER_ERROR_CODES: Final = frozenset({"ResponsibleAIPolicyViolation", "ContentFiltered"})
+
+
+def _json_object(value: object) -> Mapping[str, object] | None:
+    return value if isinstance(value, dict) else None
+
+
+def _azure_error_code(body: object) -> str | None:
+    """
+    Azure's error code, with every content filter code reported as "content_policy_violation".
+
+    `body` is either the provider's whole JSON body or its "error" object, depending on the HTTP client.
+    """
+    fields: Final = _json_object(body)
+    if fields is None:
+        return None
+    error: Final = _json_object(fields.get("error")) or fields
+    code: Final = error.get("code")
+    inner: Final = _json_object(error.get("inner_error")) or _json_object(error.get("innererror")) or {}
+    inner_code: Final = inner.get("code")
+    if isinstance(inner_code, str) and inner_code in _AZURE_CONTENT_POLICY_INNER_ERROR_CODES:
+        return "content_policy_violation"
+    if not isinstance(code, str):
+        return None
+    return "content_policy_violation" if code in _AZURE_CONTENT_POLICY_ERROR_CODES else code
+
+
 def _map_azure_exception(
     *,
     model: str,
@@ -2358,27 +2386,7 @@ def _map_azure_exception(
         else:
             message = str(original_exception)
 
-    # Azure OpenAI (especially Images) often nests error details under
-    # body["error"]. Detect content policy violations using the structured
-    # payload in addition to string matching.
-    azure_error_code: str | None = None
-    try:
-        body_dict: Final[object] = getattr(original_exception, "body", None) or {}
-        if isinstance(body_dict, dict):
-            if isinstance(body_dict.get("error"), dict):
-                azure_error_code = body_dict["error"].get("code")
-                # Also check inner_error for
-                # ResponsibleAIPolicyViolation which indicates a
-                # content policy violation even when the top-level
-                # code is generic (e.g. "invalid_request_error").
-                if azure_error_code != "content_policy_violation":
-                    _inner: Final = body_dict["error"].get("inner_error") or body_dict["error"].get("innererror")
-                    if isinstance(_inner, dict) and _inner.get("code") == "ResponsibleAIPolicyViolation":
-                        azure_error_code = "content_policy_violation"
-            else:
-                azure_error_code = body_dict.get("code")
-    except Exception:
-        azure_error_code = None
+    azure_error_code: Final = _azure_error_code(getattr(original_exception, "body", None))
 
     if "Internal server error" in error_str:
         raise litellm.InternalServerError(
@@ -3109,7 +3117,7 @@ def exception_type(
                     extra_information=extra_information,
                     request_kwargs=as_str_mapping(extra_kwargs) or _NO_LITELLM_PARAMS,
                 )
-            elif custom_llm_provider == "anthropic" or custom_llm_provider == "anthropic_text":  # one of the anthropics
+            elif custom_llm_provider in ("anthropic", "anthropic_text", "anthropic_google_cloud"):
                 _map_anthropic_exception(
                     model=model,
                     original_exception=mappable_exception,

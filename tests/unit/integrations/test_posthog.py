@@ -225,6 +225,9 @@ async def test_custom_metadata_filters_internal_fields():
                 "custom_field": "should_appear",
                 "endpoint": "/chat/completions",  # internal field - should be filtered
                 "user_api_key_hash": "hash123",  # internal field - should be filtered
+                "user_api_key_user_spend": 2.5,
+                "user_api_key_user_max_budget": 37.5,
+                "user_api_key_user_table_max_budget": 37.5,
                 "headers": {"content-type": "application/json"},  # internal field - should be filtered
                 "model_info": {"id": "123"},  # internal field - should be filtered
             }
@@ -239,6 +242,9 @@ async def test_custom_metadata_filters_internal_fields():
     # Check that internal fields are filtered out
     assert "endpoint" not in event_payload["properties"]
     assert "user_api_key_hash" not in event_payload["properties"]
+    assert "user_api_key_user_spend" not in event_payload["properties"]
+    assert "user_api_key_user_max_budget" not in event_payload["properties"]
+    assert "user_api_key_user_table_max_budget" not in event_payload["properties"]
     assert "headers" not in event_payload["properties"]
     assert "model_info" not in event_payload["properties"]
 
