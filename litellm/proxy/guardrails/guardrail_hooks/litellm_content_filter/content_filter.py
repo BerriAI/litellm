@@ -341,6 +341,11 @@ def _contains_exception_phrase(phrase: str, text: str) -> bool:
     return phrase in text and re.search(_exception_pattern(phrase), text) is not None
 
 
+def _exception_ends_text(phrase: str, text: str) -> bool:
+    tail: Final = text[-(len(phrase) + 4) :]
+    return phrase in tail and re.search(_exception_pattern(phrase) + r"\Z", tail) is not None
+
+
 def _exception_starts_before(phrase: str, text: str, cut: int, from_stream_start: bool) -> bool:
     return phrase in text and any(
         found.start() <= cut and (found.start() > 0 or from_stream_start)
@@ -1141,6 +1146,15 @@ class ContentFilterGuardrail(CustomGuardrail):
         return category_name in excused_categories or (
             category is not None
             and any(_contains_exception_phrase(exception, text_lower) for exception in category.exceptions)
+        )
+
+    def _has_exception_at_end(self, text: str) -> bool:
+        text_lower: Final = text.lower()
+        return any(
+            _exception_ends_text(exception, text_lower)
+            for exception in itertools.chain.from_iterable(
+                category.exceptions for category in self.loaded_categories.values()
+            )
         )
 
     def _categories_excused_before(self, text: str, cut: int, from_stream_start: bool) -> frozenset[str]:
@@ -2353,9 +2367,14 @@ class ContentFilterGuardrail(CustomGuardrail):
                     finally:
                         scan_seconds += time.perf_counter() - scan_started
 
-                    safe_to_yield_len = max(
-                        previous_state.yielded_masked_text_len,
-                        len(masked_text) - (0 if is_final else plan.holdback_chars),
+                    # An exception phrase at the very end may still grow into a longer word
+                    safe_to_yield_len = (
+                        previous_state.yielded_masked_text_len
+                        if not is_final and self._has_exception_at_end(buffered_text)
+                        else max(
+                            previous_state.yielded_masked_text_len,
+                            len(masked_text) - (0 if is_final else plan.holdback_chars),
+                        )
                     )
                     released_text = masked_text[previous_state.yielded_masked_text_len : safe_to_yield_len]
                     if isinstance(choice, TextChoices):

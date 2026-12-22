@@ -1178,6 +1178,22 @@ class TestContentFilterGuardrail:
         assert streamed == "".join(chunks)
 
     @pytest.mark.asyncio
+    async def test_streaming_hook_holds_output_while_an_exception_could_still_grow_into_another_word(self):
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-streaming-open-exception",
+            categories=[{"category": "harmful_illegal_weapons", "enabled": True, "action": "MASK"}],
+            event_hook=GuardrailEventHooks.post_call,
+        )
+        chunks: Final = ["A bomb. " + "plain words here. " * 4 + "bomb squad", "ron."]
+
+        streamed: Final = await self._collect_streamed_text(guardrail, chunks, {})
+
+        whole: Final = await guardrail.apply_guardrail(
+            inputs={"texts": ["".join(chunks)]}, request_data={}, input_type="response"
+        )
+        assert streamed == whole["texts"][0] != "".join(chunks)
+
+    @pytest.mark.asyncio
     async def test_streaming_hook_retries_refused_cut_once_per_context_length(self):
         """
         A single URL that keeps growing crosses every proposed cut, so no cut is
