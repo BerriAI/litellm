@@ -481,7 +481,6 @@
 {"path": "/management/v1/users/bulk", "methods": ["POST"], "category": "management"},
 {"path": "/management/v1/users/bulk_delete", "methods": ["POST"], "category": "management"},
 {"path": "/management/v1/users/me", "methods": ["GET"], "category": "management"},
-{"path": "/management/v1/users/me/permissions", "methods": ["GET"], "category": "management"},
 {"path": "/mcp", "methods": ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"], "category": "inference"},
 {"path": "/mcp-rest/test/connection", "methods": ["POST"], "category": "inference"},
 {"path": "/mcp-rest/test/tools/list", "methods": ["POST"], "category": "inference"},

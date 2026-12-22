@@ -30,7 +30,7 @@ _NOT_FOR_LIMITED_KEYS: Final = frozenset(
 )
 # The table does not exist, or the gateway's database login was never given it.
 _NOT_SET_UP: Final = frozenset({"42P01", "42501"})
-# Its own tracker: a slow role read must not make readiness report a stalled database.
+# Its own tracker, so a slow role read is not counted as a stall of the reads that sign-in needs.
 _STALLS: Final = DBLookupStallTracker()
 
 
