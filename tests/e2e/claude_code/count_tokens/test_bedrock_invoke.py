@@ -49,11 +49,9 @@ from claude_code.http_probe import (
 
 BEDROCK_INVOKE_MODELS = [
     "claude-haiku-5-5-bedrock-invoke",
-    "claude-sonnet-5-5-bedrock-invoke",
-    "claude-opus-5-5-bedrock-invoke",
 ]
-# Fable 5.2 is left out: Bedrock's CountTokens answers 404 "The model
-# 'anthropic.claude-fable-5-2' does not exist", so there is nothing to count against.
+# Sonnet 5.6, Opus 5.6 and Fable 5.2 are left out: Bedrock's CountTokens answers 404 "The model
+# 'anthropic.claude-sonnet-5-6' does not exist" (same for opus-5-6 and fable-5-2), so there is nothing to count against.
 
 
 @pytest.mark.covers("llm.messages.bedrock_invoke.count_tokens.nonstream.works")

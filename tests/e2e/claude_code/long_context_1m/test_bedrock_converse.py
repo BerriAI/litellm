@@ -70,8 +70,8 @@ from claude_code.cli_driver import (
 # Haiku is excluded from this row. See module docstring for the
 # per-cell-aggregator rationale.
 BEDROCK_CONVERSE_MODELS: Sequence[str] = (
-    "claude-sonnet-5-5-bedrock-converse",
-    "claude-opus-5-5-bedrock-converse",
+    "claude-sonnet-5-6-bedrock-converse",
+    "claude-opus-5-6-bedrock-converse",
 )
 
 # Beta header that opts an Anthropic-shape model into the 1M context

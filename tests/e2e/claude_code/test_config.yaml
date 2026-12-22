@@ -30,15 +30,15 @@ model_list:
     litellm_params:
       model: anthropic/claude-haiku-5-5
       api_key: os.environ/ANTHROPIC_API_KEY
-  - model_name: claude-sonnet-5-5
+  - model_name: claude-sonnet-5-6
     litellm_params:
-      model: anthropic/claude-sonnet-5-5
+      model: anthropic/claude-sonnet-5-6
       api_key: os.environ/ANTHROPIC_API_KEY
       extra_headers:
         anthropic-beta: "context-1m-2025-08-07"
-  - model_name: claude-opus-5-5
+  - model_name: claude-opus-5-6
     litellm_params:
-      model: anthropic/claude-opus-5-5
+      model: anthropic/claude-opus-5-6
       api_key: os.environ/ANTHROPIC_API_KEY
       extra_headers:
         anthropic-beta: "context-1m-2025-08-07"
@@ -54,15 +54,15 @@ model_list:
     litellm_params:
       model: bedrock/us.anthropic.claude-haiku-5-5
       aws_region_name: us-east-1
-  - model_name: claude-sonnet-5-5-bedrock-invoke
+  - model_name: claude-sonnet-5-6-bedrock-invoke
     litellm_params:
-      model: bedrock/us.anthropic.claude-sonnet-5-5
+      model: bedrock/us.anthropic.claude-sonnet-5-6
       aws_region_name: us-east-1
       extra_headers:
         anthropic-beta: "context-1m-2025-08-07"
-  - model_name: claude-opus-5-5-bedrock-invoke
+  - model_name: claude-opus-5-6-bedrock-invoke
     litellm_params:
-      model: bedrock/us.anthropic.claude-opus-5-5
+      model: bedrock/us.anthropic.claude-opus-5-6
       aws_region_name: us-east-1
       extra_headers:
         anthropic-beta: "context-1m-2025-08-07"
@@ -73,15 +73,15 @@ model_list:
     litellm_params:
       model: bedrock/converse/us.anthropic.claude-haiku-5-5
       aws_region_name: us-east-1
-  - model_name: claude-sonnet-5-5-bedrock-converse
+  - model_name: claude-sonnet-5-6-bedrock-converse
     litellm_params:
-      model: bedrock/converse/us.anthropic.claude-sonnet-5-5
+      model: bedrock/converse/us.anthropic.claude-sonnet-5-6
       aws_region_name: us-east-1
       extra_headers:
         anthropic-beta: "context-1m-2025-08-07"
-  - model_name: claude-opus-5-5-bedrock-converse
+  - model_name: claude-opus-5-6-bedrock-converse
     litellm_params:
-      model: bedrock/converse/us.anthropic.claude-opus-5-5
+      model: bedrock/converse/us.anthropic.claude-opus-5-6
       aws_region_name: us-east-1
       extra_headers:
         anthropic-beta: "context-1m-2025-08-07"
@@ -101,17 +101,17 @@ model_list:
       vertex_project: os.environ/VERTEXAI_PROJECT
       vertex_location: global
       use_in_pass_through: true
-  - model_name: claude-sonnet-5-5-vertex
+  - model_name: claude-sonnet-5-6-vertex
     litellm_params:
-      model: vertex_ai/claude-sonnet-5-5
+      model: vertex_ai/claude-sonnet-5-6
       vertex_project: os.environ/VERTEXAI_PROJECT
       vertex_location: global
       use_in_pass_through: true
       extra_headers:
         anthropic-beta: "context-1m-2025-08-07"
-  - model_name: claude-opus-5-5-vertex
+  - model_name: claude-opus-5-6-vertex
     litellm_params:
-      model: vertex_ai/claude-opus-5-5
+      model: vertex_ai/claude-opus-5-6
       vertex_project: os.environ/VERTEXAI_PROJECT
       vertex_location: global
       use_in_pass_through: true
@@ -129,16 +129,16 @@ model_list:
       model: azure_ai/claude-haiku-5-5
       api_base: os.environ/AZURE_AI_API_BASE
       api_key: os.environ/AZURE_AI_API_KEY
-  - model_name: claude-sonnet-5-5-azure
+  - model_name: claude-sonnet-5-6-azure
     litellm_params:
-      model: azure_ai/claude-sonnet-5-5
+      model: azure_ai/claude-sonnet-5-6
       api_base: os.environ/AZURE_AI_API_BASE
       api_key: os.environ/AZURE_AI_API_KEY
       extra_headers:
         anthropic-beta: "context-1m-2025-08-07"
-  - model_name: claude-opus-5-5-azure
+  - model_name: claude-opus-5-6-azure
     litellm_params:
-      model: azure_ai/claude-opus-5-5
+      model: azure_ai/claude-opus-5-6
       api_base: os.environ/AZURE_AI_API_BASE
       api_key: os.environ/AZURE_AI_API_KEY
       extra_headers:
