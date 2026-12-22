@@ -1097,18 +1097,37 @@ def _cut_responses_leg(cut_logging: "LiteLLMLogging") -> _CutResponsesLeg:
     )
 
 
+def _finished_rounds_spend(stream: object) -> "ServedRound | None":
+    from litellm.litellm_core_utils.litellm_logging import BilledRoundsSpend
+
+    spend: Final = getattr(stream, "finished_rounds_spend", None)
+    return (spend.usage, spend.cost) if isinstance(spend, BilledRoundsSpend) else None
+
+
+def _with_finished_rounds(own: "ServedRound | None", finished: "ServedRound | None") -> "ServedRound | None":
+    from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
+
+    if finished is None:
+        return own
+    spent: Final = tuple(spend for spend in (finished, own) if spend is not None)
+    return (
+        BaseTokenUsageProcessor.combine_usage_objects(usage_objects=[usage for usage, _ in spent]),
+        sum((cost for _, cost in spent), 0.0),
+    )
+
+
 def _bill_cut_responses_leg(source_iterator: BaseResponsesAPIStreamingIterator) -> _CutResponsesLeg:
     """Takes the cut stream's bill off its logging object, so whichever stream answers next bills it once."""
-    cut_logging: Final = _stream_logging(source_iterator)
+    cut_logging: Final = _responses_stream_logging(source_iterator)
     cut_leg: Final = _cut_responses_leg(cut_logging) if cut_logging is not None else _CutResponsesLeg(None, None)
     if cut_logging is not None and cut_leg.billed is not None:
         cut_logging.mark_stash_billed_by_continuation()
-    return cut_leg
+    return dataclasses.replace(cut_leg, own=_with_finished_rounds(cut_leg.own, _finished_rounds_spend(source_iterator)))
 
 
 def _carry_partial_spend_to_fallback(fallback_response: object, cut_partial: "ContinuedPartial | None") -> None:
     """Bill what the cut legs consumed on the continuation's success log."""
-    fallback_logging: Final = _stream_logging(fallback_response)
+    fallback_logging: Final = _responses_stream_logging(fallback_response)
     if cut_partial is None or fallback_logging is None:
         return
     fallback_logging.record_continued_partial(
@@ -2330,6 +2349,12 @@ def _stream_logging(stream: object) -> "LiteLLMLogging | None":
     return logging_obj if isinstance(logging_obj, LiteLLMLogging) else None
 
 
+def _responses_stream_logging(stream: object) -> "LiteLLMLogging | None":
+    if isinstance(stream, FallbackResponsesStreamWrapper):
+        return stream.source_logging
+    return _stream_logging(stream) or _stream_logging(getattr(stream, "base_iterator", None))
+
+
 def _anthropic_stream_logging(stream: object) -> "LiteLLMLogging | None":
     if isinstance(stream, FallbackAwareAnthropicMessagesStream):
         return stream.source_logging
@@ -2457,6 +2482,10 @@ class FallbackResponsesStreamWrapper(BaseResponsesAPIStreamingIterator):
         self.request_data = getattr(source_iterator, "request_data", {}) or {}
         self.call_type = getattr(source_iterator, "call_type", None)  # pyright: ignore[reportAttributeAccessIssue]  # see above
         self._hidden_params = dict(getattr(source_iterator, "_hidden_params", None) or {})
+
+    @property
+    def source_logging(self) -> "LiteLLMLogging | None":
+        return _responses_stream_logging(self._source_iterator)
 
     def adopt_fallback_headers(self, fallback_response: object) -> _Prepared:
         prepared: Final = _prepare_fallback_hidden_params(fallback_response)

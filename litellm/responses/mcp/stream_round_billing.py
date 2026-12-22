@@ -225,6 +225,10 @@ class StreamedRoundBilling:
         )
         self._bank(None if round_parked is None else (self._dispatch(row, billed, self._logging_obj),), row)
 
+    @property
+    def billed_spend(self) -> BilledRoundsSpend | None:
+        return None if self._billed is None else self._billed.spend
+
     def record_billed_rounds(self, follow_up: object) -> None:
         if self._billed is None or not isinstance(follow_up, BaseResponsesAPIStreamingIterator):
             return

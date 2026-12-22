@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict
 from litellm.constants import STREAM_SSE_DONE_STRING
 from litellm.integrations.clickhouse.clickhouse_spend_logger import spend_log_row_from_payload
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
@@ -33,7 +34,8 @@ from litellm.types.llms.openai import(
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 from litellm.types.utils import StandardLoggingPayload
 from typing import Any, Final, List, cast
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
+from mcp.types import Tool as MCPTool
 
 
 @pytest.mark.asyncio
@@ -1938,3 +1940,148 @@ async def test_responses_retry_bills_every_cut_attempt_once(
         pytest.approx(run.billed["response_cost"]),
     )
     assert sum(spend or 0.0 for _, spend in run.exported) == pytest.approx(run.billed["response_cost"])
+
+
+
+_ECHO_TOOL_ROUND_USAGE: Final = (30, 10)
+_DEEPSEEK_API_BASE: Final = "https://deepseek.example/beta"
+
+
+def _echo_call() -> dict[str, object]:
+    return {
+        "type": "function_call", "id": "fc_echo", "call_id": "call_echo", "name": "echo",
+        "arguments": json.dumps({"value": "PING"}), "status": "completed",
+    }
+
+
+def _echo_tool_round(model: str) -> httpx.Response:
+    return _sse(
+        _openai_created(model),
+        {"type": "response.output_item.done", "sequence_number": 1, "output_index": 0, "item": _echo_call()},
+        {"type": "response.completed", "sequence_number": 2, "response": {
+            **_openai_response(model, "completed"), "output": [_echo_call()], "usage": {
+                "input_tokens": _ECHO_TOOL_ROUND_USAGE[0],
+                "output_tokens": _ECHO_TOOL_ROUND_USAGE[1],
+                "total_tokens": sum(_ECHO_TOOL_ROUND_USAGE),
+            },
+        }},
+    )
+
+
+def _cut_after_the_openai_tool_round(request: httpx.Request) -> httpx.Response:
+    body: Final = json.loads(request.content)
+    model: Final = body["model"]
+    if "function_call_output" not in json.dumps(body["input"]):
+        return _echo_tool_round(model)
+    return _cut_stream(model, False) if model == "primary-model" else _fallback_completed_stream(model)
+
+
+def _chat_sse(*chunks: Mapping[str, object]) -> str:
+    envelope: Final = {"id": "chat_primary", "object": "chat.completion.chunk", "created": 0, "model": "deepseek-chat"}
+    return "".join(f"data: {json.dumps({**envelope, **chunk})}\n\n" for chunk in chunks)
+
+
+class _ChatCutAfterText(httpx.AsyncByteStream):
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield _chat_sse({"choices": [{"index": 0, "delta": {"role": "assistant", "content": "Every evening, Mara"}}]}).encode()
+        raise httpx.ReadError("connection reset mid-stream")
+
+
+def _cut_after_the_deepseek_tool_round(request: httpx.Request) -> httpx.Response:
+    if any(message.get("role") == "tool" for message in json.loads(request.content)["messages"]):
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_ChatCutAfterText())
+    call: Final = {
+        "index": 0, "id": "call_echo", "type": "function",
+        "function": {"name": "echo", "arguments": json.dumps({"value": "PING"})},
+    }
+    usage: Final = {
+        "prompt_tokens": _ECHO_TOOL_ROUND_USAGE[0],
+        "completion_tokens": _ECHO_TOOL_ROUND_USAGE[1],
+        "total_tokens": sum(_ECHO_TOOL_ROUND_USAGE),
+    }
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_chat_sse(
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [call]}}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}], "usage": usage},
+    ) + f"data: {STREAM_SSE_DONE_STRING}\n\n")
+
+
+async def _exported(recorder: _ExportedRows, rows: int) -> None:
+    while len(recorder.exported) < rows:
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shares_logging", [False, True], ids=["sdk_logging", "proxy_logging"])
+@pytest.mark.parametrize("primary", ["openai/primary-model", "deepseek/deepseek-chat"], ids=["native", "chat_bridge"])
+async def test_responses_mcp_fallback_after_a_tool_round_bills_the_cut_round_once(
+    primary: str,
+    shares_logging: bool,
+    priced_cut_and_fallback: None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _ExportedRows()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    respx_mock.post("https://api.openai.com/v1/responses").mock(side_effect=_cut_after_the_openai_tool_round)
+    respx_mock.post(f"{_DEEPSEEK_API_BASE}/chat/completions").mock(side_effect=_cut_after_the_deepseek_tool_round)
+    router: Final = Router(
+        model_list=[
+            {"model_name": "primary", "litellm_params": {
+                "model": primary, "api_key": "<API_KEY>",
+                **({"api_base": _DEEPSEEK_API_BASE} if primary.startswith("deepseek/") else {}),
+            }},
+            {"model_name": "fallback", "litellm_params": {"model": "openai/fallback-model", "api_key": "<API_KEY>"}},
+        ],
+        fallbacks=[{"primary": ["fallback"]}],
+        num_retries=0,
+    )
+    prompt: Final = "Call echo with PING, then write a short story about a lighthouse keeper."
+    shared_logging: Final = (
+        {
+            "litellm_call_id": "shared-call",
+            "litellm_logging_obj": litellm.utils.function_setup(
+                original_function="aresponses", rules_obj=litellm.utils.Rules(), start_time=datetime.now(),
+                model="primary", input=prompt, stream=True, litellm_call_id="shared-call",
+            )[0],
+        }
+        if shares_logging
+        else {}
+    )
+    echo_tool: Final = MCPTool.model_validate(
+        {"name": "echo", "inputSchema": {"type": "object", "properties": {"value": {"type": "string"}}}}, by_name=False
+    )
+    try:
+        with patch.multiple(
+            LiteLLM_Proxy_MCP_Handler,
+            process_mcp_tools_without_openai_transform=AsyncMock(return_value=([echo_tool], {"echo": "demo"})),
+            execute_tool_calls=AsyncMock(return_value=[{"tool_call_id": "call_echo", "result": "PING", "name": "echo"}]),
+        ):
+            stream: Final = await router.aresponses(
+                model="primary", input=prompt, stream=True, **shared_logging,
+                tools=[{"type": "mcp", "server_url": "litellm_proxy/mcp/demo", "require_approval": "never"}],
+            )
+            events: Final = [event async for event in stream]
+        await asyncio.wait_for(_exported(recorder, 3), timeout=10)
+    finally:
+        router.retire()
+
+    assert events[-1].type == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
+    cut_round_failure: Final = next(spend for status, spend in recorder.exported if status == "failure")
+    answered: Final = next(row for row in recorder.success if row["model"] == "openai/fallback-model")
+    fallback_tokens: Final = (
+        _ECHO_TOOL_ROUND_USAGE[0] + _FALLBACK_USAGE[0],
+        _ECHO_TOOL_ROUND_USAGE[1] + _FALLBACK_USAGE[1],
+    )
+    partial_cost: Final = answered["cost_breakdown"]["additional_costs"]["mid_stream_partial_cost"]
+    assert answered["prompt_tokens"] > fallback_tokens[0] and answered["completion_tokens"] > fallback_tokens[1]
+    assert partial_cost == pytest.approx(cut_round_failure)
+    assert answered["response_cost"] == pytest.approx(_priced(fallback_tokens, _FALLBACK_PRICES) + partial_cost)
+    billed: Final = sum(row["response_cost"] for row in recorder.success)
+    client_usage: Final = cast(ResponseAPIUsage, cast(ResponseCompletedEvent, events[-1]).response.usage)
+    assert (client_usage.input_tokens, client_usage.output_tokens, client_usage.cost) == (
+        sum(row["prompt_tokens"] for row in recorder.success),
+        sum(row["completion_tokens"] for row in recorder.success),
+        pytest.approx(billed),
+    )
+    assert sum(spend or 0.0 for _, spend in recorder.exported) == pytest.approx(billed)
