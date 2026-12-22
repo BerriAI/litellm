@@ -403,8 +403,8 @@ impl AnthropicBeta {
             | Self::Effort20251124
             | Self::FineGrainedToolStreaming20250514
             | Self::ThinkingBindingControls20260801
+            | Self::ThinkingDisplayTitles20261201
             | Self::ThinkingDisplayUpdates20260818 => &[],
-            Self::ThinkingDisplayTitles20261201 => &[BetaProvider::Databricks],
             Self::InterleavedThinking20250514
             | Self::Output128k20250219
             | Self::TokenEfficientTools20250219
