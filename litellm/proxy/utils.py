@@ -166,6 +166,7 @@ from litellm import (
 from litellm._internal_context import service_target
 from litellm._logging import redact_string, verbose_proxy_logger
 from litellm._service_logger import ServiceLogging, ServiceTypes
+from litellm._uuid import uuid
 from litellm.caching.caching import DualCache, RedisCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items, object_mapping
@@ -3115,6 +3116,17 @@ class ProxyLogging:
             add_configured_callback_to_specific_event(callback, "success")
         for callback in failure_callbacks:
             add_configured_callback_to_specific_event(callback, "failure")
+
+    @contextlib.asynccontextmanager
+    async def alert_if_hanging(self, model: str, user_api_key_dict: UserAPIKeyAuth | None) -> AsyncGenerator[None]:
+        call_id: Final = str(uuid.uuid4())
+        try:
+            await self.slack_alerting_instance.response_taking_too_long(
+                request_data={"litellm_call_id": call_id, "model": model}, user_api_key_dict=user_api_key_dict
+            )
+            yield
+        finally:
+            self.slack_alerting_instance.hanging_request_check.hanging_request_cache.delete_cache(key=call_id)
 
     async def update_request_status(self, litellm_call_id: object, status: Literal["success", "fail"]):
         # only use this if slack alerting is being used
@@ -7148,7 +7160,7 @@ class ProxyLogging:
         This handles checking for if a request is hanging for too long
         """
         ## ALERTING ###
-        if call_type == CallTypes.call_mcp_tool.value and not (data or {}).get("litellm_call_id"):
+        if call_type == CallTypes.call_mcp_tool.value:
             return
         if self.slack_alerting_instance and self.slack_alerting_instance.alerting is not None:
             asyncio.create_task(
