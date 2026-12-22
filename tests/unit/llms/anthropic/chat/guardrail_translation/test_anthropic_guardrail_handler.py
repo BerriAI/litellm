@@ -48,6 +48,10 @@ CLAUDE_CODE_FIRST_PARTY_BILLING_HEADER: Final = (
     f"{CLAUDE_CODE_BILLING_HEADER} cc_prompt_id=3f2b8c1e-9a4d-4e7f-b6c5-1d2e3f4a5b6c; "
     "cc_turn_origin=task_notification; cc_prompt_index=2; cc_turn_index=3;"
 )
+# Claude Code 2.1.299 sends a counter only while it is an integer from its floor up to 1e7 (read 2026-12-21)
+CLAUDE_CODE_LAST_TURN_BILLING_HEADER: Final = (
+    f"{CLAUDE_CODE_BILLING_HEADER} cc_turn_origin=human; cc_prompt_index=9999999; cc_turn_index=10000000;"
+)
 HEADER_SHAPED_CLIENT_PROSE: Final = "x-anthropic-billing-header: cc_version=The deploy key is POISON; cc_entrypoint=cli;"
 HEADER_SHAPED_UNKNOWN_CC_FIELD: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_note=POISON;"
 HEADER_SHAPED_KNOWN_FIELD_WRONG_VALUE: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_is_subagent=POISON;"
@@ -3223,8 +3227,9 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
             CLAUDE_CODE_GATEWAY_BILLING_HEADER,
             CLAUDE_CODE_SDK_BILLING_HEADER,
             CLAUDE_CODE_FIRST_PARTY_BILLING_HEADER,
+            CLAUDE_CODE_LAST_TURN_BILLING_HEADER,
         ],
-        ids=["subagent", "gateway", "sdk-entrypoint", "first-party-turn-fields"],
+        ids=["subagent", "gateway", "sdk-entrypoint", "first-party-turn-fields", "counters-at-claude-codes-cap"],
     )
     async def test_claude_code_billing_header_with_optional_fields_stays_out_of_the_scan(self, billing_header: str):
         handler: Final = AnthropicMessagesHandler()
@@ -3336,9 +3341,37 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
         assert data["system"] == system_with(header_shaped_text.replace("POISON", "[BLOCKED]"))
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "billing_header",
+        [CLAUDE_CODE_FIRST_PARTY_BILLING_HEADER, CLAUDE_CODE_LAST_TURN_BILLING_HEADER],
+        ids=["first-party-turn-fields", "counters-at-claude-codes-cap"],
+    )
+    async def test_compaction_rewrite_keeps_the_billing_header_first(self, billing_header: str):
+        handler: Final = AnthropicMessagesHandler()
+        guardrail: Final = MockCompactingGuardrail(
+            replacement_messages=[
+                {"role": "system", "content": "Summary of earlier context."},
+                {"role": "user", "content": "hello"},
+            ]
+        )
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": [
+                {"type": "text", "text": billing_header},
+                {"type": "text", "text": "Be concise."},
+            ],
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+        assert data["system"][0] == {"type": "text", "text": billing_header}
+        assert [block["text"] for block in data["system"][1:]] == ["Summary of earlier context."]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("counter_field", ["cc_prompt_index", "cc_turn_index"])
-    async def test_billing_header_counter_holding_a_card_number_is_scanned(self, counter_field: str):
-        card_number: Final = "4111111111111111"
+    @pytest.mark.parametrize("card_number", ["10000001", "4111111111111111"], ids=["past-claude-codes-cap", "card"])
+    async def test_billing_header_counter_holding_a_card_number_is_scanned(self, counter_field: str, card_number: str):
         handler: Final = AnthropicMessagesHandler()
         data: Final = {
             "model": "claude-sonnet-4-5",
