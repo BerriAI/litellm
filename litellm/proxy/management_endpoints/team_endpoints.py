@@ -7930,7 +7930,7 @@ def _team_user_spend(team_id: str, user_id: str, key_rows: Sequence[_TeamKeySpen
 def spend_per_team_and_user(
     key_rows: Sequence[_TeamKeySpendDbRow], user_of_key: Mapping[str, str | None]
 ) -> tuple[TeamUserSpendRow, ...]:
-    """Fold per-key rollup sums into one row per team and key owner; keys with no owner share the "" user."""
+    """Fold per-key rollup sums into one row per team and key owner. Keys with no owner share the "" user."""
 
     def team_and_user(row: _TeamKeySpendDbRow) -> tuple[str, str]:
         return row["team_id"], user_of_key.get(row["api_key"]) or ""

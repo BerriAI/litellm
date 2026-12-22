@@ -1,6 +1,6 @@
 import asyncio
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -41,6 +41,7 @@ from litellm.proxy._types import (
     UpdateTeamRequest,
     UserAPIKeyAuth,  # Import UserAPIKeyAuth
 )
+from litellm.proxy.db.prisma_query_span import sql_relation
 from litellm.proxy.hooks.model_max_budget_limiter import RoutedModels, routed_models_of
 from litellm.proxy.management.teams.authz import TeamAccess
 from litellm.proxy.management_endpoints.team_admin_field_permissions import (
@@ -102,6 +103,7 @@ from litellm.types.utils import StandardAuditLogPayload
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy.db.fake_prisma_engine import (
     RecordingReadTransaction,
+    engine_call,
     statement_timeout_error,
     statement_timeout_reads,
 )
@@ -18206,6 +18208,26 @@ async def test_get_team_spend_by_user_folds_the_daily_rollup_per_team_and_key_ow
             "failed_requests": 1,
         },
     ]
+
+
+@pytest.mark.asyncio
+async def test_get_team_spend_by_user_span_names_the_table_it_reads(
+    mock_db_client, postgres_span_names: Callable[[], Awaitable[tuple[str, ...]]]
+):
+    from litellm.proxy.management_endpoints.team_endpoints import get_team_spend_by_user
+
+    admin = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    alpha = _team_spend_by_user_team("team-alpha", "Team Alpha", Member(user_id="alice", role="admin"), [])
+    _team_spend_by_user_database(mock_db_client, teams=[alpha], key_spend=())
+    query_raw = engine_call([])
+    statement_timeout_reads(mock_db_client, query_raw)
+
+    await get_team_spend_by_user(
+        user_api_key_dict=admin, team_ids="team-alpha", start_date="2026-09-01", end_date="2026-09-04"
+    )
+
+    (statement, *_) = query_raw.await_args.args
+    assert await postgres_span_names() == (f"postgres.select {sql_relation(statement)}",)
 
 
 @pytest.mark.asyncio
