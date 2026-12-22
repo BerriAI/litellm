@@ -12304,6 +12304,34 @@ def test_petals_config_fills_unset_params_while_explicit_params_win(monkeypatch:
     ]
 
 
+@pytest.mark.parametrize("is_async", [True, False])
+@pytest.mark.parametrize("timeout", [7.0, "7"])
+@respx.mock
+async def test_moderation_uses_the_requested_timeout_and_max_retries(
+    monkeypatch: pytest.MonkeyPatch, is_async: bool, timeout: float | str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    api_base: Final = "https://moderation-call-options.test/v1"
+    route: Final = respx.post(f"{api_base}/moderations").mock(
+        return_value=httpx.Response(500, json={"error": {"message": "boom"}})
+    )
+    request: Final = {
+        "input": "hi",
+        "model": "omni-moderation-latest",
+        "api_key": "<API_KEY>",
+        "api_base": api_base,
+        "timeout": timeout,
+        "max_retries": 0,
+    }
+
+    with pytest.raises(APIError, match="boom"):
+        await litellm.amoderation(**request) if is_async else litellm.moderation(**request)
+
+    assert route.call_count == 1
+    assert route.calls[0].request.extensions["timeout"]["read"] == 7.0
+
+
 @respx.mock
 def test_moderation_posts_input_to_custom_base_and_parses_results():
     route: Final = respx.post("https://moderation.unit-test/v1/moderations").mock(

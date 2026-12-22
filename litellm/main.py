@@ -7513,6 +7513,10 @@ def adapter_completion(*, adapter_id: str, **kwargs: object) -> BaseModel | Adap
 ##### Moderation #######################
 
 
+def _moderation_timeout(timeout: float | str | httpx.Timeout | None) -> float | httpx.Timeout | None:
+    return float(timeout) if isinstance(timeout, str) else timeout
+
+
 def moderation(input: str, model: str | None = None, api_key: str | None = None, **kwargs) -> OpenAIModerationResponse:
     static_api_key: Final = api_key or litellm.api_key or litellm.openai_key or get_secret_str("OPENAI_API_KEY")
     api_base: Final = kwargs.get("api_base", None)
@@ -7520,6 +7524,8 @@ def moderation(input: str, model: str | None = None, api_key: str | None = None,
     openai_client: Final = kwargs.get("client", None) or build_openai_client(
         api_key=static_api_key,
         api_base=api_base,
+        timeout=_moderation_timeout(kwargs.get("timeout")) or openai.NOT_GIVEN,
+        max_retries=kwargs.get("max_retries"),
         litellm_params=kwargs,
     )
 
@@ -7581,6 +7587,10 @@ async def amoderation(
             is_async=True,
             api_key=static_api_key,
             api_base=optional_params.api_base or _dynamic_api_base,
+            timeout=_moderation_timeout(optional_params.timeout) or httpx.Timeout(None),
+            max_retries=(
+                litellm.DEFAULT_MAX_RETRIES if optional_params.max_retries is None else optional_params.max_retries
+            ),
             litellm_params=optional_params.model_dump(exclude_none=True),
         )
     else:
