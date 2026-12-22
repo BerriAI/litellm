@@ -422,8 +422,10 @@ class AzureAIStudioConfig(OpenAIConfig):
         if not supports_tool_choice(model=f"azure_ai/{model}"):
             model_supports_tool_choice = False
         supported_params = (
-            azureAIGPT5Config.get_supported_openai_params(
-                model, refuses_tool_choice=refuses_tool_choice_without_the_flag
+            list(
+                azureAIGPT5Config.supported_openai_params(
+                    model, refuses_tool_choice=refuses_tool_choice_without_the_flag
+                )
             )
             if azureAIGPT5Config.is_model_gpt_5_model(model)
             else _with_reasoning_effort(

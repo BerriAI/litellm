@@ -1,7 +1,7 @@
 """Support for OpenAI gpt-5 model family."""
 
 import re
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import ClassVar, Final
 
@@ -366,9 +366,10 @@ class OpenAIGPT5Config(OpenAIGPTConfig):
             return False
         return cls.is_reasoning_effort_level_explicitly_disabled(model, level)
 
-    def get_supported_openai_params(
-        self, model: str, refuses_tool_choice: Callable[[str], bool] = refuses_tool_choice_when_listed_without_it
-    ) -> list[str]:
+    def get_supported_openai_params(self, model: str) -> list[str]:
+        return list(self.supported_openai_params(model, refuses_tool_choice=refuses_tool_choice_when_listed_without_it))
+
+    def supported_openai_params(self, model: str, refuses_tool_choice: Callable[[str], bool]) -> Sequence[str]:
         if self.is_model_gpt_5_search_model(model):
             return [
                 "max_tokens",

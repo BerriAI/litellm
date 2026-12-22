@@ -257,14 +257,13 @@ class OpenAIConfig(BaseConfig):
         Returns:
             list: List of supported openai parameters
         """
+        return list(self.supported_openai_params(model, gpt_5_refuses_tool_choice=refuses_tool_choice_without_the_flag))
+
+    def supported_openai_params(self, model: str, gpt_5_refuses_tool_choice: Callable[[str], bool]) -> Sequence[str]:
         if openaiOSeriesConfig.is_model_o_series_model(model=model):
             return openaiOSeriesConfig.get_supported_openai_params(model=model)
         elif self._routes_to_gpt_5_config(model):
-            if type(self) is OpenAIConfig:
-                return openAIGPT5Config.get_supported_openai_params(model=model)
-            return openAIGPT5Config.get_supported_openai_params(
-                model=model, refuses_tool_choice=refuses_tool_choice_without_the_flag
-            )
+            return openAIGPT5Config.supported_openai_params(model, refuses_tool_choice=gpt_5_refuses_tool_choice)
         elif litellm.openAIGPTAudioConfig.is_model_gpt_audio_model(model=model):
             return litellm.openAIGPTAudioConfig.get_supported_openai_params(model=model)
         else:
