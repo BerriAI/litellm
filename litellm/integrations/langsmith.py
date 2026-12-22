@@ -28,7 +28,6 @@ from litellm.integrations.langsmith_mock_client import (
 from litellm.litellm_core_utils.core_helpers import SupportsGet, require_get
 from litellm.litellm_core_utils.redact_messages import redact_user_api_key_info
 from litellm.llms.custom_httpx.http_handler import (
-    HTTPHandler,
     default_cached_client_timeout,
     get_async_httpx_client,
     get_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # its params argument is a bare dict
@@ -115,7 +114,8 @@ class LangsmithLogger(CustomBatchLogger):
         if _batch_size:
             self.batch_size = int(_batch_size)
         self.log_queue: list[LangsmithQueueObject] = []
-        self._flushes_at_exit = False
+        self._sync_pid: int | None = None
+        self._sync_flush_timer: threading.Timer | None = None
         self._flush_task: asyncio.Task[None] | None = self._start_periodic_flush_task()
 
     def _start_periodic_flush_task(self) -> asyncio.Task[None] | None:
@@ -312,6 +312,7 @@ class LangsmithLogger(CustomBatchLogger):
                 end_time=end_time,
                 credentials=credentials,
             )
+            self._prepare_sync_flushes()
             self.log_queue.append(
                 LangsmithQueueObject(
                     data=data,
@@ -319,10 +320,11 @@ class LangsmithLogger(CustomBatchLogger):
                 )
             )
             verbose_logger.debug("Langsmith, event added to queue. Will flush in %s seconds...", self.flush_interval)
-            self._ensure_flush_at_exit()
 
             if len(self.log_queue) >= self.batch_size:
                 self._send_batch()
+            else:
+                self._start_sync_flush_timer()
 
         except Exception:
             verbose_logger.exception("Langsmith Layer Error - log_success_event error")
@@ -422,17 +424,10 @@ class LangsmithLogger(CustomBatchLogger):
 
         This was added to support key/team based logging on langsmith
         """
-        await self._send_queue_objects(self._take_queue_objects())
-
-    async def _send_queue_objects(
-        self, queue_objects: Sequence[LangsmithQueueObject], sync_client: HTTPHandler | None = None
-    ) -> None:
-        batch_groups: Final = self._group_batches_by_credentials(queue_objects)
-        for batch_group in batch_groups.values():
+        for batch_group in self._group_batches_by_credentials(self._take_queue_objects()).values():
             await self._log_batch_on_langsmith(
                 credentials=batch_group.credentials,
                 queue_objects=batch_group.queue_objects,
-                sync_client=sync_client,
             )
 
     def _add_endpoint_to_url(self, url: str, endpoint: str, api_version: str = "/api/v1") -> str:
@@ -443,11 +438,37 @@ class LangsmithLogger(CustomBatchLogger):
             return f"{url}{endpoint}"
         return f"{url}/{endpoint}"
 
+    def _batch_request(
+        self, credentials: LangsmithCredentialsObject, queue_objects: Sequence[LangsmithQueueObject]
+    ) -> tuple[str, str, dict[str, str]]:
+        """The url, body and headers that log these runs"""
+        langsmith_tenant_id: Final = credentials.get("LANGSMITH_TENANT_ID")
+        url: Final = self._add_endpoint_to_url(credentials["LANGSMITH_BASE_URL"], "runs/batch")
+        headers: Final = {
+            "x-api-key": credentials["LANGSMITH_API_KEY"],
+            "Content-Type": "application/json",
+            **({"x-tenant-id": langsmith_tenant_id} if langsmith_tenant_id else {}),
+        }
+        runs: Final = [queue_object["data"] for queue_object in queue_objects]
+        verbose_logger.debug("Sending batch of %s runs to Langsmith", len(runs))
+        if self.is_mock_mode:
+            verbose_logger.debug("[LANGSMITH MOCK] Mock mode enabled - API calls will be intercepted")
+        return url, json.dumps({"post": runs}, default=str, allow_nan=False), headers
+
+    def _log_batch_response(self, response: httpx.Response, runs: int) -> None:
+        response.raise_for_status()
+
+        if response.status_code >= 300:
+            verbose_logger.error("Langsmith Error: %s - %s", response.status_code, response.text)
+        elif self.is_mock_mode:
+            verbose_logger.debug("[LANGSMITH MOCK] Batch of %s runs successfully mocked", runs)
+        else:
+            verbose_logger.debug("Batch of %s runs successfully created", runs)
+
     async def _log_batch_on_langsmith(
         self,
         credentials: LangsmithCredentialsObject,
         queue_objects: list[LangsmithQueueObject],
-        sync_client: HTTPHandler | None = None,
     ):
         """
         Logs a batch of runs to Langsmith
@@ -456,46 +477,37 @@ class LangsmithLogger(CustomBatchLogger):
         Args:
             credentials: LangsmithCredentialsObject
             queue_objects: List[LangsmithQueueObject]
-            sync_client: Thread-safe client to send with, the logger's async one by default
 
         Returns: None
 
         Raises: Does not raise an exception, will only verbose_logger.exception()
         """
-        langsmith_api_base: Final = credentials["LANGSMITH_BASE_URL"]
-        langsmith_api_key: Final = credentials["LANGSMITH_API_KEY"]
-        langsmith_tenant_id: Final = credentials.get("LANGSMITH_TENANT_ID")
-        url: Final = self._add_endpoint_to_url(langsmith_api_base, "runs/batch")
-        headers: Final = {"x-api-key": langsmith_api_key, "Content-Type": "application/json"}
-        if langsmith_tenant_id:
-            headers["x-tenant-id"] = langsmith_tenant_id
-        elements_to_log: Final = [queue_object["data"] for queue_object in queue_objects]
-
         try:
-            verbose_logger.debug("Sending batch of %s runs to Langsmith", len(elements_to_log))
-            if self.is_mock_mode:
-                verbose_logger.debug("[LANGSMITH MOCK] Mock mode enabled - API calls will be intercepted")
-            content: Final = json.dumps({"post": elements_to_log}, default=str, allow_nan=False)
-            response: Final = (
-                sync_client.post(  # pyright: ignore[reportUnknownMemberType]  # its headers argument is a bare dict
-                    url=url, content=content, headers=headers
-                )
-                if sync_client is not None
-                else await self.async_httpx_client.post(url=url, content=content, headers=headers)
-            )
-            response.raise_for_status()
-
-            if response.status_code >= 300:
-                verbose_logger.error("Langsmith Error: %s - %s", response.status_code, response.text)
-            else:
-                if self.is_mock_mode:
-                    verbose_logger.debug("[LANGSMITH MOCK] Batch of %s runs successfully mocked", len(elements_to_log))
-                else:
-                    verbose_logger.debug("Batch of %s runs successfully created", len(queue_objects))
+            url, content, headers = self._batch_request(credentials, queue_objects)
+            response: Final = await self.async_httpx_client.post(url=url, content=content, headers=headers)
+            self._log_batch_response(response, len(queue_objects))
         except httpx.HTTPStatusError as e:
             verbose_logger.exception("Langsmith HTTP Error: %s - %s", e.response.status_code, e.response.text)
         except Exception:
             verbose_logger.exception("Langsmith Layer Error - %s", traceback.format_exc())
+
+    def _log_batch_sync(self, batch_group: BatchGroup, timeout: httpx.Timeout | None) -> bool:
+        """Sends one batch without an event loop, and says whether sending it again could help"""
+        try:
+            url, content, headers = self._batch_request(batch_group.credentials, batch_group.queue_objects)
+            response: Final = get_httpx_client().post(  # pyright: ignore[reportUnknownMemberType]  # its headers argument is a bare dict
+                url=url, content=content, headers=headers, timeout=timeout
+            )
+            self._log_batch_response(response, len(batch_group.queue_objects))
+        except httpx.HTTPStatusError as e:
+            verbose_logger.exception("Langsmith HTTP Error: %s - %s", e.response.status_code, e.response.text)
+            return e.response.status_code == 429 or e.response.status_code >= 500
+        except (httpx.TransportError, litellm.Timeout):
+            verbose_logger.exception("Langsmith Layer Error - %s", traceback.format_exc())
+            return True
+        except Exception:
+            verbose_logger.exception("Langsmith Layer Error - %s", traceback.format_exc())
+        return False
 
     def _group_batches_by_credentials(
         self, queue_objects: Sequence[LangsmithQueueObject] | None = None
@@ -564,37 +576,87 @@ class LangsmithLogger(CustomBatchLogger):
                 langsmith_tenant_id=tenant_id,
                 allow_env_credentials=False,
             )
+        if api_key:
+            # A key of its own belongs to its own workspace, so it never pairs with the constructor's host or tenant
+            return self.get_credentials_from_env(
+                langsmith_api_key=api_key, langsmith_project=project, langsmith_tenant_id=tenant_id
+            )
         return self.get_credentials_from_env(
-            langsmith_api_key=api_key or self._configured_api_key,
+            langsmith_api_key=self._configured_api_key,
             langsmith_project=project or self._configured_project,
             langsmith_base_url=self._configured_base_url,
             langsmith_tenant_id=tenant_id or self._configured_tenant_id,
         )
 
-    def _ensure_flush_at_exit(self) -> None:
-        """A synchronous script has no periodic flush, so its last partial batch goes out when it exits"""
+    def _prepare_sync_flushes(self) -> None:
+        """Synchronous logging has no periodic flush task, so what is left in the queue goes out at exit
+
+        A forked child starts with a copy of the parent's queue, which the parent sends itself"""
+        pid: Final = os.getpid()
         with self._queue_lock:
-            if self._flushes_at_exit:
+            if self._sync_pid == pid:
                 return
-            self._flushes_at_exit = True
+            if self._sync_pid is not None:
+                self.log_queue.clear()
+            self._sync_pid = pid
         atexit.register(self._flush_at_exit)
 
+    def _start_sync_flush_timer(self) -> None:
+        """Sends a partial batch after flush_interval, for services that go quiet or never exit cleanly"""
+        with self._queue_lock:
+            pending: Final = self._sync_flush_timer
+            if pending is not None and pending.is_alive() and pending is not threading.current_thread():
+                return
+            timer: Final = threading.Timer(self.flush_interval, self._send_queue_sync)
+            timer.daemon = True
+            try:
+                timer.start()
+            except RuntimeError:
+                verbose_logger.debug("Langsmith, the interpreter is exiting, so the exit flush sends the queue")
+                return
+            self._sync_flush_timer = timer
+
     def _flush_at_exit(self) -> None:
-        if self.log_queue:
-            configured: Final = default_cached_client_timeout()
-            exit_timeout: Final = httpx.Timeout(
-                min(configured.read or EXIT_FLUSH_TIMEOUT_SECONDS, EXIT_FLUSH_TIMEOUT_SECONDS),
-                connect=configured.connect,
-            )
-            exit_client: Final = get_httpx_client({"timeout": exit_timeout})
-            asyncio.run(self._send_queue_objects(self._take_queue_objects(), exit_client))
+        if self._sync_pid != os.getpid():
+            return
+        deadline: Final = time.monotonic() + EXIT_FLUSH_TIMEOUT_SECONDS
+        timer: Final = self._sync_flush_timer
+        if timer is not None:
+            timer.cancel()
+            timer.join(timeout=EXIT_FLUSH_TIMEOUT_SECONDS)
+        self._send_queue_sync(deadline)
 
     def _send_batch(self):
         """Sends the queued events and removes them from the queue"""
         try:
             asyncio.get_running_loop().create_task(self.flush_queue())
         except RuntimeError:
-            asyncio.run(self._send_queue_objects(self._take_queue_objects(), get_httpx_client()))
+            self._send_queue_sync()
+
+    def _send_queue_sync(self, deadline: float | None = None) -> None:
+        """Sends the queue without an event loop, and keeps the runs that LangSmith could not take right now"""
+        configured: Final = default_cached_client_timeout()
+        for batch_group in self._group_batches_by_credentials(self._take_queue_objects()).values():
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                verbose_logger.warning("Langsmith did not answer in time, %s runs lost", len(batch_group.queue_objects))
+                continue
+            timeout = (
+                None
+                if remaining is None
+                else httpx.Timeout(
+                    min(configured.read or remaining, remaining),
+                    connect=min(configured.connect or remaining, remaining),
+                )
+            )
+            if self._log_batch_sync(batch_group, timeout) and deadline is None:
+                self._requeue(batch_group.queue_objects)
+
+    def _requeue(self, queue_objects: Sequence[LangsmithQueueObject]) -> None:
+        with self._queue_lock:
+            self.log_queue[:0] = queue_objects
+            del self.log_queue[: max(0, len(self.log_queue) - self.max_queue_size)]
+        self._start_sync_flush_timer()
 
     async def flush_queue(self) -> None:
         async with self.flush_lock:
