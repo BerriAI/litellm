@@ -2370,7 +2370,9 @@ class CustomStreamWrapper:
                         if not self.sent_first_chunk:
                             self._hold_attributes_before_first_choice(original_chunk)
                         elif self.send_stream_usage is True:
-                            self._usage_chunk_attributes = _provider_attributes(original_chunk)
+                            self._usage_chunk_attributes = MappingProxyType(
+                                {**self._usage_chunk_attributes, **_provider_attributes(original_chunk)}
+                            )
                     if (upstream_metrics := stored_attribute(original_chunk, STREAM_USAGE_METRICS_FIELD)) is not None:
                         set_extra_attribute(model_response, STREAM_USAGE_METRICS_FIELD, upstream_metrics)
                     if self.send_stream_usage is True:

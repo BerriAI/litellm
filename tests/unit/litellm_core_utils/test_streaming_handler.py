@@ -9699,6 +9699,7 @@ async def test_stream_keeps_provider_fields_of_the_upstream_usage_chunk_on_the_f
                     model_dump="shadows a method",
                     _hidden_params={"response_cost": 0},
                 ),
+                chunk([], provider_note="sent after the usage chunk"),
             )
         ),
         model="gpt-4o",
@@ -9712,7 +9713,15 @@ async def test_stream_keeps_provider_fields_of_the_upstream_usage_chunk_on_the_f
 
     assert [
         {key: value for key, value in frame.items() if key not in {"usage", "created", "model"}} for frame in usage_frames
-    ] == [{"id": "c1", "object": "chat.completion.chunk", "choices": [], "impact": _GREENPT_IMPACT}], usage_frames
+    ] == [
+        {
+            "id": "c1",
+            "object": "chat.completion.chunk",
+            "choices": [],
+            "impact": _GREENPT_IMPACT,
+            "provider_note": "sent after the usage chunk",
+        }
+    ], usage_frames
     assert chunks[-1].hidden_params.get("response_cost") != 0
 
 
