@@ -15,7 +15,7 @@ from litellm.llms.base_llm.text_to_speech.transformation import (
     TextToSpeechRequestData,
 )
 
-from ..common_utils import BosonException, boson_api_base, boson_api_key
+from ..common_utils import BosonException, boson_api_base, boson_api_key, boson_billed_characters
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -119,7 +119,13 @@ class BosonTextToSpeechConfig(BaseTextToSpeechConfig):
     ) -> "HttpxBinaryResponseContent":
         from litellm.types.llms.openai import HttpxBinaryResponseContent
 
-        return HttpxBinaryResponseContent(raw_response)
+        sent: Final = _REQUEST_FIELDS.validate_json(raw_response.request.content)
+        speech: Final = HttpxBinaryResponseContent(raw_response)
+        speech.hidden_params = {
+            **speech.hidden_params,
+            "billed_characters": boson_billed_characters(str(sent["input"])),
+        }
+        return speech
 
     def get_error_class(
         self,

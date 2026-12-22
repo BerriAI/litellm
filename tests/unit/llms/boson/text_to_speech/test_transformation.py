@@ -6,7 +6,6 @@ import respx
 from pydantic import TypeAdapter
 
 import litellm
-from litellm.llms.boson.common_utils import BosonException
 
 _KEY: Final = "boson-unit-test"
 _URL: Final = "https://api.boson.ai/v1/audio/speech"
@@ -146,8 +145,29 @@ def test_speech_surfaces_a_boson_error_status(boson_env: None):
                 400, json={"error": {"type": "invalid_request_error", "code": "input_too_long", "message": "too long"}}
             )
         )
-        with pytest.raises(BosonException) as raised:
+        with pytest.raises(litellm.BadRequestError) as raised:
             litellm.speech(model="boson/higgs-tts-3.1", input="Hello", voice="louise")
 
     assert raised.value.status_code == 400
     assert "input_too_long" in raised.value.message
+
+
+@pytest.mark.parametrize(
+    ("text", "characters"),
+    [("Hi, there", 9), ("<|emotion:elation|>Hi, there", 9), ("a < b | c > d", 13), ("你好 吗", 4)],
+)
+def test_speech_bills_the_text_as_sent_without_control_tags(
+    boson_env: None, monkeypatch: pytest.MonkeyPatch, text: str, characters: int
+):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "boson/higgs-tts-3.1",
+        {"litellm_provider": "boson", "mode": "audio_speech", "input_cost_per_character": 0.001},
+    )
+    with respx.mock:
+        respx.post(_URL).mock(return_value=httpx.Response(200, content=_AUDIO))
+        speech: Final = litellm.speech(model="boson/higgs-tts-3.1", input=text, voice="louise")
+
+    assert litellm.completion_cost(
+        completion_response=speech, model="boson/higgs-tts-3.1", prompt=text, call_type="speech"
+    ) == pytest.approx(characters * 0.001)

@@ -2,9 +2,9 @@
 
 LiteLLM's side is ``LiteLLM_DailyUserSpend``, summed over the ``custom_llm_provider`` values that land on the
 provider's bill. The provider's side is its billing API, read with the customer's own billing credential
-(OpenAI: the organization costs endpoint and an admin key in ``OPENAI_ADMIN_KEY``; Bedrock: AWS Cost Explorer
-and the proxy's AWS credentials; Azure: Cost Management and the proxy's Azure identity; Vertex AI: the Cloud
-Billing BigQuery export and the proxy's Google credentials).
+(OpenAI: the organization costs endpoint and an admin key in ``OPENAI_ADMIN_KEY``; Anthropic: the
+Usage and Cost Analytics API and an admin key in ``ANTHROPIC_ADMIN_KEY``; Bedrock: AWS Cost Explorer
+and the proxy's AWS credentials).
 """
 
 import hashlib
@@ -21,18 +21,15 @@ from typing_extensions import assert_never
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
-    BEDROCK_COST_EXPLORER_DEFAULT_SERVICES,
-    GCP_BILLING_DEFAULT_SERVICES,
     SPEND_CAPTURE_RATE_CHECK_JOB_ID,
     SPEND_CAPTURE_RATE_CHECK_LOCK_TTL_SECONDS,
     SPEND_CAPTURE_RATE_DOCS_URL,
 )
-from litellm.cost.billing.azure import (
-    AZURE_COST_MANAGEMENT_ENDPOINT_ENV_VAR,
-    AzureCostManagementRequestFailed,
-    AzureTokenProvider,
-    azure_management_token,
-    fetch_azure_daily_costs,
+from litellm.cost.billing.anthropic import (
+    ANTHROPIC_ADMIN_API_BASE_ENV_VAR,
+    ANTHROPIC_ADMIN_KEY_ENV_VAR,
+    AnthropicCostRequestFailed,
+    fetch_anthropic_daily_costs,
 )
 from litellm.cost.billing.bedrock import (
     AWS_COST_EXPLORER_ENDPOINT_ENV_VAR,
@@ -52,14 +49,6 @@ from litellm.cost.billing.openai import (
     fetch_openai_daily_costs,
     provider_billing_get,
 )
-from litellm.llms.custom_httpx.provider_billing import BillingHttpPostJson, provider_billing_post_json
-from litellm.llms.vertex_ai.billing_export import (
-    GCP_BILLING_BIGQUERY_ENDPOINT_ENV_VAR,
-    GcpBillingExportRequestFailed,
-    GcpTokenProvider,
-    fetch_gcp_daily_costs,
-    gcp_bigquery_token,
-)
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import POD_LOCK_TARGET
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -77,8 +66,7 @@ if TYPE_CHECKING:
 
 OPENAI_BILLED_LITELLM_PROVIDERS: Final = ("openai", "text-completion-openai")
 BEDROCK_BILLED_LITELLM_PROVIDERS: Final = ("bedrock", "bedrock_mantle")
-AZURE_BILLED_LITELLM_PROVIDERS: Final = ("azure", "azure_text", "azure_ai")
-VERTEX_AI_BILLED_LITELLM_PROVIDERS: Final = ("vertex_ai", "vertex_ai_beta")
+ANTHROPIC_BILLED_LITELLM_PROVIDERS: Final = ("anthropic", "anthropic_text")
 
 CaptureRatePublisher: TypeAlias = Callable[[SpendCaptureProvider, float | None], None]
 
@@ -223,33 +211,8 @@ def compute_capture_rate(
 
 @dataclass(frozen=True, slots=True)
 class BedrockBillingScope:
-    services: Sequence[str] = BEDROCK_COST_EXPLORER_DEFAULT_SERVICES
+    services: Sequence[str] = ()
     linked_account_ids: Sequence[str] = ()
-
-
-@dataclass(frozen=True, slots=True)
-class AzureBillingScope:
-    scopes: Sequence[str] = ()
-    service_names: Sequence[str] = ()
-
-
-@dataclass(frozen=True, slots=True)
-class AzureBillingTransport:
-    token: AzureTokenProvider = azure_management_token
-    http_post: BillingHttpPostJson = provider_billing_post_json
-
-
-@dataclass(frozen=True, slots=True)
-class GcpBillingScope:
-    table: str | None = None
-    service_names: Sequence[str] = GCP_BILLING_DEFAULT_SERVICES
-    project_ids: Sequence[str] = ()
-
-
-@dataclass(frozen=True, slots=True)
-class GcpBillingTransport:
-    token: GcpTokenProvider = gcp_bigquery_token
-    http_post: BillingHttpPostJson = provider_billing_post_json
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,10 +223,6 @@ class AwsBillingTransport:
 
 _DEFAULT_BEDROCK_SCOPE: Final = BedrockBillingScope()
 _DEFAULT_AWS_TRANSPORT: Final = AwsBillingTransport()
-_DEFAULT_AZURE_SCOPE: Final = AzureBillingScope()
-_DEFAULT_AZURE_TRANSPORT: Final = AzureBillingTransport()
-_DEFAULT_GCP_SCOPE: Final = GcpBillingScope()
-_DEFAULT_GCP_TRANSPORT: Final = GcpBillingTransport()
 
 
 def _configured(env_var: str) -> Sequence[str]:
@@ -275,9 +234,8 @@ def _bill_filters(
     provider: SpendCaptureProvider,
     *,
     openai_project_ids: Sequence[str],
+    anthropic_workspace_ids: Sequence[str],
     bedrock_scope: BedrockBillingScope,
-    azure_scope: AzureBillingScope,
-    gcp_scope: GcpBillingScope,
 ) -> Sequence[Sequence[str]]:
     match provider:
         case "openai":
@@ -289,15 +247,8 @@ def _bill_filters(
                 _configured(AWS_COST_EXPLORER_ENDPOINT_ENV_VAR),
                 _configured(AWS_COST_EXPLORER_ROLE_ARN_ENV_VAR),
             )
-        case "azure":
-            return (azure_scope.scopes, azure_scope.service_names, _configured(AZURE_COST_MANAGEMENT_ENDPOINT_ENV_VAR))
-        case "vertex_ai":
-            return (
-                (gcp_scope.table or "",),
-                gcp_scope.service_names,
-                gcp_scope.project_ids,
-                _configured(GCP_BILLING_BIGQUERY_ENDPOINT_ENV_VAR),
-            )
+        case "anthropic":
+            return (anthropic_workspace_ids, _configured(ANTHROPIC_ADMIN_API_BASE_ENV_VAR))
         case _:
             assert_never(provider)
 
@@ -306,17 +257,15 @@ def bill_scope(
     provider: SpendCaptureProvider,
     *,
     openai_project_ids: Sequence[str],
+    anthropic_workspace_ids: Sequence[str],
     bedrock_scope: BedrockBillingScope,
-    azure_scope: AzureBillingScope,
-    gcp_scope: GcpBillingScope,
 ) -> str:
     """Names the slice of ``provider``'s bill these filters select, so a stored day is reused only for the same slice."""
     filters: Final = _bill_filters(
         provider,
         openai_project_ids=openai_project_ids,
+        anthropic_workspace_ids=anthropic_workspace_ids,
         bedrock_scope=bedrock_scope,
-        azure_scope=azure_scope,
-        gcp_scope=gcp_scope,
     )
     return hashlib.sha256(json.dumps([sorted(set(values)) for values in filters]).encode()).hexdigest()
 
@@ -327,13 +276,10 @@ async def _provider_bill(
     end_date: date,
     *,
     openai_project_ids: Sequence[str],
+    anthropic_workspace_ids: Sequence[str],
     bedrock_scope: BedrockBillingScope,
-    azure_scope: AzureBillingScope,
-    gcp_scope: GcpBillingScope,
     http_get: BillingHttpGet,
     aws_transport: AwsBillingTransport,
-    azure_transport: AzureBillingTransport,
-    gcp_transport: GcpBillingTransport,
 ) -> Mapping[str, float] | ProviderBillingFailure:
     match provider:
         case "openai":
@@ -364,41 +310,21 @@ async def _provider_bill(
             if isinstance(bedrock_bill, AwsCostExplorerRequestFailed):
                 return ProviderBillingRequestFailed(provider, bedrock_bill.detail)
             return bedrock_bill
-        case "azure":
-            if not azure_scope.scopes:
-                return ProviderBillingRequestFailed(
-                    provider, "set azure_cost_management_scopes under general_settings.spend_capture_rate_check"
-                )
-            azure_bill: Final = await fetch_azure_daily_costs(
+        case "anthropic":
+            anthropic_admin_key: Final = get_secret_str(ANTHROPIC_ADMIN_KEY_ENV_VAR)
+            if anthropic_admin_key is None:
+                return ProviderBillingCredentialMissing(provider, ANTHROPIC_ADMIN_KEY_ENV_VAR)
+            anthropic_bill: Final = await fetch_anthropic_daily_costs(
                 start_date,
                 end_date,
-                scopes=azure_scope.scopes,
-                service_names=azure_scope.service_names,
-                endpoint=get_secret_str(AZURE_COST_MANAGEMENT_ENDPOINT_ENV_VAR),
-                token=azure_transport.token,
-                http_post=azure_transport.http_post,
+                admin_key=anthropic_admin_key,
+                admin_api_base=get_secret_str(ANTHROPIC_ADMIN_API_BASE_ENV_VAR),
+                workspace_ids=anthropic_workspace_ids,
+                http_get=http_get,
             )
-            if isinstance(azure_bill, AzureCostManagementRequestFailed):
-                return ProviderBillingRequestFailed(provider, azure_bill.detail)
-            return azure_bill
-        case "vertex_ai":
-            if gcp_scope.table is None:
-                return ProviderBillingRequestFailed(
-                    provider, "set gcp_billing_export_table under general_settings.spend_capture_rate_check"
-                )
-            gcp_bill: Final = await fetch_gcp_daily_costs(
-                start_date,
-                end_date,
-                table=gcp_scope.table,
-                service_names=gcp_scope.service_names,
-                project_ids=gcp_scope.project_ids,
-                endpoint=get_secret_str(GCP_BILLING_BIGQUERY_ENDPOINT_ENV_VAR),
-                token=gcp_transport.token,
-                http_post=gcp_transport.http_post,
-            )
-            if isinstance(gcp_bill, GcpBillingExportRequestFailed):
-                return ProviderBillingRequestFailed(provider, gcp_bill.detail)
-            return gcp_bill
+            if isinstance(anthropic_bill, AnthropicCostRequestFailed):
+                return ProviderBillingRequestFailed(provider, anthropic_bill.detail)
+            return anthropic_bill
         case _:
             assert_never(provider)
 
@@ -407,8 +333,7 @@ _BILLED_LITELLM_PROVIDERS: Final[Mapping[SpendCaptureProvider, Sequence[str]]] =
     {
         "openai": OPENAI_BILLED_LITELLM_PROVIDERS,
         "bedrock": BEDROCK_BILLED_LITELLM_PROVIDERS,
-        "azure": AZURE_BILLED_LITELLM_PROVIDERS,
-        "vertex_ai": VERTEX_AI_BILLED_LITELLM_PROVIDERS,
+        "anthropic": ANTHROPIC_BILLED_LITELLM_PROVIDERS,
     }
 )
 
@@ -446,13 +371,10 @@ async def capture_rate_report(
     threshold: float,
     upper_threshold: float | None = None,
     openai_project_ids: Sequence[str] = (),
+    anthropic_workspace_ids: Sequence[str] = (),
     bedrock_scope: BedrockBillingScope = _DEFAULT_BEDROCK_SCOPE,
-    azure_scope: AzureBillingScope = _DEFAULT_AZURE_SCOPE,
-    gcp_scope: GcpBillingScope = _DEFAULT_GCP_SCOPE,
     http_get: BillingHttpGet = provider_billing_get,
     aws_transport: AwsBillingTransport = _DEFAULT_AWS_TRANSPORT,
-    azure_transport: AzureBillingTransport = _DEFAULT_AZURE_TRANSPORT,
-    gcp_transport: GcpBillingTransport = _DEFAULT_GCP_TRANSPORT,
     use_stored_bill: bool = False,
 ) -> CheckResult:
     """With ``use_stored_bill``, stored days come from the table and the provider is asked only for the rest."""
@@ -465,9 +387,8 @@ async def capture_rate_report(
             scope=bill_scope(
                 provider,
                 openai_project_ids=openai_project_ids,
+                anthropic_workspace_ids=anthropic_workspace_ids,
                 bedrock_scope=bedrock_scope,
-                azure_scope=azure_scope,
-                gcp_scope=gcp_scope,
             ),
         )
         if use_stored_bill
@@ -480,13 +401,10 @@ async def capture_rate_report(
             first,
             last,
             openai_project_ids=openai_project_ids,
+            anthropic_workspace_ids=anthropic_workspace_ids,
             bedrock_scope=bedrock_scope,
-            azure_scope=azure_scope,
-            gcp_scope=gcp_scope,
             http_get=http_get,
             aws_transport=aws_transport,
-            azure_transport=azure_transport,
-            gcp_transport=gcp_transport,
         ),
     )
     if isinstance(billed, (ProviderBillingCredentialMissing, ProviderBillingRequestFailed)):
@@ -556,18 +474,12 @@ async def _check_every_provider(
     today: date | None,
     http_get: BillingHttpGet,
     aws_transport: AwsBillingTransport,
-    azure_transport: AzureBillingTransport,
-    gcp_transport: GcpBillingTransport,
 ) -> tuple[CheckResult, ...]:
     """Check every configured provider over the settled days before ``today``, store each bill and publish each outcome."""
     end_date: Final = (today or datetime.now(timezone.utc).date()) - timedelta(days=settings.settle_days)
     start_date: Final = end_date - timedelta(days=settings.lookback_days - 1)
     bedrock_scope: Final = BedrockBillingScope(
         settings.bedrock_cost_explorer_services, settings.bedrock_linked_account_ids
-    )
-    azure_scope: Final = AzureBillingScope(settings.azure_cost_management_scopes, settings.azure_cost_service_names)
-    gcp_scope: Final = GcpBillingScope(
-        settings.gcp_billing_export_table, settings.gcp_billing_service_names, settings.gcp_billing_project_ids
     )
     results: Final = tuple(
         [
@@ -579,13 +491,10 @@ async def _check_every_provider(
                 threshold=settings.threshold,
                 upper_threshold=settings.upper_threshold,
                 openai_project_ids=settings.openai_project_ids,
+                anthropic_workspace_ids=settings.anthropic_workspace_ids,
                 bedrock_scope=bedrock_scope,
-                azure_scope=azure_scope,
-                gcp_scope=gcp_scope,
                 http_get=http_get,
                 aws_transport=aws_transport,
-                azure_transport=azure_transport,
-                gcp_transport=gcp_transport,
             )
             for provider in settings.providers
         ]
@@ -598,9 +507,8 @@ async def _check_every_provider(
                 bill_scope(
                     result.provider,
                     openai_project_ids=settings.openai_project_ids,
+                    anthropic_workspace_ids=settings.anthropic_workspace_ids,
                     bedrock_scope=bedrock_scope,
-                    azure_scope=azure_scope,
-                    gcp_scope=gcp_scope,
                 ),
             )
         publish(result.provider, _published_rate(result))
@@ -621,8 +529,6 @@ async def run_spend_capture_rate_check(
     today: date | None = None,
     http_get: BillingHttpGet = provider_billing_get,
     aws_transport: AwsBillingTransport = _DEFAULT_AWS_TRANSPORT,
-    azure_transport: AzureBillingTransport = _DEFAULT_AZURE_TRANSPORT,
-    gcp_transport: GcpBillingTransport = _DEFAULT_GCP_TRANSPORT,
 ) -> tuple[CheckResult, ...]:
     """Check every configured provider, publish each rate, and alert on every outcome that warrants one."""
     results: Final = await _check_every_provider(
@@ -632,8 +538,6 @@ async def run_spend_capture_rate_check(
         today=today,
         http_get=http_get,
         aws_transport=aws_transport,
-        azure_transport=azure_transport,
-        gcp_transport=gcp_transport,
     )
     for message in _alert_messages(results):
         await alert(message)
@@ -650,8 +554,6 @@ async def run_scheduled_spend_capture_rate_check(
     today: date | None = None,
     http_get: BillingHttpGet = provider_billing_get,
     aws_transport: AwsBillingTransport = _DEFAULT_AWS_TRANSPORT,
-    azure_transport: AzureBillingTransport = _DEFAULT_AZURE_TRANSPORT,
-    gcp_transport: GcpBillingTransport = _DEFAULT_GCP_TRANSPORT,
 ) -> tuple[CheckResult, ...]:
     """Every worker publishes its own gauge; the first replica whose finished check has an alert claims the window."""
     results: Final = await _check_every_provider(
@@ -661,8 +563,6 @@ async def run_scheduled_spend_capture_rate_check(
         today=today,
         http_get=http_get,
         aws_transport=aws_transport,
-        azure_transport=azure_transport,
-        gcp_transport=gcp_transport,
     )
     messages: Final = _alert_messages(results)
     if not messages:

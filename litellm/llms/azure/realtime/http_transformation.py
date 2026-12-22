@@ -28,7 +28,16 @@ class AzureRealtimeHTTPConfig(BaseRealtimeHTTPConfig):
         return api_base or litellm.api_base or get_secret_str("AZURE_API_BASE") or ""
 
     def get_api_key(self, api_key: str | None, **kwargs: object) -> str:
-        return api_key or litellm.api_key or get_secret_str("AZURE_API_KEY") or ""
+        from litellm.litellm_core_utils.core_helpers import as_str_mapping
+        from litellm.llms.azure.common_utils import has_explicit_azure_entra_credentials
+
+        if api_key:
+            return api_key
+        raw_params: Final = kwargs.get("litellm_params")
+        entra_params: Final = raw_params if isinstance(raw_params, GenericLiteLLMParams) else as_str_mapping(raw_params)
+        if has_explicit_azure_entra_credentials(entra_params):
+            return ""
+        return litellm.api_key or get_secret_str("AZURE_API_KEY") or ""
 
     def get_extra_headers(
         self,

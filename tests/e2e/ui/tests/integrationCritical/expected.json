@@ -24,5 +24,6 @@
   "tests/e2e/ui/tests/integrationCritical/editCustomer.spec.ts::the Chinese dialog saves a non-ASCII alias on mobile",
   "tests/e2e/ui/tests/integrationCritical/loggingCallbacks.spec.ts::switching callback providers drops the previous credentials and a rejected save keeps the current draft",
   "tests/e2e/ui/tests/integrationCritical/customerHierarchy.spec.ts::creating an organization member without a team creates and assigns the default team",
-  "tests/e2e/ui/tests/integrationCritical/customerHierarchy.spec.ts::moving a member stores the selected default team first"
+  "tests/e2e/ui/tests/integrationCritical/customerHierarchy.spec.ts::moving a member stores the selected default team first",
+  "tests/e2e/ui/tests/integrationCritical/keyModelAliases.spec.ts::key settings show the stored model aliases, editing adds, removes, and clears them, and an unrelated save keeps them"
 ]

@@ -56,6 +56,7 @@ from typing_extensions import ReadOnly, TypedDict, Unpack, assert_never
 from litellm._logging import verbose_logger
 from litellm.constants import (
     MAXIMUM_TRACEBACK_LINES_TO_LOG,
+    MCP_SPEND_LOG_MODEL_PREFIX,
     MCP_TOOL_LISTING_TIMEOUT,
 )
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
@@ -74,6 +75,7 @@ from litellm.proxy.litellm_pre_call_utils import (
 )
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
     MCPRequestHandler,
+    shares_entitlement_reads,
 )
 from litellm.proxy.mcp_server.auth_profile_selection import (
     ProfileUnavailable,
@@ -1325,6 +1327,7 @@ def _release_proxy_tool_lookup(lookup: asyncio.Task[MCPTool | None]) -> None:
 
 
 @catalog_operation(lambda: global_mcp_server_manager)
+@shares_entitlement_reads
 async def find_mcp_proxy_tool(
     tool_id: str,
     user_api_key_auth: UserAPIKeyAuth,
@@ -1885,6 +1888,7 @@ async def filter_tools_by_key_team_permissions(
 
 
 @catalog_operation(lambda: global_mcp_server_manager)
+@shares_entitlement_reads
 async def _list_mcp_tools(
     user_api_key_auth: UserAPIKeyAuth | None = None,
     mcp_auth_header: str | None = None,
@@ -2332,7 +2336,10 @@ async def execute_mcp_tool(
         request_state=request_state,
         flatten_url_elicitation=flatten_url_elicitation,
     )
-    return await GatewayOperations().execute(operation, context)
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    async with proxy_logging_obj.alert_if_hanging(f"{MCP_SPEND_LOG_MODEL_PREFIX}{name}", user_api_key_auth):
+        return await GatewayOperations().execute(operation, context)
 
 
 async def _execute_mcp_tool(
@@ -3196,6 +3203,8 @@ async def call_gateway_native_tool(
     user_api_key_auth: UserAPIKeyAuth,
     raw_headers: Mapping[str, str] | None,
     client_ip: str | None,
+    *,
+    rate_limit_server: MCPServer | None = None,
 ) -> CallToolResult:
     """Run a tool the gateway implements itself through what an upstream tool call goes through: a log entry
     opened before anything runs, the ``pre_mcp_call`` and ``during_mcp_call`` guardrails over the real
@@ -3256,7 +3265,10 @@ async def call_gateway_native_tool(
     }
     try:
         await _enforce_mcp_server_rate_limit(
-            user_api_key_auth, MCPServer(server_id=server_name, name=server_name, transport=MCPTransport.http)
+            user_api_key_auth,
+            rate_limit_server
+            if rate_limit_server is not None
+            else MCPServer(server_id=server_name, name=server_name, transport=MCPTransport.http),
         )
         try:
             modified: Final = await proxy_logging_obj.pre_call_hook(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # ProxyLogging returns a bare dict
@@ -3907,6 +3919,28 @@ class _McpDeniedDetail(TypedDict):
     error: ReadOnly[str]
 
 
+async def _append_fallback_artifact_tools(
+    result: ListToolsResult,
+    user_api_key_auth: UserAPIKeyAuth | None,
+    mcp_servers: Sequence[str] | None,
+    params: PaginatedRequestParams,
+) -> ListToolsResult:
+    from litellm.proxy.mcp_server.artifact_tools import (
+        ARTIFACTS_MCP_ID,
+        BuiltinArtifactsServer,
+        artifact_tool_definitions,
+    )
+
+    if isinstance(global_mcp_server_manager.get_mcp_server_by_id(ARTIFACTS_MCP_ID), BuiltinArtifactsServer):
+        return result
+    native: Final = await artifact_tool_definitions(user_api_key_auth, mcp_servers)
+    if not native:
+        return result
+    names: Final = frozenset(tool.name for tool in native)
+    upstream: Final = (tool for tool in result.tools if tool.name not in names)
+    return result.model_copy(update={"tools": [*(native if params.cursor is None else ()), *upstream]})
+
+
 async def _execute_handle_list_tools(
     context: OperationContext,
     params: PaginatedRequestParams,
@@ -3930,6 +3964,7 @@ async def _execute_handle_list_tools(
         from mcp.types import Tool
 
         from litellm.proxy.mcp_server.artifact_tools import artifact_tool_definitions
+        from litellm.proxy.mcp_server.memory_tools import memory_definitions
         from litellm.proxy.mcp_server.tool_search import (
             get_mcp_proxy_tool_definitions,
             get_virtual_tool_definitions,
@@ -3949,6 +3984,7 @@ async def _execute_handle_list_tools(
             return ListToolsResult(
                 tools=[
                     *(await artifact_tool_definitions(user_api_key_auth, mcp_servers)),
+                    *(await memory_definitions(user_api_key_auth, mcp_servers)),
                     *(Tool.model_validate(d) for d in get_virtual_tool_definitions()),
                 ]
             )
@@ -3962,12 +3998,7 @@ async def _execute_handle_list_tools(
         )
         result: Final = await catalog.list(context, ListToolsRequest(params=params))
         assert isinstance(result, ListToolsResult)
-        native: Final = await artifact_tool_definitions(user_api_key_auth, mcp_servers)
-        if not native:
-            return result
-        names: Final = frozenset(tool.name for tool in native)
-        upstream: Final = (tool for tool in result.tools if tool.name not in names)
-        return result.model_copy(update={"tools": [*(native if params.cursor is None else ()), *upstream]})
+        return await _append_fallback_artifact_tools(result, user_api_key_auth, mcp_servers, params)
     except MCPError:
         raise
     except HTTPException as e:
@@ -4029,17 +4060,19 @@ async def _execute_mcp_server_tool_call(
         # CallToolResult instead of raising out of the protocol handler.
         if not context.mcp_proxy_mode:
             from litellm.proxy.mcp_server.artifact_tools import dispatch_artifact_tool
+            from litellm.proxy.mcp_server.memory_tools import dispatch_memory_tool
 
-            artifact_tool_result: Final = await dispatch_artifact_tool(
-                params.name,
-                params.arguments,
-                user_api_key_auth,
-                scoped_to=mcp_servers,
-                raw_headers=raw_headers,
-                client_ip=_client_ip,
-            )
-            if artifact_tool_result is not None:
-                return artifact_tool_result
+            for dispatch in (dispatch_artifact_tool, dispatch_memory_tool):
+                native_result = await dispatch(
+                    params.name,
+                    params.arguments,
+                    user_api_key_auth,
+                    scoped_to=mcp_servers,
+                    raw_headers=raw_headers,
+                    client_ip=_client_ip,
+                )
+                if native_result is not None:
+                    return native_result
 
         virtual_tool_result: Final = await _dispatch_virtual_mcp_tool(
             name=params.name,

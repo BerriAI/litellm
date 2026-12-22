@@ -116,6 +116,7 @@ pub struct KeyLimits {
     pub budget_throttle_pct: Option<Scalar>,
     pub user_rpm_limit: Option<Scalar>,
     pub user_tpm_limit: Option<Scalar>,
+    pub user_max_parallel_requests: Option<Scalar>,
     pub team_rpm_limit: Option<Scalar>,
     pub team_tpm_limit: Option<Scalar>,
     pub team_member_rpm_limit: Option<Scalar>,

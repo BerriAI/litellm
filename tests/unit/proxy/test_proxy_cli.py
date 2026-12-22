@@ -3625,18 +3625,6 @@ class TestWorkerStartupHooks:
                 async with proxy_startup_event(app=None) as _:
                     pass
 
-    def test_should_skip_when_no_hooks_set(self):
-        """When LITELLM_WORKER_STARTUP_HOOKS is not set, no hooks are executed."""
-        global _dummy_hook_called
-        _dummy_hook_called = False
-
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("LITELLM_WORKER_STARTUP_HOOKS", None)
-            # The hook block should be skipped entirely when env var is absent
-            assert "LITELLM_WORKER_STARTUP_HOOKS" not in os.environ
-            # Verify that an empty env var value also results in no hook execution
-            assert os.environ.get("LITELLM_WORKER_STARTUP_HOOKS", "") == ""
-
     @pytest.mark.asyncio
     async def test_should_run_multiple_hooks(self):
         """Multiple comma-separated hooks are all called."""
@@ -3998,11 +3986,19 @@ def test_a_writer_limit_with_no_room_for_the_rust_pool_refuses_to_start(
     [
         pytest.param(
             {},
+            "8",
+            "2",
+            "1 worker(s) x (writer connection_limit 8 + rust writer pool 2 + reader connection_limit 48"
+            " + rust reader pool 2) = up to 60 connections",
+            id="ledger_off_by_default",
+        ),
+        pytest.param(
+            {"use_spend_logs_ledger": True},
             "6",
             "4",
             "1 worker(s) x (writer connection_limit 6 + rust writer pool 4 + reader connection_limit 48"
             " + rust reader pool 2) = up to 60 connections",
-            id="ledger_on_by_default",
+            id="ledger_on",
         ),
         pytest.param(
             {"database_connection_pool_limit": 30, "use_spend_logs_ledger": True},

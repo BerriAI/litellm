@@ -6,25 +6,33 @@ from httpx._types import RequestFiles
 from pydantic import TypeAdapter
 
 import litellm
+from litellm._logging import verbose_logger
+from litellm.cost.video.pricing import video_output_cost_per_second
+from litellm.litellm_core_utils.mp4_duration import mp4_duration_seconds
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.videos.async_task_utils import OPENROUTER_VIDEO_FIELDS
+from litellm.llms.custom_httpx.http_handler import _get_httpx_client, get_async_httpx_client
 from litellm.llms.openai.videos.transformation import OpenAIVideoConfig
 from litellm.types.router import GenericLiteLLMParams
+from litellm.types.utils import LlmProviders
 from litellm.types.videos.main import VideoCreateOptionalRequestParams, VideoObject
 from litellm.types.videos.utils import encode_video_id_with_provider
 
-from ..common_utils import BosonException, boson_api_base, boson_api_key
+from ..common_utils import BosonException, boson_api_base, boson_api_key, boson_billed_characters
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 else:
     LiteLLMLoggingObj: TypeAlias = object
+    AsyncHTTPHandler: TypeAlias = object
     HTTPHandler: TypeAlias = object
 
 _FIELDS: Final = TypeAdapter(dict[str, object])
-_BOSON_VIDEO_FIELDS: Final = frozenset({"ref_image", "input", "input_tts", "size"})
+_BOSON_VIDEO_FIELDS: Final = frozenset({"ref_image", "avatar_id", "tier", "orientation", "input", "input_tts", "size"})
+_AVATAR_MODEL: Final = "higgs-avatar"
+_DEFAULT_SPEECH_MODEL: Final = "higgs-tts-3.1"
 _UNSUPPORTED_OPENAI_FIELDS: Final = frozenset(
     {"seconds", "input_reference", "characters", "resolution", *OPENROUTER_VIDEO_FIELDS}
 )
@@ -47,9 +55,64 @@ def _video_object(raw_response: httpx.Response, custom_llm_provider: str | None,
     )
 
 
+def _content_request(raw_response: httpx.Response) -> tuple[str, dict[str, str]]:  # mutable-ok: http_handler wants dict
+    sent: Final = raw_response.request
+    return f"{str(sent.url).rstrip('/')}/content", {"Authorization": sent.headers["authorization"]}
+
+
+def _rates(model: str) -> Mapping[str, object]:
+    return _FIELDS.validate_python(litellm.model_cost.get(f"boson/{model}") or {})
+
+
+def _with_cost(video: VideoObject, cost: float) -> VideoObject:
+    video.hidden_params = {**video.hidden_params, "response_cost": cost}
+    return video
+
+
+def _with_length(video: VideoObject, seconds: float | None) -> VideoObject:
+    if seconds is None:
+        verbose_logger.warning("Boson AI returned a finished video without a readable length, so it logs no cost")
+        return video
+    video.seconds = str(seconds)
+    video.usage = {"duration_seconds": seconds, "video_resolution": video.size}
+    return _with_cost(video, (video_output_cost_per_second(_rates(_AVATAR_MODEL), video.size) or 0.0) * seconds)
+
+
+def _speech_cost(request_data: Mapping[str, object] | None) -> float:
+    speech: Final = (request_data or {}).get("input_tts")
+    if not isinstance(speech, Mapping) or not isinstance(speech.get("input"), str):
+        return 0.0
+    rate: Final = _rates(str(speech.get("model") or _DEFAULT_SPEECH_MODEL)).get("input_cost_per_character")
+    return boson_billed_characters(speech["input"]) * (rate if isinstance(rate, (int, float)) else 0.0)
+
+
+def _read_seconds(content: httpx.Response) -> float | None:
+    head = b""  # rebind-ok: grows until it holds the whole movie header
+    try:
+        for chunk in content.iter_bytes():
+            head += chunk
+            if (seconds := mp4_duration_seconds(head)) is not None:
+                return seconds
+        return None
+    finally:
+        content.close()
+
+
+async def _aread_seconds(content: httpx.Response) -> float | None:
+    head = b""  # rebind-ok: grows until it holds the whole movie header
+    try:
+        async for chunk in content.aiter_bytes():
+            head += chunk
+            if (seconds := mp4_duration_seconds(head)) is not None:
+                return seconds
+        return None
+    finally:
+        await content.aclose()
+
+
 class BosonVideoConfig(OpenAIVideoConfig):
     def get_supported_openai_params(self, model: str) -> list[str]:  # mutable-ok: BaseVideoConfig declares list
-        return ["model", "size", "extra_headers", "ref_image", "input", "input_tts"]
+        return ["model", "extra_headers", *sorted(_BOSON_VIDEO_FIELDS)]
 
     def map_openai_params(
         self,
@@ -119,7 +182,11 @@ class BosonVideoConfig(OpenAIVideoConfig):
         }
         speech_fields: Final = fields.get("input_tts")
         speech: Final = (
-            {**(_FIELDS.validate_python(speech_fields) if isinstance(speech_fields, Mapping) else {}), "input": prompt}
+            {
+                "model": _DEFAULT_SPEECH_MODEL,
+                **(_FIELDS.validate_python(speech_fields) if isinstance(speech_fields, Mapping) else {}),
+                "input": prompt,
+            }
             if prompt
             else speech_fields
         )
@@ -137,7 +204,9 @@ class BosonVideoConfig(OpenAIVideoConfig):
         custom_llm_provider: str | None = None,
         request_data: dict[str, object] | None = None,  # mutable-ok: BaseVideoConfig contract
     ) -> VideoObject:
-        return _video_object(raw_response, custom_llm_provider, model)
+        video: Final = _video_object(raw_response, custom_llm_provider, model)
+        speech_cost: Final = _speech_cost(request_data)
+        return _with_cost(video, speech_cost) if speech_cost else video
 
     def transform_video_status_retrieve_response(
         self,
@@ -146,7 +215,26 @@ class BosonVideoConfig(OpenAIVideoConfig):
         custom_llm_provider: str | None = None,
         client: "HTTPHandler | None" = None,
     ) -> VideoObject:
-        return _video_object(raw_response, custom_llm_provider, None)
+        video: Final = _video_object(raw_response, custom_llm_provider, None)
+        if video.status != "completed":
+            return video
+        url, headers = _content_request(raw_response)
+        http: Final = client or _get_httpx_client()
+        return _with_length(video, _read_seconds(http.get(url=url, headers=headers, stream=True)))
+
+    async def async_transform_video_status_retrieve_response(
+        self,
+        raw_response: httpx.Response,
+        logging_obj: LiteLLMLoggingObj,
+        custom_llm_provider: str | None = None,
+        client: "AsyncHTTPHandler | None" = None,
+    ) -> VideoObject:
+        video: Final = _video_object(raw_response, custom_llm_provider, None)
+        if video.status != "completed":
+            return video
+        url, headers = _content_request(raw_response)
+        http: Final = client or get_async_httpx_client(llm_provider=LlmProviders.BOSON)
+        return _with_length(video, await _aread_seconds(await http.get(url=url, headers=headers, stream=True)))
 
     def get_error_class(
         self,
