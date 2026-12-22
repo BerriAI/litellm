@@ -4549,8 +4549,8 @@ class ManagedResponsesWebSocketHandler:
         call_kwargs: Final = self._build_base_call_kwargs(_load_json_object(guarded.frame))
         call_kwargs["stream"] = True
 
-        # A frame naming the model the client opened the socket with, or the group the router served it from,
-        # reuses the router-resolved self.model, since get_llm_provider cannot resolve either name.
+        # A frame naming the socket's own model, by the client's opening name or the group the router served it
+        # from, runs the deployment the socket opened on, the same model an HTTP request naming it gets.
         requested_model: Final[str | None] = _optional_str(call_kwargs.pop("model", None))
         model: Final[str] = (
             self.model if requested_model is None or requested_model in self._connection_aliases else requested_model

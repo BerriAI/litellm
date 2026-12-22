@@ -3084,6 +3084,38 @@ def _turn_ending(websocket: Any, model: str, word: str) -> object:
     return next(kind for kind in iter(lambda: websocket.receive_json()["type"], None) if kind in _TURN_ENDINGS)
 
 
+_PRIMARY_BASE: Final = "http://primary.example"
+_BACKUP_BASE: Final = "http://backup.example"
+
+
+def _serve_managed_fallback(
+    monkeypatch: pytest.MonkeyPatch, caller: UserAPIKeyAuth, primary: tuple[str, str], backup: tuple[str, str]
+) -> None:
+    import litellm.proxy.proxy_server as ps
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth, user_api_key_auth_websocket
+
+    monkeypatch.setattr(
+        ps,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {"model_name": group, "litellm_params": {"model": model, "api_key": "fixture-key", "api_base": base}}
+                for (group, model), base in ((primary, _PRIMARY_BASE), (backup, _BACKUP_BASE))
+            ],
+            fallbacks=[{primary[0]: [backup[0]]}],
+            model_group_alias={"router-alias": primary[0]},
+            allowed_fails=0,
+            cooldown_time=3600,
+            num_retries=0,
+        ),
+    )
+    monkeypatch.setattr(ps, "master_key", None)
+    monkeypatch.setattr(ps, "general_settings", {})
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, lambda: caller)
+    monkeypatch.setitem(app.dependency_overrides, user_api_key_auth_websocket, lambda: caller)
+
+
 class TestResponsesWSFirstFrameModelAuth:
     @pytest.mark.parametrize("query_model", [None, "gpt-6.1-sol"])
     @pytest.mark.parametrize("nested", [False, True])
@@ -3217,44 +3249,18 @@ class TestResponsesWSFirstFrameModelAuth:
     def test_managed_websocket_turns_naming_the_model_the_socket_opened_with_are_answered(
         self, monkeypatch: pytest.MonkeyPatch, caller: UserAPIKeyAuth, client_model: str, primary_down: bool
     ) -> None:
-        import litellm.proxy.proxy_server as ps
-        from litellm.proxy.auth.user_api_key_auth import user_api_key_auth, user_api_key_auth_websocket
-
-        primary_base: Final = "http://primary.example"
-        backup_base: Final = "http://backup.example"
-        monkeypatch.setattr(
-            ps,
-            "llm_router",
-            litellm.Router(
-                model_list=[
-                    {
-                        "model_name": group,
-                        "litellm_params": {
-                            "model": "anthropic/claude-sonnet-5-6",
-                            "api_key": "fixture-key",
-                            "api_base": base,
-                        },
-                    }
-                    for group, base in (("managed-group", primary_base), ("managed-backup", backup_base))
-                ],
-                fallbacks=[{"managed-group": ["managed-backup"]}],
-                model_group_alias={"router-alias": "managed-group"},
-                allowed_fails=0,
-                cooldown_time=3600,
-                num_retries=0,
-            ),
+        _serve_managed_fallback(
+            monkeypatch,
+            caller,
+            ("managed-group", "anthropic/claude-sonnet-5-6"),
+            ("managed-backup", "anthropic/claude-sonnet-5-6"),
         )
-        monkeypatch.setattr(ps, "master_key", None)
-        monkeypatch.setattr(ps, "general_settings", {})
-        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-        monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, lambda: caller)
-        monkeypatch.setitem(app.dependency_overrides, user_api_key_auth_websocket, lambda: caller)
 
         with respx.mock(assert_all_called=False) as transport:
-            transport.post(primary_base + "/v1/messages").mock(
+            transport.post(_PRIMARY_BASE + "/v1/messages").mock(
                 side_effect=httpx.ConnectError("primary is down") if primary_down else _anthropic_turn
             )
-            transport.post(backup_base + "/v1/messages").mock(side_effect=_anthropic_turn)
+            transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
             if primary_down:
                 prime: Final = TestClient(app).post(
                     "/v1/responses", json={"model": client_model, "input": "prime", "stream": True}
@@ -3264,6 +3270,31 @@ class TestResponsesWSFirstFrameModelAuth:
                 turn_endings: Final = tuple(_turn_ending(websocket, client_model, word) for word in ("one", "two"))
 
         assert turn_endings == ("response.completed", "response.completed")
+
+    def test_managed_websocket_turns_naming_a_fallen_back_group_named_like_a_model_get_the_backup_model_like_http(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _serve_managed_fallback(
+            monkeypatch,
+            UserAPIKeyAuth(api_key="hashed-fixture-key"),
+            ("claude-sonnet-5-6", "anthropic/claude-sonnet-5-6"),
+            ("haiku-backup", "anthropic/claude-haiku-5-5"),
+        )
+
+        with respx.mock(assert_all_called=False) as transport:
+            transport.post(_PRIMARY_BASE + "/v1/messages").mock(side_effect=httpx.ConnectError("primary is down"))
+            backup: Final = transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            prime: Final = TestClient(app).post(
+                "/v1/responses", json={"model": "claude-sonnet-5-6", "input": "prime", "stream": True}
+            )
+            with TestClient(app).websocket_connect("/v1/responses") as websocket:
+                turn_endings: Final = tuple(
+                    _turn_ending(websocket, "claude-sonnet-5-6", word) for word in ("one", "two")
+                )
+
+        assert prime.headers["x-litellm-model-group"] == "haiku-backup"
+        assert turn_endings == ("response.completed", "response.completed")
+        assert [json.loads(call.request.content)["model"] for call in backup.calls] == ["claude-haiku-5-5"] * 3
 
     @pytest.mark.asyncio
     async def test_endpoint_enforces_auth_after_model_from_first_frame(self):
