@@ -335,7 +335,7 @@ class OpenrouterConfig(OpenAIGPTConfig):
         )
 
     def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
-        target.optional_params.update(_effort_routed_models_accept(target.model, target.optional_params))
+        accepted_effort: Final = _effort_routed_models_accept(target.model, target.optional_params)
         return replace(
             target,
             api_base=target.api_base
@@ -353,7 +353,9 @@ class OpenrouterConfig(OpenAIGPTConfig):
                 **(target.headers or litellm.headers or {}),
             },
             optional_params=with_class_defaults(
-                target.optional_params, type(self).get_config(), merged_keys=frozenset({"extra_body"})
+                {**target.optional_params, **accepted_effort},
+                type(self).get_config(),
+                merged_keys=frozenset({"extra_body"}),
             ),
         )
 
