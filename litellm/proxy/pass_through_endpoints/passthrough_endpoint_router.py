@@ -150,9 +150,18 @@ class PassthroughEndpointRouter:
             custom_llm_provider=custom_llm_provider,
         )
         env_api_key: Final = get_secret_str(_env_variable_name)
-        if not env_api_key and region_name is not None:
-            return self.get_credentials(custom_llm_provider=custom_llm_provider, region_name=None)
-        return _resolve_oidc_reference(env_api_key)
+        if env_api_key or region_name is None:
+            return _resolve_oidc_reference(env_api_key)
+        default_region_credentials: Final = self._get_deployment_credentials(
+            custom_llm_provider=custom_llm_provider,
+            region_name=None,
+            include_team_deployments=True,
+        )
+        return (
+            _resolve_oidc_reference(default_region_credentials.api_key)
+            if default_region_credentials is not None
+            else None
+        )
 
     def get_proxy_wide_credentials(self, custom_llm_provider: str) -> _PassThroughCredentials | None:
         deployment_credentials: Final = self._get_deployment_credentials(
