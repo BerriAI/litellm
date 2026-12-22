@@ -38,12 +38,13 @@
 //!   overlap the cost map; that needs the provider resolution port, not a classifier change.
 //! - `litellm_proxy` errors are not unwrapped into the proxied exception. Trigger: a Rust
 //!   route that calls a LiteLLM proxy.
-//! - Only the OpenAI-compatible, Anthropic, Vertex AI and Cohere mappers are ported; every other
-//!   provider goes straight to the status table. Trigger: a Rust route for such a provider.
+//! - Only the OpenAI-compatible, Anthropic, Vertex AI, Cohere and BigModel mappers are ported; every
+//!   other provider goes straight to the status table. Trigger: a Rust route for such a provider.
 
 use litellm_redaction::SecretRedactor;
 
 mod anthropic;
+mod bigmodel;
 mod cohere;
 mod openai;
 mod original;
@@ -160,6 +161,7 @@ fn family_rules(family: ExceptionFamily) -> &'static [Rule] {
         ExceptionFamily::VertexAi => vertex_ai::RULES,
         ExceptionFamily::Cohere => cohere::RULES,
         ExceptionFamily::Anthropic => anthropic::RULES,
+        ExceptionFamily::BigModel => bigmodel::RULES,
         ExceptionFamily::Other => &[],
     }
 }
@@ -294,6 +296,21 @@ mod tests {
     #[case::openai_family("mistral", "rate limit reached", PublicError::RateLimit)]
     #[case::vertex_family("vertex_ai", "Resource exhausted", PublicError::RateLimit)]
     #[case::cohere_family("cohere", "too many tokens", PublicError::ContextWindowExceeded)]
+    #[case::bigmodel_prompt_too_long(
+        "bigmodel",
+        r#"{"error": {"code": "1261", "message": "Prompt exceeds max length"}}"#,
+        PublicError::ContextWindowExceeded
+    )]
+    #[case::bigmodel_unsafe_content(
+        "bigmodel",
+        r#"{"error": {"code": 1301, "message": "unsafe"}}"#,
+        PublicError::ContentPolicyViolation
+    )]
+    #[case::bigmodel_other_code(
+        "bigmodel",
+        r#"{"error": {"code": "1302", "message": "1261 requests"}}"#,
+        PublicError::Authentication
+    )]
     fn a_family_text_rule_beats_the_status_and_keeps_the_real_response(
         #[case] provider: &str,
         #[case] body: &str,

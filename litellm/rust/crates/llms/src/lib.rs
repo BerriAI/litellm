@@ -4,6 +4,7 @@ pub mod azure_ai;
 pub mod base_llm;
 pub mod bedrock;
 pub mod bedrock_mantle;
+pub mod bigmodel;
 pub mod cohere;
 pub mod deepseek;
 pub mod edenai;

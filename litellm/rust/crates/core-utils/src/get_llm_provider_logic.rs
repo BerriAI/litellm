@@ -19,6 +19,8 @@ pub enum LlmProviders {
     Bedrock,
     #[strum(serialize = "bedrock_mantle")]
     BedrockMantle,
+    #[strum(serialize = "bigmodel")]
+    Bigmodel,
     #[strum(serialize = "cohere")]
     Cohere,
     #[strum(serialize = "deepseek")]
