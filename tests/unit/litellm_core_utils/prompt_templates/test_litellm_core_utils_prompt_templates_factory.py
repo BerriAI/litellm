@@ -11509,3 +11509,34 @@ def test_anthropic_messages_pt_sends_a_search_result_back_in_the_later_turn_that
         [("server_tool_use", "srvtoolu_late"), ("tool_use", "toolu_one")],
         second_assistant_turn,
     ], "a result is replayed only in answer to a server_tool_use an earlier turn left unanswered"
+
+
+_DEPLOY_CALL: Final = {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+        {"id": "call_deploy", "type": "function", "index": 0, "function": {"name": "deploy", "arguments": "{}"}}
+    ],
+}
+
+
+def _deploy_function_response(message: ChatCompletionToolMessage) -> object:
+    part: Final = cast(Mapping[str, Mapping[str, object]], convert_to_gemini_tool_call_result(message, _DEPLOY_CALL))
+    return part["function_response"]["response"]
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["exit code 1: migration failed", '{"code": 1, "reason": "migration failed"}'],
+    ids=["text", "json"],
+)
+def test_a_failed_tool_result_reaches_gemini_under_response_error(content: str) -> None:
+    failed: Final = ChatCompletionToolMessage(role="tool", tool_call_id="call_deploy", content=content, is_error=True)
+    succeeded: Final = ChatCompletionToolMessage(
+        role="tool", tool_call_id="call_deploy", content=content, is_error=False
+    )
+    unflagged: Final = ChatCompletionToolMessage(role="tool", tool_call_id="call_deploy", content=content)
+
+    assert _deploy_function_response(failed) == {"error": content}
+    assert _deploy_function_response(succeeded) == _deploy_function_response(unflagged)
+    assert "error" not in cast(Mapping[str, object], _deploy_function_response(unflagged))

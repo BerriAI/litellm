@@ -164,6 +164,13 @@ def tool_result_text_parts(tool_result: Mapping[str, object]) -> tuple[str, ...]
     return tuple(part for part in parts if part is not None)
 
 
+TOOL_ERROR_MARKER: Final = "[tool error]"
+
+
+def tool_error_text(text: str) -> str:
+    return f"{TOOL_ERROR_MARKER} {text}" if text else TOOL_ERROR_MARKER
+
+
 def _user_content_blocks(message: object) -> tuple[object, ...]:
     match as_str_mapping(message):
         case {"role": "user", "content": content}:

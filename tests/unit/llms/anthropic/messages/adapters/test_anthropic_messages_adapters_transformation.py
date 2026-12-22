@@ -7719,3 +7719,174 @@ def test_bedrock_converse_claude_without_an_effort_gets_no_output_config(
     )
 
     assert "output_config" not in openai_request
+
+
+_FAILED_DEPLOY: Final = "exit code 1: migration failed"
+
+
+def _deploy_turns(tool_result_fields: Mapping[str, object]) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "deploy to prod"},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_deploy", "name": "deploy", "input": {}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_deploy", **tool_result_fields}]},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_chat_bridge_httpx")
+@pytest.mark.parametrize(
+    ("content", "sent_content"),
+    [
+        pytest.param(_FAILED_DEPLOY, f"[tool error] {_FAILED_DEPLOY}", id="string"),
+        pytest.param([{"type": "text", "text": _FAILED_DEPLOY}], f"[tool error] {_FAILED_DEPLOY}", id="one_text_block"),
+        pytest.param(
+            [{"type": "text", "text": "step 1 ok"}, {"type": "text", "text": _FAILED_DEPLOY}],
+            [
+                {"type": "text", "text": "[tool error]"},
+                {"type": "text", "text": "step 1 ok"},
+                {"type": "text", "text": _FAILED_DEPLOY},
+            ],
+            id="text_blocks",
+        ),
+        pytest.param("", "[tool error]", id="empty"),
+    ],
+)
+async def test_a_failed_tool_result_reaches_a_chat_target_marked_in_its_text(
+    respx_mock: respx.MockRouter, content: object, sent_content: object
+) -> None:
+    route: Final = _chat_bridge_route(respx_mock)
+
+    await litellm.anthropic.messages.acreate(
+        model=_CHAT_BRIDGE_MODEL,
+        api_base=_CHAT_BRIDGE_API_BASE,
+        api_key="fake-key",
+        max_tokens=64,
+        messages=_deploy_turns({"content": content, "is_error": True}),
+    )
+
+    assert _sent_tool_messages(route) == [{"role": "tool", "tool_call_id": "toolu_deploy", "content": sent_content}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_chat_bridge_httpx")
+@pytest.mark.parametrize(
+    "tool_result_fields", [{"is_error": False}, {}, {"is_error": "true"}], ids=["succeeded", "unflagged", "not_a_bool"]
+)
+async def test_a_tool_result_that_did_not_fail_reaches_a_chat_target_unchanged(
+    respx_mock: respx.MockRouter, tool_result_fields: Mapping[str, object]
+) -> None:
+    route: Final = _chat_bridge_route(respx_mock)
+
+    await litellm.anthropic.messages.acreate(
+        model=_CHAT_BRIDGE_MODEL,
+        api_base=_CHAT_BRIDGE_API_BASE,
+        api_key="fake-key",
+        max_tokens=64,
+        messages=_deploy_turns({"content": _FAILED_DEPLOY, **tool_result_fields}),
+    )
+
+    assert _sent_tool_messages(route) == [{"role": "tool", "tool_call_id": "toolu_deploy", "content": _FAILED_DEPLOY}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_chat_bridge_httpx")
+@pytest.mark.parametrize(
+    ("is_error", "response"),
+    [(True, {"error": _FAILED_DEPLOY}), (False, {"content": _FAILED_DEPLOY})],
+    ids=["failed", "succeeded"],
+)
+async def test_a_failed_tool_result_reaches_gemini_under_function_response_error(
+    respx_mock: respx.MockRouter, is_error: bool, response: Mapping[str, object]
+) -> None:
+    route: Final = respx_mock.post(url__regex=_GEMINI_URL).mock(return_value=httpx.Response(200, json=_GEMINI_REPLY))
+
+    await litellm.anthropic.messages.acreate(
+        model=_GEMINI_MODEL,
+        api_key="test-key",
+        max_tokens=64,
+        messages=_deploy_turns({"content": _FAILED_DEPLOY, "is_error": is_error}),
+    )
+
+    contents: Final = json.loads(route.calls.last.request.read())["contents"]
+    assert [part["function_response"]["response"] for part in contents[-1]["parts"]] == [response]
+
+
+def _translated_tool_messages(
+    model: str,
+    custom_llm_provider: str,
+    api_base: str | None,
+    deployment_model_info: Mapping[str, object] | None = None,
+) -> list[object]:
+    request, _ = AnthropicAdapter().translate_completion_input_params_with_tool_mapping(
+        {"model": model, "max_tokens": 64, "messages": _deploy_turns({"content": _FAILED_DEPLOY, "is_error": True})},
+        custom_llm_provider=custom_llm_provider,
+        api_base=api_base,
+        deployment_model_info=deployment_model_info,
+    )
+    return [message for message in (request or {}).get("messages", []) if message["role"] == "tool"]
+
+
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider", "api_base", "deployment_model_info"),
+    [
+        pytest.param("gemini-3.8-flash", "vertex_ai", None, None, id="vertex_gemini"),
+        pytest.param("vertex_ai/gemini-3.8-flash", "vertex_ai_beta", None, None, id="vertex_beta_gemini"),
+        pytest.param("1234567890", "vertex_ai", "https://psc.example.internal", None, id="vertex_psc_endpoint"),
+        pytest.param(
+            "vertex_ai/1234567890", "vertex_ai", "https://psc.example.internal", None, id="vertex_prefixed_psc_endpoint"
+        ),
+        pytest.param(
+            "release-notes-tuned", "vertex_ai", None, {"base_model": "gemini-3.8-flash"}, id="vertex_gemini_base_model"
+        ),
+        pytest.param("gemini/gemini-3.8-flash", "gemini", None, None, id="ai_studio"),
+    ],
+)
+def test_a_gemini_target_gets_the_failure_flag_for_its_function_response(
+    model: str, custom_llm_provider: str, api_base: str | None, deployment_model_info: Mapping[str, object] | None
+) -> None:
+    assert _translated_tool_messages(model, custom_llm_provider, api_base, deployment_model_info) == [
+        {"role": "tool", "tool_call_id": "toolu_deploy", "content": _FAILED_DEPLOY, "is_error": True}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider"),
+    [
+        pytest.param("meta/llama-4-maverick-17b-128e-instruct-maas", "vertex_ai", id="vertex_partner"),
+        pytest.param("chat-bison", "vertex_ai", id="vertex_legacy_palm"),
+        pytest.param("openai/gpt-oss-120b", "groq", id="groq"),
+        pytest.param("amazon.nova-pro-v1:0", "bedrock", id="bedrock_converse"),
+    ],
+)
+def test_a_target_without_a_failure_field_gets_the_failure_in_the_text(model: str, custom_llm_provider: str) -> None:
+    assert _translated_tool_messages(model, custom_llm_provider, None) == [
+        {"role": "tool", "tool_call_id": "toolu_deploy", "content": f"[tool error] {_FAILED_DEPLOY}"}
+    ]
+
+
+_GROQ_URL: Final = r"https://api\.groq\.com/openai/v1/chat/completions"
+_GEMINI_OVERLOADED: Final = {"error": {"code": 503, "message": "overloaded", "status": "UNAVAILABLE"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_chat_bridge_httpx")
+async def test_a_failed_tool_result_reaches_a_fallback_without_a_failure_field_marked_in_its_text(
+    respx_mock: respx.MockRouter,
+) -> None:
+    gemini: Final = respx_mock.post(url__regex=_GEMINI_URL).mock(
+        return_value=httpx.Response(503, json=_GEMINI_OVERLOADED)
+    )
+    groq: Final = respx_mock.post(url__regex=_GROQ_URL).mock(return_value=httpx.Response(200, json=_CHAT_BRIDGE_REPLY))
+
+    await litellm.anthropic.messages.acreate(
+        model=_GEMINI_MODEL,
+        api_key="test-key",
+        max_tokens=64,
+        messages=_deploy_turns({"content": _FAILED_DEPLOY, "is_error": True}),
+        fallbacks=[{"model": "groq/openai/gpt-oss-120b", "api_key": "fake-key"}],
+    )
+
+    assert gemini.called
+    assert _sent_tool_messages(groq) == [
+        {"role": "tool", "tool_call_id": "toolu_deploy", "content": f"[tool error] {_FAILED_DEPLOY}"}
+    ]
