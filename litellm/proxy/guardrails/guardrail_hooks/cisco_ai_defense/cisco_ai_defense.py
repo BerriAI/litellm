@@ -602,7 +602,22 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         """Decide whether redact changed content or tool/function arguments."""
         original_text: Final = cls._extract_streaming_chunk_scan_text(original_chunks)
         assembled_text: Final = " ".join(m.get("content", "") for m in cls._extract_response_messages(assembled))
-        return original_text != assembled_text
+        return original_text != assembled_text or (
+            cls._streamed_reasoning_details(original_chunks) and not cls._kept_reasoning_details(assembled)
+        )
+
+    @classmethod
+    def _streamed_reasoning_details(cls, chunks: Sequence[object]) -> bool:
+        return any(
+            cls._field(getattr(choice, "delta", None), "reasoning_details")
+            for choice in chain.from_iterable(getattr(chunk, "choices", None) or () for chunk in chunks)
+        )
+
+    @staticmethod
+    def _kept_reasoning_details(assembled: ModelResponse) -> bool:
+        return any(
+            "reasoning_details" in (choice.message.provider_specific_fields or {}) for choice in assembled.choices
+        )
 
     @classmethod
     def _extract_streaming_chunk_scan_text(cls, chunks: Sequence[object]) -> str:
@@ -1648,8 +1663,8 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
     @classmethod
     def _redact_message_reasoning_fields(cls, message: object, replacement_text: str) -> bool:
         """Remove preserved reasoning fields and expose the sanitized text."""
-        dropped_reasoning_details: Final = cls._drop_provider_reasoning_details(message)
-        if not dropped_reasoning_details and not cls._extract_message_reasoning_parts(message):
+        cls._drop_provider_reasoning_details(message)
+        if not cls._extract_message_reasoning_parts(message):
             return False
         setattr(message, "content", replacement_text)
         for key in ("reasoning_content", "thinking_blocks", "reasoning_items"):
@@ -1665,16 +1680,14 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         return True
 
     @staticmethod
-    def _drop_provider_reasoning_details(message: object) -> bool:
+    def _drop_provider_reasoning_details(message: object) -> None:
         if not isinstance(message, Message):
-            return False
+            return
         provider_fields: Final[Mapping[str, object]] = message.provider_specific_fields or {}
-        if "reasoning_details" not in provider_fields:
-            return False
-        message.provider_specific_fields = {  # rebind-ok: a redaction must land on the message it scanned
-            key: value for key, value in provider_fields.items() if key != "reasoning_details"
-        }
-        return True
+        if "reasoning_details" in provider_fields:
+            message.provider_specific_fields = {  # rebind-ok: a redaction must land on the message it scanned
+                key: value for key, value in provider_fields.items() if key != "reasoning_details"
+            }
 
     @staticmethod
     def _clear_arguments_field(obj: object) -> None:

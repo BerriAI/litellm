@@ -2229,8 +2229,8 @@ class TestCiscoAIDefenseReasoningOutputBypass:
 
     @pytest.mark.asyncio
     async def test_post_call_redaction_drops_provider_reasoning_details(self):
-        g = _make_guardrail(event_hook="post_call", on_flagged_action="monitor")
-        response = ModelResponse(
+        g: Final = _make_guardrail(event_hook="post_call", on_flagged_action="monitor")
+        response: Final = ModelResponse(
             choices=[
                 Choices(
                     index=0,
@@ -2246,19 +2246,51 @@ class TestCiscoAIDefenseReasoningOutputBypass:
                 )
             ]
         )
-        post_mock = AsyncMock(return_value=_redact_response(sanitized_text="[REDACTED]"))
+        post_mock: Final = AsyncMock(return_value=_redact_response(sanitized_text="[REDACTED]"))
 
         with _patch_inspection_post(g, post_mock):
-            result = await g.async_post_call_success_hook(
+            result: Final = await g.async_post_call_success_hook(
                 data={"messages": [{"role": "user", "content": "think"}]},
                 user_api_key_dict=UserAPIKeyAuth(),
                 response=response,
             )
 
-        message = result.choices[0].message
+        message: Final = result.choices[0].message
         assert message.content == "[REDACTED]"
         assert message.provider_specific_fields == {"kept": "other"}
         assert "123-45-6789" not in repr(result)
+
+    @pytest.mark.asyncio
+    async def test_post_call_block_holds_for_tool_call_reply_with_only_provider_reasoning_details(self):
+        g: Final = _make_guardrail(event_hook="post_call", on_flagged_action="block")
+        response: Final = ModelResponse(
+            choices=[
+                Choices(
+                    index=0,
+                    finish_reason="tool_calls",
+                    message=Message(
+                        role="assistant",
+                        content=None,
+                        tool_calls=[
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "lookup", "arguments": '{"ssn": "123-45-6789"}'},
+                            }
+                        ],
+                        provider_specific_fields={"reasoning_details": [{"type": "reasoning.encrypted", "data": "x"}]},
+                    ),
+                )
+            ]
+        )
+        post_mock: Final = AsyncMock(return_value=_redact_response(sanitized_text="[REDACTED]"))
+
+        with _patch_inspection_post(g, post_mock), pytest.raises(HTTPException):
+            await g.async_post_call_success_hook(
+                data={"messages": [{"role": "user", "content": "think"}]},
+                user_api_key_dict=UserAPIKeyAuth(),
+                response=response,
+            )
 
 
 class TestCiscoAIDefenseStreamingBypass:
@@ -2294,6 +2326,17 @@ class TestCiscoAIDefenseStreamingBypass:
             f"Expected an SSE error event in the streamed output for a "
             f"block verdict. Got: {received!r}"
         )
+
+    @pytest.mark.asyncio
+    async def test_streaming_redaction_that_leaves_content_unchanged_still_drops_reasoning_details(self):
+        g: Final = _make_guardrail(event_hook="post_call", on_flagged_action="monitor")
+        chunks: Final = _make_streaming_chunks(["all ", "clear"])
+        chunks[0].choices[0].delta.reasoning_details = [{"type": "reasoning.text", "text": "hidden SSN 123-45-6789"}]
+
+        received, _ = await _streaming_setup(g, chunks, cisco_response=_redact_response(sanitized_text="all clear"))
+
+        assert "123-45-6789" not in repr(received)
+        assert "".join(chunk.choices[0].delta.content or "" for chunk in received) == "all clear"
 
     @pytest.mark.asyncio
     async def test_streaming_inspect_is_called_before_any_chunk_is_yielded(self):
