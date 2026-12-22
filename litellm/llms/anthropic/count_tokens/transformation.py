@@ -461,20 +461,16 @@ def anthropic_fields_for_chat_tool_use(
     )
 
 
-def _max_output_tokens(model: str, custom_llm_provider: str | None) -> int:
+def max_output_tokens(model: str, custom_llm_provider: str | None) -> int:
     from litellm.utils import get_model_info
 
     try:
-        max_output_tokens: Final = get_model_info(model=model, custom_llm_provider=custom_llm_provider).get(
+        configured: Final = get_model_info(model=model, custom_llm_provider=custom_llm_provider).get(
             "max_output_tokens"
         )
     except Exception:  # noqa: BLE001  # get_model_info raises a plain Exception for a model the cost map lacks
         return DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS
-    return (
-        max_output_tokens
-        if isinstance(max_output_tokens, int) and max_output_tokens > 0
-        else DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS
-    )
+    return configured if isinstance(configured, int) and configured > 0 else DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS
 
 
 def _json_options(options: Mapping[str, object]) -> Iterator[tuple[str, JsonValue]]:
@@ -525,7 +521,7 @@ def messages_count_options(
                     messages=_COUNTED_MESSAGES.validate_python(messages),
                     anthropic_messages_optional_request_params={
                         **kept_options,
-                        "max_tokens": _max_output_tokens(model, translator.custom_llm_provider),
+                        "max_tokens": max_output_tokens(model, translator.custom_llm_provider),
                     },
                     litellm_params=GenericLiteLLMParams.model_validate(
                         {"drop_params": litellm_params.get("drop_params")}

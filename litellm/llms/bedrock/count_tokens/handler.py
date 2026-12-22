@@ -226,4 +226,5 @@ class BedrockCountTokensHandler(BedrockCountTokensConfig):
             raise BedrockError(
                 status_code=500,
                 message=f"CountTokens processing error: {e}",
+                status_code_is_synthesized=True,
             )
