@@ -180,6 +180,12 @@ fn scrub_raw_model_from_error_information(information: &Value, raw_model: &str) 
                         Value::Str(scrub_raw_model_from_error_text(content, &spellings)),
                     )
                 }
+                (Value::Str(name), Value::Dict(_)) if name == "provider_specific_fields" => (
+                    key.clone(),
+                    crate::privacy::map_nested_error_strings(value, &[], &|content| {
+                        scrub_raw_model_from_error_text(content, &spellings)
+                    }),
+                ),
                 _ => (key.clone(), value.clone()),
             })
             .collect(),
@@ -716,7 +722,11 @@ pub(crate) fn build(
         Some(found @ Value::Dict(_)) => text_of(get_or_none(found, "namespaced_tool_name")),
         _ => None,
     };
-    let agent_id = first_non_empty(kwargs.agent_id.as_deref(), || auth.agent_id.clone());
+    let agent_id = if truthy(&kwargs.agent_id) {
+        text_of(&kwargs.agent_id)
+    } else {
+        auth.agent_id.clone()
+    };
     let billing_agent_id = clean.get("billing_agent_id").and_then(text_of);
     let requester_ip_address = clean.get("requester_ip_address").and_then(text_of);
     let prompt_tokens = usage_token_count("prompt_tokens");

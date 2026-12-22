@@ -16,16 +16,16 @@ from typing import Final, TypeAlias, TypeVar
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.cost.shared.batch_rates import with_batch_rates
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.litellm_logging import use_custom_pricing_for_model
-from litellm.litellm_core_utils.llm_response_utils.get_api_base import configured_api_base
+from litellm.litellm_core_utils.llm_response_utils.get_api_base import configured_api_base, deployment_server
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter, PatternUtils
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.llms.fireworks_ai.common_utils import FIREROUTER
 from litellm.proxy._types import SpecialModelNames, UserAPIKeyAuth
 from litellm.proxy.common_utils.model_listing_utils import CallerAliases, alias_map, dispatched_model
-from litellm.proxy.common_utils.token_count_settings import cost_map_entry
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.responses.main import strip_responses_routing_prefix
 from litellm.router import Router
@@ -36,7 +36,10 @@ from litellm.types.utils import LlmProviders
 from litellm.utils import (
     AZURE_MODEL_PLACEHOLDER,
     ProviderConfigManager,
+    get_catalog_model_info,
+    get_model_info_for_call,
     get_valid_models,
+    looks_up_model_info_at_runtime,
     potential_model_names_in_lookup_order,
 )
 
@@ -172,7 +175,9 @@ def _get_models_from_access_groups(
     member_models: Final = [
         member for model in all_models if model in model_access_groups for member in model_access_groups[model]
     ]
-    return kept_models + member_models
+    # a grant whose access groups have no visible member stays a restriction: an empty list would
+    # read as no restriction in get_complete_model_list
+    return kept_models + member_models or ([SpecialModelNames.no_default_models.value] if all_models else [])
 
 
 async def get_mcp_server_ids(
@@ -243,6 +248,46 @@ def get_key_models(
 
     verbose_proxy_logger.debug("ALL KEY MODELS - %s", len(all_models))
     return all_models
+
+
+def _team_uses_configured_name(registry: RouterRegistry, team_id: str | None, name: str, group: str) -> bool:
+    if team_id is None:
+        return False
+    return any(
+        _deployment_team_id(deployment) == team_id
+        and not _model_info_field(deployment, "team_public_model_name")
+        and isinstance(groups := _model_info_field(deployment, "access_groups"), list)
+        and group in groups
+        for deployment in registry.deployments(name, source="named") or ()
+    )
+
+
+def team_visible_model_access_groups(
+    llm_router: Router, team_id: str | None
+) -> dict[str, list[str]]:  # mutable-ok: get_team_models and get_complete_model_list take dict[str, list[str]]
+    """
+    Each model access group with the member names `team_id` may see: the models that belong to
+    no team and that team's own models under their public names or, if absent, their configured names
+    """
+    registry: Final = llm_router.registry()
+    shared_names: Final = frozenset(registry.names())
+    own_team_names: Final = sorted(registry.names(kind="team_public", team_id=team_id)) if team_id is not None else []
+    own_team_groups: Final = {name: registry.access_groups(model_name=name, team_id=team_id) for name in own_team_names}
+    return {
+        group: list(
+            dict.fromkeys(
+                (
+                    *(
+                        member
+                        for member in members
+                        if member in shared_names or _team_uses_configured_name(registry, team_id, member, group)
+                    ),
+                    *(name for name in own_team_names if group in own_team_groups[name]),
+                )
+            )
+        )
+        for group, members in registry.access_groups().items()
+    }
 
 
 def get_team_models(
@@ -1063,9 +1108,23 @@ def routed_model_name(llm_router: Router, listed_name: str) -> str:
     return llm_router.registry().resolve(listed_name, kind="alias") or listed_name
 
 
+def _catalog_entry(model: str, custom_llm_provider: str | None = None) -> Mapping[str, object]:
+    try:
+        return get_catalog_model_info(model, custom_llm_provider)
+    except Exception:  # noqa: BLE001  # the lookup raises bare Exception for unmapped models
+        return MappingProxyType({})
+
+
 def model_info_cost_map_entry(model: str) -> Mapping[str, object]:
     provider, _, _ = model.partition("/")
-    return cost_map_entry(model) or cost_map_entry(model.rsplit("/", 1)[-1], custom_llm_provider=provider)
+    return _catalog_entry(model) or _catalog_entry(model.rsplit("/", 1)[-1], custom_llm_provider=provider)
+
+
+def deployment_model_info(model: str, litellm_params: Mapping[str, object]) -> Mapping[str, object]:
+    """``get_model_info`` for a deployment, asking the server it is served from when the provider has to be asked."""
+    if not looks_up_model_info_at_runtime(model, None):
+        return litellm.get_model_info(model)
+    return with_batch_rates(get_model_info_for_call(model, None, *deployment_server(litellm_params)))
 
 
 def _get_wildcard_models(

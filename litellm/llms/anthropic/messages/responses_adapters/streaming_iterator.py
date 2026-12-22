@@ -16,9 +16,8 @@ from litellm._logging import redact_internal_details_from_client_message
 from litellm._uuid import uuid
 from litellm.exceptions import APIError, MidStreamFallbackError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes, iter_items
-from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
-    encrypted_reasoning_signature,
-)
+from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers_hidden_params
+from litellm.litellm_core_utils.reasoning_effort_utils import persistent_reasoning_item
 from litellm.llms.anthropic.messages.native.utils import (
     INCOMPLETE_STREAM_ERROR_MESSAGE,
     refusal_stop_details,
@@ -32,9 +31,11 @@ from litellm.responses.streaming_iterator import (
     partial_responses_incomplete_event_on_disconnect,
     stream_error_status_and_message,
 )
+from litellm.responses.utils import FillsMissingUsageCounts
 from litellm.types.llms.anthropic import AppliedEdit, ContextManagementResponse
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicUsage
 from litellm.types.llms.base import LiteLLMBaseModel
+from litellm.types.llms.openai import ResponseAPIUsage
 
 from .transformation import (
     REASONING_SUMMARY_PART_SEPARATOR,
@@ -198,6 +199,7 @@ class AnthropicResponsesStreamWrapper:
         # Track open function_call items by item_id so we can emit tool_use start
         self._pending_tool_ids: dict[str, str] = {}  # item_id -> call_id / name accumulator
         self._tool_input_settled_blocks: frozenset[int] = frozenset()
+        self._persistent_reasoning_items: tuple[Mapping[str, object], ...] = ()
         self._thinking_block_without_item_id = -1
         self._summary_sent_without_item_id = _SentThinking()
         self._reasoning_text_sent_without_item_id = _SentThinking()
@@ -273,10 +275,25 @@ class AnthropicResponsesStreamWrapper:
     def _field(source: object, name: str) -> object:
         return source.get(name) if isinstance(source, dict) else getattr(source, name, None)
 
+    def _take_persistent_reasoning_items(self) -> tuple[Mapping[str, object], ...]:
+        carried: Final = self._persistent_reasoning_items
+        self._persistent_reasoning_items = ()
+        return carried
+
+    def _emit_persistent_reasoning_carrier(self) -> None:
+        carried: Final = self._take_persistent_reasoning_items()
+        if not carried:
+            return
+        carrier_idx: Final = self._open_block(
+            None, LiteLLMAnthropicToResponsesAPIAdapter.persistent_reasoning_carrier_block(carried)
+        )
+        self._chunk_queue.append({"type": "content_block_stop", "index": carrier_idx})
+
     def _replay_whole_reasoning_item(self, item: object, item_id: str | None) -> None:
         block: Final = LiteLLMAnthropicToResponsesAPIAdapter.thinking_block_from_reasoning_item(
             iter_items(self._field(item, "summary") or self._field(item, "content") or ()),
             self._field(item, "encrypted_content"),
+            self._take_persistent_reasoning_items(),
         )
         if block is None:
             return
@@ -342,17 +359,14 @@ class AnthropicResponsesStreamWrapper:
                     "delta": {"type": "thinking_delta", "thinking": left_out},
                 }
             )
-        encrypted_content: Final = self._field(item, "encrypted_content")
-        signature: Final = (
-            encrypted_reasoning_signature(encrypted_content)
-            if isinstance(encrypted_content, str) and encrypted_content
-            else None
+        signature: Final = LiteLLMAnthropicToResponsesAPIAdapter.reasoning_signature(
+            self._field(item, "encrypted_content"), self._take_persistent_reasoning_items()
         )
         self._chunk_queue.append(
             {
                 "type": "content_block_delta",
                 "index": block_idx,
-                "delta": {"type": "signature_delta", "signature": signature or ""},
+                "delta": {"type": "signature_delta", "signature": signature},
             }
         )
         self._chunk_queue.append({"type": "content_block_stop", "index": block_idx})
@@ -394,6 +408,8 @@ class AnthropicResponsesStreamWrapper:
                 return
             item_type: Final = getattr(item, "type", None) or _dict_value(item, "type")
             item_id = getattr(item, "id", None) or (item.get("id") if isinstance(item, dict) else None)
+            if item_type != "reasoning" and persistent_reasoning_item(self._field(event, "item")) is None:
+                self._emit_persistent_reasoning_carrier()
 
             if item_type == "message":
                 self._open_block(item_id, {"type": "text", "text": ""})
@@ -538,6 +554,9 @@ class AnthropicResponsesStreamWrapper:
             item = self._field(event, "item")
             done_item_id: Final = self._field(item, "id")
             item_id = done_item_id if isinstance(done_item_id, str) and done_item_id else None
+            if (carried_item := persistent_reasoning_item(item)) is not None:
+                self._persistent_reasoning_items = (*self._persistent_reasoning_items, carried_item)
+                return
             if self._field(item, "type") == "reasoning":
                 self._close_reasoning_item(item, item_id)
                 return
@@ -588,6 +607,7 @@ class AnthropicResponsesStreamWrapper:
             "response.completed",
             "response.incomplete",
         ):
+            self._emit_persistent_reasoning_carrier()
             response_obj: Final = getattr(event, "response", None) or _dict_value(event, "response")
             output: Final[Iterable[object]] = (
                 (getattr(response_obj, "output", None) or ()) if response_obj is not None else ()
@@ -611,7 +631,7 @@ class AnthropicResponsesStreamWrapper:
             )
             anthropic_usage: Final[AnthropicUsage] = (
                 LiteLLMAnthropicToResponsesAPIAdapter.translate_responses_api_usage_to_anthropic_usage(
-                    getattr(response_obj, "usage", None)
+                    self._usage_with_missing_counts_filled(getattr(response_obj, "usage", None))
                 )
                 if response_obj is not None
                 else AnthropicUsage(input_tokens=0, output_tokens=0)
@@ -638,6 +658,11 @@ class AnthropicResponsesStreamWrapper:
             self._chunk_queue.append({"type": "message_stop"})
             self._sent_message_stop = True
             return
+
+    def _usage_with_missing_counts_filled(self, usage: ResponseAPIUsage | None) -> ResponseAPIUsage | None:
+        if not isinstance(self.responses_stream, FillsMissingUsageCounts):
+            return usage
+        return self.responses_stream.usage_with_missing_counts_filled(usage) or usage
 
     def _fail_stream(self, status_code: int, message: str, failure: Exception | None = None) -> None:
         self._stream_failed = True
@@ -792,7 +817,9 @@ class AnthropicResponsesStreamWrapper:
 
     async def aclose_upstream(self) -> None:
         upstream: Final = self.responses_stream
-        if isinstance(upstream, SupportsAclose):
+        if self._sync_responses_iterator is not None and isinstance(upstream, _Closeable):
+            self._close_sync_upstream(upstream)
+        elif isinstance(upstream, SupportsAclose):
             await upstream.aclose()
         elif isinstance(upstream, _Closeable):
             self._close_sync_upstream(upstream)
@@ -821,6 +848,8 @@ class AnthropicResponsesSSEByteStream:
     def __init__(self, wrapper: AnthropicResponsesStreamWrapper) -> None:
         self._wrapper: Final = wrapper
         self._frames: Final = wrapper._sse_frames()  # pyright: ignore[reportPrivateUsage]  # the wrapper's own byte stream
+        bridged_hidden_params: Final = fireworks_provider_headers_hidden_params(wrapper.responses_stream)
+        self._hidden_params: Final[dict[str, object]] = dict(bridged_hidden_params)  # mutable-ok: the proxy tags it
 
     def __aiter__(self) -> "AnthropicResponsesSSEByteStream":
         return self
