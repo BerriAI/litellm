@@ -2389,6 +2389,7 @@ class TestPostCallFailureHookEstimatesDispatchedInputTokens:
 from typing import cast
 
 import litellm
+from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
 from litellm.proxy.utils import create_model_info_response
 from litellm.types.router import DeploymentModelListingInfo
 from litellm.types.utils import ModelInfo, ModelResponse, Usage
@@ -6404,3 +6405,52 @@ def test_create_model_info_response_keeps_supported_endpoints_off_names_sharing_
         "catalog-embed": ("/v1/embeddings",),
         "catalog-chat": None,
     }
+
+
+def test_create_model_info_response_resolves_each_deployment_once_across_listings_wider_than_the_model_info_cache():
+    names = tuple(f"listed-{index}" for index in range(DEFAULT_MAX_LRU_CACHE_SIZE + 1))
+    router = litellm.Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": "openai/gpt-4o", "api_key": "test-key"}} for name in names
+        ]
+    )
+
+    def list_models():
+        return tuple(create_model_info_response(model_id=name, provider="openai", llm_router=router) for name in names)
+
+    first_listing = list_models()
+    resolved_by_first_listing = router.registry().deployment_model_info_cache().cache_info().misses
+
+    assert resolved_by_first_listing == len(names)
+    assert list_models() == first_listing
+    assert router.registry().deployment_model_info_cache().cache_info().misses == resolved_by_first_listing
+
+
+def test_create_model_info_response_reads_supported_endpoints_per_model_when_deployments_share_an_id(monkeypatch):
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    catalog_row = {"litellm_provider": "openai", "mode": "chat"}
+    litellm.register_model(
+        {
+            "openai/shared-id-first": {**catalog_row, "supported_endpoints": ["/v1/first"]},
+            "openai/shared-id-second": {**catalog_row, "supported_endpoints": ["/v1/second"]},
+        }
+    )
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {"model": f"openai/{name}", "api_key": "test-key"},
+                "model_info": {"id": "shared-id"},
+            }
+            for name in ("shared-id-first", "shared-id-second")
+        ]
+    )
+
+    listed = {
+        name: create_model_info_response(model_id=name, provider="openai", llm_router=router).get(
+            "supported_endpoints"
+        )
+        for name in ("shared-id-first", "shared-id-second")
+    }
+
+    assert listed == {"shared-id-first": ("/v1/first",), "shared-id-second": ("/v1/second",)}

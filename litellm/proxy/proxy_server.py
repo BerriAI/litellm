@@ -21942,6 +21942,13 @@ _GENERAL_SETTINGS_UI_LITELLM_FIELDS: Final[dict[str, GeneralSettingsUILiteLLMFie
             "forgiving it. Applies to key, user, team, team member, org, tag and end-user budgets."
         ),
     },
+    "strip_base64_files_from_logs": {
+        "type": "Boolean",
+        "description": (
+            "Drops file, image, audio, and video parts from the request messages that logging callbacks receive, "
+            "keeping the text parts. The request sent to the provider is unchanged."
+        ),
+    },
     "personal_key_model_access_from_teams": {
         "type": "Boolean",
         "description": (
@@ -23317,10 +23324,14 @@ async def get_routes():
     """
     Get a list of available routes in the FastAPI application.
     """
+    from litellm.proxy.agent_endpoints.change_request_flag import ChangeRequestGatedRoute
     from litellm.proxy.common_utils.get_routes import GetRoutes
+    from litellm.proxy.management.roles.feature_flag import RolesGatedRoute
 
     routes: Final = []
     for route in app.routes:
+        if isinstance(route, (ChangeRequestGatedRoute, RolesGatedRoute)):
+            continue
         endpoint_route = attribute_or_none(route, "endpoint")
         if endpoint_route is not None:
             routes.extend(

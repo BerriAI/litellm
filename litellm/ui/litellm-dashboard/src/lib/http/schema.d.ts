@@ -70523,7 +70523,7 @@ export interface operations {
         parameters: {
             query?: {
                 /** @description Number of keys to get. Will return Top 'n' keys. */
-                limit?: number;
+                limit?: number | null;
             };
             header?: never;
             path?: never;

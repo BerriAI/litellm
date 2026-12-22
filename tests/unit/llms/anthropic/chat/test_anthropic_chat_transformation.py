@@ -5786,7 +5786,20 @@ def test_advisor_tool_map_tool_helper():
     assert mcp_server is None
 
 
-def test_advisor_tool_on_chat_completions_reaches_anthropic_with_the_model_its_proxy_model_group_serves(monkeypatch):
+@pytest.mark.parametrize(
+    ("team_id", "advisor_model", "sent_model"),
+    [
+        (None, "code/claude-opus-4-8", "claude-opus-4-8"),
+        ("team-a", "code/claude-opus-4-8", "claude-opus-4-8"),
+        ("team-a", "team-advisor", "claude-opus-4-7"),
+        ("team-b", "team-advisor", "claude-opus-4-6"),
+        ("team-c", "team-advisor", "team-advisor"),
+        (None, "team-advisor", "team-advisor"),
+    ],
+)
+def test_advisor_tool_on_chat_completions_reaches_anthropic_with_the_model_its_proxy_model_group_serves(
+    monkeypatch: pytest.MonkeyPatch, team_id: str | None, advisor_model: str, sent_model: str
+) -> None:
     import litellm.proxy.proxy_server as proxy_server
     from litellm import Router
 
@@ -5795,17 +5808,37 @@ def test_advisor_tool_on_chat_completions_reaches_anthropic_with_the_model_its_p
         "llm_router",
         Router(
             model_list=[
-                {"model_name": "code/claude-opus-4-8", "litellm_params": {"model": "anthropic/claude-opus-4-8"}}
+                {"model_name": "code/claude-opus-4-8", "litellm_params": {"model": "anthropic/claude-opus-4-8"}},
+                {
+                    "model_name": "model_name_team-a_1",
+                    "litellm_params": {"model": "anthropic/claude-opus-4-7"},
+                    "model_info": {"team_id": "team-a", "team_public_model_name": "team-advisor"},
+                },
+                {
+                    "model_name": "model_name_team-b_1",
+                    "litellm_params": {"model": "anthropic/claude-opus-4-6"},
+                    "model_info": {"team_id": "team-b", "team_public_model_name": "team-advisor"},
+                },
             ]
         ),
     )
+    config: Final = AnthropicConfig()
+    advisor_tool: Final = {"type": "advisor_20260301", "name": "advisor", "model": advisor_model, "max_uses": 2}
 
-    returned_tool, mcp_server = AnthropicConfig().map_tool_helper(
-        {"type": "advisor_20260301", "name": "advisor", "model": "code/claude-opus-4-8", "max_uses": 2}
+    request: Final = config.transform_request(
+        model="claude-sonnet-5",
+        messages=[{"role": "user", "content": "is 91 prime"}],
+        optional_params=config.map_openai_params(
+            non_default_params={"tools": [advisor_tool]},
+            optional_params={},
+            model="claude-sonnet-5",
+            drop_params=False,
+        ),
+        litellm_params={"metadata": {"user_api_key_team_id": team_id}},
+        headers={},
     )
 
-    assert returned_tool == {"type": "advisor_20260301", "name": "advisor", "model": "claude-opus-4-8", "max_uses": 2}
-    assert mcp_server is None
+    assert request["tools"] == [{**advisor_tool, "model": sent_model}]
 
 
 def test_advisor_tool_map_tool_helper_with_optional_fields():
