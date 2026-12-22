@@ -453,3 +453,13 @@ def test_a_fix_linked_with_other_capitals_is_recognized(services: FakeServices) 
     services.issues[0]["links"] = [{"url": f"https://github.com/{_REPO.lower()}/pull/1"}]
     assert _run(services) == 0
     assert "1.117" not in services.states_of("bug")
+
+
+def test_a_second_sub_issue_for_the_same_version_is_kept(services: FakeServices) -> None:
+    extra: Final = {**_row("1.116"), "title": "Release notes for 1.116", "localId": "notes"}
+    services.template["children"].append(extra)
+    assert _run(services) == 0
+    titles: Final = [row["title"] for row in services.template["children"]]
+    assert "Release notes for 1.116" in titles
+    assert "Backport to 1.116" in titles
+    assert titles.count("Backport to 1.117") == 1
