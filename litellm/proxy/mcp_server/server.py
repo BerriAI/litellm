@@ -2686,8 +2686,9 @@ if MCP_AVAILABLE:
         # A configured Authorization header replaces the client's token, so signing in again cannot help.
         if server is None or not server.is_client_forwarded_token or has_header(server.static_headers, "Authorization"):
             return no_challenge
-        # A server with claim checks already held its response until the upstream answered.
-        return mcp_servers[0], None if checks_forwarded_token(server) else FORWARDED_TOKEN_HOLD_SECONDS
+        # Claim checks already held a response until the upstream answered, except for OpenAPI-backed servers.
+        waits: Final = checks_forwarded_token(server) and not server.spec_path
+        return mcp_servers[0], None if waits else FORWARDED_TOKEN_HOLD_SECONDS
 
     async def handle_streamable_http_mcp(scope: Scope, receive: Receive, send: Send) -> None:
         """Handle MCP requests through StreamableHTTP."""

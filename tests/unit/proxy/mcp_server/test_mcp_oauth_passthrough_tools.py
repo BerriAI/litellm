@@ -1073,3 +1073,16 @@ async def test_a_gate_with_no_hold_limit_waits_for_the_verdict() -> None:
     await asyncio.wait_for(started, 1)
 
     assert send.await_args_list[0].args[0]["status"] == 200
+
+
+@pytest.mark.asyncio
+async def test_a_noted_rejection_is_still_challenged_when_the_hold_runs_out() -> None:
+    send: Final = AsyncMock()
+    gate: Final = OAuthScopeResponse(
+        send, "https://gateway.example", "/docs/mcp", forwarded_token_server="docs", forwarded_token_hold_seconds=0.01
+    )
+    gate.deny(MCPUpstreamAuthError(401, None, "docs", client_reauth=True))
+
+    await asyncio.wait_for(gate({"type": "http.response.start", "status": 200, "headers": []}), 1)
+
+    assert send.await_args_list[0].args[0]["status"] == 401
