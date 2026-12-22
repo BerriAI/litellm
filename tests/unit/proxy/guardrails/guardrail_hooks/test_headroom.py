@@ -478,7 +478,7 @@ async def test_async_should_run_agentic_loop_declines_retrieve_issued_by_another
         structured_messages=ORIGINAL_MESSAGES,
         tools=[],
     )
-    request_data: Final[dict] = {"model": "gpt-4o"}
+    request_data: Final[dict[str, object]] = {"model": "gpt-4o"}
     mock_response: Final = _make_compress_response(COMPRESSED_MESSAGES_WITH_HASH, ccr_hashes=[issued_hash])
 
     with patch.object(
