@@ -131,9 +131,13 @@ impl ExceptionClass {
                     "litellm.ContextWindowExceededError: litellm.BadRequestError: {raised_with}"
                 )
             }
+            C::ContentPolicyViolation => {
+                format!(
+                    "litellm.BadRequestError: litellm.ContentPolicyViolationError: {raised_with}"
+                )
+            }
             C::ProxyRateLimit => format!("litellm.RateLimitError: {raised_with}"),
             C::BadRequest
-            | C::ContentPolicyViolation
             | C::UnsupportedParams
             | C::Authentication
             | C::PermissionDenied

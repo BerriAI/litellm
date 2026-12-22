@@ -4,6 +4,7 @@ pub mod types;
 pub use litellm_inference::Error;
 pub use pricing::has_price;
 pub use provider::DecisionsProvider;
+pub use validate::keeps_its_formats_rules;
 
 mod handler;
 mod images;

@@ -20,6 +20,7 @@ use litellm_llms_types::formats::decisions::{
     OpenAIDecisionContent, OpenAIDecisionContentPart, OpenAIDecisionInputMessage, ScoreAnswer,
     ScoreQuestion, SystemOneAnswer, SystemOneQuestion, SystemOneRequest, SystemOneResponse,
 };
+use litellm_python_compat::{Value as PyValue, repr::repr};
 
 use crate::url_utils::join_api_base;
 
@@ -37,19 +38,41 @@ pub struct UnsupportedDecisionsRequest {
 /// Why a provider's response could not be read into the IR
 #[derive(Debug, thiserror::Error)]
 pub enum DecisionsResponseError {
-    #[error("Decisions provider returned an unexpected response")]
+    #[error("{0}")]
     Unreadable(#[from] serde_json::Error),
-    #[error("Decisions provider returned a choice or score answer with no confidence")]
+    #[error("a choice or score answer has no confidence")]
     MissingConfidence,
-    #[error("Decisions provider answered a question that was not asked: {name:?}")]
+    #[error(
+        "Decisions provider returned answers that cannot be matched to the requested questions: no requested question is named {}",
+        python_name(name)
+    )]
     UnaskedAnswer { name: Option<String> },
     #[error(
-        "Decisions provider returned answers out of order, and the name {name:?} is used more than once"
+        "Decisions provider returned answers that cannot be matched to the requested questions: answers are out of order and the name {} is used more than once",
+        python_name(name)
     )]
     AmbiguousAnswers { name: Option<String> },
     /// A failure the provider reported inside a successful response, with the status it stands for
     #[error("{message}")]
     Upstream { status: u16, message: String },
+}
+
+fn python_name(name: &Option<String>) -> String {
+    repr(&name.clone().map_or(PyValue::None, PyValue::Str))
+}
+
+impl DecisionsResponseError {
+    /// The message of the `DecisionsResponseValidationError` Python raises for it.
+    pub fn describe(&self, provider: &str) -> String {
+        match self {
+            Self::Unreadable(_) | Self::MissingConfidence => {
+                format!("Decisions provider '{provider}' returned an unexpected response: {self}")
+            }
+            Self::UnaskedAnswer { .. } | Self::AmbiguousAnswers { .. } | Self::Upstream { .. } => {
+                self.to_string()
+            }
+        }
+    }
 }
 
 /// Python's `BaseDecisionsConfig`. The defaults are the System One wire, so a System One

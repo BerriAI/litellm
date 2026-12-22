@@ -14,8 +14,8 @@
 //! builds the call's details from the response's `_hidden_params`, which a `/v1/messages`
 //! response only carries for a stream, so the api base and the callback duration of a complete
 //! Messages response are not sent. Its provider's headers are, since Python reads them off the
-//! call's logging object. An OCR response carries hidden params, but its provider headers are
-//! never copied in, so only its error response sends them.
+//! call's logging object. An OCR or Decisions response carries hidden params, but its provider
+//! headers are never copied in, so only its error response sends them.
 
 use std::time::Instant;
 
@@ -122,9 +122,22 @@ impl Routing {
 /// record of its call.
 pub(crate) async fn render_response_headers(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
-    record::write(|entries| head(entries, response.headers_mut(), Instant::now()));
+    let before_handler = record::write(|entries| {
+        head(entries, response.headers_mut(), Instant::now());
+        entries
+            .error_response()
+            .is_some_and(|error| !error.in_handler)
+    });
+    if before_handler == Some(true) {
+        response.extensions_mut().insert(RefusedBeforeHandler);
+    }
     response
 }
+
+/// Marks a response whose error the proxy raises before the route's handler runs, which carries
+/// none of the handler's headers.
+#[derive(Clone, Copy, Debug)]
+pub struct RefusedBeforeHandler;
 
 /// Writes the head `entries` give a response over `headers`, the route's own, as `now`. Each
 /// layer replaces a header of the same name an earlier one set:
@@ -336,11 +349,15 @@ fn served_provider_headers(headers: &[(String, String)]) -> Vec<(String, String)
 
 /// `get_response_headers` over the headers of a provider's error: every header prefixed
 /// `llm_provider-` unless its name holds `llm_provider`, then the OpenAI rate limit headers as
-/// they are, then the provider's request id as `request-id`.
+/// they are, then the provider's request id as `request-id`. `MaskedHTTPStatusError` rebuilds the
+/// response, which leaves an empty one no `content-length`.
 fn error_provider_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
     let raw = provider(headers);
     let mut out = Headers::default();
-    for (name, value) in &raw.0 {
+    let named = |(name, value): &&(String, String)| {
+        (name.as_str(), value.as_str()) != ("content-length", "0")
+    };
+    for (name, value) in raw.0.iter().filter(named) {
         if name.contains("llm_provider") {
             out.put(name, value);
         } else {
@@ -358,9 +375,25 @@ fn error_provider_headers(headers: &[(String, String)]) -> Vec<(String, String)>
     out.0
 }
 
-/// The api base without its query, which could carry a secret, as Python's `split("?")[0]`.
+/// The api base without its query, as Python's `split("?")[0]`, and without the user and password
+/// Python would send, since either could carry a secret.
 fn api_base(base: &str) -> String {
-    base.split('?').next().unwrap_or_default().to_owned()
+    let base = base.split('?').next().unwrap_or_default();
+    let Some((scheme, rest)) = base.split_once("://") else {
+        return base.to_owned();
+    };
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    format!("{scheme}://{host}{path}")
+}
+
+/// Whether the route's response objects carry `_hidden_params` and its errors go through
+/// `handle_llm_api_exception`, neither of which a complete `/v1/messages` call has.
+fn carries_hidden_params(call_type: Option<CallType>) -> bool {
+    matches!(
+        call_type,
+        Some(CallType::Aocr | CallType::Adecisions | CallType::Asystemone)
+    )
 }
 
 /// The call's details on a served response, `now` being when its head is written.
@@ -375,7 +408,7 @@ fn api_base(base: &str) -> String {
 /// not sent for a response no provider was asked for, such as a cache hit.
 fn served_details(entries: &CallState, now: Instant) -> Vec<(String, String)> {
     let stream = entries.stream_response;
-    let hidden = stream || entries.call_type == Some(CallType::Aocr);
+    let hidden = stream || carries_hidden_params(entries.call_type);
     let attempt = entries.attempt.as_ref();
     let deployment = entries.served_deployment.as_ref();
     let end = attempt
@@ -497,21 +530,26 @@ fn breakdown(receipt: &Receipt) -> Vec<(&'static str, Option<f64>)> {
 }
 
 /// The headers the proxy's handler adds to a response that ended on `error`: a zero response
-/// cost, the timeout of the provider attempt that raised it, and on OCR, whose errors go through
-/// `handle_llm_api_exception`, the provider's own headers. `/v1/messages` builds its error
-/// headers without them.
+/// cost, the timeout of the provider attempt that raised it, the model of a Decisions call, and on
+/// OCR and Decisions, whose errors go through `handle_llm_api_exception`, the provider's own
+/// headers. `/v1/messages` builds its error headers without them.
 fn error_details(call_type: Option<CallType>, error: &ErrorResponse) -> Vec<(String, String)> {
     if !error.in_handler {
         return Vec::new();
     }
     let mut out = vec![(RESPONSE_COST.to_owned(), "0".to_owned())];
+    if let Some(model) = &error.model
+        && matches!(call_type, Some(CallType::Adecisions | CallType::Asystemone))
+    {
+        out.push(("x-litellm-model-name".to_owned(), model.clone()));
+    }
     if let Some(timeout) = error.timeout {
         out.push((
             "x-litellm-timeout".to_owned(),
             float_repr(timeout.as_secs_f64()),
         ));
     }
-    if call_type == Some(CallType::Aocr) {
+    if carries_hidden_params(call_type) {
         out.extend(error_provider_headers(&error.provider_headers));
     }
     present(out)
@@ -776,6 +814,14 @@ mod tests {
             ("x-ratelimit-limit-tokens", "9"),
         ]
     )]
+    #[case::the_length_of_an_empty_error_is_left_out(
+        &[("content-length", "0"), ("date", "now")],
+        &[("llm_provider-date", "now")]
+    )]
+    #[case::the_length_of_any_other_error_is_kept(
+        &[("content-length", "161")],
+        &[("llm_provider-content-length", "161")]
+    )]
     #[case::a_name_holding_the_prefix_anywhere_is_kept(
         &[("x-llm_provider-a", "1"), ("x-request-id", "x1")],
         &[
@@ -794,7 +840,11 @@ mod tests {
     #[rstest]
     #[case::no_query("https://a.test/v1", "https://a.test/v1")]
     #[case::a_query_with_a_secret("https://a.test/v1?key=s", "https://a.test/v1")]
-    fn an_api_base_goes_out_without_its_query(#[case] base: &str, #[case] expected: &str) {
+    #[case::a_user("https://user:word@a.test:8443/v1", "https://a.test:8443/v1")]
+    #[case::a_user_before_no_path("https://user:word@a.test", "https://a.test")]
+    #[case::an_at_sign_in_the_path("https://a.test/v1/@me", "https://a.test/v1/@me")]
+    #[case::no_scheme("a.test/v1", "a.test/v1")]
+    fn an_api_base_goes_out_without_its_query_or_user(#[case] base: &str, #[case] expected: &str) {
         assert_eq!(api_base(base), expected);
     }
 
@@ -1038,6 +1088,23 @@ mod tests {
         &[
             ("x-litellm-response-cost", "0"),
             ("x-litellm-timeout", "2.5"),
+            ("llm_provider-x-request-id", "x1"),
+            ("request-id", "x1"),
+        ]
+    )]
+    #[case::a_decisions_provider_error(
+        CallType::Asystemone,
+        ErrorResponse {
+            in_handler: true,
+            model: Some("openai/gpt-6-luna".to_owned()),
+            timeout: Some(Duration::from_secs(600)),
+            provider_headers: vec![("x-request-id".to_owned(), "x1".to_owned())],
+            ..ErrorResponse::default()
+        },
+        &[
+            ("x-litellm-response-cost", "0"),
+            ("x-litellm-model-name", "openai/gpt-6-luna"),
+            ("x-litellm-timeout", "600.0"),
             ("llm_provider-x-request-id", "x1"),
             ("request-id", "x1"),
         ]

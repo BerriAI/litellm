@@ -96,6 +96,38 @@ async fn an_openai_call_answers_in_the_openai_format(#[case] route: &str) {
     );
 }
 
+#[rstest]
+#[tokio::test]
+async fn a_limit_only_the_catalog_sets_is_counted_and_told() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model": "gpt-decide",
+            "answers": [{"type": "predicate", "name": null, "probability": 0.75}],
+            "usage": {"input_tokens": 4, "output_tokens": 1, "total_tokens": 5},
+        })))
+        .mount(&upstream)
+        .await;
+    let (app, gateway) = support::app_and_gateway("openai/gpt-decide", &upstream.uri(), json!({}));
+    gateway.install(support::cost_map(json!({"gpt-decide": {
+        "litellm_provider": "openai", "mode": "decisions", "tpm": 1000, "rpm": 10,
+    }})));
+
+    let response = support::post(app, "/v1/decisions", openai_body()).await;
+
+    assert_eq!(response.status(), 200);
+    let told = |name: &str| response.headers()[name].to_str().unwrap().to_owned();
+    assert_eq!(
+        [
+            told("x-ratelimit-remaining-tokens"),
+            told("x-ratelimit-limit-tokens"),
+            told("x-ratelimit-remaining-requests"),
+            told("x-ratelimit-limit-requests"),
+        ],
+        ["995", "1000", "9", "10"]
+    );
+}
+
 fn openai_body() -> Value {
     json!({
         "model": "public/model",
@@ -156,7 +188,7 @@ fn with_call_settings(body: Value) -> Value {
 #[case::unsupported_params(
     "/v1/decisions",
     json!({"model": "public/model", "input": "s", "safety_identifier": "u1", "questions": [{"type": "predicate", "instructions": "?"}]}),
-    "litellm.UnsupportedParamsError: hosted_vllm does not support parameters: [\"safety_identifier\"]"
+    "litellm.UnsupportedParamsError: hosted_vllm does not support parameters: ['safety_identifier']"
 )]
 #[tokio::test]
 async fn an_invalid_decisions_request_is_a_400_without_a_provider_call(
@@ -299,7 +331,15 @@ async fn an_upstream_failure_keeps_its_status_in_an_openai_envelope() {
     .await;
 
     assert_eq!(response.status(), 503);
-    assert_eq!(support::json(response).await["error"]["code"], 503);
+    assert_eq!(
+        support::json(response).await,
+        json!({"error": {
+            "message": "litellm.ServiceUnavailableError: ServiceUnavailableError: Hosted_vllmException - down",
+            "type": "internal_server_error",
+            "param": null,
+            "code": "503",
+        }})
+    );
 }
 
 #[rstest]

@@ -54,6 +54,7 @@ mod vertex_ai;
 
 pub use original::{ExceptionFamily, OriginalException, TimeoutPhase};
 pub use public::{MappedFailure, PublicError, UpstreamResponse};
+pub use rules::{body_error_code, is_context_window_exceeded};
 pub use status::classify as classify_status;
 
 use rules::{Rule, contains_any, first_match};
@@ -136,6 +137,11 @@ pub fn exception_type(
     }
 }
 
+/// Whether a failure's text alone makes it a timeout, whatever its status.
+pub fn tells_of_a_timeout(text: &str) -> bool {
+    contains_any(text, TIMEOUT_MARKERS)
+}
+
 fn classify(
     family: ExceptionFamily,
     original: &OriginalException,
@@ -143,7 +149,7 @@ fn classify(
 ) -> (PublicError, &'static str) {
     const TIMEOUT: PublicError = PublicError::Timeout { status: 408 };
     if matches!(original, OriginalException::Timeout { .. })
-        || contains_any(&mapping.error_str, TIMEOUT_MARKERS)
+        || tells_of_a_timeout(&mapping.error_str)
     {
         return (TIMEOUT, "");
     }
