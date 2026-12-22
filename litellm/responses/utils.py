@@ -137,6 +137,7 @@ _TOKEN_DETAILS_FIELDS_BY_REALTIME_ALIAS: Final = (
     ("output_tokens_details", "output_token_details"),
 )
 _TOKEN_COUNT: Final = TypeAdapter(int)
+_CHAT_TOKEN_COUNTS: Final = frozenset({"prompt_tokens", "completion_tokens"})
 
 
 def _without_null_counts(details: object) -> object:
@@ -196,6 +197,12 @@ def _known_counts(usage: Mapping[str, object]) -> _KnownCounts:
         total,
         _reasoning_tokens(usage),
     )
+
+
+def _zero_or_derived_missing_counts(usage: Mapping[str, object]) -> Mapping[str, int]:
+    known: Final = _known_counts(usage)
+    derived: Final = {"input_tokens": known.input_tokens or 0, "output_tokens": known.output_tokens or 0}
+    return {field: count for field, count in derived.items() if usage.get(field) is None}
 
 
 def _counts(input_tokens: int, output_tokens: int, total: int | None) -> Mapping[str, int]:
@@ -1651,7 +1658,7 @@ class ResponseAPILoggingUtils:
             return True
         if "input_tokens" in usage and "output_tokens" in usage:
             return True
-        return False
+        return ("input_tokens" in usage or "output_tokens" in usage) and _CHAT_TOKEN_COUNTS.isdisjoint(usage)
 
     _is_response_api_usage = is_response_api_usage
 
@@ -1664,6 +1671,12 @@ class ResponseAPILoggingUtils:
             return None
         counts: Final = _filled_counts(_known_counts(fields), estimate)
         return _usage_keeping_valid_fields({**fields, **_token_details(fields), **counts})
+
+    @staticmethod
+    def usage_counts_missing(usage: Mapping[str, object]) -> bool:
+        return ResponseAPILoggingUtils.is_response_api_usage(usage) and (
+            usage.get("input_tokens") is None or usage.get("output_tokens") is None
+        )
 
     @staticmethod
     def usage_counts_need_estimate(usage: object) -> bool:
@@ -1700,12 +1713,11 @@ class ResponseAPILoggingUtils:
             return Usage(**usage_input)
         response_api_usage: ResponseAPIUsage
         if isinstance(usage_input, dict):
-            usage_input = dict(usage_input)  # shallow copy; avoid mutating caller
-            # Realtime *_token_details → *_tokens_details when unset.
-            if usage_input.get("input_tokens_details") is None and "input_token_details" in usage_input:
-                usage_input["input_tokens_details"] = usage_input["input_token_details"]
-            if usage_input.get("output_tokens_details") is None and "output_token_details" in usage_input:
-                usage_input["output_tokens_details"] = usage_input["output_token_details"]
+            usage_input = {  # shallow copy; avoid mutating caller
+                **usage_input,
+                **_token_details(usage_input),
+                **_zero_or_derived_missing_counts(usage_input),
+            }
             if usage_input.get("total_tokens") is None:
                 input_tokens: Final = usage_input.get("input_tokens")
                 output_tokens: Final = usage_input.get("output_tokens")

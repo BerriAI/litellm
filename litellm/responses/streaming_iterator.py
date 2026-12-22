@@ -467,6 +467,7 @@ _BILLED_TERMINAL_EVENT_TYPES: Final = (
     ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE,
     ResponsesAPIStreamEvents.RESPONSE_FAILED,
 )
+_FAILURE_EVENT_TYPES: Final = (ResponsesAPIStreamEvents.ERROR, ResponsesAPIStreamEvents.RESPONSE_FAILED)
 
 
 @dataclass(frozen=True, slots=True)
@@ -691,6 +692,10 @@ class BaseResponsesAPIStreamingIterator:
                     _created: Final[object] = getattr(openai_responses_api_chunk, "response", None)
                     if isinstance(_created, ResponsesAPIResponse):
                         self._created_response = _created
+
+                if self._completed_response_logged and _chunk_type in _FAILURE_EVENT_TYPES:
+                    self.finished = True
+                    return None
 
                 return openai_responses_api_chunk
 
@@ -965,7 +970,7 @@ class BaseResponsesAPIStreamingIterator:
 
     def _maybe_raise_for_error_event(self, result: object) -> None:
         chunk_type: Final = getattr(result, "type", None)
-        if chunk_type not in ("error", "response.failed"):
+        if chunk_type not in _FAILURE_EVENT_TYPES:
             return
 
         error_obj: Final[object] = (
@@ -2246,6 +2251,8 @@ def _response_by_value(response: ResponsesAPIResponse) -> ResponsesAPIResponse:
 
 
 def _converts_to_chat_usage(usage: Mapping[str, object]) -> bool:
+    if ResponseAPILoggingUtils.usage_counts_missing(usage):
+        return False
     try:
         _ = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
     except ValueError:

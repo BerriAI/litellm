@@ -18,6 +18,7 @@ from litellm.cost.shared.web_search_requests import (
     get_web_search_requests_from_usage,
     google_maps_grounding_requests,
 )
+from litellm.litellm_core_utils.core_helpers import as_object_list
 from litellm.types.llms.openai import (
     FileSearchTool,
     ResponsesAPIResponse,
@@ -63,7 +64,7 @@ def _output_item_type(output_item: object) -> str | None:
 
 
 def _response_output_items(response_object: ResponsesAPIResponse) -> Sequence[object]:
-    return response_object.output
+    return as_object_list(getattr(response_object, "output", None)) or ()
 
 
 def _responses_tool_usage(response_object: ResponsesAPIResponse) -> ResponsesToolUsage | None:
@@ -448,10 +449,9 @@ class StandardBuiltInToolCostTracking:
     def _handle_image_generation_cost(response_object: object, custom_llm_provider: str | None) -> float:
         if not isinstance(response_object, ResponsesAPIResponse):
             return 0.0
-        output: Final[Sequence[object]] = cast(Sequence[object], response_object.output)  # cast-ok: isinstance-narrowed
         completed_items: Final = tuple(
             output_item
-            for output_item in output
+            for output_item in _response_output_items(response_object)
             if _output_item_type(output_item) == "image_generation_call"
             and _output_item_field(output_item, "status") == "completed"
         )
