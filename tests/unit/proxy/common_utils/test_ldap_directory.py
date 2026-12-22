@@ -630,6 +630,42 @@ def test_contact_or_computer_without_an_identity_is_ignored_and_its_group_still_
     assert read_directory(settings, connection) == (team("project-a", "alice", ignored=(other,)),)
 
 
+CONTACT_CLASSES: Final = ["top", "person", "organizationalPerson", "contact"]
+COMPUTER_CLASSES: Final = ["top", "person", "organizationalPerson", "user", "computer"]
+
+
+@pytest.mark.parametrize(
+    ("contact_mail", "expected"),
+    [
+        ([], team("project-a", "alice", ignored=("srv01",))),
+        (
+            ["srv01@example.org"],
+            DirectoryGroup(
+                "project-a",
+                "project-a",
+                (found("alice"), DirectoryUser("srv01@example.org", f"cn=srv01-contact,{PEOPLE}", provisionable=False)),
+                group_dn("project-a"),
+            ),
+        ),
+    ],
+    ids=["both_without_identity", "only_the_contact_has_one"],
+)
+def test_member_uid_matching_no_account_ignores_contacts_and_computers_without_an_identity(
+    contact_mail: list[str], expected: DirectoryGroup
+):
+    settings: Final = SETTINGS.model_copy(update={"member_attribute": "memberUid"})
+    contact: Final = entry(
+        f"cn=srv01-contact,{PEOPLE}",
+        cn=["srv01-contact"],
+        uid=["srv01"],
+        mail=contact_mail,
+        objectClass=CONTACT_CLASSES,
+    )
+    computer: Final = entry(f"cn=srv01,{PEOPLE}", cn=["srv01"], uid=["srv01"], objectClass=COMPUTER_CLASSES)
+    connection: Final = Connection([group(memberUid=["alice", "srv01"])], [person("alice"), contact, computer])
+    assert read_directory(settings, connection) == (expected,)
+
+
 @pytest.mark.parametrize("mail", [[], ["one@example.org", "two@example.org"], [" "]])
 def test_member_with_a_missing_or_multivalued_identity_fails_its_group(mail: list[str]):
     connection: Final = Connection(
@@ -703,6 +739,22 @@ def test_send_error_that_breaks_unbind_still_rereads_the_group_on_a_fresh_connec
     )
     assert read_directory(SETTINGS, connection) == (team("project-a", "alice"), team("project-b"))
     assert len(connection.sessions) == 4
+
+
+@pytest.mark.parametrize(
+    "members", [[BOB, ALICE], [ALICE, BOB]], ids=["lost_read_listed_last", "lost_read_listed_first"]
+)
+def test_lost_entry_read_after_a_failed_batch_rereads_the_group_whatever_the_member_order(members: list[str]):
+    connection: Final = Connection(
+        [group("project-a", member=members)],
+        [person("alice"), person("bob")],
+        failing={
+            "(uid=alice)": LDAPAdminLimitExceededResult(result=11),
+            ALICE: Once(LDAPSocketReceiveError("timed out"), [person("alice")]),
+        },
+    )
+    assert read_directory(SETTINGS, connection) == (team("project-a", "alice", "bob"),)
+    assert len(connection.sessions) == 3
 
 
 def test_directory_that_limits_paged_searches_to_500_entries_per_page_still_syncs():
@@ -1563,6 +1615,21 @@ def test_member_uid_lookup_attribute_the_bind_can_filter_on_but_not_read_still_r
         [group(memberUid=["alice", "bob"])], [person("alice"), person("bob")], unreadable=frozenset({"uid"})
     )
     assert read_directory(settings, connection) == (team("project-a", "alice", "bob"),)
+
+
+def test_member_uid_batch_whose_lookup_value_search_fails_is_searched_again_one_name_at_a_time():
+    settings: Final = SETTINGS.model_copy(update={"member_attribute": "memberUid"})
+    without_uid: Final = [
+        entry(dn, mail=[f"{name}@example.org"], objectClass=["person"]) for dn, name in ((ALICE, "alice"), (BOB, "bob"))
+    ]
+    connection: Final = Connection(
+        [group(memberUid=["alice", "bob"])],
+        [person("alice"), person("bob")],
+        unreadable=frozenset({"uid"}),
+        failing={"(uid=alice)(uid=bob)": Once(without_uid, LDAPAdminLimitExceededResult(result=11))},
+    )
+    assert read_directory(settings, connection) == (team("project-a", "alice", "bob"),)
+    assert len(member_searches(connection)) == 4
 
 
 def test_member_uid_matched_only_by_a_contact_never_resolves_to_an_account_spelled_in_another_case():
