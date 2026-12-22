@@ -1160,7 +1160,6 @@ func TestMCPServerExtraHeadersAndAllowAllKeysCreateAndReadBack(t *testing.T) {
 				t.Fatalf("state allow_all_keys = %v, want %v", d.Get("allow_all_keys"), tc.wantStateAllowAll)
 			}
 
-			// Verify read-back (covers refresh / import)
 			if err := resourceLiteLLMMCPServerRead(d, client); err != nil {
 				t.Fatalf("read failed: %v", err)
 			}
