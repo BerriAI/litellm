@@ -9,7 +9,8 @@ use serde_json::Value;
 
 use crate::error::{DateCause, Error, Repr};
 use crate::vocabulary::{
-    AudioFormat, EffortLevel, Endpoint, InputModality, Mode, OutputModality, VertexAiAudioApi,
+    AudioFormat, ComputerUseToolType, EffortLevel, Endpoint, InputModality, Mode, OutputModality,
+    VertexAiAudioApi,
 };
 use crate::wire::blocks::SearchContextCostPerQuery;
 use crate::wire::lax::{Count, NumericCount};
@@ -66,6 +67,7 @@ attributes! {
     bedrock_provider_config: BedrockProviderCostMapConfig,
     bedrock_supports_tool_call_streaming: bool,
     comment: String,
+    computer_use_tool_type: ComputerUseToolType,
     /// Reasoning effort the provider applies when the request omits reasoning_effort. Gates whether a non-default temperature or the top_p/logprobs sampling params are accepted, which hold only when the effort resolves to 'none'.
     default_reasoning_effort: EffortLevel,
     /// Date the provider deprecates the model, YYYY-MM-DD.
@@ -307,6 +309,7 @@ provider_config! {
 chat_model_config! {
     /// A row's `anthropic_chat_model_config`. An absent key leaves that behavior to the row's flat field.
     AnthropicChatModelCostMapConfig {
+        computer_use_tool_type: ComputerUseToolType,
         supports_adaptive_thinking: bool,
         supports_between_tools_thinking: bool,
         supports_forced_tool_use: bool,
@@ -646,6 +649,8 @@ mod tests {
     #[case::gemini_thinking_level_not_a_flag("gemini_uses_thinking_level", json!("yes"), false)]
     #[case::anthropic_chat_model_config("anthropic_chat_model_config", json!({"supports_adaptive_thinking": true, "thinking_always_on": false}), true)]
     #[case::anthropic_chat_model_config_empty("anthropic_chat_model_config", json!({}), true)]
+    #[case::anthropic_chat_model_config_computer_use_tool_type("anthropic_chat_model_config", json!({"computer_use_tool_type": "computer_20250124"}), true)]
+    #[case::anthropic_chat_model_config_unknown_computer_use_tool_type("anthropic_chat_model_config", json!({"computer_use_tool_type": "computer_toolset_20260801"}), false)]
     #[case::anthropic_chat_model_config_provider_key("anthropic_chat_model_config", json!({"supports_mid_conversation_system": true}), false)]
     #[case::anthropic_chat_model_config_openai_key("anthropic_chat_model_config", json!({"reasoning_modes": ["pro"]}), false)]
     #[case::anthropic_chat_model_config_not_a_flag("anthropic_chat_model_config", json!({"supports_output_config": "yes"}), false)]
@@ -785,6 +790,8 @@ mod tests {
     #[case::deprecation_source_not_a_url_string("deprecation_source", json!(7), false)]
     #[case::thinking_on_by_default("thinking_on_by_default", json!(true), true)]
     #[case::thinking_on_by_default_not_a_flag("thinking_on_by_default", json!("yes"), false)]
+    #[case::computer_use_tool_type("computer_use_tool_type", json!("computer_20251124"), true)]
+    #[case::unknown_computer_use_tool_type("computer_use_tool_type", json!("computer_toolset_20260801"), false)]
     #[case::reasoning_contexts("reasoning_contexts", json!(["reasoning", "non_reasoning"]), true)]
     #[case::reasoning_modes("reasoning_modes", json!(["none", "adaptive"]), true)]
     #[case::reasoning_context_not_a_list("reasoning_contexts", json!("reasoning"), false)]
