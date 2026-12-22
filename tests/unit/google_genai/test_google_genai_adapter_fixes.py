@@ -37,6 +37,25 @@ def test_system_instruction_handling():
     assert completion_request["messages"][1]["content"] == "Hello"
 
 
+def test_every_system_instruction_part_reaches_the_model():
+    completion_request = GoogleGenAIAdapter().translate_generate_content_to_completion(
+        model="gpt-3.5-turbo",
+        contents=[{"role": "user", "parts": [{"text": "Hello"}]}],
+        systemInstruction={"parts": [{"text": "You are a helpful assistant"}, {"text": "Always answer in French"}]},
+    )
+
+    assert completion_request["messages"] == [
+        {
+            "role": "system",
+            "content": [
+                {"type": "text", "text": "You are a helpful assistant"},
+                {"type": "text", "text": "Always answer in French"},
+            ],
+        },
+        {"role": "user", "content": "Hello"},
+    ]
+
+
 def test_parameters_json_schema_transformation():
     """Test that parametersJsonSchema is correctly transformed to parameters"""
     adapter = GoogleGenAIAdapter()
@@ -156,6 +175,36 @@ def test_streaming_tool_call_with_empty_args():
         # This is a valid case in streaming where we might skip empty chunks
         # The important thing is that no exception was raised
         pass
+
+
+@pytest.mark.asyncio
+async def test_streamed_tool_calls_without_arguments_reach_the_client():
+    from litellm.types.utils import ChatCompletionDeltaToolCall, Delta, Function, ModelResponseStream, StreamingChoices
+
+    def chunk(delta: Delta, finish_reason: str | None = None) -> ModelResponseStream:
+        return ModelResponseStream(choices=[StreamingChoices(index=0, delta=delta, finish_reason=finish_reason)])
+
+    def call(index: int, name: str | None, arguments: str) -> Delta:
+        function = Function(name=name, arguments=arguments)
+        return Delta(tool_calls=[ChatCompletionDeltaToolCall(index=index, type="function", function=function)])
+
+    async def provider_stream():
+        yield chunk(call(0, "list_files", ""))
+        yield chunk(call(1, "read_file", ""))
+        yield chunk(call(1, None, '{"path": "a.txt"}'))
+        yield chunk(call(2, "get_time", ""))
+        yield chunk(Delta(), finish_reason="tool_calls")
+
+    sse = GoogleGenAIAdapter().translate_completion_output_params_streaming(provider_stream())
+    events = [json.loads(event.decode().removeprefix("data: ")) async for event in sse]
+    parts = [part for event in events for part in event["candidates"][0]["content"]["parts"]]
+
+    assert sorted((part["functionCall"] for part in parts), key=lambda function_call: function_call["name"]) == [
+        {"name": "get_time", "args": {}},
+        {"name": "list_files", "args": {}},
+        {"name": "read_file", "args": {"path": "a.txt"}},
+    ]
+    assert events[-1]["candidates"][0]["finishReason"] == "STOP"
 
 
 def test_tool_config_transformation():
