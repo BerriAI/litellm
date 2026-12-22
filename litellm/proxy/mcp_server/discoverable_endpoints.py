@@ -2127,7 +2127,7 @@ async def hydrate_config_dcr_clients(servers: Sequence[MCPServer]) -> bool:
 async def _resolve_persisted_dcr_client(
     mcp_server: MCPServer,
     *,
-    raise_on_error: bool = False,
+    for_write: bool = False,
 ) -> tuple[Optional["LiteLLM_MCPServerTable"], _PersistedDcrCredentials | None]:
     """Resolve a server's persisted DCR client using the same two-level rule the write path uses, so
     read and write always agree. First, whether the server HAS a LiteLLM_MCPServerTable row: a row is
@@ -2137,7 +2137,10 @@ async def _resolve_persisted_dcr_client(
     than a store fallback. Second, among rowless servers: a config-declared server keeps its client in
     the server-scoped store, while a rowless non-config server is a throwaway temp/session server with
     no persisted client. Returns (row_or_None, credentials_or_None); the row is only needed by the
-    reuse path to refresh the registry for a DB-declared server."""
+    reuse path to refresh the registry for a DB-declared server.
+
+    ``for_write`` is for the caller about to save a client: the row comes from the primary, so the save is
+    neither conditioned on nor merged into a stale copy, and a failed read raises."""
     from litellm.proxy.mcp_server.db import get_mcp_server  # noqa: PLC0415  # avoids circular import
     from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # avoids circular import
         global_mcp_server_manager,
@@ -2146,9 +2149,11 @@ async def _resolve_persisted_dcr_client(
 
     try:
         prisma_client = get_prisma_client_or_throw("Database not connected. Cannot read MCP OAuth client registration.")
-        row: Final = await get_mcp_server(prisma_client=prisma_client, server_id=mcp_server.server_id)
+        row: Final = await get_mcp_server(
+            prisma_client=prisma_client, server_id=mcp_server.server_id, use_writer=for_write
+        )
     except Exception as exc:  # noqa: BLE001  # best-effort read; DB may be unreachable
-        if raise_on_error:
+        if for_write:
             raise
         verbose_logger.debug(
             "register_client_with_server: failed to read persisted DCR client for server_id=%s: %s",
@@ -2165,7 +2170,7 @@ async def _resolve_persisted_dcr_client(
             return row, credentials
         return row, None
     if global_mcp_server_manager.is_config_declared_server(mcp_server.server_id):
-        return None, await _load_store_dcr_credentials(mcp_server, raise_on_error=raise_on_error)
+        return None, await _load_store_dcr_credentials(mcp_server, raise_on_error=for_write)
     return None, None
 
 
@@ -2335,7 +2340,7 @@ async def _persist_dcr_client_registration(
         return "persisted"
 
     try:
-        stored, latest_credentials = await _resolve_persisted_dcr_client(mcp_server, raise_on_error=True)
+        stored, latest_credentials = await _resolve_persisted_dcr_client(mcp_server, for_write=True)
         if stored is not None and (
             stored.url != mcp_server.url
             or stored.auth_type != mcp_server.auth_type
