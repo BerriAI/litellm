@@ -1,0 +1,30 @@
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\"}" | jq -r .key)
+
+$ curl -s -D $HDR localhost:$PORT/v1/responses -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -d "{\"model\": \"resp-primary\", \"instructions\": \"Answer plainly in one sentence. ins $INS\", \"input\": \"Write one short sentence about a lighthouse at night. ref $MARK\", \"tools\": [{\"type\": \"function\", \"name\": \"$TOOL\", \"description\": \"Look up a lighthouse by name.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"name\": {\"type\": \"string\"}}}}], \"no-log\": true}" | jq -c "{model, answer: ([.output[]? | select(.type == \"message\") | .content[]?.text] | join(\"\")), usage: {input_tokens: .usage.input_tokens, output_tokens: .usage.output_tokens}}"
+{"model":"resp-primary","answer":"A lighthouse beams steadily through the dark sea.","usage":{"input_tokens":90,"output_tokens":13}}
+
+$ grep -iE "^HTTP|x-litellm-call-id" $HDR
+HTTP/1.1 200 OK
+x-litellm-call-id: 3aebc11e-ebec-4f1f-a48f-259a1a4fef07
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c ".[] | {model_group, is_silent_experiment: .metadata.is_silent_experiment, status, spend, prompt_tokens, completion_tokens, messages, response, proxy_server_request}"
+{"model_group":"resp-shadow","is_silent_experiment":true,"status":"success","spend":0.000126,"prompt_tokens":90,"completion_tokens":13,"messages":{},"response":{},"proxy_server_request":{}}
+{"model_group":"resp-primary","is_silent_experiment":null,"status":"success","spend":0.000126,"prompt_tokens":90,"completion_tokens":13,"messages":{},"response":{},"proxy_server_request":{}}
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -oE "$MARK|$INS|$TOOL|redacted-by-litellm" | sort | uniq -c
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"$ALIAS\"" | grep -E "^litellm_(requests|spend)_metric_total" | sed -E "s/^([a-z_]+)\{.*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/"
+
+$ curl -s "localhost:25204/api/traces?service=qa4-$NAME&lookback=1h&limit=3000" | jq -c --arg a "$ALIAS" "[.data[] | select([.spans[].tags[]? | select(.value == \$a)] | length > 0) | [.spans[] | .operationName + ((([.tags[] | select(.key | test(\"usage.(input|output)_tokens\")) | (.key | sub(\".*usage.\"; \"\")) + \"=\" + (.value | tostring)]) | if length > 0 then \" (\" + join(\" \") + \")\" else \"\" end))] | map(select(test(\"^(postgres|redis)\") | not)) | sort] | map(select(length > 0))"
+[["POST /v1/responses","auth /v1/responses","route resp-primary","route resp-shadow"]]
+
+$ curl -s "localhost:25204/api/traces?service=qa4-$NAME&lookback=1h&limit=3000" | grep -oE "$MARK|$INS|$TOOL" | sort | uniq -c
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:25205/api/public/observations?limit=100" | jq -c --arg n "litellm:$ALIAS" "[.data[] | select(.name == \$n) | {model, input: (.input | tostring | .[0:90]), output: ([.output | .. | objects | (.text // .content) | strings] | join(\" \") | .[0:60]), usage: .usageDetails.total}]"
+[]
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:25205/api/public/observations?limit=100" | grep -oE "$MARK|$INS|$TOOL" | sort | uniq -c
+
+$ grep -h "\"$ALIAS\"" $CB_EVENTS | jq -c "{event, model_group, is_silent_experiment, prompt_tokens, response_cost, slo_messages: .slo_messages[0:60], prompt_marks}"
+
+CALL_ID=3aebc11e-ebec-4f1f-a48f-259a1a4fef07 MARK=pm336de4d914911b90 INS=pmac2729e105a9a37e TOOL=qa_tool_4412582e
