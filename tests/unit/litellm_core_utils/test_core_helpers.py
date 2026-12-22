@@ -1376,6 +1376,24 @@ def test_safe_deep_copy_keeps_the_otel_span_when_both_buckets_are_the_same_dict(
     assert shared == {"litellm_parent_otel_span": span}
 
 
+def test_safe_deep_copy_leaves_the_otel_span_on_the_caller_s_metadata_while_it_copies() -> None:
+    span: Final = threading.Lock()
+    seen_during_copy: Final[list[object]] = []  # mutable-ok: filled by the probe while the copy runs
+    metadata: Final[dict[str, object]] = {"litellm_parent_otel_span": span}  # mutable-ok: the caller's own metadata
+
+    class _Probe:
+        def __deepcopy__(self, memo: dict[int, object]) -> "_Probe":  # mutable-ok: deepcopy's own memo
+            seen_during_copy.append(metadata.get("litellm_parent_otel_span"))
+            return self
+
+    metadata["probe"] = _Probe()
+
+    copied: Final = safe_deep_copy({"metadata": metadata})
+
+    assert seen_during_copy == [span]
+    assert copied["metadata"]["litellm_parent_otel_span"] is span
+
+
 def test_safe_deep_copy_leaves_a_missing_otel_span_missing() -> None:
     data: Final = {"metadata": {"litellm_parent_otel_span": None}}
 

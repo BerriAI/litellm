@@ -1098,25 +1098,22 @@ def safe_deep_copy(data):
     if litellm.safe_memory_mode is True:
         return data
 
-    # Step 1: Take each bucket's litellm_parent_otel_span out, since a span is not picklable
-    parent_otel_spans: Final[Mapping[str, object]] = (
+    # A span is not picklable, so deepcopy is told to reuse each bucket's litellm_parent_otel_span as is
+    parent_otel_spans: Final[Mapping[int, object]] = (
         {
-            bucket: data[bucket]["litellm_parent_otel_span"]
+            id(data[bucket]["litellm_parent_otel_span"]): data[bucket]["litellm_parent_otel_span"]  # pyright: ignore[reportUnknownArgumentType]  # the untyped request's span
             for bucket in ("metadata", "litellm_metadata")
             if isinstance(data.get(bucket), dict) and "litellm_parent_otel_span" in data[bucket]
         }
         if isinstance(data, dict)
         else {}
     )
-    for bucket in parent_otel_spans:
-        data[bucket].pop("litellm_parent_otel_span", None)
 
-    # Step 2: Per-key deepcopy with fallback
     if isinstance(data, dict):
         new_data = {}
         for k, v in data.items():
             try:
-                new_data[k] = copy.deepcopy(v)
+                new_data[k] = copy.deepcopy(v, dict(parent_otel_spans))  # pyright: ignore[reportUnknownArgumentType]  # the untyped request's values
             except Exception:
                 new_data[k] = v
     else:
@@ -1124,12 +1121,6 @@ def safe_deep_copy(data):
             new_data = copy.deepcopy(data)
         except Exception:
             new_data = data
-
-    # Step 3: Give each bucket its own span back, on the caller's data and on the copy
-    if isinstance(data, dict):
-        for bucket, span in parent_otel_spans.items():
-            data[bucket]["litellm_parent_otel_span"] = span
-            new_data[bucket]["litellm_parent_otel_span"] = span
     return new_data
 
 
