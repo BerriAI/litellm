@@ -18,7 +18,7 @@ import httpx
 import jwt
 import pytest
 from botocore.credentials import Credentials
-from fastapi import Request
+from fastapi import HTTPException, Request
 from fastapi.routing import APIRoute
 from openai import AsyncOpenAI
 from opentelemetry.trace import INVALID_SPAN, NonRecordingSpan, SpanContext
@@ -3218,15 +3218,17 @@ def test_get_num_retries_from_request():
     result = LiteLLMProxyRequestSetup._get_num_retries_from_request(headers_multiple)
     assert result == 5
 
-    # Test case 7: Header present with invalid value (should raise ValueError when int() is called)
+    # Test case 7: Header present with invalid value (400, not an unhandled 500)
     headers_with_invalid = {"x-litellm-num-retries": "invalid"}
-    with pytest.raises(ValueError, match="invalid literal for int\\(\\) with base"):
+    with pytest.raises(HTTPException, match="Invalid x-litellm-num-retries header") as exc_info:
         LiteLLMProxyRequestSetup._get_num_retries_from_request(headers_with_invalid)
+    assert exc_info.value.status_code == 400
 
-    # Test case 8: Header present with float string (should raise ValueError when int() is called)
+    # Test case 8: Header present with float string (400, not an unhandled 500)
     headers_with_float = {"x-litellm-num-retries": "3.5"}
-    with pytest.raises(ValueError, match="invalid literal for int\\(\\) with base"):
+    with pytest.raises(HTTPException, match="Invalid x-litellm-num-retries header") as exc_info:
         LiteLLMProxyRequestSetup._get_num_retries_from_request(headers_with_float)
+    assert exc_info.value.status_code == 400
 
     # Test case 9: Header present with negative number
     headers_with_negative = {"x-litellm-num-retries": "-1"}
