@@ -96,7 +96,6 @@ def _assert_spend_row_carries_client_tag_and_key_identity(
 
 
 def test_text_completion_json_string_metadata_reaches_upstream_and_tags_spend(gateway: Gateway) -> None:
-    pytest.skip("BUG: /v1/completions with metadata sent as a JSON string returns 500 before dispatch")
     identity: Final = f"cmpl-{uuid.uuid4().hex}"
     prompt: Final = f"tagged prompt {identity}"
 
