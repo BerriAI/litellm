@@ -173,12 +173,25 @@ def _declared_provider(deployment: Mapping[str, object]) -> str | None:
     return declared_provider(model if isinstance(model, str) else None, provider if isinstance(provider, str) else None)
 
 
+def _bare_model(deployment: Mapping[str, object]) -> str | None:
+    """The unprefixed cost map row a deployment names: its `base_model`, else its model without the provider"""
+    base_model: Final = _configured_model_info(deployment).get("base_model")
+    if isinstance(base_model, str) and base_model:
+        return base_model
+    model: Final = (as_str_mapping(deployment.get("litellm_params")) or {}).get("model")
+    return model.partition("/")[2] or model if isinstance(model, str) else None
+
+
 def _provider_base_model_rows(deployments: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, str], ...]:
-    """Each deployment's provider row, or none for a group that mixes providers: the group reports one
-    answer for all of its deployments, and only the bare row describes a model every provider serves"""
-    if len({_declared_provider(deployment) for deployment in deployments}) != 1:
-        return tuple({} for _ in deployments)
-    return tuple(_provider_base_model_row(deployment) for deployment in deployments)
+    """Each deployment's provider row, dropped where another provider's deployment in the group names the
+    same bare model: the group reports one answer for both, and only the bare row describes them both"""
+    named: Final = [(_declared_provider(deployment), _bare_model(deployment)) for deployment in deployments]
+    return tuple(
+        {}
+        if any(other != provider and model in row for other, model in named)
+        else row
+        for row, (provider, _) in zip(map(_provider_base_model_row, deployments), named, strict=True)
+    )
 
 
 def _priced_under_its_provider(

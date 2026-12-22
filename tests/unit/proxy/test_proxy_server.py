@@ -3705,9 +3705,16 @@ def test_model_info_reads_unprefixed_base_model_under_the_deployment_provider(
             {("github_copilot", 1e-06)},
             id="a second deployment of the same provider reads the provider row",
         ),
+        pytest.param(
+            {"litellm_params": {"model": "anthropic/another-model-60121"}, "model_info": {}},
+            ("github_copilot/base-model-60121", "anthropic/another-model-60121"),
+            5000,
+            {("github_copilot", 1e-06)},
+            id="another provider's deployment of a different model leaves the provider row in place",
+        ),
     ],
 )
-def test_group_reads_the_provider_row_only_when_one_provider_serves_every_deployment(
+def test_group_reads_the_bare_row_only_when_another_provider_serves_the_same_base_model(
     local_model_cost_map: None,
     sibling: Mapping[str, Mapping[str, object]],
     expected_keys: tuple[str, ...],
