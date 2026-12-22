@@ -6868,3 +6868,55 @@ async def test_responses_api_input_is_masked_when_mask_request_content_enabled(
 
     assert isinstance(result, dict)
     assert result["input"] == expected_input
+
+
+@pytest.mark.asyncio
+async def test_responses_api_prefers_input_over_messages_and_scans_input_file():
+    """On Responses API calls, input takes precedence over messages and inline input_file
+    blocks are scanned by plan_file_scans (with file_id references failing closed)."""
+    pdf_b64 = base64.b64encode(PDF_BYTES).decode("utf-8")
+    plan = plan_file_scans(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_file",
+                        "filename": "report.pdf",
+                        "file_data": f"data:application/pdf;base64,{pdf_b64}",
+                    }
+                ],
+            }
+        ]
+    )
+    assert len(plan.attachments) == 1
+    assert plan.attachments[0].byte_data_type == "PDF"
+    assert plan.unscannable_count == 0
+
+    ref_plan = plan_file_scans(
+        [{"role": "user", "content": [{"type": "input_file", "file_id": "file-123"}]}]
+    )
+    assert len(ref_plan.attachments) == 0
+    assert ref_plan.unscannable_count == 1
+
+    guardrail = _make_guardrail()
+    request_data = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "benign"}],
+        "input": "blocked marker phrase",
+        "metadata": {"guardrails": ["model-armor-test"]},
+    }
+    with patch.object(
+        guardrail.async_handler,
+        "post",
+        AsyncMock(return_value=_armor_response(blocked=True)),
+    ) as mock_post:
+        with pytest.raises(HTTPException) as exc_info:
+            await guardrail.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(),
+                cache=MagicMock(spec=DualCache),
+                data=request_data,
+                call_type="aresponses",
+            )
+    assert exc_info.value.status_code == 400
+    assert mock_post.call_count == 1

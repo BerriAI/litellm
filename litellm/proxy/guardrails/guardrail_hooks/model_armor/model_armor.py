@@ -774,16 +774,27 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 )
 
     @staticmethod
-    def _extract_request_messages(data: dict) -> tuple[list[AllMessageValues] | None, bool]:
+    def _extract_request_messages(
+        data: dict,
+        call_type: CallTypesLiteral | None = None,
+    ) -> tuple[list[AllMessageValues] | None, bool]:
         """Return chat-style messages for pre-call/moderation hooks.
 
         Supports both Chat Completions (``messages``) and Responses API (``input``)
-        request payloads so ``/v1/responses`` cannot bypass Model Armor.
+        request payloads so ``/v1/responses`` cannot bypass Model Armor. On Responses
+        API call types, prefer ``input`` even if ``messages`` is also supplied.
         """
+        responses_input = data.get("input")
+        is_responses_call = call_type in (CallTypes.responses.value, CallTypes.aresponses.value)
+        if is_responses_call and isinstance(responses_input, (str, list)):
+            from litellm.responses.utils import ResponsesAPIRequestUtils
+
+            converted = ResponsesAPIRequestUtils.responses_input_to_chat_messages(responses_input)
+            return (converted or None), True
+
         messages = data.get("messages")
         if messages:
             return messages, False
-        responses_input = data.get("input")
         if not isinstance(responses_input, (str, list)):
             return None, False
         from litellm.responses.utils import ResponsesAPIRequestUtils
@@ -815,8 +826,9 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         if not isinstance(raw_input, list):
             return
 
-        # Replace the trailing consecutive user message items while keeping
-        # earlier turns and non-message items (e.g. tool outputs) intact.
+        # Replace only the trailing consecutive user message items in place so
+        # non-user items (e.g. function_call_output) are never reordered, and
+        # preserve non-text content parts (e.g. input_image, input_file).
         trailing_user_indices: list[int] = []
         last_user_item: dict[str, object] | None = None
         for idx in range(len(raw_input) - 1, -1, -1):
@@ -825,20 +837,27 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 trailing_user_indices.append(idx)
                 if last_user_item is None:
                     last_user_item = item
-            elif isinstance(item, dict) and "role" in item:
+            elif last_user_item is not None or (isinstance(item, dict) and "role" in item):
                 break
         if not trailing_user_indices or last_user_item is None:
             return
 
-        remove_set = set(trailing_user_indices)
-        kept = [item for idx, item in enumerate(raw_input) if idx not in remove_set]
+        insert_at = min(trailing_user_indices)
+        tail_after = raw_input[max(trailing_user_indices) + 1 :]
+        preserved_non_text_parts: list[object] = []
+        for idx in reversed(trailing_user_indices):
+            content = raw_input[idx].get("content")
+            if isinstance(content, list):
+                for part in content:
+                    if not (isinstance(part, dict) and part.get("type") in ("input_text", "text")):
+                        preserved_non_text_parts.append(part)
+
         replacement = dict(last_user_item)
-        if isinstance(last_user_item.get("content"), list):
-            replacement["content"] = [{"type": "input_text", "text": sanitized_content}]
+        if preserved_non_text_parts or isinstance(last_user_item.get("content"), list):
+            replacement["content"] = [{"type": "input_text", "text": sanitized_content}, *preserved_non_text_parts]
         else:
             replacement["content"] = sanitized_content
-        kept.append(replacement)
-        data["input"] = kept
+        data["input"] = [*raw_input[:insert_at], replacement, *tail_after]
 
     @log_guardrail_information
     async def async_pre_call_hook(
@@ -861,7 +880,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         if self.should_run_guardrail(data=data, event_type=event_type) is not True:
             return data
 
-        messages, is_responses_input = self._extract_request_messages(data)
+        messages, is_responses_input = self._extract_request_messages(data, call_type=call_type)
         if not messages:
             verbose_proxy_logger.warning("Model Armor: not running guardrail. No messages or input in data")
             return data
@@ -960,7 +979,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         if self.should_run_guardrail(data=data, event_type=event_type) is not True:
             return data
 
-        messages, is_responses_input = self._extract_request_messages(data)
+        messages, is_responses_input = self._extract_request_messages(data, call_type=call_type)
         if not messages:
             verbose_proxy_logger.warning("Model Armor: not running guardrail. No messages or input in data")
             return data
