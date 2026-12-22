@@ -171,6 +171,7 @@ attributes! {
     vertex_ai_audio_api: VertexAiAudioApi,
     /// What depends on Vertex AI serving the model.
     vertex_ai_provider_config: VertexAiProviderCostMapConfig,
+    vertex_ai_supports_speaker_labels_with_custom_vocabulary: bool,
     /// Whether web search is billed per query or per prompt.
     web_search_billing_unit: WebSearchBillingUnit,
     /// USD cost per call of the GA web_search tool, keyed by search context size, where it differs from search_context_cost_per_query.

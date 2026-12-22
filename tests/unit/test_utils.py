@@ -1357,7 +1357,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_max_completion_tokens": {"type": "boolean"},
             "supports_stream_options": {"type": "boolean"},
             "supports_search_tools_with_functions": {"type": "boolean"},
-            "supports_speaker_labels_with_custom_vocabulary": {"type": "boolean"},
+            "vertex_ai_supports_speaker_labels_with_custom_vocabulary": {"type": "boolean"},
             "supports_output_config": {"type": "boolean"},
             "supports_speed": {"type": "boolean"},
             "supports_fast_mode": {"type": "boolean"},

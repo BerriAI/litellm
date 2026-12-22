@@ -9,13 +9,14 @@ import pytest
 from pydantic import ValidationError
 
 import litellm
+from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
 from litellm.llms.vertex_ai.audio_transcription.gemini_transcribe_transformation import (
     VertexGeminiAudioTranscriptionConfig,
 )
 from litellm.llms.vertex_ai.audio_transcription.transformation import (
     VertexAIAudioTranscriptionConfig,
 )
-from litellm.llms.vertex_ai.common_utils import VertexAIError
+from litellm.llms.vertex_ai.common_utils import VertexAIError, vertex_ai_keeps_speaker_labels_with_custom_vocabulary
 from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES
 from litellm.types.utils import LlmProviders, TranscriptionUsageTokensObject
 from litellm.utils import ProviderConfigManager, get_optional_params_transcription
@@ -305,17 +306,48 @@ def test_keywords_reach_vertex_as_custom_vocabulary(
     assert request_data.data["generationConfig"] == {"audioTranscriptionConfig": expected_config}
 
 
+def test_registered_speaker_label_flag_wins_over_the_rows_config_object(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A deployment that registers the flat flag off turns the vocabulary off for word timestamps."""
+    row_key: Final = "vertex_ai/gemini-3.5-transcribe"
+    flag: Final = "vertex_ai_supports_speaker_labels_with_custom_vocabulary"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        row_key,
+        AliasedCostEntry(
+            {
+                **litellm.model_cost[row_key],
+                "vertex_ai_provider_config": {"supports_speaker_labels_with_custom_vocabulary": True},
+                flag: False,
+            },
+            (row_key,),
+            frozenset({flag}),
+        ),
+    )
+
+    assert vertex_ai_keeps_speaker_labels_with_custom_vocabulary("gemini-3.5-transcribe") is False
+
+
 @pytest.mark.parametrize(
-    "model,expected_vocabulary",
+    "provider_config,expected_vocabulary",
     [
-        ("gemini-3.5-transcribe", {"customVocabulary": ("Kubernetes",)}),
-        ("gemini-transcribe-1", {}),
+        ({"supports_speaker_labels_with_custom_vocabulary": True}, {"customVocabulary": ("Kubernetes",)}),
+        ({"supports_speaker_labels_with_custom_vocabulary": False}, {}),
+        ({}, {}),
     ],
+    ids=["row_says_labels_survive", "row_says_labels_are_lost", "row_is_silent"],
 )
 def test_word_timestamps_keep_speaker_labels_when_keywords_are_sent(
-    config: VertexGeminiAudioTranscriptionConfig, model: str, expected_vocabulary: dict[str, tuple[str, ...]]
+    config: VertexGeminiAudioTranscriptionConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    provider_config: dict[str, bool],
+    expected_vocabulary: dict[str, tuple[str, ...]],
 ) -> None:
     """Vocabulary goes out with word timestamps only for a model whose cost map row says it keeps speaker labels."""
+    model: Final = "gemini-3.5-transcribe"
+    row_key: Final = f"vertex_ai/{model}"
+    monkeypatch.setitem(
+        litellm.model_cost, row_key, {**litellm.model_cost[row_key], "vertex_ai_provider_config": provider_config}
+    )
     optional_params: Final = get_optional_params_transcription(
         model=model,
         custom_llm_provider="vertex_ai",
@@ -344,7 +376,10 @@ def test_word_timestamps_keep_speaker_labels_when_keywords_are_sent(
     [
         (["Kubernetes", 7], {"customVocabulary": ("Kubernetes",)}),
         ({"term": "Kubernetes"}, {}),
-        ([f"term{number}" for number in range(1001)], {"customVocabulary": tuple(f"term{number}" for number in range(1000))}),
+        (
+            [f"term{number}" for number in range(1001)],
+            {"customVocabulary": tuple(f"term{number}" for number in range(1000))},
+        ),
     ],
     ids=["non_string_entry", "not_a_list", "more_than_vertex_takes"],
 )

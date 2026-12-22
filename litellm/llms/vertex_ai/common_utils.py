@@ -166,8 +166,11 @@ def vertex_ai_keeps_speaker_labels_with_custom_vocabulary(model: str) -> bool:
         Mapping[str, Mapping[str, object]], model_cost_table.published()
     )
     return any(
-        with_row_configs(catalog.get(candidate, {})).get("supports_speaker_labels_with_custom_vocabulary") is True
-        for candidate in (f"vertex_ai/{name}", name)
+        with_row_configs(
+            row, registered=row.registered_fields if isinstance(row, AliasedCostEntry) else frozenset()
+        ).get("vertex_ai_supports_speaker_labels_with_custom_vocabulary")
+        is True
+        for row in (catalog.get(candidate, {}) for candidate in (f"vertex_ai/{name}", name))
     )
 
 

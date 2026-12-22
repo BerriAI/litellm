@@ -111,7 +111,8 @@ ROW_CONFIG_TYPES: Final[Mapping[str, RowConfigType]] = MappingProxyType(
         ),
         "openai_provider_config": RowConfigType(OpenAIProviderCostMapConfig),
         "vertex_ai_provider_config": RowConfigType(
-            VertexAIProviderCostMapConfig, MappingProxyType(_prefixed("vertex_ai", "audio_api"))
+            VertexAIProviderCostMapConfig,
+            MappingProxyType(_prefixed("vertex_ai", "audio_api", "supports_speaker_labels_with_custom_vocabulary")),
         ),
     }
 )
