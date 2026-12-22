@@ -136,4 +136,4 @@ async def test_per_user_analytics_pages_tied_users_in_user_id_order(
         for page in (1, 2, 3)
     ]
 
-    assert [row.user_id for page in pages for row in page.results] == ["alice", "bob", "carol"]
+    assert [[row.user_id for row in page.results] for page in pages] == [["alice"], ["bob"], ["carol"]]
