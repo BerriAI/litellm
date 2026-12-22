@@ -2,14 +2,14 @@
 
 import asyncio
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import cache
 from itertools import chain
 from math import isfinite
 from types import MappingProxyType
-from typing import Final, Protocol
+from typing import Final, Protocol, TypeVar
 
 from fastapi import status
 from pydantic import TypeAdapter, ValidationError
@@ -39,6 +39,8 @@ _DATETIME64_MS: Final = (-2_208_988_800_000, 10_413_791_999_999)
 _INT64_MAX: Final = 2**63 - 1
 _NO_PAYLOAD: Final[tuple[object, ...]] = (None, "", {}, [])
 _CREDENTIAL_FILTER: Final[Mapping[bool | None, str]] = MappingProxyType({None: "", True: "true", False: "false"})
+_First = TypeVar("_First")
+_Second = TypeVar("_Second")
 
 
 class SpendLogReader(Protocol):
@@ -341,6 +343,16 @@ def _counted(counts: Sequence[Mapping[str, object]]) -> int | None:
     return _integer(counts[0].get("total")) if counts else 0
 
 
+async def _both(first: Awaitable[_First], second: Awaitable[_Second]) -> tuple[_First, _Second]:
+    """Both reads' answers. A read that fails cancels the other, which stops its statement in ClickHouse."""
+    first_read, second_read = asyncio.ensure_future(first), asyncio.ensure_future(second)
+    try:
+        return await asyncio.gather(first_read, second_read)
+    finally:
+        first_read.cancel()
+        second_read.cancel()
+
+
 async def _read(
     request: SpendLogListRequest, storage: SpendLogReader | None, now: datetime | None
 ) -> tuple[Sequence[Mapping[str, object]], int]:
@@ -352,7 +364,7 @@ async def _read(
     descending: Final = (request.sort_order or "desc").lower() != "asc"
     try:
         reader: Final = storage or process_storage()
-        rows, counts = await asyncio.gather(
+        rows, counts = await _both(
             reader.list_spend_logs(
                 SpendLogPage(
                     **spend_filter,
@@ -415,7 +427,7 @@ async def _read_session(
     start_ms, end_ms = window_ms(None, None, now or datetime.now(timezone.utc))
     try:
         reader: Final = storage or process_storage()
-        rows, counts = await asyncio.gather(
+        rows, counts = await _both(
             reader.list_session_spend_logs(
                 SpendLogSessionRequests(
                     session_id=session_id,
