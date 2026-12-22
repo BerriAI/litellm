@@ -10,7 +10,7 @@ from urllib.parse import quote, urlparse
 
 import anyio
 import httpx
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
@@ -26,6 +26,7 @@ from litellm.litellm_core_utils.core_helpers import (
     bind_budget_reservation_to_callbacks,
     proxy_request_headers,
 )
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._types import PassThroughEndpointLoggingResultValues, PassThroughEndpointLoggingTypedDict
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
@@ -1250,10 +1251,11 @@ class PassThroughEndpointLogging:
             if normalized_response_object is None
             else normalized_response_object
         )
-        kwargs: Final = self._set_cost_per_request(
+        kwargs: Final = self.set_cost_per_request(
             logging_obj=logging_obj,
             passthrough_logging_payload=passthrough_logging_payload,
             kwargs=normalized_llm_passthrough_logging_payload["kwargs"] or {},
+            response=normalized_response_object,
         )
         agents_call: Final = openai_agents_sessions_call(url_route, custom_llm_provider)
         agents_turn_start: Final = (
@@ -1405,14 +1407,20 @@ class PassThroughEndpointLogging:
 
         return OpenAIPassthroughLoggingHandler.handles_route(url_route)
 
-    def _set_cost_per_request(
+    def set_cost_per_request(
         self,
         logging_obj: LiteLLMLoggingObj,
         passthrough_logging_payload: PassthroughStandardLoggingPayload,
         kwargs: Mapping[str, object],
+        response: object = None,
+        stream: bool = False,
     ) -> Mapping[str, object]:
         """
         Helper function to set the cost per request in the logging object
+
+        A configured price is also stamped on the parsed ``response``, which success logging prices again for a stream,
+        and on the logging payload some provider handlers build themselves. Either would bring the token price back.
+        A stream keeps its token price at 0.0, since that is also the default of an endpoint without a configured price.
 
         Only set the cost per request if it's set in the passthrough logging payload.
         If it's not set, don't set it in the logging object.
@@ -1431,7 +1439,20 @@ class PassThroughEndpointLogging:
             return kwargs
 
         cost_per_request: Final = passthrough_logging_payload.get("cost_per_request")
-        if cost_per_request is None:
+        if cost_per_request is None or (stream and cost_per_request == 0):
             return kwargs
         logging_obj.model_call_details["response_cost"] = cost_per_request
-        return {**kwargs, "response_cost": cost_per_request}
+        if not cost_per_request:
+            return {**kwargs, "response_cost": cost_per_request}
+        if isinstance(response, BaseModel):
+            set_hidden_param(response, "response_cost", cost_per_request)
+        built_payload: Final = kwargs.get("standard_logging_object")
+        return {
+            **kwargs,
+            "response_cost": cost_per_request,
+            **(
+                {"standard_logging_object": {**built_payload, "response_cost": cost_per_request}}
+                if isinstance(built_payload, dict)
+                else {}
+            ),
+        }

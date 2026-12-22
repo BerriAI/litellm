@@ -1,7 +1,7 @@
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from datetime import datetime
 from typing import Final
 from unittest.mock import MagicMock
@@ -33,7 +33,7 @@ from litellm.proxy.pass_through_endpoints.success_handler import (
 )
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.proxy._types import SpendLogsPayload
-from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
+from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType, PassthroughStandardLoggingPayload
 from litellm.types.utils import ClaudeSubscriptionUsage
 
 MODEL = "gemini-stream-pricing-probe"
@@ -371,9 +371,7 @@ async def test_failed_anthropic_stream_records_partial_usage_off_the_event_loop(
     logging_obj.get_router_model_id.return_value = None
     logging_obj.attempt_scoped_copy.return_value = logging_obj
     logging_obj.dispatch_failure_handlers = AsyncMock()
-    logging_obj.dispatch_attempt_failure_handlers = AsyncMock(
-        side_effect=logging_obj.dispatch_failure_handlers
-    )
+    logging_obj.dispatch_attempt_failure_handlers = AsyncMock(side_effect=logging_obj.dispatch_failure_handlers)
 
     _, took, lags = await timed_with_loop_lags(
         lambda: PassThroughStreamingHandler.schedule_stream_failure_logging(
@@ -483,9 +481,7 @@ class _CreatorRows:
 
 class _FirstPoll:
     def __init__(self) -> None:
-        self.request: Final[asyncio.Future[BackgroundResponsePollRequest]] = (
-            asyncio.get_running_loop().create_future()
-        )
+        self.request: Final[asyncio.Future[BackgroundResponsePollRequest]] = asyncio.get_running_loop().create_future()
 
     async def __call__(self, request: BackgroundResponsePollRequest) -> FetchOutcome:
         if not self.request.done():
@@ -687,3 +683,228 @@ def test_a_flat_priced_fal_submit_relayed_as_a_stream_is_billed_its_request_pric
     assert kwargs["response_cost"] == pytest.approx(2 * FAL_FLAT_PRICE)
     assert kwargs["model"] == FAL_FLAT_PRICED_MODEL
     assert kwargs["custom_llm_provider"] == "fal_ai"
+
+
+PRICED_STREAM_ANTHROPIC_MODEL: Final = "claude-stream-price-under-test"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "endpoint_type,cost_per_request,expected",
+    [
+        (EndpointType.GENERIC, 0.5, 0.5),
+        (EndpointType.GENERIC, 0.0, 0),
+        (EndpointType.ANTHROPIC, 0.0, 10 * 0.001 + 5 * 0.002),
+        (EndpointType.ANTHROPIC, None, 10 * 0.001 + 5 * 0.002),
+        (EndpointType.ANTHROPIC, 0.5, 0.5),
+    ],
+)
+async def test_a_stream_is_billed_the_configured_cost_per_request_and_keeps_its_token_cost_without_one(
+    monkeypatch: pytest.MonkeyPatch, endpoint_type: EndpointType, cost_per_request: float | None, expected: float
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        PRICED_STREAM_ANTHROPIC_MODEL,
+        {
+            "input_cost_per_token": 0.001,
+            "output_cost_per_token": 0.002,
+            "litellm_provider": "anthropic",
+            "mode": "chat",
+        },
+    )
+    message: Final = {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": PRICED_STREAM_ANTHROPIC_MODEL,
+        "content": [],
+        "usage": {"input_tokens": 10, "output_tokens": 1},
+    }
+    events: Final = (
+        {"type": "message_start", "message": message},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}},
+        {"type": "message_stop"},
+    )
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="unknown",
+        messages=[{"role": "user", "content": "ping"}],
+        stream=True,
+        call_type="pass_through_endpoint",
+        start_time=datetime(2025, 1, 1),
+        litellm_call_id="priced-stream",
+        function_id="priced-stream",
+    )
+    logging_obj.optional_params = {}
+    logging_obj.litellm_params = {}
+    logging_obj.model_call_details["custom_llm_provider"] = "anthropic"
+    logging_obj.model_call_details["passthrough_logging_payload"] = {"cost_per_request": cost_per_request}
+
+    await PassThroughStreamingHandler.route_streaming_logging_to_handler(
+        litellm_logging_obj=logging_obj,
+        passthrough_success_handler_obj=PassThroughEndpointLogging(),
+        url_route="https://upstream.example/v1/messages",
+        request_body={"model": PRICED_STREAM_ANTHROPIC_MODEL, "stream": True},
+        endpoint_type=endpoint_type,
+        start_time=datetime(2025, 1, 1),
+        raw_bytes=[f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in events],
+        end_time=datetime(2025, 1, 1),
+    )
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert logging_obj.model_call_details["standard_logging_object"]["response_cost"] == pytest.approx(expected)
+    assert (logging_obj.model_call_details["response_cost"] or 0) == pytest.approx(expected)
+
+
+_CHAT_USAGE: Final = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+
+
+def _anthropic_bodies(model: str) -> tuple[dict[str, object], list[dict[str, object]]]:
+    message: Final = {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": [{"type": "text", "text": "hi"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 10, "output_tokens": 5},
+    }
+    return message, [
+        {"type": "message_start", "message": {**message, "content": [], "stop_reason": None}},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}},
+        {"type": "message_stop"},
+    ]
+
+
+def _openai_chat_bodies(model: str) -> tuple[dict[str, object], list[dict[str, object]]]:
+    shared: Final = {"id": "chatcmpl-1", "created": 1, "model": model}
+    message: Final = {"role": "assistant", "content": "hi"}
+    return (
+        {
+            **shared,
+            "object": "chat.completion",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": message}],
+            "usage": _CHAT_USAGE,
+        },
+        [
+            {
+                **shared,
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": message, "finish_reason": "stop"}],
+                "usage": _CHAT_USAGE,
+            }
+        ],
+    )
+
+
+def _cohere_bodies(model: str) -> tuple[dict[str, object], list[dict[str, object]]]:
+    tokens: Final = {"input_tokens": 10, "output_tokens": 5}
+    usage: Final = {"billed_units": tokens, "tokens": tokens}
+    message: Final = {"role": "assistant", "content": [{"type": "text", "text": "hi"}]}
+    return (
+        {"id": "c", "model": model, "finish_reason": "COMPLETE", "message": message, "usage": usage},
+        [{"type": "message-end", "delta": {"finish_reason": "COMPLETE", "usage": usage}}],
+    )
+
+
+def _openai_responses_bodies(model: str) -> tuple[dict[str, object], list[dict[str, object]]]:
+    response: Final = {
+        "id": "resp_1",
+        "object": "response",
+        "created_at": 1,
+        "status": "completed",
+        "model": model,
+        "output": [],
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+        "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+    }
+    return response, [{"type": "response.completed", "response": response}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["plain", "streamed"])
+@pytest.mark.parametrize("model", ["price-parity-under-test", "model-without-a-price"])
+@pytest.mark.parametrize(
+    ("url", "endpoint_type", "provider", "bodies"),
+    [
+        ("https://my.example/v1/messages", EndpointType.ANTHROPIC, "anthropic", _anthropic_bodies),
+        ("https://api.openai.com/v1/chat/completions", EndpointType.OPENAI, "openai", _openai_chat_bodies),
+        ("https://api.openai.com/v1/responses", EndpointType.OPENAI, "openai", _openai_responses_bodies),
+        ("https://api.cohere.com/v2/chat", EndpointType.GENERIC, "cohere", _cohere_bodies),
+    ],
+    ids=["anthropic", "openai-chat", "openai-responses", "cohere"],
+)
+async def test_a_configured_cost_per_request_is_billed_the_same_streamed_and_not(
+    monkeypatch: pytest.MonkeyPatch,
+    url: str,
+    endpoint_type: EndpointType,
+    provider: str,
+    bodies: Callable[[str], tuple[dict[str, object], list[dict[str, object]]]],
+    model: str,
+    stream: bool,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "price-parity-under-test",
+        {
+            "input_cost_per_token": 0.001,
+            "output_cost_per_token": 0.002,
+            "litellm_provider": provider,
+            "mode": "chat",
+        },
+    )
+    litellm.get_model_info.cache_clear()
+    body, events = bodies(model)
+    request_body: Final[dict[str, object]] = {"model": model, "stream": stream}
+    payload: Final = PassthroughStandardLoggingPayload(url=url, request_body=request_body, cost_per_request=0.5)
+    now: Final = datetime(2025, 1, 1)
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="unknown",
+        messages=[{"role": "user", "content": "ping"}],
+        stream=stream,
+        call_type="pass_through_endpoint",
+        start_time=now,
+        litellm_call_id="price-parity",
+        function_id="price-parity",
+    )
+    logging_obj.optional_params = {}
+    logging_obj.litellm_params = {}
+    logging_obj.model_call_details["custom_llm_provider"] = provider
+    logging_obj.model_call_details["passthrough_logging_payload"] = payload
+
+    if stream:
+        await PassThroughStreamingHandler.route_streaming_logging_to_handler(
+            litellm_logging_obj=logging_obj,
+            passthrough_success_handler_obj=PassThroughEndpointLogging(),
+            url_route=url,
+            request_body=request_body,
+            endpoint_type=endpoint_type,
+            start_time=now,
+            raw_bytes=[f"data: {json.dumps(event)}\n\n".encode() for event in events],
+            end_time=now,
+        )
+    else:
+        await PassThroughEndpointLogging().pass_through_async_success_handler(
+            httpx_response=httpx.Response(200, json=body, request=httpx.Request("POST", url)),
+            response_body=body,
+            logging_obj=logging_obj,
+            url_route=url,
+            result="",
+            start_time=now,
+            end_time=now,
+            cache_hit=False,
+            request_body=request_body,
+            passthrough_logging_payload=payload,
+            custom_llm_provider=provider,
+        )
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert logging_obj.model_call_details["standard_logging_object"]["response_cost"] == 0.5
+    assert logging_obj.model_call_details["response_cost"] == 0.5

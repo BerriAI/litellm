@@ -2019,7 +2019,7 @@ async def test_initialize_pass_through_endpoints_without_include_subpath():
 
 def test_set_cost_per_request():
     """
-    Test that _set_cost_per_request correctly sets the cost in logging object and kwargs
+    Test that set_cost_per_request correctly sets the cost in logging object and kwargs
     """
 
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -2044,7 +2044,7 @@ def test_set_cost_per_request():
     kwargs = {"some_existing_key": "value"}
 
     # Call the method
-    result_kwargs = handler._set_cost_per_request(
+    result_kwargs = handler.set_cost_per_request(
         logging_obj=mock_logging_obj,
         passthrough_logging_payload=passthrough_logging_payload,
         kwargs=kwargs,
@@ -2058,7 +2058,7 @@ def test_set_cost_per_request():
 
 def test_set_cost_per_request_none():
     """
-    Test that _set_cost_per_request does nothing when cost_per_request is None
+    Test that set_cost_per_request does nothing when cost_per_request is None
     """
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.types.passthrough_endpoints.pass_through_endpoints import (
@@ -2082,7 +2082,7 @@ def test_set_cost_per_request_none():
     kwargs = {"some_existing_key": "value"}
 
     # Call the method
-    result_kwargs = handler._set_cost_per_request(
+    result_kwargs = handler.set_cost_per_request(
         logging_obj=mock_logging_obj,
         passthrough_logging_payload=passthrough_logging_payload,
         kwargs=kwargs,
@@ -7398,7 +7398,9 @@ _UA_TAG: Final = "User-Agent: claude-cli"
         pytest.param(Mode(tags={_UA_TAG: "during_call"}, default="pre_call"), "claude-cli/2.0", "hello", None, 200),
         pytest.param(Mode(tags={_UA_TAG: "during_call"}, default="pre_call"), "curl/8.0", "forbidden", None, 400),
         pytest.param(Mode(tags={_UA_TAG: "post_call"}, default="pre_call"), "claude-cli/2.0", "forbidden", None, 200),
-        pytest.param(Mode(tags={_UA_TAG: "during_call"}, default="post_call"), "claude-cli/2.0", "forbidden", None, 200),
+        pytest.param(
+            Mode(tags={_UA_TAG: "during_call"}, default="post_call"), "claude-cli/2.0", "forbidden", None, 200
+        ),
         pytest.param(Mode(tags={_UA_TAG: "during_call"}), "claude-cli/2.0", "forbidden", None, 200),
         pytest.param(Mode(tags={"batch": "during_call"}, default="pre_call"), "curl/8.0", "forbidden", ["batch"], 200),
     ],
