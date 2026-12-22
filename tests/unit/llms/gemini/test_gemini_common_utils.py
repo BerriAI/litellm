@@ -660,6 +660,17 @@ def test_size_mapping_reads_the_largest_tier_from_a_flat_or_nested_row(
     }
 
 
+def test_size_mapping_keeps_a_registered_tier_over_the_nested_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost, "gemini/an-8k-image-model", {"gemini_chat_model_config": {"max_image_size": "8K"}}
+    )
+    litellm.register_model({"gemini/an-8k-image-model": {"gemini_max_image_size": "4K"}})
+
+    assert map_openai_image_params_to_gemini({"size": "11648x6528"}, "gemini/an-8k-image-model", ["size"]) == {
+        "imageConfig": {"aspectRatio": "16:9", "imageSize": "4K"}
+    }
+
+
 @pytest.mark.parametrize("raw_image_config", ["[1, 2]", '"16:9"', "null"])
 def test_map_openai_image_params_to_gemini_drops_or_refuses_a_non_object_image_config(raw_image_config: str):
     with contextlib.suppress(litellm.UnsupportedParamsError):

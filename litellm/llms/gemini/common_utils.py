@@ -375,6 +375,10 @@ def _map_dimensions_to_gemini_image_size(width: int, height: int, model: str) ->
     return "8K"
 
 
+def _registered_fields(row: Mapping[str, object]) -> frozenset[str]:
+    return row.registered_fields if isinstance(row, model_cost_table.AliasedCostEntry) else frozenset()
+
+
 def _gemini_max_image_size(model: str) -> object:
     name: Final = model.rsplit("/", 1)[-1]
     catalog: Final = cast(  # cast-ok: the published catalog contains model rows
@@ -385,7 +389,8 @@ def _gemini_max_image_size(model: str) -> object:
             size
             for candidate in (model, f"gemini/{name}", f"vertex_ai/{name}", name)
             if (row := catalog.get(candidate)) is not None
-            and (size := with_row_configs(row).get("gemini_max_image_size")) is not None
+            and (size := with_row_configs(row, registered=_registered_fields(row)).get("gemini_max_image_size"))
+            is not None
         ),
         None,
     )
