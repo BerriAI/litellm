@@ -2389,8 +2389,8 @@ def test_a_session_update_whose_tool_defs_inline_past_the_budget_is_rejected_nam
         },
     }
 
-    rejection: Final = GeminiRealtimeConfig(drop_params=drop_params).setup_session_update_rejection(
-        "gemini-3.8-live", {"tools": [tool]}, setup_sent=False
+    rejection: Final = GeminiRealtimeConfig(drop_params=drop_params).unbuildable_session_update_rejection(
+        {"tools": [tool]}
     )
 
     assert rejection is not None

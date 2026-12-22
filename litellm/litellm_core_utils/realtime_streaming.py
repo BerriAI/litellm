@@ -1245,6 +1245,10 @@ class RealTimeStreaming:
         client_event: Final = _decode_json_object(message)
         session: Final = client_event.get("session")
         update: Final = _SESSION_FIELDS.validate_python(session) if isinstance(session, Mapping) else _NO_SESSION_FIELDS
+        unbuildable: Final = await asyncio.to_thread(provider_config.unbuildable_session_update_rejection, update)
+        if unbuildable is not None:
+            await self.websocket.send_text(json.dumps(unbuildable.error_event(client_event.get("event_id"))))
+            return True
         if self._leaves_applied_setup_unchanged(update):
             provider_config.record_accepted_session_update(update)
             await self._acknowledge_session_setup(self._applied_session_fields or _NO_SESSION_FIELDS)

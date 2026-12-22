@@ -3,6 +3,7 @@ import base64
 import contextlib
 import json
 import logging
+import threading
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -34,6 +35,7 @@ from litellm.constants import (
     REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY,
 )
 from litellm.exceptions import RateLimitError, ServiceUnavailableError
+from litellm.litellm_core_utils.prompt_templates.common_utils import DEFS_MAX_INLINED_BYTES
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.realtime_streaming import (
     RealTimeStreaming,
@@ -44,7 +46,11 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.realtime_turn_limits import TURN_LIMIT_CHECK_FAILED_MESSAGE
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.llms.base_llm.realtime.transcription_protocol import RealtimeTranscriptionProtocolError
-from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig, RealtimeBackend
+from litellm.llms.base_llm.realtime.transformation import (
+    BaseRealtimeConfig,
+    RealtimeBackend,
+    RealtimeSessionUpdateRejection,
+)
 from litellm.llms.elevenlabs.common_utils import ElevenLabsException
 from litellm.llms.elevenlabs.realtime.transformation import ElevenLabsRealtimeConfig
 from litellm.types.llms.elevenlabs import ElevenLabsRealtimeOptions
@@ -1776,6 +1782,7 @@ async def test_client_ack_caches_setup_to_prevent_duplicate_session_update_setup
 
     provider_config = MagicMock()
     provider_config.setup_session_update_rejection = MagicMock(return_value=None)
+    provider_config.unbuildable_session_update_rejection = MagicMock(return_value=None)
 
     def _transform(message: str, model: str, session_configuration_request=None):
         if session_configuration_request is None:
@@ -3038,6 +3045,7 @@ async def test_subsequent_session_update_cannot_reenable_vad_when_guardrails_act
 
     provider_config = MagicMock()
     provider_config.setup_session_update_rejection = MagicMock(return_value=None)
+    provider_config.unbuildable_session_update_rejection = MagicMock(return_value=None)
     transformed_messages = []
 
     def mock_transform(msg, model, session_config):
@@ -3091,6 +3099,7 @@ async def test_follow_up_setup_updates_cached_session_configuration_request():
 
     provider_config = MagicMock()
     provider_config.setup_session_update_rejection = MagicMock(return_value=None)
+    provider_config.unbuildable_session_update_rejection = MagicMock(return_value=None)
     follow_up_setup = json.dumps(
         {
             "setup": {
@@ -3130,6 +3139,7 @@ def _gemini_default_mode_streaming(
     model: str = "gemini-live-2.5-flash-native-audio",
     drop_params: bool = False,
     defer_setup: bool = False,
+    provider_config: BaseRealtimeConfig | None = None,
 ) -> tuple[RealTimeStreaming, MagicMock]:
     monkeypatch.setattr(litellm, "gemini_live_defer_setup", defer_setup, raising=False)
     from litellm.llms.gemini.realtime.transformation import GeminiRealtimeConfig
@@ -3143,7 +3153,7 @@ def _gemini_default_mode_streaming(
         client_ws,
         backend_ws,
         MagicMock(),
-        provider_config=GeminiRealtimeConfig(drop_params=drop_params),
+        provider_config=provider_config or GeminiRealtimeConfig(drop_params=drop_params),
         model=model,
     )
     return streaming, backend_ws
@@ -3366,6 +3376,77 @@ async def test_default_mode_drops_a_late_session_update_quietly_under_drop_param
 
     assert _events_sent_to_client(streaming) == []
     assert backend_ws.send.await_count == 2
+
+
+def _tools_update_inlining_past_the_defs_budget() -> str:
+    note_bytes: Final = 1_000_000
+    notes: Final = {f"note_{index}": {"$ref": "#/$defs/Note"} for index in range(DEFS_MAX_INLINED_BYTES // note_bytes + 1)}
+    tool: Final = {
+        "type": "function",
+        "name": "annotate",
+        "parameters": {
+            "type": "object",
+            "properties": notes,
+            "$defs": {"Note": {"type": "string", "description": "x" * note_bytes}},
+        },
+    }
+    return json.dumps({"type": "session.update", "event_id": "evt_late", "session": {"tools": [tool]}})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop_params", (False, True))
+async def test_default_mode_answers_a_late_tools_update_past_the_defs_budget_with_an_error_and_stays_open(
+    monkeypatch, drop_params
+):
+    streaming, backend_ws = _gemini_default_mode_streaming(
+        monkeypatch,
+        [_TEXT_ITEM_CREATE, _tools_update_inlining_past_the_defs_budget(), _TEXT_ITEM_CREATE],
+        drop_params=drop_params,
+    )
+
+    await streaming.client_ack_messages()
+
+    errors: Final = [event["error"] for event in _events_sent_to_client(streaming) if event["type"] == "error"]
+    assert [(error["code"], error["param"], error["event_id"]) for error in errors] == [
+        ("invalid_value", "session.tools", "evt_late")
+    ]
+    assert "tool 'annotate'" in errors[0]["message"]
+    frames: Final = [json.loads(call.args[0]) for call in backend_ws.send.await_args_list]
+    assert [next(iter(frame)) for frame in frames] == ["setup", "clientContent", "clientContent"]
+
+
+@pytest.mark.asyncio
+async def test_default_mode_checks_whether_a_session_update_builds_a_setup_off_the_event_loop(monkeypatch):
+    from litellm.llms.gemini.realtime.transformation import GeminiRealtimeConfig
+
+    started: Final = threading.Event()
+    released: Final = threading.Event()
+
+    class _CheckWaitingForTheEventLoop(GeminiRealtimeConfig):
+        def unbuildable_session_update_rejection(
+            self, session: Mapping[str, object]
+        ) -> RealtimeSessionUpdateRejection | None:
+            started.set()
+            if released.wait(timeout=5):
+                return None
+            return RealtimeSessionUpdateRejection(
+                code="session_update_not_applied", message="the check ran on the event loop", param="session"
+            )
+
+    async def release_once_started() -> None:
+        while not started.is_set():
+            await asyncio.sleep(0.001)
+        released.set()
+
+    streaming, _ = _gemini_default_mode_streaming(
+        monkeypatch,
+        [json.dumps({"type": "session.update", "session": {"instructions": "Be brief."}}), _TEXT_ITEM_CREATE],
+        provider_config=_CheckWaitingForTheEventLoop(),
+    )
+
+    await asyncio.gather(streaming.client_ack_messages(), asyncio.wait_for(release_once_started(), timeout=10))
+
+    assert [event["error"] for event in _events_sent_to_client(streaming) if event["type"] == "error"] == []
 
 
 @pytest.mark.asyncio

@@ -9,7 +9,7 @@ from itertools import chain
 from types import MappingProxyType
 from typing import Final, Literal, cast
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, Required, TypedDict
 
 import litellm
@@ -24,6 +24,7 @@ from litellm.litellm_core_utils.reasoning_effort_capability import declared_reas
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.realtime.transcription_protocol import RealtimeClientEventRefusedError, new_event_id
 from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig, RealtimeSessionUpdateRejection
+from litellm.llms.vertex_ai.common_utils import has_ref
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
     OPENAI_TO_GEMINI_TTS_VOICES,
     VertexGeminiConfig,
@@ -818,12 +819,23 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             return ("AUDIO",)
         return ()
 
+    def unbuildable_session_update_rejection(
+        self, session: Mapping[str, object]
+    ) -> RealtimeSessionUpdateRejection | None:
+        tools: Final = session.get("tools")
+        if not isinstance(tools, list) or not has_ref(cast(JsonValue, tools)):  # cast-ok: decoded from client JSON
+            return None
+        try:
+            VertexGeminiConfig().map_function(
+                value=[_chat_completion_tool(tool) for tool in _JSON_ARRAY.validate_python(tools)], optional_params={}
+            )
+        except DefsInliningBudgetExceededError as error:
+            return RealtimeSessionUpdateRejection(code="invalid_value", message=str(error), param="session.tools")
+        return None
+
     def setup_session_update_rejection(
         self, model: str, session: Mapping[str, object], *, setup_sent: bool
     ) -> RealtimeSessionUpdateRejection | None:
-        tools_rejection: Final = self._tools_rejection(session)
-        if tools_rejection is not None:
-            return tools_rejection
         if self.drop_params:
             return None
         if setup_sent:
@@ -843,19 +855,6 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             or self._voice_rejection(model, session)
             or self._reasoning_rejection(model, session)
         )
-
-    @staticmethod
-    def _tools_rejection(session: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:
-        tools: Final = session.get("tools")
-        if not tools:
-            return None
-        try:
-            VertexGeminiConfig().map_function(
-                value=[_chat_completion_tool(tool) for tool in _JSON_ARRAY.validate_python(tools)], optional_params={}
-            )
-        except DefsInliningBudgetExceededError as error:
-            return RealtimeSessionUpdateRejection(code="invalid_value", message=str(error), param="session.tools")
-        return None
 
     @staticmethod
     def _translation_rejection(session: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:

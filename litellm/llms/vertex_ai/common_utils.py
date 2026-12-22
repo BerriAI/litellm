@@ -1,3 +1,4 @@
+import asyncio
 import json
 import math
 import re
@@ -906,6 +907,10 @@ def has_const(schema: JsonValue) -> bool:
     return any(isinstance(node, dict) and "const" in node for node in _json_nodes(schema))
 
 
+def has_ref(schema: JsonValue) -> bool:
+    return any(isinstance(node, dict) and "$ref" in node for node in _json_nodes(schema))
+
+
 def enums_fit(request_parts: JsonValue) -> bool:
     return all(total <= GEMINI_MAX_ENUM_BYTES for total in accumulate(map(_enum_bytes, _json_nodes(request_parts))))
 
@@ -1303,8 +1308,8 @@ def build_vertex_schema_within(
         )
     except DefsInliningBudgetExceededError as error:
         raise DefsInliningBudgetExceededError(
-            f"Inlining the $ref definitions of {schema_name} copies more than {DEFS_MAX_INLINED_BYTES:,} bytes of "
-            "definitions across the request's schemas, more than a model context window holds. "
+            f"Inlining the $ref definitions of {schema_name} goes past the {DEFS_MAX_INLINED_BYTES:,} byte limit on "
+            "copied definitions, more than a model context window holds. "
             "Reference shared $defs less often or flatten the schema."
         ) from error
     _replace_boolean_subschemas(
@@ -2495,7 +2500,8 @@ class VertexAITokenCounter(BaseTokenCounter):
             )
             if isinstance(request_view, InferenceRequestViewError):
                 return count_context_error_response(request_view, request_model, model_to_use)
-            count_context: Final = vertex_gemini_count_context(
+            count_context: Final = await asyncio.to_thread(
+                vertex_gemini_count_context,
                 system=request_view.system,
                 tools=tools,
                 model=model_to_use,
