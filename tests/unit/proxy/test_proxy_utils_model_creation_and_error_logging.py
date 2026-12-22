@@ -6421,5 +6421,6 @@ def test_create_model_info_response_resolves_each_deployment_once_across_listing
     first_listing = list_models()
     resolved_by_first_listing = router.registry().deployment_model_info_cache().cache_info().misses
 
+    assert resolved_by_first_listing == len(names)
     assert list_models() == first_listing
     assert router.registry().deployment_model_info_cache().cache_info().misses == resolved_by_first_listing
