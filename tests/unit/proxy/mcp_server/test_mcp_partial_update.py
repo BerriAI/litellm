@@ -909,7 +909,9 @@ def _mock_toolset_prisma():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["lock", "read", "write", "commit"])
-async def test_toolset_audit_falls_back_only_after_a_failed_snapshot(failure: str) -> None:
+async def test_toolset_audit_falls_back_only_after_a_failed_snapshot(
+    failure: str, caplog: pytest.LogCaptureFixture
+) -> None:
     from typing import Final
 
     from litellm.proxy.mcp_server.toolset_db import update_mcp_toolset
@@ -937,6 +939,7 @@ async def test_toolset_audit_falls_back_only_after_a_failed_snapshot(failure: st
         assert transaction.__aexit__.await_args.args[0] is RuntimeError
         table.update.assert_not_awaited()
         fallback.assert_awaited_once()
+        assert "Cannot snapshot MCP toolset ts-1 for audit: RuntimeError" in caplog.messages
     else:
         with pytest.raises(RuntimeError, match=failure):
             await update_mcp_toolset(client, request, "user", snapshot_before=lambda _: None)

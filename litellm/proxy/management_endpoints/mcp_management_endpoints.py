@@ -3703,7 +3703,7 @@ if MCP_AVAILABLE:
         )
 
         global_mcp_server_manager.invalidate_toolset_cache()
-        await audit_mcp_toolset_change("created", user_api_key_dict, after=result, changed_by=litellm_changed_by)
+        audit_mcp_toolset_change("created", user_api_key_dict, after=result, changed_by=litellm_changed_by)
         return result
 
     @router.get(
@@ -3811,7 +3811,7 @@ if MCP_AVAILABLE:
         )
 
         global_mcp_server_manager.invalidate_toolset_cache(getattr(payload, "toolset_id", None))
-        await audit_mcp_toolset_change(
+        audit_mcp_toolset_change(
             "updated", user_api_key_dict, before=replaced, after=result, changed_by=litellm_changed_by
         )
         return result
@@ -3844,5 +3844,5 @@ if MCP_AVAILABLE:
         )
 
         global_mcp_server_manager.invalidate_toolset_cache(toolset_id)
-        await audit_mcp_toolset_change("deleted", user_api_key_dict, before=deleted, changed_by=litellm_changed_by)
+        audit_mcp_toolset_change("deleted", user_api_key_dict, before=deleted, changed_by=litellm_changed_by)
         return Response(status_code=status.HTTP_202_ACCEPTED)

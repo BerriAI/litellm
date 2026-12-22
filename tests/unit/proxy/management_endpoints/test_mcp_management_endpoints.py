@@ -49,7 +49,7 @@ from litellm.rust_bridge._rust import RustOrganizationRepository, RustTeamReposi
 from litellm.types.mcp import MCPAuth, MCPCredentials
 from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
 from litellm.types.mcp_server.mcp_server_manager import MCPOAuthIdentityBinding, MCPServer, PinnedMCPTool
-from tests.unit.proxy.rust_auth_stores import FakeUserStore, RustAuthStores
+from tests.unit.proxy.rust_auth_stores import FakeAuditLogStore, FakeUserStore, RustAuthStores
 
 OAUTH_TEST_ORIGIN: Final = "https://93.184.216.34"
 
@@ -12323,6 +12323,7 @@ async def test_a_toolset_audit_attributes_only_the_current_writers_changes(monke
         user_api_key_dict=generate_mock_user_api_key_auth(),
         litellm_changed_by=None,
     )
+    await audit_logs.drain_audit_tasks()
 
     row: Final = logs.await_args.kwargs["request_data"]
     assert json.loads(row.before_value) == current
@@ -12354,3 +12355,53 @@ async def test_a_toolset_write_failure_is_not_retried_as_a_snapshot_failure(monk
 
     assert table.update.await_count == 1
     client.db.litellm_mcptoolsettable.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_toolset_changes_answer_while_their_audit_writes_are_blocked(
+    monkeypatch: pytest.MonkeyPatch, audit_log_store: FakeAuditLogStore
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.management_helpers.audit_logs import drain_audit_tasks
+    from litellm.types.mcp_server.mcp_toolset import NewMCPToolsetRequest, UpdateMCPToolsetRequest
+
+    row: Final = SimpleNamespace(model_dump=lambda: {"toolset_id": "set", "toolset_name": "search", "tools": []})
+    client: Final = MagicMock()
+    client.db.litellm_auditlog.create = AsyncMock()
+    table: Final = client.db.litellm_mcptoolsettable
+    table.create = AsyncMock(return_value=row)
+    table.delete = AsyncMock(return_value=row)
+    tx: Final = client.tx.return_value.__aenter__.return_value
+    tx.execute_raw = AsyncMock()
+    tx.litellm_mcptoolsettable.find_unique = AsyncMock(return_value=row)
+    tx.litellm_mcptoolsettable.update = AsyncMock(return_value=row)
+    monkeypatch.setattr(proxy_server, "prisma_client", client)
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    monkeypatch.setattr(litellm, "store_audit_logs", True)
+    unblocked: Final = asyncio.Event()
+
+    async def blocked() -> None:
+        await unblocked.wait()
+
+    audit_log_store.during_attempt = blocked
+    admin: Final = generate_mock_user_api_key_auth()
+
+    async def create_edit_and_delete() -> None:
+        await mgmt_endpoints.add_mcp_toolset(
+            payload=NewMCPToolsetRequest(toolset_name="search"), user_api_key_dict=admin, litellm_changed_by=None
+        )
+        await mgmt_endpoints.edit_mcp_toolset(
+            payload=UpdateMCPToolsetRequest(toolset_id="set", description="new"),
+            user_api_key_dict=admin,
+            litellm_changed_by=None,
+        )
+        await mgmt_endpoints.remove_mcp_toolset(toolset_id="set", user_api_key_dict=admin, litellm_changed_by=None)
+
+    # The limit only turns a hang into a failure. Passing does not depend on how fast the calls run.
+    await asyncio.wait_for(create_edit_and_delete(), timeout=5)
+    assert audit_log_store.rows == []
+
+    unblocked.set()
+    await drain_audit_tasks()
+
+    assert sorted(entry["action"] for entry in audit_log_store.rows) == ["created", "deleted", "updated"]

@@ -144,7 +144,7 @@ def _set_fields(data: UpdateMCPToolsetRequest) -> Mapping[str, object]:
 
 @dataclass(frozen=True, slots=True)
 class _SnapshotUnavailable:
-    pass
+    error_type: str
 
 
 async def _update_with_snapshot(
@@ -167,10 +167,10 @@ async def _update_with_snapshot(
                 snapshot_before(_toolset_from_row(before))
             writing = True  # rebind-ok: an update or commit failure must propagate without a second write
             return await table.update(where=where, data=changes)
-    except Exception:
+    except Exception as error:
         if writing:
             raise
-        return _SnapshotUnavailable()
+        return _SnapshotUnavailable(type(error).__name__)
 
 
 async def update_mcp_toolset(
@@ -197,7 +197,9 @@ async def update_mcp_toolset(
             saved: Final = await _update_with_snapshot(prisma_client, data.toolset_id, data_dict, snapshot_before)
             if not isinstance(saved, _SnapshotUnavailable):
                 return _toolset_from_row(saved)
-            verbose_proxy_logger.warning("Cannot snapshot MCP toolset %s for audit", data.toolset_id)
+            verbose_proxy_logger.warning(
+                "Cannot snapshot MCP toolset %s for audit: %s", data.toolset_id, saved.error_type
+            )
         row: Final = await _toolset_table(prisma_client).update(
             where={"toolset_id": data.toolset_id},
             data=data_dict,

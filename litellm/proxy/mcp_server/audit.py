@@ -1,12 +1,17 @@
 """Who changed MCP toolsets. A toolset names servers and tools and holds no credential."""
 
+import asyncio
 import json
 from collections.abc import Mapping
 from typing import Final
 
 from litellm.constants import LITELLM_PROXY_ADMIN_NAME
 from litellm.proxy._types import AUDIT_ACTIONS, LitellmTableNames, LitellmUserRoles, UserAPIKeyAuth
-from litellm.proxy.management_helpers.audit_logs import create_object_audit_log, is_audit_logging_enabled
+from litellm.proxy.management_helpers.audit_logs import (
+    create_object_audit_log,
+    is_audit_logging_enabled,
+    track_audit_task,
+)
 from litellm.types.mcp_server.mcp_toolset import MCPToolset
 
 _STAMPED: Final = frozenset({"updated_at", "updated_by"})
@@ -37,7 +42,7 @@ def _row(values: Mapping[str, object] | None, changed: tuple[str, ...] | None = 
     return json.dumps(values if changed is None else {**values, "changed_fields": changed})
 
 
-async def audit_mcp_toolset_change(
+def audit_mcp_toolset_change(
     action: AUDIT_ACTIONS,
     caller: UserAPIKeyAuth,
     *,
@@ -45,18 +50,23 @@ async def audit_mcp_toolset_change(
     after: MCPToolset | None = None,
     changed_by: str | None = None,
 ) -> None:
+    """Writes the entry in the background, so a slow audit table never delays the change."""
     subject: Final = after or before
     if subject is None or not is_audit_logging_enabled():
         return
     old: Final = _toolset_values(before) if before else None
     new: Final = _toolset_values(after) if after else None
-    await create_object_audit_log(
-        object_id=subject.toolset_id,
-        action=action,
-        litellm_changed_by=_named_author(caller, changed_by),
-        user_api_key_dict=caller,
-        litellm_proxy_admin_name=_author_without_user(caller),
-        table_name=LitellmTableNames.MCP_TOOLSET_TABLE_NAME,
-        before_value=_row(old),
-        after_value=_row(new, _changed_fields(old, new) if old and new else None),
+    track_audit_task(
+        asyncio.create_task(
+            create_object_audit_log(
+                object_id=subject.toolset_id,
+                action=action,
+                litellm_changed_by=_named_author(caller, changed_by),
+                user_api_key_dict=caller,
+                litellm_proxy_admin_name=_author_without_user(caller),
+                table_name=LitellmTableNames.MCP_TOOLSET_TABLE_NAME,
+                before_value=_row(old),
+                after_value=_row(new, _changed_fields(old, new) if old and new else None),
+            )
+        )
     )

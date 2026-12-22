@@ -6,6 +6,7 @@ import pytest
 import litellm
 from litellm.proxy._types import LiteLLM_AuditLogs, UserAPIKeyAuth
 from litellm.proxy.management_helpers import audit_logs
+from litellm.proxy.management_helpers.audit_logs import drain_audit_tasks
 from litellm.proxy.mcp_server.audit import audit_mcp_toolset_change
 from litellm.types.mcp_server.mcp_toolset import MCPToolset, MCPToolsetTool
 
@@ -47,7 +48,8 @@ async def test_a_toolset_change_writes_what_was_there_and_what_is_there_now(
     after: MCPToolset | None,
     changed: list[str] | None,
 ) -> None:
-    await audit_mcp_toolset_change(action, UserAPIKeyAuth(user_id="someone"), before=before, after=after)
+    audit_mcp_toolset_change(action, UserAPIKeyAuth(user_id="someone"), before=before, after=after)
+    await drain_audit_tasks()
 
     (row,) = rows
     assert (row.action, row.table_name.value, row.object_id) == (action, "LiteLLM_MCPToolsetTable", "set")
@@ -71,7 +73,8 @@ async def test_a_toolset_change_writes_what_was_there_and_what_is_there_now(
 async def test_a_row_names_who_made_the_change(
     rows: list[LiteLLM_AuditLogs], caller: UserAPIKeyAuth, author: str
 ) -> None:
-    await audit_mcp_toolset_change("created", caller, after=AFTER, changed_by="named-in-header")
+    audit_mcp_toolset_change("created", caller, after=AFTER, changed_by="named-in-header")
+    await drain_audit_tasks()
     assert rows[0].changed_by == author
 
 
@@ -80,5 +83,6 @@ async def test_nothing_is_written_with_audit_logging_off(
     rows: list[LiteLLM_AuditLogs], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "store_audit_logs", False)
-    await audit_mcp_toolset_change("created", UserAPIKeyAuth(user_id="someone"), after=AFTER)
+    audit_mcp_toolset_change("created", UserAPIKeyAuth(user_id="someone"), after=AFTER)
+    await drain_audit_tasks()
     assert rows == []
