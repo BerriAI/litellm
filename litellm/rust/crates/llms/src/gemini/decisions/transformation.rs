@@ -4,12 +4,14 @@
 use reqwest::header::HeaderMap;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use serde_with::serde_as;
 
 use litellm_env::Lookup;
 use litellm_llms_types::formats::decisions::{
     DecisionsIRInput, DecisionsIRQuestion, DecisionsIRRequest, DecisionsIRResponse, DecisionsJson,
     DecisionsMedia, OpenAIDecisionContent, OpenAIDecisionContentPart, OpenAIDecisionInputMessage,
 };
+use litellm_python_compat::pydantic::ValidatedU64;
 
 use crate::base_llm::decisions::transformation::{
     BaseDecisionsConfig, DecisionsResponseError, SentRequest, UnsupportedDecisionsRequest,
@@ -193,9 +195,12 @@ impl BaseDecisionsConfig for GeminiDecisionsConfig {
     }
 }
 
+#[serde_as]
 #[derive(Deserialize)]
 struct GeminiUsage {
+    #[serde_as(deserialize_as = "ValidatedU64")]
     total_input_tokens: u64,
+    #[serde_as(deserialize_as = "ValidatedU64")]
     #[serde(default)]
     total_output_tokens: u64,
     #[serde(flatten)]
@@ -360,6 +365,32 @@ mod tests {
                 "total_output_tokens",
                 "thinking_tokens"
             ]
+        );
+    }
+
+    #[rstest]
+    #[case::whole_floats(json!(9.0), json!(1.0), Some((9, 1)))]
+    #[case::text(json!("9"), json!("1"), Some((9, 1)))]
+    #[case::a_part_of_a_token(json!(9.5), json!(1), None)]
+    fn counts_are_read_as_every_other_providers_are(
+        #[case] input: Value,
+        #[case] output: Value,
+        #[case] expected: Option<(u64, u64)>,
+    ) {
+        let request = systemone_request_to_ir(
+            serde_json::from_value(json!({"model": "m", "state": "s", "questions": {}})).unwrap(),
+        );
+
+        let read = GEMINI_DECISIONS_CONFIG.parse_response(
+            json!({"answers": {}, "usage": {"total_input_tokens": input, "total_output_tokens": output}}),
+            &request,
+        );
+
+        assert_eq!(
+            read.ok()
+                .and_then(|response| response.usage)
+                .map(|usage| (usage.input_tokens, usage.output_tokens)),
+            expected
         );
     }
 

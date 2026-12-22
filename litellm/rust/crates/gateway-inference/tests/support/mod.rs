@@ -154,8 +154,8 @@ pub fn app_with_callbacks(
     app_and_gateway_with_callbacks(model, api_base, callbacks).0
 }
 
-/// The app with `callbacks` run around each call, and the gateway it serves from, for a test that
-/// installs a cost map.
+/// The app with `callbacks` run around each call, which knows its model as `public/latest` too, and
+/// the gateway it serves from, for a test that installs a cost map.
 pub fn app_and_gateway_with_callbacks(
     model: &str,
     api_base: &str,
@@ -169,7 +169,8 @@ pub fn app_and_gateway_with_callbacks(
             Arc::new(Callbacks::new(callbacks.into_iter().map(Into::into).collect()).unwrap()),
             Arc::default(),
         ),
-        &RouterSettings::default(),
+        &serde_json::from_value(json!({"model_group_alias": {"public/latest": "public/model"}}))
+            .unwrap(),
     ));
     (mounted(gateway.clone()), gateway)
 }
