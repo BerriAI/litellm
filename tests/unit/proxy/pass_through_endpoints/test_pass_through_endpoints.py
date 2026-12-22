@@ -15893,3 +15893,70 @@ def test_init_kwargs_for_pass_through_endpoint_reads_spend_logs_metadata_header(
 
     assert kwargs["litellm_params"]["metadata"].get("spend_logs_metadata") == expected
 
+
+
+@pytest.mark.parametrize(
+    ("model_path", "expected"),
+    [
+        ("projects/p/locations/global/publishers/google/models/gemini-live-2.5-flash", "gemini-live-2.5-flash"),
+        (
+            "projects/p/locations/us-east5/publishers/anthropic/models/claude-sonnet-4-5@20250929",
+            "claude-sonnet-4-5@20250929",
+        ),
+        ("projects/p/locations/global/publishers/google/models/gemini-live-2.5-flash\r\nFORGED-LOG-LINE", None),
+        ("projects/p/locations/global/publishers/google/models/gemini live", None),
+        ("projects/p/locations/global/publishers/google/models/", None),
+    ],
+)
+def test_vertex_live_setup_model_extraction_returns_only_a_model_id(model_path, expected):
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _extract_model_from_vertex_ai_setup
+
+    assert _extract_model_from_vertex_ai_setup({"setup": {"model": model_path}}) == expected
+
+
+@pytest.mark.asyncio
+async def test_websocket_passthrough_does_not_log_a_line_break_from_the_setup_model():
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
+        _build_vertex_live_setup_model_rewriter,
+    )
+
+    forged_model = "projects/p/locations/global/publishers/google/models/gemini-live-2.5-flash\nFORGED-LOG-LINE"
+    upstream_ws = RecordingUpstreamWebSocket()
+    websocket = _client_websocket(
+        AsyncMock(
+            side_effect=[
+                {"type": "websocket.receive", "text": json.dumps({"setup": {"model": forged_model}})},
+                {"type": "websocket.disconnect"},
+            ]
+        )
+    )
+    built = []
+    real_logging = litellm.litellm_core_utils.litellm_logging.Logging
+
+    def _capture(*args, **kwargs):
+        obj = real_logging(*args, **kwargs)
+        built.append(obj)
+        return obj
+
+    with _patched_websocket_passthrough_environment(upstream_ws):
+        with patch("litellm.litellm_core_utils.litellm_logging.Logging", side_effect=_capture):
+            await websocket_passthrough_request(
+                websocket=websocket,
+                target="wss://aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent",
+                custom_headers={"Authorization": "Bearer token"},
+                user_api_key_dict=UserAPIKeyAuth(),
+                forward_headers=False,
+                endpoint="/vertex_ai/live",
+                accept_websocket=False,
+                setup_model_rewriter=_build_vertex_live_setup_model_rewriter(
+                    vertex_project="proj-db",
+                    vertex_location="global",
+                    configured_location="global",
+                    llm_router=None,
+                    keeps_caller_resource_path=False,
+                ),
+            )
+
+    assert built, "the relay should have built a logging object"
+    assert "FORGED-LOG-LINE" not in str(built[0].model)
+    assert "FORGED-LOG-LINE" not in str(built[0].model_call_details.get("model"))
