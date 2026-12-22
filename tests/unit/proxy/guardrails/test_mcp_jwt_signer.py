@@ -59,21 +59,18 @@ def _decode_unverified(token: str) -> Dict[str, Any]:
 
 
 def _make_signer(*, default_on: bool = True, **kwargs: Any):
-    # Reset singleton before each signer creation to avoid cross-test pollution
-    import litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer as mod
-
-    mod._mcp_jwt_signer_instance = None
-
     from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer import (
         MCPJWTSigner,
     )
 
-    return MCPJWTSigner(
+    signer = MCPJWTSigner(
         guardrail_name="test-jwt-signer",
         event_hook="pre_mcp_call",
         default_on=default_on,
         **kwargs,
     )
+    litellm.logging_callback_manager.add_litellm_callback(signer)
+    return signer
 
 
 # ---------------------------------------------------------------------------
@@ -432,10 +429,6 @@ async def test_signed_token_is_verifiable():
 
 def test_get_mcp_jwt_signer_returns_none_before_init():
     """get_mcp_jwt_signer() returns None before any MCPJWTSigner is created."""
-    import litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer as mod
-
-    mod._mcp_jwt_signer_instance = None
-
     from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer import (
         get_mcp_jwt_signer,
     )
@@ -819,10 +812,6 @@ def test_initialize_guardrail_passes_all_params():
     to MCPJWTSigner.  Previously only issuer/audience/ttl_seconds were passed;
     all FR-5/9/10/12/13/14/15 params were silently dropped.
     """
-    import litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer as mod
-
-    mod._mcp_jwt_signer_instance = None
-
     from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import (
         initialize_guardrail,
     )
@@ -1285,7 +1274,6 @@ async def test_inject_mcp_jwt_returns_unchanged_when_signer_not_configured():
     import litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer as mod
     from litellm.proxy._types import UserAPIKeyAuth
 
-    mod._mcp_jwt_signer_instance = None
     headers = {"X-Trace-Id": "abc"}
     user_dict = UserAPIKeyAuth(api_key="sk-test", user_id="alice")
 
@@ -1683,9 +1671,7 @@ def _make_a2a_signer(
     audience: str | tuple[str, ...] | None = None,
     guardrail_name: str = "a2a-jwt-signer",
 ) -> "_signer_mod.MCPJWTSigner":
-    monkeypatch.setattr(_signer_mod, "_mcp_jwt_signer_instance", None)
-    _signer_mod._active_mcp_jwt_signers.clear()
-    return _signer_mod.MCPJWTSigner(
+    signer: Final = _signer_mod.MCPJWTSigner(
         guardrail_name=guardrail_name,
         event_hook="pre_mcp_call",
         default_on=True,
@@ -1701,6 +1687,8 @@ def _make_a2a_signer(
         max_act_chain_depth=max_act_chain_depth,
         allowed_scopes=allowed_scopes,
     )
+    litellm.logging_callback_manager.add_litellm_callback(signer)
+    return signer
 
 
 def test_initialize_guardrail_accepts_only_pre_mcp_call_mode(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1729,8 +1717,6 @@ def test_initialize_guardrail_accepts_only_pre_mcp_call_mode(monkeypatch: pytest
         with pytest.raises(ValueError, match="pre_mcp_call"):
             initialize_guardrail(bad_params, bad_spec)
 
-    _signer_mod._active_mcp_jwt_signers.clear()
-    monkeypatch.setattr(_signer_mod, "_mcp_jwt_signer_instance", None)
 
 
 @pytest.mark.asyncio
@@ -1750,8 +1736,6 @@ async def test_async_pre_call_hook_is_noop_for_asend_message(monkeypatch: pytest
     assert "extra_headers" not in returned
     assert returned["model"] == "a2a_agent/loans_agent"
     assert returned["params"] == {"message": {}}
-    _signer_mod._active_mcp_jwt_signers.clear()
-    monkeypatch.setattr(_signer_mod, "_mcp_jwt_signer_instance", None)
 
 
 @pytest.mark.asyncio
@@ -1844,8 +1828,6 @@ async def test_sign_a2a_request_rs256_and_eddsa_round_trips(
     )
     assert verified_ed_out["sub"] == "end-user-eddsa"
 
-    _signer_mod._active_mcp_jwt_signers.clear()
-    monkeypatch.setattr(_signer_mod, "_mcp_jwt_signer_instance", None)
 
 
 @pytest.mark.asyncio
@@ -1875,8 +1857,6 @@ async def test_gateway_ed25519_signing_key_and_multi_signer_jwks_aggregation(
         encryption_algorithm=serialization.NoEncryption(),
     ).decode("utf-8")
 
-    monkeypatch.setattr(_signer_mod, "_mcp_jwt_signer_instance", None)
-    _signer_mod._active_mcp_jwt_signers.clear()
     monkeypatch.delenv("MCP_JWT_SIGNING_KEY", raising=False)
     rsa_signer: Final = _signer_mod.MCPJWTSigner(
         guardrail_name="rsa-signer",
@@ -1901,6 +1881,9 @@ async def test_gateway_ed25519_signing_key_and_multi_signer_jwks_aggregation(
         default_on=False,
         issuer=_A2A_GATEWAY_ISSUER,
     )
+
+    for signer in (rsa_signer, ed_signer_one, ed_signer_dup):
+        litellm.logging_callback_manager.add_litellm_callback(signer)
 
     assert rsa_signer.signing_algorithm == "RS256"
     assert ed_signer_one.signing_algorithm == "EdDSA"
@@ -1944,8 +1927,6 @@ async def test_gateway_ed25519_signing_key_and_multi_signer_jwks_aggregation(
     )
     assert decoded["sub"] == "user-ed-gateway"
 
-    _signer_mod._active_mcp_jwt_signers.clear()
-    monkeypatch.setattr(_signer_mod, "_mcp_jwt_signer_instance", None)
 
 
 @pytest.mark.asyncio
@@ -2113,8 +2094,6 @@ async def test_sign_a2a_request_fail_closed_verification_matrix_and_log_redactio
         )
     assert err_exc.value.status_code == 401
 
-    _signer_mod._active_mcp_jwt_signers.clear()
-    monkeypatch.setattr(_signer_mod, "_mcp_jwt_signer_instance", None)
 
 
 @pytest.mark.asyncio
@@ -2273,8 +2252,6 @@ async def test_sign_a2a_request_multi_hop_act_chain_ttl_clamping_and_replay_defe
             )
         assert bad_act_exc.value.status_code == 401
 
-    _signer_mod._active_mcp_jwt_signers.clear()
-    monkeypatch.setattr(_signer_mod, "_mcp_jwt_signer_instance", None)
 
 
 @pytest.mark.asyncio
@@ -2328,8 +2305,6 @@ async def test_mcp_minted_token_is_rejected_as_a2a_end_user_token(
         )
     assert exc_info.value.status_code == 401
 
-    _signer_mod._active_mcp_jwt_signers.clear()
-    monkeypatch.setattr(_signer_mod, "_mcp_jwt_signer_instance", None)
 
 
 @pytest.mark.asyncio
@@ -2376,8 +2351,6 @@ async def test_multi_hop_a2a_chain_succeeds_when_shared_signer_allows_mcp_scopes
     assert (hop2.claims["aud"], hop2.claims["sub"]) == ("payments_agent", "user-123")
     assert hop2.claims["act"] == {"sub": "team-loans", "act": {"sub": "team-sup"}}
 
-    _signer_mod._active_mcp_jwt_signers.clear()
-    monkeypatch.setattr(_signer_mod, "_mcp_jwt_signer_instance", None)
 
 
 def _mock_a2a_idp_with_keys(respx_mock: respx.MockRouter, keys: Mapping[str, rsa.RSAPrivateKey]) -> None:
@@ -2493,6 +2466,39 @@ def test_unregistered_signer_is_dropped_from_active_signers_and_jwks(monkeypatch
     published_kids: Final = {jwk["kid"] for jwk in _signer_mod.get_all_mcp_jwt_jwks()["keys"]}
     assert published_kids == registered_kids
     assert not published_kids & stale_kids
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+async def test_deleting_the_last_signer_stops_signing_and_drops_its_key_from_jwks() -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
+    from litellm.types.guardrails import LitellmParams
+
+    handler: Final = InMemoryGuardrailHandler()
+    handler.initialize_guardrail(
+        {
+            "guardrail_id": "jwt-signer-id",
+            "guardrail_name": "jwt-signer",
+            "litellm_params": LitellmParams(guardrail="mcp_jwt_signer", mode="pre_mcp_call", default_on=True),
+        }
+    )
+    caller: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="alice")
+    signed_before: Final = await _signer_mod.inject_mcp_jwt_headers_for_upstream(caller, for_list_tools=True)
+    published_before: Final = _signer_mod.get_all_mcp_jwt_jwks()["keys"]
+
+    handler.delete_in_memory_guardrail("jwt-signer-id")
+
+    signed_after: Final = await _signer_mod.inject_mcp_jwt_headers_for_upstream(caller, for_list_tools=True)
+    assert ("Authorization" in signed_before, len(published_before)) == (True, 1)
+    assert ("Authorization" in signed_after, _signer_mod.get_all_mcp_jwt_jwks()["keys"]) == (False, [])
+
+
+@pytest.mark.parametrize("option", ["a2a_target_header", "end_user_token_header"])
+@pytest.mark.parametrize("header_name", ["bad header", "Connection", "X-LiteLLM-Signed"])
+def test_signer_rejects_an_unusable_header_name(option: str, header_name: str) -> None:
+    with pytest.raises(ValueError, match=r"(?i)header name"):
+        _make_signer(**{option: header_name})
 
 
 def _verified_idp_claims(exp: float | None = None) -> "_signer_mod._VerifiedIncomingToken":
@@ -2630,7 +2636,6 @@ async def test_initialize_guardrail_coerces_unambiguous_option_types(monkeypatch
     from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import initialize_guardrail
     from litellm.types.guardrails import Guardrail, LitellmParams
 
-    monkeypatch.setattr(_signer_mod, "_mcp_jwt_signer_instance", None)
     params: Final = LitellmParams(
         guardrail="mcp_jwt_signer",
         mode="pre_mcp_call",
@@ -2693,9 +2698,12 @@ def test_initialize_guardrail_reads_a_string_claim_list_as_one_claim(monkeypatch
         ({"aud": _A2A_IDP_AUDIENCE, "iss": "https://other-idp.example.com"}, False),
         ({"iss": _A2A_IDP_ISSUER}, False),
         ({"aud": _A2A_IDP_AUDIENCE}, False),
+        ({"aud": _A2A_IDP_AUDIENCE, "iss": _A2A_IDP_ISSUER, "nbf": int(time.time()) - 60}, True),
+        ({"aud": _A2A_IDP_AUDIENCE, "iss": _A2A_IDP_ISSUER, "nbf": int(time.time()) + 86400}, False),
+        ({"aud": _A2A_IDP_AUDIENCE, "iss": _A2A_IDP_ISSUER, "nbf": "soon"}, False),
     ],
 )
-async def test_a2a_opaque_token_must_match_verify_audience_and_issuer(
+async def test_a2a_opaque_token_must_match_verify_audience_issuer_and_nbf(
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
     introspection: Mapping[str, object],
@@ -2745,7 +2753,6 @@ async def test_a2a_opaque_token_needs_verify_audience_and_issuer_before_introspe
     from litellm.proxy._types import UserAPIKeyAuth
 
     introspect_url: Final = f"{_A2A_IDP_ISSUER}/introspect"
-    monkeypatch.setattr(_signer_mod, "_mcp_jwt_signer_instance", None)
     signer: Final = _signer_mod.MCPJWTSigner(
         guardrail_name="a2a-no-verify",
         event_hook="pre_mcp_call",

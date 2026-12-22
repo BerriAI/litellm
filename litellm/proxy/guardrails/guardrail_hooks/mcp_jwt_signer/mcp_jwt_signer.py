@@ -80,7 +80,6 @@ import time
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Optional, TypeAlias
-from weakref import WeakSet
 
 import httpx
 import jwt
@@ -181,10 +180,6 @@ class A2ASignedResult:
     headers: Mapping[str, str]
     target_header: str
 
-
-# Module-level singleton for the JWKS discovery endpoint to access.
-_mcp_jwt_signer_instance: Optional["MCPJWTSigner"] = None
-_active_mcp_jwt_signers: Final[WeakSet["MCPJWTSigner"]] = WeakSet()
 
 _A2A_PROTECTED_CLAIMS: Final = ("iss", "sub", "aud", "exp", "iat", "nbf", "act")
 
@@ -320,26 +315,15 @@ def get_mcp_jwt_signer() -> Optional["MCPJWTSigner"]:
 
 
 def get_active_mcp_jwt_signers() -> tuple["MCPJWTSigner", ...]:
-    """Return the active MCPJWTSigner instances, newest first.
+    """Return the MCPJWTSigner guardrails registered with the proxy, newest first.
 
-    Live callbacks registered with the proxy win, so deleted or replaced signers drop out of signing and JWKS at once.
+    Deleted or replaced signers drop out of signing and JWKS at once.
     """
-    registered: Final = tuple(
+    return tuple(
         cb
         for cb in reversed(litellm.logging_callback_manager.get_custom_loggers_for_type(MCPJWTSigner))
         if isinstance(cb, MCPJWTSigner)
     )
-    if registered or _mcp_jwt_signer_instance is None:
-        return registered
-    candidates: Final = (_mcp_jwt_signer_instance, *registered, *_active_mcp_jwt_signers)
-    seen_ids: Final[set[int]] = set()  # mutable-ok: deduplicates active signers by object identity
-    unique: Final[list[MCPJWTSigner]] = []  # mutable-ok: preserves insertion order of active signers
-    for candidate in candidates:
-        obj_id = id(candidate)
-        if obj_id not in seen_ids:
-            seen_ids.add(obj_id)
-            unique.append(candidate)
-    return tuple(unique)
 
 
 def get_all_mcp_jwt_jwks() -> Mapping[str, Sequence[Mapping[str, str]]]:
@@ -594,16 +578,10 @@ class MCPJWTSigner(CustomGuardrail):
             raise ValueError(f"MCPJWTSigner: max_act_chain_depth must be > 0, got {resolved_max_depth}")
         self.max_act_chain_depth: int = resolved_max_depth
 
-        # Register singleton for JWKS/OIDC discovery endpoints.
-        global _mcp_jwt_signer_instance
-        if _mcp_jwt_signer_instance is None:
-            _active_mcp_jwt_signers.clear()
-        else:
+        if get_active_mcp_jwt_signers():
             verbose_proxy_logger.warning(
                 "MCPJWTSigner: multiple mcp_jwt_signer guardrails active; publishing combined JWKS."
             )
-        _active_mcp_jwt_signers.add(self)
-        _mcp_jwt_signer_instance = self
 
         verbose_proxy_logger.info(
             "MCPJWTSigner initialized: issuer=%s audience=%s ttl=%ds kid=%s verify=%s channel_token=%s debug=%s",
@@ -1080,11 +1058,18 @@ class MCPJWTSigner(CustomGuardrail):
             return self
         return next((signer for signer in get_active_mcp_jwt_signers() if signer._kid == kid), None)
 
-    def _check_introspected_audience_and_issuer(self, claims: Mapping[str, object]) -> None:
+    def _check_introspected_claims(self, claims: Mapping[str, object]) -> None:
         if _non_empty_strs(claims.get("aud")).isdisjoint(_non_empty_strs(self.verify_audience)):
             raise jwt.InvalidAudienceError("Introspected token audience is not in verify_audience")
         if _non_empty_str(claims.get("iss")) not in _non_empty_strs(self.verify_issuer):
             raise jwt.InvalidIssuerError("Introspected token issuer is not in verify_issuer")
+        raw_nbf: Final = claims.get("nbf")
+        if raw_nbf is None:
+            return
+        if isinstance(raw_nbf, bool) or not isinstance(raw_nbf, (int, float)) or not math.isfinite(raw_nbf):
+            raise jwt.InvalidTokenError("Introspected token carries an invalid 'nbf' claim")
+        if raw_nbf > time.time():
+            raise jwt.ImmatureSignatureError("Introspected token is not yet valid")
 
     def _verify_self_issued_jwt(
         self,
@@ -1197,7 +1182,7 @@ class MCPJWTSigner(CustomGuardrail):
             )
         try:
             introspected_claims: Final = await self._introspect_opaque_token(token)
-            self._check_introspected_audience_and_issuer(introspected_claims)
+            self._check_introspected_claims(introspected_claims)
         except (jwt.PyJWTError, ValueError, TypeError, httpx.HTTPError) as exc:
             verbose_proxy_logger.warning(
                 "MCPJWTSigner: A2A opaque token introspection failed (%s)",
@@ -1582,8 +1567,8 @@ async def inject_mcp_jwt_headers_for_upstream(
     tool models a listing is also matched as, so a policy scoped to one of the server's tools signs it.
     """
     merged: Final = dict(extra_headers or {})
-    latest_signer: Final = get_mcp_jwt_signer()
-    if latest_signer is None or user_api_key_dict is None:
+    signers: Final = get_active_mcp_jwt_signers()
+    if not signers or user_api_key_dict is None:
         return merged
 
     from litellm.proxy.litellm_pre_call_utils import (
@@ -1600,14 +1585,6 @@ async def inject_mcp_jwt_headers_for_upstream(
                 None, {name.lower(): value for name, value in (raw_headers or {}).items()}, {}
             )
             or ()
-        ),
-    )
-    signers: Final = (
-        latest_signer,
-        *(
-            registered
-            for registered in reversed(litellm.logging_callback_manager.get_custom_loggers_for_type(MCPJWTSigner))
-            if isinstance(registered, MCPJWTSigner)
         ),
     )
 

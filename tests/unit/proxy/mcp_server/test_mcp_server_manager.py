@@ -360,13 +360,6 @@ def enable_eager_mcp_oauth_discovery(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def no_jwt_signer_left_by_another_test(monkeypatch: pytest.MonkeyPatch) -> None:
-    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import mcp_jwt_signer
-
-    monkeypatch.setattr(mcp_jwt_signer, "_mcp_jwt_signer_instance", None)
-
-
-@pytest.fixture(autouse=True)
 def restore_mcp_manager_singleton():
     """``_reload_mcp_manager_module`` rebinds ``global_mcp_server_manager`` in every MCP module and replaces
     the manager module's classes, so without this the next test file inherits a manager that has none of its
@@ -8808,9 +8801,10 @@ class TestMCPServerManager:
         from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
         from litellm.proxy.policy_engine.policy_registry import get_policy_registry
 
-        monkeypatch.setattr(mcp_jwt_signer, "_mcp_jwt_signer_instance", None)
         monkeypatch.setattr(proxy_server, "premium_user", True)
-        mcp_jwt_signer.MCPJWTSigner(guardrail_name="mcp-jwt-signer", event_hook="pre_mcp_call", default_on=default_on)
+        litellm.logging_callback_manager.add_litellm_callback(
+            mcp_jwt_signer.MCPJWTSigner(guardrail_name="mcp-jwt-signer", event_hook="pre_mcp_call", default_on=default_on)
+        )
         manager = MCPServerManager()
         manager.create_mcp_client = AsyncMock(return_value=_listing_client())
         manager._fetch_tools_with_timeout = AsyncMock(return_value=ListToolsResult(tools=[]))
@@ -8975,9 +8969,10 @@ class TestMCPServerManager:
         from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
         from litellm.proxy.policy_engine.policy_registry import get_policy_registry
 
-        monkeypatch.setattr(mcp_jwt_signer, "_mcp_jwt_signer_instance", None)
         monkeypatch.setattr(proxy_server, "premium_user", True)
-        mcp_jwt_signer.MCPJWTSigner(guardrail_name="mcp-jwt-signer", event_hook="pre_mcp_call", default_on=False)
+        litellm.logging_callback_manager.add_litellm_callback(
+            mcp_jwt_signer.MCPJWTSigner(guardrail_name="mcp-jwt-signer", event_hook="pre_mcp_call", default_on=False)
+        )
         manager = MCPServerManager()
         manager.create_mcp_client = AsyncMock(return_value=_listing_client())
         manager._fetch_tools_with_timeout = AsyncMock(return_value=ListToolsResult(tools=[]))
@@ -9013,9 +9008,10 @@ class TestMCPServerManager:
         from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
         from litellm.proxy.policy_engine.policy_registry import get_policy_registry
 
-        monkeypatch.setattr(mcp_jwt_signer, "_mcp_jwt_signer_instance", None)
         monkeypatch.setattr(proxy_server, "premium_user", True)
-        mcp_jwt_signer.MCPJWTSigner(guardrail_name="mcp-jwt-signer", event_hook="pre_mcp_call", default_on=False)
+        litellm.logging_callback_manager.add_litellm_callback(
+            mcp_jwt_signer.MCPJWTSigner(guardrail_name="mcp-jwt-signer", event_hook="pre_mcp_call", default_on=False)
+        )
         manager = MCPServerManager()
         manager.create_mcp_client = AsyncMock(return_value=_listing_client())
         manager._fetch_tools_with_timeout = AsyncMock(return_value=ListToolsResult(tools=[]))
@@ -18289,7 +18285,7 @@ async def test_tools_list_signed_by_the_gateway_jwt_signer_is_fetched_every_time
         ) -> Mapping[str, object]:
             return {"extra_headers": {"Authorization": "Bearer signed-by-the-gateway"}}
 
-    monkeypatch.setattr(mcp_jwt_signer, "_mcp_jwt_signer_instance", _Signer(), raising=False)
+    monkeypatch.setattr(mcp_jwt_signer, "get_active_mcp_jwt_signers", lambda: (_Signer(),))
     manager: Final = MCPServerManager(discovery_clock=_DiscoveryClock())
     upstream: Final = _DiscoveryUpstream()
     server: Final = _server_with_tools_list_ttl(300)
@@ -18356,7 +18352,7 @@ async def test_tools_list_keeps_the_server_key_in_authorization_when_the_jwt_sig
         ) -> Mapping[str, object]:
             return {"extra_headers": {"Authorization": _GATEWAY_JWT}}
 
-    monkeypatch.setattr(mcp_jwt_signer, "_mcp_jwt_signer_instance", _Signer(), raising=False)
+    monkeypatch.setattr(mcp_jwt_signer, "get_active_mcp_jwt_signers", lambda: (_Signer(),))
     upstream: Final = _DiscoveryUpstream()
     caller: Final = UserAPIKeyAuth(api_key="hashed-caller", user_id="caller")
     with _mcp_upstream(upstream.respond):
@@ -22382,7 +22378,6 @@ class TestToolCatalogGuard:
         import litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer as signer_module
 
         guardrail, proxy_logging_obj = catalog_guardrail
-        monkeypatch.setattr(signer_module, "_mcp_jwt_signer_instance", None)
         signer = signer_module.MCPJWTSigner(
             guardrail_name="jwt-signer",
             event_hook="pre_mcp_call",
