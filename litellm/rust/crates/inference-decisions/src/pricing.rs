@@ -231,19 +231,101 @@ mod tests {
         );
     }
 
+    fn cached_rates() -> serde_json::Value {
+        json!({
+            "input_cost_per_token": 3e-6,
+            "output_cost_per_token": 9e-6,
+            "cache_read_input_token_cost": 3e-7,
+            "cache_creation_input_token_cost": 4e-6,
+        })
+    }
+
+    fn eu_uplift(mut rates: serde_json::Value) -> serde_json::Value {
+        rates["input_cost_per_token"] = 3e-6.into();
+        rates["output_cost_per_token"] = 9e-6.into();
+        rates["regional_processing_uplift_multiplier_eu"] = 1.1.into();
+        rates
+    }
+
+    fn cached_usage() -> DecisionsIRUsage {
+        DecisionsIRUsage {
+            input_tokens: 1000,
+            output_tokens: 20,
+            cached_tokens: 300,
+            cache_write_tokens: 200,
+            ..DecisionsIRUsage::default()
+        }
+    }
+
     #[rstest]
     #[case::bivia(
         DecisionsProvider::Bivia,
         "dec-1",
         json!({"input_cost_per_token": 4.2e-8, "output_cost_per_token": 0.0}),
         DecisionsIRUsage { input_tokens: 1000, output_tokens: 20, cached_tokens: 300, ..DecisionsIRUsage::default() },
+        None,
         4.2e-5
     )]
-    fn a_row_without_decisions_rates_prices_the_call_as_python_does(
+    #[case::azure(
+        DecisionsProvider::Azure,
+        "judge",
+        cached_rates(),
+        cached_usage(),
+        None,
+        0.00257
+    )]
+    #[case::gemini(
+        DecisionsProvider::Gemini,
+        "judge",
+        cached_rates(),
+        cached_usage(),
+        None,
+        0.00257
+    )]
+    #[case::databricks(
+        DecisionsProvider::Databricks,
+        "judge",
+        cached_rates(),
+        cached_usage(),
+        None,
+        0.00257
+    )]
+    #[case::databricks_ai_decide_is_free(
+        DecisionsProvider::Databricks,
+        "ai_decide",
+        json!({"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}),
+        cached_usage(),
+        None,
+        0.0
+    )]
+    #[case::gemini_over_its_token_threshold(
+        DecisionsProvider::Gemini,
+        "judge",
+        json!({"input_cost_per_token": 3e-6, "output_cost_per_token": 9e-6, "input_cost_per_token_above_200k_tokens": 6e-6}),
+        DecisionsIRUsage { input_tokens: 300_000, output_tokens: 20, ..DecisionsIRUsage::default() },
+        None,
+        1.80018
+    )]
+    #[case::azure_with_no_residency_uplift(
+        DecisionsProvider::Azure, "judge", eu_uplift(json!({})), cached_usage(), Some("eu"), 0.00318
+    )]
+    #[case::azure_with_a_residency_uplift_on_decisions_rates(
+        DecisionsProvider::Azure,
+        "judge",
+        eu_uplift(json!({"input_cost_per_token_decisions": 1e-6})),
+        cached_usage(),
+        Some("eu"),
+        0.001298
+    )]
+    #[case::hosted_vllm_with_a_residency_uplift(
+        DecisionsProvider::HostedVllm, "judge", eu_uplift(json!({})), cached_usage(), Some("eu"), 0.003498
+    )]
+    fn a_call_is_priced_at_its_rows_rates_as_python_prices_it(
         #[case] provider: DecisionsProvider,
         #[case] model: &str,
         #[case] mut row: serde_json::Value,
         #[case] usage: DecisionsIRUsage,
+        #[case] data_residency: Option<&str>,
         #[case] expected: f64,
     ) {
         let name: &str = provider.into();
@@ -256,7 +338,10 @@ mod tests {
             provider,
             request_model: model,
             response_model: Some(model),
-            identity: &PricingIdentity::default(),
+            identity: &PricingIdentity {
+                data_residency: data_residency.map(str::to_owned),
+                ..PricingIdentity::default()
+            },
             usage: Some(&usage),
             format: CallerFormat::OpenAi,
         }

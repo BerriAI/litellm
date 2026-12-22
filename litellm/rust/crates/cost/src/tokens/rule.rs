@@ -35,8 +35,11 @@ pub(super) enum Rule {
     AzureAi,
     /// A Decisions call Python prices by `generic_cost_per_token`: over the row's `_decisions` rates when it has
     /// any, whatever the provider, and otherwise for a provider `cost_per_token` has no branch of its own for, when
-    /// that provider is openai or the row has token pricing
-    Decisions,
+    /// that provider is openai or the row has token pricing. `residency` is false on the plain rates of a
+    /// `NO_RESIDENCY` provider
+    Decisions {
+        residency: bool,
+    },
 }
 
 /// `vertex_ai/cost_calculator.py` `cost_router`: the models Vertex prices by token instead of by character
@@ -53,6 +56,9 @@ const VERTEX_TOKEN_PRICED: [&str; 7] = [
 /// The Decisions providers `CostProvider` admits that `cost_per_token` prices by a branch of their own rather than
 /// `generic_cost_per_token`
 const OWN_BRANCH: [&str; 2] = ["fireworks_ai", "perplexity"];
+
+/// The Decisions providers whose branch is `generic_cost_per_token` over any row, with no data residency
+const NO_RESIDENCY: [&str; 3] = ["azure", "databricks", "gemini"];
 
 /// `QUERY_PRICED_DECISIONS_PROVIDERS`: the providers a Decisions call bills per query rather than per token
 const QUERY_PRICED: [&str; 1] = ["parallel_ai"];
@@ -74,12 +80,12 @@ impl Rule {
             && QUERY_PRICED.contains(&provider.as_str())
         {
             return match prices_queries(row) {
-                true => Ok(Self::Decisions),
+                true => Ok(Self::Decisions { residency: true }),
                 false => Err(Kind::Tokens),
             };
         }
         if decisions && prices_decisions(row) {
-            return Ok(Self::Decisions);
+            return Ok(Self::Decisions { residency: true });
         }
         if bills_seconds(row) {
             return Err(Kind::Tokens);
@@ -87,9 +93,11 @@ impl Rule {
         if decisions
             && let Provider::Other(provider) = &candidate.provider
             && !OWN_BRANCH.contains(&provider.as_str())
-            && (provider == "openai" || prices_tokens(row))
         {
-            return Ok(Self::Decisions);
+            let residency = !NO_RESIDENCY.contains(&provider.as_str());
+            if !residency || provider == "openai" || prices_tokens(row) {
+                return Ok(Self::Decisions { residency });
+            }
         }
         let model = &*candidate.model;
         let web_search = query.usage.web_search.is_some();
@@ -158,10 +166,10 @@ impl Rule {
                 ..base
             }),
             Self::Bedrock { geo: false } | Self::AzureAi => Some(base),
-            Self::Decisions => Some(CallContext {
+            Self::Decisions { residency } => Some(CallContext {
                 channel: Channel::Decisions,
-                residency: basis.residency(),
-                fedramp_endpoint: basis.fedramp(),
+                residency: basis.residency().filter(|_| residency),
+                fedramp_endpoint: residency && basis.fedramp(),
                 ..base
             }),
             Self::Vertex => Some(CallContext {
@@ -185,7 +193,7 @@ impl Rule {
         };
         match self {
             // Decisions calls bill no web search fee
-            Self::Decisions => Ok(Usd::ZERO),
+            Self::Decisions { .. } => Ok(Usd::ZERO),
             Self::Bedrock { .. } => {
                 let size = used.context.unwrap_or(SearchContextSize::Medium);
                 let calls = used.requests.max(1);
