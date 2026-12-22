@@ -49,7 +49,7 @@ pub use agent_identity::AgentIdentityRepository;
 pub use audit_log::{AuditLogRepository, NewAuditLog};
 pub use budget::{Budget, BudgetRepository};
 pub use config::{ConfigParam, ConfigRepository};
-pub use credential::{Credential, CredentialRepository};
+pub use credential::{Credential, CredentialRepository, StoredCredential};
 pub use database::{Database, Side};
 pub use end_user::{EndUserRecord, EndUserRepository};
 pub use gateway_request::{GatewayRequestCount, GatewayRequestRepository};

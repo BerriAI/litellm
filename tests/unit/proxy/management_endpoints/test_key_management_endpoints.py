@@ -10423,11 +10423,6 @@ async def test_reencrypt_credentials_for_aes_migration_reencrypts_model_params_i
     # Mock config table — no env vars
     mock_prisma_client.db.litellm_config.find_many = AsyncMock(return_value=[])
 
-    # Mock credentials table — no credentials
-    mock_prisma_client.db.litellm_credentialstable.find_many = AsyncMock(
-        return_value=[]
-    )
-
     # Mock MCP rotation
     mock_rotate_mcp.return_value = None
 
@@ -10509,7 +10504,6 @@ async def test_reencrypt_credentials_for_aes_migration_keeps_environment_variabl
     prisma_client = AsyncMock()
     prisma_client.db = MagicMock()
     prisma_client.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
-    prisma_client.db.litellm_credentialstable.find_many = AsyncMock(return_value=[])
     prisma_client.db.litellm_config.update = AsyncMock()
     prisma_client.writer_db.litellm_config.find_many = AsyncMock(
         return_value=[
@@ -10562,7 +10556,6 @@ async def test_reencrypt_credentials_for_aes_migration_keeps_an_environment_vari
     prisma_client = AsyncMock()
     prisma_client.db = MagicMock()
     prisma_client.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
-    prisma_client.db.litellm_credentialstable.find_many = AsyncMock(return_value=[])
     prisma_client.db.litellm_config.update = AsyncMock()
     prisma_client.db.litellm_config.find_many = AsyncMock(return_value=rows({}))
     prisma_client.writer_db.litellm_config.find_many = AsyncMock(
@@ -10594,12 +10587,12 @@ def _rotated_value(table: MagicMock, field: str) -> str:
 @pytest.mark.asyncio
 async def test_reencrypt_credentials_for_aes_migration_with_a_salt_key_keeps_stored_values_under_the_salt_key(
     monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
 ) -> None:
     from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
     from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_if_encrypted_with, encrypt_value_helper
     from litellm.proxy.management_endpoints.key_management_endpoints import reencrypt_credentials_for_aes_migration
     from litellm.proxy.proxy_server import ProxyConfig
-    from litellm.types.utils import CredentialItem
 
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-key")
     monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-old-master-key")
@@ -10632,10 +10625,12 @@ async def test_reencrypt_credentials_for_aes_migration_with_a_salt_key_keeps_sto
         },
         model_info={"id": "model-1"},
     )
-    credential_row: Final = CredentialItem(
-        credential_name="salted-credential",
-        credential_values={"api_key": encrypt_value_helper("sk-credential")},
-        credential_info={},
+    rust_auth_stores.credential.rows.append(
+        {
+            "credential_name": "salted-credential",
+            "credential_values": {"api_key": encrypt_value_helper("sk-credential")},
+            "credential_info": {},
+        }
     )
     tx: Final = MagicMock()
     tx.litellm_proxymodeltable.update_many = AsyncMock()
@@ -10651,8 +10646,6 @@ async def test_reencrypt_credentials_for_aes_migration_with_a_salt_key_keeps_sto
         return_value=AsyncMock(__aenter__=AsyncMock(return_value=tx), __aexit__=AsyncMock(return_value=False))
     )
     prisma_client.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[model_row])
-    prisma_client.db.litellm_credentialstable.find_many = AsyncMock(return_value=[credential_row])
-    prisma_client.db.litellm_credentialstable.update = AsyncMock()
     prisma_client.db.litellm_config.update = AsyncMock()
     prisma_client.writer_db.litellm_config.find_many = AsyncMock(
         return_value=[
@@ -10672,11 +10665,10 @@ async def test_reencrypt_credentials_for_aes_migration_with_a_salt_key_keeps_sto
     )
 
     model_params: Final = tx.litellm_proxymodeltable.update_many.call_args.kwargs["data"]["litellm_params"].data
-    credential_update: Final = prisma_client.db.litellm_credentialstable.update.call_args.kwargs["data"]
     env_vars: Final = prisma_client.db.litellm_config.update.call_args.kwargs["data"]["param_value"].data
     stored: Final = {
         "model": model_params["api_key"],
-        "credential": credential_update["credential_values"].data["api_key"],
+        "credential": rust_auth_stores.credential.rows[0]["credential_values"]["api_key"],
         "config env var": env_vars["ROTATION_TEST_SALTED"],
         "mcp server": json.loads(_rotated_value(mcp_servers, "credentials"))["auth_value"],
         "mcp user credential": _rotated_value(mcp_user_credentials, "credential_b64"),
@@ -20293,9 +20285,6 @@ async def test_reencrypt_credentials_for_aes_migration_rotates_sso_identity_asse
         )
     )
     mock_prisma_client.db.litellm_config.find_many = AsyncMock(return_value=[])
-    mock_prisma_client.db.litellm_credentialstable.find_many = AsyncMock(
-        return_value=[]
-    )
 
     mock_proxy_config = MagicMock()
     mock_proxy_config.decrypt_model_list_from_db.return_value = []
@@ -20360,7 +20349,6 @@ async def test_reencrypt_credentials_for_aes_migration_rotates_search_tools(monk
     mock_prisma_client.db = MagicMock()
     mock_prisma_client.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
     mock_prisma_client.db.litellm_config.find_many = AsyncMock(return_value=[])
-    mock_prisma_client.db.litellm_credentialstable.find_many = AsyncMock(return_value=[])
     mock_prisma_client.db.litellm_searchtoolstable.find_many = AsyncMock(return_value=[row])
     mock_prisma_client.db.litellm_searchtoolstable.update_many = AsyncMock(side_effect=_update_many)
     user_api_key_dict = UserAPIKeyAuth(
@@ -25568,7 +25556,6 @@ async def test_reencrypt_credentials_for_aes_migration_reencrypts_guardrail_para
     mock_prisma_client.db = MagicMock()
     mock_prisma_client.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
     mock_prisma_client.db.litellm_config.find_many = AsyncMock(return_value=[])
-    mock_prisma_client.db.litellm_credentialstable.find_many = AsyncMock(return_value=[])
     mock_prisma_client.db.litellm_guardrailstable.find_many = AsyncMock(return_value=[guardrail_row])
     mock_prisma_client.db.litellm_guardrailstable.update_many = AsyncMock(return_value=1)
 

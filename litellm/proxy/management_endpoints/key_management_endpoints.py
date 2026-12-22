@@ -76,7 +76,6 @@ from litellm.litellm_core_utils.duration_parser import (
     normalize_budget_window_start,
 )
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
-from litellm.models.credentials import CredentialItem
 from litellm.models.project import LiteLLM_ProjectTable
 from litellm.proxy._types import *
 from litellm.proxy._types import Litellm_EntityType, LiteLLM_VerificationToken, hash_token
@@ -461,12 +460,6 @@ def _deleted_verification_token_table(
 
 def _user_table(prisma_client: PrismaClient) -> TableActions[_UserRowLike]:
     return UserRepository(prisma_client).table
-
-
-def _credentials_table(prisma_client: PrismaClient) -> TableActions[CredentialItem]:
-    return cast(  # cast-ok: the rotation loop reads and rewrites these rows through CredentialItem names only
-        "TableActions[CredentialItem]", CredentialsRepository(prisma_client).table
-    )
 
 
 def _model_reencrypt_transaction(prisma_client: PrismaClient) -> _ModelReencryptTransaction:
@@ -7120,7 +7113,7 @@ async def reencrypt_credentials_for_aes_migration(
 
     # 5. process credentials table
     try:
-        credentials = await _credentials_table(prisma_client).find_many()
+        credentials = await CredentialsRepository().find_all()
     except Exception:
         credentials = None
     if credentials:
@@ -7134,17 +7127,8 @@ async def reencrypt_credentials_for_aes_migration(
                     updated_patch=decrypted_cred,
                     new_encryption_key=encryption_key,
                 )
-                _cred_data = dict[str, object](_as_object_dict(encrypted_cred.model_dump(exclude_none=True)))
-                if "credential_values" in _cred_data:
-                    _cred_data["credential_values"] = prisma.Json(_cred_data["credential_values"])
-                if "credential_info" in _cred_data:
-                    _cred_data["credential_info"] = prisma.Json(_cred_data["credential_info"])
-                await _credentials_table(prisma_client).update(
-                    where={"credential_name": cred.credential_name},
-                    data={
-                        **_cred_data,
-                        "updated_by": user_api_key_dict.user_id,
-                    },
+                await CredentialsRepository().update_by_name(
+                    encrypted_cred, written_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME
                 )
             except Exception as e:
                 verbose_proxy_logger.error("Failed to re-encrypt credential %s: %s", cred.credential_name, e)

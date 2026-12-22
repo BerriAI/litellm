@@ -2401,6 +2401,25 @@ class RustCredentialRepository:
     def __new__(cls, database: RustDatabase) -> RustCredentialRepository: ...
     def find_all(self) -> Future[list[str]]: ...
     def find_by_name(self, credential_name: str, *, prefer_writer: bool = False) -> Future[str | None]: ...
+    def insert(
+        self,
+        *,
+        credential_name: str,
+        display_name: str | None,
+        credential_values: str,
+        credential_info: str,
+        written_by: str,
+    ) -> Future[bool]: ...
+    def update(
+        self,
+        *,
+        credential_name: str,
+        display_name: str | None,
+        credential_values: str,
+        credential_info: str,
+        written_by: str,
+    ) -> Future[bool]: ...
+    def delete(self, credential_name: str) -> Future[bool]: ...
 
 @final
 class RustEndUserRepository:
