@@ -231,7 +231,8 @@ _MOVED_FROM: Final = "https://a.example.com/v1"
 _MOVED_TO: Final = "https://b.example.com/v1"
 _INHERITED: Final = Refused(
     "invalid_field",
-    "Replace inherited credentials before changing where the agent is called.",
+    "This changes where the agent is called or whose account it uses. "
+    "Enter each of its credentials again and forward no caller headers.",
     "litellm_params.api_base",
 )
 
@@ -416,7 +417,11 @@ _CLIENT: Final = {"databricks_oauth": _OAUTH}
         ({"custom_llm_provider": "openai", "model": "openai/a"}, {"model": "openai/b"}, None),
         ({"custom_llm_provider": "openai", "model": "a"}, {"model": "b"}, None),
         ({"custom_llm_provider": "openai", "model": "openai/a"}, {"model": "anthropic/a"}, None),
-        ({"model": "openai/a"}, {"model": "anthropic/a"}, "model"),
+        ({"model": "openai/a"}, {"model": "anthropic/a"}, None),
+        ({"custom_llm_provider": "anthropic", "model": "claude-a"}, {"model": "claude-b"}, None),
+        ({"custom_llm_provider": "anthropic", "model": "claude-a"}, {"model": "replicate-b"}, "model"),
+        ({"custom_llm_provider": "gemini", "model": "gemini-a"}, {"model": "ft:gpt-3.5-turbo"}, "model"),
+        ({"custom_llm_provider": "ollama", "model": "a"}, {"model": "b"}, "model"),
         ({"custom_llm_provider": "openai", "model": "a"}, {"model": "agent/a"}, "model"),
         ({"custom_llm_provider": "langgraph", "model": "a"}, {"model": "b"}, "model"),
         ({"custom_llm_provider": "bedrock", "model": "a"}, {"model": "us-west-2/a"}, "model"),
@@ -580,7 +585,7 @@ async def test_an_agentcore_key_does_not_follow_the_card_to_another_provider() -
     assert carded == Refused("invalid_field", _INHERITED.message, "agent_card_params.url")
 
 
-@pytest.mark.parametrize("provider", ["vertex_ai", "vertex_ai_beta", "gigachat", "watsonx"])
+@pytest.mark.parametrize("provider", ["vertex_ai", "vertex_ai_beta", "gigachat", "watsonx", "azure", "azure_ai", "a2a"])
 async def test_a_key_the_provider_may_ignore_does_not_open_a_new_address(provider: str) -> None:
     def served_by(url: str, key: str, **params: object) -> AgentSnapshot:
         return agent(litellm_params={"custom_llm_provider": provider, "api_base": url, "api_key": key, **params})
@@ -589,6 +594,14 @@ async def test_a_key_the_provider_may_ignore_does_not_open_a_new_address(provide
     for before in (live, None):
         assert await refused_address(before, served_by(_MOVED_TO, "another")) == _ADMIN_SETS_UP
     assert await refused_address(live, served_by(_MOVED_FROM, "made-up", timeout=9)) is None
+
+
+async def test_an_agent_that_moves_with_a_new_key_may_not_start_forwarding_a_callers_header() -> None:
+    live: Final = agent(litellm_params={"api_base": _MOVED_FROM, "api_key": "stored"})
+    moved: Final = agent(litellm_params={"api_base": _MOVED_TO, "api_key": "new"}, extra_headers=["authorization"])
+    assert await refused_address(live, moved) == _INHERITED
+    assert await refused_address(live, replace(moved, extra_headers=None)) is None
+    assert await refused_address(live, replace(live, extra_headers=("authorization",))) is None
 
 
 async def test_a_provider_nobody_has_listed_is_refused_even_with_its_own_key() -> None:

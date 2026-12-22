@@ -34,17 +34,25 @@ from litellm.proxy.agent_endpoints.databricks_oauth import DATABRICKS_AGENT_PROV
 _RESOLVE_SECONDS: Final = 5
 _HOSTS: Final = TypeAdapter(list[str])
 _PROVIDERS_WITHOUT_KEYS: Final = frozenset(("pydantic_ai_agents",))
-# List a provider only if a call carrying the agent's api_key can never also sign in as the proxy (vertex_ai can).
+# List a provider only if a call carrying the agent's api_key can never also use a credential the agent does not hold.
 # One left off is refused, so only an admin can set it up.
 _PROVIDERS_USING_THE_AGENTS_KEY: Final = frozenset(
-    "a2a anthropic azure azure_ai bedrock custom_openai databricks_agent gemini hosted_vllm langflow langgraph "
-    "litellm_proxy mistral ollama ollama_chat openai openrouter watsonx_orchestrate".split()
+    "anthropic bedrock custom_openai databricks_agent gemini hosted_vllm langflow langgraph litellm_proxy mistral "
+    "ollama ollama_chat openai openrouter watsonx_orchestrate".split()
 )
-# Providers whose model name picks a model and nothing else. For any other, the model is part of where a call goes.
-_PROVIDERS_WITH_PLAIN_MODELS: Final = frozenset(
-    "anthropic azure custom_openai gemini hosted_vllm litellm_proxy mistral ollama ollama_chat openai openrouter".split()
+# The whole of a model name that picks a model and nothing else, by provider. Any other name is part of where a call
+# goes: litellm.completion also routes on what it finds anywhere in the name, such as "ft:gpt-3.5-turbo". A provider
+# without an entry has no such names, since there a name can pick the provider too. custom_openai is one of those.
+_PLAIN_MODELS: Final = MappingProxyType(
+    {
+        "openai": re.compile(r".+"),
+        **dict.fromkeys(("hosted_vllm", "litellm_proxy"), re.compile(r"[\w./@+-]+")),
+        "mistral": re.compile(r"[\w.-]+"),
+        "anthropic": re.compile(r"claude-[\w.-]+"),
+        "gemini": re.compile(r"gemini-[\w.-]+"),
+    }
 )
-_NOT_JUST_A_MODEL: Final = re.compile(r"arn:|agent|engine|interaction|://|\.\.", re.IGNORECASE)
+_NOT_JUST_A_MODEL: Final = re.compile(r"arn:|agent|engine|interaction|replicate|://|\.\.", re.IGNORECASE)
 # Settings that change neither where a call goes nor whose account runs it. Secrets are checked as credentials.
 _SAME_TARGET: Final = (
     frozenset(name for name, kind in PARAMS.items() if kind in ("secret", "amount", "count", "flag", "names"))
@@ -152,10 +160,9 @@ def _is_sent(path: Path) -> bool:
 
 
 def _sent_credentials(snapshot: AgentSnapshot) -> frozenset[tuple[Path, str]]:
-    """What the proxy sends an agent that a reviewer cannot read, with each caller header it forwards."""
+    """What the proxy sends an agent that a reviewer cannot read."""
     sent: Final = tuple(leaf for leaf in leaves(snapshot).values() if _is_sent(leaf.path) and leaf.hides_something)
-    forwarded: Final = frozenset((("extra_headers",), name.lower()) for name in snapshot.extra_headers or ())
-    return forwarded | frozenset(chain.from_iterable(map(_texts, sent)))
+    return frozenset(chain.from_iterable(map(_texts, sent)))
 
 
 def _filled(value: FrozenJsonValue) -> bool:
@@ -172,19 +179,21 @@ def _as_origin(address: FrozenJsonValue) -> FrozenJsonValue:
     return address if origin is None else origin
 
 
+def _is_just_a_model(provider: FrozenJsonValue, model: FrozenJsonValue) -> bool:
+    if not provider:
+        return True  # the proxy speaks A2A to the address itself and never reads the model
+    if not isinstance(provider, str) or not isinstance(model, str) or provider not in _PLAIN_MODELS:
+        return False
+    return _PLAIN_MODELS[provider].fullmatch(model) is not None and _NOT_JUST_A_MODEL.search(model) is None
+
+
 def _target(agent: AgentSnapshot, address: Callable[[FrozenJsonValue], FrozenJsonValue]) -> Mapping[str, bytes]:
     """Every setting that can decide where a call goes or whose account runs it, by name.
 
     A setting counts unless it is known not to, and an absent one differs from a null one.
     """
     params: Final = agent.litellm_params or {}
-    provider, model = params.get("custom_llm_provider"), params.get("model")
-    plain: Final = (
-        isinstance(provider, str)
-        and provider in _PROVIDERS_WITH_PLAIN_MODELS
-        and isinstance(model, str)
-        and _NOT_JUST_A_MODEL.search(model) is None
-    )
+    plain: Final = _is_just_a_model(params.get("custom_llm_provider"), params.get("model"))
     settings: Final = {
         f"litellm_params.{name}": address(value) if name in _URL_PARAMS else value
         for name, value in params.items()
@@ -225,14 +234,17 @@ def _refused_destination(live: AgentSnapshot | None, candidate: AgentSnapshot) -
 
 
 def _refused_stored_credential(live: AgentSnapshot | None, candidate: AgentSnapshot) -> Refused | None:
-    """A stored key may move to another path of the same origin, and nowhere else."""
-    if live is None or not _sent_credentials(live) & _sent_credentials(candidate):
+    """A stored key may move to another path of the same origin, and nowhere else. A caller's header may not move."""
+    if live is None or not (candidate.extra_headers or _sent_credentials(live) & _sent_credentials(candidate)):
         return None
     old, new = _target(live, _as_origin), _target(candidate, _as_origin)
     changed: Final = next((name for name in sorted(old.keys() | new.keys()) if old.get(name) != new.get(name)), None)
     if changed is None:
         return None
-    message: Final = "Replace inherited credentials before changing where the agent is called."
+    message: Final = (
+        "This changes where the agent is called or whose account it uses. "
+        "Enter each of its credentials again and forward no caller headers."
+    )
     return Refused("invalid_field", message, changed)
 
 
