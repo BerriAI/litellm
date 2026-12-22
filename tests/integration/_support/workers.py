@@ -188,6 +188,7 @@ def worker_gateway(
                 {"DATABASE_URL_READ_REPLICA": services["INTEGRATION_PROXY_READ_REPLICA_URL"]} if profile.replica else {}
             ),
             "LITELLM_ENABLE_MCP_STDIO": "true",
+            "LITELLM_ENABLE_MCP_CATALOG": "true",
             "LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION": "true",
             "LITELLM_ENABLE_EXPERIMENTAL_PROMPT_CACHE_ALERTS": "true",
             **(cost_map_environment(upstream) if profile.cost_map else {}),
