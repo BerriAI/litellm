@@ -5,7 +5,9 @@ use schemars::{JsonSchema, Schema};
 use serde_json::{Map, Value, json};
 
 use crate::fallback::FallbackGeneralizations;
-use crate::wire::{Attributes, OffPeakWindow, SearchContextCostPerQuery, UtcHours};
+use crate::wire::{
+    Attributes, EFFECTIVE_AT_PATTERN, OffPeakWindow, SearchContextCostPerQuery, UtcHours,
+};
 
 #[derive(JsonSchema)]
 #[schemars(rename = "ModelEntry")]
@@ -92,12 +94,6 @@ pub(crate) const FLAT_KEY_PATTERN: &str = concat!(
     r"|google_maps_grounding_cost_per_query|ocr_cost_per_credit|ocr_cost_per_page|cost_per_second",
     r"|browser_open_cost_per_request|cost_per_additional_result",
     r")(_above_\d+k?_tokens)?(_(priority|flex|ultrafast|balanced|batches|decisions))?$",
-);
-
-/// A leap day in a year that has none passes the pattern, and that entry is never applied.
-const EFFECTIVE_AT_PATTERN: &str = concat!(
-    r"^\d{4}-((0[13578]|1[02])-(0[1-9]|[12]\d|3[01])|(0[469]|11)-(0[1-9]|[12]\d|30)|02-(0[1-9]|[12]\d))",
-    r"T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(Z|[+-]\d{2}:\d{2})$",
 );
 
 /// JSON Schema for one model entry, including registry validation constraints.
@@ -187,6 +183,7 @@ fn remove_nullable_optional_fields(value: &mut Value) {
 fn decorate_model_entry(schema: &mut Value) {
     let rates = json!({FLAT_KEY_PATTERN: {"type": "number", "minimum": 0}});
     let object = schema.as_object_mut().unwrap();
+    let chat_model_configs = chat_model_config_definitions(object);
     object.insert("required".into(), json!(["litellm_provider"]));
     object.insert("not".into(), json!({"required": ["alias_of"]}));
     object.insert("additionalProperties".into(), Value::Bool(true));
@@ -225,6 +222,29 @@ fn decorate_model_entry(schema: &mut Value) {
     definitions["OffPeakPricing"]["properties"]["windows"]["minItems"] = json!(1);
     definitions["OffPeakWindow"]["properties"]["weekdays"]["minItems"] = json!(1);
     definitions["UtcHours"]["anyOf"][1]["minItems"] = json!(1);
+    for name in chat_model_configs {
+        let properties = definitions[&name]["properties"].as_object_mut().unwrap();
+        for property in properties.values_mut() {
+            *property = json!({"anyOf": [property.take(), {"type": "null"}]});
+        }
+    }
+}
+
+/// The `<provider>_chat_model_config` definitions, where a key written as null leaves the behavior unset so Python
+/// reads the row's flat field, while a key left out takes the provider's default.
+fn chat_model_config_definitions(entry: &Map<String, Value>) -> Vec<String> {
+    entry["properties"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(key, _)| key.ends_with("_chat_model_config"))
+        .filter_map(|(_, property)| {
+            property["$ref"]
+                .as_str()?
+                .strip_prefix("#/$defs/")
+                .map(str::to_owned)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -296,6 +316,24 @@ mod tests {
     fn the_schema_checks_a_scheduled_entry(#[case] entry: serde_json::Value, #[case] valid: bool) {
         let validator = jsonschema::validator_for(model_entry_json_schema().as_value()).unwrap();
         let row = serde_json::json!({"litellm_provider": "openai", "scheduled_pricing": [entry]});
+
+        assert_eq!(validator.is_valid(&row), valid);
+    }
+
+    #[rstest]
+    #[case::an_unset_flag("anthropic_chat_model_config", serde_json::json!({"thinking_on_by_default": null}), true)]
+    #[case::an_unset_price("gemini_chat_model_config", serde_json::json!({"output_cost_per_reasoning_token": null}), true)]
+    #[case::a_flag("anthropic_chat_model_config", serde_json::json!({"thinking_on_by_default": false}), true)]
+    #[case::a_flag_that_is_text("anthropic_chat_model_config", serde_json::json!({"thinking_on_by_default": "no"}), false)]
+    #[case::a_negative_price("anthropic_chat_model_config", serde_json::json!({"input_cost_per_second": -1}), false)]
+    #[case::an_unknown_key("anthropic_chat_model_config", serde_json::json!({"thinking_by_default": null}), false)]
+    fn the_schema_lets_a_chat_model_config_unset_a_key(
+        #[case] block: &str,
+        #[case] config: serde_json::Value,
+        #[case] valid: bool,
+    ) {
+        let validator = jsonschema::validator_for(model_entry_json_schema().as_value()).unwrap();
+        let row = serde_json::json!({"litellm_provider": "anthropic", block: config});
 
         assert_eq!(validator.is_valid(&row), valid);
     }

@@ -715,6 +715,18 @@ mod tests {
         format!(r#"{{{RULES},"m":{{"litellm_provider":"anthropic","web_search_tool_cost_per_query":null,"scheduled_pricing":[{{"effective_at":"2027-01-01T00:00:00Z","web_search_tool_cost_per_query":null}}]}}}}"#),
         vec![]
     )]
+    #[case::scheduled_misspelled_price(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"test","scheduled_pricing":[{{"effective_at":"2026-12-01T00:00:00Z","input_cost_per_tokne":1e-6}}]}}}}"#),
+        vec![("/m/scheduled_pricing/0/input_cost_per_tokne", "unknown_block_key")]
+    )]
+    #[case::scheduled_negative_price(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"test","scheduled_pricing":[{{"effective_at":"2026-12-01T00:00:00Z","input_cost_per_token":-1}}]}}}}"#),
+        vec![("/m/scheduled_pricing/0/input_cost_per_token", "invalid")]
+    )]
+    #[case::scheduled_calendar_date(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"test","scheduled_pricing":[{{"effective_at":"2026-12-01","input_cost_per_token":1e-6}}]}}}}"#),
+        vec![("/m/scheduled_pricing/0", "invalid")]
+    )]
     #[case::web_search_tool_price_on_an_openai_row(
         format!(r#"{{{RULES},"m":{{"litellm_provider":"openai","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
         vec![]

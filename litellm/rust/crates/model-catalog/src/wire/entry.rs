@@ -51,7 +51,7 @@ impl EntryWire {
     fn read_key(&mut self, reader: &mut Reader<'_>, key: &str, value: &Value) {
         let path = || pointer_for_key(key);
         match key {
-            "tiered_pricing" => self.tier_rows = reader.tier_rows(value),
+            "tiered_pricing" => self.tier_rows = reader.tier_rows(path(), value),
             "off_peak_pricing" => self.off_peak = reader.off_peak(value),
             "search_context_cost_per_query" => self.search_context = reader.value(path(), value),
             "guardrail_cost_per_unit" => self.guardrail = reader.value(path(), value),
@@ -74,7 +74,7 @@ impl EntryWire {
             "background_completion_window_discount_multiplier_8h" => {
                 self.completion_window_discount_8h = reader.value(path(), value)
             }
-            "scheduled_pricing" => self.scheduled = reader.value(path(), value),
+            "scheduled_pricing" => self.scheduled = reader.scheduled(path(), value),
             _ => self.read_open_key(reader, key, value),
         }
     }
@@ -137,9 +137,77 @@ mod tests {
 
     #[rstest]
     #[case::a_dated_price(json!([{"effective_at": "2026-12-01T00:00:00Z", "source": "https://example.com", "input_cost_per_token": 2e-6}]), &[])]
+    #[case::an_offset(json!([{"effective_at": "2026-12-01T00:00:00-08:00", "input_cost_per_token": "0.000002"}]), &[])]
+    #[case::removed_prices_and_blocks(
+        json!([{
+            "effective_at": "2026-12-01T00:00:00Z", "source": null, "input_cost_per_token": null, "tiered_pricing": null,
+            "search_context_cost_per_query": null, "web_search_tool_cost_per_query": null
+        }]),
+        &[]
+    )]
+    #[case::price_blocks(
+        json!([{
+            "effective_at": "2026-12-01T00:00:00Z",
+            "tiered_pricing": [{"range": [0, 1000], "input_cost_per_token": 1e-6}],
+            "search_context_cost_per_query": {"search_context_size_low": 0.01},
+            "web_search_tool_cost_per_query": {"search_context_size_medium": 0.01}
+        }]),
+        &[]
+    )]
     #[case::not_a_list(json!({"effective_at": "2026-12-01T00:00:00Z"}), &["/scheduled_pricing"])]
-    #[case::no_date(json!([{"input_cost_per_token": 2e-6}]), &["/scheduled_pricing"])]
-    fn a_schedule_is_a_known_block_that_must_be_dated_entries(
+    #[case::entry_not_an_object(json!([3]), &["/scheduled_pricing/0"])]
+    #[case::no_date(json!([{"input_cost_per_token": 2e-6}]), &["/scheduled_pricing/0"])]
+    #[case::a_calendar_date(json!([{"effective_at": "2026-12-01", "input_cost_per_token": 2e-6}]), &["/scheduled_pricing/0"])]
+    #[case::no_offset(json!([{"effective_at": "2026-12-01T00:00:00", "input_cost_per_token": 2e-6}]), &["/scheduled_pricing/0"])]
+    #[case::a_leap_day_the_year_lacks(
+        json!([{"effective_at": "2027-02-29T00:00:00Z", "input_cost_per_token": 2e-6}]),
+        &["/scheduled_pricing/0"]
+    )]
+    #[case::a_date_that_is_not_text(json!([{"effective_at": 20261201, "input_cost_per_token": 2e-6}]), &["/scheduled_pricing/0"])]
+    #[case::a_source_that_is_not_text(
+        json!([{"effective_at": "2026-12-01T00:00:00Z", "source": 1, "input_cost_per_token": 2e-6}]),
+        &["/scheduled_pricing/0"]
+    )]
+    #[case::a_misspelled_price(
+        json!([{"effective_at": "2026-12-01T00:00:00Z", "input_cost_per_tokne": 2e-6}]),
+        &["/scheduled_pricing/0/input_cost_per_tokne"]
+    )]
+    #[case::a_misspelled_price_removed(
+        json!([{"effective_at": "2026-12-01T00:00:00Z", "input_cost_per_tokne": null}]),
+        &["/scheduled_pricing/0/input_cost_per_tokne"]
+    )]
+    #[case::a_field_that_is_not_a_price(
+        json!([{"effective_at": "2026-12-01T00:00:00Z", "max_tokens": 5}]),
+        &["/scheduled_pricing/0/max_tokens"]
+    )]
+    #[case::a_negative_price(
+        json!([{"effective_at": "2026-12-01T00:00:00Z", "input_cost_per_token": -1}]),
+        &["/scheduled_pricing/0/input_cost_per_token"]
+    )]
+    #[case::a_price_that_is_not_a_number(
+        json!([{"effective_at": "2026-12-01T00:00:00Z", "input_cost_per_token": "cheap"}]),
+        &["/scheduled_pricing/0/input_cost_per_token"]
+    )]
+    #[case::a_bad_tier(
+        json!([{"effective_at": "2026-12-01T00:00:00Z", "tiered_pricing": [{"range": [0, 1000], "typo_cost": 1}]}]),
+        &["/scheduled_pricing/0/tiered_pricing/0/typo_cost"]
+    )]
+    #[case::an_unknown_search_size(
+        json!([{"effective_at": "2026-12-01T00:00:00Z", "search_context_cost_per_query": {"search_context_size_huge": 1}}]),
+        &["/scheduled_pricing/0/search_context_cost_per_query"]
+    )]
+    #[case::an_unknown_web_search_tool_size(
+        json!([{"effective_at": "2026-12-01T00:00:00Z", "web_search_tool_cost_per_query": {"search_context_size_huge": 1}}]),
+        &["/scheduled_pricing/0/web_search_tool_cost_per_query"]
+    )]
+    #[case::every_problem_in_every_entry(
+        json!([
+            {"effective_at": "2026-12-01T00:00:00Z", "input_cost_per_token": 2e-6},
+            {"effective_at": "2026-12-01", "typo_cost": 1, "output_cost_per_token": -1}
+        ]),
+        &["/scheduled_pricing/1", "/scheduled_pricing/1/typo_cost", "/scheduled_pricing/1/output_cost_per_token"]
+    )]
+    fn a_schedule_must_be_dated_entries_of_known_prices(
         #[case] scheduled: Value,
         #[case] problems: &[&str],
     ) {
@@ -147,7 +215,6 @@ mod tests {
 
         assert!(wire.unknown.is_empty());
         assert_eq!(problem_keys(&wire), problems);
-        assert_eq!(wire.scheduled.is_some(), problems.is_empty());
     }
 
     #[rstest]
