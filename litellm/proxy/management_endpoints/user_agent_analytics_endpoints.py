@@ -153,7 +153,7 @@ _USER_TOTALS: Final = """
         SUM(rollup.spend) AS spend
     FROM {rollup}
     JOIN "LiteLLM_VerificationToken" vt ON vt.token = rollup.api_key
-    WHERE rollup.date >= $1 AND rollup.date <= $2 AND vt.user_id IS NOT NULL{tag_condition}
+    WHERE rollup.date >= $1 AND rollup.date <= $2 AND vt.user_id IS NOT NULL AND vt.user_id <> ''{tag_condition}
     GROUP BY vt.user_id
 """
 
@@ -767,12 +767,7 @@ async def get_per_user_analytics(
             for row in db_response
         ]
 
-        # Convert to list and sort by successful requests (descending)
-        results: Final = sorted(
-            user_metrics,
-            key=lambda x: x.successful_requests,
-            reverse=True,
-        )
+        results: Final = sorted(user_metrics, key=lambda x: (-x.successful_requests, x.user_id))
 
         # Apply pagination
         total_count: Final = len(results)

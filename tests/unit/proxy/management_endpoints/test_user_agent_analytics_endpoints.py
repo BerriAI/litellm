@@ -114,3 +114,26 @@ async def test_per_user_analytics_pages_users_by_successful_requests_and_binds_t
         total_pages=2,
     )
     assert prisma.db.query_raw.await_args.args[3:] == ("User-Agent: opencode", "User-Agent: curl")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("database_order", [("bob", "alice", "carol"), ("carol", "bob", "alice")])
+async def test_per_user_analytics_pages_tied_users_in_user_id_order(
+    monkeypatch: pytest.MonkeyPatch,
+    database_order: tuple[str, ...],
+) -> None:
+    prisma: Final = _prisma_returning([{"user_id": user_id, "successful_requests": 4} for user_id in database_order])
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+
+    pages: Final = [
+        await get_per_user_analytics(
+            tag_filter=None,
+            tag_filters=None,
+            page=page,
+            page_size=1,
+            user_api_key_dict=UserAPIKeyAuth(),
+        )
+        for page in (1, 2, 3)
+    ]
+
+    assert [row.user_id for page in pages for row in page.results] == ["alice", "bob", "carol"]
