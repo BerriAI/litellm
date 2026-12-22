@@ -273,7 +273,10 @@ mod tests {
         use sqlx::{Executor, Row};
         let pool = database_pool?;
         let mut outer = pool.begin().await?;
-        #[expect(clippy::disallowed_methods, reason = "A scratch schema is not migrated")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "A scratch schema is not migrated"
+        )]
         let create: String = sqlx::query_scalar("SELECT format('CREATE SCHEMA %I', $1::text)")
             .bind(schema)
             .fetch_one(&mut *outer)
