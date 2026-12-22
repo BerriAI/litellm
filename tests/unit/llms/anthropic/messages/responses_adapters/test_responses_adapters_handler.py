@@ -500,6 +500,30 @@ def test_build_responses_kwargs_asks_openai_for_encrypted_reasoning_without_thin
     assert "reasoning" not in responses_kwargs
 
 
+@pytest.mark.parametrize(
+    "model, deployment_kwargs, asks_for_encrypted_reasoning",
+    [
+        ("openai/gpt-4o-mini", {"custom_llm_provider": "openai"}, False),
+        ("azure/gpt-4o-mini", {"custom_llm_provider": "azure"}, False),
+        ("azure/my-mini", {"custom_llm_provider": "azure", "model_info": {"base_model": "azure/gpt-4o-mini"}}, False),
+        ("azure/my-mini", {"custom_llm_provider": "azure", "base_model": "azure/gpt-4o-mini"}, False),
+        ("azure/my-luna", {"custom_llm_provider": "azure", "model_info": {"base_model": "azure/gpt-5.6-luna"}}, True),
+        ("openai/gpt-5.6-luna", {"custom_llm_provider": "openai"}, True),
+        ("openai/my-unlisted-deployment", {"custom_llm_provider": "openai"}, True),
+    ],
+)
+def test_build_responses_kwargs_asks_for_encrypted_reasoning_unless_the_model_is_known_not_to_reason(
+    model: str, deployment_kwargs: dict[str, object], asks_for_encrypted_reasoning: bool
+) -> None:
+    responses_kwargs: Final = _build_responses_kwargs(
+        max_tokens=1024,
+        messages=MESSAGES,
+        model=model,
+        extra_kwargs=deployment_kwargs,
+    )
+    assert ("reasoning.encrypted_content" in responses_kwargs.get("include", [])) == asks_for_encrypted_reasoning
+
+
 def test_build_responses_kwargs_skips_include_for_a_responses_provider_that_rejects_it():
     responses_kwargs = _build_responses_kwargs(
         max_tokens=1024,
@@ -1792,6 +1816,9 @@ DOCS_SERVER: Final = {"type": "url", "name": "docs", "url": "https://mcp.example
         pytest.param("fast", {**OPENAI_API, "service_tier": "auto"}, "priority", id="fast-wins-over-auto"),
         pytest.param(None, {**OPENAI_API, "service_tier": "flex"}, "flex", id="forwarded-tier"),
         pytest.param(None, {**OPENAI_API, "service_tier": "auto"}, "auto", id="forwarded-auto"),
+        pytest.param(
+            None, {**OPENAI_API, "service_tier": "standard_only"}, "default", id="anthropic-standard-only-as-default"
+        ),
     ],
 )
 def test_speed_fast_asks_for_the_priority_tier_unless_a_specific_service_tier_is_forwarded(

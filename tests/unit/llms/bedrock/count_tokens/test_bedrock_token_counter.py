@@ -1574,6 +1574,71 @@ async def test_claude_converse_count_decides_the_response_format_tool_by_the_dep
 
 
 @pytest.mark.asyncio
+async def test_claude_converse_count_preserves_search_results_without_tools() -> None:
+    messages: Final[list[dict[str, JsonValue]]] = [
+        {"role": "user", "content": "What is XX?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "tooluse_1",
+                    "type": "function",
+                    "function": {"name": "RAGRequest", "arguments": '{"query": "What is XX?"}'},
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "tooluse_1",
+            "content": "XX makes calls to Bedrock via LiteLLM.",
+            "search_results": [
+                {
+                    "source": "https://www.xx.com/about",
+                    "title": "About XX",
+                    "content": [{"text": "XX makes calls to Bedrock via LiteLLM."}],
+                    "citations": {"enabled": True},
+                }
+            ],
+        },
+    ]
+
+    inference_body, counted_body = await _converse_inference_and_count_bodies(
+        messages,
+        [],
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        counted_model="anthropic.claude-sonnet-4-5-20250929-v1:0",
+    )
+
+    assert "toolConfig" not in inference_body
+    assert inference_body["messages"][2] == {
+        "role": "user",
+        "content": [
+            {
+                "searchResult": {
+                    "source": "https://www.xx.com/about",
+                    "title": "About XX",
+                    "content": [{"text": "XX makes calls to Bedrock via LiteLLM."}],
+                    "citations": {"enabled": True},
+                }
+            }
+        ],
+    }
+    assert counted_body["messages"][2] == {
+        "role": "user",
+        "content": [
+            {
+                "type": "search_result",
+                "source": "https://www.xx.com/about",
+                "title": "About XX",
+                "content": [{"type": "text", "text": "XX makes calls to Bedrock via LiteLLM."}],
+                "citations": {"enabled": True},
+            }
+        ],
+    }
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("modify_params", (False, True), ids=("modify_params_off", "modify_params"))
 @pytest.mark.parametrize(
     "continue_content", ("Go on.", [{"type": "text", "text": "Go on."}]), ids=("string_content", "list_content")

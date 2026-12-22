@@ -31,7 +31,12 @@ from pydantic import BaseModel
 
 import litellm
 from litellm.caching.redis_cache import RedisCache
-from litellm.exceptions import MidStreamFallbackError, is_stream_ttft_expiry
+from litellm.exceptions import (
+    GuardrailRaisedException,
+    MidStreamFallbackError,
+    ModifyResponseException,
+    is_stream_ttft_expiry,
+)
 from litellm.files.streaming import FileContentStreamingResponse
 from litellm.files.types import FileContentStreamingResult
 from litellm.google_genai.streaming_iterator import (
@@ -49,6 +54,7 @@ from litellm.litellm_core_utils.audio_utils.transcription_streaming import Loggi
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator as AnthropicStreamIterator
+from litellm.llms.anthropic.messages.native import handler as python_messages
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.custom_httpx.first_output_deadline import first_output_deadline_hooks, first_output_miss_or
 from litellm.llms.custom_httpx.sse_lines import iter_sse_lines
@@ -90,11 +96,12 @@ from litellm.router_rust.invoke.streaming import (
     open_attempt_stream,
     open_attempt_stream_sync,
     wrap_anthropic_stream,
+    wrap_chat_stream,
     wrap_chat_stream_sync,
 )
 from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper
 from litellm.types.llms.openai import HttpxBinaryResponseContent
-from litellm.types.utils import Delta, GenericStreamingChunk, ModelResponseStream, StreamingChoices, Usage
+from litellm.types.utils import CallTypes, Delta, GenericStreamingChunk, ModelResponseStream, StreamingChoices, Usage
 from litellm.utils import custom_llm_setup
 
 
@@ -1324,9 +1331,7 @@ def _chat_attempt(stream_attempt: StreamAttempt, caller: bool = False) -> Stream
     return replace(stream_attempt, op="completion", kwargs=request, request=request)
 
 
-def _cached_chat_stream(
-    source: object, fetch: object = None, provider: str = "cached_response"
-) -> CustomStreamWrapper:
+def _cached_chat_stream(source: object, fetch: object = None, provider: str = "cached_response") -> CustomStreamWrapper:
     return CustomStreamWrapper(
         completion_stream=source,
         model="claude",
@@ -1359,7 +1364,14 @@ def _deadline_in(stream_attempt: StreamAttempt, seconds: float) -> SyncFirstOutp
         ("fetching", False),
         ("already_expired", False),
     ),
-    ids=("reading", "reading-caller-deadline", "reading-then-fails", "held-before-reading", "fetching", "already-expired"),
+    ids=(
+        "reading",
+        "reading-caller-deadline",
+        "reading-then-fails",
+        "held-before-reading",
+        "fetching",
+        "already-expired",
+    ),
 )
 def test_a_sync_chat_stream_missing_its_first_output_deadline_raises_a_marked_timeout_and_closes_when_its_read_returns(
     stream_attempt: StreamAttempt, phase: str, caller: bool
@@ -1407,7 +1419,9 @@ def test_a_sync_completion_stream_handed_back_as_a_plain_generator_misses_its_fi
     held: Final = _HeldChunks((_chat_chunk(role="assistant"),), release)
 
     with pytest.raises(litellm.Timeout, match="stream_ttft_timeout") as raised:
-        open_attempt_stream_sync(_chat_attempt(stream_attempt), _generator_over(held), _deadline_in(stream_attempt, 0.5))
+        open_attempt_stream_sync(
+            _chat_attempt(stream_attempt), _generator_over(held), _deadline_in(stream_attempt, 0.5)
+        )
 
     assert is_stream_ttft_expiry(raised.value)
     assert not held.closed.is_set()
@@ -1995,7 +2009,11 @@ def _router_falling_back_from(
                 "litellm_params": {"model": "ttft-held/model", "stream_ttft_timeout": seconds},
                 "model_info": {"id": "ttft-primary"},
             },
-            {"model_name": "fallback", "litellm_params": {"model": "ttft-answer/model"}, "model_info": {"id": "ttft-fallback"}},
+            {
+                "model_name": "fallback",
+                "litellm_params": {"model": "ttft-answer/model"},
+                "model_info": {"id": "ttft-fallback"},
+            },
         ],
         fallbacks=[{"primary": ["fallback"]}],
         num_retries=0,
@@ -2243,7 +2261,9 @@ async def test_an_async_text_stream_under_a_first_output_deadline_opens_once_its
 
     unbounded: Final = await texts(
         await open_attempt_stream(
-            replace(stream_attempt, op="atext_completion"), _text_stream(output_after_a_held_chunk(), _text_logging()), None
+            replace(stream_attempt, op="atext_completion"),
+            _text_stream(output_after_a_held_chunk(), _text_logging()),
+            None,
         )
     )
     output_read.clear()
@@ -2268,3 +2288,289 @@ async def test_an_async_text_stream_failing_before_its_first_output_under_a_dead
 
     with pytest.raises(litellm.APIConnectionError, match="upstream broke"):
         await open_attempt_stream(attempt, _text_stream(fails_before_output(), logging_obj), deadline)
+
+
+@pytest.mark.asyncio
+async def test_wrap_chat_stream_disconnect_after_mid_stream_fallback_exposes_fallback_billing_state() -> None:
+    primary_messages: Final[list[dict[str, str]]] = [{"role": "user", "content": "Say hello"}]
+    fallback_messages: Final[list[dict[str, str]]] = [
+        {"role": "user", "content": "Say hello"},
+        {"role": "assistant", "content": "prefix"},
+    ]
+    primary_logging: Final = Logging(
+        model="gpt-4o-mini",
+        messages=primary_messages,
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="primary-call",
+        function_id="primary-fn",
+        supports_correlation_logging=False,
+    )
+    fallback_logging: Final = Logging(
+        model="claude-sonnet-4-6",
+        messages=fallback_messages,
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="fallback-call",
+        function_id="fallback-fn",
+        supports_correlation_logging=False,
+    )
+
+    role_chunk: Final = ModelResponseStream(
+        id="chatcmpl-primary",
+        model="gpt-4o-mini",
+        choices=[StreamingChoices(index=0, delta=Delta(role="assistant", content=""))],
+    )
+    fb_chunk_1: Final = ModelResponseStream(
+        id="chatcmpl-fallback",
+        model="claude-sonnet-4-6",
+        choices=[StreamingChoices(index=0, delta=Delta(role="assistant", content="Hello "))],
+    )
+    fb_chunk_2: Final = ModelResponseStream(
+        id="chatcmpl-fallback",
+        model="claude-sonnet-4-6",
+        choices=[StreamingChoices(index=0, delta=Delta(content="from fallback"))],
+    )
+    fb_chunk_3: Final = ModelResponseStream(
+        id="chatcmpl-fallback",
+        model="claude-sonnet-4-6",
+        choices=[StreamingChoices(index=0, delta=Delta(content=" never read"))],
+    )
+
+    async def empty_async() -> AsyncGenerator[object, None]:
+        if False:
+            yield None
+
+    primary_source: Final = CustomStreamWrapper(
+        completion_stream=empty_async(),
+        model="gpt-4o-mini",
+        custom_llm_provider="openai",
+        logging_obj=primary_logging,
+    )
+    primary_source.chunks.append(role_chunk)
+
+    fallback_inner: Final = CustomStreamWrapper(
+        completion_stream=empty_async(),
+        model="claude-sonnet-4-6",
+        custom_llm_provider="anthropic",
+        logging_obj=fallback_logging,
+    )
+    fallback_inner._hidden_params = {"model_id": "dep-fallback", "api_base": "https://fallback.example/v1"}
+
+    async def fallback_rest() -> AsyncGenerator[object, None]:
+        fallback_inner.chunks.append(fb_chunk_2)
+        yield fb_chunk_2
+        fallback_inner.chunks.append(fb_chunk_3)
+        yield fb_chunk_3
+
+    class _FakeCore:
+        enable_mid_stream_fallback_continuation: bool = False
+
+        def __init__(self, fallback_stream: object) -> None:
+            self._fallback_stream: Final = fallback_stream
+
+        def outcome_callbacks(self, kwargs: Mapping[str, object], *, sync: bool) -> Mapping[str, bool]:
+            return MappingProxyType({})
+
+        async def report_stream_failure(
+            self, logged: Mapping[str, object], callbacks: Mapping[str, bool], *, sent: Mapping[str, object]
+        ) -> None:
+            return None
+
+        async def report_stream_success(
+            self,
+            logged: Mapping[str, object],
+            last: object,
+            callbacks: Mapping[str, bool],
+            *,
+            cached_tokens: int = 0,
+        ) -> None:
+            return None
+
+        async def recover_stream(
+            self,
+            recovery: str,
+            op: str,
+            request: Mapping[str, object],
+            origin: Mapping[str, object],
+            failure: BaseException,
+            *,
+            caller_key_origin: str | None = None,
+        ) -> object:
+            return self._fallback_stream
+
+    fallback_attempt: Final = StreamAttempt(
+        core=cast("RustCore", _FakeCore(None)),
+        op="acompletion",
+        request={"model": "stream-primary", "messages": fallback_messages},
+        kwargs={},
+        group="stream-fallback",
+        order=None,
+        depth=1,
+        level=1,
+        deployment_id="dep-fallback",
+        attempted_retries=0,
+    )
+    fallback_inner.chunks.append(fb_chunk_1)
+    fallback_wrapped: Final = wrap_chat_stream(
+        fallback_attempt,
+        fallback_inner,
+        _FirstChunk(chunk=fb_chunk_1, rest=fallback_rest()),
+    )
+
+    primary_attempt: Final = StreamAttempt(
+        core=cast("RustCore", _FakeCore(fallback_wrapped)),
+        op="acompletion",
+        request={"model": "stream-primary", "messages": primary_messages},
+        kwargs={},
+        group="stream-primary",
+        order=None,
+        depth=0,
+        level=0,
+        deployment_id="dep-primary",
+        attempted_retries=0,
+    )
+
+    async def primary_rest() -> AsyncGenerator[object, None]:
+        raise MidStreamFallbackError(
+            message="upstream reset after role chunk",
+            model="gpt-4o-mini",
+            llm_provider="openai",
+            original_exception=litellm.APIConnectionError(
+                message="upstream reset after role chunk",
+                model="gpt-4o-mini",
+                llm_provider="openai",
+            ),
+            generated_content="",
+            is_pre_first_chunk=False,
+        )
+        yield None  # pragma: no cover
+
+    wrapped: Final = wrap_chat_stream(
+        primary_attempt,
+        primary_source,
+        _FirstChunk(chunk=role_chunk, rest=primary_rest()),
+    )
+
+    received: Final[list[object]] = []
+    received.append(await anext(wrapped))
+    received.append(await anext(wrapped))
+    received.append(await anext(wrapped))
+    await wrapped.aclose()
+
+    assert len(received) == 3
+    assert wrapped.model == "claude-sonnet-4-6"
+    assert wrapped.custom_llm_provider == "anthropic"
+    assert wrapped.messages == fallback_messages
+    assert wrapped.chunks == [fb_chunk_1, fb_chunk_2]
+
+    partial: Final = litellm.stream_chunk_builder(chunks=wrapped.chunks, messages=wrapped.messages)
+    assert partial is not None
+    assert partial.id == "chatcmpl-fallback"
+    assert partial.usage is not None
+    assert partial.usage.completion_tokens > 0
+
+
+def _messages_frame(event: bytes, data: bytes) -> bytes:
+    return b"event: " + event + b"\ndata: " + data + b"\n\n"
+
+
+_OVERLOADED_FIRST_FRAME: Final = _messages_frame(
+    b"error", b'{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}'
+)
+_CLEAN_MESSAGES_STREAM: Final = b"".join(
+    (
+        _messages_frame(
+            b"message_start",
+            b'{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant",'
+            b'"model":"claude","content":[],"usage":{"input_tokens":7,"output_tokens":0}}}',
+        ),
+        _messages_frame(
+            b"content_block_start",
+            b'{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
+        ),
+        _messages_frame(
+            b"content_block_delta",
+            b'{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"a clean answer"}}',
+        ),
+        _messages_frame(b"content_block_stop", b'{"type":"content_block_stop","index":0}'),
+        _messages_frame(
+            b"message_delta",
+            b'{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}',
+        ),
+        _messages_frame(b"message_stop", b'{"type":"message_stop"}'),
+    )
+)
+_PRIMARY_MESSAGES_BASE: Final = "https://primary-messages.example.test"
+_BACKUP_MESSAGES_BASE: Final = "https://backup-messages.example.test"
+
+
+class _BlocksTheFirstRetry(CustomLogger):
+    def __init__(self, block: Exception) -> None:
+        super().__init__()
+        self.block: Final = block
+        self.primary_attempts = 0  # rebind-ok: counts the primary's attempts
+
+    async def async_pre_call_deployment_hook(
+        self, kwargs: dict[str, object], call_type: CallTypes | None
+    ) -> dict[str, object] | None:
+        if kwargs.get("api_base") != _PRIMARY_MESSAGES_BASE:
+            return kwargs
+        self.primary_attempts += 1
+        if self.primary_attempts == 2:
+            raise self.block
+        return kwargs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "block",
+    [
+        GuardrailRaisedException(guardrail_name="banned-word", message="banned word"),
+        ModifyResponseException(
+            message="blocked by banned-word guardrail", model="primary", request_data={}, guardrail_name="banned-word"
+        ),
+    ],
+    ids=["with_a_status", "without_a_status"],
+)
+async def test_a_guardrail_block_on_a_messages_stream_retry_reaches_the_caller_instead_of_a_fallback(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, block: Exception
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "anthropic_messages", python_messages.anthropic_messages)
+    guardrail: Final = _BlocksTheFirstRetry(block)
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    event_stream: Final = {"content-type": "text/event-stream"}
+    primary: Final = respx_mock.post(f"{_PRIMARY_MESSAGES_BASE}/v1/messages").mock(
+        side_effect=[
+            httpx.Response(200, headers=event_stream, content=_OVERLOADED_FIRST_FRAME),
+            httpx.Response(200, headers=event_stream, content=_CLEAN_MESSAGES_STREAM),
+        ]
+    )
+    backup: Final = respx_mock.post(f"{_BACKUP_MESSAGES_BASE}/v1/messages").mock(
+        return_value=httpx.Response(200, headers=event_stream, content=_CLEAN_MESSAGES_STREAM)
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {"model": "anthropic/claude", "api_base": api_base, "api_key": "test"},
+            }
+            for name, api_base in (("primary", _PRIMARY_MESSAGES_BASE), ("backup", _BACKUP_MESSAGES_BASE))
+        ],
+        fallbacks=[{"primary": ["backup"]}],
+        num_retries=2,
+    )
+
+    stream: Final = await router.aanthropic_messages(
+        model="primary", messages=[{"role": "user", "content": "hi"}], max_tokens=10, stream=True
+    )
+    with pytest.raises(type(block)) as raised:
+        _ = [chunk async for chunk in stream]
+
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    assert raised.value is block
+    assert (guardrail.primary_attempts, primary.call_count, backup.call_count) == (2, 1, 0)
