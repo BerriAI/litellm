@@ -263,8 +263,8 @@ def test_a_new_agent_reports_only_what_it_sets() -> None:
 
 def test_clearing_every_header_does_not_name_them_to_the_author() -> None:
     base: Final = agent(static_headers={"X-One": "a", "X-Two": "b"}, extra_headers=["X-Three"])
-    cleared: Final = agent(static_headers=None, extra_headers=None)
-    assert suggested_change(base, cleared) == {"static_headers": None, "extra_headers": None}
+    for cleared in (agent(static_headers=None, extra_headers=None), agent(static_headers={}, extra_headers=())):
+        assert suggested_change(base, cleared) == {"static_headers": None, "extra_headers": None}
     one_left: Final = agent(static_headers={"X-Two": "b"}, extra_headers=["X-Three"])
     assert suggested_change(base, one_left) == {"static_headers": {"X-One": None}}
 

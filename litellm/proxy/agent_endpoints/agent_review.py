@@ -166,9 +166,10 @@ def review_diff(base: AgentSnapshot | None, proposed: AgentSnapshot) -> FrozenJs
 
 def suggested_change(base: AgentSnapshot | None, proposed: AgentSnapshot) -> FrozenJsonObject:
     """The visible part of what an author proposed, ready to edit and submit again. A null removes a setting."""
-    new: Final = leaves(proposed)
+    stored: Final = proposed.normalized()
+    new: Final = leaves(stored)
     # A column that was cleared is not kept, so it is cleared as a whole again and the names it held are not listed.
-    cleared: Final = {(column,) for column, value in proposed.columns().items() if value is None}
+    cleared: Final = {(column,) for column, value in stored.columns().items() if value is None}
     kept: Final = frozenset(chain.from_iterable((path, *_sections(path)) for path in new.keys() - cleared))
 
     def target(path: Path, leaf: Leaf | None) -> Path:
