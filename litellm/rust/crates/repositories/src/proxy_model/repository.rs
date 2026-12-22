@@ -1,6 +1,7 @@
 //! The proxy model repository: every model deployment stored in `LiteLLM_ProxyModelTable`.
 
 use litellm_db::Call;
+use serde_json::value::RawValue;
 
 use super::queries::{self, ProxyModel};
 use crate::database::DefaultSchema;
@@ -12,7 +13,30 @@ const FIND_PROXY_MODELS: Call = Call {
     operation: Some("find_many"),
 };
 
-/// Reads `LiteLLM_ProxyModelTable`.
+const CREATE_PROXY_MODEL: Call = Call {
+    call_type: "create",
+    table: Some("LiteLLM_ProxyModelTable"),
+    operation: Some("insert"),
+};
+
+const UPDATE_PROXY_MODEL: Call = Call {
+    call_type: "update",
+    table: Some("LiteLLM_ProxyModelTable"),
+    operation: Some("update"),
+};
+
+/// A deployment to store. The host encrypts `litellm_params` first, but the type still has no `Debug`.
+#[derive(Clone)]
+pub struct NewProxyModel {
+    pub model_id: String,
+    pub model_name: String,
+    pub litellm_params: Box<RawValue>,
+    pub model_info: Box<RawValue>,
+    pub blocked: bool,
+    pub written_by: String,
+}
+
+/// Reads and writes `LiteLLM_ProxyModelTable`.
 pub struct ProxyModelRepository {
     database: Database,
 }
@@ -41,6 +65,54 @@ impl ProxyModelRepository {
                         queries::find_proxy_models(db).await
                     })
                     .await
+            })
+            .await
+    }
+
+    /// Stores `model` and answers its row, or `None` when its id is taken.
+    pub async fn insert(
+        &self,
+        model: &NewProxyModel,
+    ) -> Result<Option<ProxyModel>, litellm_db::Error> {
+        self.database
+            .run(CREATE_PROXY_MODEL, || {
+                self.database
+                    .query(Side::Writer, DefaultSchema::Public, async |db| {
+                        queries::insert_proxy_model(db, model).await
+                    })
+            })
+            .await
+    }
+
+    /// Blocks or unblocks the deployment and answers its row, or `None` when no row has that id.
+    pub async fn set_blocked(
+        &self,
+        model_id: &str,
+        blocked: bool,
+        written_by: &str,
+    ) -> Result<Option<ProxyModel>, litellm_db::Error> {
+        self.database
+            .run(UPDATE_PROXY_MODEL, || {
+                self.database
+                    .query(Side::Writer, DefaultSchema::Public, async |db| {
+                        queries::set_proxy_model_blocked(db, model_id, blocked, written_by).await
+                    })
+            })
+            .await
+    }
+
+    /// Replaces the deployment's `model_info`. Whether a row had that id.
+    pub async fn set_model_info(
+        &self,
+        model_id: &str,
+        model_info: &RawValue,
+    ) -> Result<bool, litellm_db::Error> {
+        self.database
+            .run(UPDATE_PROXY_MODEL, || {
+                self.database
+                    .query(Side::Writer, DefaultSchema::Public, async |db| {
+                        queries::set_proxy_model_info(db, model_id, model_info).await
+                    })
             })
             .await
     }

@@ -35,6 +35,12 @@ class _StoredModels:
             for row in await table.find_many()
         ]
 
+    async def set_model_info(self, model_id: str, model_info: str) -> bool:
+        await proxy_server.prisma_client.db.litellm_proxymodeltable.update(
+            where={"model_id": model_id}, data={"model_info": model_info}
+        )
+        return True
+
 
 @pytest.fixture(autouse=True)
 def _stored_models(monkeypatch):
@@ -415,7 +421,7 @@ async def test_create_access_group_trusts_reload_snapshot_over_post_lock_fresh_r
 
 
 @pytest.mark.asyncio
-async def test_tag_deployment_parses_string_model_info_and_refuses_corrupt():
+async def test_tag_deployment_parses_string_model_info_and_refuses_corrupt(monkeypatch):
     """The model_info column can arrive as its JSON string; tagging must parse it rather
     than crash, and must refuse to rewrite a present-but-unreadable value."""
     from litellm.proxy.management_endpoints.model_access_group_management_endpoints import (
@@ -424,12 +430,12 @@ async def test_tag_deployment_parses_string_model_info_and_refuses_corrupt():
 
     mock_prisma = MagicMock()
     mock_prisma.db.litellm_proxymodeltable.update = AsyncMock()
+    monkeypatch.setattr(proxy_server, "prisma_client", mock_prisma)
 
     pair = await _tag_deployment_with_access_group(
         model_id="deploy-str",
         model_info='{"access_groups": ["existing"]}',
         access_group="new-group",
-        prisma_client=mock_prisma,
     )
     assert pair is not None
     assert pair[0] == "deploy-str"
@@ -440,7 +446,6 @@ async def test_tag_deployment_parses_string_model_info_and_refuses_corrupt():
             model_id="deploy-corrupt",
             model_info="{not json",
             access_group="new-group",
-            prisma_client=mock_prisma,
         )
 
 

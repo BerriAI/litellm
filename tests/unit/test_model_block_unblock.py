@@ -12,9 +12,10 @@ from litellm.proxy._types import (
 )
 from litellm.types.router import RouterRateLimitError
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
+from tests.unit.proxy.rust_auth_stores import RustAuthStores, install_rust_auth_stores, proxy_model_row
 
 
-def _setup_model_block_mocks(monkeypatch, *, updated_blocked: bool):
+def _setup_model_block_mocks(monkeypatch, *, stored_blocked: bool) -> tuple[str, RustAuthStores, AsyncMock, AsyncMock]:
     model_id = "model-123"
 
     existing_row = MagicMock()
@@ -24,16 +25,11 @@ def _setup_model_block_mocks(monkeypatch, *, updated_blocked: bool):
         "model_info": {"id": model_id},
     }
 
-    updated_row = MagicMock()
-    updated_row.model_id = model_id
-    updated_row.blocked = updated_blocked
-
-    model_table = MagicMock()
-    model_table.find_unique = AsyncMock(return_value=existing_row)
-    model_table.update = AsyncMock(return_value=updated_row)
+    stores = install_rust_auth_stores(monkeypatch)
+    stores.proxy_model.rows.append({**proxy_model_row(model_id), "blocked": stored_blocked})
 
     mock_prisma_client = MagicMock()
-    mock_prisma_client.db.litellm_proxymodeltable = model_table
+    mock_prisma_client.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
 
     mock_router = route_entry_points_to_stubs(MagicMock())
     mock_router.get_model_ids.return_value = [model_id]
@@ -59,7 +55,7 @@ def _setup_model_block_mocks(monkeypatch, *, updated_blocked: bool):
         mock_audit_log,
     )
 
-    return model_id, model_table, updated_row, mock_clear_cache, mock_audit_log
+    return model_id, stores, mock_clear_cache, mock_audit_log
 
 
 def _proxy_admin() -> UserAPIKeyAuth:
@@ -76,8 +72,8 @@ async def test_model_block_endpoint_sets_blocked_true(monkeypatch):
         block_model,
     )
 
-    model_id, model_table, updated_row, mock_clear_cache, mock_audit_log = (
-        _setup_model_block_mocks(monkeypatch, updated_blocked=True)
+    model_id, stores, mock_clear_cache, mock_audit_log = (
+        _setup_model_block_mocks(monkeypatch, stored_blocked=False)
     )
 
     result = await block_model(
@@ -87,13 +83,12 @@ async def test_model_block_endpoint_sets_blocked_true(monkeypatch):
         litellm_changed_by="operator@example.com",
     )
 
-    assert result == updated_row
-    model_table.update.assert_awaited_once()
-    update_kwargs = model_table.update.await_args.kwargs
-    assert update_kwargs["where"] == {"model_id": model_id}
-    assert update_kwargs["data"]["blocked"] is True
-    assert update_kwargs["data"]["updated_by"] == "admin"
-    assert "updated_at" in update_kwargs["data"]
+    assert result.model_dump(include={"model_id", "blocked", "updated_by"}) == {
+        "model_id": model_id,
+        "blocked": True,
+        "updated_by": "admin",
+    }
+    assert stores.proxy_model.rows[0]["blocked"] is True
     mock_clear_cache.assert_awaited_once_with()
     assert mock_audit_log.call_args.kwargs["action"] == "blocked"
     assert (
@@ -107,8 +102,8 @@ async def test_model_unblock_endpoint_sets_blocked_false(monkeypatch):
         unblock_model,
     )
 
-    model_id, model_table, updated_row, mock_clear_cache, mock_audit_log = (
-        _setup_model_block_mocks(monkeypatch, updated_blocked=False)
+    model_id, stores, mock_clear_cache, mock_audit_log = (
+        _setup_model_block_mocks(monkeypatch, stored_blocked=True)
     )
 
     result = await unblock_model(
@@ -118,9 +113,8 @@ async def test_model_unblock_endpoint_sets_blocked_false(monkeypatch):
         litellm_changed_by=None,
     )
 
-    assert result == updated_row
-    model_table.update.assert_awaited_once()
-    assert model_table.update.await_args.kwargs["data"]["blocked"] is False
+    assert result.blocked is False
+    assert stores.proxy_model.rows[0]["blocked"] is False
     mock_clear_cache.assert_awaited_once_with()
     assert mock_audit_log.call_args.kwargs["action"] == "unblocked"
 
@@ -131,8 +125,8 @@ async def test_model_block_endpoint_requires_proxy_admin(monkeypatch):
         block_model,
     )
 
-    model_id, model_table, _, _, _ = _setup_model_block_mocks(
-        monkeypatch, updated_blocked=True
+    model_id, stores, _, _ = _setup_model_block_mocks(
+        monkeypatch, stored_blocked=False
     )
     non_admin = UserAPIKeyAuth(
         user_id="internal-user",
@@ -150,7 +144,7 @@ async def test_model_block_endpoint_requires_proxy_admin(monkeypatch):
 
     assert exc_info.value.code == "403"
     assert "Only proxy admins" in exc_info.value.message
-    model_table.update.assert_not_awaited()
+    assert stores.proxy_model.rows[0]["blocked"] is False
 
 
 def test_router_returns_no_healthy_deployment_when_model_is_fully_blocked():
@@ -213,8 +207,8 @@ async def test_model_block_surfaces_wholesale_reload_failure(monkeypatch):
     from litellm.proxy._types import ProxyException
     from litellm.proxy.management_endpoints.model_management_endpoints import block_model
 
-    model_id, model_table, updated_row, mock_clear_cache, mock_audit_log = _setup_model_block_mocks(
-        monkeypatch, updated_blocked=True
+    model_id, stores, mock_clear_cache, mock_audit_log = _setup_model_block_mocks(
+        monkeypatch, stored_blocked=False
     )
     wiped_router = MagicMock()
     wiped_router.get_model_ids.side_effect = [[model_id], []]
@@ -238,8 +232,8 @@ async def test_model_block_surfaces_model_dropped_by_reload(monkeypatch):
     from litellm.proxy._types import ProxyException
     from litellm.proxy.management_endpoints.model_management_endpoints import block_model
 
-    model_id, model_table, updated_row, mock_clear_cache, _ = _setup_model_block_mocks(
-        monkeypatch, updated_blocked=True
+    model_id, _, _, _ = _setup_model_block_mocks(
+        monkeypatch, stored_blocked=False
     )
     dropped_router = MagicMock()
     dropped_router.get_model_ids.return_value = []

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ProxyModelTable\"\nSET model_info = $2,\n    updated_at = NOW() AT TIME ZONE 'UTC'\nWHERE model_id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d7d7e4271f5148aacfe28fd630fd1189d4ef14843b82f437dc62fe4b08831248"
+}

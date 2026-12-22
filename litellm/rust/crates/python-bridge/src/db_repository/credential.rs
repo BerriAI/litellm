@@ -1,15 +1,10 @@
 use std::sync::Arc;
 
 use litellm_repositories::{CredentialRepository, StoredCredential};
-use pyo3::{exceptions::PyValueError, prelude::*};
-use serde_json::value::RawValue;
+use pyo3::prelude::*;
 
+use super::json_document;
 use crate::db::{RustDatabase, map_error};
-
-fn json_document(column: &str, text: String) -> PyResult<Box<RawValue>> {
-    RawValue::from_string(text)
-        .map_err(|error| PyValueError::new_err(format!("{column} is not JSON: {error}")))
-}
 
 fn stored_credential(
     credential_name: String,
