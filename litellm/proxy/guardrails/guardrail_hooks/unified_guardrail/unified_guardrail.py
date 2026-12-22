@@ -30,6 +30,7 @@ from litellm.integrations.custom_guardrail import (
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_or_create_metadata_bucket, loads_json_object
+from litellm.litellm_core_utils.guardrail_token_map import drop_token_maps, open_token_map_slot, parked_token_map
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.safe_json_dumps import jsonable_or_str
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import streamed_prompt_fields
@@ -177,6 +178,22 @@ def _with_stream_prompt_fields(
     if responses_yielded or not prompt_fields:
         return chunk
     return chunk.model_copy(update=dict(prompt_fields))
+
+
+def _with_rewritten_tool_calls(held: ModelResponseStream, rewritten: object) -> ModelResponseStream:
+    if not isinstance(rewritten, ModelResponseStream):
+        return held
+    rewritten_deltas: Final = {choice.index: choice.delta for choice in rewritten.choices}
+    return held.model_copy(
+        update={
+            "choices": [
+                choice.model_copy(update={"delta": _passthrough_delta(rewritten_deltas[choice.index])})
+                if choice.index in rewritten_deltas
+                else choice
+                for choice in held.choices
+            ]
+        }
+    )
 
 
 def _held_choices(held_chars_per_choice: Mapping[int, int]) -> frozenset[int]:
@@ -395,6 +412,10 @@ class UnifiedLLMGuardrails(CustomLogger):
 
         _ensure_litellm_metadata(data, user_api_key_dict)
 
+        request: Final[_RequestData] = data
+        if self._restores_chat_replies(guardrail_to_apply, request, call_type, user_api_key_dict, mappings):
+            open_token_map_slot(request.get("litellm_logging_obj"), guardrail_to_apply.guardrail_name)
+
         await _scan_request_attachments(guardrail_to_apply, data, call_type)  # pyright: ignore[reportUnknownArgumentType]  # hook data is an untyped dict
 
         if event_type is GuardrailEventHooks.pre_call:
@@ -412,6 +433,37 @@ class UnifiedLLMGuardrails(CustomLogger):
                 request_data=data, guardrail_name=guardrail_to_apply.guardrail_name
             )
         return data
+
+    def _restores_chat_replies(
+        self,
+        guardrail: CustomGuardrail,
+        data: Mapping[str, object],
+        call_type: CallTypesLiteral,
+        user_api_key_dict: UserAPIKeyAuth,
+        mappings: Mapping[CallTypes, type["BaseTranslation"]],
+    ) -> bool:
+        """Whether a token_map this guardrail returns for the request can be restored in its reply: a chat
+        completions request whose reply the guardrail rewrites, on a path that delivers every rewrite."""
+        from litellm.proxy.utils import pipeline_managed_guardrail_names
+
+        if call_type not in (CallTypes.acompletion.value, CallTypes.completion.value):
+            return False
+        if guardrail.run_in_parallel or guardrail.scan_raw_request:
+            return False
+        if "functions" in data or "function_call" in data:
+            return False
+        if guardrail.should_run_guardrail(data=data, event_type=GuardrailEventHooks.post_call) is not True:
+            return False
+        if guardrail.guardrail_name in (
+            pipeline_managed_guardrail_names(data, "pre_call") | pipeline_managed_guardrail_names(data, "post_call")
+        ):
+            return False
+        if not data.get("stream"):
+            return True
+        return (
+            self.resolve_streaming_flag(guardrail, "streaming_transform_mode", "block_only") == "incremental_diff"
+            and self._resolve_transform_call_type(user_api_key_dict, mappings) is not None
+        )
 
     async def async_moderation_hook(
         self, data: dict, user_api_key_dict: UserAPIKeyAuth, call_type: CallTypesLiteral
@@ -528,9 +580,15 @@ class UnifiedLLMGuardrails(CustomLogger):
 
         endpoint_translation: Final = _as_endpoint_translation(mappings[CallTypes(call_type)]())
 
+        request: Final[_RequestData] = data
+        logging_obj: Final = request.get("litellm_logging_obj")
+        restores_reply: Final = parked_token_map(logging_obj, guardrail_to_apply.guardrail_name) is not None
+        # The success log and the response cache hold the provider's response object, so the restored
+        # reply is a copy and the placeholders stay in both.
+        served: Final = copy.deepcopy(response) if restores_reply else response
         try:
             response = await endpoint_translation.process_output_response(
-                response=response,
+                response=served,
                 guardrail_to_apply=guardrail_to_apply,
                 litellm_logging_obj=data.get("litellm_logging_obj"),
                 user_api_key_dict=user_api_key_dict,
@@ -544,6 +602,11 @@ class UnifiedLLMGuardrails(CustomLogger):
             if e.original_response is None:
                 e.original_response = response
             raise
+        finally:
+            if restores_reply:
+                drop_token_maps(logging_obj, guardrail_to_apply.guardrail_name)
+                if request.get("response") is served:
+                    del request["response"]
         if not guardrail_to_apply.records_own_guardrail_information:
             add_guardrail_to_applied_guardrails_header(
                 request_data=data, guardrail_name=guardrail_to_apply.guardrail_name
@@ -892,8 +955,11 @@ class UnifiedLLMGuardrails(CustomLogger):
         saw_tool_calls = False
         saw_text_content = False
         tool_calls_released = False  # rebind-ok: set once a raw tool call reaches the client unscanned
+        logging_obj: Final = request_data.get("litellm_logging_obj")
+        restores_reply: Final = parked_token_map(logging_obj, guardrail_to_apply.guardrail_name) is not None
         # With hold_tool_calls, the raw tool-call chunks wait here for the end-of-stream block inspection.
         held_tool_call_chunks: Final[list[ModelResponseStream]] = []  # mutable-ok: released or dropped at stream end
+        held_tool_call_sources: Final[list[int]] = []  # mutable-ok: where each held chunk sits in responses_so_far
         end_of_stream_inspection_started = False  # rebind-ok: set once the end-of-stream inspection owns the verdict
 
         try:
@@ -930,8 +996,9 @@ class UnifiedLLMGuardrails(CustomLogger):
                         finish_reason_per_choice=finish_reason_per_choice,
                         held_choices=_held_choices(held_chars_per_choice),
                     )
-                    if hold_tool_calls:
+                    if hold_tool_calls or restores_reply:
                         held_tool_call_chunks.append(tool_only)
+                        held_tool_call_sources.append(len(responses_so_far) - 1)
                         continue
                     released = _with_stream_prompt_fields(tool_only, responses_so_far, responses_yielded)
                     responses_yielded.append(released)
@@ -979,6 +1046,7 @@ class UnifiedLLMGuardrails(CustomLogger):
             async for out in self._inspect_then_release_held_output(
                 inspect=saw_tool_calls,
                 held_tool_call_chunks=held_tool_call_chunks,
+                rewritten_tool_call_sources=held_tool_call_sources if restores_reply else (),
                 emitted_text_per_choice=emitted_text_per_choice,
                 endpoint_translation=endpoint_translation,
                 guardrail_to_apply=guardrail_to_apply,
@@ -1008,6 +1076,8 @@ class UnifiedLLMGuardrails(CustomLogger):
                 request_data=request_data,
             )
             raise
+        finally:
+            drop_token_maps(logging_obj, guardrail_to_apply.guardrail_name)
 
     @staticmethod
     async def _scan_uninspected_tool_calls_after_disconnect(
@@ -1052,6 +1122,7 @@ class UnifiedLLMGuardrails(CustomLogger):
         *,
         inspect: bool,
         held_tool_call_chunks: Sequence[ModelResponseStream],
+        rewritten_tool_call_sources: Sequence[int],
         emitted_text_per_choice: Mapping[int, str],
         endpoint_translation: _EndpointTranslation,
         guardrail_to_apply: CustomGuardrail,
@@ -1077,10 +1148,18 @@ class UnifiedLLMGuardrails(CustomLogger):
                     endpoint_translation.released_stream_as_ended(inspected) if held_tool_call_chunks else inspected
                 ),
                 responses_yielded=responses_yielded,
-                deliver_rewrites=holds_refusal,
+                deliver_rewrites=holds_refusal or bool(rewritten_tool_call_sources),
             ):
                 yield out
-        for held_tool_call_chunk in held_tool_call_chunks:
+        releasable: Final = (
+            tuple(
+                _with_rewritten_tool_calls(held, inspected[source])
+                for held, source in zip(held_tool_call_chunks, rewritten_tool_call_sources, strict=True)
+            )
+            if rewritten_tool_call_sources
+            else held_tool_call_chunks
+        )
+        for held_tool_call_chunk in releasable:
             released = _with_stream_prompt_fields(held_tool_call_chunk, responses_so_far, responses_yielded)
             responses_yielded.append(released)
             yield released

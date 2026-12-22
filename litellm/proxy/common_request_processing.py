@@ -132,6 +132,7 @@ from litellm.litellm_core_utils.dd_tracing import NullTracer, tracer
 from litellm.litellm_core_utils.get_supported_openai_params import (
     get_supported_openai_params,
 )
+from litellm.litellm_core_utils.guardrail_token_map import restores_reply_locally
 from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch
@@ -5099,7 +5100,8 @@ class ProxyBaseLLMRequestProcessing:
                 user_api_key_dict=user_api_key_dict,
                 response=response,
             )
-            record_served_output_texts(logging_obj.model_call_details, served_output_texts(response))
+            if not restores_reply_locally(logging_obj):
+                record_served_output_texts(logging_obj.model_call_details, served_output_texts(response))
             request_metadata_bucket: Final[object] = get_or_create_metadata_bucket(self.data)[1]  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # self.data is an untyped dict
             await finalize_proxy_response_cost(
                 logging_obj,

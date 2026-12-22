@@ -253,6 +253,7 @@ class GenericGuardrailAPIResponse:
     action: str
     blocked_reason: str | None
     stream_holdback_chars: list[int] | None
+    token_map: object
 
     def __init__(
         self,
@@ -264,6 +265,7 @@ class GenericGuardrailAPIResponse:
         stream_holdback_chars: list[int] | None = None,
         structured_messages: Sequence[AllMessageValues] | None = None,
         tool_calls: object = None,
+        token_map: object = None,
     ) -> None:
         self.action = action
         self.blocked_reason = blocked_reason
@@ -271,6 +273,7 @@ class GenericGuardrailAPIResponse:
         self.images = images
         self.tools = tools
         self.tool_calls = tool_calls
+        self.token_map = token_map
         self.structured_messages = structured_messages
         # Number of trailing chars, indexed the same as ``texts``, that the
         # framework must withhold from streaming emission until the next
@@ -298,4 +301,5 @@ class GenericGuardrailAPIResponse:
             stream_holdback_chars=stream_holdback_chars,
             structured_messages=structured_messages_from_response(data.get("structured_messages")),
             tool_calls=fields.get("tool_calls"),
+            token_map=fields.get("token_map"),
         )
