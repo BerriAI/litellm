@@ -117,7 +117,10 @@ class OpenAILikeEmbeddingHandler(OpenAILikeBase):
             async_client: Final = (
                 client
                 if isinstance(client, AsyncHTTPHandler)
-                else get_async_httpx_client(llm_provider=litellm.LlmProviders.OPENAI)
+                else get_async_httpx_client(
+                    llm_provider=litellm.LlmProviders.OPENAI,
+                    params=None if timeout is not None else {"timeout": None},
+                )
             )
             try:
                 response = await async_client.post(
@@ -219,7 +222,7 @@ class OpenAILikeEmbeddingHandler(OpenAILikeBase):
             )
         request_timeout: Final = timeout if client is None or isinstance(client, AsyncHTTPHandler) else None
         if client is None or isinstance(client, AsyncHTTPHandler):
-            self.client = get_httpx_client()
+            self.client = get_httpx_client(params=None if timeout is not None else {"timeout": None})
         else:
             self.client = client
 

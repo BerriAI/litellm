@@ -3262,10 +3262,12 @@ def test_openai_sync_completion_retries_when_messages_contain_uncopyable_model(
 
 
 @pytest.mark.parametrize("is_async", [True, False])
-def test_openai_client_reuses_connection_pool_across_timeout_and_max_retries(is_async, monkeypatch):
+def test_openai_client_reuses_connection_pool_across_timeout_and_max_retries(
+    is_async: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
-    handler = OpenAIChatCompletion()
-    clients = [
+    handler: Final = OpenAIChatCompletion()
+    clients: Final = [
         handler._get_openai_client(
             is_async=is_async,
             api_key=os.environ.get("OPENAI_API_KEY", "unit-test"),

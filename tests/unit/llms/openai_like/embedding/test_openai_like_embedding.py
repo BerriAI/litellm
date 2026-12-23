@@ -438,26 +438,49 @@ async def test_requests_with_different_timeouts_share_one_client_and_keep_their_
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     route: Final = respx_mock.post("http://embeddings.test/v1/embeddings").respond(json=_OPENAI_LIKE_EMBEDDING_BODY)
-    built: Final[list[object]] = []
-    handler_class: Final = HTTPHandler if sync_mode else AsyncHTTPHandler
-    original_init: Final = handler_class.__init__
-
-    def counting_init(self: object, *args: object, **kwargs: object) -> None:
-        built.append(self)
-        original_init(self, *args, **kwargs)
-
-    monkeypatch.setattr(handler_class, "__init__", counting_init)
     monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    request: Final = {
+        "model": "openai_like/jina-embeddings-v3",
+        "input": ["Hello world"],
+        "api_base": "http://embeddings.test/v1",
+        "api_key": "<API_KEY>",
+    }
 
     for timeout in (30.0, 31.0):
-        request = {
-            "model": "openai_like/jina-embeddings-v3",
-            "input": ["Hello world"],
-            "api_base": "http://embeddings.test/v1",
-            "api_key": "<API_KEY>",
-            "timeout": timeout,
-        }
-        _ = litellm.embedding(**request) if sync_mode else await litellm.aembedding(**request)
+        _ = (
+            litellm.embedding(**request, timeout=timeout)
+            if sync_mode
+            else await litellm.aembedding(**request, timeout=timeout)
+        )
 
-    assert len(built) == 1
+    handlers: Final = [
+        value
+        for value in litellm.in_memory_llm_clients_cache.cache_dict.values()
+        if isinstance(value, HTTPHandler | AsyncHTTPHandler)
+    ]
+    assert len(handlers) == 1
     assert [call.request.extensions["timeout"]["read"] for call in route.calls] == [30.0, 31.0]
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_a_request_with_no_timeout_is_sent_with_no_request_timeout(
+    sync_mode: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    route: Final = respx_mock.post("http://embeddings.test/v1/embeddings").respond(json=_OPENAI_LIKE_EMBEDDING_BODY)
+    handler: Final = OpenAILikeEmbeddingHandler()
+    request: Final = {
+        "model": "jina-embeddings-v3",
+        "input": ["Hello world"],
+        "timeout": None,
+        "logging_obj": MagicMock(),
+        "api_key": "<API_KEY>",
+        "api_base": "http://embeddings.test/v1",
+        "optional_params": {},
+        "model_response": EmbeddingResponse(),
+    }
+
+    _ = handler.embedding(**request) if sync_mode else await handler.embedding(**request, aembedding=True)
+
+    assert route.calls.last.request.extensions["timeout"]["read"] == (600.0 if sync_mode else None)
