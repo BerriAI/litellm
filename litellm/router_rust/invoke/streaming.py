@@ -58,6 +58,7 @@ from typing import (
     TYPE_CHECKING,
     Final,
     Generic,
+    Literal,
     NoReturn,
     Protocol,
     TypeAlias,
@@ -188,9 +189,13 @@ class StreamAttempt:
     # Set by the wrapper that reports the stream's outcome when it ends; the attempt's answer is then
     # deferred and counts only the request and the tokens read so far (``counted_tokens``).
     reports_outcome: bool = False
-    # Whether the logging object had logged a failure when the wrapper took the stream: an earlier
-    # attempt's failure blocks this one's report, the stream's own log of its failure does not.
+    # Whether the logging object had logged a failure when the wrapper took the stream, which only an
+    # earlier attempt's failure can be (the stream's own failure log marks the object later): the
+    # stream's failure then takes the exits of a failure the logging object does not log again.
     failure_logged_before: frozenset[str] = frozenset()
+    # The call's kwargs carry ``original_generic_function`` (a generic or search plan), which one of
+    # those exits reads.
+    generic: bool = False
     counted_tokens: int = 0
     counted_cached_tokens: int = 0
     # The provider the walk that opened this stream first sent the caller's key to, for a recovery walk to keep.
@@ -350,12 +355,19 @@ class StreamAttempt:
                 self.core.report_stream_success(logged, last, self._callbacks(sync=False), cached_tokens=cached)
             )
 
+    def _blocked_failure_exempt(self, error: BaseException, event: Literal["async_failure", "sync_failure"]) -> bool:
+        """``_records_blocked``'s exits for the stream's failure: after an earlier attempt's failure on a
+        shared logging object, it is recorded as a retry's failure is, except where the failed fallback
+        hop's cooldown would leave it alone."""
+        return event in self.failure_logged_before and self.core.blocked_failure_exempt(
+            provider_error(error), self.kwargs, self.generic
+        )
+
     def report_failure(self, error: BaseException) -> None:
         """The stream failed after it opened: count the failure, cool down by the rules and count one
-        more request (``async_deployment_callback_on_failure``), in the background. A logging object
-        shared with an earlier failure blocks it, read when the wrapper took the stream: the stream's own
-        failure log marks the same object before this runs."""
-        if self._claim() and "async_failure" not in self.failure_logged_before:
+        more request (``async_deployment_callback_on_failure``), in the background. After an earlier
+        attempt's failure on a shared logging object, ``_blocked_failure_exempt`` decides."""
+        if self._claim() and not self._blocked_failure_exempt(error, "async_failure"):
             self.failure_recording = _record_in_background(
                 self.core.report_stream_failure(
                     self.failure_logged(error), self._callbacks(sync=False), sent=self.request
@@ -368,11 +380,38 @@ class StreamAttempt:
         if recording is not None and not recording.done():
             _ = await asyncio.wait({recording})
 
+    async def report_deployment_failure(self, error: Exception, call_type: str) -> None:
+        """Notify the deployment hook of a failure raised while consuming the provider's stream."""
+        from litellm.utils import async_post_call_failure_deployment_hook
+
+        try:
+            await async_post_call_failure_deployment_hook(
+                request_data=self.kwargs, exception=error, call_type=call_type, include_v2=True
+            )
+        except asyncio.CancelledError:
+            raise
+        except BaseException:  # noqa: BLE001, S110  # a failing hook never replaces the frame's failure, as in `@client`
+            pass
+
+    def report_deployment_failure_sync(self, error: Exception, call_type: str) -> None:
+        from litellm.litellm_core_utils import asyncify
+
+        try:
+            _ = asyncio.get_running_loop()
+        except RuntimeError:
+            loop: Final = asyncio.new_event_loop()
+            try:
+                loop.run_until_complete(self.report_deployment_failure(error, call_type))
+            finally:
+                loop.close()
+            return
+        asyncify.run_async_function(self.report_deployment_failure, error, call_type)  # pyright: ignore[reportUnknownMemberType]  # the sync bridge
+
     def report_first_chunk_failure(self, error: BaseException) -> None:
         """The stream failed before its attempt returned it. ``_dispatch_stream_failure`` logs that in
         a task of its own, so the record reads the error as the router left it by then, with its
         routing note when no real suspension came first. The attempt checked the logging object."""
-        _record_in_background(
+        self.failure_recording = _record_in_background(
             self.core.report_stream_failure(self.failure_logged(error), self._callbacks(sync=False), sent=self.request)
         )
 
@@ -383,7 +422,7 @@ class StreamAttempt:
 
     def report_failure_sync(self, error: BaseException) -> None:
         """A sync stream failed after it opened: counted and cooled down, with no request counted."""
-        if self._claim() and "sync_failure" not in self.failure_logged_before:
+        if self._claim() and not self._blocked_failure_exempt(error, "sync_failure"):
             logged: Final = self.failure_logged(error)
             _record_now(
                 lambda: self.core.report_stream_failure_sync(logged, self._callbacks(sync=True), sent=self.request)
@@ -1668,6 +1707,8 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
             cut_deployment_id: Final = (get_hidden_params(model_response) or {}).get("model_id")
             if committed and not _mid_stream_continuation_eligible(attempt, e, cut_deployment_id):
                 _raise_original_mid_stream_error(e)
+            await attempt.failure_recorded()
+            await attempt.report_deployment_failure(_mid_stream_retry_trigger(e), attempt.op)
             trigger: Final = _fallback_trigger(e, (litellm_exceptions.ContextWindowExceededError,))
             try:
                 continuation: Final = await _chat_continuation(attempt, e, model_response) if committed else None
@@ -1767,6 +1808,7 @@ def wrap_chat_stream_sync(
             skipped_for_total_timeout: Final = attempt.total_timeout_spent()
             try:
                 close_model_response()
+                attempt.report_deployment_failure_sync(_mid_stream_retry_trigger(e), attempt.op)
                 fallback_response = attempt.fallback_sync(trigger)  # rebind-ok: rebound as the stream advances
                 if hasattr(fallback_response, "__iter__"):
                     prepared = _adopt_fallback_response_headers(wrapper_ref, fallback_response)  # rebind-ok: re-adopted
@@ -2219,6 +2261,8 @@ def wrap_anthropic_stream(
         message_start_sent = False  # rebind-ok: set once message_start went out ahead of the held frames
         buffered: tuple[bytes, ...] = ()  # rebind-ok: flushed once committed or on decline
         content_seen = False  # rebind-ok: set at the first chunk past message_start and pings
+        frame_failure: Exception | None = None  # rebind-ok: set for a recovered error frame
+        synthetic_refusal = False  # rebind-ok: set when the router converts a safeguard refusal
         try:
             items: Final = (
                 _until_first_output(reads, deadline, anthropic_first_output_detector(), expired)
@@ -2261,6 +2305,7 @@ def wrap_anthropic_stream(
                     and not replays_a_finished_agentic_turn
                     and attempt.refusal_fallback_available()
                 ):
+                    synthetic_refusal = True
                     refusal_error = safeguard_refusal_error(model=model, stop_details=refusal_stop_details)
                     raise MidStreamFallbackError(
                         message=refusal_error.message,
@@ -2273,6 +2318,11 @@ def wrap_anthropic_stream(
                     buffered = (*buffered, chunk)
                     continue
                 if recoverable_frame_error is not None and error_event is not None:
+                    from litellm.llms.anthropic.common_utils import anthropic_error_frame_exception
+
+                    frame_failure = bridged_failure or anthropic_error_frame_exception(
+                        *error_event, str(attempt.kwargs.get("model") or model)
+                    )
                     raise MidStreamFallbackError(
                         message=error_event[1],
                         model=model,
@@ -2298,6 +2348,8 @@ def wrap_anthropic_stream(
                 model,
                 wrapper,
                 close_superseded,
+                frame_failure,
+                synthetic_refusal,
             ):
                 yield item
         finally:
@@ -2324,6 +2376,8 @@ async def _anthropic_recover_stream_error(
     model: str,
     wrapper: FallbackAwareAnthropicMessagesStream,
     close_superseded: Callable[[], Awaitable[None]],
+    frame_failure: Exception | None,
+    synthetic_refusal: bool,
 ) -> AsyncGenerator[bytes, None]:
     """Turns a source-iterator failure into a retry, a fallback, or the error reaching the caller."""
     declines: Final = isinstance(stream_error, MidStreamFallbackError) and _anthropic_stream_should_decline_fallback(
@@ -2347,6 +2401,10 @@ async def _anthropic_recover_stream_error(
     attempt.report_failure(fallback_error)
     await close_superseded()
     await attempt.failure_recorded()
+    if not synthetic_refusal:
+        await attempt.report_deployment_failure(
+            frame_failure or _mid_stream_retry_trigger(fallback_error), "anthropic_messages"
+        )
     retried: Final = await attempt.retry(_mid_stream_retry_trigger(fallback_error))
     if isinstance(retried, BaseException):
         _raise_a_guardrail_block(retried, _mid_stream_retry_trigger(fallback_error))
@@ -3071,10 +3129,11 @@ async def _responses_recover_stream_error(
     when a retry or a fallback answers."""
     if _responses_recovery_may_take_over(attempt, e, source_iterator, output_started):
         _hold_primary_partial(wrapper_ref)
-    last_error: MidStreamFallbackError = e  # rebind-ok: the newest failure once a retry also failed
-    if _responses_stream_retries(attempt, e, source_iterator, output_started):
         await _close_superseded_responses_source(source_iterator)
         await attempt.failure_recorded()
+        await attempt.report_deployment_failure(_mid_stream_retry_trigger(e), attempt.op)
+    last_error: MidStreamFallbackError = e  # rebind-ok: the newest failure once a retry also failed
+    if _responses_stream_retries(attempt, e, source_iterator, output_started):
         trigger: Final = _mid_stream_retry_trigger(e)
         retried: Final = await attempt.retry(trigger)
         if not isinstance(retried, BaseException):

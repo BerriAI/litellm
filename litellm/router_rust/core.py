@@ -5652,6 +5652,7 @@ class _Driver:
             level=number("fallback_level"),
             deployment_id=deployment_id if isinstance(deployment_id, str) else None,
             attempted_retries=number("retry"),
+            generic=self._plan.kind in _GENERIC_API_KINDS,
             routed=routed if isinstance(routed, str) else None,
             refused_ids=_strings(step.get("refused_ids")),
             provider_refused_window=step.get("provider_refused_window") is True,
@@ -6090,10 +6091,13 @@ class _Driver:
             self._ending_error = terminal
             return {**self._failed(step, deployment, call, terminal), "recorded": True}
         failed: Final = self._failed(step, deployment, call, error)
-        if reading_stream is None or not logs_failure:
+        if reading_stream is None or not in_call:
             return {**failed, "recorded": not logs_failure and not self._records_blocked(failed, call, error, in_call)}
-        # `_dispatch_stream_failure`: the stream logs its failure in a task of its own.
-        reading_stream.report_first_chunk_failure(error)
+        if logs_failure or self._records_blocked(failed, call, error, in_call):
+            reading_stream.report_first_chunk_failure(error)
+        reported: Final = provider_error(error)
+        if isinstance(reported, Exception):
+            await reading_stream.report_deployment_failure(reported, reading_stream.op)
         return {**failed, "recorded": True}
 
     async def _routed_attempt(
@@ -6232,6 +6236,7 @@ class _Driver:
         call: AttemptCall | None = None  # rebind-ok: see attempt
         logs_failure: bool = False  # rebind-ok: see attempt
         in_call: bool = False  # rebind-ok: see attempt
+        reading_stream: StreamAttempt | None = None  # rebind-ok: set while the first chunk is read
         self._reading_first_chunk = False
         refused_call: Final = self._default_call_error(step)
         if refused_call is not None:
@@ -6273,6 +6278,7 @@ class _Driver:
             )
             logs_failure = first_to_log  # rebind-ok: see attempt
             in_call = True  # rebind-ok: see attempt
+            reading_stream = stream  # rebind-ok: None until the attempt opens a stream
             self._reading_first_chunk = True
             response: Final = open_attempt_stream_sync(stream, answered, first_output)
             self._track_pod_stream(response, stream)
@@ -6286,11 +6292,16 @@ class _Driver:
             self.discard_pending_pod_stream_sync()
             cut_off: Final = _cut_off_by_total_timeout(error)
             failed: Final = self._failed(step, deployment, call, error, counts_failure=not cut_off)
-            return {
+            outcome: Final = {
                 **failed,
                 "recorded": not logs_failure and not self._records_blocked(failed, call, error, in_call),
                 **({"outside_deployment": True} if cut_off else {}),
             }
+            if reading_stream is not None and self._reading_first_chunk:
+                reported: Final = provider_error(error)
+                if isinstance(reported, Exception):
+                    reading_stream.report_deployment_failure_sync(reported, reading_stream.op)
+            return outcome
         return self._succeeded(call, response, "", stream)
 
     async def select(self, step: Mapping[str, object]) -> object:

@@ -351,7 +351,7 @@ def test_a_retry_after_header_fires_as_the_int_python_reads(
 
 
 @served
-async def test_an_async_stream_failure_cools_down_and_fires_nothing(
+async def test_an_async_stream_failure_cools_down_and_fires_one_event(
     make_core: MakeCore, host: ScriptedHost, events: CooldownEvents, streams_log_off_the_loop: None
 ) -> None:
     host.answer("openai/a", chat_stream("partial", error=rate_limit(message="mid stream"), logged=True))
@@ -364,11 +364,11 @@ async def test_an_async_stream_failure_cools_down_and_fires_nothing(
     await settle()
 
     assert set(cooled_down(core, ["a", "b"])) == {"a"}
-    assert events.fired == []
+    assert fired_exactly(events) == [repr(("a", 429, DEFAULT_COOLDOWN_TIME_SECONDS))]
 
 
 @served
-async def test_a_sync_stream_failure_on_a_running_loop_fires_nothing(
+async def test_a_sync_stream_failure_on_a_running_loop_cools_down_and_fires_one_event(
     make_core: MakeCore, host: ScriptedHost, events: CooldownEvents, logged_like_litellm: None
 ) -> None:
     host.answer("openai/a", chat_stream("partial", error=rate_limit(message="mid stream"), logged=True, sync=True))
@@ -380,7 +380,28 @@ async def test_a_sync_stream_failure_on_a_running_loop_fires_nothing(
     await asyncio.sleep(0.05)
     await settle()
 
-    assert events.fired == []
+    assert set(cooled_down(core, ["a", "b"])) == {"a"}
+    assert fired_exactly(events) == [repr(("a", 429, DEFAULT_COOLDOWN_TIME_SECONDS))]
+
+
+@served
+def test_a_sync_stream_cooldown_keeps_the_callers_idle_loop(
+    make_core: MakeCore, host: ScriptedHost, events: CooldownEvents, logged_like_litellm: None
+) -> None:
+    host.answer("openai/a", chat_stream("partial", error=rate_limit(message="mid stream"), logged=True, sync=True))
+    core: Final = make_core(**ordered())
+    stream: Final = core.completion(model="g", messages=MESSAGES, stream=True)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # endpoint method
+    loop: Final = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        with pytest.raises(litellm.RateLimitError):
+            collect_texts_sync(stream)
+        assert asyncio.get_event_loop() is loop
+        assert set(cooled_down(core, ["a", "b"])) == {"a"}
+        assert fired_exactly(events) == [repr(("a", 429, DEFAULT_COOLDOWN_TIME_SECONDS))]
+    finally:
+        asyncio.set_event_loop(None)
+        loop.close()
 
 
 class _RefusingCheck(CustomLogger):

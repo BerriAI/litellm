@@ -364,10 +364,11 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         fallback_depth: int | None = None,
     ) -> None:
         """
-        Called once per failed deployment attempt - attempt 1, every retry, and
-        every fallback chain step - because the router re-invokes the wrapped
-        function on each attempt, re-entering this hook's call site fresh
-        every time.
+        Called for a failed deployment call, including a retry, a fallback hop,
+        and a chat, Responses, or /v1/messages stream that failed before the
+        client received content, whether or not a retry or a fallback then
+        recovers it. A /v1/messages error frame that reaches the client
+        unchanged, because nothing could take it over, does not call this hook.
 
         This is a DEPLOYMENT-LEVEL signal, distinct from the REQUEST-LEVEL
         ``async_log_failure_event``, which fires once per logical client

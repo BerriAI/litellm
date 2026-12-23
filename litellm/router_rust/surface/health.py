@@ -234,6 +234,15 @@ class RustHealthCallbacks:
             self.cooldown_event(deployment_id, exception_status, cooldown_time)
             await asyncio.sleep(0)
 
+        try:
+            _ = asyncio.get_running_loop()
+        except RuntimeError:
+            loop: Final = asyncio.new_event_loop()
+            try:
+                loop.run_until_complete(fire())
+            finally:
+                loop.close()
+            return
         asyncify.run_async_function(fire)  # pyright: ignore[reportUnknownMemberType]  # the untyped sync bridge
 
     def python_cooldown(self, seconds: float, configured: float | None = None, error: object = None) -> float:
@@ -496,24 +505,35 @@ class RustHealthCallbacks:
     async def report_stream_failure(
         self, kwargs: Mapping[str, object], callbacks: Mapping[str, bool] | None = None, *, sent: Mapping[str, object]
     ) -> None:
-        """A stream's failure after its attempt returned it, as an async call's failure callbacks
-        record it: counted, cooled down by the rules, and one more request this minute
-        (``async_deployment_callback_on_failure``). No cooldown event: the stream logs its failure
-        through ``dispatch_failure_handlers``, whose sync callbacks run in an executor thread, where
-        ``set_cooldown_deployments`` has no loop to schedule one on."""
+        """Count a stream failure and emit the event for any cooldown it sets."""
         call: Final = self._failure_call(kwargs, counts_request=True, callbacks=callbacks, sent=sent)
         if call is not None:
-            _ = await self._drive_cache_steps(call)
+            params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
+            error: Final = kwargs.get("exception")
+            _ = self.cooled_down(
+                await self._drive_cache_steps(call),
+                _logged_deployment_id(kwargs),
+                getattr(error, "status_code", ""),
+                configured=first_cooldown(as_str_mapping(params.get("model_info")), params),
+                error=error,
+            )
 
     def report_stream_failure_sync(
         self, kwargs: Mapping[str, object], callbacks: Mapping[str, bool] | None = None, *, sent: Mapping[str, object]
     ) -> None:
-        """``report_stream_failure`` for a sync stream: a sync call's failure callback counts no request.
-        No cooldown event: the stream logs its failure in a ``threading.Thread`` of its own, which
-        has no running loop whatever the consumer's thread has."""
+        """Record a sync stream failure and emit its cooldown event on a private loop."""
         call: Final = self._failure_call(kwargs, callbacks=callbacks, sent=sent)
         if call is not None:
-            _ = self._drive_sync_steps(call)
+            params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
+            error: Final = kwargs.get("exception")
+            _ = self.cooled_down(
+                self._drive_sync_steps(call),
+                _logged_deployment_id(kwargs),
+                getattr(error, "status_code", ""),
+                own_loop=True,
+                configured=first_cooldown(as_str_mapping(params.get("model_info")), params),
+                error=error,
+            )
 
     def _failure_call(
         self,
