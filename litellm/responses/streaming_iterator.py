@@ -4218,6 +4218,14 @@ class ManagedResponsesWebSocketHandler:
         )
         return spliced
 
+    def _resolves_to_model_group(self, requested_model: str) -> bool:
+        if self.model_group is None or self.user_api_key_dict is None:
+            return False
+        aliases: Final = getattr(self.user_api_key_dict, "aliases", None)
+        if not isinstance(aliases, Mapping):
+            return False
+        return aliases.get(requested_model) == self.model_group
+
     def _build_warmup_response(self, msg_obj: _MutableJsonObject) -> dict[str, object]:
         """Build a minimal completed Responses API object for a warmup ack."""
         source: Final = self._warmup_source_params(msg_obj)
@@ -4545,13 +4553,17 @@ class ManagedResponsesWebSocketHandler:
         call_kwargs: Final = self._build_base_call_kwargs(_load_json_object(guarded.frame))
         call_kwargs["stream"] = True
 
-        # A frame that repeats the connection's public alias (model_group) must
-        # reuse the router-resolved self.model; passing the alias raw to
-        # litellm.aresponses fails in get_llm_provider. A genuinely different
-        # provider-prefixed per-frame model is still honored.
+        # A frame that repeats the connection's public alias (model_group) or a
+        # virtual key alias resolving to it must reuse the router-resolved
+        # self.model; passing the alias raw to litellm.aresponses fails in
+        # get_llm_provider. A genuinely different per-frame model is still honored.
         requested_model: Final[str | None] = _optional_str(call_kwargs.pop("model", None))
         model: Final[str] = (
-            self.model if requested_model is None or requested_model == self.model_group else requested_model
+            self.model
+            if requested_model is None
+            or requested_model == self.model_group
+            or self._resolves_to_model_group(requested_model)
+            else requested_model
         )
 
         previous_response_id: Final[str | None] = _optional_str(call_kwargs.pop("previous_response_id", None))
