@@ -47,6 +47,7 @@ from litellm.integrations.otel.runtime import (
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.dd_tracing import tracer
+from litellm.litellm_core_utils.model_latest_aliases import is_model_latest_alias
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.models.end_user import LiteLLM_EndUserTable
 from litellm.models.team import LiteLLM_TeamRebuiltFromToken
@@ -585,10 +586,14 @@ def _warn_once_of_settings_on_latest_alias(key: str | None, team_id: str | None,
     )
 
 
-def _caller_aliases(requested: str, valid_token: UserAPIKeyAuth | None, llm_router: litellm.Router) -> bool:
+def _caller_served_model(requested: str, valid_token: UserAPIKeyAuth | None, llm_router: litellm.Router) -> str:
     if valid_token is None:
-        return litellm.model_alias_map.get(requested, requested) != requested
-    return request_served_model(requested, valid_token, None, llm_router) != requested
+        return litellm.model_alias_map.get(requested, requested)
+    return request_served_model(requested, valid_token, None, llm_router)
+
+
+def _caller_aliases(requested: str, valid_token: UserAPIKeyAuth | None, llm_router: litellm.Router) -> bool:
+    return _caller_served_model(requested, valid_token, llm_router) != requested
 
 
 async def _latest_alias_candidates(
@@ -743,6 +748,20 @@ def get_model_names_for_budget_checks(
     if isinstance(model, str):
         return [model]
     return model
+
+
+def budget_check_model_names(
+    model: str | list[str] | None, valid_token: UserAPIKeyAuth | None, llm_router: litellm.Router | None
+) -> tuple[str, ...]:
+    """The names per-model budgets check a request under. A latest alias the caller's team, key or global alias
+    sends to another model is checked under that model, since its spend is recorded there, and never under the
+    alias's versioned model, which does not serve it."""
+    names: Final = tuple(get_model_names_for_budget_checks(model=model))
+    if llm_router is None:
+        return names
+    return tuple(
+        _caller_served_model(name, valid_token, llm_router) if is_model_latest_alias(name) else name for name in names
+    )
 
 
 async def normalize_model_for_auth(
@@ -934,7 +953,7 @@ async def enforce_user_model_budget(
 async def _check_team_model_budget(
     valid_token: UserAPIKeyAuth,
     model_max_budget_limiter: _TeamModelBudgetLimiter,
-    models: list[str],
+    models: Sequence[str],
 ) -> None:
     """Enforce the team's `model_max_budget` for every requested model the key does not override."""
     team_model_max_budget: Final = valid_token.team_model_max_budget
@@ -2786,7 +2805,7 @@ async def _impersonate_or_raise(
                 llm_router=llm_router,
                 team_id=result.team_id,
             )
-            models: Final = get_model_names_for_budget_checks(model=model)
+            models: Final = budget_check_model_names(model, result, llm_router)
             if not request_skips_budget_checks(
                 route=route, model=model, llm_router=llm_router, request_body=request_data
             ):
@@ -3426,14 +3445,16 @@ async def run_centralized_common_checks(
             project_object=project_object,
         )
         if not skip_budget_checks:
-            models: Final = get_model_names_for_budget_checks(
-                model=get_model_from_request_context(
+            models: Final = budget_check_model_names(
+                get_model_from_request_context(
                     request_data=request_data,
                     route=route,
                     request=request,
                     llm_router=llm_router,
                     team_id=user_api_key_auth_obj.team_id,
-                )
+                ),
+                user_api_key_auth_obj,
+                llm_router,
             )
             await _check_team_model_budget(
                 valid_token=user_api_key_auth_obj,
@@ -3467,14 +3488,16 @@ async def run_centralized_common_checks(
                     end_user_model_max_budget=user_api_key_auth_obj.end_user_model_max_budget,
                     model_max_budget_limiter=model_max_budget_limiter,
                     team_id=user_api_key_auth_obj.team_id,
-                    models=get_model_names_for_budget_checks(
-                        model=get_model_from_request_context(
+                    models=budget_check_model_names(
+                        get_model_from_request_context(
                             request_data=request_data,
                             route=route,
                             request=request,
                             llm_router=llm_router,
                             team_id=user_api_key_auth_obj.team_id,
-                        )
+                        ),
+                        user_api_key_auth_obj,
+                        llm_router,
                     ),
                 )
             if sub_call and RouteChecks.is_llm_api_route(route=route):
@@ -4543,7 +4566,7 @@ async def _run_post_custom_auth_checks(
         llm_router=llm_router,
         team_id=valid_token.team_id,
     )
-    current_models = get_model_names_for_budget_checks(model=current_model)
+    current_models = budget_check_model_names(current_model, valid_token, llm_router)
 
     # A zero-cost model cannot move any counter, so refusing it means refusing on
     # spend some other model accrued. The JWT and virtual-key paths already skip
@@ -4592,7 +4615,7 @@ async def _run_post_custom_auth_checks(
             llm_router=llm_router,
             team_id=valid_token.team_id,
         )
-        current_models = get_model_names_for_budget_checks(model=current_model)
+        current_models = budget_check_model_names(current_model, valid_token, llm_router)
 
     # 3b. Attach and check the internal user's model_max_budget.
     # Custom auth builds its own token, so unlike the main path nothing has

@@ -37,6 +37,7 @@ from litellm.proxy.common_utils.latest_alias_model_group import (
 )
 from litellm.proxy.common_utils.latest_alias_startup_warning import warn_of_settings_on_latest_aliases
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.hooks.model_max_budget_limiter import proxy_latest_alias_counted_models
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.router_api import ChangeSet
 from litellm.types.agents import AgentCaller, AgentResponse
@@ -939,3 +940,61 @@ async def test_an_agent_request_for_a_model_list_checks_each_team_alias_on_the_m
         return
     with pytest.raises(ProxyException):
         await check
+
+
+class _BudgetSpentOnCountedModel:
+    def __init__(self, model: str) -> None:
+        self.model = model
+
+    async def is_key_within_model_budget(self, user_api_key_dict: UserAPIKeyAuth, model: str) -> bool:
+        if self.model in proxy_latest_alias_counted_models(model, user_api_key_dict.team_id):
+            raise litellm.BudgetExceededError(current_cost=1.0, max_budget=0.5)
+        return True
+
+    async def get_fallback_model_within_budget(self, user_api_key_dict: UserAPIKeyAuth, model: str) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("spent", "refused"), [(VERSIONED, False), ("ours", True)], ids=["cost map model", "target"])
+@pytest.mark.parametrize("mapping", ["team model_aliases", "key aliases", "global model_alias_map"])
+async def test_a_latest_name_a_caller_alias_sends_elsewhere_is_budgeted_as_the_model_it_is_sent_to(
+    monkeypatch: pytest.MonkeyPatch, mapping: str, spent: str, refused: bool
+) -> None:
+    budget: Final = {"budget_limit": 0.5, "time_period": "1d"}
+    key: Final = _caller_aliasing(monkeypatch, mapping, ALIAS, "ours")
+
+    async def custom_auth(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return key.model_copy(update={"api_key": api_key, "model_max_budget": {VERSIONED: budget, "ours": budget}})
+
+    server = litellm.proxy.proxy_server
+    monkeypatch.setattr(litellm, "enable_post_custom_auth_checks", True, raising=False)
+    monkeypatch.setattr(server, "user_custom_auth", custom_auth)
+    monkeypatch.setattr(server, "general_settings", {})
+    monkeypatch.setattr(server, "prisma_client", None)
+    monkeypatch.setattr(server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(server, "model_max_budget_limiter", _BudgetSpentOnCountedModel(spent))
+    monkeypatch.setattr(server, "llm_router", _router(("ours", ELSEWHERE), (VERSIONED, VERSIONED)))
+    request, _ = _chat_request(ALIAS)
+    if not refused:
+        await user_api_key_auth(request=request, api_key="Bearer external-token")
+        return
+    with pytest.raises(Exception, match=r"(?i)budget"):
+        await user_api_key_auth(request=request, api_key="Bearer external-token")
+
+
+@pytest.mark.parametrize(("snapshot_of", "counted"), [(VERSIONED, (ALIAS, VERSIONED)), (ELSEWHERE, (ALIAS,))])
+@pytest.mark.parametrize("mapping", ["config model named after it", "router model_group_alias"])
+def test_a_latest_name_served_by_a_dated_snapshot_counts_against_the_model_it_snapshots(
+    mapping: str, snapshot_of: str, counted: tuple[str, ...]
+) -> None:
+    dated: Final = f"{snapshot_of}-2026-01-01"
+    litellm.register_model(
+        {dated: {"litellm_provider": "anthropic", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 1e-6}}
+    )
+    name: Final = ALIAS if mapping == "config model named after it" else "pool"
+    router: Final = litellm.Router(
+        model_list=[{"model_name": name, "litellm_params": {"model": dated, "api_key": "k"}}],
+        model_group_alias={} if name == ALIAS else {ALIAS: "pool"},
+    )
+    assert latest_alias_counted_models(ALIAS, router, None) == counted

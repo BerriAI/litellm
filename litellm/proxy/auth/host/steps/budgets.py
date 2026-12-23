@@ -42,13 +42,13 @@ from litellm.proxy.auth.auth_checks import (
 from litellm.proxy.auth.host.facts import with_owner
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import (
+    budget_check_model_names,
     budget_served_model,
     check_key_model_budget_with_fallback,
     check_user_model_budget,
     enforce_user_model_budget,
     fetch_global_spend_with_event_coordination,
     get_model_from_request_context,
-    get_model_names_for_budget_checks,
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup
@@ -107,7 +107,7 @@ class BudgetChecks:
         )
 
     def _request_models(self, token: UserAPIKeyAuth) -> Sequence[str]:
-        return get_model_names_for_budget_checks(model=self._requested_model(token.team_id))
+        return budget_check_model_names(self._requested_model(token.team_id), token, self.llm_router)
 
     @with_service_target(AUTH_OBJECTS_TARGET)
     async def _team_membership(
@@ -219,7 +219,7 @@ class BudgetChecks:
             user_model_max_budget=_MODEL_MAX_BUDGET.validate_python(attribute_or_none(user, "model_max_budget")),
             team_id=team_id,
             model_max_budget_limiter=self.model_max_budget_limiter,
-            models=get_model_names_for_budget_checks(model=model),
+            models=budget_check_model_names(model, None, self.llm_router),
         )
 
     async def _user_model(self, token: UserAPIKeyAuth, models: Sequence[str]) -> None:

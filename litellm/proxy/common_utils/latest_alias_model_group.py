@@ -6,7 +6,11 @@ from typing import Final
 import litellm
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.deployment_pricing import deployment_pricing_models, str_keyed
-from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias, is_model_latest_alias
+from litellm.litellm_core_utils.model_latest_aliases import (
+    DATED_SNAPSHOT_SUFFIX,
+    expand_model_latest_alias,
+    is_model_latest_alias,
+)
 from litellm.llms.bedrock.common_utils import get_bedrock_base_model
 from litellm.router_api import RegistryReader, RouterRegistry
 from litellm.utils import ModelInfoLookupMiss, catalog_with_runtime_registrations, lookup_catalog_model_info
@@ -98,7 +102,7 @@ def _cost_map_model(model: str, provider: str | None) -> str | None:
     info: Final = lookup_catalog_model_info(expand_model_latest_alias(model)[-1], provider)
     if isinstance(info, ModelInfoLookupMiss) or info["key"] not in catalog_with_runtime_registrations():
         return None
-    return get_bedrock_base_model(_without_providers(info["key"]))
+    return DATED_SNAPSHOT_SUFFIX.sub("", get_bedrock_base_model(_without_providers(info["key"])))
 
 
 def _serves_latest_alias_target(serving: _ServingModel, model: str) -> bool:
@@ -121,8 +125,8 @@ def latest_alias_counted_models(model: str, llm_router: RegistryReader | None, t
     other models through the router's ``model_group_alias``, a routing group, or the deployments named after it, the
     caller's team model included. Limits are checked before the router picks a deployment, so a mapping with any
     deployment that serves the versioned model counts every call against it. A deployment serves the versioned
-    model when its ``base_model`` or model resolves through the cost map to it, a host's own latest alias row
-    included, and when the cost map cannot identify it
+    model when its ``base_model`` or model resolves through the cost map to it or to a dated snapshot of it, a
+    host's own latest alias row included, and when the cost map cannot identify it
     """
     expanded: Final = expand_model_latest_alias(model)
     if llm_router is None or len(expanded) == 1:

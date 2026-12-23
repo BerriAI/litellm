@@ -16,7 +16,6 @@ import itertools
 import logging
 import math
 import operator
-import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
@@ -34,7 +33,7 @@ from litellm.constants import (
     BATCH_ENQUEUED_TOKEN_TTL_SECONDS,
     MODEL_BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY,
 )
-from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
+from litellm.litellm_core_utils.model_latest_aliases import DATED_SNAPSHOT_SUFFIX, expand_model_latest_alias
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.redis.stores.rate_limits import RATE_LIMITS_TARGET
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -385,9 +384,6 @@ def batch_enqueued_token_limits_apply(user_api_key_dict: UserAPIKeyAuth, limits:
     )
 
 
-_DATED_SNAPSHOT_SUFFIX: Final = re.compile(r"-\d{4}-\d{2}-\d{2}$")
-
-
 def _tightest_limit_by_group(limits: Mapping[str, int], model_group_of: Callable[[str], str]) -> Mapping[str, int]:
     resolved: Final = tuple((model_group_of(name), limit) for name, limit in limits.items())
     return MappingProxyType({group: min(limit for g, limit in resolved if g == group) for group, _ in resolved})
@@ -396,7 +392,7 @@ def _tightest_limit_by_group(limits: Mapping[str, int], model_group_of: Callable
 def _model_groups(
     model: str, model_group_of: Callable[[str], str], counted_models: Callable[[str], tuple[str, ...]]
 ) -> frozenset[str]:
-    names: Final = (*counted_models(model), _DATED_SNAPSHOT_SUFFIX.sub("", model))
+    names: Final = (*counted_models(model), DATED_SNAPSHOT_SUFFIX.sub("", model))
     return frozenset(model_group_of(candidate) for candidate in names)
 
 
