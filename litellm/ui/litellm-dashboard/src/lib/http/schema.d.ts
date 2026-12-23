@@ -23555,6 +23555,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/mcp/server/install": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Install Mcp Servers
+         * @description Add servers from the MCP catalog by name
+         */
+        post: operations["install_mcp_servers_v1_mcp_server_install_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/mcp/server/oauth/session": {
         parameters: {
             query?: never;
@@ -40307,6 +40327,11 @@ export interface components {
             mcp_info?: {
                 [key: string]: unknown;
             } | null;
+            /**
+             * Needs Oauth Client
+             * @description The catalog entry of a server whose OAuth client an admin still has to add. Admins only.
+             */
+            needs_oauth_client?: string | null;
             /** Oauth2 Flow */
             oauth2_flow?: ("client_credentials" | "authorization_code") | null;
             oauth_identity_binding?: components["schemas"]["MCPOAuthIdentityBinding"] | null;
@@ -43307,6 +43332,21 @@ export interface components {
              * @description Exact value of the JWT claim named in litellm_jwtauth.mcp_client_id_jwt_field, or of the mcp_client_id_header header, that identifies this client application. Matched case-sensitively.
              */
             value: string;
+        };
+        /** MCPCatalogInstallRequest */
+        MCPCatalogInstallRequest: {
+            /**
+             * Access Groups
+             * @default []
+             */
+            access_groups: string[];
+            /**
+             * Allow All Keys
+             * @default false
+             */
+            allow_all_keys: boolean;
+            /** Servers */
+            servers: string[];
         };
         /** MCPConnectorEntry */
         MCPConnectorEntry: {
@@ -94903,6 +94943,39 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["MCPConnectorImportRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MCPConnectorImportResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    install_mcp_servers_v1_mcp_server_install_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MCPCatalogInstallRequest"];
             };
         };
         responses: {

@@ -58,7 +58,6 @@ OAUTH_TEST_ORIGIN: Final = "https://93.184.216.34"
 def test_discovery_says_whether_the_proxy_knows_its_own_url(
     monkeypatch: pytest.MonkeyPatch, base_url: str | None, configured: bool
 ) -> None:
-    monkeypatch.setenv("LITELLM_ENABLE_MCP_CATALOG", "true")
     if base_url is None:
         monkeypatch.delenv("PROXY_BASE_URL", raising=False)
     else:
@@ -69,10 +68,7 @@ def test_discovery_says_whether_the_proxy_knows_its_own_url(
 
 
 @pytest.mark.parametrize("role", [LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.INTERNAL_USER_VIEW_ONLY])
-def test_discovery_keeps_the_setup_fields_from_other_users(
-    monkeypatch: pytest.MonkeyPatch, role: LitellmUserRoles
-) -> None:
-    monkeypatch.setenv("LITELLM_ENABLE_MCP_CATALOG", "true")
+def test_discovery_keeps_the_setup_fields_from_other_users(role: LitellmUserRoles) -> None:
     assert set(_discover_as(role)) == {"servers", "categories"}
 
 
@@ -12443,37 +12439,32 @@ OWN_ISSUER: Final = "https://sso.example.com"
 
 
 @pytest.mark.parametrize(
-    ("switch", "before", "submitted", "stored"),
+    ("before", "submitted", "stored"),
     [
-        pytest.param("true", {}, VENDOR_ISSUER, False, id="discovered issuer handed back"),
+        pytest.param({}, VENDOR_ISSUER, False, id="discovered issuer handed back"),
         pytest.param(
-            "true",
             {"registration_url": "https://github.com/partners-only/register"},
             VENDOR_ISSUER,
             False,
             id="vendor advertises registration",
         ),
-        pytest.param("true", {"client_id": "customer-app"}, VENDOR_ISSUER, False, id="client already added"),
-        pytest.param("true", {}, OWN_ISSUER, True, id="own issuer"),
-        pytest.param("true", {}, None, True, id="issuer cleared"),
-        pytest.param("true", {"issuer": None}, OWN_ISSUER, True, id="nothing discovered yet"),
-        pytest.param("true", {"issuer_is_anchored": True}, VENDOR_ISSUER, True, id="issuer set by hand earlier"),
+        pytest.param({"client_id": "customer-app"}, VENDOR_ISSUER, False, id="client already added"),
+        pytest.param({}, OWN_ISSUER, True, id="own issuer"),
+        pytest.param({}, None, True, id="issuer cleared"),
+        pytest.param({"issuer": None}, OWN_ISSUER, True, id="nothing discovered yet"),
+        pytest.param({"issuer_is_anchored": True}, VENDOR_ISSUER, True, id="issuer set by hand earlier"),
         pytest.param(
-            "true",
             {"configured_registration_url": "https://broker.example.com/register"},
             VENDOR_ISSUER,
             True,
             id="registration set by hand",
         ),
-        pytest.param("true", {"url": "https://mcp.notion.com/mcp"}, VENDOR_ISSUER, True, id="no client needed"),
-        pytest.param("false", {}, VENDOR_ISSUER, True, id="catalog off"),
-        pytest.param("true", {"preserve": True}, VENDOR_ISSUER, True, id="caller keeps what it sends"),
+        pytest.param({"url": "https://mcp.notion.com/mcp"}, VENDOR_ISSUER, True, id="no client needed"),
+        pytest.param({"preserve": True}, VENDOR_ISSUER, True, id="caller keeps what it sends"),
     ],
 )
 @pytest.mark.asyncio
 async def test_an_edit_that_hands_back_the_discovered_issuer_does_not_store_it(
-    monkeypatch: pytest.MonkeyPatch,
-    switch: str,
     before: dict[str, object],
     submitted: str | None,
     stored: bool,
@@ -12481,7 +12472,6 @@ async def test_an_edit_that_hands_back_the_discovered_issuer_does_not_store_it(
     from litellm.proxy.management_endpoints.mcp_management_endpoints import edit_mcp_server
     from litellm.proxy.mcp_server.db import _prepare_mcp_server_data
 
-    monkeypatch.setenv("LITELLM_ENABLE_MCP_CATALOG", switch)
     registered: Final = MCPServer.model_validate(
         {
             "server_id": "server-1",
@@ -12541,10 +12531,9 @@ async def test_a_client_added_to_a_hand_added_zoom_server_is_stored_with_zooms_a
     added: bool,
 ) -> None:
     from litellm.proxy.management_endpoints.mcp_management_endpoints import edit_mcp_server
-    from litellm.proxy.mcp_server.mcp_catalog import _read_catalog
+    from litellm.proxy.mcp_server.mcp_catalog import load_mcp_catalog
 
-    monkeypatch.setenv("LITELLM_ENABLE_MCP_CATALOG", "true")
-    url: Final = next(preset["url"] for preset in _read_catalog(True)["servers"] if preset["name"] == "zoom")
+    url: Final = next(preset["url"] for preset in load_mcp_catalog()["servers"] if preset["name"] == "zoom")
     registered: Final = MCPServer.model_validate(
         {
             "server_id": "server-1",

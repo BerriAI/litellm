@@ -13,7 +13,6 @@ from types import MappingProxyType
 from typing import Literal
 
 from pydantic import Field, ValidationInfo, field_validator
-from pydantic.json_schema import SkipJsonSchema
 
 from litellm.types.llms.base import LiteLLMPydanticObjectBase
 from litellm.types.mcp import MCPAuthType, MCPCredentials, MCPTransportType
@@ -24,10 +23,6 @@ from litellm.types.mcp_server.mcp_server_manager import (
     PinnedMCPTool,
     parse_pinned_tools,
 )
-
-
-def _is_unset(value: object) -> bool:
-    return value is None
 
 
 class MCPEnvVarScope(str, enum.Enum):
@@ -122,8 +117,10 @@ class LiteLLM_MCPServerTable(LiteLLMPydanticObjectBase):
     byok_api_key_help_url: str | None = None
     has_user_credential: bool | None = None
     connected_app_reachable: bool | None = None
-    needs_oauth_client: SkipJsonSchema[str | None] = Field(default=None, exclude_if=_is_unset)
-    """The vendor whose OAuth client an admin still has to add. Only set while the catalog switch is on."""
+    needs_oauth_client: str | None = Field(
+        default=None,
+        description="The catalog entry of a server whose OAuth client an admin still has to add. Admins only.",
+    )
     source_url: str | None = None
     timeout: float | None = None
     max_concurrent_requests: int | None = None

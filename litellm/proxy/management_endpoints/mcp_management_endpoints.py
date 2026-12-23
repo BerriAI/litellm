@@ -224,7 +224,6 @@ if MCP_AVAILABLE:
     from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
     from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
     from litellm.proxy.mcp_server.audit import audit_mcp_server, audit_mcp_toolset_change
-    from litellm.proxy.mcp_server.catalog_flag import CatalogGatedRoute, mcp_catalog_enabled
     from litellm.proxy.mcp_server.contracts import TargetCatalog
     from litellm.proxy.mcp_server.db import (
         McpIdentifierConflict,
@@ -2418,6 +2417,13 @@ if MCP_AVAILABLE:
             ),
         )
 
+    @router.post(
+        "/server/install",
+        description="Add servers from the MCP catalog by name",
+        dependencies=(Depends(user_api_key_auth),),
+        response_model=MCPConnectorImportResponse,
+        status_code=status.HTTP_200_OK,
+    )
     @management_endpoint_wrapper
     async def install_mcp_servers(
         payload: MCPCatalogInstallRequest,
@@ -2455,17 +2461,6 @@ if MCP_AVAILABLE:
             _mcp_server_names((*stored, *configured)),
             user_api_key_dict,
         )
-
-    router.add_api_route(
-        "/server/install",
-        install_mcp_servers,
-        methods=["POST"],
-        description="Add servers from the MCP catalog by name",
-        dependencies=(Depends(user_api_key_auth),),
-        response_model=MCPConnectorImportResponse,
-        status_code=status.HTTP_200_OK,
-        route_class_override=CatalogGatedRoute,
-    )
 
     @router.post(
         "/server/oauth/session",
@@ -3839,16 +3834,14 @@ if MCP_AVAILABLE:
 
         found: Final = [server for server in in_mode if matches(server)]
         return {
-            "servers": [{**server, "one_click": one_click_refusal(server) is None} for server in found]
-            if mcp_catalog_enabled()
-            else found,
+            "servers": [{**server, "one_click": one_click_refusal(server) is None} for server in found],
             "categories": sorted({server["category"] for server in in_mode}),
             **(
                 {
                     "oauth_callback_url": f"{get_request_base_url(request)}/callback",
                     "proxy_base_url_configured": configured_proxy_base_url() is not None,
                 }
-                if mcp_catalog_enabled() and user_api_key_has_admin_view(user_api_key_dict)
+                if user_api_key_has_admin_view(user_api_key_dict)
                 else {}
             ),
         }
