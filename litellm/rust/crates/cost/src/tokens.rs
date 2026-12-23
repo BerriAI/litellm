@@ -46,7 +46,7 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &TokensQuery) -> PriceOutco
                 header
                     .candidates
                     .iter()
-                    .find_map(|candidate| attempt(source, query, candidate, at, row, lookup))
+                    .find_map(|candidate| attempt(source, query, candidate, at, row, lookup, None))
             })
             .unwrap_or_else(no_row),
         PriceSource::Catalog => header
@@ -55,10 +55,34 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &TokensQuery) -> PriceOutco
             .find_map(|candidate| {
                 let at = source.resolve(candidate)?;
                 let row = source.row(&at)?;
-                attempt(source, query, candidate, &at, row, Lookup::Catalog)
+                attempt(source, query, candidate, &at, row, Lookup::Catalog, None)
             })
             .unwrap_or_else(no_row),
     }
+}
+
+/// Image usage on a catalog row, which `calculate_image_token_cost` prices with `generic_cost_per_token` whatever
+/// the provider
+pub(crate) fn price_image_usage<S: RowSource>(source: &S, query: &TokensQuery) -> PriceOutcome {
+    let header = &query.header;
+    if header.reported.is_some() || header.source != PriceSource::Catalog {
+        return Unpriced::NotPorted(Kind::Image).into();
+    }
+    header
+        .candidates
+        .iter()
+        .find_map(|candidate| {
+            let at = source.resolve(candidate)?;
+            let row = source.row(&at)?;
+            let generic = Some(Rule::Generic);
+            attempt(source, query, candidate, &at, row, Lookup::Catalog, generic)
+        })
+        .unwrap_or_else(|| {
+            Unpriced::NoRow {
+                tried: header.candidates.clone(),
+            }
+            .into()
+        })
 }
 
 /// Prices the call under one candidate's row. `None` where Python's pricing raises, so the next candidate is tried
@@ -69,8 +93,9 @@ fn attempt<S: RowSource>(
     at: &RowRef,
     row: &S::Row,
     lookup: Lookup,
+    forced: Option<Rule>,
 ) -> Option<PriceOutcome> {
-    let rule = match Rule::new(candidate, at, row, lookup, query) {
+    let rule = match forced.map_or_else(|| Rule::new(candidate, at, row, lookup, query), Ok) {
         Ok(rule) => rule,
         Err(kind) => return Some(Unpriced::NotPorted(kind).into()),
     };

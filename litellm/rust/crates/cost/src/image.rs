@@ -65,6 +65,9 @@ pub struct ImageQuery {
     /// The response carries fal.ai's `x-fal-billable-units` header with a usable count
     #[cfg_attr(feature = "serde", serde(default))]
     pub reports_billable_units: bool,
+    /// The response carries `svg_usage`, the tokens a second model spent authoring an SVG
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub svg_authoring: bool,
 }
 
 /// The price of one image at the resolution the request names, tried as written and then in upper case
@@ -169,6 +172,12 @@ enum Rule {
     ResolutionTier,
     /// Volcengine: every returned image at its own size tier's price, plus the input images beyond the free ones
     SizeTierPerImage,
+    /// Gemini and Vertex AI: token usage, else every returned image. Search grounding stays in Python
+    GroundedTokensOrReturnedImages,
+    /// Azure AI: token usage, else the requested images at the output image price
+    TokensOrRequestedImages,
+    /// OpenAI and Azure `gpt-image` models: token usage, and nothing without it
+    TokensOnly,
     /// xAI: a low quality 1k or 2k image at its resolution price, else the first listed unit
     LowQualityResolution,
     /// fal.ai: every returned image at the requested resolution's price. Billable units and the quality and size
@@ -189,11 +198,23 @@ fn rule(header: &Header) -> Rule {
             "runwayml" => Rule::ResolutionTier,
             "volcengine" => Rule::SizeTierPerImage,
             "xai" => Rule::LowQualityResolution,
+            "gemini" => Rule::GroundedTokensOrReturnedImages,
+            "openai" | "azure" if gpt_image(header) => Rule::TokensOnly,
             "fal_ai" => Rule::RequestedResolution,
             _ => Rule::FirstListedUnit,
         },
+        Some(Provider::VertexAi) => Rule::GroundedTokensOrReturnedImages,
+        Some(Provider::AzureAi) => Rule::TokensOrRequestedImages,
         _ => Rule::FirstListedUnit,
     }
+}
+
+/// `_openai_image_cost_from_usage` bills a model named `gpt-image` from its usage
+fn gpt_image(header: &Header) -> bool {
+    header
+        .candidates
+        .first()
+        .is_some_and(|candidate| candidate.model.to_lowercase().contains("gpt-image"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,12 +231,30 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &ImageQuery) -> PriceOutcom
         width: DEFAULT_SIDE,
     });
     let rule = rule(&query.header);
-    if rule == Rule::TokensOrReturnedImages {
-        if query.header.source != PriceSource::Catalog {
+    let by_token = matches!(
+        rule,
+        Rule::TokensOrReturnedImages
+            | Rule::GroundedTokensOrReturnedImages
+            | Rule::TokensOrRequestedImages
+            | Rule::TokensOnly
+    );
+    if by_token {
+        let grounded = query
+            .tokens
+            .as_ref()
+            .is_some_and(|tokens| tokens.usage.web_search.is_some());
+        let stays_in_python = match rule {
+            Rule::GroundedTokensOrReturnedImages => {
+                grounded || query.header.basis.vertex_location.is_some()
+            }
+            Rule::TokensOnly => query.svg_authoring,
+            _ => false,
+        };
+        if query.header.source != PriceSource::Catalog || stays_in_python {
             return Unpriced::NotPorted(Kind::Image).into();
         }
         if let Some(billed) = token_usage(query) {
-            return tokens::price(
+            return tokens::price_image_usage(
                 source,
                 &TokensQuery {
                     header: query.header.clone(),
@@ -241,7 +280,21 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &ImageQuery) -> PriceOutcom
         let lists_output = quote.rate(&OUTPUT_IMAGE).is_some();
         match rule {
             Rule::FirstListedUnit => {}
-            Rule::ReturnedImages | Rule::TokensOrReturnedImages => {
+            Rule::TokensOnly => return Billed::Charges(Vec::new()),
+            Rule::TokensOrRequestedImages => {
+                let images = query.images.unwrap_or(query.returned_images);
+                return match (lists_output, quote.rate(&INPUT_PIXEL).is_some()) {
+                    (true, _) => Billed::Charges(vec![Charge::completion(
+                        OUTPUT_IMAGE,
+                        Quantity::Count(images),
+                    )]),
+                    (false, true) => Billed::NotPorted,
+                    (false, false) => Billed::Charges(Vec::new()),
+                };
+            }
+            Rule::ReturnedImages
+            | Rule::TokensOrReturnedImages
+            | Rule::GroundedTokensOrReturnedImages => {
                 return Billed::Charges(lists_output.then_some(returned).into_iter().collect());
             }
             Rule::ResolutionTier => {
@@ -362,10 +415,11 @@ fn token_usage(query: &ImageQuery) -> Option<TokenUsage> {
 mod tests {
     use rstest::rstest;
 
+    use super::ImageTokens;
     use super::{INPUT_IMAGE, INPUT_PIXEL, ImageQuery, OUTPUT_IMAGE, PixelSize, price};
     use crate::price::{ImageSize, Meter, OutputUnit};
-    use crate::query::Provider;
-    use crate::testing::{TestSource, candidate, header, total_of, unit_row};
+    use crate::query::{Provider, TokenUsage};
+    use crate::testing::{TestSource, candidate, header, total_of, unit_row, usage};
 
     fn request(images: Option<u64>, size: Option<(u64, u64)>) -> ImageQuery {
         let provider = || Provider::Other("openai".into());
@@ -386,6 +440,7 @@ mod tests {
             resolution: None,
             edit: false,
             reports_billable_units: false,
+            svg_authoring: false,
         }
     }
 
@@ -407,6 +462,7 @@ mod tests {
             resolution: None,
             edit: false,
             reports_billable_units: false,
+            svg_authoring: false,
         }
     }
 
@@ -504,6 +560,94 @@ mod tests {
             (Meter::Output(OutputUnit::BillableUnit), 0.125),
         ];
         let source = TestSource::with_row("flux", unit_row(&rates));
+        let total = match price(&source, &query) {
+            crate::receipt::PriceOutcome::Priced(receipt) => Some(receipt.total),
+            crate::receipt::PriceOutcome::Unpriced(_) => None,
+        };
+        assert_eq!(total, expected);
+    }
+
+    fn with_usage(provider: Provider, model: &str, usage: TokenUsage) -> ImageQuery {
+        ImageQuery {
+            header: header(vec![candidate(provider, model)]),
+            tokens: Some(ImageTokens {
+                usage,
+                unitemized_output: 0,
+                itemized: true,
+            }),
+            ..returned("unused", 2, 0)
+        }
+    }
+
+    fn other(name: &str) -> Provider {
+        Provider::Other(name.into())
+    }
+
+    fn grounded() -> TokenUsage {
+        TokenUsage {
+            web_search: Some(crate::query::WebSearchUse {
+                requests: 1,
+                context: None,
+            }),
+            ..usage(10, 20)
+        }
+    }
+
+    fn in_region(query: ImageQuery) -> ImageQuery {
+        let mut query = query;
+        query.header.basis.vertex_location = Some("us-central1".into());
+        query
+    }
+
+    #[rstest]
+    #[case::gemini_bills_usage_by_token(
+        with_usage(other("gemini"), "flux", usage(10, 20)),
+        Some(50.0)
+    )]
+    #[case::vertex_ai_bills_usage_by_token(
+        with_usage(Provider::VertexAi, "flux", usage(10, 20)),
+        Some(50.0)
+    )]
+    #[case::azure_ai_bills_usage_by_token(
+        with_usage(Provider::AzureAi, "flux", usage(10, 20)),
+        Some(50.0)
+    )]
+    #[case::openai_gpt_image_bills_usage_by_token(
+        with_usage(other("openai"), "GPT-Image-9", usage(10, 20)),
+        Some(50.0)
+    )]
+    #[case::openai_gpt_image_without_usage_is_free(
+        with_usage(other("openai"), "gpt-image-9", usage(0, 0)),
+        Some(0.0)
+    )]
+    #[case::gemini_without_usage_bills_returned_images(
+        with_usage(other("gemini"), "flux", usage(0, 0)),
+        Some(1.0)
+    )]
+    #[case::azure_ai_without_usage_bills_requested_images(
+        with_usage(Provider::AzureAi, "flux", usage(0, 0)),
+        Some(4.5)
+    )]
+    #[case::grounded_gemini_stays_in_python(with_usage(other("gemini"), "flux", grounded()), None)]
+    #[case::vertex_ai_in_a_region_stays_in_python(
+        in_region(with_usage(Provider::VertexAi, "flux", usage(10, 20))),
+        None
+    )]
+    #[case::svg_authoring_stays_in_python(
+        ImageQuery { svg_authoring: true, ..with_usage(other("openai"), "gpt-image-9", usage(10, 20)) },
+        None
+    )]
+    fn a_token_priced_image_provider_bills_usage_before_images(
+        #[case] query: ImageQuery,
+        #[case] expected: Option<f64>,
+    ) {
+        let rates = [
+            (Meter::TEXT_INPUT, 1.0),
+            (Meter::TEXT_OUTPUT, 2.0),
+            (OUTPUT_IMAGE, 0.5),
+        ];
+        let model = &*query.header.candidates[0].model;
+        let source = TestSource::with_row(model, unit_row(&rates));
         let total = match price(&source, &query) {
             crate::receipt::PriceOutcome::Priced(receipt) => Some(receipt.total),
             crate::receipt::PriceOutcome::Unpriced(_) => None,

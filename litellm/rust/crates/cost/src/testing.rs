@@ -498,6 +498,9 @@ fn fixture_price(key: &str) -> Option<(Meter, ServiceTier, Band)> {
         "input_cost_per_audio_token" => {
             Meter::Input(InputUnit::Token(crate::price::TokenKind::Audio))
         }
+        "input_cost_per_image_token" => Meter::Input(crate::price::InputUnit::Token(
+            crate::price::TokenKind::Image,
+        )),
         "output_cost_per_image_token" => {
             Meter::Output(OutputUnit::Token(crate::price::TokenKind::Image))
         }

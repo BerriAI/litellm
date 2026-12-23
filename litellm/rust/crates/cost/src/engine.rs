@@ -161,6 +161,7 @@ mod parity {
                 quality: case["quality"].as_str().map(Into::into),
                 resolution: case["resolution"].as_str().map(Into::into),
                 edit: case["edit"] == true,
+                svg_authoring: false,
                 reports_billable_units: case["reports_billable_units"] == true,
                 ratio: case["ratio"].as_str().map(Into::into),
                 requested_size: case["size"].as_str().map(Into::into),
@@ -509,6 +510,41 @@ mod parity {
         "image",
         "fal_ai_resolution_without_reported_units"
     )]
+    #[case::image_gemini_unitemized_output_is_image_tokens(
+        "image",
+        "gemini_unitemized_output_is_image_tokens"
+    )]
+    #[case::image_gemini_itemized_output("image", "gemini_itemized_output")]
+    #[case::image_gemini_no_usage_bills_each_image("image", "gemini_no_usage_bills_each_image")]
+    #[case::image_vertex_ai_unitemized_output_is_image_tokens(
+        "image",
+        "vertex_ai_unitemized_output_is_image_tokens"
+    )]
+    #[case::image_vertex_ai_itemized_output("image", "vertex_ai_itemized_output")]
+    #[case::image_azure_ai_unitemized_output_is_image_tokens(
+        "image",
+        "azure_ai_unitemized_output_is_image_tokens"
+    )]
+    #[case::image_azure_ai_itemized_output("image", "azure_ai_itemized_output")]
+    #[case::image_azure_ai_flat_price_bills_requested_images(
+        "image",
+        "azure_ai_flat_price_bills_requested_images"
+    )]
+    #[case::image_azure_ai_flat_price_bills_returned_images(
+        "image",
+        "azure_ai_flat_price_bills_returned_images"
+    )]
+    #[case::image_azure_ai_token_row_without_usage_is_free(
+        "image",
+        "azure_ai_token_row_without_usage_is_free"
+    )]
+    #[case::image_openai_gpt_image_unitemized_output("image", "openai_gpt_image_unitemized_output")]
+    #[case::image_openai_gpt_image_itemized_output("image", "openai_gpt_image_itemized_output")]
+    #[case::image_openai_gpt_image_without_usage_is_free(
+        "image",
+        "openai_gpt_image_without_usage_is_free"
+    )]
+    #[case::image_azure_gpt_image_itemized_output("image", "azure_gpt_image_itemized_output")]
     #[case::session_closed_live_voice_session("session", "closed_live_voice_session")]
     #[case::session_reported_seconds_of_an_open_session(
         "session",
