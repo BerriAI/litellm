@@ -23135,5 +23135,92 @@
       "findProblems": "Find what needs fixing",
       "nextRun": "Insights for the next run"
     }
+  },
+  "vscodeCopilot": {
+    "description": "Put every developer's Copilot Chat in VS Code behind the gateway, then see who is connected and what it cost",
+    "tabs": {
+      "rollout": "Rollout",
+      "developers": "Developers",
+      "spend": "Spend by team"
+    },
+    "rollout": {
+      "settingsTitle": "Rollout settings",
+      "settingsDescription": "Choose what every developer's VS Code is allowed to do",
+      "gatewayUrl": "Gateway URL",
+      "gatewayUrlHint": "Filled in for the developer and locked",
+      "signIn": "Sign-in",
+      "signInHint": "No virtual keys are handed out",
+      "signInSso": "SSO",
+      "signInKey": "Virtual key",
+      "lockConnection": "Models come from the gateway only",
+      "lockConnectionHint": "Developers cannot add their own endpoints or keys",
+      "hideModels": "Hide models that bypass the gateway",
+      "hideModelsHint": "Built-in Copilot models are removed from the picker",
+      "connectSeat": "Connect each developer's Copilot seat",
+      "connectSeatHint": "Needed for the {{count}} Copilot seat models on this gateway",
+      "policyTitle": "Managed policy",
+      "policyDescription": "Push with Intune, Jamf, or Group Policy. {{count}} developers are in scope",
+      "copy": "Copy policy for MDM",
+      "copied": "Copied",
+      "downloadMobileconfig": "Download .mobileconfig",
+      "downloadAdmx": "Download .admx"
+    },
+    "developers": {
+      "updated": "Updated {{time}}",
+      "stats": {
+        "inRollout": "developers in the rollout",
+        "connected": "connected and sending requests",
+        "needAttention": "need attention",
+        "bypassed": "requests that bypassed the gateway",
+        "notMeasured": "Not measured"
+      },
+      "filters": {
+        "all": "All",
+        "connected": "Connected",
+        "notSignedIn": "Not signed in",
+        "seatNotConnected": "Copilot seat not connected",
+        "failing": "Requests failing"
+      },
+      "columns": {
+        "developer": "Developer",
+        "team": "Team",
+        "extension": "Extension",
+        "status": "Status",
+        "reason": "What is wrong",
+        "lastRequest": "Last request",
+        "action": "Action"
+      },
+      "status": {
+        "connected": "Connected",
+        "notSignedIn": "Not signed in",
+        "seatNotConnected": "Seat not connected",
+        "failing": "Requests failing"
+      },
+      "showing": "Showing {{shown}} of {{total}}",
+      "seeSpend": "See spend by team",
+      "search": "Search developers",
+      "empty": "No developers match"
+    },
+    "spend": {
+      "period": "{{range}}",
+      "export": "Export CSV",
+      "stats": {
+        "spend": "spend through the gateway",
+        "requests": "requests",
+        "routed": "developers routed through the gateway",
+        "avg": "average spend per connected developer"
+      },
+      "routedValue": "{{connected}} of {{total}}",
+      "columns": {
+        "team": "Team",
+        "developers": "Connected developers",
+        "requests": "Requests",
+        "spend": "Spend",
+        "perDeveloper": "Spend per developer",
+        "share": "Share of spend"
+      },
+      "total": "Total",
+      "note": "Copilot seat models are billed by GitHub and count as $0.00 of gateway spend. Their requests are still counted"
+    }
   }
 }

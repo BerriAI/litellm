@@ -69,6 +69,7 @@ import {
   User,
   Users,
   FileCode2,
+  Code2,
   Wallet,
   Wrench,
   Workflow,
@@ -458,6 +459,14 @@ const menuGroups: MenuGroup[] = [
         page: "model-hub-table",
         label: "shell.nav.items.aiHub",
         icon: <LayoutGrid {...ICON} />,
+      },
+      {
+        key: "vscode-copilot",
+        page: "vscode-copilot",
+        label: null,
+        untranslatedLabel: productNames.vscodeCopilot,
+        icon: <Code2 {...ICON} />,
+        roles: all_admin_roles,
       },
       {
         key: "caching",
