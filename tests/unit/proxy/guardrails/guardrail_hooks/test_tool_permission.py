@@ -2099,6 +2099,13 @@ class TestToolPermissionGuardrailContainerUploads:
         assert await self._deployment_call(guardrail, request, call_type) == request
 
     @pytest.mark.asyncio
+    async def test_lets_through_a_request_with_no_model_to_route(self) -> None:
+        guardrail = self._guardrail([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}])
+        request = {key: value for key, value in self._request().items() if key != "model"}
+
+        assert await self._deployment_call(guardrail, request) == request
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("rules", "tools"),
         [
