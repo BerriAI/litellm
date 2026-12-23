@@ -262,10 +262,12 @@ class StandardBuiltInToolCostTracking:
         """
         Providers without their own calculator but whose usage carries server_tool_use.web_search_requests
         (OpenAI-compatible providers that report a per-tool count) are billed that many calls on the per-call path.
+        A reported zero means no search ran, as when only tool search was used, so it bills nothing
+        rather than falling back to counting calls in the response.
         """
         reported: Final = None if usage is None else get_web_search_requests_from_usage(usage)
-        if isinstance(reported, int) and not isinstance(reported, bool) and reported > 0:
-            return reported
+        if isinstance(reported, int) and not isinstance(reported, bool):
+            return max(reported, 0)
         return StandardBuiltInToolCostTracking._count_web_search_calls(response_object)
 
     @staticmethod

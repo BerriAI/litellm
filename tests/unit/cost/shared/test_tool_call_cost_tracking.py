@@ -1683,3 +1683,30 @@ def test_bedrock_search_result_citations_add_no_web_search_cost(local_model_cost
     ) == pytest.approx(
         litellm.completion_cost(completion_response=cited_response(None), model=model, custom_llm_provider="bedrock")
     )
+
+
+@pytest.mark.parametrize("web_search_requests", [0, 1, 3])
+def test_bedrock_claude_web_search_fee_follows_reported_request_count(
+    local_model_cost_map, web_search_requests: int
+) -> None:
+    """A Bedrock Claude response that only used tool search reports web_search_requests as 0, and
+    that reported zero must bill no web search fee, while a positive count bills per request."""
+    model: Final = "global.anthropic.claude-sonnet-5-5"
+    rate: Final = litellm.get_model_info(model, custom_llm_provider="bedrock")["search_context_cost_per_query"][
+        "search_context_size_medium"
+    ]
+
+    def total_cost(server_tool_use: ServerToolUse | None) -> float:
+        usage: Final = Usage(
+            prompt_tokens=1000, completion_tokens=100, total_tokens=1100, server_tool_use=server_tool_use
+        )
+        return litellm.completion_cost(
+            completion_response=ModelResponse(model=model, usage=usage),
+            model=model,
+            custom_llm_provider="bedrock",
+        )
+
+    fee: Final = total_cost(
+        ServerToolUse(web_search_requests=web_search_requests, tool_search_requests=1)
+    ) - total_cost(None)
+    assert fee == pytest.approx(web_search_requests * rate)
