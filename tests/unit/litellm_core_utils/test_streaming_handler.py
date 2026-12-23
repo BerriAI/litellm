@@ -3097,6 +3097,37 @@ def test_non_string_finish_reason_sent_with_the_last_content_delta_still_ends_th
     assert streamed == [(" loop", None), (None, "stop")]
 
 
+def test_non_dict_provider_fields_sent_with_a_backend_finish_reason_still_end_the_stream(logging_obj: Logging) -> None:
+    logging_obj.model_call_details["custom_llm_provider"] = "openai"
+    response: Final = CustomStreamWrapper(
+        completion_stream=iter(
+            [
+                ModelResponseStream(
+                    id="chatcmpl-finish-with-content",
+                    created=1742056047,
+                    model="qwen",
+                    object="chat.completion.chunk",
+                    choices=[
+                        StreamingChoices.model_construct(
+                            index=0,
+                            delta=Delta(content=" loop", role="assistant"),
+                            finish_reason="repetition",
+                            provider_specific_fields="looping",
+                        )
+                    ],
+                )
+            ]
+        ),
+        model="qwen",
+        logging_obj=logging_obj,
+        custom_llm_provider="openai",
+    )
+
+    streamed: Final = [(chunk.choices[0].delta.content, chunk.choices[0].finish_reason) for chunk in response]
+
+    assert streamed == [(" loop", None), (None, "stop")]
+
+
 @pytest.mark.parametrize(
     ("upstream_finish_reason", "expected"),
     [("stop", "tool_calls"), ("eos", "tool_calls"), ("repetition", "tool_calls"), ("max_tokens", "length")],

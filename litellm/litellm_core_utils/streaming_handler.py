@@ -424,6 +424,16 @@ def _non_null_upstream_choice_fields(upstream_chunk: object, fields: Sequence[st
     )
 
 
+def _provider_specific_fields_sent(choice: StreamingChoices) -> Mapping[str, object] | None:
+    sent: Final[object] = getattr(choice, "provider_specific_fields", None)
+    if not sent:
+        return {}
+    try:
+        return _PROVIDER_SPECIFIC_FIELDS.validate_python(sent)
+    except ValidationError:
+        return None
+
+
 def _apply_choice_fields(choice: StreamingChoices, fields: Mapping[str, object]) -> None:
     for field, value in fields.items():
         setattr(choice, field, value)
@@ -2838,16 +2848,11 @@ class CustomStreamWrapper:
             mapped_finish_reason, model_response.choices[0].index
         )
         self._apply_finish_choice_fields(model_response.choices[0])
-        if sent_finish_reason != mapped_finish_reason:
-            sent_choice_fields: Final[object] = getattr(model_response.choices[0], "provider_specific_fields", None)
+        sent_provider_fields: Final = _provider_specific_fields_sent(model_response.choices[0])
+        if sent_finish_reason != mapped_finish_reason and sent_provider_fields is not None:
             _apply_choice_fields(
                 model_response.choices[0],
-                {
-                    "provider_specific_fields": {
-                        **(_PROVIDER_SPECIFIC_FIELDS.validate_python(sent_choice_fields) if sent_choice_fields else {}),
-                        "native_finish_reason": sent_finish_reason,
-                    }
-                },
+                {"provider_specific_fields": {**sent_provider_fields, "native_finish_reason": sent_finish_reason}},
             )
         close_tag: Final = self._close_open_think_block()
         if close_tag is not None:
