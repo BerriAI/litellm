@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Coroutine, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from itertools import chain
 from types import MappingProxyType
@@ -716,6 +716,12 @@ async def _run_model_health_check(model: dict):
     )
 
 
+async def _start_probe_then_yield(probe: Coroutine[object, object, object]) -> asyncio.Task[object]:
+    task: Final = asyncio.create_task(probe)
+    await asyncio.sleep(0)
+    return task
+
+
 async def _run_health_checks_with_bounded_concurrency(models: list, concurrency_limit: int) -> tuple[list[object], int]:
     """
     Run health checks with at most `concurrency_limit` active tasks.
@@ -779,10 +785,7 @@ async def _perform_health_check(
         dispatch_mode = "bounded"
         results, peak_in_flight = await _run_health_checks_with_bounded_concurrency(model_list, max_concurrency)
     else:
-        tasks: Final[list[asyncio.Task]] = []
-        for model in model_list:
-            tasks.append(asyncio.create_task(_run_model_health_check(model)))
-            await asyncio.sleep(0)
+        tasks: Final = tuple([await _start_probe_then_yield(_run_model_health_check(model)) for model in model_list])
         peak_in_flight = len(tasks)
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
