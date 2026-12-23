@@ -6,7 +6,7 @@ import { useTranslation } from "react-i18next";
 import { Copy, MoreHorizontal, Pencil, Trash2 } from "lucide-react";
 
 import { CredentialItem } from "@/components/networking";
-import { getProviderLogoAndName } from "@/components/provider_info_helpers";
+import { getCredentialProviderInfo } from "@/components/provider_info_helpers";
 import { DataTableSortHeader } from "@/components/shared/DataTable";
 import { credentialLabel } from "@/components/shared/credentialOptions";
 import { IdentityCell, StatusBadge } from "@/components/shared/table_cells";
@@ -32,7 +32,7 @@ function CredentialProviderCell({ provider, federated }: { provider: string | un
   if (!provider) {
     return <span className="text-sm text-muted-foreground">-</span>;
   }
-  const { displayName, logo } = getProviderLogoAndName(provider);
+  const { displayName, logo } = getCredentialProviderInfo(provider);
   return (
     <div className="flex items-center gap-2">
       {logo ? (

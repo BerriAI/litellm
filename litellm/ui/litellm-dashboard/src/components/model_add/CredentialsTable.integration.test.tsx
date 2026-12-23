@@ -6,16 +6,6 @@ import { fireEvent, render, screen, within } from "../../../tests/test-utils";
 
 import CredentialsTable from "./CredentialsTable";
 
-vi.mock("@/components/provider_info_helpers", () => ({
-  getProviderLogoAndName: (provider: string) => {
-    const providerMap: Record<string, { displayName: string; logo: string }> = {
-      openai: { displayName: "OpenAI", logo: "/openai-logo.png" },
-      azure: { displayName: "Azure", logo: "/azure-logo.png" },
-    };
-    return providerMap[provider] || { displayName: provider, logo: "" };
-  },
-}));
-
 const mockCredentials: CredentialItem[] = [
   {
     credential_name: "b-openai-key",
@@ -268,6 +258,21 @@ describe("CredentialsTable", () => {
       expect(screen.queryByText("Payments Chat")).not.toBeInTheDocument();
     });
 
+    it("keeps both old and new credentials under one CoreWeave filter", async () => {
+      const user = userEvent.setup();
+      const credentials = ["wandb", "COREWEAVE"].map((provider) => ({
+        credential_name: `${provider}-key`,
+        credential_values: {},
+        credential_info: { custom_llm_provider: provider },
+      }));
+      render(<CredentialsTable {...defaultProps} credentials={credentials} />);
+
+      expect(screen.getAllByText("CoreWeave")).toHaveLength(2);
+      await chooseProviders(user, "CoreWeave");
+      expect(screen.getByText("wandb-key")).toBeInTheDocument();
+      expect(screen.getByText("COREWEAVE-key")).toBeInTheDocument();
+    });
+
     it("should keep only the rows whose provider is selected", async () => {
       const user = userEvent.setup();
       renderFilterable();
@@ -281,7 +286,7 @@ describe("CredentialsTable", () => {
     it("should keep rows from every selected provider", async () => {
       const user = userEvent.setup();
       renderFilterable();
-      await chooseProviders(user, "Azure", "anthropic");
+      await chooseProviders(user, "Azure", "Anthropic");
 
       expect(screen.getByText("Payments Foundry")).toBeInTheDocument();
       expect(screen.getByText("support-anthropic-key")).toBeInTheDocument();

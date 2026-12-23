@@ -17,7 +17,7 @@ vi.mock("../networking", async () => {
   return {
     ...actual,
     getProviderCreateMetadata: vi.fn().mockResolvedValue([
-      ...metadata.filter((provider) => provider.provider === "BIGMODEL"),
+      ...metadata.filter(({ provider }) => ["BIGMODEL", "COREWEAVE", "WANDB"].includes(provider)),
       {
         provider: "OpenAI",
         provider_display_name: Providers.OpenAI,
@@ -167,6 +167,41 @@ const chooseProvider = async (user: ReturnType<typeof userEvent.setup>, provider
   const options = await screen.findAllByRole("option");
   await user.click(options.find((option) => option.textContent === provider) ?? options[0]);
 };
+
+describe("CoreWeave credentials", () => {
+  it("finds the same CoreWeave option by its current and legacy names", async () => {
+    const user = userEvent.setup();
+    renderModal();
+    const provider = screen.getByRole("combobox", { name: /Provider/ });
+    for (const query of ["CoreWeave", "wandb", "W&B"]) {
+      await user.clear(provider);
+      await user.type(provider, query);
+      expect(await screen.findByRole("option")).toHaveTextContent(/^CoreWeave$/);
+    }
+    await user.click(screen.getByRole("option"));
+    expect(await screen.findByLabelText("Forge API Key")).toBeInTheDocument();
+  });
+
+  it("keeps the original provider when editing a wandb credential", async () => {
+    const user = userEvent.setup();
+    const onSubmit = renderModal({
+      mode: "edit",
+      existingCredential: {
+        credential_name: "legacy",
+        credential_info: { custom_llm_provider: "wandb" },
+        credential_values: { api_key: "******" },
+      },
+    });
+    expect(screen.getByRole("combobox", { name: /Provider/ })).toHaveValue("CoreWeave");
+    await screen.findByLabelText("API Key");
+    fill("Display Name:", "Updated");
+    await user.click(screen.getByRole("button", { name: "Update Credential" }));
+    expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({ custom_llm_provider: "wandb", display_name: "Updated", credential_values: {} }),
+      [],
+    );
+  });
+});
 
 describe("CredentialModal with BigModel metadata", () => {
   it("requires a masked API key and shows the default base", async () => {

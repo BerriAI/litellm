@@ -6,6 +6,7 @@ import {
   getPlaceholder,
   getProviderLogoAndName,
   getProviderModels,
+  getProviderPickerOptions,
   providerLogoMap,
   provider_map,
   resolveLitellmProviderSlug,
@@ -57,9 +58,11 @@ describe("provider_info_helpers", () => {
     expect(getProviderModels("PERPLEXITY_ORCHESTRATOR", BUNDLED_MODEL_MAP).sort()).toEqual(orchestratorModels.sort());
   });
 
-  it("lists both CoreWeave routes and keeps their model prefixes separate", () => {
+  it("uses the CoreWeave logo for both routes and keeps their model prefixes separate", () => {
     const metadata = PROVIDER_CREATE_FIELDS.find((provider) => provider.provider === "COREWEAVE");
     expect(getProviderLogoAndName("coreweave").displayName).toBe(metadata?.provider_display_name);
+    expect(getProviderLogoAndName("coreweave").logo).toContain("coreweave");
+    expect(getProviderLogoAndName("wandb").logo).toBe(getProviderLogoAndName("coreweave").logo);
     const legacy = PROVIDER_CREATE_FIELDS.find((provider) => provider.provider === "WANDB");
     expect(getProviderLogoAndName("wandb").displayName).toBe("CoreWeave (wandb)");
     expect(legacy?.provider_display_name).toBe(Providers.WANDB);
@@ -68,6 +71,11 @@ describe("provider_info_helpers", () => {
     const placeholder = getPlaceholder("COREWEAVE");
     expect(getProviderModels("COREWEAVE", BUNDLED_MODEL_MAP)).toContain(placeholder);
     expect(getProviderModels("WANDB", BUNDLED_MODEL_MAP)).not.toContain(placeholder);
+  });
+
+  it("keeps CoreWeave selectable when an older proxy only offers wandb", () => {
+    const options = [{ value: "WANDB", label: "Wandb" }];
+    expect(getProviderPickerOptions(options, null)).toMatchObject([{ value: "WANDB", label: "CoreWeave" }]);
   });
 
   it("resolves BigModel metadata, name, logo and model placeholder", () => {
@@ -301,7 +309,6 @@ describe("provider_info_helpers", () => {
         Providers.Cognition,
         Providers.COMPACTIFAI,
         Providers.CORALBRICKS,
-        Providers.COREWEAVE,
         Providers.DATAROBOT,
         Providers.DOCKER_MODEL_RUNNER,
         Providers.DOTPROMPT,
@@ -323,7 +330,6 @@ describe("provider_info_helpers", () => {
         Providers.PREDIBASE,
         Providers.Sail,
         Providers.StreamLake,
-        Providers.WANDB,
         Providers.ZAI,
         Providers.ZeroGPU,
       ];
