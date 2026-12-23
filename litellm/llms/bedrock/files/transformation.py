@@ -396,13 +396,32 @@ _BATCH_RECORD_CONVERSION_ERRORS: Final = (
     LookupError,
     TypeError,
     ValueError,
-    BadRequestError,
     AnthropicError,
+    httpx.HTTPError,
+    httpx.InvalidURL,
 )
 
 
+def _batch_line_message(line_number: int, problem: str) -> str:
+    return f"Batch input file line {line_number} {problem}"
+
+
 def _batch_line_error(line_number: int, problem: str) -> BedrockError:
-    return _client_error(f"Batch input file line {line_number} {problem}")
+    return _client_error(_batch_line_message(line_number, problem))
+
+
+def _unconvertible_line_problem(reason: str) -> str:
+    return f"could not be converted to a Bedrock batch record: {reason}"
+
+
+def _refused_batch_line_error(line_number: int, error: BadRequestError) -> BadRequestError:
+    reason: Final = (
+        str(error).removeprefix("litellm.UnsupportedParamsError: ").removeprefix("litellm.BadRequestError: ")
+    )
+    message: Final = _batch_line_message(line_number, _unconvertible_line_problem(reason))
+    if isinstance(error, UnsupportedParamsError):
+        return UnsupportedParamsError(message=message, model=error.model, llm_provider="bedrock")
+    return BadRequestError(message=message, model=error.model, llm_provider="bedrock")
 
 
 class _S3MediaInBatchRecord(ValueError):
@@ -460,7 +479,9 @@ def _load_batch_line(line_number: int, line: str) -> object:
     try:
         return _DECODED_JSON.validate_python(json.loads(line))
     except json.JSONDecodeError as e:
-        raise _batch_line_error(line_number, f"is not valid JSON: {e.msg} at column {e.colno}") from e
+        raise _batch_line_error(
+            line_number, f"is not valid JSON: {e.msg.removesuffix(' at')} at column {e.colno}"
+        ) from e
     except (ValueError, RecursionError) as e:
         raise _batch_line_error(line_number, f"could not be parsed: {e}") from e
 
@@ -1324,10 +1345,10 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
             )
         except _S3MediaInBatchRecord as e:
             raise _batch_line_error(batch_input_line.line_number, str(e)) from e
+        except BadRequestError as e:
+            raise _refused_batch_line_error(batch_input_line.line_number, e) from e
         except _BATCH_RECORD_CONVERSION_ERRORS as e:
-            raise _batch_line_error(
-                batch_input_line.line_number, f"could not be converted to a Bedrock batch record: {e}"
-            ) from e
+            raise _batch_line_error(batch_input_line.line_number, _unconvertible_line_problem(str(e))) from e
 
     def _transform_openai_batch_record(
         self,
