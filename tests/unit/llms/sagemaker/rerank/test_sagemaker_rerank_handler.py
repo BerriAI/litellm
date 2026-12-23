@@ -511,15 +511,16 @@ async def test_an_async_rerank_whose_timeout_runs_out_between_batches_answers_ti
 _REFRESH_GIVES_UP_AFTER_SECONDS: Final = 30
 _CREDENTIAL_PROCESS_HELD_BY_THE_EVENT_LOOP: Final = f"""
 import json
+import os
 import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 here = Path(__file__).parent
-(here / "refreshing").touch()
+(here / f"refreshing-{{os.getpid()}}").touch()
 gives_up_at = time.monotonic() + {_REFRESH_GIVES_UP_AFTER_SECONDS}
-while not (here / "event_loop_ran").exists():
+while not (here / f"event_loop_ran-{{os.getpid()}}").exists():
     if time.monotonic() > gives_up_at:
         sys.exit("the event loop did not run while the credentials were refreshing")
     time.sleep(0.01)
@@ -533,10 +534,11 @@ print(json.dumps({{
 """
 
 
-async def _let_the_refresh_finish_from_the_event_loop(directory: Path, rerank: "asyncio.Future[object]") -> None:
-    while not (directory / "refreshing").exists() and not rerank.done():
+async def _let_every_refresh_finish_from_the_event_loop(directory: Path, rerank: "asyncio.Future[object]") -> None:
+    while not rerank.done():
+        for refreshing in directory.glob("refreshing-*"):
+            (directory / refreshing.name.replace("refreshing", "event_loop_ran")).touch()
         await asyncio.sleep(0.01)
-    (directory / "event_loop_ran").touch()
 
 
 @pytest.mark.asyncio
@@ -570,7 +572,7 @@ async def test_async_rerank_signs_off_the_event_loop_so_a_slow_credential_refres
             client=AsyncHTTPHandler(client=async_client),
         )
     )
-    await _let_the_refresh_finish_from_the_event_loop(tmp_path, rerank)
+    await _let_every_refresh_finish_from_the_event_loop(tmp_path, rerank)
     await rerank
     await async_client.aclose()
 
