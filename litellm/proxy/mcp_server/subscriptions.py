@@ -287,16 +287,29 @@ class _RelayStart:
 _SILENT_UPSTREAM_TTL_SECONDS: Final = 60.0
 
 
+_SILENT_UPSTREAM_LIMIT: Final = 1024
+
+
 @dataclass
 class _SilentUpstreams:
     seen_at: Mapping[tuple[str, str], float] = field(default_factory=lambda: MappingProxyType({}))
 
-    def remembers(self, upstream: tuple[str, str]) -> bool:
-        return time.monotonic() - self.seen_at.get(upstream, float("-inf")) < _SILENT_UPSTREAM_TTL_SECONDS
+    def remembers(self, upstream: tuple[str, str], requested: SubscriptionFilter) -> bool:
+        return (
+            not requested.resource_subscriptions
+            and time.monotonic() - self.seen_at.get(upstream, float("-inf")) < _SILENT_UPSTREAM_TTL_SECONDS
+        )
 
     def remember(self, upstream: tuple[str, str], requested: SubscriptionFilter) -> None:
-        if not requested.resource_subscriptions:
-            self.seen_at = {**self.seen_at, upstream: time.monotonic()}
+        if requested.resource_subscriptions:
+            return
+        now: Final = time.monotonic()
+        recent: Final = tuple(
+            (key, seen)
+            for key, seen in self.seen_at.items()
+            if key != upstream and now - seen < _SILENT_UPSTREAM_TTL_SECONDS
+        )
+        self.seen_at = {**dict(recent[1 - _SILENT_UPSTREAM_LIMIT :]), upstream: now}
 
     def forget(self, upstream: tuple[str, str]) -> None:
         self.seen_at = {key: seen for key, seen in self.seen_at.items() if key != upstream}
@@ -818,7 +831,9 @@ class GatewaySubscriptions:
             reached: Final = anyio.Event()
             start: Final = _RelayStart(task_status)
             upstream: Final = (configuration_identity(target.server), target.credential)
-            if ctx.protocol_version != "2026-07-28" and self._silent_upstreams.remembers(upstream):
+            if ctx.protocol_version != "2026-07-28" and self._silent_upstreams.remembers(
+                upstream, params.notifications
+            ):
                 start.announce(SubscriptionFilter())
                 _end_relay(target, ended, lost)
                 return

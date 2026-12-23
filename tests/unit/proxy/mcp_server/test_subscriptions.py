@@ -1611,6 +1611,37 @@ async def test_an_upstream_that_offers_no_notifications_is_not_reconnected_for_e
 
 
 @pytest.mark.asyncio
+async def test_a_legacy_resource_subscription_still_reaches_an_upstream_remembered_as_offering_no_notifications(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(subscriptions.time, "monotonic", Mock(return_value=1_000.0))
+    client: Final = Mock(spec=MCPClient)
+    client.run_with_session = AsyncMock(side_effect=_offer_no_notifications)
+    server: Final = MCPServer(server_id="silent", name="silent", url="http://localhost/mcp", transport="http")
+    target: Final = subscriptions.SubscriptionTarget(server, client, "synthetic-fingerprint")
+
+    async def resolve(_: OperationContext) -> tuple[subscriptions.SubscriptionTarget, ...]:
+        return (target,)
+
+    service: Final = subscriptions.GatewaySubscriptions(resolve_targets=resolve)
+    caller: Final = OperationContext(_caller=UserAPIKeyAuth(user_id="alice"))
+    authorization: Final = subscriptions.SubscriptionAuthorization(
+        caller, AsyncMock(return_value=caller), lambda *_: "alice"
+    )
+    session: Final = Mock(spec=ServerSession)
+    session.client_params = Mock()
+    legacy: Final = context(session, "2025-11-25")
+    listener: Final = asyncio.create_task(service.legacy_session(legacy, authorization))
+    try:
+        with pytest.raises(MCPError):
+            await asyncio.wait_for(service.legacy_resource(legacy, "test://value", subscribe=True), 1)
+        assert client.run_with_session.await_count == 2
+    finally:
+        listener.cancel()
+        await asyncio.gather(listener, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_legacy_resource_subscribe_reports_an_unreachable_upstream() -> None:
     client: Final = Mock(spec=MCPClient)
 
