@@ -178,9 +178,13 @@ mod parity {
                     })
                     .collect(),
             })),
-            "batch" => {
+            kind @ ("batch" | "chat") => {
                 let tokens = |key: &str| case["usage"][key].as_u64().unwrap_or(0);
-                PriceQuery::BatchLine(Box::new(crate::query::TokensQuery {
+                let wrap = match kind {
+                    "batch" => PriceQuery::BatchLine,
+                    _ => PriceQuery::Tokens,
+                };
+                wrap(Box::new(crate::query::TokensQuery {
                     header,
                     usage: crate::query::TokenUsage {
                         prompt_tokens: tokens("text")
@@ -403,6 +407,11 @@ mod parity {
         "dashscope_input_images_without_a_price"
     )]
     #[case::image_dashscope_billed_input_images("image", "dashscope_billed_input_images")]
+    #[case::chat_deepseek_plain("chat", "deepseek_plain")]
+    #[case::chat_deepseek_cached_prompt("chat", "deepseek_cached_prompt")]
+    #[case::chat_tencent_cached_prompt("chat", "tencent_cached_prompt")]
+    #[case::chat_amazon_nova_cached_prompt("chat", "amazon_nova_cached_prompt")]
+    #[case::chat_databricks_cache_reads_and_writes("chat", "databricks_cache_reads_and_writes")]
     #[case::session_closed_live_voice_session("session", "closed_live_voice_session")]
     #[case::session_reported_seconds_of_an_open_session(
         "session",

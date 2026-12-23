@@ -33,6 +33,8 @@ pub(super) enum Rule {
     },
     Vertex,
     AzureAi,
+    /// A provider whose calculator is `generic_cost_per_token` on the row and nothing else
+    Generic,
 }
 
 /// `vertex_ai/cost_calculator.py` `cost_router`: the models Vertex prices by token instead of by character
@@ -45,6 +47,9 @@ const VERTEX_TOKEN_PRICED: [&str; 7] = [
     "gemma",
     "gemini-2",
 ];
+
+/// `chat/providers/{deepseek,tencent,amazon_nova,databricks}.py`
+const GENERIC_PROVIDERS: [&str; 4] = ["deepseek", "tencent", "amazon_nova", "databricks"];
 
 const OVER_128K: Band = Band::OverPromptTokens(NonZeroU64::new(128_000).unwrap());
 
@@ -86,6 +91,9 @@ impl Rule {
                 Err(Kind::Tokens)
             }
             Provider::AzureAi => Ok(Self::AzureAi),
+            Provider::Other(name) if !web_search && GENERIC_PROVIDERS.contains(&name.as_str()) => {
+                Ok(Self::Generic)
+            }
             Provider::Other(_) => Err(Kind::Tokens),
         }
     }
@@ -126,7 +134,7 @@ impl Rule {
                 inference_geo: geo,
                 ..base
             }),
-            Self::Bedrock { geo: false } | Self::AzureAi => Some(base),
+            Self::Bedrock { geo: false } | Self::AzureAi | Self::Generic => Some(base),
             Self::Vertex => Some(CallContext {
                 non_global_endpoint: basis.non_global_endpoint(),
                 ..base
@@ -146,6 +154,7 @@ impl Rule {
                 .map(|rate| rate.unit_price)
         };
         match self {
+            Self::Generic => Err(Kind::Tokens),
             Self::Bedrock { .. } => {
                 let size = used.context.unwrap_or(SearchContextSize::Medium);
                 Ok(rate(size).map_or(Usd::ZERO, |rate| rate * Quantity::Count(used.requests)))
@@ -325,6 +334,29 @@ mod tests {
             Lookup::Catalog,
             &query,
         )
+    }
+
+    #[rstest]
+    #[case::deepseek("deepseek", TokenUsage::default(), Ok(Rule::Generic))]
+    #[case::tencent("tencent", TokenUsage::default(), Ok(Rule::Generic))]
+    #[case::amazon_nova("amazon_nova", TokenUsage::default(), Ok(Rule::Generic))]
+    #[case::databricks("databricks", TokenUsage::default(), Ok(Rule::Generic))]
+    #[case::web_search_is_priced_elsewhere("deepseek", search(1, None), Err(Kind::Tokens))]
+    #[case::a_provider_with_its_own_rules("openai", TokenUsage::default(), Err(Kind::Tokens))]
+    fn a_provider_priced_by_the_row_alone(
+        #[case] provider: &str,
+        #[case] usage: TokenUsage,
+        #[case] expected: Result<Rule, Kind>,
+    ) {
+        assert_eq!(
+            rule_for(
+                Provider::Other(provider.into()),
+                "model",
+                &text_row(1.0, 1.0),
+                usage
+            ),
+            expected
+        );
     }
 
     #[rstest]
