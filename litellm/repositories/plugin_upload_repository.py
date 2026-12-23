@@ -181,6 +181,13 @@ class PluginUploadRepository:
             created_by=row.created_by,
         )
 
+    async def set_visibility(self, snapshot: PluginSnapshot, enabled: bool, owner_id: str | None) -> bool:
+        changed: Final = await self._plugins.update_many(
+            where={"id": snapshot.id, **({"created_by": owner_id} if owner_id is not None else {})},
+            data={"enabled": enabled, "updated_at": datetime.now(timezone.utc)},
+        )
+        return changed == 1
+
     async def get_metadata(self, name: str) -> PluginArchiveMetadata | None:
         plugin: Final = await self._plugins.find_unique(where={"name": name})
         if plugin is None:

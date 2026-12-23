@@ -45,6 +45,7 @@ const METADATA_FIELDS = [
   "keywords",
   "domain",
   "namespace",
+  "visibility",
 ] as const;
 
 const displayValue = (value: unknown): string => {
@@ -209,6 +210,7 @@ function SubmissionReview({
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState<SkillSubmission | null>(null);
   const [withdrawing, setWithdrawing] = useState<SkillSubmission | null>(null);
+  const [approvalVisibility, setApprovalVisibility] = useState<"public" | "private" | null>(null);
   const detailOptions = {
     queryKey: [...queryScope, "submission", id],
     queryFn: () => getSkillSubmission(accessToken, id),
@@ -217,6 +219,7 @@ function SubmissionReview({
   };
   const detail = useQuery(detailOptions);
   const { submission, current_skill: current } = detail.data ?? {};
+  const finalVisibility = approvalVisibility ?? submission?.proposal.visibility ?? current?.visibility ?? "public";
   const canDecide = canReview && submission?.status === "pending_review";
   const actionsDisabled = busy || detail.isFetching || detail.isError;
   const review = async (action: "approve" | "reject") => {
@@ -228,7 +231,7 @@ function SubmissionReview({
         accessToken,
         id,
         action,
-        toSkillReviewPayload(skillReviewSchema.parse(getValues()), action, submission.revision),
+        toSkillReviewPayload(skillReviewSchema.parse(getValues()), action, submission.revision, finalVisibility),
       );
       onClose();
       await onChanged();
@@ -315,6 +318,19 @@ function SubmissionReview({
               )}
               {canDecide && (
                 <>
+                  <label htmlFor="skill-approval-visibility" className="text-sm font-medium">
+                    {t("skills.submissions.approvalVisibility")}
+                  </label>
+                  <select
+                    id="skill-approval-visibility"
+                    value={finalVisibility}
+                    onChange={(event) => setApprovalVisibility(event.target.value as "public" | "private")}
+                    disabled={busy}
+                    className="border-input bg-background rounded-md border px-3 py-2 text-sm"
+                  >
+                    <option value="public">{t("skills.submissions.public")}</option>
+                    <option value="private">{t("skills.submissions.private")}</option>
+                  </select>
                   <label htmlFor="skill-rejection-reason" className="text-sm font-medium">
                     {t("skills.submissions.reasonLabel")}
                   </label>

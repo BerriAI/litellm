@@ -3,7 +3,7 @@ from typing import Annotated, Final
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 
-from litellm.models.plugin_upload import PluginPublication, PluginPublicationError, PluginUploadStore
+from litellm.models.plugin_upload import PluginPublication, PluginPublicationError, PluginUploadStore, SkillVisibility
 from litellm.models.skill_submission import (
     SkillSubmission,
     SkillSubmissionStore,
@@ -37,6 +37,7 @@ from litellm.proxy.discovery_endpoints.skill_import import MAX_IMPORT_BYTES
 from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.repositories.plugin_publication import resolve_plugin_version
 from litellm.types.proxy.skill_hub import (
+    SkillHubApproval,
     SkillHubRejection,
     SkillHubReviewResponse,
     SkillHubSubmission,
@@ -164,11 +165,19 @@ async def _review(
     approve: bool,
     reason: str | None,
     expected_revision: int | None,
+    visibility: SkillVisibility | None = None,
 ) -> SkillHubReviewResponse:
     from litellm.proxy.utils import get_custom_url
 
     result: Final = await review_skill(
-        submission_id, submissions, caller, approve, reason, get_custom_url(str(request.base_url)), expected_revision
+        submission_id,
+        submissions,
+        caller,
+        approve,
+        reason,
+        get_custom_url(str(request.base_url)),
+        expected_revision,
+        visibility,
     )
     if isinstance(result, SkillMutationError):
         raise HTTPException(result.status, result.message)
@@ -196,11 +205,18 @@ async def approve_submission(
     submission_id: str,
     submissions: SkillSubmissionRepositoryDep,
     caller: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
-    body: SkillHubSubmissionRevision | None = None,
+    body: SkillHubApproval | None = None,
 ) -> SkillHubReviewResponse:
     """Publish a pending proposal and record its approval atomically. Only proxy admins may review."""
     return await _review(
-        request, submission_id, submissions, caller, True, None, None if body is None else body.expected_revision
+        request,
+        submission_id,
+        submissions,
+        caller,
+        True,
+        None,
+        None if body is None else body.expected_revision,
+        None if body is None else body.visibility,
     )
 
 

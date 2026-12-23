@@ -15,6 +15,7 @@ from litellm.models.plugin_upload import (
     PluginPublicationError,
     PluginReview,
     PublishedPlugin,
+    SkillVisibility,
     uploaded_plugin_source,
 )
 from litellm.models.skill_submission import (
@@ -46,10 +47,15 @@ class _StoredProposal(BaseModel):
     manifest: Mapping[str, object]
     version: str | None
     revision: int = Field(default=0, ge=0)
+    visibility: SkillVisibility | None = None
 
     def proposal(self, name: str) -> SkillProposal:
         return SkillProposal(
-            name, self.version, _DESCRIPTION.validate_python(self.manifest.get("description")), self.manifest
+            name,
+            self.version,
+            _DESCRIPTION.validate_python(self.manifest.get("description")),
+            self.manifest,
+            self.visibility,
         )
 
 
@@ -213,7 +219,9 @@ class SkillSubmissionRepository:
     ) -> SkillSubmission | SubmissionLimitExceeded:
         from prisma import Base64
 
-        proposal_json: Final = _StoredProposal(manifest=dict(upload.manifest), version=upload.version).model_dump_json()
+        proposal_json: Final = _StoredProposal(
+            manifest=dict(upload.manifest), version=upload.version, visibility=upload.visibility
+        ).model_dump_json()
         incoming_bytes: Final = len(proposal_json.encode("utf-8")) + len(upload.content or b"")
         async with self._database.tx() as transaction:
             await transaction.query_raw(
@@ -300,8 +308,12 @@ class SkillSubmissionRepository:
                 return row
             if upload.name != row.plugin_name:
                 return SubmissionConflict("A submission's skill name cannot change.")
+            previous: Final = _StoredProposal.model_validate_json(row.proposal_json)
             proposal_json: Final = _StoredProposal(
-                manifest=upload.manifest, version=upload.version, revision=revision + 1
+                manifest=upload.manifest,
+                version=upload.version,
+                revision=revision + 1,
+                visibility=upload.visibility if upload.visibility is not None else previous.visibility,
             ).model_dump_json()
             archive: Final = row.archive_content if upload.content is None else Base64.encode(upload.content)
             usage: Final = _USAGE.validate_python(
@@ -359,6 +371,7 @@ class SkillSubmissionRepository:
         *,
         publication_base_url: str | None = None,
         expected_revision: int | None = None,
+        visibility: SkillVisibility | None = None,
     ) -> SubmissionReviewResult:
         from prisma.errors import UniqueViolationError
 
@@ -384,7 +397,9 @@ class SkillSubmissionRepository:
                     else _SOURCE.validate_python(submission.proposal.manifest.get("source"))
                 )
                 publication: Final = (
-                    await _publish_submission(transaction, row, source, content, reviewer) if approve else None
+                    await _publish_submission(transaction, row, source, content, reviewer, visibility)
+                    if approve
+                    else None
                 )
                 if isinstance(publication, PluginPublicationError):
                     return publication
@@ -434,6 +449,7 @@ async def _publish_submission(
     source: Mapping[str, str],
     content: bytes | None,
     reviewer: str,
+    visibility: SkillVisibility | None,
 ) -> PublishedPlugin | PluginPublicationError:
     stored: Final = _StoredProposal.model_validate_json(row.proposal_json)
     proposal: Final = stored.proposal(row.plugin_name)
@@ -452,6 +468,7 @@ async def _publish_submission(
             content=content,
             created_by=row.submitted_by,
             review=PluginReview(reviewer, scan_passed_for_archive(row.scan_json, source.get("sha256"))),
+            visibility=visibility if visibility is not None else stored.visibility,
         ),
         base,
     )

@@ -27,6 +27,7 @@ from litellm.models.plugin_upload import (
     PluginUploadStore,
     PluginVersion,
     PublishedPlugin,
+    SkillVisibility,
     has_agent_skill_metadata,
 )
 from litellm.models.skill_submission import SkillProposal, SkillScanInput, SkillSubmission, SkillSubmissionStore
@@ -35,8 +36,6 @@ from litellm.proxy.anthropic_endpoints.claude_code_endpoints.claude_code_marketp
     MANIFEST_FIELDS,
     build_plugin_manifest,
     delete_plugin,
-    disable_plugin,
-    enable_plugin,
     get_installation_preference,
     get_plugin_downloads,
     header_key_caller,
@@ -72,6 +71,7 @@ from litellm.proxy.discovery_endpoints.skill_hub_mutations import (
     publication_error,
     write_skill,
     write_target,
+    writer_error,
 )
 from litellm.proxy.discovery_endpoints.skill_import import (
     MAX_IMPORT_BYTES,
@@ -385,9 +385,7 @@ async def publish_skill(
     caller: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
     _body: SkillHubPublication | None = None,
 ) -> SkillHubSkill:
-    """Make a skill public using the existing Hub publication policy."""
-    _require_admin(caller)
-    await enable_plugin(plugin_name=name, user_api_key_dict=caller)
+    await _set_skill_visibility(name, uploads, caller, True)
     return await get_skill(request, name, uploads, caller)
 
 
@@ -400,9 +398,25 @@ async def unpublish_skill(
     _body: SkillHubPublication | None = None,
 ) -> SkillHubSkill:
     """Remove a skill from public discovery while retaining explicit grants."""
-    _require_admin(caller)
-    await disable_plugin(plugin_name=name, user_api_key_dict=caller)
+    await _set_skill_visibility(name, uploads, caller, False)
     return await get_skill(request, name, uploads, caller)
+
+
+async def _set_skill_visibility(
+    name: str, uploads: PluginUploadRepositoryDep, caller: UserAPIKeyAuth, enabled: bool
+) -> None:
+    error: Final = writer_error(caller)
+    if error is not None:
+        raise HTTPException(error.status, error.message)
+    store: Final = _require_store(uploads)
+    existing: Final = await store.get_plugin(name)
+    if existing is None:
+        raise HTTPException(404, "Skill not found")
+    owner_id: Final = None if is_proxy_admin(caller) else caller.user_id
+    if owner_id is not None and existing.created_by != owner_id:
+        raise HTTPException(404, "Skill not found")
+    if not await store.set_visibility(existing, enabled, owner_id):
+        raise HTTPException(409, "The skill changed. Reload it before changing visibility")
 
 
 @router.delete("/{name}", status_code=204, response_class=Response)
@@ -424,6 +438,7 @@ async def upload_skill(
     file: Annotated[UploadFile, File(description="Agent Skills ZIP with SKILL.md and optional supporting files")],
     version: Annotated[str | None, Form()] = None,
     metadata: Annotated[Json[SkillHubUpload] | None, Form(description="Optional JSON registry metadata")] = None,
+    visibility: Annotated[SkillVisibility | None, Form()] = None,
 ) -> SkillHubMutationResponse:
     """Publish a portable skill while retaining Claude marketplace compatibility."""
     store: Final = _require_store(uploads)
@@ -431,9 +446,17 @@ async def upload_skill(
     archive: Final = await asyncio.to_thread(build_agent_skill_archive, content)
     if archive is None:
         if metadata is not None:
-            return await _publish_legacy_upload(request, store, submissions, caller, content, metadata, version)
+            return await _publish_legacy_upload(
+                request,
+                store,
+                submissions,
+                caller,
+                content,
+                metadata.model_copy(update={"visibility": visibility}) if visibility is not None else metadata,
+                version,
+            )
         raise HTTPException(422, "Upload a valid Agent Skill with name and description in SKILL.md")
-    return await _publish(request, store, submissions, caller, archive, version, None, metadata)
+    return await _publish(request, store, submissions, caller, archive, version, None, metadata, visibility=visibility)
 
 
 async def read_skill_zip(file: UploadFile) -> bytes:
@@ -486,7 +509,7 @@ async def _prepare_legacy_upload(
     digest: Final = hashlib.sha256(archive).hexdigest()
     spec: Final = RegisterPluginRequest.model_validate(
         {
-            **metadata.model_dump(),
+            **metadata.model_dump(exclude={"visibility"}),
             "version": _creation_version(version, metadata),
             "source": {
                 "source": "archive",
@@ -502,6 +525,7 @@ async def _prepare_legacy_upload(
         manifest=build_plugin_manifest(spec.name, spec),
         content=archive,
         created_by=created_by,
+        visibility=metadata.visibility,
     )
 
 
@@ -525,9 +549,13 @@ async def import_skill(
             _require_store(uploads),
             submissions,
             caller,
-            RegisterPluginRequest.model_validate(body.model_dump()),
+            RegisterPluginRequest.model_validate(body.model_dump(exclude={"visibility"})),
+            body.visibility,
         )
     store: Final = _require_store(uploads)
+    visibility: Final = (
+        body.visibility if "visibility" in body.model_fields_set or body.metadata is None else body.metadata.visibility
+    )
     archive, parsed_source = await _import_archive_with_source(body, client)
     selected_skill: Final = (
         body.skill
@@ -543,7 +571,16 @@ async def import_skill(
         else canonical
     )
     return await _publish(
-        request, store, submissions, caller, archive, body.version, body.url, body.metadata, import_source
+        request,
+        store,
+        submissions,
+        caller,
+        archive,
+        body.version,
+        body.url,
+        body.metadata,
+        import_source,
+        visibility,
     )
 
 
@@ -706,6 +743,7 @@ async def _register_reference(
     submissions: SkillSubmissionStore | None,
     caller: UserAPIKeyAuth,
     body: RegisterPluginRequest,
+    visibility: SkillVisibility,
 ) -> SkillHubMutationResponse:
     validate_plugin_source(body.source)
     existing: Final = await write_target(body.name, False, store, caller)
@@ -717,6 +755,7 @@ async def _register_reference(
         description=body.description,
         manifest=build_plugin_manifest(body.name, body),
         created_by=caller.user_id,
+        visibility=visibility,
     )
     return await _mutate(request, publication, existing, store, submissions, caller)
 
@@ -731,6 +770,7 @@ async def _publish(
     origin: str | None,
     metadata: SkillHubUpload | None = None,
     import_source: SkillImportSource | None = None,
+    visibility: SkillVisibility | None = None,
 ) -> SkillHubMutationResponse:
     existing: Final = await write_target(
         metadata.name if metadata else archive.declared_name or "", False, store, caller
@@ -746,7 +786,14 @@ async def _publish(
         metadata,
         import_source,
     )
-    return await _mutate(request, publication, existing, store, submissions, caller)
+    return await _mutate(
+        request,
+        replace(publication, visibility=visibility) if visibility is not None else publication,
+        existing,
+        store,
+        submissions,
+        caller,
+    )
 
 
 async def _mutate(
@@ -773,6 +820,7 @@ def skill_proposal_response(request: Request, submission: SkillSubmission) -> Sk
             "name": proposal.name,
             "description": proposal.description,
             "version": proposal.version,
+            "visibility": proposal.visibility,
             "author": read_plugin_author(proposal.manifest.get("author")),
             **(
                 {
@@ -860,6 +908,7 @@ async def _prepare_agent_skill_replacement(
     )
     return replace(
         prepared,
+        visibility=None,
         manifest={
             **{key: value for key, value in existing.manifest.items() if key != "description"},
             **prepared.manifest,
@@ -902,6 +951,7 @@ async def prepare_skill_replacement(
     prepared: Final = await _prepare_legacy_upload(request, content, metadata, version, created_by)
     return replace(
         prepared,
+        visibility=None,
         manifest={
             **{key: value for key, value in existing.manifest.items() if key != "description"},
             **prepared.manifest,
@@ -987,7 +1037,7 @@ async def build_skill_publication(
     )
     spec: Final = RegisterPluginRequest.model_validate(
         {
-            **(metadata.model_dump() if metadata else {}),
+            **(metadata.model_dump(exclude={"visibility"}) if metadata else {}),
             "name": name,
             "description": description,
             "version": version,
@@ -1011,6 +1061,7 @@ async def build_skill_publication(
         manifest=manifest,
         content=plugin,
         created_by=created_by,
+        visibility=metadata.visibility if metadata is not None else None,
     )
 
 

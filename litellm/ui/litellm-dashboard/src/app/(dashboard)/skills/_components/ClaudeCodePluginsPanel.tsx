@@ -19,7 +19,12 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { listSkillHubSkills, getSkillHubSkill, deleteSkillHubSkill } from "@/components/networking";
+import {
+  listSkillHubSkills,
+  getSkillHubSkill,
+  deleteSkillHubSkill,
+  setSkillHubVisibility,
+} from "@/components/networking";
 import AddPluginForm from "./add_plugin_form";
 import PluginTable from "./PluginTable";
 import SkillDetail, { skillHubDetail } from "@/components/claude_code_plugins/skill_detail";
@@ -32,6 +37,7 @@ import { useUserIdentityLookup } from "@/app/(dashboard)/hooks/users/useUsers";
 
 interface ClaudeCodePluginsPanelProps {
   accessToken: string | null;
+  userId?: string | null;
   userRole?: string;
   isViewOnly?: boolean;
 }
@@ -54,6 +60,7 @@ function skillPermissions(accessToken: string | null, userRole: string, isViewOn
 
 interface CatalogSkillDetailProps {
   userRole: string;
+  userId?: string | null;
   isViewOnly: boolean;
   skill: SkillHubSkill;
   accessToken: string | null;
@@ -67,6 +74,7 @@ interface CatalogSkillDetailProps {
 
 function CatalogSkillDetail({
   userRole,
+  userId,
   isViewOnly,
   skill,
   accessToken,
@@ -79,6 +87,7 @@ function CatalogSkillDetail({
 }: CatalogSkillDetailProps) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
+  const [changingVisibility, setChangingVisibility] = useState(false);
   const detailKey = [...queryScope, "detail", skill.id, skill.name];
   const detail = useQuery({
     queryKey: detailKey,
@@ -86,6 +95,27 @@ function CatalogSkillDetail({
     enabled: Boolean(accessToken),
   });
   const displayedSkill = detail.data ?? skill;
+  const canChangeVisibility = canWrite && (isAdmin || Boolean(userId && displayedSkill.created_by === userId));
+  const canShowVisibilityAction = canChangeVisibility && detail.isSuccess;
+  const visibilityActionReady = canShowVisibilityAction && !detail.isFetching && !changingVisibility;
+  const changeVisibility = async () => {
+    if (!accessToken || !canChangeVisibility || changingVisibility) return;
+    setChangingVisibility(true);
+    try {
+      const updated = await setSkillHubVisibility(
+        accessToken,
+        displayedSkill.name,
+        displayedSkill.visibility === "public" ? "private" : "public",
+      );
+      queryClient.setQueryData(detailKey, updated);
+      onRefreshed(updated);
+      toast.success(t("skills.panel.visibilityUpdated"));
+    } catch (error) {
+      toast.error(t("skills.panel.visibilityFailed"));
+    } finally {
+      setChangingVisibility(false);
+    }
+  };
   const users = useUserIdentityLookup([displayedSkill.created_by, displayedSkill.approved_by], {
     accessToken,
     userRole,
@@ -109,6 +139,7 @@ function CatalogSkillDetail({
         isAdmin={isAdmin}
         onRestored={(restored) => queryClient.setQueryData(detailKey, restored)}
         onEditClick={canWrite && detail.isSuccess && !detail.isFetching ? () => onEdit(detail.data) : undefined}
+        onVisibilityClick={visibilityActionReady ? () => void changeVisibility() : undefined}
         canRefresh={canWrite && detail.isSuccess}
         onRefreshed={(response) => {
           if (!isPendingSkill(response)) {
@@ -123,6 +154,7 @@ function CatalogSkillDetail({
 
 const SkillsPanelContent: React.FC<ClaudeCodePluginsPanelProps> = ({
   accessToken,
+  userId,
   userRole = "",
   isViewOnly = false,
 }) => {
@@ -202,6 +234,7 @@ const SkillsPanelContent: React.FC<ClaudeCodePluginsPanelProps> = ({
       {selectedSkill ? (
         <CatalogSkillDetail
           userRole={userRole}
+          userId={userId}
           isViewOnly={readOnly}
           skill={selectedSkill}
           isAdmin={isAdmin}

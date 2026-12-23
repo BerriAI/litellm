@@ -13,6 +13,7 @@ from litellm.models.plugin_upload import (
     PluginSnapshot,
     PluginUploadStore,
     PublishedPlugin,
+    SkillVisibility,
 )
 from litellm.models.skill_submission import (
     SkillSubmission,
@@ -157,6 +158,7 @@ async def review_skill(
     reason: str | None,
     publication_base_url: str | None = None,
     expected_revision: int | None = None,
+    visibility: SkillVisibility | None = None,
 ) -> SubmissionReviewed | SkillMutationError:
     if not is_proxy_admin(caller):
         return SkillMutationError(403, "Only proxy admins may review skill submissions.")
@@ -169,6 +171,7 @@ async def review_skill(
         reason,
         publication_base_url=publication_base_url,
         expected_revision=expected_revision,
+        visibility=visibility,
     )
     match result:
         case SubmissionMissing():

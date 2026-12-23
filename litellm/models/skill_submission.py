@@ -8,6 +8,7 @@ from litellm.models.plugin_upload import (
     PluginPublicationBase,
     PluginPublicationError,
     PublishedPlugin,
+    SkillVisibility,
 )
 from litellm.types.proxy.skill_scanning import SkillScan
 
@@ -21,6 +22,7 @@ class SkillProposal:
     version: str | None
     description: str | None
     manifest: Mapping[str, object]
+    visibility: SkillVisibility | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,4 +119,5 @@ class SkillSubmissionStore(Protocol):
         *,
         publication_base_url: str | None = None,
         expected_revision: int | None = None,
+        visibility: SkillVisibility | None = None,
     ) -> SubmissionReviewResult: ...

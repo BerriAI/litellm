@@ -945,6 +945,7 @@
         "id": "Skill ID",
         "idPlaceholder": "e.g., hello_world",
         "name": "Skill Name",
+        "visibility": "Visibility",
         "namePlaceholder": "e.g., Returns hello world",
         "description": "Description",
         "descriptionPlaceholder": "What this skill does",
@@ -2621,6 +2622,10 @@
         "deleteFailed": "Failed to delete skill"
       },
       "editButton": "Edit Skill",
+      "makePrivate": "Make private",
+      "makePublic": "Make public",
+      "visibilityUpdated": "Skill visibility updated",
+      "visibilityFailed": "Could not update skill visibility",
       "tabs": {
         "skills": "Published skills",
         "submissions": "Submissions",
@@ -2725,6 +2730,10 @@
         "authorName": "Author Name (Optional)",
         "authorEmail": "Author Email (Optional)",
         "homepage": "Homepage (Optional)"
+      },
+      "visibility": {
+        "public": "Public",
+        "private": "Private"
       },
       "hints": {
         "archive": "Choose a ZIP from your computer, up to 10 MiB. Include SKILL.md at the root or inside one skill folder, along with any supporting files. The skill will use the same visibility settings as skills added by URL.",
@@ -2884,6 +2893,9 @@
       "rejectedBy": "Rejected by {{name}} on {{date}}",
       "rejectionReason": "Rejection reason: {{reason}}",
       "reasonLabel": "Rejection reason (optional)",
+      "approvalVisibility": "Visibility after approval",
+      "public": "Public",
+      "private": "Private",
       "approve": "Approve and publish",
       "reject": "Reject",
       "approved": "Submission approved and published",
@@ -2913,6 +2925,7 @@
         "category": "Category",
         "domain": "Domain",
         "namespace": "Namespace",
+        "visibility": "Visibility",
         "agent_skill": "Portable skill descriptor"
       },
       "nextPatchVersion": "Next patch version on approval",

@@ -4,6 +4,7 @@ from typing import Literal, TypeAlias
 
 from pydantic import ConfigDict, Field, SecretStr
 
+from litellm.models.plugin_upload import SkillVisibility
 from litellm.models.skill_submission import SubmissionOperation, SubmissionStatus
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.claude_code_endpoints import PluginAuthor
@@ -83,6 +84,7 @@ class SkillHubUpload(LiteLLMBaseModel):
     category: str | None = None
     domain: str | None = None
     namespace: str | None = None
+    visibility: SkillVisibility = "public"
 
 
 class SkillHubRegistration(SkillHubUpload):
@@ -115,6 +117,7 @@ class ImportSkillRequest(LiteLLMBaseModel):
     )
     version: str | None = Field(None, description="Semantic version, or omit/null to start at 1.0.0")
     metadata: SkillHubUpload | None = Field(None, description="Optional registry name and metadata overrides")
+    visibility: SkillVisibility = "public"
 
 
 class RefreshSkillRequest(LiteLLMBaseModel):
@@ -256,6 +259,7 @@ class SkillHubProposal(LiteLLMBaseModel):
     homepage: str | None = None
     source: Mapping[str, str]
     agent_skill: SkillHubAgentSkill | None = None
+    visibility: SkillVisibility | None = None
 
 
 class SkillHubPendingSkill(LiteLLMBaseModel):
@@ -309,6 +313,10 @@ class SkillHubSubmissionRevision(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     expected_revision: int = Field(ge=0, description="Revision read from the submission detail")
+
+
+class SkillHubApproval(SkillHubSubmissionRevision):
+    visibility: SkillVisibility | None = None
 
 
 class SkillHubSubmissionEdit(SkillHubMetadata):

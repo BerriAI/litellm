@@ -697,6 +697,7 @@
         "id": "技能 ID",
         "idPlaceholder": "例如：hello_world",
         "name": "技能名称",
+        "visibility": "可见性",
         "namePlaceholder": "例如：返回 hello world",
         "description": "描述",
         "descriptionPlaceholder": "此技能的作用",
@@ -2370,6 +2371,10 @@
         "deleteFailed": "删除技能失败"
       },
       "editButton": "编辑技能",
+      "makePrivate": "设为私有",
+      "makePublic": "设为公开",
+      "visibilityUpdated": "技能可见性已更新",
+      "visibilityFailed": "无法更新技能可见性",
       "tabs": {
         "skills": "已发布的技能",
         "submissions": "提交",
@@ -2439,6 +2444,10 @@
         "authorName": "作者名称（可选）",
         "authorEmail": "作者邮箱（可选）",
         "homepage": "主页（可选）"
+      },
+      "visibility": {
+        "public": "公开",
+        "private": "私有"
       },
       "hints": {
         "archive": "从您的计算机中选择一个 ZIP 文件，最大 10 MiB。请将 SKILL.md 放在根目录或某个技能文件夹内，并附带所有支持文件。该技能将使用与通过 URL 添加的技能相同的可见性设置。",
@@ -2590,6 +2599,9 @@
       "rejectedBy": "{{name}} 于 {{date}} 拒绝",
       "rejectionReason": "拒绝原因：{{reason}}",
       "reasonLabel": "拒绝原因（可选）",
+      "approvalVisibility": "批准后的可见性",
+      "public": "公开",
+      "private": "私有",
       "approve": "批准并发布",
       "reject": "拒绝",
       "approved": "提交已批准并发布",
@@ -2619,6 +2631,7 @@
         "category": "类别",
         "domain": "领域",
         "namespace": "命名空间",
+        "visibility": "可见性",
         "agent_skill": "可移植技能描述符"
       },
       "nextPatchVersion": "批准后的下一个补丁版本",

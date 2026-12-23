@@ -17621,10 +17621,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * Publish Skill
-         * @description Make a skill public using the existing Hub publication policy.
-         */
+        /** Publish Skill */
         post: operations["publish_skill_skill_hub_skills__name__publish_post"];
         delete?: never;
         options?: never;
@@ -31680,6 +31677,8 @@ export interface components {
             metadata?: string | null;
             /** Version */
             version?: string | null;
+            /** Visibility */
+            visibility?: ("public" | "private") | null;
         };
         /** Body_upload_ui_theme_asset_upload_ui_theme_asset_post */
         Body_upload_ui_theme_asset_upload_ui_theme_asset_post: {
@@ -38902,6 +38901,12 @@ export interface components {
              * @description Semantic version, or omit/null to start at 1.0.0
              */
             version?: string | null;
+            /**
+             * Visibility
+             * @default public
+             * @enum {string}
+             */
+            visibility: "public" | "private";
         };
         /**
          * IncompleteDetails
@@ -52871,6 +52876,16 @@ export interface components {
             /** Origin */
             origin: string | null;
         };
+        /** SkillHubApproval */
+        SkillHubApproval: {
+            /**
+             * Expected Revision
+             * @description Revision read from the submission detail
+             */
+            expected_revision: number;
+            /** Visibility */
+            visibility?: ("public" | "private") | null;
+        };
         /** SkillHubList */
         SkillHubList: {
             /** Count */
@@ -52927,6 +52942,8 @@ export interface components {
             };
             /** Version */
             version: string | null;
+            /** Visibility */
+            visibility?: ("public" | "private") | null;
         };
         /** SkillHubPublication */
         SkillHubPublication: Record<string, never>;
@@ -53027,6 +53044,12 @@ export interface components {
              * @default 1.0.0
              */
             version: string | null;
+            /**
+             * Visibility
+             * @default public
+             * @enum {string}
+             */
+            visibility: "public" | "private";
         };
         /** SkillHubRejection */
         SkillHubRejection: {
@@ -53324,6 +53347,12 @@ export interface components {
              * @default 1.0.0
              */
             version: string | null;
+            /**
+             * Visibility
+             * @default public
+             * @enum {string}
+             */
+            visibility: "public" | "private";
         };
         /** SkillHubVersion */
         SkillHubVersion: {
@@ -86160,7 +86189,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["SkillHubSubmissionRevision"] | null;
+                "application/json": components["schemas"]["SkillHubApproval"] | null;
             };
         };
         responses: {

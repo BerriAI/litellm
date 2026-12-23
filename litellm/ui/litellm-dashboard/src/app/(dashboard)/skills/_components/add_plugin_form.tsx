@@ -48,6 +48,7 @@ const SUBMISSION_SOURCES = ["metadata", "upload"] as const;
 const NEW_SKILL_SOURCES = ["upload", "register"] as const;
 const URL_SKILL_SOURCES = ["register", "import"] as const;
 const GIT_HOST_OPTIONS = ["gitlab", "github"] as const;
+const VISIBILITY_OPTIONS = ["public", "private"] as const;
 
 const ADVANCED_FIELDS = [
   "authorName",
@@ -393,6 +394,7 @@ export default function AddPluginForm({
           return uploadSkillHubSkill(accessToken, values.archiveFile, values.version, {
             skill,
             metadata: skill ? undefined : buildSkillUploadMetadata(values),
+            visibility: skill ? undefined : values.visibility,
           });
         }
         if (skill) return updateSkillHubSkill(accessToken, skill.name, buildSkillUpdate(values, skill));
@@ -454,6 +456,20 @@ export default function AddPluginForm({
             </FormField>
             <FieldGroup>
               <SkillSourceFields form={form} skill={skill} changeMode={changeMode} />
+              {!skill && (
+                <FormField control={form.control} name="visibility" label={t("skills.addForm.labels.visibility")}>
+                  {({ value, onChange }) => (
+                    <RadioGroup value={value} onValueChange={onChange} className="flex gap-5">
+                      {VISIBILITY_OPTIONS.map((option) => (
+                        <label key={option} className="flex items-center gap-2 text-sm">
+                          <RadioGroupItem value={option} />
+                          {t(`skills.addForm.visibility.${option}`)}
+                        </label>
+                      ))}
+                    </RadioGroup>
+                  )}
+                </FormField>
+              )}
               <SkillMetadataFields form={form} skill={skill} />
               <SkillVersionField form={form} skill={skill} submission={submission} />
               {accessToken && <DraftSkillScan form={form} accessToken={accessToken} />}
