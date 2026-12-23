@@ -7,8 +7,9 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from functools import partial
 from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypeVar
@@ -716,14 +717,10 @@ async def _run_model_health_check(model: dict):
     )
 
 
-async def _run_probe_in_its_own_loop_turn(probe: Coroutine[object, object, object], turn: asyncio.Lock) -> object:
-    try:
-        async with turn:
-            await asyncio.sleep(0)
-    except BaseException:
-        probe.close()
-        raise
-    return await probe
+async def _run_probe_in_its_own_loop_turn(start_probe: Callable[[], Awaitable[object]], turn: asyncio.Lock) -> object:
+    async with turn:
+        await asyncio.sleep(0)
+    return await start_probe()
 
 
 async def _run_health_checks_with_bounded_concurrency(models: list, concurrency_limit: int) -> tuple[list[object], int]:
@@ -791,7 +788,7 @@ async def _perform_health_check(
     else:
         turn: Final = asyncio.Lock()
         tasks: Final = [
-            asyncio.create_task(_run_probe_in_its_own_loop_turn(_run_model_health_check(model), turn))
+            asyncio.create_task(_run_probe_in_its_own_loop_turn(partial(_run_model_health_check, model), turn))
             for model in model_list
         ]
         peak_in_flight = len(tasks)

@@ -1495,7 +1495,7 @@ async def test_unbounded_health_sweep_lets_other_requests_run_before_every_probe
 
 
 @pytest.mark.asyncio
-async def test_cancelling_an_unbounded_health_sweep_stops_probes_that_have_not_started(
+async def test_cancelling_an_unbounded_health_sweep_cancels_running_probes_and_starts_no_more(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     deployments: Final = [
@@ -1507,23 +1507,28 @@ async def test_cancelling_an_unbounded_health_sweep_stops_probes_that_have_not_s
         for i in range(50)
     ]
     probes_started: Final[list[object]] = []
+    probes_cancelled: Final[list[object]] = []
+    provider_never_answers: Final = asyncio.Event()
 
     async def probe(*args: object, **kwargs: object) -> dict[str, object]:
         probes_started.append(args)
-        await asyncio.sleep(0)
+        try:
+            await provider_never_answers.wait()
+        except asyncio.CancelledError:
+            probes_cancelled.append(args)
+            raise
         return {}
 
     monkeypatch.setattr(litellm, "ahealth_check", probe)
 
     sweep: Final = asyncio.create_task(_perform_health_check(deployments, max_concurrency=None))
-    for _ in range(5):
+    for _ in range(10):
         await asyncio.sleep(0)
     sweep.cancel()
     with pytest.raises(asyncio.CancelledError):
         await sweep
-    started_at_cancel: Final = len(probes_started)
     for _ in range(200):
         await asyncio.sleep(0)
 
-    assert 0 < started_at_cancel < len(deployments)
-    assert len(probes_started) == started_at_cancel
+    assert 0 < len(probes_started) < len(deployments)
+    assert len(probes_cancelled) == len(probes_started)
