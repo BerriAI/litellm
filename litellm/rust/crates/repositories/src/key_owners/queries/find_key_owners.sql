@@ -6,7 +6,16 @@ SELECT
       'allowed_cache_controls', COALESCE(to_jsonb(u.allowed_cache_controls), '[]'::jsonb),
       'policies', COALESCE(to_jsonb(u.policies), '[]'::jsonb),
       'last_breach_check_at', to_char(u.last_breach_check_at, utc.format),
-      'budget_reset_at', to_char(u.budget_reset_at, utc.format),
+      'budget_reset_at', to_char(CASE WHEN limits.applied THEN a.budget_reset_at ELSE u.budget_reset_at END, utc.format),
+      'spend', u.spend + COALESCE(a.spend, 0),
+      'max_budget', CASE WHEN limits.applied THEN b.max_budget ELSE u.max_budget END,
+      'rollover_max_budget', CASE WHEN limits.applied THEN b.rollover_max_budget ELSE u.rollover_max_budget END,
+      'rollover_credit', CASE WHEN limits.applied THEN a.rollover_credit ELSE u.rollover_credit END,
+      'max_parallel_requests', CASE WHEN limits.applied THEN b.max_parallel_requests ELSE u.max_parallel_requests END,
+      'tpm_limit', CASE WHEN limits.applied THEN b.tpm_limit ELSE u.tpm_limit END,
+      'rpm_limit', CASE WHEN limits.applied THEN b.rpm_limit ELSE u.rpm_limit END,
+      'budget_duration', CASE WHEN limits.applied THEN b.budget_duration ELSE u.budget_duration END,
+      'model_max_budget', CASE WHEN limits.applied THEN COALESCE(b.model_max_budget, '{}') ELSE u.model_max_budget END,
       'created_at', to_char(u.created_at, utc.format),
       'updated_at', to_char(u.updated_at, utc.format),
       'organization_memberships', COALESCE((
@@ -17,7 +26,24 @@ SELECT
         FROM "LiteLLM_OrganizationMembership" om WHERE om.user_id = u.user_id
       ), '[]'::jsonb)
     )
-    FROM "LiteLLM_UserTable" u WHERE u.user_id = $1
+    FROM "LiteLLM_UserTable" u
+    CROSS JOIN LATERAL (
+      SELECT COALESCE(
+        (SELECT mode || ':' || phase FROM "LiteLLM_AppliedBudgetMigration" WHERE id = 'applied_budgets'),
+        'off:done'
+      ) AS at
+    ) AS state
+    LEFT JOIN "LiteLLM_AppliedBudget" AS a
+      ON state.at IN ('on:moving_spend', 'on:done', 'rolled_back:copying_back')
+      AND a.entity_type = 'user'
+      AND a.entity_id = u.user_id
+      AND a.budget_id = 'applied-own:user:' || u.user_id
+    LEFT JOIN "LiteLLM_BudgetTable" AS b ON b.budget_id = a.budget_id
+    CROSS JOIN LATERAL (
+      SELECT state.at IN ('on:moving_spend', 'on:done')
+        OR COALESCE(a.is_out_of_sync_with_legacy, FALSE) AS applied
+    ) AS limits
+    WHERE u.user_id = $1
   ) AS "user_row: RawJson",
   (
     SELECT to_jsonb(t) || jsonb_build_object(
