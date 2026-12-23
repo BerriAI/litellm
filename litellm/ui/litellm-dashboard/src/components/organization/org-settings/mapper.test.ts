@@ -120,6 +120,18 @@ describe("buildOrgPatch", () => {
       expect(buildOrgPatch({ metadata: "" }, stored)).toEqual({ metadata: { logging: [s3] } });
     });
 
+    it.each([
+      ["another integration", [{ callback_name: "langfuse", callback_type: null, callback_vars: { n: 1 } }]],
+      ["an object", { retention: "30d" }],
+      ["text", "kept elsewhere"],
+      ["an empty list", []],
+      ["null", null],
+    ])("sends stored logging that is not an S3 bucket back exactly as it was: %s", (_name, logging) => {
+      expect(buildOrgPatch({ metadata: '{"cost_center": "ops"}' }, { cost_center: "eng", logging })).toStrictEqual({
+        metadata: { cost_center: "ops", logging },
+      });
+    });
+
     it("leaves metadata out of a patch that does not edit it", () => {
       expect(buildOrgPatch({ tpm_limit: "5" }, { logging: [s3] })).toEqual({ tpm_limit: 5 });
     });
