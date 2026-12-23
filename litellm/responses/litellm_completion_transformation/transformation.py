@@ -2473,7 +2473,8 @@ class LiteLLMCompletionResponsesConfig:
 
         If the reasoning item is not followed by an assistant message (e.g. a
         stateless chain replays ``reasoning`` + ``user``), the standalone
-        reasoning message is preserved so the reasoning is still passed back.
+        reasoning message is preserved so the reasoning is still passed back,
+        keeping only the first block for the same reason as a plain text answer.
         """
 
         def _role(msg: object) -> str:
@@ -2588,7 +2589,7 @@ class LiteLLMCompletionResponsesConfig:
             pending_texts: Final = tuple(text for text, _ in pending_items if text)
             pending_blocks: Final = tuple(chain.from_iterable(blocks or () for _, blocks in pending_items))
             return LiteLLMCompletionResponsesConfig._reasoning_only_assistant_message(
-                "\n".join(pending_texts) or None, pending_blocks[-1:]
+                "\n".join(pending_texts) or None, pending_blocks[:1]
             )
 
         merged: list[  # mutable-ok: accumulator  # rebind-ok: accumulator
