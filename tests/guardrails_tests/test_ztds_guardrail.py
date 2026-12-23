@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict
 
 import litellm
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_logger import subclass_overrides_hook
 from litellm.litellm_core_utils.litellm_logging import Logging, StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.served_output_texts import (
     SERVED_OUTPUT_TEXTS_KEY,
@@ -33,9 +34,21 @@ from litellm.litellm_core_utils.served_output_texts import (
     served_output_texts,
     served_stream_output_texts,
 )
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.guardrails.guardrail_hooks.ztds import ZTDSGuardrail
 from litellm.proxy.guardrails.guardrail_initializers import initialize_ztds
+from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import Guardrail, GuardrailEventHooks, LitellmParams
+from litellm.types.llms.openai import (
+    ContentPartDoneEvent,
+    OutputItemDoneEvent,
+    OutputTextDeltaEvent,
+    OutputTextDoneEvent,
+    ResponseCompletedEvent,
+    ResponsesAPIResponse,
+    ResponsesAPIStreamEvents,
+)
 from litellm.types.utils import ModelResponse, ModelResponseStream
 
 
@@ -1468,6 +1481,450 @@ class TestZTDSLiteLLMGuardrail(unittest.IsolatedAsyncioTestCase):
             (ServedChoiceText("[ZTDS_REDACTED_OUTPUT]"),),
         )
         self.assertLess(peak_budget, 4 * 1024 * 1024, f"Budget guard peak allocation grew to {peak_budget} bytes")
+
+    async def test_streaming_does_not_override_per_chunk_hook_and_preserves_sse_json(self) -> None:
+        """ZTDS must not override async_post_call_streaming_hook (which replaces chunks with bare strings)."""
+        self.assertFalse(subclass_overrides_hook(ZTDSGuardrail, "async_post_call_streaming_hook"))
+
+        guardrail_obj: Final = ZTDSGuardrail(
+            guardrail_name="ztds-sse-chat",
+            event_hook=["pre_call", "post_call"],
+            default_on=False,
+        )
+        prev_callbacks: Final = list(litellm.callbacks)
+        litellm.callbacks = [guardrail_obj]
+        try:
+            proxy_logging_obj: Final = ProxyLogging(user_api_key_cache={})
+            chunk: Final = ModelResponseStream(
+                id="chatcmpl-1",
+                model="gpt-4o",
+                choices=[{"index": 0, "delta": {"content": "tester73@example.org"}, "finish_reason": None}],
+            )
+            returned: Final = await proxy_logging_obj.async_post_call_streaming_hook(
+                data={"metadata": {"guardrails": ["ztds-sse-chat"]}},
+                response=chunk,
+                user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+                str_so_far="",
+            )
+            self.assertIsInstance(returned, ModelResponseStream)
+            assert isinstance(returned, ModelResponseStream)
+            self.assertEqual(returned.choices[0].delta.content, "tester73@example.org")
+        finally:
+            litellm.callbacks = prev_callbacks
+
+    async def test_chat_streaming_split_tokens_refusal_tools_and_eof_flush(self) -> None:
+        """Chat streaming restores split/adjacent tokens, refusal deltas, and EOF tails while keeping tool_calls."""
+        email1: Final = "alice@example.org"
+        email2: Final = "bob@example.org"
+        req: Final[dict[str, object]] = {  # mutable-ok: mutated by pre_call hook
+            "litellm_call_id": "call-chat-split",
+            "messages": [{"role": "user", "content": f"Send {email1} and {email2}"}],
+        }
+        modified: Final = await self.guardrail.async_pre_call_hook({}, {}, req, "chat_completion")
+        session_id: Final = str(modified["_ztds_session_id"])
+
+        async def _stream() -> AsyncGenerator[ModelResponseStream, None]:
+            yield ModelResponseStream(
+                id="c1",
+                model="gpt-4o",
+                choices=[{"index": 0, "delta": {"content": "[EM"}, "finish_reason": None}],
+            )
+            yield ModelResponseStream(
+                id="c1",
+                model="gpt-4o",
+                choices=[{"index": 0, "delta": {"content": "AIL_TOKEN_1][EM"}, "finish_reason": None}],
+            )
+            yield ModelResponseStream(
+                id="c1",
+                model="gpt-4o",
+                choices=[{"index": 0, "delta": {"content": "AIL_TOKEN_2] [EM"}, "finish_reason": None}],
+            )
+            yield ModelResponseStream(
+                id="c1",
+                model="gpt-4o",
+                choices=[
+                    {
+                        "index": 0,
+                        "delta": {
+                            "content": "](https://example.com) ",
+                            "refusal": "[EMAIL_TOKEN_1]",
+                            "tool_calls": [
+                                {"index": 0, "id": "call_1", "type": "function", "function": {"arguments": '{"email":"[EMAIL_TOKEN_1]"}'}}
+                            ],
+                        },
+                        "finish_reason": None,
+                    }
+                ],
+            )
+            # Trailing partial prefix without finish_reason tests EOF flush.
+            yield ModelResponseStream(
+                id="c1",
+                model="gpt-4o",
+                choices=[{"index": 0, "delta": {"content": "[E"}, "finish_reason": None}],
+            )
+
+        out_chunks: Final[list[ModelResponseStream]] = []  # mutable-ok: collects output stream chunks
+        async for ch in self.guardrail.async_post_call_streaming_iterator_hook({}, _stream(), modified):
+            assert isinstance(ch, ModelResponseStream)
+            out_chunks.append(ch)
+
+        content_text: Final = "".join(ch.choices[0].delta.content or "" for ch in out_chunks)
+        refusal_text: Final = "".join(getattr(ch.choices[0].delta, "refusal", None) or "" for ch in out_chunks)
+        self.assertEqual(content_text, f"{email1}{email2} [EM](https://example.com) [E")
+        self.assertEqual(refusal_text, email1)
+        tool_call_args: Final = out_chunks[3].choices[0].delta.tool_calls[0].function.arguments  # type: ignore[index,union-attr]
+        self.assertEqual(tool_call_args, '{"email":"[EMAIL_TOKEN_1]"}')
+        self.assertNotIn(session_id, self.guardrail._session_maps)
+
+    async def test_responses_streaming_pydantic_and_dict_restore_snapshots_and_preserve_tools(self) -> None:
+        """Responses streaming restores whole/split deltas and done/completed snapshots while keeping function_call."""
+        email: Final = "resp@example.org"
+        for use_dict in (False, True):
+            req: dict[str, object] = {  # mutable-ok: mutated by pre_call hook
+                "litellm_call_id": f"call-resp-{use_dict}",
+                "input": f"Echo {email}",
+            }
+            modified = await self.guardrail.async_pre_call_hook({}, {}, req, "aresponses")
+            session_id = str(modified["_ztds_session_id"])
+            tok = "[EMAIL_TOKEN_1]"
+            split_parts = (tok[:2], tok[2:-1], tok[-1:] + " [E")
+
+            async def _resp_stream(
+                _tok: str = tok,
+                _split_parts: tuple[str, str, str] = split_parts,
+                _use_dict: bool = use_dict,
+            ) -> AsyncGenerator[object, None]:
+                part_dict: dict[str, object] = {"type": "output_text", "text": _tok, "annotations": []}
+                item_dict: dict[str, object] = {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [part_dict],
+                }
+                tool_item_dict: dict[str, object] = {
+                    "id": "fc_1",
+                    "call_id": "call_a",
+                    "name": "echo",
+                    "type": "function_call",
+                    "arguments": json.dumps({"email": _tok}),
+                    "status": "completed",
+                }
+                completed_dict: dict[str, object] = {
+                    "id": "resp_1",
+                    "object": "response",
+                    "created_at": 1,
+                    "model": "gpt-4o",
+                    "status": "completed",
+                    "output": [item_dict, tool_item_dict],
+                }
+                if _use_dict:
+                    for seq, piece in enumerate(_split_parts):
+                        yield {
+                            "type": "response.output_text.delta",
+                            "item_id": "msg_1",
+                            "output_index": 0,
+                            "content_index": 0,
+                            "delta": piece,
+                            "sequence_number": seq,
+                        }
+                    yield {
+                        "type": "response.output_text.done",
+                        "item_id": "msg_1",
+                        "output_index": 0,
+                        "content_index": 0,
+                        "text": f"{_tok} [E",
+                        "sequence_number": 3,
+                    }
+                    yield {
+                        "type": "response.content_part.done",
+                        "item_id": "msg_1",
+                        "output_index": 0,
+                        "content_index": 0,
+                        "part": {"type": "output_text", "text": _tok, "annotations": []},
+                        "sequence_number": 4,
+                    }
+                    yield {
+                        "type": "response.output_item.done",
+                        "output_index": 0,
+                        "item": item_dict,
+                        "sequence_number": 5,
+                    }
+                    yield {
+                        "type": "response.completed",
+                        "response": completed_dict,
+                        "sequence_number": 6,
+                    }
+                else:
+                    for seq, piece in enumerate(_split_parts):
+                        yield OutputTextDeltaEvent(
+                            type=ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA,
+                            item_id="msg_1",
+                            output_index=0,
+                            content_index=0,
+                            delta=piece,
+                            sequence_number=seq,
+                        )
+                    yield OutputTextDoneEvent(
+                        type=ResponsesAPIStreamEvents.OUTPUT_TEXT_DONE,
+                        item_id="msg_1",
+                        output_index=0,
+                        content_index=0,
+                        text=f"{_tok} [E",
+                        sequence_number=3,
+                    )
+                    yield ContentPartDoneEvent(
+                        type=ResponsesAPIStreamEvents.CONTENT_PART_DONE,
+                        item_id="msg_1",
+                        output_index=0,
+                        content_index=0,
+                        part={"type": "output_text", "text": _tok, "annotations": []},  # type: ignore[arg-type]
+                        sequence_number=4,
+                    )
+                    yield OutputItemDoneEvent(
+                        type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE,
+                        output_index=0,
+                        item=item_dict,  # type: ignore[arg-type]
+                        sequence_number=5,
+                    )
+                    yield ResponseCompletedEvent(
+                        type=ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
+                        response=ResponsesAPIResponse(**completed_dict),  # type: ignore[arg-type]
+                        sequence_number=6,
+                    )
+
+            events: list[object] = []  # mutable-ok: collects Responses events
+            async for ev in self.guardrail.async_post_call_streaming_iterator_hook({}, _resp_stream(), modified):
+                events.append(ev)
+
+            deltas: list[str] = []
+            text_done: str | None = None
+            part_done: str | None = None
+            item_done: str | None = None
+            completed_text: str | None = None
+            completed_tool_args: str | None = None
+            for ev in events:
+                etype = ev.get("type") if isinstance(ev, dict) else getattr(ev, "type", None)
+                if etype == "response.output_text.delta":
+                    deltas.append(ev["delta"] if isinstance(ev, dict) else ev.delta)  # type: ignore[attr-defined]
+                elif etype == "response.output_text.done":
+                    text_done = ev["text"] if isinstance(ev, dict) else ev.text  # type: ignore[attr-defined]
+                elif etype == "response.content_part.done":
+                    part = ev["part"] if isinstance(ev, dict) else ev.part  # type: ignore[attr-defined]
+                    part_done = part["text"] if isinstance(part, dict) else part.text
+                elif etype == "response.output_item.done":
+                    item = ev["item"] if isinstance(ev, dict) else ev.item  # type: ignore[attr-defined]
+                    c0 = item["content"][0] if isinstance(item, dict) else item.content[0]
+                    item_done = c0["text"] if isinstance(c0, dict) else c0.text
+                elif etype == "response.completed":
+                    resp = ev["response"] if isinstance(ev, dict) else ev.response  # type: ignore[attr-defined]
+                    out = resp["output"] if isinstance(resp, dict) else resp.output
+                    first = out[0]
+                    c0 = first["content"][0] if isinstance(first, dict) else first.content[0]
+                    completed_text = c0["text"] if isinstance(c0, dict) else c0.text
+                    second = out[1]
+                    completed_tool_args = second["arguments"] if isinstance(second, dict) else second.arguments
+
+            self.assertEqual("".join(deltas), f"{email} [E")
+            self.assertEqual(text_done, f"{email} [E")
+            self.assertEqual(part_done, email)
+            self.assertEqual(item_done, email)
+            self.assertEqual(completed_text, email)
+            self.assertEqual(completed_tool_args, json.dumps({"email": tok}))
+            self.assertNotIn(session_id, self.guardrail._session_maps)
+
+    async def test_anthropic_sse_bytes_str_tcp_split_and_tool_delta_preserved(self) -> None:
+        """Anthropic SSE raw bytes/str streams restore split tokens, flush before block_stop, and keep tool JSON."""
+        email: Final = "claude@example.org"
+        tok: Final = "[EMAIL_TOKEN_1]"
+        for as_bytes in (True, False):
+            req: dict[str, object] = {  # mutable-ok: mutated by pre_call hook
+                "litellm_call_id": f"call-anth-{as_bytes}",
+                "messages": [{"role": "user", "content": f"Email {email}"}],
+            }
+            modified = await self.guardrail.async_pre_call_hook({}, {}, req, "anthropic_messages")
+            session_id = str(modified["_ztds_session_id"])
+
+            raw_stream = (
+                f"event: message_start\ndata: {json.dumps({'type': 'message_start', 'message': {'id': 'm1', 'content': []}})}\n\n"
+                f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': tok[:2]}})}\n\n"
+                f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': tok[2:-1]}})}\n\n"
+                f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': tok[-1:] + ' [E'}})}\n\n"
+                f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': 0})}\n\n"
+                f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': 1, 'delta': {'type': 'input_json_delta', 'partial_json': json.dumps({'email': tok})}})}\n\n"
+                f"event: message_stop\ndata: {json.dumps({'type': 'message_stop'})}\n\n"
+            )
+            encoded = raw_stream.encode("utf-8") if as_bytes else raw_stream
+            # Slice across mid-frame boundaries to test incremental SSE framing + multi-event handling.
+            parts_in = [encoded[:45], encoded[45:190], encoded[190:]]
+
+            async def _sse_gen(_parts_in: list[bytes | str] = parts_in) -> AsyncGenerator[bytes | str, None]:
+                for chunk in _parts_in:
+                    yield chunk
+
+            out_chunks: list[bytes | str] = []
+            async for ch in self.guardrail.async_post_call_streaming_iterator_hook({}, _sse_gen(), modified):
+                self.assertIsInstance(ch, bytes if as_bytes else str)
+                out_chunks.append(ch)
+
+            joined = b"".join(out_chunks).decode("utf-8") if as_bytes else "".join(out_chunks)  # type: ignore[arg-type]
+            assembled_text = ""
+            tool_json = ""
+            for frame in joined.split("\n\n"):
+                if not frame.strip():
+                    continue
+                data_line = next((ln[5:].lstrip() for ln in frame.split("\n") if ln.startswith("data:")), "")
+                ev = json.loads(data_line)
+                if ev.get("type") == "content_block_delta":
+                    delta = ev["delta"]
+                    if delta["type"] == "text_delta":
+                        assembled_text += delta["text"]
+                    elif delta["type"] == "input_json_delta":
+                        tool_json += delta["partial_json"]
+
+            self.assertEqual(assembled_text, f"{email} [E")
+            self.assertEqual(json.loads(tool_json), {"email": tok})
+            self.assertNotIn(session_id, self.guardrail._session_maps)
+
+    async def test_proxy_streaming_pipeline_valid_sse_and_log_remasking(self) -> None:
+        """Full ProxyLogging + async_streaming_data_generator emits valid JSON SSE and re-masks logged outputs."""
+        email: Final = "pipeline@example.org"
+        guardrail_obj: Final = ZTDSGuardrail(
+            guardrail_name="ztds-pipe",
+            event_hook=["pre_call", "post_call"],
+            default_on=False,
+        )
+        prev_callbacks: Final = list(litellm.callbacks)
+        litellm.callbacks = [guardrail_obj]
+        try:
+            proxy_logging_obj: Final = ProxyLogging(user_api_key_cache={})
+            user_auth: Final = UserAPIKeyAuth(api_key="test-key")
+
+            # 1. Chat Completions SSE pipeline
+            chat_log: Final = Logging(
+                model="gpt-4o",
+                messages=[{"role": "user", "content": f"Hi {email}"}],
+                stream=True,
+                call_type="acompletion",
+                start_time=datetime.now(timezone.utc),
+                litellm_call_id="pipe-chat-1",
+                function_id="",
+            )
+            chat_req: Final[dict[str, object]] = {  # mutable-ok: proxy request dict
+                "model": "gpt-4o",
+                "messages": [{"role": "user", "content": f"Hi {email}"}],
+                "metadata": {"guardrails": ["ztds-pipe"]},
+                "litellm_logging_obj": chat_log,
+            }
+            await guardrail_obj.async_pre_call_hook({}, {}, chat_req, "chat_completion")
+
+            async def _chat_provider() -> AsyncGenerator[ModelResponseStream, None]:
+                for piece in ("[E", "MAIL_TOKEN_1", "]"):
+                    yield ModelResponseStream(
+                        id="chatcmpl-p",
+                        model="gpt-4o",
+                        choices=[{"index": 0, "delta": {"content": piece}, "finish_reason": None}],
+                    )
+                yield ModelResponseStream(
+                    id="chatcmpl-p",
+                    model="gpt-4o",
+                    choices=[{"index": 0, "delta": {"content": ""}, "finish_reason": "stop"}],
+                )
+
+            chat_frames: list[str] = []
+            async for frame in ProxyBaseLLMRequestProcessing.async_streaming_data_generator(
+                response=_chat_provider(),
+                user_api_key_dict=user_auth,
+                request_data=chat_req,
+                proxy_logging_obj=proxy_logging_obj,
+                serialize_chunk=lambda c: f"data: {json.dumps(c.model_dump(exclude_none=True))}\n\n"
+                if hasattr(c, "model_dump")
+                else f"data: {json.dumps(c)}\n\n",
+                serialize_error=lambda e: f"data: {json.dumps({'error': str(e)})}\n\n",
+            ):
+                chat_frames.append(frame)
+
+            chat_text = ""
+            for fr in chat_frames:
+                payload = fr.removeprefix("data: ").strip()
+                parsed = json.loads(payload)
+                chat_text += parsed["choices"][0]["delta"].get("content") or ""
+            self.assertEqual(chat_text, email)
+
+            # Served output sanitizer re-masks restored cleartext before logging.
+            restored_chunks = [
+                ModelResponseStream(
+                    id="chatcmpl-p",
+                    model="gpt-4o",
+                    choices=[{"index": 0, "delta": {"content": email}, "finish_reason": None}],
+                )
+            ]
+            record_served_output_texts(chat_log.model_call_details, served_stream_output_texts(restored_chunks))
+            self.assertEqual(
+                chat_log.model_call_details.get(SERVED_OUTPUT_TEXTS_KEY),
+                (ServedChoiceText("[EMAIL_TOKEN_1]"),),
+            )
+
+            # 2. Anthropic /v1/messages SSE pipeline
+            anth_log: Final = Logging(
+                model="claude-3-5-sonnet-20241022",
+                messages=[{"role": "user", "content": f"Hi {email}"}],
+                stream=True,
+                call_type="anthropic_messages",
+                start_time=datetime.now(timezone.utc),
+                litellm_call_id="pipe-anth-1",
+                function_id="",
+            )
+            anth_req: Final[dict[str, object]] = {  # mutable-ok: proxy request dict
+                "model": "claude-3-5-sonnet-20241022",
+                "messages": [{"role": "user", "content": f"Hi {email}"}],
+                "metadata": {"guardrails": ["ztds-pipe"]},
+                "litellm_logging_obj": anth_log,
+            }
+            await guardrail_obj.async_pre_call_hook({}, {}, anth_req, "anthropic_messages")
+
+            async def _anth_provider() -> AsyncGenerator[bytes, None]:
+                events = (
+                    ("message_start", {"type": "message_start", "message": {"id": "m1", "role": "assistant", "content": []}}),
+                    ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                    ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "[E"}}),
+                    ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "MAIL_TOKEN_"}}),
+                    ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "1]"}}),
+                    ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+                    ("message_stop", {"type": "message_stop"}),
+                )
+                for ev_name, ev_body in events:
+                    yield f"event: {ev_name}\ndata: {json.dumps(ev_body)}\n\n".encode()
+
+            anth_raw_out: list[bytes] = []
+            async for frame in ProxyBaseLLMRequestProcessing.async_sse_data_generator(
+                response=_anth_provider(),
+                user_api_key_dict=user_auth,
+                request_data=anth_req,
+                proxy_logging_obj=proxy_logging_obj,
+            ):
+                anth_raw_out.append(frame.encode("utf-8") if isinstance(frame, str) else frame)
+
+            anth_joined = b"".join(anth_raw_out).decode("utf-8")
+            anth_text = ""
+            for fr in anth_joined.split("\n\n"):
+                if not fr.strip():
+                    continue
+                dline = next((ln[5:].lstrip() for ln in fr.split("\n") if ln.startswith("data:")), "")
+                if not dline:
+                    continue
+                ev = json.loads(dline)
+                if ev.get("type") == "content_block_delta":
+                    anth_text += ev["delta"]["text"]
+            self.assertEqual(anth_text, email)
+
+            record_served_output_texts(anth_log.model_call_details, served_stream_output_texts(anth_raw_out))
+            self.assertEqual(
+                anth_log.model_call_details.get(SERVED_OUTPUT_TEXTS_KEY),
+                (ServedChoiceText("[EMAIL_TOKEN_1]"),),
+            )
+        finally:
+            litellm.callbacks = prev_callbacks
 
 
 if __name__ == "__main__":

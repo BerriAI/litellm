@@ -14,11 +14,12 @@ Invariants Enforced:
 
 from __future__ import annotations
 
+import codecs
 import copy
 import json
 import re
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterable, Collection, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Collection, Mapping, Sequence
 from types import MappingProxyType
 from typing import ClassVar, Final, Literal, TypeAlias
 
@@ -31,6 +32,11 @@ from litellm.litellm_core_utils.served_output_texts import (
     register_served_output_sanitizer,
 )
 from litellm.types.guardrails import GuardrailEventHooks, Mode
+from litellm.types.llms.openai import (
+    OutputTextDeltaEvent,
+    RefusalDeltaEvent,
+    ResponsesAPIStreamEvents,
+)
 from litellm.types.utils import GenericGuardrailAPIInputs, ModelResponseStream
 
 _SUPPORTED_ENTITY_ALT: Final = "API_SECRET|CREDIT_CARD|EMAIL|IBAN|IPV4|PHONE|SSN"
@@ -242,6 +248,199 @@ def _reject_parallel_during_call(normalized_hook: _NormalizedEventHook) -> None:
         )
     if any(hook in _PARALLEL_HOOK_NAMES for hook in mode_values):
         raise ValueError("ZTDS zero-egress guardrail cannot use parallel during_call hooks; use pre_call")
+
+
+_StreamChannelKey: TypeAlias = tuple[object, ...]
+
+
+class _StreamTokenBuffer:
+    """Prefix-exact per-stream hold-back buffer for split ZTDS placeholder tokens."""
+
+    def __init__(self, active_tokens: Sequence[str]) -> None:
+        self._prefixes: Final[frozenset[str]] = frozenset(
+            tok[:i] for tok in active_tokens for i in range(1, len(tok))
+        )
+        self._max_prefix_len: Final[int] = max((len(tok) - 1 for tok in active_tokens), default=0)
+        self._pending: Final[dict[_StreamChannelKey, str]] = {}  # mutable-ok: per-stream hold-back state
+
+    def feed(
+        self,
+        channel: _StreamChannelKey,
+        delta_text: str,
+        restore_fn: Callable[[str], str],
+    ) -> str:
+        if not self._max_prefix_len:
+            return delta_text
+        combined: Final = self._pending.get(channel, "") + delta_text
+        if not combined:
+            return ""
+        hold_len = 0  # rebind-ok: longest matching suffix length
+        max_check: Final = min(len(combined), self._max_prefix_len)
+        for k in range(max_check, 0, -1):
+            if combined[-k:] in self._prefixes:
+                hold_len = k
+                break
+        if hold_len:
+            self._pending[channel] = combined[-hold_len:]
+            emit_raw = combined[:-hold_len]
+        else:
+            self._pending.pop(channel, None)
+            emit_raw = combined
+        return restore_fn(emit_raw) if emit_raw else ""
+
+    def flush(
+        self,
+        channel: _StreamChannelKey,
+        restore_fn: Callable[[str], str],
+    ) -> str:
+        tail: Final = self._pending.pop(channel, "")
+        return restore_fn(tail) if tail else ""
+
+    def flush_prefix(
+        self,
+        prefix: str,
+        restore_fn: Callable[[str], str],
+    ) -> list[tuple[_StreamChannelKey, str]]:
+        keys: Final = tuple(k for k in self._pending if k and k[0] == prefix)
+        flushed: Final[list[tuple[_StreamChannelKey, str]]] = []  # mutable-ok: collected tail outputs
+        for key in keys:
+            tail = self.flush(key, restore_fn)
+            if tail:
+                flushed.append((key, tail))
+        return flushed
+
+    def flush_all(self, restore_fn: Callable[[str], str]) -> list[tuple[_StreamChannelKey, str]]:
+        keys: Final = tuple(self._pending.keys())
+        flushed: Final[list[tuple[_StreamChannelKey, str]]] = []  # mutable-ok: collected tail outputs
+        for key in keys:
+            tail = self.flush(key, restore_fn)
+            if tail:
+                flushed.append((key, tail))
+        return flushed
+
+
+def _format_anthropic_text_delta_frame(index: object, text: str) -> str:
+    payload: Final = json.dumps(
+        {
+            "type": "content_block_delta",
+            "index": index,
+            "delta": {"type": "text_delta", "text": text},
+        },
+        ensure_ascii=False,
+    )
+    return f"event: content_block_delta\ndata: {payload}\n\n"
+
+
+def _rewrite_sse_frame(
+    frame: str,
+    token_buf: _StreamTokenBuffer,
+    restore_fn: Callable[[str], str],
+) -> str:
+    event_name = ""  # rebind-ok: parsed SSE event header if present
+    data_lines: Final[list[str]] = []  # mutable-ok: collects multiline SSE data fields
+    has_event_line = False  # rebind-ok: preserves original event: header presence
+    for line in frame.split("\n"):
+        if line.startswith("event:"):
+            has_event_line = True
+            event_name = line[6:].removeprefix(" ")
+        elif line.startswith("data:"):
+            data_lines.append(line[5:].removeprefix(" "))
+    if not data_lines:
+        return f"{frame}\n\n"
+    raw_data: Final = "\n".join(data_lines)
+    if raw_data == "[DONE]":
+        return f"{frame}\n\n"
+    try:
+        parsed_obj: Final[object] = json.loads(raw_data)
+    except json.JSONDecodeError:
+        return f"{frame}\n\n"
+    obj: Final = _as_str_dict(parsed_obj)
+    if obj is None:
+        return f"{frame}\n\n"
+    msg_type: Final = obj.get("type")
+    if msg_type == "content_block_delta":
+        delta = _as_str_dict(obj.get("delta"))
+        if delta is not None and delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
+            idx = obj.get("index", 0)
+            delta["text"] = token_buf.feed(("anthropic_text", idx), str(delta["text"]), restore_fn)
+            header = f"event: {event_name}\n" if has_event_line else ""
+            return f"{header}data: {json.dumps(obj, ensure_ascii=False)}\n\n"
+        return f"{frame}\n\n"
+    if msg_type == "content_block_stop":
+        idx = obj.get("index", 0)
+        flushed_text = token_buf.flush(("anthropic_text", idx), restore_fn)
+        prefix = _format_anthropic_text_delta_frame(idx, flushed_text) if flushed_text else ""
+        return f"{prefix}{frame}\n\n"
+    if msg_type == "message_stop":
+        tails = token_buf.flush_prefix("anthropic_text", restore_fn)
+        prefix = "".join(_format_anthropic_text_delta_frame(ch[1], txt) for ch, txt in tails)
+        return f"{prefix}{frame}\n\n"
+    return f"{frame}\n\n"
+
+
+class _AnthropicSseStreamProcessor:
+    """Incremental UTF-8 + SSE framer rewriting Anthropic Messages text_delta frames."""
+
+    def __init__(
+        self,
+        token_buf: _StreamTokenBuffer,
+        restore_fn: Callable[[str], str],
+    ) -> None:
+        self._token_buf: Final = token_buf
+        self._restore_fn: Final = restore_fn
+        self._decoder: Final = codecs.getincrementaldecoder("utf-8")()
+        self._buffer: str = ""
+        self._is_bytes: bool = False
+
+    def feed(self, chunk: bytes | str) -> bytes | str:
+        if isinstance(chunk, bytes):
+            self._is_bytes = True
+            text = self._decoder.decode(chunk, final=False)
+        else:
+            text = chunk
+        self._buffer += text.replace("\r\n", "\n").replace("\r", "\n")
+        out_parts: Final[list[str]] = []  # mutable-ok: accumulates rewritten complete SSE frames
+        while "\n\n" in self._buffer:
+            frame, self._buffer = self._buffer.split("\n\n", 1)
+            if not frame:
+                out_parts.append("\n\n")
+                continue
+            out_parts.append(_rewrite_sse_frame(frame, self._token_buf, self._restore_fn))
+        result: Final = "".join(out_parts)
+        return result.encode("utf-8") if self._is_bytes else result
+
+    def finish(self) -> bytes | str:
+        tail_decoded: Final = self._decoder.decode(b"", final=True)
+        if tail_decoded:
+            self._buffer += tail_decoded.replace("\r\n", "\n").replace("\r", "\n")
+        out_parts: Final[list[str]] = []  # mutable-ok: drains trailing frames and pending buffers
+        while "\n\n" in self._buffer:
+            frame, self._buffer = self._buffer.split("\n\n", 1)
+            if not frame:
+                out_parts.append("\n\n")
+                continue
+            out_parts.append(_rewrite_sse_frame(frame, self._token_buf, self._restore_fn))
+        if self._buffer:
+            out_parts.append(self._buffer)
+            self._buffer = ""
+        for ch, txt in self._token_buf.flush_prefix("anthropic_text", self._restore_fn):
+            out_parts.append(_format_anthropic_text_delta_frame(ch[1], txt))
+        result: Final = "".join(out_parts)
+        return result.encode("utf-8") if self._is_bytes else result
+
+
+def _restore_part_fields(part: object, restore_fn: Callable[[str], str]) -> None:
+    part_dict: Final = _as_dict(part)
+    if part_dict is not None:
+        for field_key in ("text", "refusal"):
+            val = part_dict.get(field_key)
+            if isinstance(val, str):
+                part_dict[field_key] = restore_fn(val)
+        return
+    for field_key in ("text", "refusal"):
+        attr_val = attribute_or_none(part, field_key)
+        if isinstance(attr_val, str):
+            setattr(part, field_key, restore_fn(attr_val))
 
 
 class ZTDSGuardrail(CustomGuardrail):
@@ -886,6 +1085,7 @@ class ZTDSGuardrail(CustomGuardrail):
         output_seq: Final = _as_sequence(output)
         if output_seq is None:
             return
+        restore_fn: Final = lambda text: self.restore_text(text, session_id)
         for item in output_seq:
             item_dict = _as_dict(item)
             parts: object = item_dict.get("content") if item_dict is not None else attribute_or_none(item, "content")
@@ -893,15 +1093,7 @@ class ZTDSGuardrail(CustomGuardrail):
             if parts_seq is None:
                 continue
             for part in parts_seq:
-                part_dict = _as_dict(part)
-                if part_dict is not None:
-                    part_text = part_dict.get("text")
-                    if isinstance(part_text, str):
-                        part_dict["text"] = self.restore_text(part_text, session_id)
-                else:
-                    attr_text = attribute_or_none(part, "text")
-                    if isinstance(attr_text, str):
-                        part.text = self.restore_text(attr_text, session_id)  # pyright: ignore[reportAttributeAccessIssue]  # response output part exposes mutable .text
+                _restore_part_fields(part, restore_fn)
 
     def _restore_parts_sequence(self, parts: object, session_id: str) -> None:
         parts_seq: Final = _as_sequence(parts)
@@ -980,28 +1172,274 @@ class ZTDSGuardrail(CustomGuardrail):
                 self._sanitize_caller_metadata(lp_dict, session_id)
         self._register_logging_sanitizer(logging_obj, session_id)
 
-    def _restore_stream_chunk(self, chunk: object, session_id: str) -> object:
-        caller_chunk: Final = copy.deepcopy(chunk)
+    def _active_caller_tokens(self, session_id: str) -> tuple[str, ...]:
+        token_map: Final = self._session_maps.get(session_id)
+        if not token_map:
+            return ()
+        caller_tokens: Final = self._caller_tokens.get(session_id, frozenset[str]())
+        return tuple(tok for tok in token_map if tok in caller_tokens)
+
+    @staticmethod
+    def _responses_channel_key(
+        prefix: str,
+        item_id: object,
+        output_index: object,
+        content_index: object,
+    ) -> _StreamChannelKey:
+        return (prefix, item_id, output_index, content_index)
+
+    @staticmethod
+    def _make_responses_delta_event(
+        done_event: object,
+        *,
+        refusal: bool,
+        delta_text: str,
+    ) -> object:
+        done_dict: Final = _as_str_dict(done_event)
+        if done_dict is not None:
+            event_dict: dict[str, object] = {  # mutable-ok: synthetic Responses delta event
+                "type": "response.refusal.delta" if refusal else "response.output_text.delta",
+                "item_id": done_dict.get("item_id", ""),
+                "output_index": done_dict.get("output_index", 0),
+                "content_index": done_dict.get("content_index", 0),
+                "delta": delta_text,
+            }
+            if "sequence_number" in done_dict:
+                event_dict["sequence_number"] = done_dict["sequence_number"]
+            return event_dict
+        item_id_raw: Final = attribute_or_none(done_event, "item_id")
+        output_idx_raw: Final = attribute_or_none(done_event, "output_index")
+        content_idx_raw: Final = attribute_or_none(done_event, "content_index")
+        seq_raw: Final = attribute_or_none(done_event, "sequence_number")
+        item_id: Final = item_id_raw if isinstance(item_id_raw, str) else ""
+        output_index: Final = output_idx_raw if isinstance(output_idx_raw, int) else 0
+        content_index: Final = content_idx_raw if isinstance(content_idx_raw, int) else 0
+        extra_kwargs: dict[str, int] = {}  # mutable-ok: optional sequence_number forward
+        if isinstance(seq_raw, int):
+            extra_kwargs["sequence_number"] = seq_raw
+        if refusal:
+            return RefusalDeltaEvent(
+                type=ResponsesAPIStreamEvents.REFUSAL_DELTA,
+                item_id=item_id,
+                output_index=output_index,
+                content_index=content_index,
+                delta=delta_text,
+                **extra_kwargs,
+            )
+        return OutputTextDeltaEvent(
+            type=ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA,
+            item_id=item_id,
+            output_index=output_index,
+            content_index=content_index,
+            delta=delta_text,
+            **extra_kwargs,
+        )
+
+    def _process_responses_stream_event(
+        self,
+        caller_chunk: object,
+        session_id: str,
+        token_buf: _StreamTokenBuffer,
+        restore_fn: Callable[[str], str],
+    ) -> list[object]:
+        chunk_dict: Final = _as_str_dict(caller_chunk)
+        event_type: Final = chunk_dict.get("type") if chunk_dict is not None else attribute_or_none(caller_chunk, "type")
+        if event_type in ("response.output_text.delta", "response.refusal.delta"):
+            is_refusal = event_type == "response.refusal.delta"
+            prefix = "responses_refusal" if is_refusal else "responses_text"
+            if chunk_dict is not None:
+                key = self._responses_channel_key(
+                    prefix,
+                    chunk_dict.get("item_id"),
+                    chunk_dict.get("output_index"),
+                    chunk_dict.get("content_index"),
+                )
+                delta = chunk_dict.get("delta")
+                if isinstance(delta, str):
+                    chunk_dict["delta"] = token_buf.feed(key, delta, restore_fn)
+            else:
+                key = self._responses_channel_key(
+                    prefix,
+                    attribute_or_none(caller_chunk, "item_id"),
+                    attribute_or_none(caller_chunk, "output_index"),
+                    attribute_or_none(caller_chunk, "content_index"),
+                )
+                delta = attribute_or_none(caller_chunk, "delta")
+                if isinstance(delta, str):
+                    caller_chunk.delta = token_buf.feed(key, delta, restore_fn)  # pyright: ignore[reportAttributeAccessIssue]  # Responses delta event exposes mutable .delta
+            return [caller_chunk]
+        if event_type in ("response.output_text.done", "response.refusal.done"):
+            is_refusal = event_type == "response.refusal.done"
+            prefix = "responses_refusal" if is_refusal else "responses_text"
+            field_name = "refusal" if is_refusal else "text"
+            out_events: list[object] = []  # mutable-ok: optional flushed delta before done event
+            if chunk_dict is not None:
+                key = self._responses_channel_key(
+                    prefix,
+                    chunk_dict.get("item_id"),
+                    chunk_dict.get("output_index"),
+                    chunk_dict.get("content_index"),
+                )
+                flushed = token_buf.flush(key, restore_fn)
+                if flushed:
+                    out_events.append(self._make_responses_delta_event(caller_chunk, refusal=is_refusal, delta_text=flushed))
+                val = chunk_dict.get(field_name)
+                if isinstance(val, str):
+                    chunk_dict[field_name] = restore_fn(val)
+            else:
+                key = self._responses_channel_key(
+                    prefix,
+                    attribute_or_none(caller_chunk, "item_id"),
+                    attribute_or_none(caller_chunk, "output_index"),
+                    attribute_or_none(caller_chunk, "content_index"),
+                )
+                flushed = token_buf.flush(key, restore_fn)
+                if flushed:
+                    out_events.append(self._make_responses_delta_event(caller_chunk, refusal=is_refusal, delta_text=flushed))
+                val = attribute_or_none(caller_chunk, field_name)
+                if isinstance(val, str):
+                    setattr(caller_chunk, field_name, restore_fn(val))
+            out_events.append(caller_chunk)
+            return out_events
+        if event_type == "response.content_part.done":
+            part = chunk_dict.get("part") if chunk_dict is not None else attribute_or_none(caller_chunk, "part")
+            if part is not None:
+                _restore_part_fields(part, restore_fn)
+            return [caller_chunk]
+        if event_type == "response.output_item.done":
+            item = chunk_dict.get("item") if chunk_dict is not None else attribute_or_none(caller_chunk, "item")
+            if item is not None:
+                self._restore_responses_output([item], session_id)
+            return [caller_chunk]
+        if event_type in ("response.completed", "response.incomplete"):
+            resp_obj = (
+                chunk_dict.get("response") if chunk_dict is not None else attribute_or_none(caller_chunk, "response")
+            )
+            if resp_obj is not None:
+                resp_dict = _as_dict(resp_obj)
+                output = resp_dict.get("output") if resp_dict is not None else attribute_or_none(resp_obj, "output")
+                self._restore_responses_output(output, session_id)
+            return [caller_chunk]
+        return [caller_chunk]
+
+    def _restore_chat_stream_chunk(
+        self,
+        caller_chunk: object,
+        token_buf: _StreamTokenBuffer,
+        restore_fn: Callable[[str], str],
+    ) -> object:
         chunk_dict: Final = _as_dict(caller_chunk)
         if chunk_dict is not None:
             raw_choices: Final = _as_list(chunk_dict.get("choices"))
             if raw_choices is not None:
-                for entry in raw_choices:
+                for pos, entry in enumerate(raw_choices):
                     choice_dict = _as_dict(entry)
-                    if choice_dict is not None:
-                        delta_dict = _as_dict(choice_dict.get("delta"))
-                        if delta_dict is not None and isinstance(delta_dict.get("content"), str):
-                            delta_dict["content"] = self.restore_text(str(delta_dict["content"]), session_id)
+                    if choice_dict is None:
+                        continue
+                    idx_raw = choice_dict.get("index")
+                    idx = idx_raw if isinstance(idx_raw, int) else pos
+                    finish_reason = choice_dict.get("finish_reason")
+                    delta_dict = _as_dict(choice_dict.get("delta"))
+                    if delta_dict is None:
+                        continue
+                    for field_name, ch_prefix in (("content", "chat_content"), ("refusal", "chat_refusal")):
+                        val = delta_dict.get(field_name)
+                        if isinstance(val, str):
+                            out_val = token_buf.feed((ch_prefix, idx), val, restore_fn)
+                            if finish_reason is not None:
+                                out_val += token_buf.flush((ch_prefix, idx), restore_fn)
+                            delta_dict[field_name] = out_val
+                        elif finish_reason is not None:
+                            flushed = token_buf.flush((ch_prefix, idx), restore_fn)
+                            if flushed:
+                                delta_dict[field_name] = flushed
             return caller_chunk
         choices: Final = _as_sequence(attribute_or_none(caller_chunk, "choices"))
         if choices is not None:
-            for choice in choices:
+            for pos, choice in enumerate(choices):
+                idx_raw = attribute_or_none(choice, "index")
+                idx = idx_raw if isinstance(idx_raw, int) else pos
+                finish_reason = attribute_or_none(choice, "finish_reason")
                 delta = attribute_or_none(choice, "delta")
-                if delta is not None:
-                    content = attribute_or_none(delta, "content")
-                    if isinstance(content, str):
-                        delta.content = self.restore_text(content, session_id)  # pyright: ignore[reportAttributeAccessIssue]  # stream delta exposes mutable .content
+                if delta is None:
+                    continue
+                for field_name, ch_prefix in (("content", "chat_content"), ("refusal", "chat_refusal")):
+                    val = attribute_or_none(delta, field_name)
+                    if isinstance(val, str):
+                        out_val = token_buf.feed((ch_prefix, idx), val, restore_fn)
+                        if finish_reason is not None:
+                            out_val += token_buf.flush((ch_prefix, idx), restore_fn)
+                        setattr(delta, field_name, out_val)
+                    elif finish_reason is not None:
+                        flushed = token_buf.flush((ch_prefix, idx), restore_fn)
+                        if flushed:
+                            setattr(delta, field_name, flushed)
         return caller_chunk
+
+    @staticmethod
+    def _build_chat_flush_chunk(
+        template_chunk: object,
+        tails: Sequence[tuple[_StreamChannelKey, str]],
+    ) -> object | None:
+        if template_chunk is None or not tails:
+            return None
+        by_choice: dict[int, dict[str, str]] = {}  # mutable-ok: maps choice index to flushed fields
+        for ch, txt in tails:
+            prefix, idx_obj = ch[0], ch[1]
+            if prefix not in ("chat_content", "chat_refusal") or not isinstance(idx_obj, int):
+                continue
+            field_name = "content" if prefix == "chat_content" else "refusal"
+            by_choice.setdefault(idx_obj, {})[field_name] = txt
+        if not by_choice:
+            return None
+        cloned: Final = copy.deepcopy(template_chunk)
+        cloned_dict: Final = _as_dict(cloned)
+        if cloned_dict is not None:
+            raw_choices = _as_list(cloned_dict.get("choices"))
+            if not raw_choices:
+                return None
+            base_choice = _as_dict(raw_choices[0])
+            if base_choice is None:
+                return None
+            new_choices: list[dict[object, object]] = []  # mutable-ok: synthesized flush choices
+            for idx, fields in sorted(by_choice.items()):
+                ch_copy = copy.deepcopy(base_choice)
+                ch_copy["index"] = idx
+                ch_copy["finish_reason"] = None
+                ch_copy["delta"] = dict(fields)
+                new_choices.append(ch_copy)
+            cloned_dict["choices"] = new_choices
+            return cloned
+        choices = _as_sequence(attribute_or_none(cloned, "choices"))
+        if not choices:
+            return None
+        base_choice_obj = choices[0]
+        new_choice_objs: list[object] = []  # mutable-ok: synthesized flush choice objects
+        for idx, fields in sorted(by_choice.items()):
+            ch_obj = copy.deepcopy(base_choice_obj)
+            if attribute_or_none(ch_obj, "index") is not None:
+                ch_obj.index = idx  # pyright: ignore[reportAttributeAccessIssue]  # stream choice exposes mutable .index
+            ch_obj.finish_reason = None  # pyright: ignore[reportAttributeAccessIssue]  # stream choice exposes mutable .finish_reason
+            delta_obj = attribute_or_none(ch_obj, "delta")
+            if delta_obj is not None:
+                if "content" in fields:
+                    delta_obj.content = fields["content"]  # pyright: ignore[reportAttributeAccessIssue]  # stream delta exposes mutable .content
+                if "refusal" in fields:
+                    delta_obj.refusal = fields["refusal"]  # pyright: ignore[reportAttributeAccessIssue]  # stream delta exposes mutable .refusal
+            new_choice_objs.append(ch_obj)
+        cloned.choices = new_choice_objs  # pyright: ignore[reportAttributeAccessIssue]  # stream chunk exposes mutable .choices
+        return cloned
+
+    def _restore_stream_chunk(
+        self,
+        chunk: object,
+        session_id: str,
+        token_buf: _StreamTokenBuffer | None = None,
+    ) -> object:
+        buf: Final = token_buf if token_buf is not None else _StreamTokenBuffer(self._active_caller_tokens(session_id))
+        restore_fn: Final = lambda text: self.restore_text(text, session_id)
+        caller_chunk: Final = copy.deepcopy(chunk)
+        return self._restore_chat_stream_chunk(caller_chunk, buf, restore_fn)
 
     async def async_post_call_success_hook(
         self,
@@ -1080,24 +1518,81 @@ class ZTDSGuardrail(CustomGuardrail):
         """Restores caller-visible tokens across stream chunks and zeroizes session on exit."""
         session_id: Final = self._extract_session_id(request_data)
         should_restore: Final = session_id is not None and self.reverse_on_output
+        token_buf: _StreamTokenBuffer | None = None  # rebind-ok: initialized when restoration is active
+        restore_fn: Callable[[str], str] | None = None  # rebind-ok: bound to session_id when active
+        sse_processor: _AnthropicSseStreamProcessor | None = None  # rebind-ok: created lazily for raw SSE
+        last_chat_template: object = None  # rebind-ok: remembers chat chunk shape for EOF flush
         if should_restore and session_id is not None:
             self._register_logging_sanitizer(request_data.get("litellm_logging_obj"), session_id)
+            token_buf = _StreamTokenBuffer(self._active_caller_tokens(session_id))
+            restore_fn = lambda text, _sid=session_id: self.restore_text(text, _sid)
         try:
             async for chunk in response:
-                if should_restore and session_id is not None:
-                    yield self._restore_stream_chunk(chunk, session_id)  # pyright: ignore[reportReturnType]  # yields ModelResponseStream or test/dict chunk wrapper
-                else:
+                if not should_restore or session_id is None or token_buf is None or restore_fn is None:
                     yield chunk  # pyright: ignore[reportReturnType]  # yields ModelResponseStream or test/dict chunk wrapper
+                    continue
+                if isinstance(chunk, (bytes, str)):
+                    if sse_processor is None:
+                        sse_processor = _AnthropicSseStreamProcessor(token_buf, restore_fn)
+                    rewritten = sse_processor.feed(chunk)
+                    if rewritten:
+                        yield rewritten  # pyright: ignore[reportReturnType]  # yields Anthropic raw SSE bytes/str
+                    continue
+                caller_chunk = copy.deepcopy(chunk)
+                chunk_dict = _as_str_dict(caller_chunk)
+                event_type = (
+                    chunk_dict.get("type") if chunk_dict is not None else attribute_or_none(caller_chunk, "type")
+                )
+                if isinstance(event_type, str) and event_type.startswith("response."):
+                    for ev in self._process_responses_stream_event(caller_chunk, session_id, token_buf, restore_fn):
+                        yield ev  # pyright: ignore[reportReturnType]  # yields Responses API stream event
+                    continue
+                if chunk_dict is not None and event_type == "content_block_delta":
+                    delta = _as_str_dict(chunk_dict.get("delta"))
+                    if delta is not None and delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
+                        idx = chunk_dict.get("index", 0)
+                        delta["text"] = token_buf.feed(("anthropic_text", idx), str(delta["text"]), restore_fn)
+                    yield caller_chunk  # pyright: ignore[reportReturnType]  # yields Anthropic dict event
+                    continue
+                if chunk_dict is not None and event_type == "content_block_stop":
+                    idx = chunk_dict.get("index", 0)
+                    flushed = token_buf.flush(("anthropic_text", idx), restore_fn)
+                    if flushed:
+                        yield {  # pyright: ignore[reportReturnType]  # yields synthetic Anthropic delta dict
+                            "type": "content_block_delta",
+                            "index": idx,
+                            "delta": {"type": "text_delta", "text": flushed},
+                        }
+                    yield caller_chunk  # pyright: ignore[reportReturnType]  # yields Anthropic dict event
+                    continue
+                if chunk_dict is not None and event_type == "message_stop":
+                    for ch, txt in token_buf.flush_prefix("anthropic_text", restore_fn):
+                        yield {  # pyright: ignore[reportReturnType]  # yields synthetic Anthropic delta dict
+                            "type": "content_block_delta",
+                            "index": ch[1],
+                            "delta": {"type": "text_delta", "text": txt},
+                        }
+                    yield caller_chunk  # pyright: ignore[reportReturnType]  # yields Anthropic dict event
+                    continue
+                if (chunk_dict is not None and "choices" in chunk_dict) or attribute_or_none(
+                    caller_chunk, "choices"
+                ) is not None:
+                    last_chat_template = caller_chunk
+                yield self._restore_chat_stream_chunk(caller_chunk, token_buf, restore_fn)  # pyright: ignore[reportReturnType]  # yields ModelResponseStream or test/dict chunk wrapper
+            if should_restore and token_buf is not None and restore_fn is not None:
+                if sse_processor is not None:
+                    tail_sse = sse_processor.finish()
+                    if tail_sse:
+                        yield tail_sse  # pyright: ignore[reportReturnType]  # yields trailing Anthropic raw SSE bytes/str
+                chat_tails = [
+                    item for item in token_buf.flush_all(restore_fn) if item[0][0] in ("chat_content", "chat_refusal")
+                ]
+                if chat_tails:
+                    flush_chunk = self._build_chat_flush_chunk(last_chat_template, chat_tails)
+                    if flush_chunk is not None:
+                        yield flush_chunk  # pyright: ignore[reportReturnType]  # yields synthesized Chat flush chunk
         finally:
             if should_restore and session_id is not None:
                 self._register_logging_sanitizer(request_data.get("litellm_logging_obj"), session_id)
             if session_id is not None:
                 self.zeroize_session(session_id)
-
-    async def async_post_call_streaming_hook(
-        self,
-        user_api_key_dict: object,
-        response: str,
-    ) -> object:
-        """LiteLLM post-call streaming hook fallback."""
-        return response
