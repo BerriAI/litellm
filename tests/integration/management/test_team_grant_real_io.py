@@ -307,14 +307,13 @@ async def test_an_approval_and_a_proposal_agree_on_a_managed_agent(
             (grant, held): await editable(client, key(grant, held), teams[grant], partial(stored_agents, client))
             for grant, held in product(teams, (False, True))
         }
-    states_of: Final = {agent: state for state, agent in agents.items()}
-    listed: Final = {
-        (grant, states_of[agent.agent_id], held)
-        for (grant, held), found in lists.items()
+    ids: Final = {
+        key: frozenset(agent.agent_id for agent in found)
+        for key, found in lists.items()
         if not isinstance(found, Refused)
-        for agent in found
-        if agent.agent_id in states_of
     }
+    assert ids.keys() == lists.keys(), lists
+    listed: Final = {(grant, state, held) for grant, state, held in cases if agents[state] in ids[grant, held]}
     proposing: Final = {case for case, (proposes, _) in outcomes.items() if proposes}
     approving: Final = {case for case, (_, approves) in outcomes.items() if approves}
     assert listed == proposing == approving == {("named", "enabled", False), ("named", "enabled", True)}
