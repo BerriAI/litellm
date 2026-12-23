@@ -37,8 +37,13 @@ _AUDIT_JSON: Final = TypeAdapter(JsonValue)
 _AUDIT_WRITE_RETRY_DELAYS_SECONDS: Final = (0.5, 1.0, 2.0, 4.0, 8.0, 8.0, 5.0)
 _AUDIT_WRITE_RETRY_BUDGET_SECONDS: Final = 30.0
 _AUDIT_WRITE_CALLER_WAIT_SECONDS: Final = 10.0
+_MAX_PENDING_AUDIT_TASKS: Final = 10_000
 _AUDIT_DATABASE_CALLBACK_NAME: Final = "audit_log_database"
 _AUDIT_LOG_PRIMARY_KEY: Final = "LiteLLM_AuditLog_pkey"
+
+
+class AuditBacklogFull(Exception):
+    """Too many audit writes are already waiting on the database to hold another one in memory."""
 
 
 class _AuditValues(BaseModel):
@@ -202,6 +207,9 @@ class AuditTaskRegistry:
     def write_lock(self) -> asyncio.Lock:
         """Held by every audit insert, so a stuck audit table keeps one Rust pool connection and not those auth needs."""
         return self._write_locks.setdefault(asyncio.get_running_loop(), asyncio.Lock())
+
+    def backlog_full(self) -> bool:
+        return len(self._pending_tasks) > _MAX_PENDING_AUDIT_TASKS
 
     def database_unavailable_since(self, moment: float) -> bool:
         unavailable_at: Final = self._database_unavailable_at.get(asyncio.get_running_loop())
@@ -442,6 +450,9 @@ async def _retry_audit_write(
 
 
 async def _insert_audit_logs(write: _AuditWrite) -> None:
+    if _audit_task_registry.backlog_full():
+        _report_failed_audit_write(write, AuditBacklogFull(f"{_MAX_PENDING_AUDIT_TASKS} audit tasks are waiting"))
+        return
     failure: Final = await _attempt_audit_write(write)
     if failure is None:
         return

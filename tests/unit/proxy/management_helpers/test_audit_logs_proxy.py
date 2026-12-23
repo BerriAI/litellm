@@ -1134,6 +1134,34 @@ async def test_a_caller_stops_waiting_on_a_stuck_audit_table_and_its_entry_is_st
 
 
 @pytest.mark.asyncio
+async def test_audit_writes_past_the_waiting_limit_are_counted_as_lost_and_the_earlier_ones_are_stored(
+    audit_log_store: FakeAuditLogStore,
+    audit_failure_metric: _RecordedFailureMetric,
+) -> None:
+    table_unlocked: Final = asyncio.Event()
+
+    async def wait_for_the_table() -> None:
+        await table_unlocked.wait()
+
+    audit_log_store.during_attempt = wait_for_the_table
+    writes: Final = tuple(
+        _audit_log(datetime.now(timezone.utc), {"n": n}).model_copy(update={"id": f"audit-{n}"}) for n in range(3)
+    )
+    with (
+        patch("litellm.proxy.management_helpers.audit_logs._AUDIT_WRITE_CALLER_WAIT_SECONDS", 0.01),
+        patch("litellm.proxy.management_helpers.audit_logs._MAX_PENDING_AUDIT_TASKS", 2),
+    ):
+        for write in writes:
+            await create_audit_log_for_update(write)
+    counted_while_stuck: Final = list(audit_failure_metric.callback_names)
+    table_unlocked.set()
+    await drain_audit_tasks()
+
+    assert counted_while_stuck == ["audit_log_database"]
+    assert [row["id"] for row in audit_log_store.rows] == ["audit-0", "audit-1"]
+
+
+@pytest.mark.asyncio
 async def test_retries_of_concurrent_audit_writes_take_turns_and_those_waiting_count_a_failed_turn_as_their_own(
     audit_log_store: FakeAuditLogStore,
     audit_failure_metric: _RecordedFailureMetric,
