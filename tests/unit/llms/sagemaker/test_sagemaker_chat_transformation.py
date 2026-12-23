@@ -313,20 +313,8 @@ def test_no_inference_component_header_when_model_id_is_unset(monkeypatch):
 
 @pytest.mark.parametrize("model", ["sagemaker_chat/my-endpoint", "sagemaker_nova/my-endpoint"])
 @pytest.mark.parametrize("model_id", [["component-a", "component-b"], 123])
-def test_non_string_model_id_is_rejected_before_the_call(monkeypatch, model, model_id):
-    with pytest.raises(litellm.BadRequestError) as exc_info:
-        _invoke_sagemaker_chat(monkeypatch, model=model, model_id=model_id)
-
-    assert exc_info.value.status_code == 400
-    assert "model_id must be the inference component name as a string" in exc_info.value.message
-    assert "drop_params" in exc_info.value.message
-
-
-@pytest.mark.parametrize("model", ["sagemaker_chat/my-endpoint", "sagemaker_nova/my-endpoint"])
-@pytest.mark.parametrize(("global_drop_params", "call_params"), [(False, {"drop_params": True}), (True, {})])
-def test_non_string_model_id_is_dropped_under_drop_params(monkeypatch, model, global_drop_params, call_params):
-    monkeypatch.setattr(litellm, "drop_params", global_drop_params)
-    client = _invoke_sagemaker_chat(monkeypatch, model=model, model_id=["component-a"], **call_params)
+def test_non_string_model_id_is_left_out_and_the_call_still_goes_through(monkeypatch, model, model_id):
+    client = _invoke_sagemaker_chat(monkeypatch, model=model, model_id=model_id)
 
     assert client.request_body["messages"] == [{"role": "user", "content": "hi"}]
     assert not any(name.lower() == _INFERENCE_COMPONENT_HEADER.lower() for name in client.request_headers)

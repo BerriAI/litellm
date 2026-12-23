@@ -14,7 +14,6 @@ import httpx
 from httpx._models import Headers
 
 from litellm.litellm_core_utils.aws_partition import get_aws_dns_suffix
-from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.logging_utils import track_llm_api_timing
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -33,12 +32,10 @@ from ...openai.chat.gpt_transformation import OpenAIGPTConfig
 from ..common_utils import (
     INFERENCE_COMPONENT_HEADER,
     OBJECT_KEYED_MAPPING,
-    STR_KEYED_MAPPING,
     AWSEventStreamDecoder,
     SagemakerError,
     client_error,
     http_error_details,
-    inference_component_name,
     with_inference_component_hint,
 )
 
@@ -78,20 +75,15 @@ class SagemakerChatConfig(OpenAIGPTConfig, BaseAWSLLM):
         api_key: str | None = None,
         api_base: str | None = None,
     ) -> dict[object, object]:
-        component_name: Final = inference_component_name(
-            STR_KEYED_MAPPING.validate_python(optional_params),
-            drops_unsupported_params(STR_KEYED_MAPPING.validate_python(litellm_params).get("drop_params")),
-        )
-        if isinstance(component_name, SagemakerError):
-            raise component_name
-        if component_name is None:
+        inference_component_name: Final = optional_params.get("model_id")
+        if not isinstance(inference_component_name, str):
             return headers
         other_headers: Final = {
             name: value
             for name, value in OBJECT_KEYED_MAPPING.validate_python(headers).items()
             if not isinstance(name, str) or name.lower() != INFERENCE_COMPONENT_HEADER.lower()
         }
-        return {**other_headers, INFERENCE_COMPONENT_HEADER: component_name}
+        return {**other_headers, INFERENCE_COMPONENT_HEADER: inference_component_name}
 
     def transform_request(
         self,
