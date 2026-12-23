@@ -471,10 +471,10 @@ async def test_a_cleanly_closed_anthropic_stream_is_logged_by_whether_it_sent_an
     error_frame: Final = (
         b'event: error\ndata: {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}\n\n'
     )
-    chunks: Final = [
-        *_interrupted_anthropic_stream(model, "partial answer"),
-        *((error_frame[:20], error_frame[20:]) if ends_on_error_event else ()),
-    ]
+    stream: Final = b"".join(_interrupted_anthropic_stream(model, "partial answer")) + (
+        error_frame if ends_on_error_event else b""
+    )
+    chunks: Final = [stream[i : i + 40] for i in range(0, len(stream), 40)]
 
     await finish_stream(logging_obj, chunks, model)
     await GLOBAL_LOGGING_WORKER.flush()
