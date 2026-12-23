@@ -16,7 +16,7 @@ import pytest
 import yaml
 from integration._support.client import JSON_OBJECT, Gateway, eventually, list_value, object_value, string_value
 from integration._support.process import OwnedProxy, graceful_stop_seconds, owned_proxy_process
-from integration._support.wire import Reply, Request, wire_server
+from integration._support.wire import Reply, Request, Wire, wire_server
 from pydantic import JsonValue
 
 pytestmark: Final = [
@@ -24,8 +24,9 @@ pytestmark: Final = [
     pytest.mark.xdist_group("request-only-guardrail-stream-fast-path"),
 ]
 
-Endpoint: TypeAlias = Literal["chat", "messages", "responses"]
+Endpoint: TypeAlias = Literal["chat", "messages", "responses", "completions"]
 Client: TypeAlias = Literal["sync", "async"]
+Scope: TypeAlias = Literal["key", "team"]
 
 _MODEL: Final = "request-only-guardrail-stream"
 _MESSAGES_MODEL: Final = "request-only-guardrail-messages"
@@ -36,22 +37,28 @@ _OPT_IN: Final = "opt-in-chunk-check"
 _INHERITED: Final = "inherited-chunk-check"
 _RAISING: Final = "raising-chunk-check"
 _INSTANCE: Final = "instance-chunk-check"
+_AZURE: Final = "azure-text-moderation"
+_FLAGGED: Final = "zorblax "
 _CLASS_LOGGER: Final = "class-chunk-logger"
 _INSTANCE_LOGGER: Final = "instance-chunk-logger"
 _CHUNK_ERROR: Final = "Chunk check failed"
 _MODULE: Final = "request_only_guardrail"
 _LOG_ENV: Final = "REQUEST_ONLY_GUARDRAIL_LOG"
+_CONTENT_SAFETY_ENV: Final = "REQUEST_ONLY_GUARDRAIL_CONTENT_SAFETY_BASE"
 _ENDPOINTS: Final[tuple[Endpoint, ...]] = ("chat", "messages", "responses")
+_RAW_ENDPOINTS: Final[tuple[Endpoint, ...]] = (*_ENDPOINTS, "completions")
 _PATHS: Final[Mapping[Endpoint, str]] = {
     "chat": "/v1/chat/completions",
     "messages": "/v1/messages",
     "responses": "/v1/responses",
+    "completions": "/v1/completions",
 }
 _PIECES: Final = tuple(f"word{index} " for index in range(24))
 _ASKED_WHEN_LOGGED: Final = 1
 _ASKS_PER_STREAM: Final = _ASKED_WHEN_LOGGED + 1
 _MARKER: Final = re.compile(rb"marker-([0-9a-f]{32})")
 _DROP: Final = re.compile(rb"drop-after-([0-9]+)")
+_SAY_FLAGGED: Final = b"say-flagged-word"
 _MODULE_SOURCE: Final = f'''import json
 import os
 import re
@@ -76,7 +83,7 @@ def _log(marker, event):
 
 class AskLoggingGuardrail(CustomGuardrail):
     def should_run_guardrail(self, data, event_type):
-        marker = _marker_in(data.get("messages") or data.get("input"))
+        marker = _marker_in(data.get("messages") or data.get("input") or data.get("prompt"))
         if marker is not None:
             _log(marker, str(getattr(event_type, "value", event_type)) + ":" + self.guardrail_name)
         return super().should_run_guardrail(data=data, event_type=event_type)
@@ -161,9 +168,10 @@ def _chat_chunk(identity: str, delta: Mapping[str, JsonValue], finish: str | Non
     )
 
 
-def _chat_stream(marker: str) -> tuple[bytes, ...]:
+def _chat_stream(marker: str, *, flagged: bool = False) -> tuple[bytes, ...]:
     identity: Final = f"chatcmpl-{marker}"
-    first, *rest = _pieces(marker)
+    pieces: Final = _pieces(marker)
+    first, *rest = (*pieces[:5], _FLAGGED, *pieces[5:]) if flagged else pieces
     return (
         _chat_chunk(identity, {"role": "assistant", "content": first}),
         *(_chat_chunk(identity, {"content": piece}) for piece in rest),
@@ -259,7 +267,18 @@ def _chat_completion(marker: str) -> dict[str, JsonValue]:
     }
 
 
+def _content_safety_reply(request: Request) -> Reply:
+    flagged: Final = _FLAGGED.strip().encode() in request.body
+    categories: Final[list[JsonValue]] = [
+        {"category": category, "severity": 6 if flagged and category == "Hate" else 0}
+        for category in ("Hate", "SelfHarm", "Sexual", "Violence")
+    ]
+    return Reply(body=json.dumps({"blocklistsMatch": [], "categoriesAnalysis": categories}).encode())
+
+
 def _respond(request: Request) -> Reply:
+    if "/contentsafety/text:analyze" in request.target:
+        return _content_safety_reply(request)
     found: Final = _MARKER.search(request.body)
     assert found is not None, request.body
     marker: Final = found.group(1).decode()
@@ -283,13 +302,26 @@ def _respond(request: Request) -> Reply:
             abort_after=int(drop.group(1)),
             pause_between_chunks=0.02,
         )
-    return Reply(content_type="text/event-stream", chunks=_chat_stream(marker))
+    return Reply(content_type="text/event-stream", chunks=_chat_stream(marker, flagged=_SAY_FLAGGED in request.body))
 
 
 def _guardrail(name: str, guardrail_class: str, mode: str, *, default_on: bool = True) -> dict[str, JsonValue]:
     return {
         "guardrail_name": name,
         "litellm_params": {"guardrail": f"{_MODULE}.{guardrail_class}", "mode": mode, "default_on": default_on},
+    }
+
+
+def _content_safety_guardrail() -> dict[str, JsonValue]:
+    return {
+        "guardrail_name": _AZURE,
+        "litellm_params": {
+            "guardrail": "azure/text_moderations",
+            "mode": "post_call",
+            "default_on": False,
+            "api_key": "scripted-content-safety",
+            "api_base": f"os.environ/{_CONTENT_SAFETY_ENV}",
+        },
     }
 
 
@@ -318,6 +350,7 @@ def _config(upstream_url: str, guardrails: list[JsonValue], settings: Mapping[st
 class Rig:
     proxy: OwnedProxy
     log: Path
+    upstream: Wire
 
 
 @contextmanager
@@ -333,8 +366,9 @@ def _rig(
         config_path.write_text(yaml.safe_dump(_config(upstream.url, guardrails, settings or {})))
         log: Final = directory / "guardrail-asks.jsonl"
         log.touch()
-        with owned_proxy_process(gateway, directory, {_LOG_ENV: str(log)}, config=config_path, workers=2) as proxy:
-            yield Rig(proxy, log)
+        environment: Final = {_LOG_ENV: str(log), _CONTENT_SAFETY_ENV: upstream.url}
+        with owned_proxy_process(gateway, directory, environment, config=config_path, workers=2) as proxy:
+            yield Rig(proxy, log, upstream)
 
 
 def _request_only() -> list[JsonValue]:
@@ -371,6 +405,7 @@ def opt_in_rig(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactor
             _guardrail(_OPT_IN, "PerChunkGuardrail", "post_call", default_on=False),
             _guardrail(_INHERITED, "InheritedPerChunkGuardrail", "post_call", default_on=False),
             _guardrail(_RAISING, "RaisingPerChunkGuardrail", "post_call", default_on=False),
+            _content_safety_guardrail(),
         ],
         {"include_cost_in_streaming_usage": True},
     ) as built:
@@ -429,6 +464,8 @@ def _body(
     requested: Final[dict[str, JsonValue]] = {"guardrails": list(guardrails)} if guardrails else {}
     if endpoint == "responses":
         return {"model": model, "stream": stream, "input": _prompt(marker, directive), **requested}
+    if endpoint == "completions":
+        return {"model": model, "stream": stream, "prompt": _prompt(marker, directive), **requested}
     messages: Final[list[JsonValue]] = [{"role": "user", "content": _prompt(marker, directive)}]
     if endpoint == "messages":
         return {"model": _MESSAGES_MODEL, "stream": stream, "max_tokens": 64, "messages": messages, **requested}
@@ -450,6 +487,10 @@ def _event_text(event: Mapping[str, JsonValue], endpoint: Endpoint) -> str:
         if event.get("type") != "content_block_delta":
             return ""
         return string_value(object_value(event["delta"]).get("text", ""))
+    if endpoint == "completions":
+        return "".join(
+            string_value(object_value(choice).get("text") or "") for choice in list_value(event.get("choices") or [])
+        )
     return "".join(
         string_value(object_value(object_value(choice).get("delta", {})).get("content") or "")
         for choice in list_value(event.get("choices") or [])
@@ -469,13 +510,22 @@ def _send(
     model: str = _MODEL,
     guardrails: Sequence[str] = (),
     directive: str = "",
+    key: str | None = None,
 ) -> httpx.Response:
     body: Final = _body(endpoint, marker, stream=stream, model=model, guardrails=guardrails, directive=directive)
-    return rig.proxy.gateway.request("POST", _PATHS[endpoint], body)
+    return rig.proxy.gateway.request("POST", _PATHS[endpoint], body, key=key)
 
 
-def _stream(rig: Rig, endpoint: Endpoint, marker: str, *, model: str = _MODEL, guardrails: Sequence[str] = ()) -> str:
-    response: Final = _send(rig, endpoint, marker, model=model, guardrails=guardrails)
+def _stream(
+    rig: Rig,
+    endpoint: Endpoint,
+    marker: str,
+    *,
+    model: str = _MODEL,
+    guardrails: Sequence[str] = (),
+    key: str | None = None,
+) -> str:
+    response: Final = _send(rig, endpoint, marker, model=model, guardrails=guardrails, key=key)
     assert response.status_code == 200, response.text
     assert response.headers["content-type"].startswith("text/event-stream"), response.headers
     assert _streamed_text(response.text, endpoint) == _text(marker), response.text
@@ -491,7 +541,7 @@ def _assert_every_chunk_seen(rig: Rig, marker: str, guardrail: str, text: str) -
     assert seen >= _delivered_chunks(text) > 0, (seen, _delivered_chunks(text), _events(rig, marker))
 
 
-@pytest.mark.parametrize("endpoint", _ENDPOINTS)
+@pytest.mark.parametrize("endpoint", _RAW_ENDPOINTS)
 def test_a_request_only_guardrail_is_not_asked_about_each_streamed_chunk(rig: Rig, endpoint: Endpoint) -> None:
     marker: Final = uuid.uuid4().hex
     _stream(rig, endpoint, marker)
@@ -500,7 +550,7 @@ def test_a_request_only_guardrail_is_not_asked_about_each_streamed_chunk(rig: Ri
     assert asks.count(f"post_call:{_GUARDRAIL}") <= _ASKED_WHEN_LOGGED, asks
 
 
-@pytest.mark.parametrize("endpoint", _ENDPOINTS)
+@pytest.mark.parametrize("endpoint", _RAW_ENDPOINTS)
 def test_a_request_only_guardrail_answers_non_streaming_calls_on_every_endpoint(rig: Rig, endpoint: Endpoint) -> None:
     marker: Final = uuid.uuid4().hex
     response: Final = _send(rig, endpoint, marker, stream=False)
@@ -625,7 +675,7 @@ def test_a_per_chunk_guardrail_still_sees_every_chunk_without_asking_the_request
     _assert_every_chunk_seen(mixed_rig, marker, _CHUNK_GUARDRAIL, text)
 
 
-@pytest.mark.parametrize("endpoint", ["messages", "responses"])
+@pytest.mark.parametrize("endpoint", ["messages", "responses", "completions"])
 def test_a_per_chunk_guardrail_beside_a_request_only_one_keeps_other_endpoints_whole(
     mixed_rig: Rig, endpoint: Endpoint
 ) -> None:
@@ -648,7 +698,7 @@ def test_an_opt_in_per_chunk_guardrail_sees_every_chunk_only_when_requested(opt_
     assert _most_response_asks(_events(opt_in_rig, skipped)) <= _ASKS_PER_STREAM, _events(opt_in_rig, skipped)
 
 
-@pytest.mark.parametrize("endpoint", _ENDPOINTS)
+@pytest.mark.parametrize("endpoint", _RAW_ENDPOINTS)
 def test_per_chunk_guardrails_a_stream_did_not_ask_for_are_not_asked_about_each_chunk(
     opt_in_rig: Rig, endpoint: Endpoint
 ) -> None:
@@ -703,13 +753,68 @@ def test_a_raising_per_chunk_guardrail_ends_the_stream_with_its_error(opt_in_rig
     assert _most_response_asks(_events(opt_in_rig, marker)) <= _ASKS_PER_STREAM, _events(opt_in_rig, marker)
 
 
-@pytest.mark.parametrize("endpoint", _ENDPOINTS)
+@pytest.mark.parametrize("endpoint", _RAW_ENDPOINTS)
 def test_cost_injection_keeps_streams_whole_beside_a_request_only_guardrail(
     opt_in_rig: Rig, endpoint: Endpoint
 ) -> None:
     marker: Final = uuid.uuid4().hex
     _stream(opt_in_rig, endpoint, marker)
     assert _most_response_asks(_events(opt_in_rig, marker)) <= _ASKS_PER_STREAM, _events(opt_in_rig, marker)
+
+
+def _key_requesting(gateway: Gateway, scope: Scope, guardrails: Sequence[str]) -> str:
+    if scope == "key":
+        return string_value(gateway.post("/key/generate", {"guardrails": list(guardrails)})["key"])
+    team: Final = gateway.post("/team/new", {"guardrails": list(guardrails)})
+    return string_value(gateway.post("/key/generate", {"team_id": team["team_id"]})["key"])
+
+
+@pytest.mark.parametrize("scope", ["key", "team"])
+def test_a_per_chunk_guardrail_the_key_or_team_requests_sees_every_chunk(opt_in_rig: Rig, scope: Scope) -> None:
+    key: Final = _key_requesting(opt_in_rig.proxy.gateway, scope, [_OPT_IN])
+    marker: Final = uuid.uuid4().hex
+    text: Final = _stream(opt_in_rig, "chat", marker, key=key)
+    _assert_every_chunk_seen(opt_in_rig, marker, _OPT_IN, text)
+    assert _most_response_asks(_events(opt_in_rig, marker)) <= _ASKS_PER_STREAM, _events(opt_in_rig, marker)
+
+
+def test_a_key_that_disables_global_guardrails_streams_past_a_default_per_chunk_guardrail(mixed_rig: Rig) -> None:
+    key: Final = string_value(mixed_rig.proxy.gateway.post("/key/generate", {"disable_global_guardrails": True})["key"])
+    marker: Final = uuid.uuid4().hex
+    _stream(mixed_rig, "chat", marker, key=key)
+    assert not any(event.startswith("chunk:") for event in _events(mixed_rig, marker)), _events(mixed_rig, marker)
+
+
+def _content_safety_texts(rig: Rig, marker: str) -> tuple[bytes, ...]:
+    return tuple(
+        request.body
+        for request in rig.upstream.drain()
+        if "/contentsafety/text:analyze" in request.target and marker.encode() in request.body
+    )
+
+
+def test_the_azure_text_moderation_guardrail_checks_every_chunk_only_when_requested(opt_in_rig: Rig) -> None:
+    requested: Final = uuid.uuid4().hex
+    text: Final = _stream(opt_in_rig, "chat", requested, guardrails=[_AZURE])
+    analyzed: Final = _content_safety_texts(opt_in_rig, requested)
+    assert len(analyzed) >= _delivered_chunks(text) > 0, (len(analyzed), _delivered_chunks(text))
+
+    skipped: Final = uuid.uuid4().hex
+    _stream(opt_in_rig, "chat", skipped)
+    assert _content_safety_texts(opt_in_rig, skipped) == (), skipped
+
+
+def test_the_azure_text_moderation_guardrail_ends_a_stream_at_the_flagged_chunk(opt_in_rig: Rig) -> None:
+    marker: Final = uuid.uuid4().hex
+    response: Final = _send(opt_in_rig, "chat", marker, guardrails=[_AZURE], directive=_SAY_FLAGGED.decode())
+    assert response.status_code == 200, response.text
+    payloads: Final = _payloads(response.text)
+    assert "error" in payloads[-1] and all("error" not in payload for payload in payloads[:-1]), response.text
+    assert "Azure Content Safety Guardrail" in string_value(object_value(payloads[-1]["error"])["message"]), payloads[
+        -1
+    ]
+    delivered: Final = "".join(_event_text(payload, "chat") for payload in payloads[:-1])
+    assert delivered and _text(marker).startswith(delivered) and _FLAGGED not in delivered, response.text
 
 
 @dataclass(frozen=True, slots=True)
