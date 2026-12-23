@@ -129,8 +129,25 @@ def _shared_tail(first: tuple[str, ...], second: tuple[str, ...]) -> int:
     return next((n for n in range(shortest) if first[len(first) - 1 - n] != second[len(second) - 1 - n]), shortest)
 
 
-def _hosts_the_name(name: str, other: str) -> bool:
-    return name == other or name.endswith((f".{other}", f"-{other}"))
+_NAME_TOKEN_SEPARATOR: Final = re.compile(r"[-.]")
+
+
+def _has_digit(token: str) -> bool:
+    return any(character.isdigit() for character in token)
+
+
+def _has_letter(token: str) -> bool:
+    return any(character.isalpha() for character in token)
+
+
+def _same_model_name(first: str, second: str) -> bool:
+    if first == second:
+        return True
+    first_tokens: Final = tuple(_NAME_TOKEN_SEPARATOR.split(first))
+    second_tokens: Final = tuple(_NAME_TOKEN_SEPARATOR.split(second))
+    shared: Final = _shared_tail(first_tokens, second_tokens)
+    hosts: Final = (*first_tokens[: len(first_tokens) - shared], *second_tokens[: len(second_tokens) - shared])
+    return any(map(_has_letter, first_tokens[len(first_tokens) - shared :])) and not any(map(_has_digit, hosts))
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,7 +164,7 @@ def _names_the_model(identity: tuple[str, ...], target: _TargetModel) -> bool:
         return False
     served: Final = identity[-actions - 1]
     model: Final = target.segments[-actions - 1]
-    return _hosts_the_name(served, model) or _hosts_the_name(model, served)
+    return _same_model_name(served, model)
 
 
 def _names_any(identity: tuple[str, ...], targets: frozenset[_TargetModel]) -> bool:

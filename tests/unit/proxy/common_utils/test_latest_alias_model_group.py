@@ -1155,3 +1155,30 @@ def test_a_latest_name_served_under_another_version_spelling_counts_against_its_
     )
     router: Final = litellm.Router(model_list=[{"model_name": ALIAS, "litellm_params": {"model": respelled, "api_key": "k"}}])
     assert latest_alias_counted_models(ALIAS, router, None) == (ALIAS, VERSIONED)
+
+
+def _host_prefixed_alias() -> tuple[str, str, str]:
+    for name in litellm.model_cost:
+        expanded = expand_model_latest_alias(name)
+        if len(expanded) != 2 or "/" not in expanded[1]:
+            continue
+        model = expanded[1].rsplit("/", 1)[1]
+        host, separator, rest = model.partition("-")
+        if separator and host.isalpha() and not name.rsplit("/", 1)[-1].startswith(f"{host}-") and rest[:1].isalpha():
+            return name, expanded[1], rest
+    pytest.skip("the cost map has no latest alias whose model id carries a host prefix")
+
+
+@pytest.mark.parametrize(("version_bump", "counted"), [(False, True), (True, False)])
+def test_a_latest_name_served_under_another_hosts_prefix_counts_against_its_cost_map_model(
+    version_bump: bool, counted: bool
+) -> None:
+    alias, versioned, rest = _host_prefixed_alias()
+    served_model: Final = re.sub(r"[0-9]+$", lambda digits: str(int(digits.group()) + 1), rest) if version_bump else rest
+    assert served_model != rest or not version_bump
+    served: Final = f"openrouter/acme/zz-{served_model}"
+    litellm.register_model(
+        {served: {"litellm_provider": "openrouter", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 1e-6}}
+    )
+    router: Final = litellm.Router(model_list=[{"model_name": alias, "litellm_params": {"model": served, "api_key": "k"}}])
+    assert latest_alias_counted_models(alias, router, None) == ((alias, versioned) if counted else (alias,))
