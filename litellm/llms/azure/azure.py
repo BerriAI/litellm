@@ -1,4 +1,5 @@
 import asyncio
+import json
 import time
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from typing import Final, Protocol
@@ -50,7 +51,6 @@ from ..openai.common_utils import (
     model_dump_provider_response,
     upstream_error_response,
 )
-from ..openai.embedding_response import embedding_response_dict
 from .common_utils import (
     AzureOpenAIError,
     BaseAzureLLM,
@@ -644,6 +644,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
         azure_ad_token_provider: Callable[..., object] | None = None,
         litellm_params: dict[str, object] | None = {},
     ) -> EmbeddingResponse:
+        response = None
         try:
             openai_aclient: Final = self.get_azure_openai_client(
                 api_version=self.opt_out_client_api_version(api_version),
@@ -673,12 +674,18 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             #    - parse() fails → JSONDecodeError bubbles up → httpx never knows response was acknowledged → connection leak
             #    This completely eliminates "Unclosed connection" warnings during high load.
             try:
-                stringified_response: Final = embedding_response_dict(raw_response.content)
-            except (ValueError, TypeError) as parse_error:
+                response = raw_response.parse()
+            except json.JSONDecodeError as json_error:
                 raise AzureOpenAIError(
                     status_code=raw_response.status_code or 500,
-                    message=f"Failed to parse raw Azure embedding response: {parse_error}",
-                ) from parse_error
+                    message=f"Failed to parse raw Azure embedding response: {json_error}",
+                ) from json_error
+            if isinstance(response, str):
+                raise AzureOpenAIError(
+                    status_code=raw_response.status_code or 500,
+                    message=f"Unexpected string response from Azure: {response[:500]}",
+                )
+            stringified_response: Final = response.model_dump()
 
             ## LOGGING
             logging_obj.post_call(
@@ -779,13 +786,12 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             ## COMPLETION CALL
             raw_response = azure_client.embeddings.with_raw_response.create(**data, timeout=timeout)
             headers = dict(raw_response.headers)
-            try:
-                response: Final = embedding_response_dict(raw_response.content)
-            except (ValueError, TypeError) as parse_error:
+            response: Final = raw_response.parse()
+            if isinstance(response, str):
                 raise AzureOpenAIError(
                     status_code=raw_response.status_code or 500,
-                    message=f"Failed to parse raw Azure embedding response: {parse_error}",
-                ) from parse_error
+                    message=f"Unexpected string response from Azure: {response[:500]}",
+                )
             ## LOGGING
             logging_obj.post_call(
                 input=input,
@@ -795,7 +801,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             )
 
             return convert_to_model_response_object(
-                response_object=response,
+                response_object=response.model_dump(),
                 model_response_object=model_response,
                 response_type="embedding",
                 _response_headers=process_azure_headers(headers),
