@@ -12,6 +12,7 @@ from typing import Annotated, Final, NamedTuple
 
 from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
 
+from litellm.exceptions import GuardrailRaisedException
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 
 MAX_TOKEN_MAP_ENTRIES: Final = 1000
@@ -33,6 +34,10 @@ UNRESTORABLE_TOKEN_MAP: Final = (
 
 _HTML_SAFE: Final = str.maketrans({"<": "\\u003c", ">": "\\u003e", "&": "\\u0026"})
 _VALUES: Final = TypeAdapter(dict[Annotated[str, Field(min_length=1)], str], config=ConfigDict(strict=True))
+
+
+class RefusedTokenMap(GuardrailRaisedException):
+    pass
 
 
 @dataclass(frozen=True, slots=True, repr=False)

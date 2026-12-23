@@ -7,6 +7,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import reduce
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final
 
 import pytest
@@ -34,11 +35,14 @@ REPLY_MODERATION_LISTED_LAST: Final = "reply-moderation-listed-last"
 REPLY_MASKER: Final = "reply-masker"
 REPLY_MASKER_LISTED_LAST: Final = "reply-masker-listed-last"
 REPLY_BLOCKER: Final = "reply-blocker"
+REPLY_BLOCKER_BUFFERED: Final = "reply-blocker-buffered"
+REPLY_BLOCKER_IN_BACKGROUND: Final = "reply-blocker-in-background"
 BLOCKED_REPLY: Final = "the reply names a recipient"
 HIDDEN_WORD: Final = "[HIDDEN]"
 MODEL: Final = "token-map-model"
 DOWN_MODEL: Final = "token-map-down"
 GUARDED_MODEL: Final = "token-map-guarded"
+PERMISSIVE_POLICY_MODEL: Final = "token-map-permissive-policy"
 SLOW_READER: Final = "reads-a-slow-stream"
 ARGUMENTLESS_TOOLS: Final[list[JsonValue]] = [{"type": "function", "function": {"name": "list_contacts"}}]
 TOOLS: Final[list[JsonValue]] = [
@@ -235,6 +239,7 @@ def _guardrail(
     incremental: bool = True,
     fail_on_error: bool = True,
     mode: Sequence[str] = ("pre_call", "post_call"),
+    streaming: Mapping[str, JsonValue] = MappingProxyType({}),
     **service: JsonValue,
 ) -> dict[str, JsonValue]:
     return {
@@ -248,8 +253,13 @@ def _guardrail(
             "fail_on_error": fail_on_error,
             "streaming_transform_mode": "incremental_diff" if incremental else "block_only",
             "additional_provider_specific_params": service,
+            **streaming,
         },
     }
+
+
+def _reply_blocker(name: str, api_base: str, **streaming: JsonValue) -> dict[str, JsonValue]:
+    return _guardrail(name, api_base, incremental=False, mode=("post_call",), streaming=streaming, kind="reply_blocker")
 
 
 def _moderation(name: str, api_base: str) -> dict[str, JsonValue]:
@@ -294,7 +304,18 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                         _model(MODEL, provider.url),
                         _model(DOWN_MODEL, provider.url, model=f"openai/{DOWN_MODEL}"),
                         _model(GUARDED_MODEL, provider.url, guardrails=[TOKEN_MAP]),
+                        _model(PERMISSIVE_POLICY_MODEL, provider.url),
                     ],
+                    "policies": {
+                        "permissive": {
+                            "guardrails": {"add": [TOKEN_MAP]},
+                            "pipeline": {
+                                "mode": "pre_call",
+                                "steps": [{"guardrail": TOKEN_MAP, "on_fail": "allow", "on_error": "allow"}],
+                            },
+                        }
+                    },
+                    "policy_attachments": [{"policy": "permissive", "models": [PERMISSIVE_POLICY_MODEL]}],
                     "general_settings": {**config["general_settings"], "store_prompts_in_spend_logs": True},
                     "litellm_settings": {
                         **config["litellm_settings"],
@@ -312,9 +333,9 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                         _guardrail(TOKEN_MAP_EMPTY, pii.url, token_map="empty"),
                         _guardrail(TOKEN_MAP_MALFORMED, pii.url, token_map="malformed"),
                         _guardrail(TOKEN_MAP_MALFORMED_FAILS_OPEN, pii.url, fail_on_error=False, token_map="malformed"),
-                        _guardrail(
-                            REPLY_BLOCKER, pii.url, incremental=False, mode=("post_call",), kind="reply_blocker"
-                        ),
+                        _reply_blocker(REPLY_BLOCKER, pii.url),
+                        _reply_blocker(REPLY_BLOCKER_BUFFERED, pii.url, streaming_buffer_until_moderated=True),
+                        _reply_blocker(REPLY_BLOCKER_IN_BACKGROUND, pii.url, streaming_scan_in_background=True),
                         _guardrail(REPLY_MASKER_LISTED_LAST, pii.url, mode=("post_call",), kind="reply_words"),
                         _moderation(REPLY_MODERATION_LISTED_LAST, moderation.url),
                     ],
@@ -618,6 +639,11 @@ def test_a_cached_reply_is_restored_with_the_values_of_the_request_that_reads_it
             {"model": f"{MODEL},{GUARDED_MODEL}", "messages": [{"role": "user", "content": f"Email {EMAIL}"}]},
             TOKEN_MAP,
         ),
+        (
+            "/v1/chat/completions",
+            {"model": PERMISSIVE_POLICY_MODEL, "messages": [{"role": "user", "content": f"Email {EMAIL}"}]},
+            TOKEN_MAP,
+        ),
         ("/v1/responses", {"input": f"Email {EMAIL}"}, TOKEN_MAP),
         ("/v1/messages", {"messages": [{"role": "user", "content": f"Email {EMAIL}"}], "max_tokens": 64}, TOKEN_MAP),
     ],
@@ -627,6 +653,7 @@ def test_a_cached_reply_is_restored_with_the_values_of_the_request_that_reads_it
         "custom_tool",
         "mcp_tool_the_proxy_runs_itself",
         "one_reply_from_each_of_two_models",
+        "policy_that_lets_a_failed_guardrail_through",
         "responses_api",
         "messages_api",
     ],
@@ -766,17 +793,24 @@ def test_the_logs_of_a_restored_reply_keep_what_another_guardrail_hid_wherever_i
     assert "Writing to" not in logs and EMAIL not in logs, logs
 
 
-def test_a_stream_another_guardrail_checks_half_way_is_restored_without_repeating_text(rig: Rig) -> None:
+@pytest.mark.parametrize("checker", [REPLY_BLOCKER, REPLY_BLOCKER_BUFFERED, REPLY_BLOCKER_IN_BACKGROUND])
+def test_a_stream_another_guardrail_checks_along_the_way_is_restored_without_repeating_text(
+    rig: Rig, checker: str
+) -> None:
+    _ = rig.pii.drain()
+
     served: Final = _chat(
         rig,
         _marker(),
         f"Email {EMAIL} and {OTHER_EMAIL}",
-        [REPLY_BLOCKER, TOKEN_MAP],
+        [checker, TOKEN_MAP],
         stream=True,
         response_format={"type": "json_object"},
     )
 
+    checked: Final = [body for body in (request.body.decode() for request in rig.pii.drain()) if '"response"' in body]
     assert served.text == json.dumps({"recipients": [EMAIL, OTHER_EMAIL]}), served.raw
+    assert checked and not any(EMAIL in body or OTHER_EMAIL in body for body in checked), checked
 
 
 def test_a_stream_another_guardrail_blocks_half_way_ends_with_its_message(rig: Rig) -> None:

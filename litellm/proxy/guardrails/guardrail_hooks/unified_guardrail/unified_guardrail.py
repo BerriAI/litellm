@@ -451,7 +451,6 @@ class UnifiedLLMGuardrails(CustomLogger):
         call_type: CallTypesLiteral,
         user_api_key_dict: UserAPIKeyAuth,
     ) -> None:
-        """Without a slot, a token_map this guardrail returns refuses the request."""
         from litellm.proxy.utils import pipeline_managed_guardrail_names
 
         if not guardrail.supports_token_map() or guardrail.scan_raw_request:
@@ -504,15 +503,18 @@ class UnifiedLLMGuardrails(CustomLogger):
         request_data: Mapping[str, object],
         user_api_key_dict: UserAPIKeyAuth,
     ) -> AsyncGenerator[object, None]:
-        block_frames: Final[list[str | bytes]] = []  # mutable-ok: what another guardrail ended the stream with
+        cut_short_by: Final[list[str | bytes | Exception]] = []  # mutable-ok: another guardrail's block or a failure
 
         async def chunks() -> AsyncGenerator[object, None]:
-            async for item in stream:
-                if isinstance(item, (str, bytes)):
-                    block_frames.append(item)
-                else:
-                    # A block_only guardrail writes its text into chunks it already passed on
-                    yield copy.deepcopy(item)
+            try:
+                async for item in stream:
+                    if isinstance(item, (str, bytes)):
+                        cut_short_by.append(item)
+                    elif not cut_short_by:
+                        # A block_only guardrail writes its text into chunks it already passed on
+                        yield copy.deepcopy(item)
+            except Exception as error:  # noqa: BLE001  # raised again once the text before it is served
+                cut_short_by.append(error)
 
         restored_items: Final = self._run_incremental_transform_stream(
             guardrail_to_apply=_REPLY_RESTORER,
@@ -528,11 +530,12 @@ class UnifiedLLMGuardrails(CustomLogger):
         try:
             async with contextlib.aclosing(restored_items):
                 async for item in restored_items:
-                    if block_frames:
-                        break
-                    yield item
-            for frame in block_frames:
-                yield frame
+                    if not cut_short_by or self._chunk_carries_text(item):
+                        yield item
+            for ending in cut_short_by:
+                if isinstance(ending, Exception):
+                    raise ending
+                yield ending
         finally:
             token_maps_of(request_data.get("litellm_logging_obj")).drop()
             await stream.aclose()

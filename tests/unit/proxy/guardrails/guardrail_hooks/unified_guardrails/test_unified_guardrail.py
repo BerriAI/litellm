@@ -3700,8 +3700,11 @@ def _chat_request(guardrail: GenericGuardrailAPI, log: Logging, **fields: object
     }
 
 
-def _policy_pipeline(mode: Literal["pre_call", "post_call"]) -> dict[str, object]:
-    pipeline: Final = GuardrailPipeline(mode=mode, steps=[PipelineStep(guardrail="pii", on_error="block")])
+def _policy_pipeline(
+    mode: Literal["pre_call", "post_call"], on_failure: Literal["allow", "block"] = "block"
+) -> dict[str, object]:
+    step: Final = PipelineStep(guardrail="pii", on_fail=on_failure, on_error=on_failure)
+    pipeline: Final = GuardrailPipeline(mode=mode, steps=[step])
     return {"metadata": {"_guardrail_pipelines": [("policy", pipeline)], "_pipeline_managed_guardrails": {"pii"}}}
 
 
@@ -3859,6 +3862,7 @@ class TestTokenMapReplies:
                 CHAT_KEY,
             ),
             ({}, _policy_pipeline("pre_call"), "acompletion", CHAT_KEY),
+            ({}, _policy_pipeline("pre_call", on_failure="allow"), "acompletion", CHAT_KEY),
             (
                 {},
                 {"input": f"My email is {EMAIL}"},
@@ -3882,6 +3886,7 @@ class TestTokenMapReplies:
             "scan_raw_request",
             "post_call_policy_pipeline_step",
             "pre_call_policy_pipeline_step",
+            "pre_call_policy_pipeline_step_that_allows_failures",
             "responses_api",
             "another_call_made_during_a_chat_request",
         ],
@@ -4235,6 +4240,36 @@ class TestTokenMapReplies:
         assert tuple(served[-len(block_frames) :]) == block_frames
         assert "never served" not in str(served)
         assert not _streamed_tool_call_arguments(served[: -len(block_frames)])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("raises", [True, False], ids=["the_model_fails", "another_guardrail_blocks"])
+    async def test_a_stream_that_is_cut_short_still_serves_the_text_that_came_before(self, raises: bool) -> None:
+        log, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True)
+        served: Final[list[object]] = []  # mutable-ok: what the client had read when the stream failed
+
+        async def cut_short() -> AsyncGenerator[object, None]:
+            for text in ("one ", "two ", "three ", "four ", "five ", "six ", PLACEHOLDER):
+                yield _stream_chunk(text)
+            yield _tool_call_chunk(0, call_id="call_1", name="lookup_profile", arguments="{}")
+            yield _stream_chunk(" seven")
+            if raises:
+                raise ConnectionError("the model went away")
+            yield "data: blocked\n\n"
+
+        async def read() -> None:
+            async for item in UnifiedLLMGuardrails().restored_stream(cut_short(), request, CHAT_KEY):
+                served.append(item)
+
+        if raises:
+            with pytest.raises(ConnectionError, match="the model went away"):
+                await read()
+        else:
+            await read()
+            assert served.pop() == "data: blocked\n\n"
+
+        assert "".join(map(_delta_text, served)) == f"one two three four five six {EMAIL} seven"
+        assert not _streamed_tool_call_arguments(served)
+        assert not token_maps_of(log).restores_reply()
 
     @pytest.mark.asyncio
     async def test_a_stream_a_block_only_guardrail_checks_along_the_way_is_restored_without_repeating_text(

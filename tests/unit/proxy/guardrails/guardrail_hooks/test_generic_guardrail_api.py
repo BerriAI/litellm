@@ -3422,12 +3422,22 @@ class TestTokenMap:
         assert not token_maps_of(log).answered("pii")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("in_a_list", [False, True], ids=["object", "wrongly_in_a_list"])
     async def test_the_debug_log_of_the_guardrail_answer_leaves_the_token_map_out(
-        self, caplog: pytest.LogCaptureFixture
+        self, in_a_list: bool, caplog: pytest.LogCaptureFixture
     ) -> None:
         from litellm._logging import verbose_proxy_logger
 
-        guardrail: Final = _pii_guardrail(SimpleQueue())
+        def answer(request: httpx.Request) -> httpx.Response:
+            answered: Final = {"action": "NONE", "token_map": {PLACEHOLDER: EMAIL}}
+            return httpx.Response(200, json=[answered] if in_a_list else answered, request=request)
+
+        guardrail: Final = GenericGuardrailAPI(
+            api_base="https://pii.test.guardrail.com",
+            guardrail_name="pii",
+            fail_on_error=False,
+            async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(answer)),
+        )
         log: Final = _request_log()
         log.guardrail_token_maps.open_slot("pii")
 

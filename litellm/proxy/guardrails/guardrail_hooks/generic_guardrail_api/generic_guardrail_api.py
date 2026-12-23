@@ -24,7 +24,7 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
-from litellm.litellm_core_utils.guardrail_token_map import token_maps_of
+from litellm.litellm_core_utils.guardrail_token_map import RefusedTokenMap, token_maps_of
 from litellm.litellm_core_utils.url_utils import (
     BlockedAddressError,
     SSRFError,
@@ -315,9 +315,9 @@ def _structured_rows_to_write_back(
 
 def _without_token_map(response_json: object) -> object:
     answer: Final = as_str_mapping(response_json)
-    if answer is None or "token_map" not in answer:
-        return response_json
-    return {**answer, "token_map": "<not logged>"}
+    if answer is None:
+        return "<not logged>" if "token_map" in str(response_json) else response_json
+    return {**answer, "token_map": "<not logged>"} if "token_map" in answer else response_json
 
 
 def _guardrail_response_from_json(response_json: object) -> GenericGuardrailAPIResponse:
@@ -756,7 +756,7 @@ class GenericGuardrailAPI(CustomGuardrail):
                 else None
             )
             if isinstance(token_map, str):
-                raise GuardrailRaisedException(guardrail_name=self.guardrail_name, message=token_map)
+                raise RefusedTokenMap(guardrail_name=self.guardrail_name, message=token_map)
 
             return_inputs: Final = self._build_guardrail_return_inputs(
                 texts=texts,
@@ -791,7 +791,6 @@ class GenericGuardrailAPI(CustomGuardrail):
         return True
 
     def should_run_guardrail(self, data: Mapping[str, object], event_type: GuardrailEventHooks) -> bool:
-        """The proxy restores the reply from a token_map itself, so the service is not asked about it."""
         token_maps: Final = token_maps_of(data.get("litellm_logging_obj"))
         if event_type == GuardrailEventHooks.post_call and token_maps.answered(self.guardrail_name):
             return False
