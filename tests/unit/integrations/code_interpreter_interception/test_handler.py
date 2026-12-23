@@ -1875,6 +1875,61 @@ async def test_a_key_at_an_even_share_of_a_full_worker_replaces_its_own_oldest_s
     ) == a_sessions
 
 
+
+class _NumberedSandboxWithAHeldRun(_NumberedSandbox):
+    def __init__(self) -> None:
+        super().__init__()
+        self.held_container_id: str | None = None
+        self.held_run_started = asyncio.Event()
+        self.release_held_run = asyncio.Event()
+
+    async def arun_code(self, *, container: FakeHandle, code: str, **kwargs: object) -> CodeExecutionResult:
+        if container.id == self.held_container_id:
+            self.held_run_started.set()
+            await self.release_held_run.wait()
+        if any(call["container"] is container for call in self.delete_calls):
+            raise TimeoutError("sandbox was deleted")
+        return await super().arun_code(container=container, code=code)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "body", "call_type"), _PROXY_ROUTES)
+async def test_a_full_worker_evicts_an_idle_session_sandbox_before_one_still_running_code(
+    route: str, body: Mapping[str, object], call_type: CallTypes
+):
+    sandbox: Final = _NumberedSandboxWithAHeldRun()
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=sandbox)
+    loop_surface: Final = (
+        {"_agentic_loop_api_surface": CHAT_COMPLETION_AGENTIC_SURFACE} if call_type == CallTypes.acompletion else {}
+    )
+
+    async def run_in_session(caller: UserAPIKeyAuth, session_id: str) -> AgenticLoopPlan:
+        kwargs: Final = await _proxy_hooked_kwargs(
+            logger, route, {**body, "metadata": {"session_id": session_id}}, call_type, caller
+        )
+        return await _build_plan_from_kwargs(logger, {**kwargs, **loop_surface})
+
+    a_sessions: Final = tuple(
+        [_plan_container_id(await run_in_session(_KEY_A, f"a-session-{index}")) for index in range(9)]
+    )
+    await run_in_session(_KEY_B, "b-session-1")
+    sandbox.held_container_id = a_sessions[0]
+    long_run: Final = asyncio.create_task(run_in_session(_KEY_A, "a-session-0"))
+    await sandbox.held_run_started.wait()
+    for index in range(1, 9):
+        await run_in_session(_KEY_A, f"a-session-{index}")
+    await run_in_session(_KEY_B, "b-session-2")
+    sandbox.release_held_run.set()
+    long_plan: Final = await long_run
+
+    assert [call["container"].id for call in sandbox.delete_calls] == [a_sessions[1]]
+    assert long_plan.metadata["code_interpreter_calls"][0]["status"] == "completed"
+
+    await run_in_session(_KEY_B, "b-session-3")
+
+    assert [call["container"].id for call in sandbox.delete_calls] == [a_sessions[1], a_sessions[0]]
+
+
 @pytest.mark.asyncio
 async def test_eleven_keys_on_one_worker_keep_at_most_ten_live_session_sandboxes():
     worker_ceiling: Final = 10

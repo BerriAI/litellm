@@ -10,7 +10,8 @@ import hashlib
 import json
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, TypedDict, runtime_checkable
 
@@ -334,6 +335,7 @@ class CodeInterpreterInterceptionLogger(CustomLogger):
         self.sandbox_tool_name = sandbox_tool_name
         self.sandbox_config = sandbox_config
         self._container_cache: dict[str, _CachedContainer] = {}
+        self._running_containers: tuple[ContainerHandle, ...] = ()
 
     @classmethod
     def from_config_yaml(cls, config: CodeInterpreterInterceptionConfig) -> "CodeInterpreterInterceptionLogger":
@@ -842,11 +844,25 @@ class CodeInterpreterInterceptionLogger(CustomLogger):
             case _SandboxUnavailable(output=output):
                 return _ToolRun(output=output, status="failed")
             case _ReadySandbox(container=container, params=params):
-                match await self._run_tool_call(container=container, params=params, arguments=arguments):
+                with self._running(container):
+                    run: Final = await self._run_tool_call(container=container, params=params, arguments=arguments)
+                match run:
                     case _SandboxUnavailable(output=output):
                         return _ToolRun(output=output, status="failed")
                     case str() as output:
                         return _ToolRun(output=output, status="completed")
+
+    @contextmanager
+    def _running(self, container: ContainerHandle) -> Generator[None]:
+        self._running_containers = (*self._running_containers, container)
+        try:
+            yield
+        finally:
+            index: Final = next(i for i, running in enumerate(self._running_containers) if running is container)
+            self._running_containers = self._running_containers[:index] + self._running_containers[index + 1 :]
+
+    def _is_running(self, container: ContainerHandle) -> bool:
+        return any(running is container for running in self._running_containers)
 
     async def _run_tool_call(
         self, container: ContainerHandle, params: SandboxToolParams | None, arguments: str
@@ -898,7 +914,7 @@ class CodeInterpreterInterceptionLogger(CustomLogger):
         owners: Final = (*(entry[3] for _, entry in session_entries), identity)
         largest_share: Final = max(owners.count(owner) for owner in owners)
         largest_holder_entries: Final = tuple((k, v) for k, v in session_entries if owners.count(v[3]) == largest_share)
-        lru_key, lru_entry = min(largest_holder_entries, key=lambda item: item[1][2])
+        lru_key, lru_entry = min(largest_holder_entries, key=lambda item: (self._is_running(item[1][0]), item[1][2]))
         self._container_cache.pop(lru_key, None)
         await self._delete_container(container=lru_entry[0], params=lru_entry[1])
 
