@@ -24,6 +24,7 @@ import respx
 import litellm
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.prompt_templates import factory as prompt_factory_module
+from litellm.litellm_core_utils.prompt_templates import image_handling as image_handling_module
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_completion_messages,
 )
@@ -12005,10 +12006,10 @@ def test_anthropic_messages_pt_sends_a_search_result_back_in_the_later_turn_that
     ], "a result is replayed only in answer to a server_tool_use an earlier turn left unanswered"
 
 
-def _count_bedrock_image_fetches(monkeypatch, served_content_type):
-    fetched = []
+def _count_bedrock_image_fetches(monkeypatch: pytest.MonkeyPatch, served_content_type: str) -> list[str]:
+    fetched: Final[list[str]] = []
 
-    def serve(client, url, **kwargs):
+    def serve(client: object, url: str, **kwargs: object) -> httpx.Response:
         fetched.append(url)
         return httpx.Response(
             200,
@@ -12017,7 +12018,7 @@ def _count_bedrock_image_fetches(monkeypatch, served_content_type):
             request=httpx.Request("GET", url),
         )
 
-    async def async_serve(client, url, **kwargs):
+    async def async_serve(client: object, url: str, **kwargs: object) -> httpx.Response:
         return serve(client, url, **kwargs)
 
     monkeypatch.setattr(prompt_factory_module, "safe_get", serve)
@@ -12025,25 +12026,38 @@ def _count_bedrock_image_fetches(monkeypatch, served_content_type):
     return fetched
 
 
-def test_bedrock_sync_image_url_is_downloaded_once_across_requests(monkeypatch):
-    fetched = _count_bedrock_image_fetches(monkeypatch, "image/png; charset=binary")
-    url = f"https://img.example/{uuid.uuid4()}.png"
+def test_bedrock_sync_image_url_is_downloaded_once_across_requests(monkeypatch: pytest.MonkeyPatch) -> None:
+    fetched: Final = _count_bedrock_image_fetches(monkeypatch, "image/png; charset=binary")
+    url: Final = f"https://img.example/{uuid.uuid4()}.png"
 
-    first = BedrockImageProcessor.process_image_sync(url)
-    second = BedrockImageProcessor.process_image_sync(url)
+    first: Final = BedrockImageProcessor.process_image_sync(url)
+    second: Final = BedrockImageProcessor.process_image_sync(url)
 
     assert fetched == [url]
     assert second == first
     assert first["image"]["format"] == "png"
 
 
-async def test_bedrock_async_image_url_is_downloaded_once_across_requests(monkeypatch):
-    fetched = _count_bedrock_image_fetches(monkeypatch, "image/png")
-    url = f"https://img.example/{uuid.uuid4()}.png"
+async def test_bedrock_async_image_url_is_downloaded_once_across_requests(monkeypatch: pytest.MonkeyPatch) -> None:
+    fetched: Final = _count_bedrock_image_fetches(monkeypatch, "image/png")
+    url: Final = f"https://img.example/{uuid.uuid4()}.png"
 
-    first = await BedrockImageProcessor.process_image_async(url)
-    second = await BedrockImageProcessor.process_image_async(url)
+    first: Final = await BedrockImageProcessor.process_image_async(url)
+    second: Final = await BedrockImageProcessor.process_image_async(url)
 
     assert fetched == [url]
     assert second == first
     assert first["image"]["source"]["bytes"]
+
+
+def test_bedrock_image_over_the_download_limit_is_not_shared_with_other_providers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fetched: Final = _count_bedrock_image_fetches(monkeypatch, "image/png")
+    monkeypatch.setattr(image_handling_module, "MAX_IMAGE_URL_DOWNLOAD_SIZE_MB", 16 / (1024 * 1024))
+    url: Final = f"https://img.example/{uuid.uuid4()}.png"
+
+    BedrockImageProcessor.process_image_sync(url)
+
+    assert image_handling_module.cached_base64_and_media_type(url) is None
+    assert fetched == [url]

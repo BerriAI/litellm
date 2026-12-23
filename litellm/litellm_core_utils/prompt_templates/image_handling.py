@@ -123,6 +123,8 @@ def cached_base64_and_media_type(url: str) -> tuple[str, str] | None:
 
 
 def cache_base64_and_media_type(url: str, base64_data: str, media_type: str) -> None:
+    if len(base64_data.rstrip("=")) * 3 // 4 > MAX_IMAGE_URL_DOWNLOAD_SIZE_MB * 1024 * 1024:
+        return
     _cache_data_url(url, f"data:{media_type};base64,{base64_data}")
 
 
