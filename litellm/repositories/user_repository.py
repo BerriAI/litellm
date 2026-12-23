@@ -66,7 +66,8 @@ RETURNING lens_self_opted_out AS opted_out, lens_admin_excluded AS excluded
 
 _DEACTIVATE_SQL: Final = """
 UPDATE "LiteLLM_UserTable"
-SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"scim_active": false}'::jsonb
+SET metadata = CASE WHEN jsonb_typeof(metadata) = 'object' THEN metadata ELSE '{}'::jsonb END
+    || '{"scim_active": false}'::jsonb
 WHERE user_id = $1
 RETURNING metadata
 """
