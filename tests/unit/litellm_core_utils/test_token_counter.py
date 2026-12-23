@@ -5186,8 +5186,11 @@ def test_token_counter_counts_top_level_thinking_blocks(as_tuple: bool) -> None:
     )
     base_message: Final = {"role": "assistant", "content": "Done."}
     with_thinking: Final = {**base_message, "thinking_blocks": blocks}
+    with_both: Final = {**with_thinking, "reasoning_content": thinking_text}
 
     base_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[base_message])
     thinking_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[with_thinking])
+    both_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[with_both])
 
     assert thinking_count > base_count
+    assert both_count == thinking_count

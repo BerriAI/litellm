@@ -1415,9 +1415,13 @@ def _count_messages(
         return num_tokens
     for message in messages:
         num_tokens += params.tokens_per_message
+        msg_map = as_str_mapping(message)
+        thinking_block_texts = _thinking_block_texts(msg_map.get("thinking_blocks")) if msg_map is not None else ()
         for key, value in message.items():
             if value is None:
                 pass
+            elif key == "reasoning_content" and thinking_block_texts:
+                continue
             elif key in ("tool_calls", "function_call"):
                 num_tokens += _count_function_call_tokens(key, value, message, params.count_function)
             elif key == "tool_call_id" and isinstance(value, str):
@@ -1437,7 +1441,7 @@ def _count_messages(
                     text_field_by_block_type=params.text_field_by_block_type,
                 )
             elif key == "thinking_blocks":
-                num_tokens += sum(map(params.count_function, _thinking_block_texts(value)))
+                num_tokens += sum(map(params.count_function, thinking_block_texts))
             elif key == "provider_specific_fields":
                 num_tokens += sum(map(params.count_function, _compaction_summaries(value)))
             elif key == "search_results" and isinstance(value, list):
