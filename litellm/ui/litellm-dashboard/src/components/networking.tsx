@@ -7077,7 +7077,7 @@ export const setSkillHubVisibility = (accessToken: string, name: string, visibil
 
 export const listSkillSubmissions = (
   accessToken: string,
-  query: { limit: number; offset: number },
+  query: { limit: number; offset: number; status?: "pending_review" },
 ): Promise<components["schemas"]["SkillHubSubmissionList"]> =>
   apiClient.get("/skill-hub/submissions", { accessToken, query });
 

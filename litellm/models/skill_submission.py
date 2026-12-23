@@ -92,7 +92,7 @@ class SkillSubmissionStore(Protocol):
 
     async def submit(
         self, upload: PluginPublication, submitted_by: str, base: PluginPublicationBase | None
-    ) -> SkillSubmission | SubmissionLimitExceeded: ...
+    ) -> SkillSubmission | SubmissionConflict | SubmissionLimitExceeded: ...
 
     async def list(
         self, submitted_by: str | None, status: SubmissionStatus | None, limit: int, offset: int

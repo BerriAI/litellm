@@ -1125,9 +1125,32 @@ async def test_creator_can_make_skill_private_but_needs_review_to_make_it_public
     assert requested.status_code == 200, requested.text
     assert requested.json()["status"] == "pending_review"
     assert requested.json()["proposal"]["visibility"] == "public"
+    repeated: Final = await hub.client.put(
+        f"{HUB}/{NAME}",
+        headers=_headers(MEMBER_KEY),
+        json={"visibility": "public", "expected_updated_at": current.updated_at.isoformat()},
+    )
+    assert repeated.status_code == 409, repeated.text
+    pending_requests: Final = await hub.client.get(
+        "/skill-hub/submissions?status=pending_review", headers=_headers(MASTER_KEY)
+    )
+    assert len([row for row in pending_requests.json()["submissions"] if row["skill_name"] == NAME]) == 1
+    withdrawn: Final = await hub.client.put(
+        f"/skill-hub/submissions/{requested.json()['submission_id']}/withdraw",
+        headers=_headers(MEMBER_KEY),
+        json={"expected_revision": 0},
+    )
+    assert withdrawn.status_code == 200, withdrawn.text
+    assert withdrawn.json()["status"] == "withdrawn"
+    resubmitted: Final = await hub.client.put(
+        f"{HUB}/{NAME}",
+        headers=_headers(MEMBER_KEY),
+        json={"visibility": "public", "expected_updated_at": current.updated_at.isoformat()},
+    )
+    assert resubmitted.status_code == 200, resubmitted.text
     assert (await hub.client.get(f"{HUB}/{NAME}", headers=_headers(OTHER_KEY))).status_code == 404
     reviewed: Final = await hub.client.put(
-        f"/skill-hub/submissions/{requested.json()['submission_id']}/approve", headers=_headers(MASTER_KEY)
+        f"/skill-hub/submissions/{resubmitted.json()['submission_id']}/approve", headers=_headers(MASTER_KEY)
     )
     assert reviewed.status_code == 200, reviewed.text
     assert reviewed.json()["skill"]["visibility"] == "public"

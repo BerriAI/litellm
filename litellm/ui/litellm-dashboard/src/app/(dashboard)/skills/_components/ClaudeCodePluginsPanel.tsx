@@ -25,6 +25,7 @@ import {
   deleteSkillHubSkill,
   setSkillHubVisibility,
   updateSkillHubSkill,
+  listSkillSubmissions,
 } from "@/components/networking";
 import AddPluginForm from "./add_plugin_form";
 import PluginTable from "./PluginTable";
@@ -97,8 +98,21 @@ function CatalogSkillDetail({
   });
   const displayedSkill = detail.data ?? skill;
   const canChangeVisibility = canWrite && (isAdmin || Boolean(userId && displayedSkill.created_by === userId));
+  const checksPublicRequest = !isAdmin && canChangeVisibility && displayedSkill.visibility === "private";
+  const pendingPublicQuery = useQuery({
+    queryKey: [...queryScope, "pending-public", displayedSkill.name],
+    queryFn: () => listSkillSubmissions(accessToken!, { limit: 100, offset: 0, status: "pending_review" }),
+    enabled: Boolean(accessToken && checksPublicRequest),
+  });
+  const pendingPublicRequest = pendingPublicQuery.data?.submissions.find(
+    (submission) => submission.skill_name === displayedSkill.name && submission.proposal.visibility === "public",
+  );
   const canShowVisibilityAction = canChangeVisibility && detail.isSuccess;
-  const visibilityActionReady = canShowVisibilityAction && !detail.isFetching && !changingVisibility;
+  const publicRequestLoaded = !checksPublicRequest || (pendingPublicQuery.isSuccess && !pendingPublicQuery.isFetching);
+  const visibilityActionReady =
+    canShowVisibilityAction && !detail.isFetching && !changingVisibility && publicRequestLoaded;
+  const publicRequestLabel = checksPublicRequest ? t("skills.panel.requestPublicApproval") : undefined;
+  const visibilityActionLabel = pendingPublicRequest ? t("skills.panel.publicApprovalRequested") : publicRequestLabel;
   const changeVisibility = async () => {
     if (!accessToken || !canChangeVisibility || changingVisibility) return;
     setChangingVisibility(true);
@@ -116,6 +130,7 @@ function CatalogSkillDetail({
           );
       if (isPendingSkill(updated)) {
         onRefreshed(updated);
+        await queryClient.invalidateQueries({ queryKey: [...queryScope, "pending-public", displayedSkill.name] });
         toast.success(t("skills.addForm.toasts.submitted"));
         return;
       }
@@ -151,10 +166,8 @@ function CatalogSkillDetail({
         isAdmin={isAdmin}
         onRestored={(restored) => queryClient.setQueryData(detailKey, restored)}
         onEditClick={canWrite && detail.isSuccess && !detail.isFetching ? () => onEdit(detail.data) : undefined}
-        onVisibilityClick={visibilityActionReady ? () => void changeVisibility() : undefined}
-        visibilityActionLabel={
-          !isAdmin && displayedSkill.visibility === "private" ? t("skills.panel.requestPublicApproval") : undefined
-        }
+        onVisibilityClick={visibilityActionReady && !pendingPublicRequest ? () => void changeVisibility() : undefined}
+        visibilityActionLabel={visibilityActionLabel}
         canRefresh={canWrite && detail.isSuccess}
         onRefreshed={(response) => {
           if (!isPendingSkill(response)) {

@@ -2625,6 +2625,7 @@
       "makePrivate": "Make private",
       "makePublic": "Make public",
       "requestPublicApproval": "Request public approval",
+      "publicApprovalRequested": "Public approval requested",
       "visibilityUpdated": "Skill visibility updated",
       "visibilityFailed": "Could not update skill visibility",
       "tabs": {

@@ -135,7 +135,11 @@ const respondToWrite = (path: string, body: RequestInit["body"]) => {
     catalog = [{ ...catalog[0], version: "3.0.0", description: "Admin-published instructions" }];
     return Response.json(catalog[0]);
   }
-  submissions = [pending];
+  submissions = [
+    path === `/skill-hub/skills/${published.name}`
+      ? { ...pending, can_edit: true, proposal: { ...pending.proposal, visibility: "public" } }
+      : pending,
+  ];
   const result = {
     status: "pending_review",
     action: "submitted",
@@ -149,8 +153,11 @@ const respondToSubmissionsPage = (url: URL) => {
   const limit = Number(url.searchParams.get("limit") ?? "20");
   const offset = Number(url.searchParams.get("offset") ?? "0");
   pageRequests.push({ limit, offset });
-  const page = submissions.slice(offset, offset + limit);
-  return Response.json({ submissions: page, count: page.length, has_more: offset + limit < submissions.length });
+  const matching = submissions.filter(
+    (submission) => !url.searchParams.has("status") || submission.status === url.searchParams.get("status"),
+  );
+  const page = matching.slice(offset, offset + limit);
+  return Response.json({ submissions: page, count: page.length, has_more: offset + limit < matching.length });
 };
 
 const makeSubmissions = (count: number): SkillSubmission[] =>
@@ -536,7 +543,9 @@ it("lets a creator make their published skill private", async () => {
     visibility: "public",
     expected_updated_at: published.updated_at,
   });
-  expect(await screen.findByRole("button", { name: "Request public approval" })).toBeInTheDocument();
+  expect(await screen.findByRole("button", { name: "Public approval requested" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Public approval requested" }));
+  expect(writes).toHaveLength(2);
   expect(toast.success).toHaveBeenCalledWith("Submitted for admin approval. The published skill is unchanged");
 });
 

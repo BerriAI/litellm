@@ -216,7 +216,7 @@ class SkillSubmissionRepository:
 
     async def submit(
         self, upload: PluginPublication, submitted_by: str, base: PluginPublicationBase | None
-    ) -> SkillSubmission | SubmissionLimitExceeded:
+    ) -> SkillSubmission | SubmissionConflict | SubmissionLimitExceeded:
         from prisma import Base64
 
         proposal_json: Final = _StoredProposal(
@@ -228,6 +228,14 @@ class SkillSubmissionRepository:
                 "SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext('litellm.skill_submissions'), hashtext($1))",
                 submitted_by,
             )
+            if base is not None and upload.visibility == "public":
+                pending: Final = await transaction.litellm_skillsubmission.find_first(
+                    where={"plugin_name": upload.name, "submitted_by": submitted_by, "status": "pending_review"}
+                )
+                if pending is not None:
+                    return SubmissionConflict(
+                        "This skill already has a pending review request. Withdraw it before submitting another."
+                    )
             usage: Final = _USAGE.validate_python(
                 await transaction.query_raw(
                     """SELECT COUNT(*) AS count,

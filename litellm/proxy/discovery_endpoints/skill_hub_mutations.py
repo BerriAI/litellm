@@ -145,9 +145,15 @@ async def write_skill(
     if submissions is None or not caller.user_id:
         return SkillMutationError(503, "Skills Hub requires a connected database")
     submission: Final = await submissions.submit(publication, caller.user_id, expected)
-    return (
-        SkillMutationError(429, submission.message) if isinstance(submission, SubmissionLimitExceeded) else submission
-    )
+    match submission:
+        case SubmissionConflict(message=message):
+            return SkillMutationError(409, message)
+        case SubmissionLimitExceeded(message=message):
+            return SkillMutationError(429, message)
+        case SkillSubmission():
+            return submission
+        case _:
+            assert_never(submission)
 
 
 async def review_skill(

@@ -380,8 +380,8 @@ const SkillDetail: React.FC<SkillDetailProps> = ({
                 {t("skills.panel.editButton")}
               </Button>
             )}
-            {onVisibilityClick && (
-              <Button variant="outline" onClick={onVisibilityClick}>
+            {(onVisibilityClick || visibilityActionLabel) && (
+              <Button variant="outline" onClick={onVisibilityClick} disabled={!onVisibilityClick}>
                 {visibilityActionLabel ?? t(skill.enabled ? "skills.panel.makePrivate" : "skills.panel.makePublic")}
               </Button>
             )}
