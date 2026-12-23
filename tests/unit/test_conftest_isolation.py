@@ -1,9 +1,10 @@
 import asyncio
+import concurrent.futures
 import json
 import os
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from threading import Event, Thread
 from typing import Final, Literal
@@ -38,25 +39,70 @@ class _LoggingOwner:
         self.delivered = (*self.delivered, self.current)
 
 
-def test_sync_logging_still_running_when_a_test_ends_finishes_before_the_next_test_starts() -> None:
-    callback_may_finish: Final = Event()
-    delivered: Final = Event()
+class _SyncLoggingHeldUntilAwaited:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.delivered: Final = Event()
+        self._awaited: Final = Event()
+        self._submitted: Final = Event()
+        self._held: tuple[concurrent.futures.Future[None], ...] = ()
+        wait: Final = concurrent.futures.wait
 
-    def deliver() -> None:
-        _ = callback_may_finish.wait()
-        delivered.set()
+        def awaited_wait(fs: Iterable[concurrent.futures.Future[object]], timeout: float | None = None) -> object:
+            awaited: Final = tuple(fs)
+            if any(held in awaited for held in self._held):
+                self._awaited.set()
+            return wait(awaited, timeout=timeout)
 
-    _ = sync_logging_executor.submit(deliver)
-    test_ending: Final = Thread(target=unit_harness._flush_completed_test_logging)
-    test_ending.start()
-    test_ending.join(timeout=0.2)
-    ended_before_its_logging: Final = not test_ending.is_alive()
-    callback_may_finish.set()
-    test_ending.join(timeout=10)
+        monkeypatch.setattr(concurrent.futures, "wait", awaited_wait)
 
-    assert not ended_before_its_logging, "the test ended with its sync success logging still queued"
-    assert not test_ending.is_alive()
-    assert delivered.is_set()
+    def submit(self) -> None:
+        self._held = (*self._held, sync_logging_executor.submit(self._deliver))
+        self._submitted.set()
+
+    def _deliver(self) -> None:
+        _ = self._submitted.wait()
+        _ = self._awaited.wait()
+        self.delivered.set()
+
+    def release(self) -> None:
+        self._awaited.set()
+
+
+def test_sync_logging_still_running_when_a_test_ends_finishes_before_the_next_test_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logging: Final = _SyncLoggingHeldUntilAwaited(monkeypatch)
+    logging.submit()
+    try:
+        unit_harness._flush_completed_test_logging()
+
+        assert logging.delivered.is_set(), "the test ended with its sync success logging still queued"
+    finally:
+        logging.release()
+
+
+def test_sync_logging_submitted_by_queued_async_logging_finishes_before_the_next_test_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logging: Final = _SyncLoggingHeldUntilAwaited(monkeypatch)
+    loop: Final = asyncio.new_event_loop()
+
+    async def submit_sync_logging() -> None:
+        logging.submit()
+
+    async def enqueue() -> None:
+        GLOBAL_LOGGING_WORKER._ensure_queue()
+        GLOBAL_LOGGING_WORKER.enqueue(submit_sync_logging())
+
+    loop.run_until_complete(enqueue())
+    try:
+        unit_harness._flush_completed_test_logging()
+
+        assert logging.delivered.is_set(), "the test ended with sync logging its queued async logging submitted"
+    finally:
+        logging.release()
+        loop.run_until_complete(GLOBAL_LOGGING_WORKER.stop())
+        loop.close()
 
 
 @pytest.mark.parametrize("loop_state", ("stopped", "running", "closed"))

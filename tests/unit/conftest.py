@@ -353,6 +353,11 @@ def _finish_sync_test_logging() -> None:
 
 def _flush_completed_test_logging() -> None:
     _finish_sync_test_logging()
+    _flush_queued_test_logging()
+    _finish_sync_test_logging()
+
+
+def _flush_queued_test_logging() -> None:
     queue: Final = GLOBAL_LOGGING_WORKER._queue
     if queue is None or queue._unfinished_tasks == 0:
         return
