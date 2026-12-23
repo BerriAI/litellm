@@ -72,9 +72,10 @@ def with_canonical_authorization(
         return headers
     if api_key and not JSONProviderRegistry.exists(custom_llm_provider or ""):
         return headers
-    if sum(name.lower() == "authorization" for name in headers) != 1:
+    spellings: Final = [name for name in headers if name.lower() == "authorization"]
+    if not spellings or "Authorization" in spellings:
         return headers
-    return {"Authorization" if name.lower() == "authorization" else name: value for name, value in headers.items()}
+    return {"Authorization" if name == spellings[-1] else name: value for name, value in headers.items()}
 
 
 def _sets_authorization(headers: Mapping[str, object] | None) -> bool:
