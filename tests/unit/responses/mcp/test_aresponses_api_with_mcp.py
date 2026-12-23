@@ -21,6 +21,7 @@ from mcp.types import Tool as MCPTool
 import litellm
 from litellm.exceptions import GuardrailRaisedException, MidStreamFallbackError
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.custom_prompt_management import CustomPromptManagement
 from litellm.integrations.langfuse.langfuse import langfuse_trace_id, langfuse_trace_metadata
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.xai.common_utils import xai_reported_cost_in_usd
@@ -30,6 +31,7 @@ from litellm.proxy.utils import _estimate_dispatched_failure_usage, _failure_fie
 from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
 from litellm.responses.mcp.mcp_streaming_iterator import MCPEnhancedStreamingIterator
 from litellm.types.llms.openai import (
+    AllMessageValues,
     OpenAIMcpServerTool,
     ResponseCompletedEvent,
     ResponsesAPIResponse,
@@ -37,7 +39,8 @@ from litellm.types.llms.openai import (
     ToolParam,
 )
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
-from litellm.types.utils import ModelResponse, StandardLoggingPayload, Usage
+from litellm.types.prompts.init_prompts import PromptSpec
+from litellm.types.utils import ModelResponse, StandardCallbackDynamicParams, StandardLoggingPayload, Usage
 
 
 class MockUserAPIKeyAuth:
@@ -3714,3 +3717,52 @@ async def test_bridged_stream_auto_execute_bills_nothing_for_a_round_served_from
     assert [(row["response_cost"], row["cache_hit"]) for row in both_cached.logged] == [(0.0, True)]
     assert client.usage is not None
     assert client.usage.cost == pytest.approx(_bridged_round_cost(470, 4))
+
+
+class _InPlaceExtraBodyPromptManager(CustomPromptManagement):
+    def should_run_prompt_management(
+        self,
+        prompt_id: str | None,
+        prompt_spec: PromptSpec | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+    ) -> bool:
+        return prompt_id == "extra-body-template"
+
+    def get_chat_completion_prompt(
+        self,
+        model: str,
+        messages: list[AllMessageValues],
+        non_default_params: dict[str, object],
+        prompt_id: str | None,
+        prompt_variables: dict[str, object] | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+        prompt_spec: PromptSpec | None = None,
+        prompt_label: str | None = None,
+        prompt_version: int | None = None,
+        ignore_prompt_manager_model: bool | None = False,
+        ignore_prompt_manager_optional_params: bool | None = False,
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+        non_default_params["extra_body"] = {"tier": "template"}
+        return model, messages, non_default_params
+
+
+def test_a_sync_gateway_mcp_call_sends_the_callers_extra_body_with_the_prompt_managers(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    route: Final = _serve_rounds(respx_mock, monkeypatch, (_ROUND_ONE_BODY, _ROUND_TWO_BODY))
+    monkeypatch.setattr(litellm, "callbacks", [_InPlaceExtraBodyPromptManager()])
+
+    with _echo_tool_served("PING"):
+        litellm.responses(
+            model="openai/gpt-5.6",
+            input="Call echo with PING",
+            tools=[dict(_ECHO_MCP_TOOL)],
+            api_key="sk-mcp-rounds",
+            api_base="https://mcp-rounds.example.com/v1",
+            prompt_id="extra-body-template",
+            extra_body={"kept": "caller"},
+        )
+
+    sent_bodies: Final = tuple(json.loads(call.request.content) for call in route.calls)
+    assert [(body["tier"], body["kept"]) for body in sent_bodies] == [("template", "caller")] * len(sent_bodies)
+    assert len(sent_bodies) == 2

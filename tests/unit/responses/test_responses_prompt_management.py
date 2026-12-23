@@ -15,6 +15,7 @@ Covers:
 
 from importlib import import_module
 import asyncio
+import json
 import copy
 from datetime import datetime
 from typing import Final, List, cast
@@ -29,6 +30,7 @@ import litellm
 from litellm.integrations.anthropic_cache_control_hook import (
     AnthropicCacheControlHook,
 )
+from litellm.integrations.custom_prompt_management import CustomPromptManagement
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.types.vector_stores import LiteLLM_ManagedVectorStore
 from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
@@ -36,6 +38,8 @@ from litellm.types.llms.openai import (
     AllMessageValues,
     ResponseInputParam,
 )
+from litellm.types.prompts.init_prompts import PromptSpec
+from litellm.types.utils import StandardCallbackDynamicParams
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -628,6 +632,7 @@ def test_sync_prompt_swap_cross_provider_with_credentials_raises():
             kwargs={"prompt_id": "p1", "api_key": "sk-ant-test"},
             local_vars={},
             use_chat_completions_api=False,
+            extra_body=None,
         )
 
 
@@ -862,3 +867,138 @@ def test_responses_ignores_a_shared_session_that_is_not_a_client_session() -> No
 
     assert response is handler.return_value
     assert handler.call_args.kwargs["shared_session"] is None
+
+
+class _ExtraBodyPromptManager(CustomPromptManagement):
+    def __init__(self, writes_in_place: bool) -> None:
+        super().__init__()
+        self.writes_in_place: Final = writes_in_place
+
+    def should_run_prompt_management(
+        self,
+        prompt_id: str | None,
+        prompt_spec: PromptSpec | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+    ) -> bool:
+        return prompt_id == "extra-body-template"
+
+    def _render(
+        self, model: str, messages: list[AllMessageValues], non_default_params: dict[str, object]
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+        if not self.writes_in_place:
+            return model, messages, {**non_default_params, "extra_body": {"tier": "template"}}
+        non_default_params["extra_body"] = {"tier": "template"}
+        return model, messages, non_default_params
+
+    def get_chat_completion_prompt(
+        self,
+        model: str,
+        messages: list[AllMessageValues],
+        non_default_params: dict[str, object],
+        prompt_id: str | None,
+        prompt_variables: dict[str, object] | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+        prompt_spec: PromptSpec | None = None,
+        prompt_label: str | None = None,
+        prompt_version: int | None = None,
+        ignore_prompt_manager_model: bool | None = False,
+        ignore_prompt_manager_optional_params: bool | None = False,
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+        return self._render(model, messages, non_default_params)
+
+    async def async_get_chat_completion_prompt(
+        self,
+        model: str,
+        messages: list[AllMessageValues],
+        non_default_params: dict[str, object],
+        prompt_id: str | None,
+        prompt_variables: dict[str, object] | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+        litellm_logging_obj: LiteLLMLoggingObj,
+        prompt_spec: PromptSpec | None = None,
+        tools: list[dict] | None = None,
+        prompt_label: str | None = None,
+        prompt_version: int | None = None,
+        ignore_prompt_manager_model: bool | None = False,
+        ignore_prompt_manager_optional_params: bool | None = False,
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+        return self._render(model, messages, non_default_params)
+
+
+_OPENAI_CHAT_COMPLETION: Final = {
+    "id": "chatcmpl-1",
+    "object": "chat.completion",
+    "created": 1767225600,
+    "model": "gpt-4o",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "Bogota is 14C"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16},
+}
+
+
+def _mock_upstream(respx_mock: respx.MockRouter, bridged: bool) -> respx.Route:
+    if not bridged:
+        return _mock_openai_responses(respx_mock)
+    return respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_OPENAI_CHAT_COMPLETION)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+@pytest.mark.parametrize("writes_in_place", [True, False], ids=["in_place", "returned"])
+@pytest.mark.parametrize("bridged", [False, True], ids=["native", "chat_bridge"])
+async def test_prompt_manager_extra_body_is_sent_on_top_of_the_callers(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+    writes_in_place: bool,
+    bridged: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_ExtraBodyPromptManager(writes_in_place)])
+    upstream: Final = _mock_upstream(respx_mock, bridged)
+    request: Final = {
+        "input": "What is the weather in Bogota?",
+        "model": "openai/chat_completions/gpt-4o" if bridged else "gpt-4o",
+        "api_key": "sk-test",
+        "prompt_id": "extra-body-template",
+        "extra_body": {"tier": "caller", "kept": "caller"},
+        "litellm_logging_obj": _real_logging_obj(),
+    }
+
+    if is_async:
+        await litellm.aresponses(**request)
+    else:
+        litellm.responses(**request)
+
+    assert upstream.call_count == 1
+    sent_body: Final = json.loads(upstream.calls.last.request.content)
+    assert (sent_body["tier"], sent_body["kept"]) == ("template", "caller")
+
+
+class _ExtraBodyUntouchedPromptManager(_ExtraBodyPromptManager):
+    def _render(
+        self, model: str, messages: list[AllMessageValues], non_default_params: dict[str, object]
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+        return model, messages, {**non_default_params, "temperature": 0.2}
+
+
+@pytest.mark.asyncio
+async def test_a_prompt_manager_that_sets_no_extra_body_keeps_the_callers(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_ExtraBodyUntouchedPromptManager(writes_in_place=False)])
+    upstream: Final = _mock_openai_responses(respx_mock)
+
+    await litellm.aresponses(
+        input="What is the weather in Bogota?",
+        model="gpt-4o",
+        api_key="sk-test",
+        prompt_id="extra-body-template",
+        extra_body={"tier": "caller"},
+        litellm_logging_obj=_real_logging_obj(),
+    )
+
+    sent_body: Final = json.loads(upstream.calls.last.request.content)
+    assert (sent_body["tier"], sent_body["temperature"]) == ("caller", 0.2)

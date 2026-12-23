@@ -945,6 +945,15 @@ class _AsyncPromptManagementOutcome:
     chat_bridge_prompt_kwargs: Mapping[str, object] = field(default_factory=lambda: MappingProxyType({}))
 
 
+def _extra_body_with_prompt_params(
+    extra_body: Mapping[str, object] | None, prompt_params: Mapping[str, object]
+) -> Mapping[str, object] | None:
+    prompt_extra_body: Final = as_str_mapping(prompt_params.get("extra_body"))
+    if not prompt_extra_body:
+        return extra_body
+    return {**(extra_body or {}), **prompt_extra_body}
+
+
 def _chat_bridge_prompt_kwargs(
     original_model: str,
     model: str,
@@ -1477,7 +1486,7 @@ async def aresponses(
                 )
             kwargs.pop("prompt_id", None)
             kwargs["_async_prompt_merged_params"] = _AsyncPromptManagementOutcome(
-                merged_optional_params=merged_optional_params,
+                merged_optional_params=MappingProxyType({**merged_optional_params}),
                 deployment_model_info=_deployment_model_info_after_prompt_swap(
                     requested_provider, custom_llm_provider, kwargs.get("model_info")
                 ),
@@ -1490,6 +1499,7 @@ async def aresponses(
                     merged_optional_params,
                 ),
             )
+            kwargs.pop("extra_body", None)
 
         func: Final = partial(
             responses,
@@ -1606,11 +1616,13 @@ def _apply_prompt_management_to_responses_call(
     kwargs: dict[str, Any],
     local_vars: dict[str, object],
     use_chat_completions_api: bool,
-) -> tuple[str | ResponseInputParam, str, str | None, object, Mapping[str, object]]:
+    extra_body: Mapping[str, object] | None,
+) -> tuple[str | ResponseInputParam, str, str | None, object, Mapping[str, object], Mapping[str, object] | None]:
     """Returns the prompt-managed input, model and provider, the deployment metadata that still
-    describes the upstream (``None`` once the prompt manager moved the request to another provider), and
+    describes the upstream (``None`` once the prompt manager moved the request to another provider),
     what a chat call bridged from here inherits: the marker that the prompt template already applied and the
-    template's settings the Responses request cannot carry."""
+    template's settings the Responses request cannot carry, and the extra_body to send: the caller's, with the
+    keys of any extra_body the prompt manager set on top."""
     carried_outcome: Final[object] = kwargs.get("_async_prompt_merged_params")
     kwargs.pop("_async_prompt_merged_params", None)
     if carried_outcome is not None:
@@ -1625,6 +1637,7 @@ def _apply_prompt_management_to_responses_call(
             custom_llm_provider,
             async_outcome.deployment_model_info,
             async_outcome.chat_bridge_prompt_kwargs,
+            _extra_body_with_prompt_params(extra_body, async_outcome.merged_optional_params),
         )
 
     prompt_id: Final = cast(str | None, kwargs.get("prompt_id", None))
@@ -1688,7 +1701,9 @@ def _apply_prompt_management_to_responses_call(
             )
         )
         local_vars["custom_llm_provider"] = resolved_provider
-        for key, value in merged_optional_params.items():
+        prompt_params: Final[Mapping[str, object]] = MappingProxyType({**merged_optional_params})
+        kwargs.pop("extra_body", None)
+        for key, value in prompt_params.items():
             local_vars[key] = value
         return (
             input,
@@ -1701,11 +1716,12 @@ def _apply_prompt_management_to_responses_call(
                 client_messages_before_the_hook,
                 merged_input,
                 params_the_hook_saw,
-                merged_optional_params,
+                prompt_params,
             ),
+            _extra_body_with_prompt_params(extra_body, prompt_params),
         )
 
-    return input, model, custom_llm_provider, kwargs.get("model_info"), MappingProxyType({})
+    return input, model, custom_llm_provider, kwargs.get("model_info"), MappingProxyType({}), extra_body
 
 
 # Opt-in via model id (mirrors the `responses/` prefix pattern on chat completions).
@@ -1823,7 +1839,7 @@ def _responses_try_dispatch_mcp_gateway(
     user: str | None,
     extra_headers: dict[str, object] | None,
     extra_query: dict[str, object] | None,
-    extra_body: dict[str, object] | None,
+    extra_body: Mapping[str, object] | None,
     timeout: float | httpx.Timeout | None,
     custom_llm_provider: str | None,
     kwargs: dict[str, object],
@@ -1910,7 +1926,7 @@ def _responses_try_dispatch_emulated_file_search(
     allowed_openai_params: list[str] | None,
     extra_headers: dict[str, object] | None,
     extra_query: dict[str, object] | None,
-    extra_body: dict[str, object] | None,
+    extra_body: Mapping[str, object] | None,
     timeout: float | httpx.Timeout | None,
     custom_llm_provider: str | None,
     kwargs: dict[str, object],
@@ -2062,7 +2078,7 @@ def responses(
             )
         )
 
-        input, model, custom_llm_provider, deployment_model_info, chat_bridge_prompt_kwargs = (
+        input, model, custom_llm_provider, deployment_model_info, chat_bridge_prompt_kwargs, request_extra_body = (
             _apply_prompt_management_to_responses_call(
                 input=input,
                 tools=tools,
@@ -2072,6 +2088,7 @@ def responses(
                 kwargs=kwargs,
                 local_vars=local_vars,
                 use_chat_completions_api=use_chat_completions_api,
+                extra_body=extra_body,
             )
         )
         _record_model_for_the_responses_agentic_loop(litellm_logging_obj, model, request_kwargs)
@@ -2167,7 +2184,7 @@ def responses(
             user=user,
             extra_headers=effective_extra_headers,
             extra_query=extra_query,
-            extra_body=extra_body,
+            extra_body=request_extra_body,
             timeout=timeout,
             custom_llm_provider=custom_llm_provider,
             kwargs=kwargs,
@@ -2248,7 +2265,7 @@ def responses(
         checked_optional_params, checked_extra_body = (
             _with_sent_reasoning_checked(
                 requested_optional_params,
-                extra_body,
+                request_extra_body,
                 model=model,
                 custom_llm_provider=custom_llm_provider,
                 request_kwargs=request_kwargs,
@@ -2259,7 +2276,7 @@ def responses(
             )
             if custom_llm_provider is not None
             and not _bridges_to_chat_completions(responses_api_provider_config, use_chat_completions_api)
-            else (requested_optional_params, extra_body)
+            else (requested_optional_params, request_extra_body)
         )
         response_api_optional_params: Final = cast(  # cast-ok: the caller's params, reasoning narrowed
             ResponsesAPIOptionalRequestParams, checked_optional_params
@@ -2302,7 +2319,7 @@ def responses(
             allowed_openai_params=allowed_openai_params,
             extra_headers=effective_extra_headers,
             extra_query=extra_query,
-            extra_body=extra_body,
+            extra_body=request_extra_body,
             timeout=timeout,
             custom_llm_provider=custom_llm_provider,
             kwargs=kwargs,
@@ -2331,7 +2348,7 @@ def responses(
                 extra_headers=effective_extra_headers,
                 request_kwargs={
                     **chat_kwargs,
-                    "extra_body": extra_body,
+                    "extra_body": request_extra_body,
                     "timeout": timeout if timeout is not None else request_timeout,
                     "allowed_openai_params": allowed_openai_params,
                 },
