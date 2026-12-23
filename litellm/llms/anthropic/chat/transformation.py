@@ -991,6 +991,19 @@ def _with_strict_input_schema(
 
 
 STRICT_FORWARDED_TOOL_NAMES_PARAM: Final = "litellm_strict_forwarded_tool_names"
+_TOOL_NAMES: Final = TypeAdapter(list[str])
+
+
+def forwarded_strict_tool_names(params: Mapping[str, object]) -> frozenset[str] | None:
+    """
+    The tool names litellm forwarded ``strict`` for, or None when ``params`` holds no such list. A value of any other
+    shape under this name is the caller's own field, and it goes to the provider like every other field litellm does
+    not know.
+    """
+    try:
+        return frozenset(_TOOL_NAMES.validate_python(params.get(STRICT_FORWARDED_TOOL_NAMES_PARAM)))
+    except ValidationError:
+        return None
 
 
 def _within_strict_request_limits(strict_schemas: Sequence[Mapping[str, object]], strict_tool_count: int) -> bool:
@@ -3295,7 +3308,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             **{
                 key: value
                 for key, value in request_params.items()
-                if key not in ("extra_body", STRICT_FORWARDED_TOOL_NAMES_PARAM)
+                if key != "extra_body"
+                and not (
+                    key == STRICT_FORWARDED_TOOL_NAMES_PARAM and forwarded_strict_tool_names(request_params) is not None
+                )
             },
             **({} if marked_tools is None else {"tools": list(marked_tools)}),
             **({} if carried_container_id is None else {"container": carried_container_id}),
