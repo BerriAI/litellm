@@ -14,9 +14,11 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 from litellm.proxy.auth.auth_exception_handler import DB_UNAVAILABLE_FALLBACK_USER_ID
 from tests.integration._support.anthropic_sse import message_json
-from tests.integration._support.client import Scenario, eventually
+from tests.integration._support.client import Gateway, Scenario, eventually
+from tests.integration._support.database import scratch_database
 from tests.integration._support.database_relay import database_relay, plaintext_database_url
 from tests.integration._support.ports import allocate_port
+from tests.integration._support.process import DB_PUSH
 from tests.integration._support.redis_process import owned_redis
 from tests.integration._support.rust_forward import MASTER_KEY, EntryPoint, forwarded_proxy
 from tests.integration._support.wire import Reply, wire_server
@@ -201,18 +203,14 @@ def _jwt(signing_key: rsa.RSAPrivateKey, team_id: str, subject: str) -> str:
     )
 
 
-def test_a_jwt_user_is_logged_under_one_session_key_whether_rust_or_python_serves_the_request(
-    tmp_path: Path, scenario: Scenario
-) -> None:
+def test_a_jwt_user_is_logged_under_one_session_key_whether_rust_or_python_serves_the_request(tmp_path: Path) -> None:
     signing_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     public_jwk: Final = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(signing_key.public_key()))
     jwks: Final = json.dumps({"keys": [{**public_jwk, "kid": JWKS_KEY_ID}]}).encode()
-    alice: Final = scenario.user(user_role="internal_user")
-    team: Final = scenario.team(members_with_roles=[{"role": "user", "user_id": alice}])
-    alice_key: Final = f"jwt-session-{alice}"
     model: Final = "claude-haiku-5-5"
     body: Final = {"model": "local", "max_tokens": 12, "messages": [{"role": "user", "content": "hello"}]}
     with (
+        scratch_database("rust_session_key") as database_url,
         owned_redis(tmp_path) as redis,
         wire_server(lambda _: Reply(body=jwks)) as identity_provider,
         wire_server(lambda _: Reply(body=message_json(f"msg_{uuid4().hex}", model, "ok"))) as provider,
@@ -235,22 +233,23 @@ def test_a_jwt_user_is_logged_under_one_session_key_whether_rust_or_python_serve
                 },
             },
             tmp_path,
-            environment={
-                "DATABASE_URL": plaintext_database_url(os.environ["DATABASE_URL"]),
+            DB_PUSH,
+            {
+                "DATABASE_URL": plaintext_database_url(database_url),
                 "REDIS_HOST": redis.host,
                 "REDIS_PORT": str(redis.port),
                 "JWT_PUBLIC_KEY_URL": identity_provider.url,
             },
         ) as proxy,
-        httpx.Client(
-            base_url=proxy.url,
-            timeout=30,
-            trust_env=False,
-            headers={"Authorization": f"Bearer {_jwt(signing_key, team, alice)}"},
-        ) as client,
+        httpx.Client(base_url=proxy.url, timeout=30, trust_env=False) as client,
+        Gateway(client, MASTER_KEY, provider.url, database_url).scenario() as scenario,
     ):
-        from_rust: Final = client.post("/v1/messages", json=body)
-        from_python: Final = client.post("/v1/chat/completions", json=body)
+        alice: Final = scenario.user(user_role="internal_user")
+        team: Final = scenario.team(members_with_roles=[{"role": "user", "user_id": alice}])
+        alice_key: Final = f"jwt-session-{alice}"
+        signed_in: Final = {"Authorization": f"Bearer {_jwt(signing_key, team, alice)}"}
+        from_rust: Final = client.post("/v1/messages", json=body, headers=signed_in)
+        from_python: Final = client.post("/v1/chat/completions", json=body, headers=signed_in)
         assert (from_rust.status_code, from_python.status_code) == (200, 200), (from_rust.text, from_python.text)
         assert from_rust.headers["x-litellm-gateway"] == "rust"
         assert from_python.headers["x-litellm-gateway"].startswith("python;")

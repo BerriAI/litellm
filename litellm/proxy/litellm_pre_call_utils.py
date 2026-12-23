@@ -2444,9 +2444,7 @@ class TenantLoggingMetadata(TypedDict):
 
 
 def _signed_in_without_a_key(caller: UserAPIKeyAuth) -> bool:
-    return caller.jwt_claims is not None or (
-        caller.token is None and (caller.authenticated_by_custom_auth or caller.via_trusted_header)
-    )
+    return caller.jwt_claims is not None or caller.authenticated_by_custom_auth or caller.via_trusted_header
 
 
 class LiteLLMProxyRequestSetup:
